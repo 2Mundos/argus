@@ -759,7 +759,8 @@ fallback, and a listener bound only at that address with it in `proxy-url`) and
   a fake token, with every proxy variable pointing at a recording stand-in for the
   gateway. Under `anthropic` and `openai`: without the broker in `NO_PROXY` the call
   reaches the gateway, which sees the grant URL (the negative control); with the
-  hosts `integrationMcpHosts` returns it goes direct, `tools/list` shows only the
+  `NO_PROXY` the session hook produces it goes direct (installed, the built OneCLI
+  hook runs over NanoClaw's own container config; from source, its helper), `tools/list` shows only the
   allowlisted tool, the allowed call carries the bearer upstream, a tool outside the
   allowlist and a resources method get `-32003` and never reach the server, a guessed
   grant is `404`, and expiry, a stale attempt and revocation refuse and remove the
@@ -772,8 +773,10 @@ fallback, and a listener bound only at that address with it in `proxy-url`) and
   modules with the channel, route and broker loaded from an installed NanoClaw's
   built `dist/` (proof `installed-client`; without `--nanoclaw`, `source-only`) and
   writes a receipt: status (`blocked`, exit 3, when a core test was skipped), both
-  checkouts' head and dirty state, `ARGUS_IMAGE_DIGEST`, module hashes, tool
-  versions, per-test outcomes, the Codex receipt and the live checks still pending.
+  checkouts' head and dirty state, `ARGUS_IMAGE_DIGEST`, module hashes (the
+  channel, route, broker and session hook), tool
+  versions, per-test outcomes (failure text with grant paths and proxy credentials
+  redacted), the Codex receipt and the live checks still pending.
   Measured 2026-11-28: 17 passed in installed mode with codex-cli 0.162.1 on a
   NanoClaw checkout with this change built.
 - No real MCP server, Kubernetes cluster, credential, gateway, sibling session

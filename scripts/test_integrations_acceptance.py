@@ -46,3 +46,17 @@ def test_results_reads_outcomes_and_skip_reasons(tmp_path: Path) -> None:
 def test_refuses_a_checkout_without_a_build_or_the_live_app(tmp_path: Path) -> None:
     assert main(["--nanoclaw", str(tmp_path)]) == EXIT_USAGE
     assert main(["--codex-runner", "/app"]) == EXIT_USAGE
+
+
+def test_failure_text_never_carries_a_grant_or_proxy_credential(tmp_path: Path) -> None:
+    junit = tmp_path / "j.xml"
+    junit.write_text(
+        '<testsuites><testsuite><testcase classname="m" name="a">'
+        "<failure message=\"b'CONNECT http://10.0.0.5:9/mcp/AbC-12_x via http://x:tok@127.0.0.1:1'\"/>"
+        "</testcase></testsuite></testsuites>"
+    )
+    [case] = results(junit)
+    assert (
+        case["detail"]
+        == "b'CONNECT http://10.0.0.5:9/mcp/<redacted> via http://<redacted>@127.0.0.1:1'"
+    )

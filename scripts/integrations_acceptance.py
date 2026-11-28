@@ -15,9 +15,11 @@ Exit: 0 passed, 1 failed, 2 usage, 3 blocked (the core tests were skipped).
 """
 
 import argparse
+import functools
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,7 +33,19 @@ TESTS = [
     "apps/api/tests/test_integration_kubectl_e2e.py",
     "apps/api/tests/test_integration_mcp_e2e.py",
 ]
-MODULES = ["argus-integrations", "argus-integrations-route", "argus-integrations-mcp"]
+# Installed module (under dist/) and its source: the channel, route, broker and the
+# OneCLI session hook that keeps the broker out of the gateway.
+MODULES = {
+    "argus-integrations": "channels/argus-integrations.js",
+    "argus-integrations-route": "channels/argus-integrations-route.js",
+    "argus-integrations-mcp": "channels/argus-integrations-mcp.js",
+    "argus-local-harness": "gateway-providers/argus-local-harness.js",
+}
+# A grant path or proxy credential in a failure message never reaches the receipt.
+SECRETS = [
+    (re.compile(r"/mcp/[A-Za-z0-9_-]+"), "/mcp/<redacted>"),
+    (re.compile(r"//[^/@\s]+@"), "//<redacted>@"),
+]
 CODEX_TEST = "test_installed_codex_consumes_the_session_through_the_broker"
 PROXY_VARS = [
     "HTTP_PROXY",
@@ -110,10 +124,10 @@ def checkout(path: Path) -> dict[str, Any]:
 
 def modules(nanoclaw: Path | None) -> dict[str, dict[str, str | None]]:
     paths = {
-        name: (nanoclaw / "dist" / "channels" / f"{name}.js")
+        name: nanoclaw / "dist" / built
         if nanoclaw
-        else (ROOT / "integrations" / "nanoclaw" / f"{name}.ts")
-        for name in MODULES
+        else ROOT / "integrations" / "nanoclaw" / f"{name}.ts"
+        for name, built in MODULES.items()
     }
     return {name: {"path": str(p), "sha256": sha256(p)} for name, p in paths.items()}
 
@@ -127,7 +141,8 @@ def results(junit: Path) -> list[dict[str, Any]]:
             node = case.find(tag)
             if node is not None:
                 outcome = "skipped" if tag == "skipped" else "failed"
-                detail = node.get("message") or (node.text or "").strip()[:500]
+                text = node.get("message") or (node.text or "").strip()[:500]
+                detail = functools.reduce(lambda t, r: r[0].sub(r[1], t), SECRETS, text)
                 break
         out.append(
             {"test": f"{case.get('classname')}::{case.get('name')}", "outcome": outcome}

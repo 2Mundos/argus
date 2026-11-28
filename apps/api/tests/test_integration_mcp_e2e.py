@@ -307,7 +307,7 @@ async def test_the_session_reads_through_the_broker_direct_and_is_refused_elsewh
         gateway.heads.clear()
 
         # The OneCLI session hook puts the session's broker hosts in NO_PROXY.
-        direct = await host.direct_hosts(json.dumps(_session(session)))
+        direct = await host.direct_hosts(json.dumps(_session(session)), tmp_path)
         assert direct == [HOST_IP]
         env = _proxy_env(gateway, direct)
         code, init = await rpc(url, env, "initialize", protocolVersion="2025-03-26")
@@ -420,7 +420,7 @@ async def test_installed_codex_consumes_the_session_through_the_broker(
         db, store, "agent-a", mcp_ca=upstream.ca, session=session
     ) as host:
         _, url = await _installed(host, tmp_path, task_id, iid, engine="openai")
-        direct = await host.direct_hosts(json.dumps(_session(session)))
+        direct = await host.direct_hosts(json.dumps(_session(session)), tmp_path)
 
         async def codex(env: dict[str, str], out: Path) -> tuple[int, dict, bytes]:
             proc = await asyncio.create_subprocess_exec(

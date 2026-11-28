@@ -498,6 +498,28 @@ await mcp?.close();
 """
 
 
+_HOOK_BASE = ["127.0.0.1", "localhost"]
+# The installed OneCLI session hook (`withLocalHarnessRuntimeForGroup`) for one agent
+# group whose NanoClaw container config holds the session's MCP servers.
+_HOOK_SCRIPT = """
+const [root, servers, dataDir] = process.argv.slice(1);
+const d = (p) => import(`${root}/dist/${p}`);
+const db = await d("db/connection.js");
+await (await d("db/migrations/index.js")).runMigrations(await db.initTestDb());
+await (await d("db/agent-groups.js")).createAgentGroup({
+  id: "g", name: "g", folder: "g", agent_provider: null, created_at: new Date().toISOString(),
+});
+const configs = await d("db/container-configs.js");
+await configs.ensureContainerConfig("g");
+await configs.updateContainerConfigJson("g", "mcp_servers", JSON.parse(servers));
+const hook = await d("gateway-providers/argus-local-harness.js");
+const base = { env: { NO_PROXY: "127.0.0.1,localhost" } };
+const out = await hook.withLocalHarnessRuntimeForGroup(base, dataDir, "g");
+await db.closeDb();
+process.stdout.write("\\nenv " + JSON.stringify(out.env) + "\\n");
+"""
+
+
 class ChannelHost:
     """One worker's channel: the installer and the route in node, its Argus calls
     answered by the API as `agent`. `overrides` changes what delivery returns, as a
@@ -625,9 +647,21 @@ class ChannelHost:
     async def recheck(self, group: Path, installed: dict) -> dict:
         return await self._run(op="recheck", groupDir=str(group), installed=installed)
 
-    async def direct_hosts(self, servers: str) -> list[str]:
-        """The hosts the session reaches direct for these MCP servers (its NO_PROXY)."""
-        return await self._run(op="direct", servers=servers)
+    async def direct_hosts(self, servers: str, tmp_path: Path) -> list[str]:
+        """The hosts the session reaches direct for these MCP servers: what the
+        OneCLI session hook adds to NO_PROXY. Installed, that is the built hook
+        itself over NanoClaw's own container config; from source, its helper."""
+        if not INSTALLED:
+            return await self._run(op="direct", servers=servers)
+        proc = await asyncio.create_subprocess_exec(
+            NODE, "--input-type=module", "-e", _HOOK_SCRIPT, INSTALLED, servers, str(tmp_path),
+            stdout=asyncio.subprocess.PIPE,
+        )  # fmt: skip
+        out, _ = await proc.communicate()
+        assert proc.returncode == 0, out
+        env = json.loads(out.decode().strip().splitlines()[-1].removeprefix("env "))
+        assert env["NO_PROXY"] == env["no_proxy"]
+        return env["NO_PROXY"].split(",")[len(_HOOK_BASE) :]
 
 
 async def kubectl(

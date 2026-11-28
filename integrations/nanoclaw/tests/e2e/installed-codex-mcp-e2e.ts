@@ -185,12 +185,13 @@ try {
   await codex.initializeCodexAppServer(s);
   const threadId = await codex.startOrResumeCodexThread(s, undefined, { cwd: ws, model: "mock" });
   await codex.startCodexTurn(s, { threadId, inputText: "go", cwd: ws });
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  // The turn ends, or the app server does: no timer.
   receipt.turnStatus = await Promise.race([
     turnCompleted,
-    new Promise<string>((r) => (timer = setTimeout(() => r("not completed in 120 s"), 120_000))),
+    new Promise<string>((r) =>
+      s.process.once("exit", (code: number | null) => r(`app server exited ${code}`)),
+    ),
   ]);
-  clearTimeout(timer);
   const ok = receipt.toolCalls.find(
     (c) => c.server === server && c.tool === tool && c.status === "completed" && !c.error,
   );
