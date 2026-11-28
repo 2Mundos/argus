@@ -2,6 +2,8 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { classifyFailure, classifyGenericFailureTail } from "./argus-accounts.js";
+import { isOomKill, readSessionEvidence, sessionTail } from "./argus-stderr-tail.js";
 import { agyAuthRejected, copilotAuthRejected } from "./engines/argus-delegate.mjs";
 import { parseUsage } from "./engines/usage.mjs";
 import {
@@ -199,24 +201,92 @@ export const DERIVE = {
 } as const;
 
 /** Engines whose recordings are plain text rather than JSON lines. */
-const TEXT_ENGINES = new Set(["copilot"]);
+export const TEXT_ENGINES = new Set(["copilot"]);
 
-export function readEvents(path: string): unknown[] {
-  return readFileSync(path, "utf8")
+/** The account provider each engine runs on (argus-accounts.ts EXECUTOR_BY_PROVIDER). */
+export const ENGINE_PROVIDER: Record<keyof typeof DERIVE, string> = {
+  claude: "anthropic",
+  codex: "openai",
+  cursor: "cursor",
+  copilot: "copilot",
+  agy: "google",
+};
+
+/** The placeholder a run gets when the provider's own message did not reach the notice. */
+const GENERIC_NOTICE = "the agent run failed";
+const REPLAY_CONTAINER = "argus-transcript-replay";
+
+/**
+ * What the server's generic-failure path derives from a recording's stdout and stderr, as
+ * if the run had ended with only the placeholder notice: `readSessionEvidence` reads them
+ * as `docker logs` streams (no `docker inspect` was recorded, so no exit code and no OOM
+ * flag), `sessionTail` redacts and caps them, and `classifyGenericFailureTail` picks a
+ * limit line or names what the log last said. No provider API error is replayed: the
+ * recordings hold no Claude project transcript.
+ */
+export async function deriveSessionTail(
+  recording: { stdout: string; stderr: string },
+  provider: string | undefined,
+) {
+  const evidence = await readSessionEvidence(async (args) => {
+    if (args[0] === "inspect") throw new Error("not recorded");
+    return recording;
+  }, REPLAY_CONTAINER);
+  const tail = sessionTail(evidence);
+  const failure = await classifyGenericFailureTail(
+    classifyFailure(GENERIC_NOTICE, provider, NOW),
+    tail.text,
+    provider,
+    undefined,
+    NOW,
+  );
+  return {
+    exitCode: evidence.exitCode,
+    oomKill: isOomKill(evidence, REPLAY_CONTAINER),
+    bytes: tail.bytes,
+    truncated: tail.truncated,
+    failure,
+  };
+}
+
+/** Everything expected.json holds for one case: the engine's parsers plus the tail replay. */
+export async function deriveCase(
+  engine: keyof typeof DERIVE,
+  recording: { stdout: string; stderr: string },
+) {
+  const input = TEXT_ENGINES.has(engine)
+    ? { stdout: recording.stdout, stderr: recording.stderr }
+    : parseEvents(recording.stdout);
+  return {
+    ...(DERIVE[engine](input as never) as Record<string, unknown>),
+    sessionTail: await deriveSessionTail(recording, ENGINE_PROVIDER[engine]),
+  };
+}
+
+function parseEvents(text: string): unknown[] {
+  return text
     .split("\n")
     .filter((l) => l.trim() !== "")
     .map((l) => JSON.parse(l));
 }
 
-// `bun transcripts-derive.ts <engine> <events.jsonl>` prints the derived values as JSON;
-// scripts/record_transcript.py uses it to draft expected.json.
+export function readEvents(path: string): unknown[] {
+  return parseEvents(readFileSync(path, "utf8"));
+}
+
+// `bun transcripts-derive.ts <engine> <events.jsonl|stdout.txt> [stderr.txt]` prints the
+// derived values as JSON; scripts/record_transcript.py uses it to draft expected.json.
 if (import.meta.main) {
-  const [engine, path] = process.argv.slice(2);
-  const derive = DERIVE[engine as keyof typeof DERIVE];
-  if (!derive || !path) {
-    console.error(`usage: transcripts-derive.ts <${Object.keys(DERIVE).join("|")}> <events.jsonl>`);
+  const [engine, path, stderrPath] = process.argv.slice(2);
+  if (!(engine && engine in DERIVE) || !path) {
+    console.error(
+      `usage: transcripts-derive.ts <${Object.keys(DERIVE).join("|")}> <events.jsonl|stdout.txt> [stderr.txt]`,
+    );
     process.exit(2);
   }
-  const input = TEXT_ENGINES.has(engine) ? readFileSync(path, "utf8") : readEvents(path);
-  console.log(JSON.stringify(derive(input as never), null, 2));
+  const derived = await deriveCase(engine as keyof typeof DERIVE, {
+    stdout: readFileSync(path, "utf8"),
+    stderr: stderrPath ? readFileSync(stderrPath, "utf8") : "",
+  });
+  console.log(JSON.stringify(derived, null, 2));
 }

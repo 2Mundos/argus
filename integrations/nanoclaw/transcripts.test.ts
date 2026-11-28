@@ -5,9 +5,10 @@ import { join } from "node:path";
 import { parseUsage } from "./engines/usage.mjs";
 import {
   DERIVE,
+  deriveCase,
   deriveCopilot,
+  deriveSessionTail,
   deriveStall,
-  readEvents,
   type StallRow,
 } from "./transcripts-derive.js";
 
@@ -27,6 +28,21 @@ const COPILOT_NOT_RECORDED_REASON =
   "no Copilot executor route in this deployment (argus-delegate copilot exits 78, auth_missing; no copilot account in the registry)";
 const COPILOT_NOT_RECORDED = new Set(["success", "auth-rejected"]);
 
+/**
+ * A case's stdout and stderr as recorded. A case with no engine output (the engine was
+ * killed before it wrote an event) has stderr.txt instead of events.jsonl and derives
+ * from zero events.
+ */
+function recording(engine: string, name: string) {
+  const dir = join(ROOT, engine, name);
+  const read = (file: string) =>
+    existsSync(join(dir, file)) ? readFileSync(join(dir, file), "utf8") : "";
+  const stderr = read("stderr.txt");
+  const stdoutFile = TEXT_ONLY.has(engine) ? "stdout.txt" : "events.jsonl";
+  if (!stderr && !existsSync(join(dir, stdoutFile))) throw new Error(`${dir}: no ${stdoutFile}`);
+  return { stdout: read(stdoutFile), stderr };
+}
+
 const cases = readdirSync(ROOT, { withFileTypes: true })
   .filter((d) => d.isDirectory() && d.name in DERIVE && !TEXT_ONLY.has(d.name))
   .flatMap((engine) =>
@@ -42,15 +58,9 @@ describe("engine transcripts", () => {
     expect(cases.length).toBeGreaterThan(0);
   });
 
-  it.each(cases)("%s derives what expected.json says", (_label, engine, name) => {
-    const dir = join(ROOT, engine, name);
-    // A case with no engine output (the engine was killed before it wrote an event) has
-    // stderr.txt instead of events.jsonl and derives from zero events.
-    const eventsFile = join(dir, "events.jsonl");
-    const events =
-      existsSync(eventsFile) || !existsSync(join(dir, "stderr.txt")) ? readEvents(eventsFile) : [];
-    const expected = JSON.parse(readFileSync(join(dir, "expected.json"), "utf8"));
-    const derived = DERIVE[engine](events as never) as Record<string, unknown>;
+  it.each(cases)("%s derives what expected.json says", async (_label, engine, name) => {
+    const expected = JSON.parse(readFileSync(join(ROOT, engine, name, "expected.json"), "utf8"));
+    const derived = await deriveCase(engine, recording(engine, name));
     for (const key of Object.keys(expected)) expect(derived[key]).toEqual(expected[key]);
     expect(Object.keys(derived).sort()).toEqual(Object.keys(expected).sort());
   });
@@ -78,19 +88,92 @@ describe("copilot transcripts", () => {
         expect(present).toBe(false);
       });
     } else {
-      it(`copilot/${name} derives what expected.json says`, () => {
+      it(`copilot/${name} derives what expected.json says`, async () => {
         if (!present) throw new Error(`copilot/${name} is missing: the fixture was removed`);
-        const stderrFile = join(dir, "stderr.txt");
-        const stdout = readFileSync(join(dir, "stdout.txt"), "utf8");
-        const stderr = existsSync(stderrFile) ? readFileSync(stderrFile, "utf8") : "";
         const expected = JSON.parse(readFileSync(join(dir, "expected.json"), "utf8"));
-        const derived = deriveCopilot({ stdout, stderr }) as Record<string, unknown>;
+        const derived = await deriveCase("copilot", recording("copilot", name));
         expect(derived.authRejected).toBe(authRejected);
         for (const key of Object.keys(expected)) expect(derived[key]).toEqual(expected[key]);
         expect(Object.keys(derived).sort()).toEqual(Object.keys(expected).sort());
       });
     }
   }
+});
+
+// The generic-failure path of the server (argus.ts handleFailure) over authentic output:
+// the recordings hold no provider limit text, so none may come out as a quota or auth event.
+const PROVIDERS = [
+  "anthropic",
+  "openai",
+  "custom",
+  "local",
+  "google",
+  "cursor",
+  "copilot",
+  undefined,
+];
+
+// Signals the replay cannot show because no authentic recording exists. Never hand-write
+// one: record it (scripts/record_transcript.py) and remove it from here.
+const TAIL_NOT_RECORDED = [
+  "Claude session/usage/weekly limit line",
+  "Codex usage-limit error line",
+  "OpenAI/custom auth-expired line",
+  "custom and local bridge errors (OpenRouter 402/429, Strata unavailable)",
+];
+
+describe("session tail replay on authentic recordings", () => {
+  it.each(cases)(
+    "%s: no provider gets a quota, auth or OOM result from it",
+    async (_label, engine, name) => {
+      for (const provider of PROVIDERS) {
+        const derived = await deriveSessionTail(recording(engine, name), provider);
+        expect(derived.failure.kind).toBe("failed");
+        // `Killed` and `exit=137` in the text are not an OOM: only `docker inspect` says so.
+        expect(derived.oomKill).toBe(false);
+        expect(derived.exitCode).toBeNull();
+      }
+    },
+  );
+
+  it("names what the log last said when the notice was generic", async () => {
+    const oom = await deriveSessionTail(recording("claude", "failure-oom"), "anthropic");
+    expect(oom.failure.reason).toBe("the agent run failed (log: Killed | exit=137)");
+    const codex = await deriveSessionTail(recording("codex", "failure-unauth"), "openai");
+    expect(codex.failure.reason).toContain("401 Unauthorized");
+  });
+
+  it("an allowed rate_limit_event is not a limit", async () => {
+    const { stdout } = recording("claude", "success-stream");
+    expect(stdout).toContain('"rate_limit_event"');
+    expect(stdout).toContain('"status": "allowed"');
+    const derived = await deriveSessionTail(recording("claude", "success-stream"), "anthropic");
+    expect(derived.failure.kind).toBe("failed");
+  });
+
+  it("authentic dsh missing-credential output is not a quota event", async () => {
+    const dir = join(import.meta.dir, "engines", "fixtures");
+    const run = {
+      stdout: readFileSync(join(dir, "dsh-missing-credential.jsonl"), "utf8"),
+      stderr: readFileSync(join(dir, "dsh-missing-credential.stderr.txt"), "utf8"),
+    };
+    for (const provider of ["custom", "local"]) {
+      const derived = await deriveSessionTail(run, provider);
+      expect(derived.failure.kind).toBe("failed");
+      expect(derived.failure.reason).toContain("no API key for provider route");
+    }
+  });
+
+  // Holds while TAIL_NOT_RECORDED is accurate: a recording with a limit line must also
+  // gain a positive case here.
+  it.each(TAIL_NOT_RECORDED)("not recorded, so no positive replay: %s", async () => {
+    for (const [, engine, name] of cases) {
+      const { stdout, stderr } = recording(engine, name);
+      expect(`${stdout}\n${stderr}`).not.toMatch(
+        /hit your (?:session|usage|weekly) limit|usage limit|Rate limit \[|Out of credits/i,
+      );
+    }
+  });
 });
 
 const probe = JSON.parse(

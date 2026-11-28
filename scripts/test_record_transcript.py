@@ -1,6 +1,7 @@
 """The transcript recorder, on a synthetic delegate log."""
 
 import json
+import shutil
 import sqlite3
 from pathlib import Path
 
@@ -58,7 +59,7 @@ def test_main_writes_the_attempt_events_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        record_transcript, "derive", lambda engine, events: '{"d": 1}\n'
+        record_transcript, "derive", lambda engine, events, stderr=None: '{"d": 1}\n'
     )
     db = make_db(
         tmp_path / "a.db",
@@ -104,7 +105,7 @@ def test_missing_log_and_bad_case_name_are_refused(tmp_path: Path) -> None:
                 "claude",
                 "c",
                 "--source",
-                "s",
+                "s 1.0",
                 "--db",
                 str(db),
                 "--root",
@@ -119,7 +120,7 @@ def test_missing_log_and_bad_case_name_are_refused(tmp_path: Path) -> None:
                 "claude",
                 "../x",
                 "--source",
-                "s",
+                "s 1.0",
                 "--db",
                 str(db),
                 "--root",
@@ -135,12 +136,12 @@ def record_case(
     events: str = '{"type": "system"}',
 ) -> Path:
     monkeypatch.setattr(
-        record_transcript, "derive", lambda engine, events: '{"d": 1}\n'
+        record_transcript, "derive", lambda engine, events, stderr=None: '{"d": 1}\n'
     )
     db_path = tmp_path / "a.db"
     db_path.unlink(missing_ok=True)  # the helper records more than once per test
     db = make_db(db_path, [("t1", 1, "delegate", events)])
-    argv = ["t1", "1", "claude", "c", "--source", "s", "--db", str(db)]
+    argv = ["t1", "1", "claude", "c", "--source", "s 1.0", "--db", str(db)]
     argv += ["--root", str(tmp_path / "root")]
     if stderr is not None:
         err = tmp_path / "run.err"
@@ -191,12 +192,12 @@ def test_big_events_and_big_stderr_stay_within_the_total(
 ) -> None:
     big = json.dumps({"type": "user", "out": "y" * 3000})
     monkeypatch.setattr(
-        record_transcript, "derive", lambda engine, events: '{"d": 1}\n'
+        record_transcript, "derive", lambda engine, events, stderr=None: '{"d": 1}\n'
     )
     db = make_db(tmp_path / "a.db", [("t1", 1, "delegate", big)] * 120)
     err = tmp_path / "run.err"
     err.write_bytes(b"e" * 100_000)
-    argv = ["t1", "1", "claude", "c", "--source", "s", "--db", str(db)]
+    argv = ["t1", "1", "claude", "c", "--source", "s 1.0", "--db", str(db)]
     argv += ["--root", str(tmp_path / "root"), "--stderr", str(err)]
     try:
         main(argv)
@@ -230,7 +231,9 @@ def test_non_utf8_stderr_does_not_crash(
 def test_db_name_with_uri_reserved_characters_is_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(record_transcript, "derive", lambda engine, events: "{}\n")
+    monkeypatch.setattr(
+        record_transcript, "derive", lambda engine, events, stderr=None: "{}\n"
+    )
     db = make_db(
         tmp_path / "copy?of#argus.db",
         [("t1", 1, "delegate", json.dumps({"type": "user"}))],
@@ -242,7 +245,7 @@ def test_db_name_with_uri_reserved_characters_is_read(
         "claude",
         "c",
         "--source",
-        "s",
+        "s 1.0",
         "--db",
         str(db),
         "--root",
@@ -274,14 +277,16 @@ def test_connection_is_read_only(
         return lines
 
     monkeypatch.setattr(record_transcript, "record", record_then_write)
-    monkeypatch.setattr(record_transcript, "derive", lambda engine, events: "{}\n")
+    monkeypatch.setattr(
+        record_transcript, "derive", lambda engine, events, stderr=None: "{}\n"
+    )
     argv = [
         "t1",
         "1",
         "claude",
         "c",
         "--source",
-        "s",
+        "s 1.0",
         "--db",
         str(db),
         "--root",
@@ -295,7 +300,9 @@ def test_connection_is_read_only(
 def test_absent_database_is_refused_and_not_created(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(record_transcript, "derive", lambda engine, events: "{}\n")
+    monkeypatch.setattr(
+        record_transcript, "derive", lambda engine, events, stderr=None: "{}\n"
+    )
     absent = tmp_path / "missing?copy#argus.db"
     argv = [
         "t1",
@@ -303,7 +310,7 @@ def test_absent_database_is_refused_and_not_created(
         "claude",
         "c",
         "--source",
-        "s",
+        "s 1.0",
         "--db",
         str(absent),
         "--root",
@@ -314,3 +321,73 @@ def test_absent_database_is_refused_and_not_created(
     assert refused.value.code == 2
     assert "database not found" in capsys.readouterr().err
     assert sorted(p.name for p in tmp_path.iterdir()) == []
+
+
+def test_text_engine_writes_redacted_stdout_txt_not_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # SYNTHETIC lines: no Copilot recording exists; this only checks the recorder.
+    seen: list[tuple[str, str, str | None]] = []
+
+    def fake_derive(engine: str, output: Path, stderr: Path | None = None) -> str:
+        seen.append(
+            (engine, output.read_text(), stderr.read_text() if stderr else None)
+        )
+        return '{"d": 1}\n'
+
+    monkeypatch.setattr(record_transcript, "derive", fake_derive)
+    answer = '{"answer": 1,  "spaced":   true}'
+    db = make_db(
+        tmp_path / "a.db",
+        [
+            ("t1", 1, "delegate", answer),
+            ("t1", 1, "delegate", "see /home/pedro/x and pedro@example.com"),
+            ("t1", 1, "delegate", "z" * 5000),
+        ],
+    )
+    case = tmp_path / "root" / "copilot" / "success"
+    case.mkdir(parents=True)
+    (case / "events.jsonl").write_text("stale\n")
+    err = tmp_path / "run.err"
+    err.write_bytes(b"Error: boom for pedro@example.com\n")
+    argv = ["t1", "1", "copilot", "success", "--source", "task t1, copilot 1.0.105"]
+    argv += ["--db", str(db), "--root", str(tmp_path / "root"), "--stderr", str(err)]
+    assert main(argv) == 0
+    rows = (case / "stdout.txt").read_text().splitlines()
+    assert rows[0] == answer  # kept verbatim, not re-serialized as JSON
+    assert rows[1] == "see /home/user/x and [redacted email]"
+    assert rows[2].endswith("[3000 chars trimmed]")
+    assert not (case / "events.jsonl").exists()
+    assert (case / "stderr.txt").read_text() == "Error: boom for [redacted email]\n"
+    assert seen == [
+        (
+            "copilot",
+            (case / "stdout.txt").read_text(),
+            "Error: boom for [redacted email]\n",
+        )
+    ]
+    for f in case.iterdir():
+        assert "pedro" not in f.read_text(), f.name
+
+
+def test_source_without_an_engine_version_is_refused(tmp_path: Path) -> None:
+    db = make_db(tmp_path / "a.db", [("t1", 1, "delegate", "OK")])
+    argv = ["t1", "1", "copilot", "c", "--source", "task t1, copilot", "--db", str(db)]
+    with pytest.raises(SystemExit):
+        main([*argv, "--root", str(tmp_path)])
+    assert not (tmp_path / "copilot").exists()
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="bun derives expected.json")
+def test_derive_drafts_the_text_engine_and_session_tail(tmp_path: Path) -> None:
+    # SYNTHETIC text: checks the real deriver's wiring, not Copilot behaviour.
+    out = tmp_path / "stdout.txt"
+    out.write_text("OK\n")
+    err = tmp_path / "stderr.txt"
+    err.write_text("exit=1\n")
+    derived = json.loads(record_transcript.derive("copilot", out, err))
+    assert derived["authRejected"] is False
+    assert derived["sessionTail"]["failure"] == {
+        "kind": "failed",
+        "reason": "the agent run failed (log: OK | exit=1)",
+    }

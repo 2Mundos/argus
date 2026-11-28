@@ -54,9 +54,8 @@ import {
   CURSOR_EXPIRY_MARGIN_MS,
   type CustomLeaseSettings,
   classifyFailure,
-  classifyLogTail,
+  classifyGenericFailureTail,
   classifyProviderFailure,
-  describeLogTail,
   executorFirst,
   type FailureKind,
   type ForgeCredential,
@@ -194,7 +193,6 @@ import {
 import {
   type ApiErrorFact,
   boundHead,
-  boundTail,
   describeApiError,
   inlineExcerpt,
   isOomKill,
@@ -3465,19 +3463,13 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       try {
         const read = await cfg.agentLogTail();
         tail = sessionTail(typeof read === "string" ? { logTail: read } : read);
-        // The quota patterns look at the last 2 KiB, the window they had before 3.12.1.
-        const quota = classifyLogTail(
-          boundTail(tail.text, STDERR_TAIL_INLINE_BYTES).text,
+        const lastApiError = cfg.lastApiError;
+        f = await classifyGenericFailureTail(
+          f,
+          tail.text,
           account?.provider,
+          lastApiError && (() => lastApiError(claimedAt)),
         );
-        if (quota) f = quota;
-        else {
-          // Not a limit: name the provider's error, else what the log last said.
-          const api = await cfg.lastApiError?.(claimedAt).catch(() => null);
-          const cause = api ? describeApiError(api) : describeLogTail(tail.text);
-          if (cause)
-            f = { ...f, reason: `${f.reason} (${api ? "api" : "log"}: ${cause})`.slice(0, 1000) };
-        }
       } catch (err) {
         log.warn("Could not read the agent log tail", { err });
       }

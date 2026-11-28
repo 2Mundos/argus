@@ -6,6 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 //                  [--out DIR] [--model M] [--read-only]
 //                  [--model-attempt N --fallback-reason REASON]
 //   argus-delegate EXECUTOR --auth-probe [--result-file F]
+//   argus-delegate EXECUTOR --transport-check [--result-file F]   (operator-run; see below)
 //   argus-delegate --probe-matrix   (static proven/mocked-only/unprobed table; no request)
 //
 // EXECUTOR is claude | codex | opencode | agent | copilot | agy | dsh | muse. The prompt comes from stdin or
@@ -18,6 +19,12 @@ import { spawn, spawnSync } from "node:child_process";
 // gates (no prompt, no model, no CLI call beyond `--version`), then one authenticated
 // metadata request to the provider (`GET .../models`, no model run). It uses the same
 // 0/78/127 and adds 79 (the provider answered 401 or 403: credential rejected).
+// `--transport-check` makes the same request once and prints a secret-free receipt of how it
+// travelled (authenticated CONNECT, TLS from the gateway CA, status): 0 provider accepted,
+// 79 provider rejected, 69 the transport did not reach the provider through the gateway
+// (anonymous or refused CONNECT, no tunnel, TLS not from the gateway, gateway denial), 75
+// inconclusive; a failed pre-run gate keeps its own code (78, 127) and sends nothing
+// (docs/specs/failure-classes.spec.md 3.3.1).
 //
 // Model retries follow a pinned policy; it never switches executor or provider, and it never reads the
 // content of a credential: it only checks that one is present.
@@ -1066,6 +1073,7 @@ function parseArgs(argv) {
     else if (a === "--fallback-reason") opts.fallbackReason = val();
     else if (a === "--read-only") opts.readOnly = true;
     else if (a === "--auth-probe") opts.authProbe = true;
+    else if (a === "--transport-check") opts.transportCheck = true;
     else if (a === "--result-file") opts.resultFile = val();
     else if (a.startsWith("--")) throw new Error(`unknown option ${a}`);
     else rest.push(a);
@@ -1604,6 +1612,208 @@ export async function authProbeWithProvider(executor, e = process.env, opts = {}
   };
 }
 
+// Gateway refusals seen in authentic output (fixtures/transcripts/codex/failure-unauth): the
+// gateway itself answered, so the provider never judged the credential.
+const GATEWAY_ERRORS = new Set(["access_restricted", "app_not_connected"]);
+const GATEWAY_BODY_BYTES = 4096;
+
+/** Exit code per transport outcome (`--transport-check`). */
+export const TRANSPORT_EXIT = Object.freeze({
+  provider_accepted: 0,
+  provider_rejected: 79,
+  connect_unauthenticated: 69,
+  connect_refused: 69,
+  not_tunneled: 69,
+  tls_not_gateway: 69,
+  gateway_denied: 69,
+  inconclusive: 75,
+});
+
+/**
+ * The gateway CA alone, to tell a gateway-terminated tunnel from one spliced to the real
+ * provider: NODE_EXTRA_CA_CERTS, else an SSL_CERT_FILE holding exactly one certificate (a
+ * combined bundle also trusts public roots, so it cannot tell).
+ */
+function gatewayOnlyCa(e) {
+  for (const [source, file, single] of [
+    ["NODE_EXTRA_CA_CERTS", e.NODE_EXTRA_CA_CERTS, false],
+    ["SSL_CERT_FILE", e.SSL_CERT_FILE, true],
+  ]) {
+    if (!file) continue;
+    let pem;
+    try {
+      pem = fs.readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    const certs = pem.match(/-----BEGIN CERTIFICATE-----/g)?.length ?? 0;
+    if (certs === 0 || (single && certs !== 1)) continue;
+    return { source, pem };
+  }
+  return null;
+}
+
+/**
+ * One measured request to `url` and what its transport proved (failure-classes spec 3.3.1).
+ * The credential only counts as judged by the provider when the HTTPS request went through an
+ * authenticated CONNECT and TLS inside the tunnel chained to the gateway CA alone. Nothing is
+ * sent when the route is direct, the CONNECT is anonymous or refused, or TLS ends anywhere
+ * but the gateway. The receipt holds no header, body, credential or proxy userinfo: only the
+ * route, statuses, a TLS verdict, fixed reason tokens and timings.
+ */
+export function measureTransport(url, headers, e = process.env, timeoutMs = PROVIDER_TIMEOUT_MS) {
+  const started = Date.now();
+  const u = new URL(url);
+  const receipt = {
+    target: `${u.hostname}${u.pathname}`,
+    route: "direct",
+    connect_authenticated: false,
+    connect_status: null,
+    tls_gateway_ca: null,
+    ca_source: null,
+    http_status: null,
+  };
+  const end = (outcome, reason) => ({
+    ...receipt,
+    outcome,
+    ...(reason ? { reason } : {}),
+    duration_ms: Date.now() - started,
+  });
+  if (u.protocol !== "https:") return Promise.resolve(end("inconclusive", "not_https"));
+  let proxy = null;
+  try {
+    const raw = e.HTTPS_PROXY ?? e.https_proxy;
+    if (raw && noProxy(u, e)) receipt.route = "no_proxy_bypass";
+    else if (raw) proxy = new URL(raw);
+  } catch {
+    return Promise.resolve(end("inconclusive", "proxy_url_invalid"));
+  }
+  if (!proxy) return Promise.resolve(end("not_tunneled", receipt.route));
+  receipt.route = "connect";
+  let auth;
+  try {
+    auth = proxyAuthorization(proxy);
+  } catch {
+    return Promise.resolve(end("inconclusive", "proxy_userinfo_invalid"));
+  }
+  receipt.connect_authenticated = "proxy-authorization" in auth;
+  // An anonymous CONNECT is spliced as a plain tunnel: whatever answers is not the gateway.
+  if (!receipt.connect_authenticated)
+    return Promise.resolve(end("connect_unauthenticated", "no_proxy_userinfo"));
+  const ca = gatewayOnlyCa(e);
+  receipt.ca_source = ca?.source ?? null;
+  if (!ca) return Promise.resolve(end("inconclusive", "gateway_ca_unknown"));
+  return new Promise((resolve) => {
+    const live = [];
+    const timer = setTimeout(() => done("inconclusive", "timeout"), timeoutMs);
+    let settled = false;
+    const done = (outcome, reason) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      // Innermost first: the TLS socket before the tunnel socket it wraps.
+      for (const x of live.reverse()) x.destroy();
+      resolve(end(outcome, reason));
+    };
+    const port = Number(u.port) || 443;
+    const connect = http.request({
+      hostname: proxy.hostname,
+      port: Number(proxy.port) || (proxy.protocol === "https:" ? 443 : 80),
+      method: "CONNECT",
+      path: `${u.hostname}:${port}`,
+      headers: auth,
+      agent: false,
+    });
+    live.push(connect);
+    connect.on("error", (err) => done("inconclusive", err.code ?? "proxy_error"));
+    connect.on("connect", (res, socket) => {
+      live.push(socket);
+      receipt.connect_status = res.statusCode;
+      if (res.statusCode !== 200) return done("connect_refused", `connect_${res.statusCode}`);
+      const secure = tls.connect({
+        socket,
+        servername: u.hostname,
+        ca: ca.pem,
+        rejectUnauthorized: false,
+      });
+      live.push(secure);
+      secure.on("error", (err) => done("inconclusive", err.code ?? "tls_error"));
+      secure.on("secureConnect", () => {
+        receipt.tls_gateway_ca = secure.authorized;
+        if (!secure.authorized)
+          return done("tls_not_gateway", String(secure.authorizationError ?? "unverified"));
+        const req = https.request(
+          {
+            agent: undefined,
+            defaultPort: 443,
+            hostname: u.hostname,
+            port,
+            path: `${u.pathname}${u.search}`,
+            headers,
+            createConnection: () => secure,
+          },
+          (res) => {
+            receipt.http_status = res.statusCode;
+            const status = res.statusCode;
+            if (status >= 200 && status < 300) return done("provider_accepted");
+            if (status !== 401 && status !== 403) return done("inconclusive", "unexpected_status");
+            // Only the gateway's own error token is read from a bounded body, never echoed.
+            const chunks = [];
+            let size = 0;
+            const judge = () => {
+              let code;
+              try {
+                code = JSON.parse(Buffer.concat(chunks).toString("utf8")).error;
+              } catch {
+                code = undefined;
+              }
+              if (GATEWAY_ERRORS.has(code)) done("gateway_denied", code);
+              else done("provider_rejected");
+            };
+            res.on("data", (c) => {
+              chunks.push(c);
+              size += c.length;
+              if (size >= GATEWAY_BODY_BYTES) judge();
+            });
+            res.on("end", judge);
+            res.on("error", judge);
+          },
+        );
+        live.push(req);
+        req.on("error", (err) => done("inconclusive", err.code ?? "request_error"));
+        req.end();
+      });
+    });
+    connect.end();
+  });
+}
+
+/**
+ * `--transport-check`: the probe gates, then one `measureTransport` of the executor's probe
+ * request. A secret-free receipt with the outcome; exit per TRANSPORT_EXIT (gates: 78, 124, 127).
+ * A receipt is evidence about this session's gateway only.
+ */
+export async function transportCheck(executor, e = process.env, opts = {}) {
+  const measured_at = new Date().toISOString();
+  const gates = probeGates(executor, e, opts);
+  const base = { transport_check: 1, executor, measured_at };
+  if (gates.result.code !== 0)
+    return {
+      code: gates.result.code,
+      report: { ...base, outcome: "inconclusive", reason: "probe_gate", gate: gates.result.report },
+    };
+  const req = providerRequest(executor, gates.env, gates.settings);
+  if (req.unproven)
+    return { code: 75, report: { ...base, outcome: "inconclusive", reason: req.unproven } };
+  const receipt = await (opts.measure ?? measureTransport)(
+    req.url,
+    req.headers,
+    gates.env,
+    opts.timeoutMs ?? PROVIDER_TIMEOUT_MS,
+  );
+  return { code: TRANSPORT_EXIT[receipt.outcome], report: { ...base, ...receipt } };
+}
+
 export async function main(argv, e = process.env, { claudeStub = CLAUDE_GATEWAY_STUB } = {}) {
   // Read-only: prints the static evidence matrix; reads no credential, makes no request.
   if (argv.includes("--probe-matrix")) finish(0, { probe_matrix: PROBE_EVIDENCE });
@@ -1617,6 +1827,10 @@ export async function main(argv, e = process.env, { claudeStub = CLAUDE_GATEWAY_
   let identity = { engine: e.ARGUS_ENGINE || "unknown", executor };
   if (!EXECUTORS.includes(executor))
     finish(64, { ...identity, error: "usage", detail: "unknown executor", executors: EXECUTORS });
+  if (opts.transportCheck) {
+    const checked = await transportCheck(executor, e, { claudeStub });
+    finish(checked.code, checked.report, opts.resultFile);
+  }
   if (opts.authProbe) {
     const probed = await authProbeWithProvider(executor, e, { claudeStub });
     finish(probed.code, probed.report, opts.resultFile);

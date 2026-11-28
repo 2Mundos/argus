@@ -13,6 +13,12 @@
  */
 
 import { localCredentialProblem } from "./argus-local-harness.js";
+import {
+  type ApiErrorFact,
+  boundTail,
+  describeApiError,
+  STDERR_TAIL_INLINE_BYTES,
+} from "./argus-stderr-tail.js";
 import { OPENCODE_GATEWAY_PATHS, openRouterExecutorSettings } from "./engines/opencode-gateway.mjs";
 
 export interface CustomLeaseSettings {
@@ -1762,6 +1768,34 @@ export function classifyLogTail(
     code: "quota_exhausted",
     source: "log",
     ...rateLimitReason(last[2] ? parseResetTime(last[2], now) : last[1]),
+  };
+}
+
+/**
+ * A failed run whose notice is only the generic placeholder, refined by its session
+ * tail: the provider's limit line in the last 2 KiB (the window the quota patterns had
+ * before 3.12.1), else the reason extended with the provider's API error or, without
+ * one, what the log last said. `lastApiError` is asked only when no limit matched.
+ */
+export async function classifyGenericFailureTail(
+  failure: FailureKind,
+  tailText: string,
+  accountProvider?: string,
+  lastApiError?: () => Promise<ApiErrorFact | null>,
+  now: Date = new Date(),
+): Promise<FailureKind> {
+  const quota = classifyLogTail(
+    boundTail(tailText, STDERR_TAIL_INLINE_BYTES).text,
+    accountProvider,
+    now,
+  );
+  if (quota) return quota;
+  const api = await lastApiError?.().catch(() => null);
+  const cause = api ? describeApiError(api) : describeLogTail(tailText);
+  if (!cause) return failure;
+  return {
+    ...failure,
+    reason: `${failure.reason} (${api ? "api" : "log"}: ${cause})`.slice(0, 1000),
   };
 }
 

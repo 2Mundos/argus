@@ -1,5 +1,15 @@
 {
   "turnFailed": true,
   "codexUsageLimitFailure": null,
-  "usage": null
+  "usage": null,
+  "sessionTail": {
+    "exitCode": null,
+    "oomKill": false,
+    "bytes": 3866,
+    "truncated": false,
+    "failure": {
+      "kind": "failed",
+      "reason": "the agent run failed (log: {\"type\": \"error\", \"message\": \"Reconnecting... 5/5 (unexpected status 401 Unauthorized: {\\\"error\\\":\\\"access_restricted\\\",\\\"manage_url\\\":\\\"https://example.invalid/manage\\\",\\\"message\\\":\\\"api.openai.com credentials exist in OneCLI but this agent does not have access. Ask the user to grant access: https:)"
+    }
+  }
 }

@@ -12,5 +12,15 @@
     "cost_usd": null,
     "model": null,
     "turns": 1
+  },
+  "sessionTail": {
+    "exitCode": null,
+    "oomKill": false,
+    "bytes": 2623,
+    "truncated": false,
+    "failure": {
+      "kind": "failed",
+      "reason": "the agent run failed (log: {\"type\":\"thinking\",\"subtype\":\"completed\",\"session_id\":\"174d16b9-1ac6-48d9-a7c8-533915c48f0c\",\"timestamp_ms\":1793991143535} | {\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"OK. I’ll treat this as read-only: no file changes, no shell commands, and I won’t add co-au)"
+    }
   }
 }
