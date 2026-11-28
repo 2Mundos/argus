@@ -461,6 +461,30 @@ const holder =
 /** The session's MCP server name of an integration. */
 export const mcpServerName = (name: string) => `${MCP_SERVER_PREFIX}${name}`;
 
+/**
+ * The hosts of a session's `argus-integration-*` MCP servers (its JSON `mcp_servers`): the
+ * broker, which the session reaches direct. Through the gateway proxy the grant URL would be
+ * gateway-visible and the call refused.
+ */
+export function integrationMcpHosts(mcpServersJson: string | null | undefined): string[] {
+  let servers: unknown;
+  try {
+    servers = JSON.parse(mcpServersJson || "{}");
+  } catch {
+    return [];
+  }
+  if (!servers || typeof servers !== "object" || Array.isArray(servers)) return [];
+  const hosts = new Set<string>();
+  for (const [name, entry] of Object.entries(servers)) {
+    const url = (entry as { url?: unknown } | null)?.url;
+    if (!name.startsWith(MCP_SERVER_PREFIX) || typeof url !== "string") continue;
+    try {
+      hosts.add(new URL(url).hostname);
+    } catch {}
+  }
+  return [...hosts];
+}
+
 /** `existing` MCP servers with every `argus-integration-*` one replaced by `servers`. */
 export function withIntegrationServers(
   existing: unknown,

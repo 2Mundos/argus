@@ -11,6 +11,7 @@ import { mkdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { ContainerConfig } from "@onecli-sh/sdk";
 import { CLAUDE_GATEWAY_STUB_PATH } from "./argus-claude-stub.js";
+import { integrationMcpHosts } from "./argus-integrations.js";
 import {
   LOCAL_HARNESS_AUTH_TOKEN,
   normalizeAnthropicBaseUrl,
@@ -263,7 +264,22 @@ export async function withLocalHarnessRuntimeForGroup(
   const custom = hasCustomBridge(group.folder)
     ? readCustomHarnessFile(dataDir, group.folder)
     : null;
-  if (custom) return withCustomHarnessRuntime(config, custom);
-  const harness = readLocalHarnessFile(dataDir, group.folder);
-  return withLocalHarnessRuntime(config, harness);
+  const harness = custom ? null : readLocalHarnessFile(dataDir, group.folder);
+  const out = custom
+    ? withCustomHarnessRuntime(config, custom)
+    : withLocalHarnessRuntime(config, harness);
+  return withIntegrationMcpDirect(out, agentGroupId);
+}
+
+/** The session reaches its integration MCP broker direct (integrations spec 3.6). */
+async function withIntegrationMcpDirect(
+  config: ContainerConfig,
+  agentGroupId: string,
+): Promise<ContainerConfig> {
+  const { getContainerConfig } = await import("../db/container-configs.js");
+  const hosts = integrationMcpHosts((await getContainerConfig(agentGroupId))?.mcp_servers);
+  if (hosts.length === 0) return config;
+  const env = { ...(config.env ?? {}) };
+  const noProxy = mergeNoProxy(env.NO_PROXY ?? env.no_proxy, hosts);
+  return { ...config, env: { ...env, NO_PROXY: noProxy, no_proxy: noProxy } };
 }

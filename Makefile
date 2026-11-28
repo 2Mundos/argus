@@ -45,6 +45,10 @@ test-k8s: ## Kubernetes target integration test; needs ARGUS_K8S_CONTEXT (use an
 	@test -n "$$ARGUS_K8S_CONTEXT" || { echo "set ARGUS_K8S_CONTEXT to a throwaway cluster's context (never a shared one); with kind also set ARGUS_KIND_CLUSTER"; exit 2; }
 	ARGUS_DOCKER_TESTS=1 $(UV) run pytest -q -p no:cacheprovider apps/api/tests/test_docker_integration.py -k kubernetes
 
+.PHONY: integrations-acceptance
+integrations-acceptance: ## Integration delivery acceptance on disposable TLS K8s/MCP services; ARGS="--nanoclaw DIR [--codex-runner DIR] [--out F]" (docs/specs/integrations.spec.md 3.6).
+	$(UV) run python scripts/integrations_acceptance.py $(ARGS)
+
 .PHONY: lint format typecheck test build
 lint: ## Ruff + Biome + docs validation.
 	$(UV) run ruff check .

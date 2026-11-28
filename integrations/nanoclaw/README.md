@@ -518,7 +518,7 @@ reach the host's bridge. Their Kubernetes tasks block as
 sessions on a dedicated network and sets `ARGUS_NANOCLAW_INTEGRATION_ROUTE_BIND`.
 The guided factory copies that into `nanoclaw-socket` pools as
 `ARGUS_INTEGRATION_ROUTE_BIND` ([runbook](../../docs/runbooks/2026-10-16.nanoclaw-worker-setup.ref.md)
-section 5). The MCP broker does not use it. A TLS or proxy error from kubectl is an
+section 5); the MCP broker then listens there too. A TLS or proxy error from kubectl is an
 environment block: never edit the `proxy-url`, server or CA, never disable TLS
 verification, unset `HTTPS_PROXY` or set `NO_PROXY`
 ([spec](../../docs/specs/integrations.spec.md) 3.6 "Route").
@@ -535,7 +535,17 @@ tool discovery and calls, filters `tools/list` to the allowlist and pins it: a
 changed list blocks the grant. Grants last 15 minutes from the last heartbeat
 renewal and end with the attempt, revocation, expiry or a lost lease, cutting
 open streams. Streamable HTTP and legacy HTTP+SSE servers both work
-([spec](../../docs/specs/integrations.spec.md) 3.6 "MCP broker").
+([spec](../../docs/specs/integrations.spec.md) 3.6 "MCP broker"). The host's session
+hook (`argus-local-harness.ts`) adds each grant URL's host to the session's
+`NO_PROXY`, so MCP clients that honour `HTTP_PROXY` (Codex does) call the broker
+directly and the gateway never sees a grant URL.
+
+`make integrations-acceptance ARGS="--nanoclaw <checkout> [--codex-runner
+<checkout>/container/agent-runner]"` runs the kubectl and MCP end-to-end tests with
+the installed checkout's built modules (and, with `--codex-runner`, the installed
+Codex provider driving codex-cli through the broker via
+`tests/e2e/installed-codex-mcp-e2e.ts`) and writes a receipt that separates
+installed-client proof from source-only runs and lists the live checks still pending.
 
 Activation and rollback: [worker setup
 runbook](../../docs/runbooks/2026-10-16.nanoclaw-worker-setup.ref.md) sections 5

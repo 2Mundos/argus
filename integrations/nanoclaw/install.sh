@@ -151,6 +151,8 @@ for mod in argus-custom-harness argus-custom-bridge; do
 done
 # ...and the custom bridge reaches the channel's Strata forwarder from its own.
 printf '%s\n' "export * from '../channels/argus-local-forward.js';" > "$target/src/gateway-providers/argus-local-forward.ts"
+# ...and the OneCLI hook reads the session's integration MCP hosts (argus-integrations.ts).
+printf '%s\n' "export * from '../channels/argus-integrations.js';" > "$target/src/gateway-providers/argus-integrations.ts"
 cp "$here/argus-onecli-git-ca.ts" "$target/src/gateway-providers/argus-onecli-git-ca.ts"
 cp "$here/argus-onecli-git-ca.test.ts" "$target/src/gateway-providers/argus-onecli-git-ca.test.ts"
 cp "$here/argus-startup-order.test.ts" "$target/src/channels/argus-startup-order.test.ts"
