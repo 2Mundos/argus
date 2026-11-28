@@ -628,7 +628,7 @@ the tunnel and its TLS are checked:
 | `connect_unauthenticated` | 69 | The proxy URL has no userinfo, so the CONNECT would be anonymous and the gateway would not inject. Nothing is sent. |
 | `not_tunneled` | 69 | No proxy, or the host is in `NO_PROXY`: the request would go direct with the placeholder. Nothing is sent. |
 | `connect_refused` | 69 | The proxy answered the CONNECT with a status other than 200 (`reason` names it). |
-| `tls_not_gateway` | 69 | The tunnel's certificate does not chain to the gateway CA, so the TLS did not end at the gateway. The request is not sent. |
+| `tls_not_gateway` | 69 | The handshake, verified against the gateway CA alone, failed on the chain or the host name (`reason` is the verification code), so the TLS did not end at the gateway. The request is not sent. |
 | `gateway_denied` | 69 | A 401 or 403 that carries the gateway's own `access_restricted` or `app_not_connected` code: the agent has no grant for that host, not a provider rejection. |
 | `inconclusive` | 75 | No safe request, no gateway-only CA (`NODE_EXTRA_CA_CERTS`, or an `SSL_CERT_FILE` holding exactly one certificate), a status other than 2xx, 401 or 403, a timeout or a network error. |
 | `inconclusive` (`probe_gate`) | the gate's code | A pre-run gate failed (78 no credential, 127 no CLI); the receipt carries the gate's report and nothing is sent. |

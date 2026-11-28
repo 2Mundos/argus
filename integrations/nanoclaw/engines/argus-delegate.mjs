@@ -1653,6 +1653,9 @@ function gatewayOnlyCa(e) {
   return null;
 }
 
+// OpenSSL verification failures (and Node's name check) as error codes.
+const TLS_VERIFY_ERROR = /CERT|SIGNATURE|ALTNAME/;
+
 /**
  * One measured request to `url` and what its transport proved (failure-classes spec 3.3.1).
  * The credential only counts as judged by the provider when the HTTPS request went through an
@@ -1730,18 +1733,17 @@ export function measureTransport(url, headers, e = process.env, timeoutMs = PROV
       live.push(socket);
       receipt.connect_status = res.statusCode;
       if (res.statusCode !== 200) return done("connect_refused", `connect_${res.statusCode}`);
-      const secure = tls.connect({
-        socket,
-        servername: u.hostname,
-        ca: ca.pem,
-        rejectUnauthorized: false,
-      });
+      // Verified against the gateway CA alone: a chain or name that fails aborts the handshake.
+      const secure = tls.connect({ socket, servername: u.hostname, ca: ca.pem });
       live.push(secure);
-      secure.on("error", (err) => done("inconclusive", err.code ?? "tls_error"));
+      secure.on("error", (err) => {
+        if (!TLS_VERIFY_ERROR.test(err.code ?? ""))
+          return done("inconclusive", err.code ?? "tls_error");
+        receipt.tls_gateway_ca = false;
+        done("tls_not_gateway", err.code);
+      });
       secure.on("secureConnect", () => {
-        receipt.tls_gateway_ca = secure.authorized;
-        if (!secure.authorized)
-          return done("tls_not_gateway", String(secure.authorizationError ?? "unverified"));
+        receipt.tls_gateway_ca = true;
         const req = https.request(
           {
             agent: undefined,
