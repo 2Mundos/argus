@@ -28,6 +28,7 @@ import {
   localHarnessRefusal,
   MUSE_SENTINEL_API_KEY,
   materializePrivateCursorConfig,
+  measureTransport,
   museAuthRejected,
   PROBE_EVIDENCE,
   parseAccountSettings,
@@ -36,6 +37,7 @@ import {
   preparePrompt,
   probeEvidence,
   READ_ONLY_PROMPT_PREFIX,
+  transportCheck,
   waitCapEnv,
   withCliToolsPath,
 } from "./argus-delegate.mjs";
@@ -3534,4 +3536,195 @@ test("museAuthRejected matches the observed Muse 1.4.25 rejection text only", ()
   );
   assert.equal(museAuthRejected("model said: authentication failed"), false);
   assert.equal(museAuthRejected(""), false);
+});
+
+// Transport receipts (`--transport-check`) against local sockets only: MOCK evidence, never a
+// measurement of the real gateway or a provider.
+const PROXY_PASS = "p@ss-PROXY-never-reported";
+const proxyUrl = (port, userinfo = `agent:${encodeURIComponent(PROXY_PASS)}@`) =>
+  `http://${userinfo}127.0.0.1:${port}`;
+const leaks = (receipt) =>
+  [SECRET, PROXY_PASS, encodeURIComponent(PROXY_PASS), "agent:"].filter((s) =>
+    JSON.stringify(receipt).includes(s),
+  );
+
+test("measureTransport: authenticated CONNECT and gateway TLS tell provider 2xx, provider 401/403 and gateway denial apart", async (t) => {
+  const host = "api.example.invalid";
+  let answer = [200, "{}"];
+  const seen = [];
+  const tunnel = await tlsTunnel(t, host, (req, res) => {
+    seen.push(req.headers.authorization);
+    res.writeHead(answer[0], { "content-type": "application/json" }).end(answer[1]);
+  });
+  const e = { HTTPS_PROXY: proxyUrl(tunnel.port), NODE_EXTRA_CA_CERTS: tunnel.ca };
+  const headers = { authorization: `Bearer ${SECRET}` };
+  const outcomes = [];
+  for (const next of [
+    [200, "{}"],
+    [401, '{"type":"error","error":{"type":"authentication_error"}}'],
+    [403, ""],
+    [401, '{"error":"access_restricted","message":"credentials exist but no access"}'],
+    [403, '{"error":"app_not_connected"}'],
+    [500, "{}"],
+  ]) {
+    answer = next;
+    const r = await measureTransport(`https://${host}/v1/models?limit=1`, headers, e);
+    assert.deepEqual(leaks(r), []);
+    assert.deepEqual(
+      [r.route, r.connect_authenticated, r.connect_status, r.tls_gateway_ca, r.ca_source],
+      ["connect", true, 200, true, "NODE_EXTRA_CA_CERTS"],
+    );
+    assert.equal(r.target, `${host}/v1/models`);
+    assert.equal(typeof r.duration_ms, "number");
+    outcomes.push([r.http_status, r.outcome, r.reason]);
+  }
+  assert.deepEqual(outcomes, [
+    [200, "provider_accepted", undefined],
+    [401, "provider_rejected", undefined],
+    [403, "provider_rejected", undefined],
+    [401, "gateway_denied", "access_restricted"],
+    [403, "gateway_denied", "app_not_connected"],
+    [500, "inconclusive", "unexpected_status"],
+  ]);
+  assert.equal(seen.length, 6);
+  assert.ok(tunnel.connects.every((c) => c.auth === basic(`agent:${PROXY_PASS}`) && c.bytes > 0));
+});
+
+test("measureTransport: an anonymous CONNECT, a direct route and a NO_PROXY bypass send nothing", async (t) => {
+  const host = "api.example.invalid";
+  const seen = [];
+  const tunnel = await tlsTunnel(t, host, (_req, res) => {
+    seen.push(1);
+    res.writeHead(401).end();
+  });
+  const url = `https://${host}/v1/models`;
+  const headers = { authorization: `Bearer ${SECRET}` };
+  const anonymous = await measureTransport(url, headers, {
+    HTTPS_PROXY: proxyUrl(tunnel.port, ""),
+    NODE_EXTRA_CA_CERTS: tunnel.ca,
+  });
+  assert.deepEqual(
+    [anonymous.outcome, anonymous.reason, anonymous.connect_authenticated],
+    ["connect_unauthenticated", "no_proxy_userinfo", false],
+  );
+  const direct = await measureTransport(url, headers, { NODE_EXTRA_CA_CERTS: tunnel.ca });
+  assert.deepEqual([direct.outcome, direct.route], ["not_tunneled", "direct"]);
+  const bypass = await measureTransport(url, headers, {
+    HTTPS_PROXY: proxyUrl(tunnel.port),
+    NO_PROXY: "example.invalid",
+  });
+  assert.deepEqual([bypass.outcome, bypass.route], ["not_tunneled", "no_proxy_bypass"]);
+  assert.deepEqual([tunnel.connects, seen], [[], []]);
+});
+
+test("measureTransport: a refused CONNECT and TLS from another CA never send the request", async (t) => {
+  const host = "api.example.invalid";
+  const seen = [];
+  const tunnel = await tlsTunnel(t, host, (_req, res) => {
+    seen.push(1);
+    res.writeHead(200).end();
+  });
+  // A different CA stands in for "the tunnel was spliced to a host the gateway does not front".
+  const other = await tlsTunnel(t, "other.example.invalid", (_req, res) => res.end());
+  const url = `https://${host}/v1/models`;
+  const spliced = await measureTransport(
+    url,
+    {},
+    {
+      HTTPS_PROXY: proxyUrl(tunnel.port),
+      NODE_EXTRA_CA_CERTS: other.ca,
+    },
+  );
+  assert.deepEqual(
+    [spliced.outcome, spliced.tls_gateway_ca, spliced.http_status],
+    ["tls_not_gateway", false, null],
+  );
+  assert.match(spliced.reason, /^[A-Z_]+$/);
+  const refusing = await listen(
+    t,
+    (_req, res) => res.writeHead(405).end(),
+    (_req, socket) => socket.end("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"),
+  );
+  const refused = await measureTransport(
+    url,
+    {},
+    {
+      HTTPS_PROXY: proxyUrl(refusing),
+      NODE_EXTRA_CA_CERTS: tunnel.ca,
+    },
+  );
+  assert.deepEqual(
+    [refused.outcome, refused.reason, refused.connect_status],
+    ["connect_refused", "connect_407", 407],
+  );
+  assert.deepEqual([seen, leaks(spliced), leaks(refused)], [[], [], []]);
+});
+
+test("measureTransport: no gateway-only CA, a silent provider or a closed proxy is inconclusive", async (t) => {
+  const host = "api.example.invalid";
+  const tunnel = await tlsTunnel(t, host, () => {});
+  const url = `https://${host}/v1/models`;
+  const e = { HTTPS_PROXY: proxyUrl(tunnel.port) };
+  const bundle = path.join(path.dirname(tunnel.ca), "bundle.pem");
+  fs.writeFileSync(bundle, fs.readFileSync(tunnel.ca, "utf8").repeat(2));
+  const results = [
+    await measureTransport(url, {}, e),
+    await measureTransport(url, {}, { ...e, SSL_CERT_FILE: bundle }),
+    await measureTransport(url, {}, { ...e, SSL_CERT_FILE: tunnel.ca }, 300),
+  ];
+  const closed = await listen(t, () => {});
+  await new Promise((r) => http.get(`http://127.0.0.1:${closed}`).on("error", r).destroy());
+  const server = net.createServer();
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const deadPort = server.address().port;
+  await new Promise((r) => server.close(r));
+  results.push(
+    await measureTransport(url, {}, { HTTPS_PROXY: proxyUrl(deadPort), SSL_CERT_FILE: tunnel.ca }),
+  );
+  assert.deepEqual(
+    results.map((r) => [r.outcome, r.reason]),
+    [
+      ["inconclusive", "gateway_ca_unknown"],
+      ["inconclusive", "gateway_ca_unknown"],
+      ["inconclusive", "timeout"],
+      ["inconclusive", "ECONNREFUSED"],
+    ],
+  );
+});
+
+test("--transport-check: prints a secret-free receipt and exits per outcome", async (t) => {
+  const host = "llm.example.invalid";
+  let status = 401;
+  const tunnel = await tlsTunnel(t, host, (_req, res) => res.writeHead(status).end("{}"));
+  const s = sandbox(t);
+  s.fake("opencode", 'echo "1.0.0"');
+  const env = {
+    ...s.env,
+    ARGUS_ACCOUNT_SETTINGS: JSON.stringify({ base_url: `https://${host}/v1`, label: "custom" }),
+    [CUSTOM_KEY_ENV]: SECRET,
+    HTTPS_PROXY: proxyUrl(tunnel.port),
+    NODE_EXTRA_CA_CERTS: tunnel.ca,
+  };
+  const rejected = await run(["opencode", "--transport-check"], { env, input: "" });
+  assert.deepEqual(
+    [rejected.code, rejected.report.outcome, rejected.report.transport_check],
+    [79, "provider_rejected", 1],
+  );
+  assert.ok(!Number.isNaN(Date.parse(rejected.report.measured_at)));
+  status = 200;
+  const accepted = await transportCheck("opencode", env);
+  assert.deepEqual([accepted.code, accepted.report.outcome], [0, "provider_accepted"]);
+  const anonymous = await transportCheck("opencode", {
+    ...env,
+    HTTPS_PROXY: proxyUrl(tunnel.port, ""),
+  });
+  assert.deepEqual([anonymous.code, anonymous.report.outcome], [69, "connect_unauthenticated"]);
+  const unprobed = await transportCheck("agent", { ...s.env, CURSOR_API_KEY: SECRET });
+  assert.equal(unprobed.report.outcome, "inconclusive");
+  assert.deepEqual(
+    [rejected, accepted, anonymous, unprobed].flatMap((r) => leaks(r.report)),
+    [],
+  );
+  const usage = fs.readFileSync(DELEGATE, "utf8");
+  assert.match(usage, /argus-delegate EXECUTOR --transport-check/);
 });

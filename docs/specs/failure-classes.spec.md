@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-10-24
-updated: 2026-11-24
+updated: 2026-11-28
 ---
 
 # Failure classes
@@ -597,7 +597,9 @@ without reading any credential or making any request, by `argus-delegate --probe
 `proven` (a 401, 403 or 2xx was observed from the real gateway), `mocked-only` (the
 request and its classification are tested against mocks and local sockets only) and
 `unprobed` (no request is made, so passing says nothing about the credential).
-**No route is `proven`**: the real gateway has not been measured from a worker.
+**No route is `proven`**: no preflight session has been measured against the real
+gateway. One worker-side transport receipt exists (below); it is from a worker's own
+gateway lease, not from a preflight session, so it does not change a status.
 
 | Route | Status |
 | --- | --- |
@@ -608,6 +610,35 @@ A probe report carries `evidence`: `mocked-only` when the provider answered 2xx,
 (the classification is the same as before), and `unprobed` for every `unproven` answer
 (other status, network error, no safe endpoint), so it is never read as a pass.
 The fail-open default is unchanged.
+
+**Transport acceptance.** `argus-delegate EXECUTOR --transport-check [--result-file F]` is
+the operator-run check that the probe's request really travels through the gateway. It
+runs the same pre-run gates and sends the executor's one `providerRequest` (same host,
+path and header), then writes one receipt: `target` (host and path), `route`
+(`connect` or `direct`), `connect_authenticated`, `connect_status`, `tls_gateway_ca`,
+`ca_source`, `http_status`, `outcome`, `reason` and `duration_ms`. The receipt holds no
+header, credential, sentinel, proxy userinfo or body; a denial body is read only to look
+for the gateway's own error code (at most 4 KiB, never copied). Nothing is sent before
+the tunnel and its TLS are checked:
+
+| Outcome | Exit | Meaning |
+| --- | --- | --- |
+| `provider_accepted` | 0 | Authenticated CONNECT answered 200, the TLS certificate chains to the gateway-only CA, and the provider answered 2xx. |
+| `provider_rejected` | 79 | Same tunnel and TLS, and the provider answered 401 or 403 with no gateway error code: a genuine rejection of the injected credential. |
+| `connect_unauthenticated` | 69 | The proxy URL has no userinfo, so the CONNECT would be anonymous and the gateway would not inject. Nothing is sent. |
+| `not_tunneled` | 69 | No proxy, or the host is in `NO_PROXY`: the request would go direct with the placeholder. Nothing is sent. |
+| `connect_refused` | 69 | The proxy answered the CONNECT with a status other than 200 (`reason` names it). |
+| `tls_not_gateway` | 69 | The handshake, verified against the gateway CA alone, failed on the chain or the host name (`reason` is the verification code), so the TLS did not end at the gateway. The request is not sent. |
+| `gateway_denied` | 69 | A 401 or 403 that carries the gateway's own `access_restricted` or `app_not_connected` code: the agent has no grant for that host, not a provider rejection. |
+| `inconclusive` | 75 | No safe request, no gateway-only CA (`NODE_EXTRA_CA_CERTS`, or an `SSL_CERT_FILE` holding exactly one certificate), a status other than 2xx, 401 or 403, a timeout or a network error. |
+| `inconclusive` (`probe_gate`) | the gate's code | A pre-run gate failed (78 no credential, 127 no CLI); the receipt carries the gate's report and nothing is sent. |
+
+Measured receipt (2026-11-28, worker `eos`, its own gateway lease, not a preflight
+session): `claude --transport-check` gave `route: "connect"`, `connect_authenticated:
+true`, `connect_status: 200`, `tls_gateway_ca: true`, `http_status: 200`,
+`outcome: "provider_accepted"`, exit 0. The same worker's `codex --transport-check` gave
+`inconclusive` (`probe_gate`, no credential), exit 78. Every other outcome is shown
+only against local sockets (mocks).
 
 The probe keeps four states apart, and only the first three can block:
 
@@ -669,7 +700,8 @@ and whether the model's or the work's own output can forge it.
 ## Open items
 
 - Executor probe: every route is `mocked-only` or `unprobed` (3.3.1 evidence matrix); none is
-  `proven`. Real-gateway injection on the probed hosts and paths is not measured; `agent`, a
+  `proven`. `--transport-check` measures the transport, but no preflight session has been
+  measured with it yet: the one real receipt is a worker's own `claude` lease. `agent`, a
   ChatGPT-login `codex` and a Claude login file stay unprobed. OpenCode's explicit
   custom/OpenRouter executor is probed using its gateway contribution; native and
   local OpenCode and the other custom executor routes stay unprobed (3.3.1).
@@ -796,8 +828,14 @@ and whether the model's or the work's own output can forge it.
   the channel tests in `argus-accounts.test.ts` ("executor credential probe in the
   channel": a 78 or 127 block is `env_executor_auth` with the attempt, no session, no
   `/fail`; no delegated executor is never probed; a probe that throws proceeds and
-  reports nothing authenticated; a clean probe runs before the session). Not verified:
-  a real provider's answer, the gateway injecting on the probed host and path (a gateway
+  reports nothing authenticated; a clean probe runs before the session).
+  `--transport-check` in `argus-delegate.test.mjs` (MOCK, local sockets and a local CA:
+  accepted, rejected, gateway denial and an unexpected status through an authenticated
+  tunnel; an anonymous proxy, a direct route and `NO_PROXY` send nothing; a refused
+  CONNECT and a certificate from another CA send no request; no gateway CA, a two-certificate
+  bundle, a timeout and a refused connection are inconclusive; the CLI exits 79, 0 and 69
+  with a receipt that holds no secret). The one real receipt is listed in 3.3.1.
+  Not verified in a preflight session: a real provider's answer, the gateway injecting on the probed host and path (a gateway
   that does not would answer 401 and block), TLS through the real gateway CA, and a real
   image's delegate.
 - Not verified: real Docker sessions dying, a real NanoClaw host lost mid-claim,

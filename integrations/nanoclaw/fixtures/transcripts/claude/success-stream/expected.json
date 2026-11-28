@@ -7,5 +7,15 @@
   "rateLimitError": null,
   "rateLimitFailure": null,
   "authExpiredError": null,
-  "authExpiredFailure": null
+  "authExpiredFailure": null,
+  "sessionTail": {
+    "exitCode": null,
+    "oomKill": false,
+    "bytes": 11338,
+    "truncated": false,
+    "failure": {
+      "kind": "failed",
+      "reason": "the agent run failed (log: {\"type\": \"rate_limit_event\", \"rate_limit_info\": {\"status\": \"allowed\", \"resetsAt\": 1793986200, \"rateLimitType\": \"five_hour\", \"overageStatus\": \"rejected\", \"overageDisabledReason\": \"org_level_disabled\", \"isUsingOverage\": false, \"unifiedWindows\": {\"five_hour\": {\"utilization\": 0.05, \"resetsAt\": 179398620)"
+    }
+  }
 }

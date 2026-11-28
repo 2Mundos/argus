@@ -38,7 +38,8 @@ and auth-rejected (see above), and the custom and local bridge errors (OpenRoute
 
 ```
 transcripts/<engine>/<case>/
-  events.jsonl   required, except a case where the engine wrote nothing (failure-oom)
+  events.jsonl   JSON-line engines; required, except a case where the engine wrote nothing (failure-oom)
+  stdout.txt     text engines (copilot) instead of events.jsonl
   stderr.txt     only when the case depends on stderr
   expected.json  required
   source.md      required
@@ -47,13 +48,14 @@ transcripts/<engine>/<case>/
 | File | Holds |
 | --- | --- |
 | `events.jsonl` | The engine's raw output, one event or line per row. |
+| `stdout.txt` | A text engine's raw stdout (Copilot), verbatim apart from redaction and the size cap. |
 | `stderr.txt` | The engine's stderr, only when the case depends on it. |
 | `expected.json` | The values `transcripts-derive.ts` must derive from the recording, compared field by field, with no extra or missing keys. See [What is replayed](#what-is-replayed). |
-| `source.md` | One line naming the task or incident and the engine version. |
+| `source.md` | One line naming the task or incident and the engine CLI version (the recorder refuses a source without one). |
 
 ## Engines
 
-`<engine>` is one of `claude`, `codex`, `copilot`, `cursor`. Custom and local
+`<engine>` is one of `claude`, `codex`, `copilot`, `cursor`, `agy`. Custom and local
 run Claude Code, so their recordings go under `claude/`.
 
 ## What is replayed
@@ -68,19 +70,26 @@ the ones the deriver in `transcripts-derive.ts` actually produces.
 | `codex` | `turnFailed`, `codexUsageLimitFailure`, `usage` (from `turn.completed`) |
 | `cursor` | `result.is_error`, `result.subtype`, `usageRecordPresent`, `usage` (token counts, `cost_usd`, `model`, `turns`) |
 | `copilot` | `authRejected`, `usage`. Replayed from `stdout.txt` only if a case is recorded; none is. |
+| every engine | `sessionTail`: `exitCode`, `oomKill`, `bytes`, `truncated` and `failure` from the server's generic-failure path (`readSessionEvidence`, `sessionTail`, `classifyGenericFailureTail`) over the recording's stdout and stderr, under the engine's provider. |
+
+`transcripts.test.ts` also replays every case's tail under every provider as a
+negative control: each must stay a plain `failed`, with no quota, auth or OOM result
+(text such as `Killed` or `exit=137` is not an OOM; only `docker inspect` says so).
 
 Not replayed:
 
-- **Stall cause.** `transcripts-derive.ts` has no stall output, and no `expected.json`
-  has a stall key. `claude/failure-network` contains the `api_retry` events, but its
-  expected values are only an empty `result` and null failure fields; the retries and
-  the timeout are not asserted. `argus-stderr-tail.ts` is not replayed either.
+- **Stall cause.** A recording holds no lease observation, so no `expected.json` has a
+  stall key; the stall test replays each case as "no observation" (`unknown`).
+  `claude/failure-network` contains the `api_retry` events, but the retries and the
+  timeout are not asserted.
+- **Limit lines.** No recording holds a provider limit or expiry line, so no positive
+  limit case exists; `TAIL_NOT_RECORDED` in `transcripts.test.ts` lists them.
 - **Final output presence** and a `providerFailure` key: neither exists in the deriver
   or in any `expected.json`. The failure fields are named per provider, as above.
 - **Usage for Claude**: the Claude expected files have no `usage` key, and `codex`
   asserts `usage: null` only for the unauthenticated 401 case.
-- **`stderr.txt` contents**: the tests check only that it is at most 16 KiB and free of
-  home paths and email addresses. They do not parse it.
+- **`stderr.txt` contents** beyond the tail: the tests check that it is at most 16 KiB
+  and free of home paths and email addresses, and replay it through `sessionTail`.
 
 ## Recording
 
@@ -97,6 +106,8 @@ they must come from real engine output, not hand-written strings.
   like the events). `stderr.txt` is written only when that input is authentic and
   non-empty; a re-record without it removes a stale one. The three Claude failure cases carry the
   `.err` files of their disposable runs (`exit=<code>`, `Killed`); `failure-oom` has nothing else.
+- **Text engines:** for `copilot` the recorder writes `stdout.txt` and never parses a
+  line as JSON.
 - **expected.json** is drafted by `transcripts-derive.ts` (needs `bun`).
 - **Review:** a person checks the redaction and the expected values before
   committing.
