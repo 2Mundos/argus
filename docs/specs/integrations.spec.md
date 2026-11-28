@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-12
-updated: 2026-11-24
+updated: 2026-11-28
 ---
 
 # Integrations: MCP connections and Kubernetes clusters
@@ -489,6 +489,13 @@ the bind address literally. An invalid bind fails closed with
   server named `argus-integration-<name>` per grant, of type `http` (Streamable HTTP)
   or `sse` (legacy HTTP+SSE), whichever the probe found; the channel replaces only
   servers with that prefix. The prompt names the server and its tools, never the URL.
+- **Direct route.** The session reaches the grant URL directly, never through the
+  OneCLI gateway: when NanoClaw builds a session's environment, the host hook
+  (`argus-local-harness.ts`) adds the host of every `argus-integration-*` server in
+  the group's `mcp_servers` to `NO_PROXY` and `no_proxy`, keeping the entries
+  already there. Without this, Codex (codex-cli 0.162.1, measured) sends the
+  plain-HTTP grant request to `HTTP_PROXY`: the gateway sees the grant URL and the
+  call fails with `502`.
 - **Forwarding.** A grant forwards only to its integration's URL, or, for HTTP+SSE,
   to the same-origin endpoint the server announced (the broker rewrites the
   `endpoint` event to a path under the grant). The host is resolved once at grant
@@ -607,30 +614,30 @@ project's active integrations, none chosen by default, and sends the choice as
 
 ## Open items
 
-- Live Codex-harness proof of MCP delivery. NanoClaw's Codex provider (upstream
-  `providers` branch) writes the session's MCP servers into Codex's `config.toml`;
-  only `http` (Streamable HTTP) entries map, and Argus delivers only those under
-  `openai` (the broker refuses `sse` with `env_integration_unsupported` before any
-  grant, and a mixed selection installs nothing). Proven with mocks only: the
-  channel's grant and session-config path and the broker against a disposable
-  MCP server. Not proven: that a real Codex session consumes the entry and
-  completes an authenticated tool call; that needs an authorized real receipt.
-  Cursor and Copilot providers are executor-only (never harnesses) and non-Claude
-  executors are deliberately refused (the delegate carries no MCP configuration
-  and only a Claude executor receives `KUBECONFIG`); those are decided boundaries,
-  not open work.
-- Verify the socket-mode Kubernetes route on an installed socket host: a sibling
-  session on the dedicated network running kubectl through it against a fake API
-  with a private CA. No such receipt exists yet (it needs a container daemon). The
-  source is ready; that is not live activation.
+- A real Codex model turn calling an integration tool. The installed Codex provider
+  and codex-cli 0.162.1 consume the session's Streamable HTTP server and complete an
+  authenticated call through the broker (`make integrations-acceptance` with
+  `--codex-runner`), but the model is a local mock Responses provider. Only `http`
+  entries map under `openai` (the broker refuses `sse` with
+  `env_integration_unsupported` before any grant, and a mixed selection installs
+  nothing). Cursor and Copilot providers are executor-only (never harnesses) and
+  non-Claude executors are deliberately refused (the delegate carries no MCP
+  configuration and only a Claude executor receives `KUBECONFIG`); those are decided
+  boundaries, not open work. No Claude-engine session has been measured either; it
+  gets the same `NO_PROXY` entries.
+- Verify both routes on an installed socket host: a sibling session container on the
+  dedicated network running kubectl and an MCP call through them against the fake
+  services with a private CA. The acceptance run binds the MCP broker at a dedicated
+  host address as socket mode does, but calls it from the host, not from a sibling
+  container; that needs a container daemon.
 - Verify the route live on a worker against a real cluster, after the operator
   enables it there.
 - Verify the MCP broker live on a worker, after the operator enables it: that the
-  session's MCP client reaches the grant URL directly rather than through the OneCLI
-  gateway (`HTTP_PROXY`/`NO_PROXY`; through the gateway it would see the grant URL,
-  not the token) and that NanoClaw applies `mcp_servers` to a session spawned after
-  preflight. Delegated runs are out of scope for that check: they inherit no MCP
-  servers by construction (3.6 engine matrix).
+  real OneCLI gateway's log holds no grant URL or credential, and that NanoClaw
+  applies `mcp_servers` to a session spawned after preflight. The direct route is
+  measured only against a recording stand-in for the gateway. Delegated runs are out
+  of scope for that check: they inherit no MCP servers by construction (3.6 engine
+  matrix).
 - Verify authentication and tool scope live against the MCP server an operator
   first connects (for example `https://agent-gateway.radar2m.com/mcp`): neither has
   been tested, and Argus claims no particular upstream scope for it (in particular
@@ -746,5 +753,32 @@ fallback, and a listener bound only at that address with it in `proxy-url`) and
 - Socket topology: `test_settings.py` (the `ARGUS_NANOCLAW_INTEGRATION_ROUTE_BIND`
   rules) and `test_templates.py` (injected into socket pools only, refused in
   advanced env and in pool edits that move or misplace it).
-- No real MCP server, MCP client, Kubernetes cluster, credential or model run is
-  exercised by these checks.
+- MCP end to end: `uv run pytest apps/api/tests/test_integration_mcp_e2e.py` runs
+  the API, the channel and its broker (bound at a dedicated host address, grant URLs
+  naming it) against a fake Streamable HTTP MCP server over TLS with a private CA and
+  a fake token, with every proxy variable pointing at a recording stand-in for the
+  gateway. Under `anthropic` and `openai`: without the broker in `NO_PROXY` the call
+  reaches the gateway, which sees the grant URL (the negative control); with the
+  `NO_PROXY` the session hook produces it goes direct (installed, the built OneCLI
+  hook runs over NanoClaw's own container config; from source, its helper), `tools/list` shows only the
+  allowlisted tool, the allowed call carries the bearer upstream, a tool outside the
+  allowlist and a resources method get `-32003` and never reach the server, a guessed
+  grant is `404`, and expiry, a stale attempt and revocation refuse and remove the
+  session server. With `ARGUS_ACCEPTANCE_CODEX_RUNNER` (and bun), the installed Codex
+  provider drives codex-cli through the same session (`tests/e2e/installed-codex-mcp-e2e.ts`).
+  No token or grant URL appears in the session file, receipt or output, and the
+  gateway sees no request naming the broker.
+- Installed-worker acceptance: `make integrations-acceptance ARGS="--nanoclaw DIR
+  [--codex-runner DIR/container/agent-runner] [--out F]"` runs both end-to-end
+  modules with the channel, route and broker loaded from an installed NanoClaw's
+  built `dist/` (proof `installed-client`; without `--nanoclaw`, `source-only`) and
+  writes a receipt: status (`blocked`, exit 3, when a core test was skipped), both
+  checkouts' head and dirty state, `ARGUS_IMAGE_DIGEST`, module hashes (the
+  channel, route, broker and session hook), tool
+  versions, per-test outcomes (failure text with grant paths and proxy credentials
+  redacted), the Codex receipt and the live checks still pending.
+  Measured 2026-11-28: 17 passed in installed mode with codex-cli 0.162.1 on a
+  NanoClaw checkout with this change built.
+- No real MCP server, Kubernetes cluster, credential, gateway, sibling session
+  container or model run is exercised by these checks; the one real MCP client is
+  codex-cli in the opt-in Codex mode.

@@ -1,6 +1,9 @@
-"""Dummy local Responses provider for codex-hook-trust-e2e.ts: replays shell commands, no network.
+"""Dummy local Responses provider for the Codex e2e scripts: replays tool calls, no network.
 
 usage: mock_responses_provider.py '<json list of commands>' <n_commands> <tool name> [port]
+
+A tool named `mcp__<server>__<tool>` is an MCP tool call: each "command" is its JSON
+arguments object (installed-codex-mcp-e2e.ts).
 
 Port 0 binds a free loopback port; the bound port is printed as "ready <port>" once listening.
 """
@@ -43,18 +46,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "content": [{"type": "output_text", "text": "done"}],
             }
         else:
-            arg = (
-                {"cmd": COMMANDS[done]}
-                if TOOL == "exec_command"
-                else {"command": COMMANDS[done]}
-            )
+            namespace, name = TOOL, TOOL
+            if TOOL.startswith("mcp__"):
+                namespace, _, name = TOOL.rpartition("__")
+                arg = COMMANDS[done]
+            elif TOOL == "exec_command":
+                arg = {"cmd": COMMANDS[done]}
+            else:
+                arg = {"command": COMMANDS[done]}
             item = {
                 "type": "function_call",
                 "id": f"fc{done}",
                 "call_id": f"call{done}",
-                "name": TOOL,
+                "name": name,
                 "arguments": json.dumps(arg),
             }
+            if namespace != name:
+                item["namespace"] = namespace
         emit(
             "response.output_item.done",
             {"type": "response.output_item.done", "item": item},

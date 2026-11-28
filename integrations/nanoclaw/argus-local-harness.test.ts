@@ -24,11 +24,15 @@ import {
 // The OneCLI hook looks the agent group up in NanoClaw's database; here one group
 // is known and every other id is not. Whether a custom bridge runs in this process
 // is the test's to say.
-const live = vi.hoisted(() => ({ bridges: new Set<string>() }));
+const live = vi.hoisted(() => ({ bridges: new Set<string>(), mcpServers: "" }));
 vi.mock("../db/agent-groups.js", async (original) => ({
   ...(await original<typeof import("../db/agent-groups.js")>()),
   getAgentGroup: async (id: string) =>
     id === "ag-local" ? { id, folder: "argus-local-group", name: "local" } : undefined,
+}));
+vi.mock("../db/container-configs.js", () => ({
+  getContainerConfig: async (id: string) =>
+    id === "ag-local" && live.mcpServers ? { mcp_servers: live.mcpServers } : undefined,
 }));
 vi.mock("./argus-custom-bridge.js", async (original) => ({
   ...(await original<typeof import("./argus-custom-bridge.js")>()),
@@ -204,6 +208,7 @@ describe("withLocalHarnessRuntimeForGroup (the OneCLI ensureSession hook)", () =
   afterEach(() => {
     for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
     live.bridges.clear();
+    live.mcpServers = "";
   });
   const cloud = () =>
     withClaudeDelegateRuntime({
@@ -273,6 +278,47 @@ describe("withLocalHarnessRuntimeForGroup (the OneCLI ensureSession hook)", () =
     expect(out.env?.ANTHROPIC_AUTH_TOKEN).toBe(LOCAL_HARNESS_AUTH_TOKEN);
     expect(out.env?.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
     expect(out.env?.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+  });
+
+  it("sends the session's MCP broker hosts direct, never through the gateway", async () => {
+    live.mcpServers = JSON.stringify({
+      "argus-integration-docs": { type: "http", url: "http://172.18.0.1:39001/mcp/g1" },
+      "argus-integration-wiki": { type: "http", url: "http://host.docker.internal:39001/mcp/g2" },
+      "other-mcp": { type: "http", url: "https://mcp.example.com/mcp" },
+    });
+    const config = cloud();
+    config.env = { ...config.env, NO_PROXY: "corp.internal" };
+    const out = await withLocalHarnessRuntimeForGroup(config, dataDir(), "ag-local");
+    expect(out.env?.NO_PROXY?.split(",")).toEqual([
+      "corp.internal",
+      "172.18.0.1",
+      "host.docker.internal",
+    ]);
+    expect(out.env?.no_proxy).toBe(out.env?.NO_PROXY);
+    expect(out.env?.CLAUDE_CODE_OAUTH_TOKEN).toBe("onecli-managed-sentinel");
+  });
+
+  it("keeps a local harness's NO_PROXY and adds the MCP broker host to it", async () => {
+    const dir = dataDir();
+    const harness = localHarnessFromCredential({ base_url: "http://host.docker.internal:8080" })!;
+    await writeLocalHarnessFile(dir, "argus-local-group", harness);
+    live.mcpServers = JSON.stringify({
+      "argus-integration-docs": { type: "http", url: "http://172.18.0.1:39001/mcp/g1" },
+    });
+    const out = await withLocalHarnessRuntimeForGroup(cloud(), dir, "ag-local");
+    expect(out.env?.NO_PROXY?.split(",")).toEqual(
+      expect.arrayContaining(["host.docker.internal", "127.0.0.1", "172.18.0.1"]),
+    );
+    expect(out.env?.no_proxy).toBe(out.env?.NO_PROXY);
+  });
+
+  it("leaves NO_PROXY alone without an integration MCP server", async () => {
+    live.mcpServers = JSON.stringify({
+      "other-mcp": { type: "http", url: "https://mcp.example.com/mcp" },
+    });
+    const out = await withLocalHarnessRuntimeForGroup(cloud(), dataDir(), "ag-local");
+    expect(out.env?.NO_PROXY).toBeUndefined();
+    expect(out.env?.no_proxy).toBeUndefined();
   });
 
   it("returns the config unchanged for a group it does not know", async () => {
