@@ -52,11 +52,12 @@ def test_failure_text_never_carries_a_grant_or_proxy_credential(tmp_path: Path) 
     junit = tmp_path / "j.xml"
     junit.write_text(
         '<testsuites><testsuite><testcase classname="m" name="a">'
-        "<failure message=\"b'CONNECT http://10.0.0.5:9/mcp/AbC-12_x via http://x:tok@127.0.0.1:1'\"/>"
+        "<failure message=\"b'CONNECT http://10.0.0.5:9/mcp/AbC-12_x via http://x:tok@127.0.0.1:1"
+        "\\r\\nProxy-Authorization: Basic eDp0b2s=\\r\\n'\"/>"
         "</testcase></testsuite></testsuites>"
     )
     [case] = results(junit)
-    assert (
-        case["detail"]
-        == "b'CONNECT http://10.0.0.5:9/mcp/<redacted> via http://<redacted>@127.0.0.1:1'"
+    assert case["detail"] == (
+        "b'CONNECT http://10.0.0.5:9/mcp/<redacted> via http://<redacted>@127.0.0.1:1"
+        "\\r\\nProxy-Authorization: <redacted>\\r\\n'"
     )

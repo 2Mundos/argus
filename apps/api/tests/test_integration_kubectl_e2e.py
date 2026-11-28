@@ -661,7 +661,7 @@ class ChannelHost:
         assert proc.returncode == 0, out
         env = json.loads(out.decode().strip().splitlines()[-1].removeprefix("env "))
         assert env["NO_PROXY"] == env["no_proxy"]
-        return env["NO_PROXY"].split(",")[len(_HOOK_BASE) :]
+        return [h for h in env["NO_PROXY"].split(",") if h not in _HOOK_BASE]
 
 
 async def kubectl(

@@ -163,6 +163,10 @@ try {
   };
   const s = codex.spawnCodexAppServer();
   app = s;
+  // The turn ends, or the app server does: no timer. Listen from the spawn on.
+  const exited = new Promise<string>((r) =>
+    s.process.once("exit", (code: number | null) => r(`app server exited ${code}`)),
+  );
   let turnDone: (status: string) => void = () => {};
   const turnCompleted = new Promise<string>((r) => (turnDone = r));
   s.notificationHandlers.push((n: { method: string; params?: any }) => {
@@ -185,13 +189,7 @@ try {
   await codex.initializeCodexAppServer(s);
   const threadId = await codex.startOrResumeCodexThread(s, undefined, { cwd: ws, model: "mock" });
   await codex.startCodexTurn(s, { threadId, inputText: "go", cwd: ws });
-  // The turn ends, or the app server does: no timer.
-  receipt.turnStatus = await Promise.race([
-    turnCompleted,
-    new Promise<string>((r) =>
-      s.process.once("exit", (code: number | null) => r(`app server exited ${code}`)),
-    ),
-  ]);
+  receipt.turnStatus = await Promise.race([turnCompleted, exited]);
   const ok = receipt.toolCalls.find(
     (c) => c.server === server && c.tool === tool && c.status === "completed" && !c.error,
   );

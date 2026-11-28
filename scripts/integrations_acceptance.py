@@ -45,6 +45,10 @@ MODULES = {
 SECRETS = [
     (re.compile(r"/mcp/[A-Za-z0-9_-]+"), "/mcp/<redacted>"),
     (re.compile(r"//[^/@\s]+@"), "//<redacted>@"),
+    (
+        re.compile(r"(?i)(proxy-authorization|authorization): *\S+ +[^\s\\'\"]+"),
+        r"\1: <redacted>",
+    ),
 ]
 CODEX_TEST = "test_installed_codex_consumes_the_session_through_the_broker"
 PROXY_VARS = [
