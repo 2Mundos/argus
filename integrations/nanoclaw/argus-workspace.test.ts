@@ -18,6 +18,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  checkpointRef,
+  checkpointTaskWorkspace,
+  parseCheckpointRef,
+  type RestoreProof,
+  restoreTaskWorkspace,
+} from "./argus-checkpoint.js";
+import {
   branchWipClaim,
   checkWorkspaceClean,
   defaultGit,
@@ -25,6 +32,7 @@ import {
   maxWorkspacesFromEnv,
   type PriorWorkspace,
   prepareTaskWorkspace,
+  priorSavedReconciledByRestoreProof,
   probeTaskBranch,
   reviewHeadPublished,
   TASK_WORKSPACES_DIR,
@@ -876,6 +884,154 @@ describe("fencePriorWorkspaces: an empty workspace on another instance needs pro
         hasLocalWork: true,
       })?.reason,
     ).toBe("env_workspace_prior_unavailable");
+  });
+});
+
+describe("fencePriorWorkspaces: restore proof reconciles one foreign saved row", () => {
+  const NODE = "node-restore-proof";
+  const savedRow = (attempt: number): PriorWorkspace => ({
+    attempt,
+    owner_agent_id: "agent-a",
+    owner_node_id: NODE,
+    owner_status: "ended",
+    checkpoint_state: "saved",
+  });
+  const expected = {
+    id: "20260101120000-abcdef012345",
+    sha256: "a".repeat(64),
+  };
+  const fenceCtx = (
+    taskId: string,
+    proof?: RestoreProof,
+    over?: { expectedCheckpoint?: { id: string; sha256: string } | null },
+  ) => ({
+    attempt: 2,
+    selfAgentId: "agent-b",
+    prior: [savedRow(1)],
+    restoreProof: proof,
+    taskId,
+    repositoryUrl: REPO,
+    selfNodeId: NODE,
+    expectedCheckpoint: expected,
+    ...over,
+  });
+
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  it("still refuses a foreign saved row with hasLocalWork but no restore proof", () => {
+    expect(
+      fencePriorWorkspaces({
+        ...fenceCtx("00000000-0000-4000-8000-000000000001"),
+        hasLocalWork: true,
+      })?.reason,
+    ).toBe("env_workspace_prior_unavailable");
+  });
+
+  it.each([
+    ["wrong attempt", (p: RestoreProof) => ({ ...p, manifestAttempt: 9 })],
+    ["wrong task", (p: RestoreProof) => ({ ...p, taskId: randomUUID() })],
+    ["wrong node", (p: RestoreProof) => ({ ...p, nodeId: "other-node" })],
+    [
+      "wrong repository",
+      (p: RestoreProof) => ({ ...p, repositoryUrl: "https://git.example.test/x/y.git" }),
+    ],
+    ["wrong digest", (p: RestoreProof) => ({ ...p, manifestSha256: "f".repeat(64) })],
+    [
+      "wrong checkpoint id",
+      (p: RestoreProof) => ({ ...p, checkpointId: "19990101120000-000000000000" }),
+    ],
+  ] as const)("fail-closed on %s", (_l, tweak) => {
+    const taskId = randomUUID();
+    const base: RestoreProof = {
+      taskId,
+      repositoryUrl: REPO,
+      nodeId: NODE,
+      checkpointId: expected.id,
+      manifestSha256: expected.sha256,
+      manifestAttempt: 1,
+      verified: "restored",
+    };
+    const bad = tweak(base);
+    const ctx = {
+      taskId,
+      repositoryUrl: REPO,
+      selfNodeId: NODE,
+      expectedCheckpoint: expected,
+    };
+    expect(priorSavedReconciledByRestoreProof(savedRow(1), bad, ctx)).toBe(false);
+    expect(fencePriorWorkspaces({ ...fenceCtx(taskId, bad) })?.reason).toMatch(
+      /env_workspace_prior_(unavailable|unverified)/,
+    );
+  });
+
+  it("reconciles after save and restore across two group directories", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "argus-fence-restore-"));
+    dirs.push(root);
+    const taskId = randomUUID();
+    const store = path.join(root, "store");
+    const groupA = path.join(root, "a");
+    const groupB = path.join(root, "b");
+    mkdirSync(store, { mode: 0o700 });
+    mkdirSync(groupA);
+    mkdirSync(groupB);
+    const prep = await prepareTaskWorkspace({ groupDir: groupA, taskId, repositoryUrl: REPO });
+    expect(prep.ok).toBe(true);
+    if (!prep.ok) return;
+    writeFileSync(path.join(prep.path, "wip.txt"), "draft\n");
+    const c = await checkpointTaskWorkspace({
+      groupDir: groupA,
+      storeRoot: store,
+      taskId,
+      attempt: 1,
+      repositoryUrl: REPO,
+      nodeId: NODE,
+    });
+    expect(c).toMatchObject({ ok: true, empty: false });
+    if (!c.ok || c.empty) return;
+    const expected = parseCheckpointRef(checkpointRef(c.id, c.manifestSha256));
+    const restored = await restoreTaskWorkspace({
+      groupDir: groupB,
+      storeRoot: store,
+      taskId,
+      repositoryUrl: REPO,
+      attempt: 2,
+      nodeId: NODE,
+      expected,
+    });
+    expect(restored).toMatchObject({ ok: true, restored: true });
+    if (!restored.ok || !("proof" in restored)) throw new Error("no restore proof");
+    expect(
+      fencePriorWorkspaces({
+        ...fenceCtx(taskId, restored.proof),
+        prior: [savedRow(1), savedRow(2)],
+      })?.reason,
+    ).toBe("env_workspace_prior_unavailable");
+    expect(
+      fencePriorWorkspaces({
+        ...fenceCtx(taskId, restored.proof),
+        expectedCheckpoint: expected,
+      }),
+    ).toBeNull();
+    const again = await restoreTaskWorkspace({
+      groupDir: groupB,
+      storeRoot: store,
+      taskId,
+      repositoryUrl: REPO,
+      attempt: 3,
+      nodeId: NODE,
+      expected,
+    });
+    expect(again).toMatchObject({ ok: true, reason: "already_present" });
+    if (!again.ok || !("proof" in again)) throw new Error("no already_present proof");
+    expect(
+      fencePriorWorkspaces({
+        ...fenceCtx(taskId, again.proof),
+        expectedCheckpoint: expected,
+      }),
+    ).toBeNull();
   });
 });
 

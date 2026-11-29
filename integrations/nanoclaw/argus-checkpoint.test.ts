@@ -589,7 +589,10 @@ describe("a checkpoint that cannot be trusted blocks the resume and never discar
     if (!p.ok) throw new Error(p.error);
     expect(await restore(w)).toMatchObject({ ok: true, restored: true });
     const snap = snapshot(p.path, false);
-    expect(await restore(w)).toEqual({ ok: true, restored: false, reason: "already_present" });
+    const noop = await restore(w);
+    expect(noop).toMatchObject({ ok: true, restored: false, reason: "already_present" });
+    if (noop.ok && noop.restored === false && noop.reason === "already_present")
+      expect(noop.proof.manifestSha256).toHaveLength(64);
     expect(snapshot(p.path, false)).toEqual(snap);
     expect(readdirSync(path.dirname(p.path)).filter((n) => n.startsWith("."))).toEqual([]);
   });

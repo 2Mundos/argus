@@ -105,10 +105,45 @@ export type CheckpointResult =
   | { ok: true; empty: false; id: string; manifestSha256: string; ref: string; bytes: number }
   | CheckpointFailure;
 
+/** Evidence that restore verified the workspace equals one checkpoint (manifest + content). */
+export type RestoreProof = {
+  taskId: string;
+  repositoryUrl: string;
+  nodeId: string;
+  checkpointId: string;
+  manifestSha256: string;
+  manifestAttempt: number;
+  verified: "restored" | "already_present";
+};
+
 export type RestoreResult =
-  | { ok: true; restored: false; reason: "none" | "already_present" }
-  | { ok: true; restored: true; id: string; manifestSha256: string; head: string | null }
+  | { ok: true; restored: false; reason: "none" }
+  | { ok: true; restored: false; reason: "already_present"; proof: RestoreProof }
+  | {
+      ok: true;
+      restored: true;
+      id: string;
+      manifestSha256: string;
+      head: string | null;
+      proof: RestoreProof;
+    }
   | CheckpointFailure;
+
+function restoreProof(
+  m: CheckpointManifest,
+  manifestSha256: string,
+  verified: RestoreProof["verified"],
+): RestoreProof {
+  return {
+    taskId: m.task_id,
+    repositoryUrl: m.repository_url,
+    nodeId: m.node_id,
+    checkpointId: m.checkpoint_id,
+    manifestSha256,
+    manifestAttempt: m.attempt,
+    verified,
+  };
+}
 
 const fail = (reason: CheckpointFailureReason, error: string): CheckpointFailure => ({
   ok: false,
@@ -861,7 +896,12 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
         matchesManifest(here, m, await localHeadsMatch(ctx as WorkspaceCtx, git, m)) &&
         (await contentMatches(ctx as WorkspaceCtx, m, realRoot))
       )
-        return { ok: true, restored: false, reason: "already_present" };
+        return {
+          ok: true,
+          restored: false,
+          reason: "already_present",
+          proof: restoreProof(m, manifestSha256, "already_present"),
+        };
       if (
         here.head ||
         here.localCommits ||
@@ -905,7 +945,14 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
       await rename(tmp, ws);
     }
     tmp = null;
-    return { ok: true, restored: true, id, manifestSha256, head: m.head };
+    return {
+      ok: true,
+      restored: true,
+      id,
+      manifestSha256,
+      head: m.head,
+      proof: restoreProof(m, manifestSha256, "restored"),
+    };
   } catch (err) {
     return toFailure(err, "env_checkpoint_invalid");
   } finally {

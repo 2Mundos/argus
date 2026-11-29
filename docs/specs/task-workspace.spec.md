@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-10-27
-updated: 2026-11-24
+updated: 2026-11-29
 ---
 
 # Task workspace: a stable per-task git workspace, checked before the model
@@ -245,8 +245,13 @@ attempt, with the attempt, owner, node, status and checkpoint step named:
 
 Recovery is only through supported inputs: a verified checkpoint in this node's store
 (restored before the fence, byte-checked by its manifest), or the work published from the
-other instance. Nothing is copied, reset or deleted, and the fence never writes, so
-concurrent attempts and stale leases cannot overwrite anything.
+other instance. A successful `restoreTaskWorkspace` (`restored` or `already_present`)
+carries a `RestoreProof` (task, repository, node, checkpoint id, manifest digest,
+manifest attempt) into `fencePriorWorkspaces`; it reconciles exactly one foreign
+`saved` row whose attempt matches that proof. `hasLocalWork` alone does not reconcile a
+foreign `saved` row; a mismatched task, repository, node, attempt, id or digest stays
+`env_workspace_prior_unavailable`. Nothing is copied, reset or deleted, and the fence
+never writes, so concurrent attempts and stale leases cannot overwrite anything.
 
 A `code_review` attempt reviews a PR head the forge already holds, so that commit is
 published even after a squash merge deletes the branch. When the task input names `pr` and a
