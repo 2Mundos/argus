@@ -60,6 +60,9 @@ class Publication:
 
     ref: "delivery.PrRef"
     snap: "delivery.ForgeSnapshot"
+    head_in_merge: bool | None = None
+    """The forge's answer to "is the PR head contained in the merge commit"; None when
+    it could not say."""
 
 
 class CheckpointAttestation(BaseModel):
@@ -345,7 +348,12 @@ async def observe_publication(
                 code="publication_unproven",
             )
         snap = await checker.snapshot(conn, ref)
-    return Publication(ref, snap)
+        contained = None
+        if snap.pr_state is PrState.MERGED and snap.head_sha and snap.merge_sha:
+            contained = await checker.head_in_merge(
+                conn, ref, snap.head_sha, snap.merge_sha
+            )
+    return Publication(ref, snap, contained)
 
 
 def _verify_resolution(
@@ -353,11 +361,14 @@ def _verify_resolution(
     body: CheckpointAttestation,
     publication: Publication | None,
     previous_detail: str | None,
+    owner_node_id: str | None,
 ) -> Publication:
     """Every refusal of a resolution, in order. The forge snapshot is Argus's own read
     of the task's PR; the node record is the byte-level evidence of the node that holds
     the checkpoint. Neither the reason nor a flag is evidence, and a caller's commit is
-    accepted only when it equals the merge commit the forge reported."""
+    accepted only when it equals the merge commit the forge reported. The record is
+    bound to facts Argus holds: the saved reference, the node its owner reported, and
+    the forge's own proof that the PR head is contained in the merge commit."""
     record = body.resolution
     if (
         body.resolved_checkpoint is None
@@ -384,6 +395,12 @@ def _verify_resolution(
         raise ConflictError(
             "the resolution record is for another checkpoint, commit or task",
             code="resolution_record_mismatch",
+        )
+    if owner_node_id is None or record.node_id != owner_node_id:
+        raise ConflictError(
+            "the resolution record names a node other than the one the checkpoint's"
+            " owner reported",
+            code="checkpoint_node_mismatch",
         )
     if record.digest() != body.resolution_digest:
         raise ConflictError(
@@ -415,11 +432,15 @@ def _verify_resolution(
             code="publication_mismatch",
         )
     if not snap.head_sha:
-        # The forge read keeps no ancestry, only the head and merge commits; without the
-        # head Argus cannot tie the merge to the PR's work.
         raise ConflictError(
             "the forge did not report the pull request's head commit",
             code="head_not_recorded",
+        )
+    if publication.head_in_merge is not True:
+        raise ConflictError(
+            "the forge did not confirm that the pull request's head commit is contained"
+            f" in {snap.merge_sha}",
+            code="head_not_in_publication",
         )
     return publication
 
@@ -444,7 +465,8 @@ async def attest_nothing_to_save(
     if body.owner_agent_id is not None:
         query = (
             "SELECT t.*, a.state AS owner_state,"
-            " a.last_heartbeat_at AS owner_last_heartbeat_at"
+            " a.last_heartbeat_at AS owner_last_heartbeat_at,"
+            " a.runtime AS owner_runtime"
             " FROM task_attempts t LEFT JOIN agents a ON a.id = t.agent_id"
             " WHERE t.task_id = ? AND t.attempt = ? AND t.agent_id = ?"
             " ORDER BY t.id DESC LIMIT 1"
@@ -453,7 +475,8 @@ async def attest_nothing_to_save(
     else:
         query = (
             "SELECT t.*, a.state AS owner_state,"
-            " a.last_heartbeat_at AS owner_last_heartbeat_at"
+            " a.last_heartbeat_at AS owner_last_heartbeat_at,"
+            " a.runtime AS owner_runtime"
             " FROM task_attempts t LEFT JOIN agents a ON a.id = t.agent_id"
             " WHERE t.task_id = ? AND t.attempt = ?"
             " ORDER BY t.id DESC LIMIT 1"
@@ -506,7 +529,13 @@ async def attest_nothing_to_save(
                 f"the pull request of task {task_id} changed during the read",
                 code="publication_unproven",
             )
-        proven = _verify_resolution(task_id, body, publication, previous_detail)
+        proven = _verify_resolution(
+            task_id,
+            body,
+            publication,
+            previous_detail,
+            _owner_node_id(row["owner_runtime"]),
+        )
         evidence = {
             "resolved_checkpoint": body.resolved_checkpoint,
             "published_sha": body.published_sha,
@@ -515,6 +544,7 @@ async def attest_nothing_to_save(
             "pr_url": proven.ref.url,
             "forge_head_sha": proven.snap.head_sha,
             "forge_merge_sha": proven.snap.merge_sha,
+            "owner_node_id": _owner_node_id(row["owner_runtime"]),
             "forge_merged_at": proven.snap.merged_at.isoformat()
             if proven.snap.merged_at
             else None,

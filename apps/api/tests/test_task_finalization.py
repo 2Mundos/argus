@@ -540,17 +540,30 @@ def saved_task(client: TestClient, *, pr: bool = True) -> str:
     assert fail.status_code == 200
     assert report(client, first, task, 1, "running").status_code == 204
     assert report(client, first, task, 1, "saved", RESOLVED_REF).status_code == 204
+    beat = client.post(
+        "/api/agents/me/heartbeat",
+        json={"runtime": {"node_id": "node-1"}},
+        headers=first,
+    )
+    assert beat.status_code == 200, beat.text
     assert client.post("/api/agents/me/leave", headers=first).status_code == 200
     return task["id"]
 
 
-def observe(client: TestClient, snap: ForgeSnapshot) -> None:
-    """What the forge reports for the task's PR."""
+def observe(
+    client: TestClient, snap: ForgeSnapshot, contained: bool | None = True
+) -> None:
+    """What the forge reports for the task's PR, and whether its head is in the merge."""
 
     async def snapshot(conn, ref):
         return snap
 
-    client.app.state.pr_checker.snapshot = snapshot  # ty: ignore[unresolved-attribute]
+    async def head_in_merge(conn, ref, head, merge):
+        return contained
+
+    checker = client.app.state.pr_checker
+    checker.snapshot = snapshot  # ty: ignore[unresolved-attribute]
+    checker.head_in_merge = head_in_merge  # ty: ignore[unresolved-attribute]
 
 
 def merged(**extra: object) -> ForgeSnapshot:
@@ -704,6 +717,91 @@ def test_saved_checkpoint_is_resolved_only_by_forge_and_node_evidence(
         == "checkpoint_not_saved"
     )
     assert state_of(client, task) == "nothing_to_save"
+
+
+@pytest.mark.parametrize(
+    ("contained", "want"),
+    [(False, "head_not_in_publication"), (None, "head_not_in_publication")],
+)
+def test_resolution_needs_the_forge_to_confirm_the_head_is_in_the_merge(
+    client: TestClient, contained: bool | None, want: str
+) -> None:
+    task_id = saved_task(client)
+    observe(client, merged(), contained)
+    assert refusal(resolve(client, task_id, **full(task_id))) == want
+    assert state_of(client, {"id": task_id}) == "saved"
+    observe(client, merged(), True)
+    assert resolve(client, task_id, **full(task_id)).status_code == 200
+
+
+def test_resolution_record_must_name_the_node_that_saved_the_checkpoint(
+    client: TestClient,
+) -> None:
+    task_id = saved_task(client)
+    observe(client, merged())
+    # A record with its own consistent digest still names a node the owner never reported.
+    assert (
+        refusal(resolve(client, task_id, **full(task_id, node_id="node-2")))
+        == "checkpoint_node_mismatch"
+    )
+    assert state_of(client, {"id": task_id}) == "saved"
+
+
+def test_a_caller_flag_or_digest_alone_never_resolves(client: TestClient) -> None:
+    task_id = saved_task(client)
+    observe(client, merged())
+    good = full(task_id)
+    for body in (
+        {"override_failed": True},
+        {"resolution_digest": good["resolution_digest"]},
+        {"resolved_checkpoint": RESOLVED_REF, "published_sha": MERGE},
+        {"published_sha": MERGE, "resolution_digest": good["resolution_digest"]},
+    ):
+        assert refusal(resolve(client, task_id, **body)) in (
+            "checkpoint_already_recorded",
+            "resolution_incomplete",
+        )
+    assert state_of(client, {"id": task_id}) == "saved"
+
+
+@pytest.mark.parametrize(
+    ("body", "want"),
+    [
+        ({"status": "behind"}, True),
+        ({"status": "identical"}, True),
+        ({"status": "ahead"}, False),
+        ({"status": "diverged"}, False),
+        ({"total_commits": 0, "commits": []}, True),
+        ({"total_commits": 2}, False),
+        ({"status": "weird"}, None),
+        ({}, None),
+    ],
+)
+async def test_checker_reads_head_containment_from_the_forge_compare(
+    body: dict, want: bool | None
+) -> None:
+    import httpx2 as httpx
+    from argus_api.tasks.delivery import PrChecker, PrRef
+
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, json=body)
+
+    class Secrets:
+        def get(self, name):
+            return {"token": "dummy-token", "version": 1}
+
+    checker = PrChecker(Secrets(), httpx.MockTransport(handler))  # ty: ignore[invalid-argument-type]
+
+    async def login(conn, ref):
+        return ("bot", "dummy-token")
+
+    checker.login = login  # ty: ignore[invalid-assignment]
+    ref = PrRef(HOST, OWNER, REPO, 12)
+    assert await checker.head_in_merge(None, ref, HEAD, MERGE) is want  # ty: ignore[invalid-argument-type]
+    assert paths[0].endswith(f"/compare/{MERGE}...{HEAD}")
 
 
 @pytest.mark.parametrize(

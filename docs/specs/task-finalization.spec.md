@@ -153,14 +153,21 @@ instance has since been replaced):
   task's PR from the forge itself, outside the write, and replaces a `saved` state only
   when all hold: the attempt's state is `saved` and its recorded reference equals
   `resolved_checkpoint`; the record names that checkpoint, `published_sha`, this task and
-  the PR's repository, and its digest matches; the PR is merged with `merged_at` and
-  `merge_sha`; `merge_sha` equals `published_sha`; and the forge reported the PR's
-  `head_sha`. The forge read keeps no ancestry, so the head being contained in the merge
-  commit rests on the node's check, not on Argus. Refusals are 409: `checkpoint_not_saved`
+  the PR's repository, and its digest matches; `node_id` equals the node the attempt's
+  owner agent reported on heartbeat (`checkpoint_node_mismatch`, also when it reported
+  none); the PR is merged with `merged_at` and `merge_sha`; `merge_sha` equals
+  `published_sha`; the forge reported the PR's `head_sha`; and the forge's own compare of
+  `merge_sha...head_sha` (read with the project's forge login, outside the write) shows
+  the head contained in the merge commit (`head_not_in_publication`, also when the
+  forge cannot say). The digest is unkeyed, so it only checks the record is intact;
+  what makes the record evidence is that it is bound to the recorded saved reference,
+  the owner's reported node and the forge. A node signature is not part of this: the
+  node's own bytes check is still taken on the node's word. Refusals are 409: `checkpoint_not_saved`
   (including a resolution replaced again), `checkpoint_ref_mismatch`,
   `resolution_incomplete`, `resolution_record_mismatch`, `resolution_digest_mismatch`,
   `publication_unproven` (no PR Argus can name, not merged, or unreadable),
-  `publication_mismatch`, `head_not_recorded`; a reason or flag alone leaves `saved` in
+  `publication_mismatch`, `head_not_recorded`, `head_not_in_publication`,
+  `checkpoint_node_mismatch`; a reason or flag alone leaves `saved` in
   place (`checkpoint_already_recorded`). The audit event is `task.checkpoint_resolved` with
   actor, reason, previous state and detail, the reference, the digest, and the evidence
   source (`forge_snapshot`: PR URL, head, merge commit, `merged_at`, read time).
