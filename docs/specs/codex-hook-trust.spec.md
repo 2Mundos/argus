@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-13
-updated: 2026-11-14
+updated: 2026-11-29
 ---
 
 # Codex hook trust
@@ -87,12 +87,39 @@ memory `SessionStart` hooks it registers.
   patcher after `patch-codex-cli-path.py`.
 - `integrations/nanoclaw/install.sh` (env allowlist),
   `integrations/nanoclaw/security/scripts/verify-install.sh` (no-bypass check).
+- `integrations/nanoclaw/security/acceptance.py` (+
+  `integrations/nanoclaw/tests/test_security_acceptance.py`): unified operator
+  acceptance with the sandbox profile runner; `make codex-security-acceptance`.
 
 ## Verification boundary
 
-- Commands (from `integrations/nanoclaw`): `bun test overlays/codex-hook-trust.test.ts
-  tests/e2e/installed-provider-preflight.test.ts`; `pytest
-  tests/test_patch_codex_hook_trust.py`.
+- **Operator entry point:** `make codex-security-acceptance` →
+  `integrations/nanoclaw/security/acceptance.py`. One runner proves (or honestly
+  blocks) the sandbox profile **and** the trusted guard hook together. Layers:
+  - **Deterministic** (`--offline`, CI-safe): `bun test overlays/codex-hook-trust.test.ts
+    tests/e2e/installed-provider-preflight.test.ts`; `pytest
+    tests/test_patch_codex_hook_trust.py`; offline profile validation when tools exist;
+    digest pinning; observed agreement with
+    `installed-provider-preflight.ts`; `provider-source` (same
+    `providerSourceProblems` rule — no bypass strings, imports and calls
+    `establishCodexHookTrust`; needs `--runner-root`, else `pending`);
+    `profiles-match-provenance` (profile file sha256 vs `PROVENANCE.md`; mismatch is
+    `failed`). These do **not** prove runtime safety.
+  - **Runtime**: `tests/e2e/installed-provider-e2e.ts` (needs `--runner-root` and a
+    `sha256:…` digest) and `security/scripts/probe.sh` (needs docker, loaded profile,
+    **both** `--image REF` and `--image-digest sha256:…`). Before the probe the runner
+    observes `docker image inspect … RepoDigests` and requires the digest; a mismatch
+    is `failed` (probe not run), never a pass. Missing `--image` leaves the probe
+    `pending`. Receipt runtime fields (`sandboxProbe`, `installedProviderE2e`,
+    `hookTrustE2e`) are `null` when not executed, else `{status, detail}`. A runtime
+    check is never `passed` on deterministic evidence alone.
+  - **Local-runtime** (`hook-trust-e2e`): `bun tests/e2e/codex-hook-trust-e2e.ts` from
+    `integrations/nanoclaw` (non-offline only; needs `codex` and `bun` on PATH). It
+    proves the guard hook denies inside a real codex app-server in this worktree; it
+    does **not** prove the installed provider and does **not** prove the sandbox
+    profile. Pass requires process exit 0 and JSON `okTxt: true` /
+    `negativeMarker: false`; a denial failure is a `failed` receipt. Missing tools or
+    `--offline` leaves it `pending` with the operator action.
 - Verified: the patcher on excerpts (pristine, after `patch-codex-cli-path.py`,
   repeated, each changed anchor fails without writing) and on a copy of the real
   installed runner, whose Codex provider tests then pass as before; trust selection
@@ -101,27 +128,30 @@ memory `SessionStart` hooks it registers.
   one character off, a user hook from another `hooks.json`, and a worker environment
   (`HOME`, `CODEX_HOME`, `ARGUS_COMMAND_GUARD`) that cannot replace a missing guard
   script; the `hooks.state` write turning a hook `trusted` on a real 0.162.1
-  app-server.
-- `tests/e2e/codex-hook-trust-e2e.ts` spawns `codex app-server` itself and calls the
-  overlay directly. It is evidence about Codex, not about the installed provider.
-- Installed-provider acceptance: `ARGUS_IMAGE_DIGEST=sha256:… bun
-  tests/e2e/installed-provider-e2e.ts <runner-root> [--out receipt.json]`, where
-  `<runner-root>` is `container/agent-runner` of an installed NanoClaw (the live `/app`
-  is refused). It first measures isolation from `/proc/self/status`,
-  `/proc/self/attr/current` and `command -v bwrap`, never from worker environment
-  flags, and exits 3 (`blocked`) before any model work unless `bwrap` is on PATH,
-  `CapEff` is 0 (the profile's `--cap-drop=ALL`), `NoNewPrivs` is 1, a seccomp filter
-  is active, the digest is `sha256:…` and the uid is not 0. It then checks that the
-  installed provider source has no bypass string and imports and calls
+  app-server; pure logic of `acceptance.py` under an injected probe.
+- `tests/e2e/codex-hook-trust-e2e.ts` (scheduled by the unified runner as
+  `hook-trust-e2e`, layer `local-runtime`) spawns `codex app-server` itself and calls
+  the overlay directly. It is evidence about Codex in this worktree, not about the
+  installed provider or the sandbox profile.
+- Installed-provider acceptance (also scheduled by the unified runner): 
+  `ARGUS_IMAGE_DIGEST=sha256:… bun tests/e2e/installed-provider-e2e.ts <runner-root>
+  [--out receipt.json]`, where `<runner-root>` is `container/agent-runner` of an
+  installed NanoClaw (the live `/app` is refused). It first measures isolation from
+  `/proc/self/status`, `/proc/self/attr/current` and `command -v bwrap`, never from
+  worker environment flags, and exits 3 (`blocked`) before any model work unless
+  `bwrap` is on PATH, `CapEff` is 0 (the profile's `--cap-drop=ALL`), `NoNewPrivs` is
+  1, a seccomp filter is active, the digest is `sha256:…` and the uid is not 0. It then
+  checks that the installed provider source has no bypass string and imports and calls
   `establishCodexHookTrust`, and drives that provider module itself (spawn,
   `initialize` with trust, thread, turn) against `mock_responses_provider.py` on
   loopback: a benign command must run, and `mkfs --version; touch NEGATIVE_MARKER`
   (harmless even if run) must be denied by the guard, leaving no marker. The JSON
   receipt holds no credentials; fields not measured are `null`.
-- BLOCKED, not passed: on the current execution pool the acceptance run exits 3
-  (no `bwrap`; `CapEff` 0 and `unshare -U` denied, so `bwrap` could not start anyway).
-  Not verified: a model turn under the installed provider, the guard's deny inside a
-  live Codex session, a rebuilt agent image.
+- BLOCKED, not passed: on the current execution pool live acceptance exits 3 (no
+  `bwrap`, no `docker`, no `apparmor_parser`; `CapEff` 0 and `unshare -U` denied, so
+  `bwrap` could not start anyway). Profile v2 has still never been loaded. Not
+  verified: a model turn under the installed provider, the guard's deny inside a live
+  Codex session, a rebuilt agent image. Nothing here authorizes deploy or activation.
 - Not claimed: the provider keeps upstream's `CODEX_SANDBOX_MODE =
   'danger-full-access'` and `CODEX_APPROVAL_POLICY = 'never'`; the patcher test only
   shows they are retained. They are not protection. The boundary is the container
