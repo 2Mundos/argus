@@ -27,7 +27,11 @@ export function priorSavedReconciledByRestoreProof(
     expectedCheckpoint?: { id: string; sha256: string } | null;
   },
 ): boolean {
-  if (prior.checkpoint_state !== "saved" || prior.attempt !== proof.manifestAttempt) return false;
+  if (prior.checkpoint_state !== "saved") return false;
+  // The restored checkpoint's own attempt, or a later one whose verified manifest is
+  // byte-identical to it (saved after a restore): no other newer attempt is trusted.
+  if (prior.attempt !== proof.manifestAttempt && !proof.equivalentAttempts.includes(prior.attempt))
+    return false;
   if (!CHECKPOINT_ID.test(proof.checkpointId) || !MANIFEST_SHA256.test(proof.manifestSha256))
     return false;
   if (proof.verified !== "restored" && proof.verified !== "already_present") return false;
