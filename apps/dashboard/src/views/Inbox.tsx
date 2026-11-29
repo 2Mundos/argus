@@ -85,6 +85,8 @@ export function Inbox() {
   });
   const ready = entries.length > 0 && entries.every(isAnswerable);
   const kinds = kindSections(page?.groups ?? [], byGroup, page?.totals_by_decision_kind);
+  const hasRows = page?.items?.length ?? 0;
+  const total = page?.total;
   if (taskDrawer) {
     return (
       <section className="task-panel-page">
@@ -112,12 +114,14 @@ export function Inbox() {
         </label>
       </PageHeader>
       {error && <p className="error">{error.message}</p>}
-      {page?.items.length === 0 && (
-        <p className="muted empty-state">Nothing waiting for a decision.</p>
+      {hasRows === 0 && !error && (
+        blockingOnly
+          ? <p className="muted empty-state">Nothing matches the blocking-only filter.</p>
+          : <p className="muted empty-state">Nothing waiting for a decision.</p>
       )}
-      {page && page.total > page.items.length && (
+      {hasRows < (total ?? hasRows) && (
         <p className="muted small">
-          Showing the first {page.items.length} of {page.total} rows.
+          Showing the first {hasRows} of {total ?? hasRows} rows.
         </p>
       )}
       {confirming ? (

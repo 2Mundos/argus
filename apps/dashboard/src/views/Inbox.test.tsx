@@ -3,7 +3,31 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Inbox } from "./Inbox";
 
-const net = vi.hoisted(() => {
+type InboxEnvelope = {
+  items: unknown[];
+  groups: unknown[];
+  total: number;
+  has_more: boolean;
+  totals_by_decision_kind: {};
+};
+
+// The controlled-read fields are intentionally loose: tests assign them on demand,
+// and the shape is validated by the envelope() / seed() helpers below.
+type Net = {
+  inbox: unknown;
+  inboxQueries: string[];
+  posts: { answers: Record<string, unknown>[] }[];
+  replies: unknown[];
+  taskWrites: { method: string; path: string; body: unknown }[];
+  patchedState: string;
+  inboxLoadPromise: Promise<any>;
+  inboxLoading: boolean;
+  inboxLoadValue: {} | undefined;
+  inboxLoadReject: {} | undefined;
+  inboxLoadingDeferred: Promise<unknown>;
+};
+
+const net: Net = vi.hoisted(() => {
   const net = {
     inbox: {} as unknown,
     inboxQueries: [] as string[],
@@ -11,6 +35,15 @@ const net = vi.hoisted(() => {
     replies: [] as unknown[],
     taskWrites: [] as { method: string; path: string; body: unknown }[],
     patchedState: "ready",
+    // Controlled load: tests set these so the Inbox read finishes on demand
+    // (loading, empty, error) or stays pending, deterministically, without sleeps.
+    inboxLoadPromise: Promise.resolve(),
+    inboxLoading: false,
+    // Undefined unless a test sets it: the load resolves with net.inbox when this
+    // is unset, so tests that seed the envelope via seed() see that data.
+    inboxLoadValue: undefined,
+    inboxLoadReject: undefined,
+    inboxLoadingDeferred: Promise.resolve(),
   };
   const Base = globalThis.Request;
   globalThis.Request = class extends Base {
@@ -51,11 +84,28 @@ vi.mock("../live", async () => {
   return {
     useLiveData: <T,>(load: () => Promise<T>, deps: unknown[]) => {
       const [data, setData] = useState<T>();
+      const [error, setError] = useState<unknown>();
       // biome-ignore lint/correctness/useExhaustiveDependencies: deps are the caller's
       useEffect(() => {
-        load().then(setData);
+        // Store the load so tests can resolve it on demand (loading, empty, error).
+        // The test sets inboxLoading / inboxLoadValue / inboxLoadReject instead of
+        // resolving the call's own response, so the states can be asserted on
+        // mount without sleeps or polling.
+        net.inboxLoadingDeferred = new Promise(() => {}) as Promise<unknown>;
+        // Issue the read so the component's fetch (and its query recording)
+        // still runs, then resolve it from the test-controlled flags below so
+        // each state is deterministic without sleeps or polling.
+        load();
+        const promise =
+          net.inboxLoading
+            ? net.inboxLoadingDeferred
+            : net.inboxLoadReject !== undefined
+              ? Promise.reject(net.inboxLoadReject)
+              : Promise.resolve(net.inboxLoadValue !== undefined ? net.inboxLoadValue : net.inbox);
+        net.inboxLoadPromise = promise as Promise<unknown>;
+        promise.then(setData as (value: unknown) => void).catch((err) => setError(err));
       }, deps);
-      return { data, error: undefined, reload: () => {} };
+      return { data, error, reload: () => {} };
     },
   };
 });
@@ -66,6 +116,9 @@ afterEach(() => {
   net.inboxQueries.length = 0;
   net.taskWrites.length = 0;
   net.patchedState = "ready";
+  net.inboxLoading = false;
+  net.inboxLoadValue = undefined;
+  net.inboxLoadReject = undefined;
 });
 
 function sent(i: number) {
@@ -127,8 +180,18 @@ function group(id: string, stalled: number) {
   };
 }
 
+function envelope() {
+  return {
+    items: [],
+    groups: [],
+    total: 0,
+    has_more: false,
+    totals_by_decision_kind: {},
+  };
+}
+
 function seed() {
-  net.inbox = {
+  const env: InboxEnvelope = {
     items: [
       item("d1", "approval", "Ship it?", ["approve", "reject"], 2),
       item("d2", "question", "Which region?", null),
@@ -136,7 +199,10 @@ function seed() {
     groups: [group("d1", 2), group("d2", 0)],
     total: 2,
     has_more: false,
+    totals_by_decision_kind: {},
   };
+  net.inbox = env;
+  return env;
 }
 
 describe("Inbox groups", () => {
@@ -348,5 +414,53 @@ describe("Inbox batch answers", () => {
     for (const box of screen.getAllByLabelText("Add to batch").slice(0, 20)) fireEvent.click(box);
     const boxes = screen.getAllByLabelText("Add to batch") as HTMLInputElement[];
     expect(boxes[20]?.disabled).toBe(true);
+  });
+});
+
+describe("Inbox empty states", () => {
+  function emptyEnvelope() {
+    return {
+      items: [],
+      groups: [],
+      total: 0,
+      has_more: false,
+      totals_by_decision_kind: {},
+    };
+  }
+
+  it("shows the unfiltered empty state on a completed read with no rows", async () => {
+    net.inboxLoadValue = emptyEnvelope();
+    render(<Inbox />);
+    expect(await screen.findByText("Nothing waiting for a decision.")).toBeTruthy();
+  });
+
+  it("shows the blocking-only empty state on a completed read with no rows", async () => {
+    net.inboxLoadValue = emptyEnvelope();
+    render(<Inbox />);
+    fireEvent.click(screen.getByLabelText("Blocking only"));
+    expect(await screen.findByText("Nothing matches the blocking-only filter.")).toBeTruthy();
+  });
+
+  it("does not show row counts while the read is still loading", async () => {
+    net.inboxLoading = true;
+    render(<Inbox />);
+    expect(screen.queryByText(/Showing the first/i)).toBeNull();
+  });
+
+  it("does not show the empty state when the read fails", async () => {
+    net.inboxLoadReject = new Error("boom");
+    render(<Inbox />);
+    expect(await screen.findByText("boom")).toBeTruthy();
+    expect(screen.queryByText(/Nothing waiting for a decision\./)).toBeNull();
+    expect(screen.queryByText(/Nothing matches the blocking-only filter\./)).toBeNull();
+  });
+
+  it("shows rows when the read is nonempty, so no empty state claims the queue", async () => {
+    seed();
+    net.inboxLoadValue = seed();
+    render(<Inbox />);
+    expect(await screen.findByText("Ship it?")).toBeTruthy();
+    expect(screen.queryByText(/Nothing waiting for a decision\./)).toBeNull();
+    expect(screen.queryByText(/Nothing matches the blocking-only filter\./)).toBeNull();
   });
 });

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-18
-updated: 2026-11-26
+updated: 2026-11-29
 ---
 
 # MCP operations
@@ -166,6 +166,12 @@ Findings outside the gap list:
     error message). Retrying failed items resends them with the `request_id`
     first generated for that item, so a retry never duplicates an answer.
     Accept/reject and audience rules are unchanged.
+- **Inbox empty-state copy is scoped to a completed, unfiltered empty read.** The
+  Inbox dashboard shows the empty state only when the read completed successfully
+  (no error) and returned no rows. With the blocking-only filter on it says
+  "Nothing matches the blocking-only filter.", and without it says
+  "Nothing waiting for a decision.". A filtered result never claims the whole
+  queue is clear, and the message is not shown during a failed or loading read.
 - **Actionable projection** (opt-in): `GET /api/inbox?view=actionable` → MCP
   `get_inbox(view="actionable", forge?)`. It is a projection of the same rows,
   filters, order, totals and groups as the inbox above, not a second inbox.
