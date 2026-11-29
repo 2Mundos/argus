@@ -1168,8 +1168,45 @@ export interface CheckpointResolution {
   resolved_at: string;
 }
 
+/**
+ * What the node hands the operator to post to Argus's attest route: the six identifying
+ * fields of the resolution (never the actor or reason, which are asserted, not verified)
+ * and the sha256 of their canonical JSON (sorted keys, no whitespace), which the API
+ * recomputes. It lets Argus check the record names the saved checkpoint and published
+ * commit; Argus cannot read the bytes, so the record is not proof on its own: Argus also
+ * requires its own forge observation of the merge.
+ */
+export interface ResolutionEvidence {
+  record: {
+    checkpoint_id: string;
+    manifest_sha256: string;
+    node_id: string;
+    published_sha: string;
+    repository_url: string;
+    task_id: string;
+  };
+  digest: string;
+}
+
+export function resolutionEvidence(r: CheckpointResolution): ResolutionEvidence {
+  const record = {
+    checkpoint_id: r.checkpoint_id,
+    manifest_sha256: r.manifest_sha256,
+    node_id: r.node_id,
+    published_sha: r.published_sha,
+    repository_url: r.repository_url,
+    task_id: r.task_id,
+  };
+  return { record, digest: sha256Of(JSON.stringify(record)) };
+}
+
 export type ResolveResult =
-  | { ok: true; resolution: CheckpointResolution; already: boolean }
+  | {
+      ok: true;
+      resolution: CheckpointResolution;
+      evidence: ResolutionEvidence;
+      already: boolean;
+    }
   | CheckpointFailure;
 
 async function resolutionOf(cdir: string): Promise<CheckpointResolution | null> {
@@ -1260,7 +1297,12 @@ export async function resolveStaleCheckpoint(opts: ResolveOpts): Promise<Resolve
     const cdir = path.join(dir, checkpoint.id);
     const prior = await resolutionOf(cdir);
     if (prior?.manifest_sha256 === manifestSha256 && prior.published_sha === published.sha)
-      return { ok: true, resolution: prior, already: true };
+      return {
+        ok: true,
+        resolution: prior,
+        evidence: resolutionEvidence(prior),
+        already: true,
+      };
     const ctx = await openWorkspace(groupDir, taskId, repositoryUrl, git);
     if (!ctx) throw new Failure("env_checkpoint_unavailable", "the task has no workspace");
     await assertInertGit(ctx, git);
@@ -1293,7 +1335,7 @@ export async function resolveStaleCheckpoint(opts: ResolveOpts): Promise<Resolve
       mode: 0o600,
       flag: prior ? "w" : "wx",
     });
-    return { ok: true, resolution, already: false };
+    return { ok: true, resolution, evidence: resolutionEvidence(resolution), already: false };
   } catch (err) {
     return toFailure(err, "env_checkpoint_invalid");
   } finally {

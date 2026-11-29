@@ -199,10 +199,17 @@ supersession; no new network code). Under the task's lease it requires, all of:
 Anything unverifiable or unpublished is `env_checkpoint_*` and changes nothing. The actor
 and reason are recorded and are never evidence: without a proof the call fails. On success it
 writes `resolution.json` beside the manifest (checkpoint, manifest digest, published commit,
-actor, reason, time) and deletes no bytes; restore skips a resolved checkpoint. The operator
-then posts the reference and commit to the admin attest route
-([task finalization](task-finalization.spec.md) 3.3.1), which replaces the attempt's `saved`
-state with `nothing_to_save` only when the reference equals the recorded one.
+actor, reason, time) and deletes no bytes; restore skips a resolved checkpoint. The result
+also carries `resolutionEvidence`: the six identifying fields of the record (checkpoint id,
+manifest digest, published commit, node, task, repository; never the asserted actor or
+reason) and the sha256 of their canonical JSON (sorted keys, no whitespace). The operator
+posts the reference, the commit, that record and its digest to the admin attest route
+([task finalization](task-finalization.spec.md) 3.3.1). The record alone is not proof (the
+API cannot read the bytes): the route also requires its own forge observation that the PR
+merged as that commit, and replaces the `saved` state only then.
+
+`resolveStaleCheckpoint` has no caller in the channel yet: running it and posting its
+evidence is a manual operator step, so the spec's status stays as is until a command wires it.
 
 ## 3.5 Concurrency and leases
 

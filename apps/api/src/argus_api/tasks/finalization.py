@@ -1,18 +1,25 @@
 """What follows an attempt's execution (task finalization spec): when the claim
 ended, the worker's checkpoint follow-up, and the derived step shown on the read."""
 
+import hashlib
 import json
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import aiosqlite
 from argus_core.agents import LOST_AFTER_S
+from argus_core.delivery import PrState
 from argus_core.tasks import PriorWorkspace
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from argus_api import events
-from argus_api.db import Tx, ts
+from argus_api.db import Database, Tx, ts
 from argus_api.errors import ConflictError, NotFoundError
+from argus_api.tasks.reads import get_task
+
+if TYPE_CHECKING:  # delivery imports the fleet, which imports this package
+    from argus_api.tasks import delivery
 
 # A follow-up that reported `running` and then stayed silent this long is `unknown`.
 CHECKPOINT_STALE_S = 600
@@ -26,6 +33,35 @@ class CheckpointReport(BaseModel):
     """The `checkpoint:` reference (saved) or the `env_checkpoint_*` reason (failed)."""
 
 
+class CheckpointResolutionRecord(BaseModel):
+    """The node-side evidence of `resolveStaleCheckpoint` (`resolution.json`, these
+    fields only): which checkpoint it verified, against which published commit."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    checkpoint_id: str = Field(pattern=r"^[0-9]{14}-[0-9a-f]{12}$")
+    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    published_sha: str = Field(pattern=r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+    node_id: str = Field(min_length=1, max_length=200)
+    task_id: str = Field(min_length=1, max_length=200)
+    repository_url: str = Field(min_length=1, max_length=500)
+
+    def digest(self) -> str:
+        """sha256 of the canonical JSON: sorted keys, no whitespace."""
+        canonical = json.dumps(
+            self.model_dump(), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Publication:
+    """What the forge said about the task's PR, read outside any write transaction."""
+
+    ref: "delivery.PrRef"
+    snap: "delivery.ForgeSnapshot"
+
+
 class CheckpointAttestation(BaseModel):
     """Admin attestation that one ended attempt left no unpublished work."""
 
@@ -36,12 +72,15 @@ class CheckpointAttestation(BaseModel):
     resolved_checkpoint: str | None = Field(
         default=None, pattern=r"^checkpoint:[0-9]{14}-[0-9a-f]{12}:[0-9a-f]{64}$"
     )
-    """The `checkpoint:` reference of a recorded `saved` state whose node resolved it
-    against published work (`resolveStaleCheckpoint`); must equal the recorded one."""
+    """The `checkpoint:` reference of a recorded `saved` state; must equal the recorded one."""
     published_sha: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{40}([0-9a-f]{24})?$"
     )
-    """The published commit that resolution verified; required with the reference."""
+    """The commit the work was published as; must equal the forge-observed merge commit."""
+    resolution: CheckpointResolutionRecord | None = None
+    """The record the node that holds the bytes wrote when it verified them."""
+    resolution_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    """sha256 of the record's canonical JSON; recomputed here from `resolution`."""
 
     @field_validator("reason")
     @classmethod
@@ -272,12 +311,126 @@ async def record_refused_claim(tx: Tx, task_id: str, attempt: int, reason: str) 
     )
 
 
+def is_resolution(body: CheckpointAttestation) -> bool:
+    return any(
+        v is not None
+        for v in (
+            body.resolved_checkpoint,
+            body.published_sha,
+            body.resolution,
+            body.resolution_digest,
+        )
+    )
+
+
+async def observe_publication(
+    db: Database,
+    checker: "delivery.PrChecker",
+    task_id: str,
+    body: CheckpointAttestation,
+) -> Publication | None:
+    """The forge's own account of the task's PR for a resolution, read before the write
+    (no network inside a write transaction). None when the request is not a resolution;
+    a resolution whose PR Argus cannot name or read is refused: nothing is assumed."""
+    if not is_resolution(body):
+        return None
+    from argus_api.tasks import delivery
+
+    async with db.read() as conn:
+        task = await get_task(conn, task_id)
+        ref = await delivery.reference(conn, task)
+        if ref is None:
+            raise ConflictError(
+                f"task {task_id} has no pull request Argus can verify",
+                code="publication_unproven",
+            )
+        snap = await checker.snapshot(conn, ref)
+    return Publication(ref, snap)
+
+
+def _verify_resolution(
+    task_id: str,
+    body: CheckpointAttestation,
+    publication: Publication | None,
+    previous_detail: str | None,
+) -> Publication:
+    """Every refusal of a resolution, in order. The forge snapshot is Argus's own read
+    of the task's PR; the node record is the byte-level evidence of the node that holds
+    the checkpoint. Neither the reason nor a flag is evidence, and a caller's commit is
+    accepted only when it equals the merge commit the forge reported."""
+    record = body.resolution
+    if (
+        body.resolved_checkpoint is None
+        or body.published_sha is None
+        or record is None
+        or body.resolution_digest is None
+    ):
+        raise ConflictError(
+            "a resolution needs the checkpoint reference, the published commit and"
+            " the node's resolution record with its digest",
+            code="resolution_incomplete",
+        )
+    if previous_detail != body.resolved_checkpoint:
+        raise ConflictError(
+            f"task {task_id} saved a different checkpoint",
+            code="checkpoint_ref_mismatch",
+        )
+    if (
+        f"checkpoint:{record.checkpoint_id}:{record.manifest_sha256}"
+        != body.resolved_checkpoint
+        or record.published_sha != body.published_sha
+        or record.task_id != task_id
+    ):
+        raise ConflictError(
+            "the resolution record is for another checkpoint, commit or task",
+            code="resolution_record_mismatch",
+        )
+    if record.digest() != body.resolution_digest:
+        raise ConflictError(
+            "the resolution digest does not match the record",
+            code="resolution_digest_mismatch",
+        )
+    if publication is None:
+        raise ConflictError(
+            "no forge observation of the task's pull request",
+            code="publication_unproven",
+        )
+    snap = publication.snap
+    if snap.pr_state is not PrState.MERGED or not (snap.merged_at and snap.merge_sha):
+        raise ConflictError(
+            f"the forge does not report {publication.ref.url} as merged",
+            code="publication_unproven",
+        )
+    from argus_api.tasks import delivery
+
+    repo = delivery.canonical_identity(record.repository_url)
+    if repo != (publication.ref.host, publication.ref.owner, publication.ref.repo):
+        raise ConflictError(
+            "the resolution record is for another repository",
+            code="resolution_record_mismatch",
+        )
+    if snap.merge_sha != body.published_sha:
+        raise ConflictError(
+            f"published_sha is not the merge commit the forge reported ({snap.merge_sha})",
+            code="publication_mismatch",
+        )
+    if not snap.head_sha:
+        # The forge read keeps no ancestry, only the head and merge commits; without the
+        # head Argus cannot tie the merge to the PR's work.
+        raise ConflictError(
+            "the forge did not report the pull request's head commit",
+            code="head_not_recorded",
+        )
+    return publication
+
+
 async def attest_nothing_to_save(
     tx: Tx,
     task_id: str,
     attempt: int,
     body: CheckpointAttestation,
     actor: str,
+    publication: Publication | None = None,
 ) -> CheckpointAttestationResult:
     """Admin recovery for one ended attempt whose checkpoint step was never reported.
     Refuses open claims, live owners, and attempts with a recorded checkpoint state, except
@@ -333,30 +486,40 @@ async def attest_nothing_to_save(
         )
     previous_state = row["checkpoint_state"]
     previous_detail = row["checkpoint_detail"]
-    resolving = body.resolved_checkpoint is not None
+    resolving = is_resolution(body)
+    evidence: dict[str, object] = {}
     if resolving:
-        # A recorded `saved` state is replaced only when the node that holds its bytes
-        # resolved exactly that checkpoint against a published commit. A reason or flag
-        # alone never reaches here: the reference must equal the recorded one.
-        if body.published_sha is None:
-            raise ConflictError(
-                "a resolution needs the published commit", code="resolution_incomplete"
-            )
+        # A recorded `saved` state is replaced only on positive published evidence:
+        # the forge's merge commit equals the published commit and the node's record
+        # names exactly the saved checkpoint. A reason or flag alone never gets here.
         if previous_state != "saved":
             raise ConflictError(
                 f"attempt {attempt} of task {task_id} has no saved checkpoint to resolve",
                 code="checkpoint_not_saved",
             )
-        if previous_detail != body.resolved_checkpoint:
+        from argus_api.tasks import delivery
+
+        task = await get_task(tx.conn, task_id)
+        seen = await delivery.reference(tx.conn, task)
+        if publication is not None and seen != publication.ref:
             raise ConflictError(
-                f"attempt {attempt} of task {task_id} saved a different checkpoint",
-                code="checkpoint_ref_mismatch",
+                f"the pull request of task {task_id} changed during the read",
+                code="publication_unproven",
             )
-    elif body.published_sha is not None:
-        raise ConflictError(
-            "a published commit is only accepted with a checkpoint reference",
-            code="resolution_incomplete",
-        )
+        proven = _verify_resolution(task_id, body, publication, previous_detail)
+        evidence = {
+            "resolved_checkpoint": body.resolved_checkpoint,
+            "published_sha": body.published_sha,
+            "resolution_digest": body.resolution_digest,
+            "evidence_source": "forge_snapshot",
+            "pr_url": proven.ref.url,
+            "forge_head_sha": proven.snap.head_sha,
+            "forge_merge_sha": proven.snap.merge_sha,
+            "forge_merged_at": proven.snap.merged_at.isoformat()
+            if proven.snap.merged_at
+            else None,
+            "forge_checked_at": proven.snap.checked_at.isoformat(),
+        }
     elif previous_state is not None and not (
         previous_state == "failed" and body.override_failed
     ):
@@ -389,14 +552,7 @@ async def attest_nothing_to_save(
             "reason": body.reason,
             "previous_state": previous_state,
             "previous_detail": previous_detail,
-            **(
-                {
-                    "resolved_checkpoint": body.resolved_checkpoint,
-                    "published_sha": body.published_sha,
-                }
-                if resolving
-                else {}
-            ),
+            **evidence,
         },
     )
     return CheckpointAttestationResult(

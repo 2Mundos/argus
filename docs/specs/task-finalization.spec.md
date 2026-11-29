@@ -145,13 +145,25 @@ instance has since been replaced):
   false (for example, the "unpublished" commit is on the forge); `running` and
   `nothing_to_save` are never replaced, and `saved` only by a resolution (below).
 - A resolution is the body fields `resolved_checkpoint` (a `checkpoint:<id>:<sha256>`
-  reference) and `published_sha`, posted after the node that holds the bytes ran
-  `resolveStaleCheckpoint` ([task checkpoint](task-checkpoint.spec.md) 3.4.1). The server
-  cannot read the bytes, so it checks only that the attempt's state is `saved` and its
-  recorded reference equals `resolved_checkpoint` (409 `checkpoint_not_saved`,
-  `checkpoint_ref_mismatch`, `resolution_incomplete`); a reason or flag alone leaves
-  `saved` in place (409 `checkpoint_already_recorded`). The audit event is
-  `task.checkpoint_resolved` with the reference and commit added.
+  reference), `published_sha`, `resolution` (the node's record: `checkpoint_id`,
+  `manifest_sha256`, `published_sha`, `node_id`, `task_id`, `repository_url`) and
+  `resolution_digest` (sha256 of the record's canonical JSON, recomputed by the API),
+  produced by `resolveStaleCheckpoint` ([task checkpoint](task-checkpoint.spec.md) 3.4.1).
+  The API cannot read the bytes, so a caller's fields are never evidence. It reads the
+  task's PR from the forge itself, outside the write, and replaces a `saved` state only
+  when all hold: the attempt's state is `saved` and its recorded reference equals
+  `resolved_checkpoint`; the record names that checkpoint, `published_sha`, this task and
+  the PR's repository, and its digest matches; the PR is merged with `merged_at` and
+  `merge_sha`; `merge_sha` equals `published_sha`; and the forge reported the PR's
+  `head_sha`. The forge read keeps no ancestry, so the head being contained in the merge
+  commit rests on the node's check, not on Argus. Refusals are 409: `checkpoint_not_saved`
+  (including a resolution replaced again), `checkpoint_ref_mismatch`,
+  `resolution_incomplete`, `resolution_record_mismatch`, `resolution_digest_mismatch`,
+  `publication_unproven` (no PR Argus can name, not merged, or unreadable),
+  `publication_mismatch`, `head_not_recorded`; a reason or flag alone leaves `saved` in
+  place (`checkpoint_already_recorded`). The audit event is `task.checkpoint_resolved` with
+  actor, reason, previous state and detail, the reference, the digest, and the evidence
+  source (`forge_snapshot`: PR URL, head, merge commit, `merged_at`, read time).
 - Sets `checkpoint_state` to `nothing_to_save` on that single `task_attempts`
   row (`checkpoint_started_at = checkpoint_ended_at = tx.now`,
   `checkpoint_detail` recording actor and reason, truncated to 200 characters),

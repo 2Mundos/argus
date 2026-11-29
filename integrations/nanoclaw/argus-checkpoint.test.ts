@@ -25,6 +25,7 @@ import {
   GIT_STEP_TIMEOUT_MS,
   type PublicationProof,
   parseCheckpointRef,
+  resolutionEvidence,
   resolveStaleCheckpoint,
   restoreTaskWorkspace,
   supersedeCheckpoints,
@@ -1299,6 +1300,23 @@ describe("operator resolution of a stale saved checkpoint", () => {
     });
   const resolutionFile = (w: World, id: string) => path.join(taskStore(w), id, "resolution.json");
 
+  it("computes the digest the API recomputes (pinned in test_task_finalization.py)", () => {
+    const { digest } = resolutionEvidence({
+      format: 1,
+      task_id: "t",
+      repository_url: "https://h/o/r",
+      node_id: "n",
+      checkpoint_id: "20261129010203-0123456789ab",
+      manifest_sha256: "a".repeat(64),
+      published_sha: "b".repeat(40),
+      branch: "x",
+      actor: "ignored",
+      reason: "ignored",
+      resolved_at: "2026-11-29T00:00:00.000Z",
+    });
+    expect(digest).toBe("bb1228e42c913d6bbd34411ceea500b825d0556604a8d5cf414ab980338e779a");
+  });
+
   it("records a resolution once the published commit covers the bytes, and keeps them", async () => {
     const w = await world();
     const ref = await saveOne(w);
@@ -1318,6 +1336,20 @@ describe("operator resolution of a stale saved checkpoint", () => {
       },
     });
     expect(JSON.parse(readFileSync(resolutionFile(w, ref.id), "utf8")).published_sha).toBe(sha);
+    // The operator posts this record and digest to the attest route; the API recomputes it.
+    if (!r.ok) throw new Error("unreachable");
+    expect(r.evidence).toEqual(resolutionEvidence(r.resolution));
+    expect(r.evidence.record).toEqual({
+      checkpoint_id: ref.id,
+      manifest_sha256: ref.sha256,
+      node_id: NODE,
+      published_sha: sha,
+      repository_url: r.resolution.repository_url,
+      task_id: w.taskId,
+    });
+    expect(r.evidence.digest).toBe(
+      createHash("sha256").update(JSON.stringify(r.evidence.record)).digest("hex"),
+    );
     expect(existsSync(path.join(taskStore(w), ref.id, "manifest.json"))).toBe(true); // bytes kept
     expect(snapshot(w.wsA, false)).toEqual(before);
     // Idempotent, and a resolved checkpoint is never restored again.

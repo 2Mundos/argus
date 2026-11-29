@@ -1,5 +1,6 @@
 """Execution versus follow-up of an attempt (task-finalization.spec.md)."""
 
+import hashlib
 import json
 from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
@@ -8,9 +9,17 @@ from pathlib import Path
 import pytest
 from argus_api.main import app
 from argus_api.secrets import MemorySecretStore
-from argus_api.tasks.finalization import CHECKPOINT_STALE_S, derive, workspace_facts
+from argus_api.tasks.delivery import ForgeSnapshot
+from argus_api.tasks.finalization import (
+    CHECKPOINT_STALE_S,
+    CheckpointResolutionRecord,
+    derive,
+    workspace_facts,
+)
 from argus_core.agents import LOST_AFTER_S
+from argus_core.delivery import PrState
 from fastapi.testclient import TestClient
+from test_task_delivery import HEAD, HOST, OWNER, REPO, URL, setup_repository
 
 ADMIN_TOKEN = "test-admin-token-" + "x" * 32
 ADMIN = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
@@ -502,82 +511,253 @@ def test_admin_attestation_sets_nothing_to_save_and_audits_and_refuses_unsafe_ca
     assert again.json()["detail"]["code"] == "checkpoint_already_recorded"
 
 
-def test_saved_checkpoint_is_replaced_only_by_a_matching_resolution(
-    client: TestClient,
-) -> None:
+RESOLVED_REF = "checkpoint:20261129010203-0123456789ab:" + "a" * 64
+MERGE = "b" * 40
+
+
+def saved_task(client: TestClient, *, pr: bool = True) -> str:
+    """An ended attempt whose `saved` checkpoint is recorded, on a task with a PR."""
+    setup_repository(client)
     first = register(client)
     task = claim(client, first, max_attempts=3)
-    task_id = task["id"]
-    ref = "checkpoint:20261129010203-0123456789ab:" + "a" * 64
-    sha = "b" * 40
-    assert (
-        client.post(
-            f"/api/tasks/{task_id}/fail",
-            json={"attempt": 1, "error": "boom"},
+    if pr:
+        res = client.post(
+            f"/api/tasks/{task['id']}/progress",
+            json={
+                "attempt": 1,
+                "message": "PR up",
+                "kind": "pr_opened",
+                "data": {"number": 12, "url": URL},
+            },
             headers=first,
-        ).status_code
-        == 200
-    )
-    assert report(client, first, task, 1, "running").status_code == 204
-    assert report(client, first, task, 1, "saved", ref).status_code == 204
-    assert client.post("/api/agents/me/leave", headers=first).status_code == 200
-
-    def resolve(**extra: object):
-        body = {"reason": "work merged", **extra}
-        return client.post(
-            f"/api/tasks/{task_id}/attempts/1/checkpoint/attest",
-            json=body,
-            headers=ADMIN,
         )
+        assert res.status_code in (200, 201), res.text
+    fail = client.post(
+        f"/api/tasks/{task['id']}/fail",
+        json={"attempt": 1, "error": "boom"},
+        headers=first,
+    )
+    assert fail.status_code == 200
+    assert report(client, first, task, 1, "running").status_code == 204
+    assert report(client, first, task, 1, "saved", RESOLVED_REF).status_code == 204
+    assert client.post("/api/agents/me/leave", headers=first).status_code == 200
+    return task["id"]
 
-    def code(res) -> str:
-        assert res.status_code == 409
-        return res.json()["detail"]["code"]
+
+def observe(client: TestClient, snap: ForgeSnapshot) -> None:
+    """What the forge reports for the task's PR."""
+
+    async def snapshot(conn, ref):
+        return snap
+
+    client.app.state.pr_checker.snapshot = snapshot  # ty: ignore[unresolved-attribute]
+
+
+def merged(**extra: object) -> ForgeSnapshot:
+    fields: dict[str, object] = {
+        "pr_state": PrState.MERGED,
+        "merged_at": datetime(2026, 11, 29, 12, tzinfo=UTC),
+        "head_sha": HEAD,
+        "merge_sha": MERGE,
+        **extra,
+    }
+    return ForgeSnapshot(**fields)  # ty: ignore[invalid-argument-type]
+
+
+def record(tid: str, **extra: str) -> dict[str, str]:
+    return {
+        "checkpoint_id": RESOLVED_REF.split(":")[1],
+        "manifest_sha256": RESOLVED_REF.split(":")[2],
+        "published_sha": MERGE,
+        "node_id": "node-1",
+        "task_id": tid,
+        "repository_url": f"https://{HOST}/{OWNER}/{REPO}",
+        **extra,
+    }
+
+
+def digest_of(rec: dict[str, str]) -> str:
+    return hashlib.sha256(
+        json.dumps(rec, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def resolve(client: TestClient, task_id: str, **extra: object):
+    return client.post(
+        f"/api/tasks/{task_id}/attempts/1/checkpoint/attest",
+        json={"reason": "work merged", **extra},
+        headers=ADMIN,
+    )
+
+
+def full(tid: str, **record_extra: str) -> dict[str, object]:
+    rec = record(tid, **record_extra)
+    return {
+        "resolved_checkpoint": RESOLVED_REF,
+        "published_sha": MERGE,
+        "resolution": rec,
+        "resolution_digest": digest_of(rec),
+    }
+
+
+def test_resolution_digest_is_the_canonical_json_sha256_the_node_computes() -> None:
+    # The same literal is pinned in argus-checkpoint.test.ts (resolutionEvidence).
+    rec = CheckpointResolutionRecord(
+        checkpoint_id="20261129010203-0123456789ab",
+        manifest_sha256="a" * 64,
+        published_sha="b" * 40,
+        node_id="n",
+        task_id="t",
+        repository_url="https://h/o/r",
+    )
+    assert (
+        rec.digest()
+        == "bb1228e42c913d6bbd34411ceea500b825d0556604a8d5cf414ab980338e779a"
+    )
+
+
+def state_of(client: TestClient, task: dict) -> str:
+    finalization = fin(client, task)
+    assert finalization is not None and finalization["checkpoint"] is not None
+    return finalization["checkpoint"]["state"]
+
+
+def refusal(res) -> str:
+    assert res.status_code == 409, res.text
+    return res.json()["detail"]["code"]
+
+
+def test_saved_checkpoint_is_resolved_only_by_forge_and_node_evidence(
+    client: TestClient,
+) -> None:
+    task_id = saved_task(client)
+    observe(client, merged())
+    task = {"id": task_id}
+    good = full(task_id)
 
     # A reason or flag alone never replaces a saved state.
-    assert code(resolve()) == "checkpoint_already_recorded"
+    assert refusal(resolve(client, task_id)) == "checkpoint_already_recorded"
     assert (
-        code(
-            client.post(
-                f"/api/tasks/{task_id}/attempts/1/checkpoint/attest",
-                json={"reason": "x", "override_failed": True},
-                headers=ADMIN,
-            )
-        )
+        refusal(resolve(client, task_id, override_failed=True))
         == "checkpoint_already_recorded"
     )
-    other = "checkpoint:20261129010203-0123456789ab:" + "c" * 64
-    assert code(resolve(resolved_checkpoint=ref)) == "resolution_incomplete"
-    assert code(resolve(published_sha=sha)) == "resolution_incomplete"
+    # Pieces of a resolution are refused, never defaulted.
+    for part in ("resolution", "resolution_digest", "published_sha"):
+        partial = {k: v for k, v in good.items() if k != part}
+        assert refusal(resolve(client, task_id, **partial)) == "resolution_incomplete"
     assert (
-        code(resolve(resolved_checkpoint=other, published_sha=sha))
+        refusal(resolve(client, task_id, published_sha=MERGE))
+        == "resolution_incomplete"
+    )
+    other = "checkpoint:20261129010203-0123456789ab:" + "c" * 64
+    assert (
+        refusal(resolve(client, task_id, **{**good, "resolved_checkpoint": other}))
         == "checkpoint_ref_mismatch"
     )
-    assert resolve(resolved_checkpoint="garbage", published_sha=sha).status_code == 422
-    assert fin(client, task)["checkpoint"]["state"] == "saved"
+    assert (
+        resolve(client, task_id, **{**good, "resolved_checkpoint": "garbage"})
+    ).status_code == 422
+    # The node record must name this checkpoint, commit and task, and its digest hold.
+    for wrong in (
+        record(task_id, manifest_sha256="d" * 64),
+        record(task_id, published_sha="e" * 40),
+        record(task_id, task_id="other"),
+    ):
+        bad = {**good, "resolution": wrong, "resolution_digest": digest_of(wrong)}
+        assert refusal(resolve(client, task_id, **bad)) == "resolution_record_mismatch"
+    elsewhere = record(task_id, repository_url="https://example.com/o/r")
+    bad = {**good, "resolution": elsewhere, "resolution_digest": digest_of(elsewhere)}
+    assert refusal(resolve(client, task_id, **bad)) == "resolution_record_mismatch"
+    assert (
+        refusal(resolve(client, task_id, **{**good, "resolution_digest": "0" * 64}))
+        == "resolution_digest_mismatch"
+    )
+    assert state_of(client, task) == "saved"
 
-    ok = resolve(resolved_checkpoint=ref, published_sha=sha)
-    assert ok.status_code == 200
+    ok = resolve(client, task_id, **good)
+    assert ok.status_code == 200, ok.text
     assert ok.json()["checkpoint_state"] == "nothing_to_save"
     assert ok.json()["previous_state"] == "saved"
-    assert ok.json()["published_sha"] == sha
-    events = [
+    assert ok.json()["published_sha"] == MERGE
+    [event] = [
         e
         for e in client.get(
             "/api/events", params={"subject_id": task_id}, headers=ADMIN
         ).json()
         if e["kind"] == "task.checkpoint_resolved"
     ]
-    assert len(events) == 1
-    assert events[0]["actor"] == "admin:preset"
-    assert events[0]["data"]["previous_detail"] == ref
-    assert events[0]["data"]["resolved_checkpoint"] == ref
-    assert events[0]["data"]["published_sha"] == sha
-    # Resolved once: the state is nothing_to_save and is not replaced again.
-    assert code(resolve(resolved_checkpoint=ref, published_sha=sha)) == (
+    assert event["actor"] == "admin:preset"
+    data = event["data"]
+    assert data["reason"] == "work merged"
+    assert data["previous_state"] == "saved"
+    assert data["previous_detail"] == RESOLVED_REF
+    assert data["resolved_checkpoint"] == RESOLVED_REF
+    assert data["evidence_source"] == "forge_snapshot"
+    assert data["forge_merge_sha"] == MERGE
+    assert data["forge_merged_at"].startswith("2026-11-29T12:00:00")
+    assert data["resolution_digest"] == good["resolution_digest"]
+    # A resolution is not replaced, by the same or a different published commit.
+    assert refusal(resolve(client, task_id, **good)) == "checkpoint_not_saved"
+    again = full(task_id, published_sha="e" * 40)
+    assert (
+        refusal(resolve(client, task_id, **{**again, "published_sha": "e" * 40}))
+        == "checkpoint_not_saved"
+    )
+    assert state_of(client, task) == "nothing_to_save"
+
+
+@pytest.mark.parametrize(
+    ("snap", "want"),
+    [
+        (ForgeSnapshot(PrState.UNKNOWN, None), "publication_unproven"),
+        (ForgeSnapshot(PrState.OPEN, None, head_sha=HEAD), "publication_unproven"),
+        (merged(merge_sha=None), "publication_unproven"),
+        (merged(merged_at=None), "publication_unproven"),
+        (merged(merge_sha="f" * 40), "publication_mismatch"),
+        (merged(head_sha=None), "head_not_recorded"),
+    ],
+)
+def test_resolution_fails_closed_without_a_merged_forge_observation(
+    client: TestClient, snap: ForgeSnapshot, want: str
+) -> None:
+    task_id = saved_task(client)
+    observe(client, snap)
+    assert refusal(resolve(client, task_id, **full(task_id))) == want
+    assert state_of(client, {"id": task_id}) == "saved"
+
+
+def test_resolution_without_a_task_pull_request_or_saved_state_is_refused(
+    client: TestClient,
+) -> None:
+    no_pr = saved_task(client, pr=False)
+    observe(client, merged())
+    assert refusal(resolve(client, no_pr, **full(no_pr))) == "publication_unproven"
+    assert state_of(client, {"id": no_pr}) == "saved"
+    # Unpublished work: an attempt with no saved checkpoint has nothing to resolve.
+    worker = register(client)
+    task = claim(client, worker)
+    client.post(
+        f"/api/tasks/{task['id']}/progress",
+        json={
+            "attempt": 1,
+            "message": "PR up",
+            "kind": "pr_opened",
+            "data": {"number": 12, "url": URL},
+        },
+        headers=worker,
+    )
+    assert (
+        client.post(
+            f"/api/tasks/{task['id']}/fail",
+            json={"attempt": 1, "error": "x"},
+            headers=worker,
+        ).status_code
+        == 200
+    )
+    assert client.post("/api/agents/me/leave", headers=worker).status_code == 200
+    assert refusal(resolve(client, task["id"], **full(task["id"]))) == (
         "checkpoint_not_saved"
     )
-    assert fin(client, task)["checkpoint"]["state"] == "nothing_to_save"
 
 
 @pytest.mark.parametrize(
