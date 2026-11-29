@@ -6,6 +6,10 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -175,16 +179,15 @@ def test_state_write_error_fails_open(monkeypatch, capsys, tmp_path):
 def test_hooks_are_registered():
     settings = json.loads((ENGINES / "claude-managed-settings.json").read_text())
     command = "python3 /usr/local/lib/argus/repeat_guard.py"
+    entry = {"type": "command", "command": command, "timeout": 10}  # finite hook bound
     hooks = settings["hooks"]
     pre = hooks["PreToolUse"]
     assert pre[0]["matcher"] == "Bash"
     assert pre[0]["hooks"][0]["command"].endswith("command_guard.py")
     post = hooks["PostToolUse"]
     assert post[0]["matcher"] == "*"
-    assert post[0]["hooks"] == [{"type": "command", "command": command}]
-    assert hooks["UserPromptSubmit"][0]["hooks"] == [
-        {"type": "command", "command": command}
-    ]
+    assert post[0]["hooks"] == [entry]
+    assert hooks["UserPromptSubmit"][0]["hooks"] == [entry]
 
 
 def test_image_installs_the_hook():
@@ -251,3 +254,118 @@ def test_looping_relay_error_fails_open(monkeypatch, capsys, relay, tmp_path):
     for _ in range(8):
         out, err = run(monkeypatch, capsys, call())
     assert out is not None and "8 times" in err
+
+
+def test_relay_file_is_bounded(monkeypatch, capsys, relay):
+    monkeypatch.setattr(guard, "RELAY_MAX_BYTES", 600)
+    for _ in range(8 * 10):  # ten streaks of eight identical calls
+        run(monkeypatch, capsys, call())
+    assert 1 <= len(lines(relay)) < 10
+    assert relay.stat().st_size <= 600
+
+
+def test_oversized_hook_input_is_ignored(monkeypatch, capsys, state_dir):
+    monkeypatch.setattr(guard, "MAX_INPUT_CHARS", 50)
+    out, err = run(monkeypatch, capsys, call(tool_input={"command": "x" * 200}))
+    assert out is None and err == "" and not state_dir.exists()
+
+
+# deterministic protocol evidence: the real hook process, the relay file and the
+# delegate-side milestone validator. This is not live model proof: no model ran.
+
+NODE = shutil.which("node")
+MILESTONES = ENGINES / "milestones.mjs"
+
+
+def hook_process(event: dict, env: dict, state: Path) -> subprocess.CompletedProcess:
+    code = (
+        "import importlib.util, sys;"
+        f"s = importlib.util.spec_from_file_location('g', {str(ENGINES / 'repeat_guard.py')!r});"
+        "g = importlib.util.module_from_spec(s); s.loader.exec_module(g);"
+        f"g.STATE_DIR = __import__('pathlib').Path({str(state)!r});"
+        "sys.exit(g.main())"
+    )
+    return subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        input=json.dumps(event),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+
+
+def test_deterministic_protocol_evidence_hook_process_writes_one_line(tmp_path):
+    relay = tmp_path / "grp" / "argus-milestones.jsonl"
+    env = {
+        "PATH": os.environ["PATH"],
+        **TASK_ENV,
+        "ARGUS_MILESTONE_RELAY_FILE": str(relay),
+    }
+    outputs = [
+        hook_process(call(), env, tmp_path / "state") for _ in range(10)
+    ]  # one streak, past the threshold
+    assert all(p.returncode == 0 for p in outputs)
+    assert [bool(p.stdout) for p in outputs] == [n in (3, 5, 8) for n in range(1, 11)]
+    (record,) = lines(relay)
+    assert (record["task_id"], record["attempt"], record["run_key"]) == (
+        TASK_ENV["ARGUS_TASK_ID"],
+        int(TASK_ENV["ARGUS_ATTEMPT"]),
+        TASK_ENV["ARGUS_RUN_KEY"],
+    )
+    # the secret-free env carried no token and the record names none
+    assert "token" not in relay.read_text().lower()
+
+
+@pytest.mark.skipif(NODE is None, reason="node is needed to load milestones.mjs")
+def test_deterministic_protocol_evidence_record_matches_delegate_validator(
+    monkeypatch, capsys, relay
+):
+    for _ in range(8):
+        run(monkeypatch, capsys, call())
+    (record,) = lines(relay)
+    script = (
+        f"import {{ milestone, describe }} from {MILESTONES.as_uri()!r};"
+        "const r = JSON.parse(process.argv[1]);"
+        "const m = milestone(r.kind, r.data);"
+        "process.stdout.write(JSON.stringify({ m, text: m && describe(m) }));"
+    )
+    done = subprocess.run(
+        [NODE, "--input-type=module", "-e", script, json.dumps(record)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    checked = json.loads(done.stdout)
+    assert checked["m"] == {"kind": "looping", "data": record["data"]}
+    assert checked["text"] == record["message"]
+
+
+@pytest.mark.parametrize(
+    "env_over",
+    [
+        {"ARGUS_ATTEMPT": "0"},
+        {"ARGUS_ATTEMPT": "-1"},
+        {"ARGUS_ATTEMPT": "1.5"},
+        {"ARGUS_ATTEMPT": ""},
+        {"ARGUS_TASK_ID": ""},
+        {"ARGUS_RUN_KEY": ""},
+    ],
+)
+def test_deterministic_protocol_evidence_bad_identity_writes_nothing(
+    monkeypatch, capsys, relay, env_over
+):
+    for k, v in env_over.items():
+        monkeypatch.setenv(k, v)
+    for _ in range(8):
+        out, _err = run(monkeypatch, capsys, call())
+    assert out is not None and not relay.exists()
+
+
+def test_deterministic_protocol_evidence_bad_tool_name_writes_nothing(
+    monkeypatch, capsys, relay
+):
+    for _ in range(8):
+        run(monkeypatch, capsys, call("Bad Tool;rm"))
+    assert not relay.exists()

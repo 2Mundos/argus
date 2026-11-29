@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-11-20
+updated: 2026-11-29
 ---
 
 # Progress milestones
@@ -171,6 +171,9 @@ Any other kind, or `data` that does not match its kind, is `422 validation_faile
   nothing. The payload is the kind, the tool name and the count, plus the task, attempt
   and run key. Nothing free-form: no arguments, no output, no note field. The host
   builds the message.
+- **Bounds.** The hook ignores stdin over 1,000,000 characters, skips the append when the
+  relay file would pass 256 KiB (the delegate's `MILESTONE_RELAY_MAX_BYTES`), and has a
+  10 s timeout in the managed settings.
 - **It is evidence, not a decision.** A `looping` milestone may not change task state,
   a gate, a lease or a merge, and no automation may act on it. An operator who reads it
   must check the tool calls themselves before acting.
@@ -210,4 +213,5 @@ for each; regenerated `openapi.json` and `schema.d.ts`.
   - `node --test integrations/nanoclaw/engines/milestones.test.mjs`
   - `make test` runs the whole Python and Node suite.
 - Verified: unit and fake-API level only: the milestone API and model against an in-memory database, `milestones.mjs` through `node --test`, and the dashboard card and activity in jsdom tests.
+- Deterministic protocol evidence for `looping`: `tests/test_repeat_guard.py` runs the real hook and checks one record with the right identity; `argus-milestone-relay.test.ts` feeds it to the relay (one post at 8; stale, later-attempt, other-task, wrong-run-key and malformed lines post nothing). This is not proof of what a model sees; see the repeat-call draft.
 - Not verified: milestones reported by a real worker through `argus-delegate` on a real harness CLI; the NanoClaw relay (`argus-milestone-relay.ts`), whose vitest suite runs only through `integrations/nanoclaw/provision.sh check` against a NanoClaw checkout; the dashboard in a real browser; production.
