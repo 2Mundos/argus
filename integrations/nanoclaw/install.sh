@@ -53,6 +53,8 @@ cp "$here/argus-test-until.ts" "$target/src/channels/argus-test-until.ts"
 cp "$here/argus-task-signals.ts" "$target/src/channels/argus-task-signals.ts"
 cp "$here/argus-task-signals.test.ts" "$target/src/channels/argus-task-signals.test.ts"
 cp "$here/argus-workspace.test.ts" "$target/src/channels/argus-workspace.test.ts"
+cp "$here/argus-workspace-recovery.ts" "$target/src/channels/argus-workspace-recovery.ts"
+cp "$here/argus-workspace-recovery.test.ts" "$target/src/channels/argus-workspace-recovery.test.ts"
 # Task inputs (task-inputs spec): materialized by the channel, never by the container.
 cp "$here/argus-inputs.ts" "$target/src/channels/argus-inputs.ts"
 cp "$here/argus-inputs.test.ts" "$target/src/channels/argus-inputs.test.ts"

@@ -144,6 +144,8 @@ why you are here.
 - [Task checkpoint](specs/task-checkpoint.spec.md) — hash-verified, node-local
   preservation of a task's unpublished work and its restore by the next attempt,
   or a typed `env_checkpoint_*` block
+- [Task workspace recovery](specs/task-workspace-recovery.spec.md) — bounded
+  node-local preserve and restore of a task workspace across NanoClaw instances
 - [Task finalization](specs/task-finalization.spec.md) — which step an attempt is in
   (executing, checkpoint follow-up, unknown), fenced worker report, no implied
   preservation

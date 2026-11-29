@@ -859,6 +859,18 @@ def test_nanoclaw_checkpoint_dir_must_be_absolute() -> None:
         _sandboxed_pool(checkpoint_dir="relative/ckpt")
 
 
+def test_nanoclaw_workspace_recovery_dir_mounts_shared_store() -> None:
+    from argus_api.fleet.runtimes import container_spec
+
+    upsert = _sandboxed_pool(workspace_recovery_dir="/srv/nc-wsr")
+    pool = _pool_from_upsert("sbx", upsert)
+    spec = container_spec(pool, "i-1", ["t"], "http://argus")
+    assert spec.env["ARGUS_WORKSPACE_RECOVERY_DIR"] == "/srv/nc-wsr"
+    assert ("/srv/nc-wsr", "/srv/nc-wsr", "rw") in [
+        (m.host, m.container, m.mode) for m in spec.mounts
+    ]
+
+
 def test_nanoclaw_host_propagates_session_cpu_and_memory_quota() -> None:
     from argus_api.fleet.runtimes import container_spec
 

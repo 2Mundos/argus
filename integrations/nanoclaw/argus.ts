@@ -228,6 +228,7 @@ import {
   taskWorkspacePath,
   type WorkspaceResult,
 } from "./argus-workspace.js";
+import { restoreWorkspacePreservation } from "./argus-workspace-recovery.js";
 import { registerChannelAdapter } from "./channel-registry.js";
 
 export { taskAuthorizesMerge } from "./argus-merge-auth.js";
@@ -4034,6 +4035,32 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       if (restored.restored) {
         restoredWork = true;
         log.info("Restored checkpointed work", { task: task.id, checkpoint: restored.id });
+      }
+    }
+    const recoveryRoot = process.env.ARGUS_WORKSPACE_RECOVERY_DIR?.trim();
+    const hasWorkspace =
+      existed ||
+      restoredWork ||
+      (groupDir &&
+        (await lstat(taskWorkspacePath(groupDir, task.id)).then(
+          () => true,
+          () => false,
+        )));
+    if (needsWrite && recoveryRoot && task.attempt > 1 && groupDir && !hasWorkspace) {
+      const rec = await restoreWorkspacePreservation({
+        recoveryRoot,
+        groupDir,
+        taskId: task.id,
+        repositoryUrl: task.repository_url,
+        attempt: task.attempt,
+      });
+      if (!rec.ok) return { ok: false, reason: rec.reason, error: rec.error };
+      if (rec.restored) {
+        restoredWork = true;
+        log.info("Restored preserved task workspace", {
+          task: task.id,
+          preservation: rec.preservationId,
+        });
       }
     }
     if (needsWrite) {
