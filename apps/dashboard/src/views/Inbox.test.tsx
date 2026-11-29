@@ -96,12 +96,11 @@ vi.mock("../live", async () => {
         // still runs, then resolve it from the test-controlled flags below so
         // each state is deterministic without sleeps or polling.
         load();
-        const promise =
-          net.inboxLoading
-            ? net.inboxLoadingDeferred
-            : net.inboxLoadReject !== undefined
-              ? Promise.reject(net.inboxLoadReject)
-              : Promise.resolve(net.inboxLoadValue !== undefined ? net.inboxLoadValue : net.inbox);
+        const promise = net.inboxLoading
+          ? net.inboxLoadingDeferred
+          : net.inboxLoadReject !== undefined
+            ? Promise.reject(net.inboxLoadReject)
+            : Promise.resolve(net.inboxLoadValue !== undefined ? net.inboxLoadValue : net.inbox);
         net.inboxLoadPromise = promise as Promise<unknown>;
         promise.then(setData as (value: unknown) => void).catch((err) => setError(err));
       }, deps);
