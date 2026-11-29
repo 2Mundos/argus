@@ -388,6 +388,9 @@ why you are here.
 
 ### Reports
 
+- [Codex security acceptance (2026-11-29)](reports/2026-11-29.codex-security-acceptance.ref.md) —
+  unified runner receipt: worker isolation measurement, deterministic checks, blocked
+  runtime layer (no bwrap/docker/apparmor_parser; profile v2 never loaded); no deploy
 - [Checkpoint representation comparison (2026-11-21)](reports/2026-11-21.checkpoint-representation-comparison.ref.md) —
   hidden Git refs vs the current hash-verified checkpoint across the §5 dimensions, restore into a later
   attempt, workspace cleanup archive/restore and unsafe-revert detection; the current format is kept

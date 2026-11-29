@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-10-20
-updated: 2026-11-05
+updated: 2026-11-29
 ---
 
 # Codex worker sandbox profile (default on; profiles candidate)
@@ -187,6 +187,10 @@ byte-identical to the pristine install):
    `probe.sh` now treats a sandbox that does not bootstrap as `BOOTSTRAP-FAILED` (exit 3,
    every dependent check `NOT_EXECUTED`) and cannot pass a negative check that failed
    before its command started.
+3. `integrations/nanoclaw/security/acceptance.py` (+ `tests/test_security_acceptance.py`):
+   the unified operator acceptance runner. It wraps the existing offline validator and
+   `probe.sh` (it does not reimplement them), measures isolation from `/proc` and PATH,
+   and writes a bounded JSON receipt. `make codex-security-acceptance` is the entry point.
 
 **Not proven, and not claimed:**
 
@@ -203,17 +207,41 @@ dated report; narrow the `/**` mount rules; keep `off` only where architecture r
 
 ## Verification boundary
 
-- Commands:
-  - `integrations/nanoclaw/security/scripts/verify-install.sh <nanoclaw-git-checkout>` (offline: installs twice into a disposable
-    pristine checkout, `tsc --noEmit`, runs the driver and composition tests)
+- **Operator entry point:** `make codex-security-acceptance` runs
+  `integrations/nanoclaw/security/acceptance.py`. One runner covers both the sandbox
+  profile and the trusted-hook proof ([codex-hook-trust](codex-hook-trust.spec.md)).
+  - **Deterministic layer** (CI-safe with `--offline`): bun unit suites, the patcher
+    pytest, `scripts/validate-offline.sh` when `apparmor_parser` and `jq` exist,
+    artifact digests, observed agreement with
+    `installed-provider-preflight.ts`, `provider-source` (no hook/sandbox bypass;
+    needs `--runner-root`, else `pending`), and `profiles-match-provenance` (file
+    sha256 vs `PROVENANCE.md`; mismatch is `failed`). These do **not** prove runtime
+    safety; a green offline receipt still lists runtime checks under `pending`.
+  - **Runtime layer** (operator host with the measured boundary): `scripts/probe.sh`
+    inside a disposable container (scheduled only with **both** `--image REF` and
+    `--image-digest sha256:…`, and only after `docker image inspect` RepoDigests
+    contain that digest — mismatch is `failed`, never a pass), and the
+    installed-provider e2e. Receipt runtime fields (`sandboxProbe`,
+    `installedProviderE2e`, `hookTrustE2e`) are `null` when those checks were not
+    executed, else `{status, detail}`. Never mark a runtime check `passed` on
+    deterministic evidence alone.
+  - **Local-runtime** (`hook-trust-e2e`): `bun tests/e2e/codex-hook-trust-e2e.ts`
+    (non-offline; needs `codex` + `bun`). It proves the guard hook denies inside a
+    real codex app-server in this worktree; it does **not** prove the installed
+    provider and does **not** prove the sandbox profile. A denial failure is
+    `failed`, not a warning; `--offline` or missing tools leave it `pending`.
+- Other commands (detail under the runner, still valid alone):
+  - `integrations/nanoclaw/security/scripts/verify-install.sh <nanoclaw-git-checkout>`
   - `integrations/nanoclaw/security/scripts/validate-offline.sh`
-  - `integrations/nanoclaw/security/scripts/probe.sh` is the runtime probe; see
-    [RUNBOOK](../../integrations/nanoclaw/security/RUNBOOK.md).
-- Verified: offline only. The profile switch, the patches and the generated Docker
-  options are tested with a recording Docker CLI
+  - `integrations/nanoclaw/security/scripts/probe.sh` (see
+    [RUNBOOK](../../integrations/nanoclaw/security/RUNBOOK.md))
+- Verified: offline / deterministic only on the current worker. The profile switch, the
+  patches and the generated Docker options are tested with a recording Docker CLI
   (`integrations/nanoclaw/argus-codex-sandbox.test.ts`, `argus-codex-sandbox-composition.test.ts`).
 - Not verified: Bubblewrap under the profiles. v1 failed the first real probe and v2
   has not been loaded or run; whether a real Docker daemon accepts every generated
   option; the spawn path in `container-runner.ts` through `spawnContainer`; the first
   real task under the default-on profile. The contract is not met until a passing
-  probe log is attached as a dated report.
+  probe log is attached as a dated report. Live acceptance on this worker remains
+  **BLOCKED** (measured: no `bwrap`, no `docker`, no `apparmor_parser`, `unshare -U`
+  denied). Nothing here authorizes deploy or activation.
