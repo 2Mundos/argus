@@ -57,6 +57,7 @@ const KEEP_PER_TASK = 3;
 const LEASE_TTL_MS = 120_000;
 const LEASE_FILE = ".lease";
 const MANIFEST = "manifest.json";
+const RESOLUTION = "resolution.json";
 
 export type CheckpointFailureReason =
   | "env_checkpoint_unavailable" // expected, but absent, incomplete, or from another node
@@ -900,7 +901,10 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
       now,
       opts.leaseTtlMs ?? LEASE_TTL_MS,
     );
-    const ids = (await completeIds(dir)).sort();
+    // A resolved checkpoint's work is published: it is never restored again.
+    const ids: string[] = [];
+    for (const c of (await completeIds(dir)).sort())
+      if (!(await resolutionOf(path.join(dir, c)))) ids.push(c);
     let id: string;
     if (opts.expected) {
       if (!ids.includes(opts.expected.id))
@@ -1142,6 +1146,196 @@ export async function supersedeCheckpoints(opts: SupersedeOpts): Promise<Superse
       superseded.push(id);
     }
     return { ok: true, superseded, retained };
+  } catch (err) {
+    return toFailure(err, "env_checkpoint_invalid");
+  } finally {
+    if (release) await release();
+  }
+}
+
+/** The audited record that one checkpoint's work is published; bytes stay in the store. */
+export interface CheckpointResolution {
+  format: number;
+  task_id: string;
+  repository_url: string;
+  node_id: string;
+  checkpoint_id: string;
+  manifest_sha256: string;
+  published_sha: string;
+  branch: string;
+  actor: string;
+  reason: string;
+  resolved_at: string;
+}
+
+/**
+ * What the node hands the operator to post to Argus's attest route: the six identifying
+ * fields of the resolution (never the actor or reason, which are asserted, not verified)
+ * and the sha256 of their canonical JSON (sorted keys, no whitespace), which the API
+ * recomputes. It lets Argus check the record names the saved checkpoint and published
+ * commit; Argus cannot read the bytes, so the record is not proof on its own: Argus also
+ * requires its own forge observation of the merge.
+ */
+export interface ResolutionEvidence {
+  record: {
+    checkpoint_id: string;
+    manifest_sha256: string;
+    node_id: string;
+    published_sha: string;
+    repository_url: string;
+    task_id: string;
+  };
+  digest: string;
+}
+
+export function resolutionEvidence(r: CheckpointResolution): ResolutionEvidence {
+  const record = {
+    checkpoint_id: r.checkpoint_id,
+    manifest_sha256: r.manifest_sha256,
+    node_id: r.node_id,
+    published_sha: r.published_sha,
+    repository_url: r.repository_url,
+    task_id: r.task_id,
+  };
+  return { record, digest: sha256Of(JSON.stringify(record)) };
+}
+
+export type ResolveResult =
+  | {
+      ok: true;
+      resolution: CheckpointResolution;
+      evidence: ResolutionEvidence;
+      already: boolean;
+    }
+  | CheckpointFailure;
+
+async function resolutionOf(cdir: string): Promise<CheckpointResolution | null> {
+  const raw = await readFile(path.join(cdir, RESOLUTION), "utf8").catch(() => null);
+  if (raw === null) return null;
+  try {
+    return JSON.parse(raw) as CheckpointResolution;
+  } catch {
+    // Unreadable is not a resolution: the checkpoint keeps blocking.
+    return null;
+  }
+}
+
+export interface ResolveOpts {
+  groupDir: string | null;
+  storeRoot: string | null;
+  taskId: string;
+  attempt: number;
+  repositoryUrl: string | null | undefined;
+  /** The exact checkpoint to resolve (the `checkpoint:` reference the attempt reported). */
+  checkpoint: { id: string; sha256: string };
+  /** A host-side forge read: the published commit (branch head, or the PR's merge commit). */
+  published: PublicationProof | null | undefined;
+  /** Who decided and why: recorded, never evidence. */
+  actor: string;
+  reason: string;
+  nodeId?: string;
+  git?: GitRunner;
+  now?: () => number;
+  leaseTtlMs?: number;
+}
+
+/**
+ * Operator path for a stale `saved` checkpoint: record that its work is published, only on
+ * positive evidence, so the fence no longer treats it as unpublished work. On the node that
+ * wrote it and under the task's lease, the checkpoint must verify (manifest pin, files,
+ * task, repository, node), the proof's commit must be in the task workspace's history, and
+ * that commit must hold all of the manifest's work: every bundled ref an ancestor of it and
+ * every changed path byte-equal to the published entry (the same check as supersession).
+ * Any miss keeps the fence closed. The reason and actor are recorded, never accepted as
+ * evidence. Writes `resolution.json` beside the manifest and deletes nothing; restore then
+ * skips the checkpoint. Never touches the workspace or the network.
+ */
+export async function resolveStaleCheckpoint(opts: ResolveOpts): Promise<ResolveResult> {
+  const { groupDir, storeRoot, taskId, repositoryUrl, published, checkpoint } = opts;
+  const git = opts.git ?? defaultGit;
+  const now = opts.now ?? Date.now;
+  const nodeId = opts.nodeId ?? defaultNodeId();
+  if (!groupDir || !storeRoot || !repositoryUrl)
+    return fail(
+      "env_checkpoint_unavailable",
+      "the group directory, store or repository is not configured",
+    );
+  if (hasCredentials(repositoryUrl))
+    return fail("env_checkpoint_invalid", "the repository URL carries credentials");
+  if (!published) return fail("env_checkpoint_unavailable", "no publication proof");
+  const actor = opts.actor.trim();
+  const reason = opts.reason.trim();
+  if (!actor || !reason)
+    return fail("env_checkpoint_invalid", "an actor and a reason are required");
+  let release: (() => Promise<void>) | null = null;
+  try {
+    if (
+      published.taskId !== taskId ||
+      published.repositoryUrl !== repositoryUrl ||
+      published.branch !== taskBranch(taskId) ||
+      (published.nodeId !== undefined && published.nodeId !== nodeId) ||
+      !OID.test(published.sha)
+    )
+      throw new Failure("env_checkpoint_invalid", "the publication proof is for another task");
+    if (!CKPT_ID.test(checkpoint.id) || !SHA256.test(checkpoint.sha256))
+      throw new Failure("env_checkpoint_invalid", "the checkpoint reference is malformed");
+    const dir = await taskDir(storeRoot, taskId, false);
+    if (!dir)
+      throw new Failure("env_checkpoint_unavailable", "this node's store has no such checkpoint");
+    release = await acquireLease(
+      dir,
+      `resolve:${opts.attempt}`,
+      now,
+      opts.leaseTtlMs ?? LEASE_TTL_MS,
+    );
+    const { manifest, manifestSha256 } = await loadVerified(dir, checkpoint.id, {
+      taskId,
+      repositoryUrl,
+      nodeId,
+      sha256: checkpoint.sha256,
+    });
+    const cdir = path.join(dir, checkpoint.id);
+    const prior = await resolutionOf(cdir);
+    if (prior?.manifest_sha256 === manifestSha256 && prior.published_sha === published.sha)
+      return {
+        ok: true,
+        resolution: prior,
+        evidence: resolutionEvidence(prior),
+        already: true,
+      };
+    const ctx = await openWorkspace(groupDir, taskId, repositoryUrl, git);
+    if (!ctx) throw new Failure("env_checkpoint_unavailable", "the task has no workspace");
+    await assertInertGit(ctx, git);
+    const known = await git(
+      ["cat-file", "-t", `${published.sha}^{commit}`],
+      ctx.ws,
+      ctx.ceiling,
+    ).catch(() => "");
+    if (known !== "commit")
+      throw new Failure(
+        "env_checkpoint_unavailable",
+        "the published commit is not in the task workspace; fetch it first",
+      );
+    const why = await uncovered(ctx, dir, cdir, manifest, published.sha, git);
+    if (why) throw new Failure("env_checkpoint_conflict", `the work is not published: ${why}`);
+    const resolution: CheckpointResolution = {
+      format: FORMAT,
+      task_id: taskId,
+      repository_url: manifest.repository_url,
+      node_id: nodeId,
+      checkpoint_id: checkpoint.id,
+      manifest_sha256: manifestSha256,
+      published_sha: published.sha,
+      branch: manifest.branch,
+      actor,
+      reason: reason.slice(0, 500),
+      resolved_at: new Date(now()).toISOString(),
+    };
+    await writeFile(path.join(cdir, RESOLUTION), `${JSON.stringify(resolution, null, 2)}\n`, {
+      mode: 0o600,
+      flag: prior ? "w" : "wx",
+    });
+    return { ok: true, resolution, evidence: resolutionEvidence(resolution), already: false };
   } catch (err) {
     return toFailure(err, "env_checkpoint_invalid");
   } finally {

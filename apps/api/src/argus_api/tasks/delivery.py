@@ -659,6 +659,45 @@ class PrChecker:
             return unknown
         return ChangedFiles(head, tuple(dict.fromkeys(paths)))
 
+    async def head_in_merge(
+        self, conn: aiosqlite.Connection, ref: PrRef, head_sha: str, merge_sha: str
+    ) -> bool | None:
+        """Whether `head_sha` is an ancestor of (or equal to) `merge_sha`, from the
+        forge's own compare of `merge...head`: the head has nothing the merge lacks.
+        None (never a guess) on any failure or an answer it cannot read."""
+        login = await self.login(conn, ref)
+        if login is None:
+            return None
+        base, headers, basic = self._client(ref, login)
+        deadline = time.monotonic() + OVERALL_BUDGET_S
+        try:
+            async with httpx.AsyncClient(
+                transport=self.transport, timeout=TIMEOUT_S, follow_redirects=False
+            ) as client:
+                res = await self._get(
+                    client,
+                    f"{base}/compare/{merge_sha}...{head_sha}",
+                    headers,
+                    basic,
+                    deadline,
+                )
+                if res is None or res.status_code != 200:
+                    return None
+                body = res.json()
+        except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+            return None
+        if not isinstance(body, dict):
+            return None
+        status = body.get("status")  # GitHub
+        if isinstance(status, str):
+            if status in ("identical", "behind"):
+                return True
+            return False if status in ("ahead", "diverged") else None
+        total = body.get("total_commits")  # Gitea: commits of head not in merge
+        if isinstance(total, int) and not isinstance(total, bool):
+            return total == 0
+        return None
+
     async def login(
         self, conn: aiosqlite.Connection, ref: PrRef
     ) -> tuple[str, str] | None:

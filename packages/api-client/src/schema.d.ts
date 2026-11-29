@@ -3184,7 +3184,14 @@ export interface paths {
          *     claims (409 `claim_open`), live owners (409 `owner_live`), and attempts that
          *     already have a recorded checkpoint state (409 `checkpoint_already_recorded`); a
          *     recorded `failed` state is replaced only with `override_failed: true`, and the
-         *     audit event carries the previous state and detail.
+         *     audit event carries the previous state and detail. A recorded `saved` state is
+         *     replaced only by a resolution, which needs positive published evidence: the
+         *     forge-observed PR is merged and its merge commit equals `published_sha` (409
+         *     `publication_unproven`, `publication_mismatch`, `head_not_recorded`), and the
+         *     node's `resolution` record with its `resolution_digest` names exactly the recorded
+         *     `resolved_checkpoint` (409 `resolution_incomplete`, `resolution_record_mismatch`,
+         *     `resolution_digest_mismatch`, `checkpoint_ref_mismatch`, `checkpoint_not_saved`);
+         *     otherwise 409 `checkpoint_already_recorded`.
          */
         post: operations["attest_checkpoint_nothing_to_save_api_tasks__task_id__attempts__attempt__checkpoint_attest_post"];
         delete?: never;
@@ -5434,8 +5441,15 @@ export interface components {
             override_failed?: boolean;
             /** Owner Agent Id */
             owner_agent_id?: string | null;
+            /** Published Sha */
+            published_sha?: string | null;
             /** Reason */
             reason: string;
+            resolution?: components["schemas"]["CheckpointResolutionRecord"] | null;
+            /** Resolution Digest */
+            resolution_digest?: string | null;
+            /** Resolved Checkpoint */
+            resolved_checkpoint?: string | null;
         };
         /** CheckpointAttestationResult */
         CheckpointAttestationResult: {
@@ -5464,8 +5478,12 @@ export interface components {
             owner_status: "live" | "stale" | "ended" | "unknown";
             /** Previous State */
             previous_state?: string | null;
+            /** Published Sha */
+            published_sha?: string | null;
             /** Reason */
             reason: string;
+            /** Resolved Checkpoint */
+            resolved_checkpoint?: string | null;
             /** Task Id */
             task_id: string;
         };
@@ -5494,6 +5512,25 @@ export interface components {
              * @enum {string}
              */
             state: "running" | "saved" | "nothing_to_save" | "failed";
+        };
+        /**
+         * CheckpointResolutionRecord
+         * @description The node-side evidence of `resolveStaleCheckpoint` (`resolution.json`, these
+         *     fields only): which checkpoint it verified, against which published commit.
+         */
+        CheckpointResolutionRecord: {
+            /** Checkpoint Id */
+            checkpoint_id: string;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Node Id */
+            node_id: string;
+            /** Published Sha */
+            published_sha: string;
+            /** Repository Url */
+            repository_url: string;
+            /** Task Id */
+            task_id: string;
         };
         /** ClaimHoldingAgent */
         ClaimHoldingAgent: {

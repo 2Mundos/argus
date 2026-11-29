@@ -876,16 +876,27 @@ async def attest_checkpoint_nothing_to_save(
     body: finalization.CheckpointAttestation,
     db: DbDep,
     caller: AdminDep,
+    request: Request,
 ) -> finalization.CheckpointAttestationResult:
     """Admin attestation that one ended attempt left no unpublished work when its
     checkpoint step was never reported. Audited with actor and reason; refuses open
     claims (409 `claim_open`), live owners (409 `owner_live`), and attempts that
     already have a recorded checkpoint state (409 `checkpoint_already_recorded`); a
     recorded `failed` state is replaced only with `override_failed: true`, and the
-    audit event carries the previous state and detail."""
+    audit event carries the previous state and detail. A recorded `saved` state is
+    replaced only by a resolution, which needs positive published evidence: the
+    forge-observed PR is merged and its merge commit equals `published_sha` (409
+    `publication_unproven`, `publication_mismatch`, `head_not_recorded`), and the
+    node's `resolution` record with its `resolution_digest` names exactly the recorded
+    `resolved_checkpoint` (409 `resolution_incomplete`, `resolution_record_mismatch`,
+    `resolution_digest_mismatch`, `checkpoint_ref_mismatch`, `checkpoint_not_saved`);
+    otherwise 409 `checkpoint_already_recorded`."""
+    publication = await finalization.observe_publication(
+        db, request.app.state.pr_checker, task_id, body
+    )
     async with db.write() as tx:
         return await finalization.attest_nothing_to_save(
-            tx, task_id, attempt, body, caller.actor
+            tx, task_id, attempt, body, caller.actor, publication
         )
 
 

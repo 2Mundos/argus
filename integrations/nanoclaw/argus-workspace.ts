@@ -521,7 +521,8 @@ export function fencePriorWorkspaces(opts: {
       "env_workspace_prior_unavailable",
       `a checkpoint of unpublished work exists but is not restorable here: ` +
         `${unavailable.map(describePrior).join("; ")}. The checkpoint store of that node ` +
-        "must be reachable (ARGUS_CHECKPOINT_DIR) or the work published from there; " +
+        "must be reachable (ARGUS_CHECKPOINT_DIR) or the work published from there " +
+        "(an operator can then resolve the checkpoint against the published commit); " +
         "no empty workspace was created",
     );
   const unproven = elsewhere.filter(

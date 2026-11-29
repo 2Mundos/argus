@@ -150,7 +150,7 @@ Every reason is in `ENV_BLOCK_REASONS`: the task is **blocked**, never
 | `env_workspace_unpreserved_commits` | HEAD is not the task branch (another branch, or detached) and commits of the task branch or of a detached HEAD are on no remote-tracking ref. The error names the branch and the SHAs |
 | `env_workspace_limit` | A new workspace would exceed `ARGUS_TASK_WORKSPACE_MAX` |
 | `env_workspace_prior_unverified` | A retry would start empty but an earlier attempt on another instance is not proven to have left nothing (3.7) |
-| `env_workspace_prior_unavailable` | Such an attempt checkpointed unpublished work that this node cannot restore (3.7) |
+| `env_workspace_prior_unavailable` | Such an attempt checkpointed unpublished work that this node cannot restore (3.7); cleared only by restoring it, or by an operator resolution against published work |
 
 A missing repository lease keeps `env_repository_unavailable`; the workspace
 step does not run then. An existing origin URL with userinfo is reported as
@@ -244,7 +244,11 @@ unreported after that blocks. Otherwise nothing is created and the task is block
 attempt, with the attempt, owner, node, status and checkpoint step named:
 
 - `saved`: `env_workspace_prior_unavailable`. Its checkpoint is not in this node's store
-  ([task checkpoint](task-checkpoint.spec.md) refuses foreign-node checkpoints).
+  ([task checkpoint](task-checkpoint.spec.md) refuses foreign-node checkpoints). The one
+  way out besides restoring it is the audited operator resolution: the node that holds the
+  bytes verifies that a published commit covers them (task checkpoint 3.4.1) and the admin
+  attest route then records `nothing_to_save` for that attempt (task finalization 3.3.1).
+  The fence itself is unchanged and trusts nothing but the recorded step.
 - `failed`, `running` (never finished, so stale), not reported, or a server that sends no
   list on attempt > 1 (passes only when a workspace already exists or was restored, the
   legacy reuse): `env_workspace_prior_unverified`. Unknown is never reported as absent.

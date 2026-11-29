@@ -178,6 +178,39 @@ valid checkpoint of the task into `<group>/task-workspaces/<task id>`:
 The restore never uses the wrong branch: HEAD is set to the task branch before
 anything is applied, and the final state is compared with the manifest.
 
+## 3.4.1 Resolving a stale saved checkpoint
+
+A `saved` checkpoint whose bytes are unreachable from the claiming node keeps fencing the
+task ([task workspace](task-workspace.spec.md) 3.7) even after its work was published.
+`resolveStaleCheckpoint` is the bounded operator path, run on the node that wrote the
+checkpoint with a `PublicationProof` from a host-side forge read (the same shape as
+supersession; no new network code). Under the task's lease it requires, all of:
+
+- the checkpoint named by its exact `checkpoint:<id>:<sha256>` reference verifies (manifest
+  digest, files, task, branch, repository and node); a missing, incomplete, corrupt,
+  foreign-node or foreign-repository checkpoint fails closed;
+- the proof is for this task, repository, branch and node, and its commit is in the task
+  workspace's history;
+- that commit holds all of the checkpoint's work, by the supersession check: every bundled
+  ref is an ancestor of it (the manifest head resolves in the published history, such as
+  a merged PR's commit) and every staged, unstaged and untracked path is byte-equal, in
+  index and tree, to the published entry.
+
+Anything unverifiable or unpublished is `env_checkpoint_*` and changes nothing. The actor
+and reason are recorded and are never evidence: without a proof the call fails. On success it
+writes `resolution.json` beside the manifest (checkpoint, manifest digest, published commit,
+actor, reason, time) and deletes no bytes; restore skips a resolved checkpoint. The result
+also carries `resolutionEvidence`: the six identifying fields of the record (checkpoint id,
+manifest digest, published commit, node, task, repository; never the asserted actor or
+reason) and the sha256 of their canonical JSON (sorted keys, no whitespace). The operator
+posts the reference, the commit, that record and its digest to the admin attest route
+([task finalization](task-finalization.spec.md) 3.3.1). The record alone is not proof (the
+API cannot read the bytes): the route also requires its own forge observation that the PR
+merged as that commit, and replaces the `saved` state only then.
+
+`resolveStaleCheckpoint` has no caller in the channel yet: running it and posting its
+evidence is a manual operator step, so the spec's status stays as is until a command wires it.
+
 ## 3.5 Concurrency and leases
 
 Save and restore of one task take a lease file in the task directory (exclusive
