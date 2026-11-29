@@ -466,7 +466,13 @@ export type PriorWorkspace = {
   owner_node_id?: string | null;
   owner_status?: "live" | "stale" | "ended" | "unknown";
   checkpoint_state?: "running" | "saved" | "nothing_to_save" | "failed" | null;
+  /** The attempt's completion was accepted; absent from older servers (false). */
+  completed?: boolean;
 };
+
+/** A completed attempt whose later checkpoint step failed: an audit note, nothing unpublished. */
+const completedFailed = (p: PriorWorkspace) =>
+  p.completed === true && p.checkpoint_state === "failed";
 
 const describePrior = (p: PriorWorkspace): string =>
   `attempt ${p.attempt} ran on agent ${p.owner_agent_id}` +
@@ -539,7 +545,9 @@ export function fencePriorWorkspaces(opts: {
   // showed the earlier foreign work was absorbed, so only a recorded `saved`/`nothing_to_save`
   // step advances the cutoff.
   const reconciled = (p: PriorWorkspace) =>
-    p.checkpoint_state === "saved" || p.checkpoint_state === "nothing_to_save";
+    p.checkpoint_state === "saved" ||
+    p.checkpoint_state === "nothing_to_save" ||
+    completedFailed(p);
   let cutoff = -1;
   for (const [i, p] of opts.prior.entries()) {
     if (mine(p) && reconciled(p)) cutoff = i;
@@ -588,6 +596,7 @@ export function fencePriorWorkspaces(opts: {
   const unproven = elsewhere.filter(
     (p) =>
       p.checkpoint_state !== "nothing_to_save" &&
+      !completedFailed(p) &&
       !reconciledByRestore(p) &&
       !reconciledByPreservation(p) &&
       !opts.publishedHead,

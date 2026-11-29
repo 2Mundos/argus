@@ -89,7 +89,11 @@ is rewritten.
 After an attempt that did not complete, and after its session closed, the channel
 checkpoints the workspace if the task has `repository:write`. A clean workspace or
 a missing one saves nothing. Saving is best effort: a failure is logged and never
-changes the attempt's outcome. It is read-only on the workspace (git is run with
+changes the attempt's outcome. A `failed` step on an attempt whose structured completion
+was accepted never fences a later claim: the server marks that claim row `completed`
+in `prior_workspaces` and records a `task.checkpoint_failed_after_completion` audit event
+(the row keeps `failed` as the audit record), because the completion already published the
+work. A `failed` step on an attempt that did not complete still blocks. It is read-only on the workspace (git is run with
 hooks and fsmonitor disabled).
 
 Git runs on the host, but the workspace's `.git` is written by the worker, and

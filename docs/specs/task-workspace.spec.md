@@ -206,8 +206,9 @@ earlier claim row of the task across all retry generations, oldest first, ordere
 row (`task_attempts.id`) and excluding the current claim — not by the `attempt` number,
 which restarts at 1 after an operator retry (`retry_task`). Each entry carries `attempt`,
 `owner_agent_id`, `owner_node_id`, `owner_status` and `checkpoint_state` (what the worker
-reported: `running`, `saved`, `nothing_to_save`, `failed`, or null for nothing reported).
-No path, no checkpoint reference.
+reported: `running`, `saved`, `nothing_to_save`, `failed`, or null for nothing reported)
+and `completed` (the attempt's completion was accepted; an older server omits it, read as
+false). No path, no checkpoint reference.
 
 For a task with `repository:write`, `runTask` checks this list after the checkpoint restore
 and before `prepareTaskWorkspace`, whether the workspace is missing, restored or already
@@ -217,7 +218,8 @@ retry generation whenever earlier generations exist. A genuinely first claim (em
 `prior_workspaces`) passes, and an older server that omits `prior_workspaces` still passes
 on attempt 1. Ordering and the reconciliation cutoff follow claim-row sequence (the order of
 `prior_workspaces`), not `attempt` numbers. Attempts owned by this agent only advance the
-cutoff when their checkpoint step ended (`saved` or `nothing_to_save`): the checkpoint step
+cutoff when their checkpoint step ended (`saved` or `nothing_to_save`, or `failed` on a
+`completed` attempt, whose work the completion already published): the checkpoint step
 only runs once the fence passes and `prepareTaskWorkspace` succeeds. A claim the fence
 refuses without this attempt having changed anything holds no work: no workspace was
 created here, the workspace equals the verified checkpoint it just restored, or an older
@@ -230,7 +232,8 @@ unproven or unpublished work records nothing, and an attempt that did real work 
 without a checkpoint is still refused by its existing reason. Claim rows older than a reconciled one
 are ignored (same-instance behaviour is unchanged). A claim that died, was blocked or was
 released before its checkpoint ended (no step, `running`, `failed`) proves nothing and
-fences nothing off. Each claim row after the cutoff by another agent must be proven empty,
+fences nothing off; a `failed` step on a `completed` attempt is an audit note and does not
+block ([task checkpoint](task-checkpoint.spec.md) 3.3). Each claim row after the cutoff by another agent must be proven empty,
 and the only proof is a recorded `nothing_to_save` state — reported by that worker
 after checking the workspace is clean and fully published (including completed
 attempts and hosts without a checkpoint store), or attested by an admin for an
@@ -250,7 +253,8 @@ attempt, with the attempt, owner, node, status and checkpoint step named:
   attest route then records `nothing_to_save` for that attempt (task finalization 3.3.1).
   The fence itself is unchanged and trusts nothing but the recorded step. A preserved
   workspace does not substitute for the checkpoint's bytes, so it never clears this row.
-- `failed`, `running` (never finished, so stale), not reported, or a server that sends no
+- `failed` (unless the attempt's own structured completion was accepted, which is the
+  durable proof its work was published), `running` (never finished, so stale), not reported, or a server that sends no
   list on attempt > 1 (passes only when a workspace already exists or was restored, the
   legacy reuse): `env_workspace_prior_unverified`. Unknown is never reported as absent.
 

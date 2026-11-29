@@ -803,6 +803,15 @@ describe("fencePriorWorkspaces: an empty workspace on another instance needs pro
     }
   });
 
+  it("a completed attempt's failed checkpoint does not fence; an uncompleted one still does", () => {
+    const failed = { attempt: 1, owner_agent_id: "agent-a", checkpoint_state: "failed" as const };
+    expect(fence([prior({ ...failed, completed: true })], "agent-b", 2)).toBeNull();
+    expect(fence([prior({ ...failed, completed: false })], "agent-b", 2)?.reason).toBe(
+      "env_workspace_prior_unverified",
+    );
+    expect(fence([prior(failed)], "agent-b", 2)?.reason).toBe("env_workspace_prior_unverified");
+  });
+
   it("an older server's silence only passes with local work", () => {
     const o = { attempt: 2, selfAgentId: "agent-b", prior: undefined };
     expect(fencePriorWorkspaces({ ...o, hasLocalWork: true })).toBeNull();

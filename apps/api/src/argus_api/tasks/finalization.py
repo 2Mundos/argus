@@ -225,6 +225,7 @@ async def prior_workspaces(
             checkpoint_state=row["checkpoint_state"]
             if row["checkpoint_state"] in _REPORTED_STATES
             else None,
+            completed=row["claim_end_action"] == "complete",
         )
         for row in rows
     ]
@@ -285,6 +286,16 @@ async def report_checkpoint(
         " checkpoint_detail = ? WHERE id = ?",
         (report.state, ts(tx.now), report.detail, row["id"]),
     )
+    if report.state == "failed" and row["claim_end_action"] == "complete":
+        # The accepted completion stands; the failed step is only an audit note.
+        await events.record(
+            tx,
+            agent_id,
+            "task",
+            task_id,
+            "task.checkpoint_failed_after_completion",
+            {"attempt": attempt, "attempt_id": row["id"], "detail": report.detail},
+        )
 
 
 FENCE_REFUSALS = frozenset(
