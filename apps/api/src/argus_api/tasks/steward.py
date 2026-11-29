@@ -296,6 +296,43 @@ async def _stop(
     )
 
 
+async def repair_child(
+    conn: aiosqlite.Connection,
+    parent: aiosqlite.Row,
+    forge: deliverable.ForgeRead | None,
+    reviewed_pr: str | None,
+    reviewed_head: str | None,
+    now: Any,
+) -> aiosqlite.Row | None:
+    """The unfinished approving child `step` would hand the repair to now, else None.
+    Mirrors `step`'s gates for that path, so a sweep may let that child run on."""
+    task_id = parent["id"]
+    if (
+        forge is None
+        or parent["state"] != TaskState.IN_REVIEW
+        or parent["block_reason"] != indep.AWAITING_FORGE
+        or parent["kind"] == indep.CODE_REVIEW_KIND
+        or Deliverable(parent["deliverable"]) not in FORGE_DELIVERABLES
+        or await decisions.open_ids(conn, "task", task_id, (DecisionKind.REVIEW,))
+    ):
+        return None
+    setting, _ = await indep._load_settings(conn, parent["project"])
+    if setting.mode == "off" or setting.max_repairs <= 0:
+        return None
+    child = await _approving_child(conn, parent, setting, reviewed_pr, reviewed_head)
+    if (
+        child is None
+        or await repaired_for_approval(conn, task_id)
+        or await repairs_requested(conn, task_id) >= setting.max_repairs
+    ):
+        return None
+    forge_policy = readiness.forge_review_policy(
+        await settings_svc.forge_agentic_review_required(conn, parent["project"])
+    )
+    found = classify(forge.delivery, forge_policy, now, reviewed_pr, reviewed_head)
+    return child if found is not None and found[0] != ["pr_closed"] else None
+
+
 async def step(
     tx: Tx,
     parent: aiosqlite.Row,

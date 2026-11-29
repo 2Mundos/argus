@@ -885,3 +885,68 @@ async def test_a_spent_budget_opens_the_decision_instead_of_dispatching(
     assert len(await events(db, task_id, steward.STOPPED_EVENT)) == 1
     async with db.read() as conn:
         assert (await service.task_row(conn, child_id))["continuation"] is None
+
+
+async def test_the_sweep_dispatches_a_repair_to_an_unclaimed_approving_child(
+    db: Database, clock: FakeClock, forge_now: Forge
+) -> None:
+    task_id, child_id = await approved_by_child(db, clock, forge_now, state="ready")
+    assert await sweep_one(db, task_id) is False
+    async with db.read() as conn:
+        child = await service.task_row(conn, child_id)
+        parent_row = await service.task_row(conn, task_id)
+    assert_names_check_head_and_pr(json.loads(child["continuation"])["objective"])
+    assert (parent_row["state"], "PR repair" in parent_row["spec"]) == (
+        "in_review",
+        False,
+    )
+    (asked,) = await events(db, task_id, steward.REQUESTED_EVENT)
+    assert asked["child_id"] == child_id
+    # The child is still working: another sweep neither dispatches nor stops.
+    await sweep_one(db, task_id)
+    assert len(await events(db, task_id, steward.REQUESTED_EVENT)) == 1
+    assert await events(db, task_id, steward.STOPPED_EVENT) == []
+
+
+async def test_the_sweep_steers_a_leased_approving_child(
+    db: Database, clock: FakeClock, forge_now: Forge
+) -> None:
+    task_id, child_id = await approved_by_child(db, clock, forge_now, state="claimed")
+    assert await sweep_one(db, task_id) is False
+    async with db.read() as conn:
+        (steer,) = (await steers.list_steers(conn, child_id, None)).items
+    assert_names_check_head_and_pr(steer.message)
+
+
+async def test_the_sweep_waits_on_a_ready_pr_while_the_child_is_active(
+    db: Database, clock: FakeClock, forge_now: Forge
+) -> None:
+    task_id, child_id = await approved_by_child(db, clock, forge_now, state="ready")
+    forge_now.current = seen(PrState.OPEN, CheckState.SUCCESS, clock)
+    assert await sweep_one(db, task_id) is False
+    assert await outcome(db, task_id) == ("in_review", "awaiting_forge", 0)
+    assert await events(db, task_id, steward.REQUESTED_EVENT) == []
+    async with db.read() as conn:
+        assert (await service.task_row(conn, child_id))["continuation"] is None
+
+
+async def test_the_sweep_does_not_dispatch_when_the_budget_is_spent(
+    db: Database, clock: FakeClock, forge_now: Forge
+) -> None:
+    task_id, child_id = await approved_by_child(db, clock, forge_now, state="ready")
+    await configure(db, 0)
+    assert await sweep_one(db, task_id) is False
+    assert await events(db, task_id, steward.REQUESTED_EVENT) == []
+    async with db.read() as conn:
+        assert (await service.task_row(conn, child_id))["continuation"] is None
+
+
+async def test_the_sweep_repairs_the_parent_when_there_is_no_approving_child(
+    db: Database, clock: FakeClock, forge_now: Forge
+) -> None:
+    task_id = await waiting(db, clock, forge_now, max_repairs=1)
+    forge_now.current = broken(clock)
+    await sweep_one(db, task_id)
+    assert (await outcome(db, task_id))[0] == "ready"
+    (asked,) = await events(db, task_id, steward.REQUESTED_EVENT)
+    assert "child_id" not in asked
