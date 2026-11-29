@@ -1,0 +1,225 @@
+---
+status: partial
+created: 2026-11-28
+updated: 2026-11-29
+---
+
+# Task workspace recovery: node-local preservation across NanoClaw instances
+
+# 1. Purpose and Scope
+
+When a task retries on another NanoClaw instance on the same node, its unpublished
+work stays in the first instance's directory. [Task workspace](task-workspace.spec.md)
+3.7 refuses to start empty without proof, which is correct but blocks operators
+when work is still on disk and no shared [checkpoint](task-checkpoint.spec.md)
+applies. This spec defines a bounded, node-local path to **preserve** a task
+workspace from one instance directory and **restore** it into another instance's
+task workspace, with hash-verified manifests, task and claim provenance,
+authorization, and fail-closed behaviour. It complements checkpoints; it does
+not replace them.
+
+The scope is the Argus API (preserve/list/verify routes and operator CLI), the
+shared pool mount and channel restore (`integrations/nanoclaw/argus-workspace-recovery.ts`),
+and the extension to [task workspace](task-workspace.spec.md) 3.7 fencing.
+
+# 2. Non-Goals
+
+- No schema change: provenance and archives live on the node's filesystem only.
+- No cross-node transfer, no new network service, no automatic publish or push.
+- No repair or reset of a live workspace; preserve is read-only on the source.
+- No secrets in manifests, responses or logs; sensitive paths follow
+  [workspace cleanup](workspace-cleanup.spec.md) 3.5 rules via `workspace_archive`.
+- No replacement of checkpoints when a pool already shares `checkpoint_dir`.
+- No Python on the NanoClaw host: restore is pure TypeScript (the host image is
+  `node:22-trixie-slim` and has neither Python nor `apps/api/src`).
+
+# 3. Decisions Made
+
+## 3.1 Store layout and pool mount
+
+- Store: an absolute directory on the Docker host, configured as
+  `nanoclaw.workspace_recovery_dir` on a pool (optional). Every instance of the
+  pool mounts it read-write at the same path and receives
+  `ARGUS_WORKSPACE_RECOVERY_DIR`.
+- Layout: `<recovery_dir>/<task id>/<preservation id>/`, where `preservation id`
+  is `YYYYMMDDhhmmss-<12 hex>` (same shape as a checkpoint id prefix).
+- A directory without a verified manifest is ignored on list and restore.
+- Bounds: `ARGUS_WORKSPACE_RECOVERY_MAX_BYTES` (default 256 MiB, same default as
+  checkpoints) per preservation; archive uses the shared `workspace_archive` rules.
+
+## 3.2 Integrity manifest and provenance
+
+Each preservation reuses the workspace-cleanup archive format (`format: 1`) plus:
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | Always `"task_workspace_preservation"` |
+| `has_wip` | Top-level bool: whether the scanned repository had unpublished work |
+| `repository_url` | Normalized URL, no credentials |
+| `branch` | Task branch at preservation time |
+| `provenance` | Object below (None fields omitted) |
+
+Provenance fields:
+
+| Field | Meaning |
+| --- | --- |
+| `task_id` | Canonical task uuid |
+| `attempt` | Attempt number preserved |
+| `claim_id` | `task_attempts.id` row when known |
+| `agent_id` | Holder of the source workspace |
+| `owner_node_id` | Last reported node id, or null |
+| `source_instance_id` | NanoClaw instance directory name |
+| `repository_url` | Normalized URL, no credentials |
+| `branch` | Task branch at preservation time |
+| `preserved_at` | ISO timestamp |
+| `preserved_by` | Actor (`admin:…`, `cli`, operator id) |
+
+Manifest bytes are written with `json.dumps(..., indent=2, sort_keys=True)`.
+`manifest.sha256` is the sha256 of those exact bytes (mode `0600`). After write,
+`workspace_archive.verify` re-hashes every artifact and the digest is checked;
+any mismatch is discarded and the API returns fail-closed.
+
+## 3.3 Authorization
+
+| Action | Who |
+| --- | --- |
+| Preserve from a source instance path | Admin only (REST/CLI on the host) |
+| List preservations for a task | Manager or worker with task read grant |
+| Restore into the local instance | The channel on claim, when the directory is set |
+| Verify one preservation | Manager or admin (metadata + re-hash) |
+
+Preserve refuses when the source path does not resolve under the pool's
+`instances_root`, the task id directory name is not a canonical uuid, or the
+group folder is not `argus-<pool>-<instance id prefix>`.
+
+## 3.4 Preserve (API host, Python)
+
+1. Resolve `<instances_root>/<source instance>/groups/<group>/task-workspaces/<task id>`.
+2. Scan **only** that directory (`workspace_archive.scan` with `base` = the task
+   workspace and its single repo at `rel == "."`); never the whole group and never
+   a sibling task. Refuse `workspace_missing` when it is not a git repository.
+3. Archive under `<recovery_dir>/<task id>/<preservation id>/`, rewrite the
+   manifest with `kind`, `provenance`, `repository_url`, `branch`, `has_wip`,
+   write `manifest.sha256`, verify, `0700`. The source tree is never modified.
+4. Record `task.workspace_preserved` (attempt, preservation id, source instance,
+   `has_wip`) in a short write **after** the archive finishes outside the
+   transaction (`tx.now` for the event timestamp).
+
+If there is no WIP, the archive still records the empty repository state
+(`has_wip: false`).
+
+## 3.5 Restore (channel, pure TypeScript)
+
+On attempt > 1, after [checkpoint](task-checkpoint.spec.md) restore and before
+`fencePriorWorkspaces`, when `ARGUS_WORKSPACE_RECOVERY_DIR` is set, the local
+task workspace was absent before this claim, and checkpoint restore did not
+create one:
+
+1. List verified preservations for the task, newest first (omit corrupt or
+   digest-mismatched directories).
+2. The newest verified entry must match this claim or the restore refuses
+   (`env_workspace_prior_unavailable`, redacted reason):
+   - `provenance.task_id` equals the claim task id (canonical uuid)
+   - `repository_url` matches via `sameRepositoryRemote`
+   - `branch`, when present, equals `taskBranch(taskId)`
+   - `provenance.attempt <` this claim's attempt (never same or newer)
+   - destination must not already exist; workspace root must resolve under
+     `<groupDir>/task-workspaces`
+3. If none is verified, return `{ok:true, restored:false}` (no silent apply).
+4. Rebuild into a `.tmp-restore-<taskId>-<hex>` sibling with hardened `git`
+   (`GIT_*` stripped, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CEILING_DIRECTORIES`,
+   `core.hooksPath=/dev/null`) and `tar` for the untracked archive:
+   `git init -q --template=`, symbolic-ref HEAD, fetch the named bundle,
+   reset when the manifest has a head (then require a clean index/worktree
+   against that commit), apply staged/unstaged patches by the exact artifact
+   names in `repos[0].artifacts`, extract `untracked.tar` only after validating
+   every `tar -tf` member (refuse absolute, `..`, empty parts; refuse non-regular
+   / non-symlink members). Missing `tar` fails closed.
+5. Re-check HEAD against the manifest head when present; discard the temp dir
+   on any mismatch.
+6. `rename(tmp, dest)`; remove the temp dir on every failure path.
+7. Return `{ok:true, restored:true, preservationId, proof}` with the
+   `PreservationProof` below. A refused restore blocks the claim.
+
+## 3.6 Fencing proof integration
+
+After a verified preservation restore, `hasLocalWork` is true and
+`refusedNoWork` stays **false** (this attempt holds real restored work, so its
+own checkpoint must still be saved at the end). The fence accepts an optional
+`preservationProof` applied to the same `elsewhere` set as the checkpoint
+`restoreProof`, independently of it:
+
+`priorReconciledByPreservationProof(prior, proof, ctx)` is true only when:
+
+- `prior.checkpoint_state !== "saved"` — a preservation **never** clears a
+  `saved` row (those bytes may be newer than the preservation; the claim keeps
+  `env_workspace_prior_unavailable`)
+- `prior.attempt === proof.attempt` (exact equality)
+- `proof.taskId === ctx.taskId` and
+  `sameRepositoryRemote(proof.repositoryUrl, ctx.repositoryUrl)`
+- `proof.preservationId` matches `^[0-9]{14}-[0-9a-f]{12}$`,
+  `proof.manifestSha256` matches `^[0-9a-f]{64}$`,
+  `proof.branch === taskBranch(proof.taskId)`
+
+Ambiguity between two foreign rows of the same attempt reconciles neither (same
+one-row-per-attempt rule as checkpoint restore). `hasLocalWork` alone still
+reconciles nothing. A `saved` row still blocks unless a checkpoint restore proof
+reconciles it.
+
+## 3.7 Operator recovery entrypoint
+
+`python -m argus_api.fleet.task_workspace_recovery`:
+
+- `preserve <group dir> <task id> <recovery dir> <provenance.json>`
+- `restore <archive dir> <workspace path>` (API-host operator helper)
+- `verify <archive dir>`
+- `list <recovery dir> <task id>`
+
+The REST API mirrors preserve (admin) and list (manager). Verify is available to
+managers via the shared verify path on the store.
+
+# 4. Open Questions
+
+- Should a successful preserve also write a checkpoint into a shared `checkpoint_dir`
+  when both mounts are configured?
+- Retention: how many preservations per task and for how long?
+- Should restore report a `wip` observation with a stable preservation reference?
+
+## Open items
+
+- **Dashboard and MCP tools** for preserve/list beyond the admin REST routes and
+  `get_task_recovery` metadata.
+- **Automatic preserve** when an instance is terminated with unpublished task
+  workspace work (ties to workspace cleanup, not started).
+
+# 5. Constraints
+
+- Single node ([single-node](single-node.spec.md)): local filesystem only.
+- Never modify the source workspace during preserve.
+- English only in manifests, errors and audit events.
+
+# 6. Implementation Consequences
+
+- `apps/api/src/argus_api/fleet/task_workspace_recovery.py`: preserve, list,
+  verify, operator CLI restore; `test_task_workspace_recovery.py`.
+- `apps/api/src/argus_api/tasks/workspace_recovery.py`: path resolution, API
+  models, audit events (archive outside `db.write()`).
+- `apps/api/src/argus_api/tasks/routes.py`: admin preserve and manager list routes.
+- `packages/core/src/argus_core/fleet.py`: optional `workspace_recovery_dir`;
+  `apps/api/src/argus_api/fleet/runtimes.py`: mount and env.
+- `integrations/nanoclaw/argus-workspace-recovery.ts` + test (pure TypeScript
+  restore); `argus-workspace.ts` `PreservationProof` /
+  `priorReconciledByPreservationProof`; `argus.ts` `workspacePreflight` calls
+  restore after checkpoint restore and before the fence.
+- [Task workspace](task-workspace.spec.md): cross-instance open item narrows to
+  cross-node transfer (still out of scope).
+
+## Verification boundary
+
+- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_workspace_recovery.py`;
+  `integrations/nanoclaw/provision.sh check` for `argus-workspace-recovery.test.ts`
+  and the preservation-proof cases in `argus-workspace.test.ts`.
+- Verified: disposable git fixtures, shared recovery directory on a temporary
+  filesystem; API preserve/list with in-memory database.
+- Not verified: production pool mounts, multi-node, or a full worker image claim loop.
+  Node / pnpm suites cannot run in every API-only checkout.

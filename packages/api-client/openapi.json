@@ -16161,6 +16161,18 @@
               }
             ],
             "title": "User"
+          },
+          "workspace_recovery_dir": {
+            "anyOf": [
+              {
+                "pattern": "^/",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace Recovery Dir"
           }
         },
         "required": [
@@ -16257,6 +16269,18 @@
               }
             ],
             "title": "User"
+          },
+          "workspace_recovery_dir": {
+            "anyOf": [
+              {
+                "pattern": "^/",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace Recovery Dir"
           }
         },
         "required": [
@@ -16267,6 +16291,7 @@
           "docker_socket",
           "agent_image_archive",
           "checkpoint_dir",
+          "workspace_recovery_dir",
           "repositories",
           "user",
           "group_add"
@@ -30447,6 +30472,144 @@
         "title": "WorkspaceFacts",
         "type": "object"
       },
+      "WorkspacePreservationSummary": {
+        "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "attempt": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt"
+          },
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch"
+          },
+          "has_wip": {
+            "default": false,
+            "title": "Has Wip",
+            "type": "boolean"
+          },
+          "preservation_id": {
+            "title": "Preservation Id",
+            "type": "string"
+          },
+          "preserved_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preserved At"
+          },
+          "source_instance_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Instance Id"
+          },
+          "verified": {
+            "title": "Verified",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "preservation_id",
+          "verified"
+        ],
+        "title": "WorkspacePreservationSummary",
+        "type": "object"
+      },
+      "WorkspacePreserveRequest": {
+        "properties": {
+          "attempt": {
+            "minimum": 1.0,
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "source_instance_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Instance Id"
+          }
+        },
+        "required": [
+          "attempt"
+        ],
+        "title": "WorkspacePreserveRequest",
+        "type": "object"
+      },
+      "WorkspacePreserveResult": {
+        "properties": {
+          "attempt": {
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "has_wip": {
+            "title": "Has Wip",
+            "type": "boolean"
+          },
+          "preservation_id": {
+            "title": "Preservation Id",
+            "type": "string"
+          },
+          "source_instance_id": {
+            "title": "Source Instance Id",
+            "type": "string"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "preservation_id",
+          "attempt",
+          "source_instance_id",
+          "has_wip"
+        ],
+        "title": "WorkspacePreserveResult",
+        "type": "object"
+      },
       "Yield": {
         "description": "What the fleet got for what it spent (worker efficiency draft, P8).",
         "properties": {
@@ -43908,6 +44071,114 @@
           }
         ],
         "summary": "Unblock Task",
+        "tags": [
+          "tasks"
+        ]
+      }
+    },
+    "/api/tasks/{task_id}/workspace-preservations": {
+      "get": {
+        "description": "Verified task workspace preservations on this node's recovery store (metadata).",
+        "operationId": "list_workspace_preservations_api_tasks__task_id__workspace_preservations_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/WorkspacePreservationSummary"
+                  },
+                  "title": "Response List Workspace Preservations Api Tasks  Task Id  Workspace Preservations Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Workspace Preservations",
+        "tags": [
+          "tasks"
+        ]
+      },
+      "post": {
+        "description": "Admin: preserve one attempt's task workspace from its instance directory.",
+        "operationId": "preserve_task_workspace_route_api_tasks__task_id__workspace_preservations_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspacePreserveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspacePreserveResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Preserve Task Workspace Route",
         "tags": [
           "tasks"
         ]

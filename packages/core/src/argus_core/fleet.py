@@ -224,6 +224,9 @@ class NanoclawOptions(BaseModel):
     # Docker host, mounted rw at the same path in every instance of the pool and
     # passed as ARGUS_CHECKPOINT_DIR. Absent: no store (checkpoints disabled).
     checkpoint_dir: str | None = Field(default=None, pattern=r"^/")
+    # Node-local task workspace preservation store (task-workspace-recovery.spec.md):
+    # shared across instances; ARGUS_WORKSPACE_RECOVERY_DIR. Absent: disabled.
+    workspace_recovery_dir: str | None = Field(default=None, pattern=r"^/")
     # Explicit project -> HTTPS repository allowlist; values are not secrets.
     repositories: dict[str, str] = {}
     user: str | None = None  # "uid:gid" to run the host container as
