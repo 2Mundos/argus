@@ -2288,7 +2288,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
     failedRole: "harness" | "executor";
   } | null = null;
   let completedAttempt: string | null = null; // "<task>:<attempt>" once Argus accepted the result
-  let fencedEmpty = false; // the fence refused the claim and no workspace exists here
+  let refusedNoWork = false; // the fence refused the claim and this attempt holds no unpublished work
   let workspacePreparedAttempt: string | null = null; // "<task>:<attempt>" once workspacePreflight prepared it
   let recycleOnLease = false; // the runtime must stop before the next claim/lease writes another account
   let engineInUse: string | null = null; // the harness the leased account selected
@@ -3994,7 +3994,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
   async function workspacePreflight(
     task: ArgusTask,
   ): Promise<WorkspaceResult | CheckpointFailure | null> {
-    fencedEmpty = false;
+    refusedNoWork = false;
     if (!task.repository_url) return null;
     const needsWrite = task.required_capabilities?.includes("repository:write") ?? false;
     let groupDir: string | null;
@@ -4077,8 +4077,16 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
         }
       }
       if (fenced) {
-        // Refused before anything was created or restored: this attempt holds no work.
-        fencedEmpty = !existed && !restoredWork && restoreProof === undefined;
+        // This attempt changed nothing: no workspace here, one proven equal to the verified
+        // checkpoint it restored, or an older one proven clean and fully published.
+        refusedNoWork =
+          restoreProof !== undefined ||
+          !existed ||
+          (await checkWorkspaceClean({
+            groupDir,
+            taskId: task.id,
+            repositoryUrl: task.repository_url,
+          }).then((c) => c.ok && c.clean));
         return { ok: false, reason: fenced.reason, error: fenced.error };
       }
     }
@@ -4646,6 +4654,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       if (envBlock) {
         // The environment is broken, not the task: a retry would hit the same wall,
         // so block it with a typed reason instead of spending an attempt.
+        const isFenceRefusal = envBlock.reason.startsWith("env_workspace_prior_");
         log.warn("Environment preflight failed; blocking the task", {
           task: task.id,
           reason: envBlock.reason,
@@ -4656,6 +4665,8 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
             attempt: task.attempt,
             reason: envBlock.reason,
             error: redactSessionTail(envBlock.error).slice(0, 1500),
+            // The server records the refusal's checkpoint step with the block, durably.
+            ...(refusedNoWork && isFenceRefusal ? { workspace_refused: true } : {}),
           })
           .catch((err) => {
             log.error("Could not block the task after the environment preflight failed", {
@@ -4664,8 +4675,8 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
               err: redactSessionTail(String(err)),
             });
           });
-        // The refused attempt holds no work, so say so: the next claim's fence needs it.
-        if (fencedEmpty && envBlock.reason.startsWith("env_workspace_prior_")) {
+        // An older server ignores `workspace_refused`: say it with the report it accepts.
+        if (refusedNoWork && isFenceRefusal) {
           await reportCheckpoint(task, "running");
           await reportCheckpoint(
             task,

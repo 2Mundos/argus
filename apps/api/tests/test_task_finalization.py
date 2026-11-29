@@ -500,3 +500,33 @@ def test_admin_attestation_sets_nothing_to_save_and_audits_and_refuses_unsafe_ca
     again = attest(client, task_id, 2, "twice", override_failed=True)
     assert again.status_code == 409
     assert again.json()["detail"]["code"] == "checkpoint_already_recorded"
+
+
+@pytest.mark.parametrize(
+    ("reason", "refused", "recorded"),
+    [
+        ("env_workspace_prior_unavailable", True, "nothing_to_save"),
+        ("env_workspace_prior_unverified", True, "nothing_to_save"),
+        ("env_workspace_prior_unavailable", False, None),
+        ("env_workspace_invalid", True, None),
+    ],
+)
+def test_block_records_a_fence_refusal_as_nothing_to_save(
+    client: TestClient, reason: str, refused: bool, recorded: str | None
+) -> None:
+    worker = register(client)
+    task = claim(client, worker)
+    res = client.post(
+        f"/api/tasks/{task['id']}/block",
+        json={"attempt": 1, "reason": reason, "workspace_refused": refused},
+        headers=worker,
+    )
+    assert res.status_code == 200, res.text
+    checkpoint = fin(client, task)["checkpoint"]
+    assert (checkpoint or {}).get("state") == recorded
+    if recorded:
+        assert checkpoint["detail"].startswith(reason)
+        # A report that follows (an older worker's, or a retry) changes nothing.
+        assert report(client, worker, task, 1, "running").status_code == 204
+        assert report(client, worker, task, 1, "nothing_to_save").status_code == 204
+        assert fin(client, task)["checkpoint"]["state"] == "nothing_to_save"

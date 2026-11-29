@@ -3485,6 +3485,11 @@
             "minLength": 1,
             "title": "Reason",
             "type": "string"
+          },
+          "workspace_refused": {
+            "default": false,
+            "title": "Workspace Refused",
+            "type": "boolean"
           }
         },
         "required": [

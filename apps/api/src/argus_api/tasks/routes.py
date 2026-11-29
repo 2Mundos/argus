@@ -228,6 +228,10 @@ class BlockRequest(BaseModel):
     reason: str = Field(min_length=1)
     """An environment problem (failure classes 3.3): one of `ENV_BLOCK_REASONS`."""
     error: str | None = Field(default=None, max_length=1500)
+    workspace_refused: bool = False
+    """The workspace fence refused the claim before it created or changed anything: the
+    server records the attempt's checkpoint step as `nothing_to_save` in the same
+    transaction (task workspace 3.7). Honoured only for the fence's own reasons."""
 
     @field_validator("reason")
     @classmethod
@@ -903,7 +907,13 @@ async def block_task(
 ) -> Task:
     async with db.write() as tx:
         return await service.block(
-            tx, agent_id, task_id, body.attempt, body.reason, body.error
+            tx,
+            agent_id,
+            task_id,
+            body.attempt,
+            body.reason,
+            body.error,
+            workspace_refused=body.workspace_refused,
         )
 
 

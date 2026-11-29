@@ -219,9 +219,15 @@ on attempt 1. Ordering and the reconciliation cutoff follow claim-row sequence (
 `prior_workspaces`), not `attempt` numbers. Attempts owned by this agent only advance the
 cutoff when their checkpoint step ended (`saved` or `nothing_to_save`): the checkpoint step
 only runs once the fence passes and `prepareTaskWorkspace` succeeds. A claim the fence
-refuses with no workspace created or restored here holds no work, so after blocking it
-reports `running` then `nothing_to_save` naming the refusal: the next attempt is not fenced
-by it. A refusal that left a workspace in place reports nothing. Claim rows older than a reconciled one
+refuses without this attempt having changed anything holds no work: no workspace was
+created here, the workspace equals the verified checkpoint it just restored, or an older
+workspace is proven clean and fully published (`checkWorkspaceClean`). Its block carries
+`workspace_refused`, and the server records `nothing_to_save` with the claim end in the
+same transaction ([task finalization](task-finalization.spec.md) 3.3); an older server gets
+the same state from a `running` then `nothing_to_save` report. The next attempt is not
+fenced by it, with no operator attestation. A refusal that leaves a workspace with
+unproven or unpublished work records nothing, and an attempt that did real work and ended
+without a checkpoint is still refused by its existing reason. Claim rows older than a reconciled one
 are ignored (same-instance behaviour is unchanged). A claim that died, was blocked or was
 released before its checkpoint ended (no step, `running`, `failed`) proves nothing and
 fences nothing off. Each claim row after the cutoff by another agent must be proven empty,
