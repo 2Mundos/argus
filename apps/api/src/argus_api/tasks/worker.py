@@ -107,6 +107,7 @@ async def complete(
         pr_gate,
         acceptance,
         pre_merge_review=pre_merge_review,
+        held_pr=pre_merge_review and await indep.holds_pr(tx.conn, row),
     )
     held = merge_acceptance(have.checklist, json.loads(row["acceptance"]))
     # A report naming an item this task does not hold came from another task's work

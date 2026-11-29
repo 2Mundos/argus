@@ -182,6 +182,16 @@ def container_spec(
             mounts.append(
                 Mount(nc.checkpoint_dir, nc.checkpoint_dir, "rw", create_owner=nc.user)
             )
+        if nc.workspace_recovery_dir:
+            env["ARGUS_WORKSPACE_RECOVERY_DIR"] = nc.workspace_recovery_dir
+            mounts.append(
+                Mount(
+                    nc.workspace_recovery_dir,
+                    nc.workspace_recovery_dir,
+                    "rw",
+                    create_owner=nc.user,
+                )
+            )
         pids_limit = NANOCLAW_HOST_PIDS_LIMIT
         if sandboxed:
             # No host socket: the instance runs its own daemon inside the sandbox

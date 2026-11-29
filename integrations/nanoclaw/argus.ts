@@ -105,7 +105,12 @@ import {
   removeCustomHarnessFile,
   writeCustomHarnessFile,
 } from "./argus-custom-harness.js";
-import { forgeReviewLines, scopeForgeReview } from "./argus-forge-review.js";
+import {
+  forgeReviewLines,
+  reviewBeforePrLines,
+  scopeForgeReview,
+  scopeReviewBeforePr,
+} from "./argus-forge-review.js";
 import {
   claimedGitIdentity,
   type GitIdentity,
@@ -220,6 +225,7 @@ import {
   branchWipClaim,
   checkWorkspaceClean,
   fencePriorWorkspaces,
+  type PreservationProof,
   type PriorWorkspace,
   prepareTaskWorkspace,
   probeTaskBranch,
@@ -228,6 +234,7 @@ import {
   taskWorkspacePath,
   type WorkspaceResult,
 } from "./argus-workspace.js";
+import { restoreWorkspacePreservation } from "./argus-workspace-recovery.js";
 import { registerChannelAdapter } from "./channel-registry.js";
 
 export { taskAuthorizesMerge } from "./argus-merge-auth.js";
@@ -681,6 +688,8 @@ export interface ArgusTask {
   independent_review_required?: boolean;
   independent_review_approved_pr?: string | null;
   independent_review_approved_head?: string | null;
+  /** Effective `review.before_pr` (settings 3.14): deliver pushes and Argus opens the PR after approval. */
+  review_before_pr?: boolean;
   /** Integration ids (Kubernetes or MCP) the task opted into (integrations spec 3.6); never a secret. */
   integrations?: string[];
 }
@@ -854,7 +863,8 @@ function repositoryTaskLines(
           `To open a PR (you can; push your branch first, then): ${helper} create --repository ${task.repository_url} --title "<title>" --head <branch> --base <base-branch> --body "<text>"   (a long body may use --body-file <path> or --body-stdin when --help lists them; older images silently ignore unsupported options, so check the returned PR body). create is idempotent: if an open PR for the same head and base exists it is returned instead of a duplicate. To edit one: ${helper} update --repository ${task.repository_url} --number <N> [--title T] [--body-file PATH | --body TEXT] [--base B] [--state open|closed]. Both print the PR JSON (number, html_url, head.sha).`,
         ]),
   ];
-  if (!readOnly) lines.push(...forgeReviewLines(task), ...issueClosureLines(task));
+  if (!readOnly)
+    lines.push(...forgeReviewLines(task), ...reviewBeforePrLines(task), ...issueClosureLines(task));
   if (!readOnly && taskMayMerge(task)) {
     lines.push(
       "This task explicitly authorizes merge when every precondition below holds; otherwise stop after CI/review without merging.",
@@ -2323,6 +2333,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
   /** The claim's forge-review policy in the host env for this task (settings 3.12). */
   function scopeTaskForgeReview(task: ArgusTask | undefined) {
     scopeForgeReview(process.env, task);
+    scopeReviewBeforePr(process.env, task);
   }
   /** The channel-issued merge authorization of this attempt in the host env; none between tasks. */
   function scopeTaskMerge(task: ArgusTask | undefined) {
@@ -4017,6 +4028,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       : false;
     let restoredWork = false;
     let restoreProof: RestoreProof | undefined;
+    let preservationProof: PreservationProof | undefined;
     if (needsWrite && storeRoot && task.attempt > 1) {
       // A retry resumes the previous attempt's unpublished work before anything else
       // touches the workspace; an untrusted checkpoint blocks instead of being ignored.
@@ -4036,6 +4048,27 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
         log.info("Restored checkpointed work", { task: task.id, checkpoint: restored.id });
       }
     }
+    const recoveryRoot = process.env.ARGUS_WORKSPACE_RECOVERY_DIR?.trim();
+    // After checkpoint restore and before the fence: only when this instance had no
+    // workspace yet (a successful checkpoint restore already created one).
+    if (needsWrite && recoveryRoot && task.attempt > 1 && groupDir && !existed && !restoredWork) {
+      const rec = await restoreWorkspacePreservation({
+        recoveryRoot,
+        groupDir,
+        taskId: task.id,
+        repositoryUrl: task.repository_url,
+        attempt: task.attempt,
+      });
+      if (!rec.ok) return { ok: false, reason: rec.reason, error: rec.error };
+      if (rec.restored) {
+        restoredWork = true;
+        if (rec.proof) preservationProof = rec.proof;
+        log.info("Restored preserved task workspace", {
+          task: task.id,
+          preservation: rec.preservationId,
+        });
+      }
+    }
     if (needsWrite) {
       // Whether the workspace exists, was restored or starts empty, work from a later attempt
       // on another instance must be proven absent (an older local state is stale, not safe).
@@ -4053,8 +4086,13 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
           attempt: task.attempt,
           selfAgentId: agentId,
           prior,
-          hasLocalWork: existed || restoredWork || restoreProof !== undefined,
+          hasLocalWork:
+            existed ||
+            restoredWork ||
+            restoreProof !== undefined ||
+            preservationProof !== undefined,
           restoreProof,
+          preservationProof,
           taskId: task.id,
           repositoryUrl: task.repository_url,
           selfNodeId: defaultNodeId(),
@@ -4079,14 +4117,16 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       if (fenced) {
         // This attempt changed nothing: no workspace here, one proven equal to the verified
         // checkpoint it restored, or an older one proven clean and fully published.
-        refusedNoWork =
-          restoreProof !== undefined ||
-          !existed ||
-          (await checkWorkspaceClean({
-            groupDir,
-            taskId: task.id,
-            repositoryUrl: task.repository_url,
-          }).then((c) => c.ok && c.clean));
+        // A preservation restore holds real work that must still be checkpointed at the end.
+        refusedNoWork = preservationProof
+          ? false
+          : restoreProof !== undefined ||
+            !existed ||
+            (await checkWorkspaceClean({
+              groupDir,
+              taskId: task.id,
+              repositoryUrl: task.repository_url,
+            }).then((c) => c.ok && c.clean));
         return { ok: false, reason: fenced.reason, error: fenced.error };
       }
     }

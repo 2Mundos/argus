@@ -5,7 +5,8 @@ A loop (never a GET) looks at `in_review` tasks blocked `awaiting_forge`: `revie
 acceptance off, independently approved, but the forge did not yet show the PR green or
 merged on the approved head. It reads the forge outside any write, and the write
 re-checks the task and the read before accepting. It never opens a manual review for a
-parent that did not ask for one.
+parent that did not ask for one. The same pass retries opening a PR held by
+`review.before_pr` (`awaiting_pr_open`, `pr_open_failed`; settings spec 3.14).
 """
 
 import asyncio
@@ -18,7 +19,7 @@ from argus_core.tasks import Review
 
 from argus_api.db import Database
 from argus_api.decisions import store as decisions
-from argus_api.tasks import delivery, merge_resume, review_policy, steward
+from argus_api.tasks import delivery, merge_resume, pr_open, review_policy, steward
 from argus_api.tasks import independent_review as indep
 from argus_api.tasks import service as tasks
 from argus_api.tasks.deliverable import ForgeRead
@@ -33,8 +34,8 @@ BACKOFF_S = (60.0, 900.0)  # first retry delay, cap (doubles per unchanged pass)
 async def candidates(conn: aiosqlite.Connection) -> list[str]:
     async with conn.execute(
         "SELECT id FROM tasks WHERE state = 'in_review' AND archived_at IS NULL"
-        " AND block_reason = ? ORDER BY updated_at, id LIMIT 200",
-        (indep.AWAITING_FORGE,),
+        " AND block_reason IN (?, ?, ?) ORDER BY updated_at, id LIMIT 200",
+        (indep.AWAITING_FORGE, *pr_open.RETRY),
     ) as cur:
         return [r[0] for r in await cur.fetchall()]
 
@@ -47,7 +48,11 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
             return False
         reviewed_pr, reviewed = await indep.reviewed_approval_of(conn, task_id)
         forge = None
-        if await indep.awaits_settlement(conn, row):
+        # An active approving child may still take a repair, so a reviewer alone does
+        # not stop the read.
+        if await indep.settles_alone(conn, row) and not await decisions.open_ids(
+            conn, "task", task_id, (DecisionKind.REVIEW,)
+        ):
             task = await tasks.get_task(conn, task_id)
             forge = await review_policy.with_files(
                 conn,
@@ -59,11 +64,34 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
         row = await tasks.task_row(tx.conn, task_id)
         if row["state"] != "in_review" or row["block_reason"] != indep.AWAITING_FORGE:
             return False  # settled, cancelled or answered meanwhile
-        if await indep.has_active_reviewer(tx.conn, task_id):
-            return False
         if await decisions.open_ids(tx.conn, "task", task_id, (DecisionKind.REVIEW,)):
             return False
-        if not await indep.settles_alone(tx.conn, row):
+        settles_alone = await indep.settles_alone(tx.conn, row)
+        repair = (
+            await steward.repair_child(
+                tx.conn, row, forge, reviewed_pr, reviewed, tx.now
+            )
+            if settles_alone
+            and await indep.reviewed_approval_of(tx.conn, task_id)
+            == (reviewed_pr, reviewed)
+            else None
+        )
+        if await indep.has_active_reviewer(
+            tx.conn, task_id, except_id=repair["id"] if repair else None
+        ):
+            return False
+        if repair is not None:
+            # The approving reviewer is unfinished: hand it the repair, never settle.
+            await steward.step(
+                tx,
+                await tasks.task_row(tx.conn, task_id),
+                forge,
+                reviewed_pr,
+                reviewed,
+                ACTOR,
+            )
+            return False
+        if not settles_alone:
             # Manual review or acceptance was switched on while waiting: the regular
             # review decision applies instead.
             await tx.conn.execute(
@@ -129,7 +157,9 @@ async def sweep(
         del next_at[gone]
     settled = []
     for task_id in [t for t in waiting if next_at.get(t, 0.0) <= now][:MAX_PER_PASS]:
-        if await settle_task(db, checker, task_id):
+        if await pr_open.open_reviewed(
+            db, checker, task_id, ACTOR
+        ) or await settle_task(db, checker, task_id):
             settled.append(task_id)
         else:
             first, cap = BACKOFF_S

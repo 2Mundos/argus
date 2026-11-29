@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import timedelta
 from typing import Annotated, Any, Literal
 
@@ -61,8 +62,9 @@ from argus_api.deps import (
     TokenDep,
 )
 from argus_api.engines.router import DEFAULT_EXECUTORS
-from argus_api.errors import ForbiddenError, ValidationFailedError
+from argus_api.errors import ForbiddenError, NotFoundError, ValidationFailedError
 from argus_api.events import Event, OverflowedError
+from argus_api.fleet.task_workspace_recovery import DEFAULT_MAX_BYTES
 from argus_api.knowledge import service as knowledge
 from argus_api.paging import DEFAULT_LIMIT
 from argus_api.settings import service as settings_svc
@@ -76,6 +78,7 @@ from argus_api.tasks import (
     independent_review,
     log,
     pr_binding,
+    pr_open,
     prerequisites,
     queue,
     quota_resume,
@@ -86,6 +89,7 @@ from argus_api.tasks import (
     service,
     steers,
     views,
+    workspace_recovery,
 )
 from argus_api.tasks import (
     cost as task_cost,
@@ -439,6 +443,16 @@ async def claim_task(
                         and task.kind != independent_review.CODE_REVIEW_KIND
                         and not await independent_review.is_waived(conn, task.id)
                     )
+                    # A reviewer's fix push of a held branch opens no PR either.
+                    before_pr = (
+                        indep_required
+                        or (
+                            indep_setting.mode != "off"
+                            and task.kind == independent_review.CODE_REVIEW_KIND
+                        )
+                    ) and await settings_svc.review_before_pr_enabled(
+                        conn, task.project
+                    )
                     approved_pr, approved_head = (
                         await independent_review.reviewed_approval_of(conn, task.id)
                         if indep_required
@@ -527,6 +541,7 @@ async def claim_task(
                     independent_review_required=indep_required,
                     independent_review_approved_pr=approved_pr,
                     independent_review_approved_head=approved_head,
+                    review_before_pr=before_pr,
                 )
             remaining = deadline - loop.time()
             try:
@@ -650,7 +665,7 @@ async def complete_task(
         settings.model_policy_path,
     )
     async with db.write() as tx:
-        return await service.complete(
+        done = await service.complete(
             tx,
             agent_id,
             task_id,
@@ -661,6 +676,11 @@ async def complete_task(
             pr_gate=gate,
             forge=forge,
         )
+    # An approval of a branch held without a PR opens it now (settings 3.14); a
+    # failure is retried by the review-settle loop.
+    if done.kind == independent_review.CODE_REVIEW_KIND and done.parent_id:
+        await pr_open.open_reviewed(db, request.app.state.pr_checker, done.parent_id)
+    return done
 
 
 @router.post("/{task_id}/progress")
@@ -1107,6 +1127,54 @@ async def get_task_recovery(
         return await recovery.get_recovery(
             conn, task_id, settings.workspace_cleanup_archive_root
         )
+
+
+async def _workspace_recovery_root(conn, task_id: str) -> str:
+    async with conn.execute(
+        "SELECT p.config FROM task_attempts ta"
+        " JOIN agents a ON a.id = ta.agent_id"
+        " JOIN instances i ON i.id = a.instance_id"
+        " JOIN pools p ON p.name = i.pool"
+        " WHERE ta.task_id = ? ORDER BY ta.id DESC LIMIT 1",
+        (task_id,),
+    ) as cur:
+        pool = await cur.fetchone()
+    if pool is None:
+        raise NotFoundError(f"task not found: {task_id}")
+    nc = json.loads(pool["config"]).get("nanoclaw")
+    if not isinstance(nc, dict):
+        raise ValidationFailedError("task has no nanoclaw pool")
+    root = nc.get("workspace_recovery_dir")
+    if not root:
+        raise ValidationFailedError(
+            "workspace recovery is not configured for this pool"
+        )
+    return root
+
+
+@router.get("/{task_id}/workspace-preservations")
+async def list_workspace_preservations(
+    task_id: str, db: DbDep, caller: ManagerDep
+) -> list[workspace_recovery.WorkspacePreservationSummary]:
+    """Verified task workspace preservations on this node's recovery store (metadata)."""
+    async with db.read() as conn:
+        await require_task_readable(conn, caller, task_id)
+        root = await _workspace_recovery_root(conn, task_id)
+        return await workspace_recovery.list_for_task(conn, task_id, root)
+
+
+@router.post("/{task_id}/workspace-preservations")
+async def preserve_task_workspace_route(
+    task_id: str,
+    body: workspace_recovery.WorkspacePreserveRequest,
+    db: DbDep,
+    caller: AdminDep,
+    settings: SettingsDep,
+) -> workspace_recovery.WorkspacePreserveResult:
+    """Admin: preserve one attempt's task workspace from its instance directory."""
+    return await workspace_recovery.preserve(
+        db, task_id, body, caller.actor, max_bytes=DEFAULT_MAX_BYTES
+    )
 
 
 @router.get("/{task_id}/attempts")

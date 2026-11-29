@@ -30,8 +30,10 @@ import {
   defaultGit,
   fencePriorWorkspaces,
   maxWorkspacesFromEnv,
+  type PreservationProof,
   type PriorWorkspace,
   prepareTaskWorkspace,
+  priorReconciledByPreservationProof,
   priorSavedReconciledByRestoreProof,
   probeTaskBranch,
   reviewHeadPublished,
@@ -1173,6 +1175,109 @@ describe("fencePriorWorkspaces: restore proof reconciles one foreign saved row",
         priorSavedReconciledByRestoreProof(savedRow(2), proof, { ...ctx, taskId: randomUUID() }),
       ).toBe(false);
     });
+  });
+});
+
+describe("fencePriorWorkspaces: preservation proof reconciles non-saved foreign rows", () => {
+  const failedRow = (attempt: number, over: Partial<PriorWorkspace> = {}): PriorWorkspace => ({
+    attempt,
+    owner_agent_id: "agent-a",
+    owner_node_id: "node-a",
+    owner_status: "ended",
+    checkpoint_state: "failed",
+    ...over,
+  });
+  const proofFor = (taskId: string, over: Partial<PreservationProof> = {}): PreservationProof => ({
+    taskId,
+    attempt: 1,
+    preservationId: "20261129120000-abcdef012345",
+    manifestSha256: "a".repeat(64),
+    repositoryUrl: REPO,
+    branch: taskBranch(taskId),
+    ...over,
+  });
+
+  it("reconciles only the matching non-saved row for the same task, repository and attempt", () => {
+    const taskId = randomUUID();
+    const proof = proofFor(taskId);
+    const ctx = { taskId, repositoryUrl: REPO };
+    expect(priorReconciledByPreservationProof(failedRow(1), proof, ctx)).toBe(true);
+    expect(priorReconciledByPreservationProof(failedRow(2), proof, ctx)).toBe(false);
+    expect(
+      priorReconciledByPreservationProof(failedRow(1), proof, {
+        taskId: randomUUID(),
+        repositoryUrl: REPO,
+      }),
+    ).toBe(false);
+    expect(
+      priorReconciledByPreservationProof(failedRow(1), proof, {
+        taskId,
+        repositoryUrl: "https://git.example.test/x/y.git",
+      }),
+    ).toBe(false);
+    expect(
+      priorReconciledByPreservationProof(failedRow(1, { checkpoint_state: "saved" }), proof, ctx),
+    ).toBe(false);
+    expect(
+      priorReconciledByPreservationProof(
+        failedRow(1),
+        proofFor(taskId, { preservationId: "bad" }),
+        ctx,
+      ),
+    ).toBe(false);
+    expect(
+      priorReconciledByPreservationProof(
+        failedRow(1),
+        proofFor(taskId, { manifestSha256: "nope" }),
+        ctx,
+      ),
+    ).toBe(false);
+    expect(
+      priorReconciledByPreservationProof(
+        failedRow(1),
+        proofFor(taskId, { branch: "argus/task-deadbeef" }),
+        ctx,
+      ),
+    ).toBe(false);
+  });
+
+  it("reconciles that row in the fence while still refusing a saved row and an ambiguous pair", () => {
+    const taskId = randomUUID();
+    const proof = proofFor(taskId);
+    expect(
+      fencePriorWorkspaces({
+        attempt: 2,
+        selfAgentId: "agent-b",
+        prior: [failedRow(1)],
+        hasLocalWork: true,
+        preservationProof: proof,
+        taskId,
+        repositoryUrl: REPO,
+      }),
+    ).toBeNull();
+    expect(
+      fencePriorWorkspaces({
+        attempt: 2,
+        selfAgentId: "agent-b",
+        prior: [failedRow(1, { checkpoint_state: "saved" })],
+        hasLocalWork: true,
+        preservationProof: proof,
+        taskId,
+        repositoryUrl: REPO,
+      })?.reason,
+    ).toBe("env_workspace_prior_unavailable");
+    const twin = failedRow(1, { owner_agent_id: "agent-z" });
+    expect(
+      fencePriorWorkspaces({
+        attempt: 2,
+        selfAgentId: "agent-b",
+        prior: [failedRow(1), twin],
+        hasLocalWork: true,
+        preservationProof: proof,
+        taskId,
+        repositoryUrl: REPO,
+      })?.reason,
+    ).toBe("env_workspace_prior_unverified");
   });
 });
 

@@ -16,6 +16,16 @@ import type { RestoreProof } from "./argus-checkpoint.js";
 const CHECKPOINT_ID = /^\d{14}-[0-9a-f]{12}$/;
 const MANIFEST_SHA256 = /^[0-9a-f]{64}$/;
 
+/** Evidence that a node-local preservation restored one prior attempt's filesystem work. */
+export type PreservationProof = {
+  taskId: string;
+  attempt: number; // provenance.attempt of the restored preservation
+  preservationId: string;
+  manifestSha256: string; // sha256 of the verified manifest bytes
+  repositoryUrl: string;
+  branch: string;
+};
+
 /** Whether a verified restore receipt reconciles one foreign `saved` prior row. */
 export function priorSavedReconciledByRestoreProof(
   prior: PriorWorkspace,
@@ -46,6 +56,30 @@ export function priorSavedReconciledByRestoreProof(
       proof.manifestSha256 !== ctx.expectedCheckpoint.sha256
     )
       return false;
+  }
+  return true;
+}
+
+/**
+ * Whether a verified preservation restore reconciles one foreign prior row that held
+ * only filesystem work (never a `saved` checkpoint: those bytes may be newer).
+ */
+export function priorReconciledByPreservationProof(
+  prior: PriorWorkspace,
+  proof: PreservationProof,
+  ctx: { taskId?: string; repositoryUrl?: string | null },
+): boolean {
+  if (prior.checkpoint_state === "saved") return false;
+  if (prior.attempt !== proof.attempt) return false;
+  if (proof.taskId !== ctx.taskId) return false;
+  if (ctx.repositoryUrl == null || !sameRepositoryRemote(proof.repositoryUrl, ctx.repositoryUrl))
+    return false;
+  if (!CHECKPOINT_ID.test(proof.preservationId) || !MANIFEST_SHA256.test(proof.manifestSha256))
+    return false;
+  try {
+    if (proof.branch !== taskBranch(proof.taskId)) return false;
+  } catch {
+    return false;
   }
   return true;
 }
@@ -472,6 +506,11 @@ export function fencePriorWorkspaces(opts: {
    * reconciles exactly the prior attempt whose work was restored (one foreign `saved` row).
    */
   restoreProof?: RestoreProof | null;
+  /**
+   * A node-local preservation restore immediately before the fence: reconciles one foreign
+   * prior row of the same attempt that is not `saved` (a preservation never clears `saved`).
+   */
+  preservationProof?: PreservationProof | null;
   taskId?: string;
   repositoryUrl?: string | null;
   selfNodeId?: string;
@@ -520,6 +559,7 @@ export function fencePriorWorkspaces(opts: {
     selfNodeId: opts.selfNodeId,
     expectedCheckpoint: opts.expectedCheckpoint,
   };
+  const prepCtx = { taskId: opts.taskId, repositoryUrl: opts.repositoryUrl ?? null };
   // Rows carry no checkpoint id, so a proof is only trusted where it names one row per attempt:
   // if a retry generation reused an attempt number and two foreign saved rows match, it is
   // ambiguous which one's bytes were restored and the proof reconciles none of them.
@@ -532,6 +572,15 @@ export function fencePriorWorkspaces(opts: {
   for (const p of matched) (seen.has(p.attempt) ? ambiguous : seen).add(p.attempt);
   const reconciledByRestore = (p: PriorWorkspace) =>
     !!proof && !ambiguous.has(p.attempt) && priorSavedReconciledByRestoreProof(p, proof, proofCtx);
+  const prep = opts.preservationProof;
+  const matchedPrep = prep
+    ? elsewhere.filter((p) => priorReconciledByPreservationProof(p, prep, prepCtx))
+    : [];
+  const ambiguousPrep = new Set<number>();
+  const seenPrep = new Set<number>();
+  for (const p of matchedPrep) (seenPrep.has(p.attempt) ? ambiguousPrep : seenPrep).add(p.attempt);
+  const reconciledByPreservation = (p: PriorWorkspace) =>
+    !!prep && !ambiguousPrep.has(p.attempt) && priorReconciledByPreservationProof(p, prep, prepCtx);
   const unavailable = elsewhere.filter(
     (p) => p.checkpoint_state === "saved" && !reconciledByRestore(p),
   );
@@ -549,6 +598,7 @@ export function fencePriorWorkspaces(opts: {
       p.checkpoint_state !== "nothing_to_save" &&
       !completedFailed(p) &&
       !reconciledByRestore(p) &&
+      !reconciledByPreservation(p) &&
       !opts.publishedHead,
   );
   if (unproven.length)

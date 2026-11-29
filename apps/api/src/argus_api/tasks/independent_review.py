@@ -68,7 +68,26 @@ NO_REVIEW_HEAD = "no_review_head"
 REVIEW_FAILED = "review_failed"
 # An approved parent that settles on its own once the forge shows the deliverable met.
 AWAITING_FORGE = "awaiting_forge"
-_GATE_BLOCKS = (NO_INDEPENDENT_REVIEWER, NO_REVIEW_HEAD, REVIEW_FAILED, AWAITING_FORGE)
+# `review.before_pr` (settings 3.14): an approved head on a branch with no PR yet waits
+# for Argus to open one (`pr_open.open_reviewed`). A forge write that failed is retried;
+# a branch that moved off the approved head, or a head with no approval, is not.
+AWAITING_PR_OPEN = "awaiting_pr_open"
+PR_OPEN_FAILED = "pr_open_failed"
+PR_OPEN_HEAD_MISMATCH = "pr_open_head_mismatch"
+PR_OPEN_UNAPPROVED = "pr_open_unapproved"
+PR_OPEN_BLOCKS = (
+    AWAITING_PR_OPEN,
+    PR_OPEN_FAILED,
+    PR_OPEN_HEAD_MISMATCH,
+    PR_OPEN_UNAPPROVED,
+)
+_GATE_BLOCKS = (
+    NO_INDEPENDENT_REVIEWER,
+    NO_REVIEW_HEAD,
+    REVIEW_FAILED,
+    AWAITING_FORGE,
+    *PR_OPEN_BLOCKS,
+)
 FORGE_FRESH_S = 120  # how old the forge read may be when the write uses it
 PASSED_EVENT = "review.independent_passed"
 WAITING_EVENT = "review.independent_awaiting_forge"
@@ -290,6 +309,27 @@ async def has_code_delivery(
     if sha is None and pr is not None:
         sha = await _history_head(conn, row["id"])
     return pr, sha.lower() if sha else None
+
+
+def delivery_branch(row: aiosqlite.Row) -> str:
+    """The branch the task delivers on: its newest branch artifact, else the branch
+    the channel creates for it (task workspace spec 3)."""
+    branches = [a for a in cont.load(row).artifacts if a.kind is ArtifactKind.BRANCH]
+    if branches:
+        return max(branches, key=lambda a: a.observed_at).ref
+    return f"argus/task-{row['id'][:8]}"
+
+
+async def holds_pr(conn: aiosqlite.Connection, row: aiosqlite.Row) -> bool:
+    """True when `review.before_pr` holds this task's PR until independent review
+    approves: a PR deliverable, the setting on, and no PR bound yet."""
+    from argus_api.settings import service as settings_svc
+
+    return (
+        Deliverable(row["deliverable"]) in deliverable.PR_DELIVERABLES
+        and not deliverable.has_pr(cont.load(row))
+        and await settings_svc.review_before_pr_enabled(conn, row["project"])
+    )
 
 
 async def settles_alone(conn: aiosqlite.Connection, parent: aiosqlite.Row) -> bool:
@@ -1381,12 +1421,15 @@ async def _no_head(tx: Tx, parent: aiosqlite.Row, pr: str | None, actor: str) ->
     )
 
 
-async def has_active_reviewer(conn: aiosqlite.Connection, parent_id: str) -> bool:
+async def has_active_reviewer(
+    conn: aiosqlite.Connection, parent_id: str, *, except_id: str | None = None
+) -> bool:
     async with conn.execute(
-        "SELECT 1 FROM tasks WHERE parent_id = ? AND kind IN (?, ?)"
+        "SELECT 1 FROM tasks WHERE parent_id = ? AND id IS NOT ? AND kind IN (?, ?)"
         " AND state NOT IN (?, ?, ?) LIMIT 1",
         (
             parent_id,
+            except_id,
             CODE_REVIEW_KIND,
             VERIFICATION_KIND,
             TaskState.SUCCEEDED,
@@ -1433,8 +1476,10 @@ async def open_manual_review(
 
 async def clear_gate_block(tx: Tx, task_id: str) -> None:
     """Drop a gate block_reason once the operator's review decision settled the task."""
+    marks = ",".join("?" * len(_GATE_BLOCKS))
     await tx.conn.execute(
-        "UPDATE tasks SET block_reason = NULL WHERE id = ? AND block_reason IN (?, ?, ?, ?)",
+        f"UPDATE tasks SET block_reason = NULL WHERE id = ?"  # noqa: S608
+        f" AND block_reason IN ({marks})",
         (task_id, *_GATE_BLOCKS),
     )
 
@@ -1591,11 +1636,15 @@ async def spawn_reviewer(
             "UPDATE tasks SET block_reason = NULL WHERE id = ?", (parent["id"],)
         )
     title = f"Independent review of {parent['title']!r}"
+    # A branch held without a PR (`review.before_pr`) is reviewed on the branch itself.
+    branch = None if pr else delivery_branch(parent)
     body = TaskCreate(
         title=title[:200],
         spec=(
             f"Review the code delivered by task `{parent['id']}`"
-            f" (head `{sha}`).\n\n"
+            f" (head `{sha}`"
+            + (f" on branch `{branch}`, which has no PR yet" if branch else "")
+            + ").\n\n"
             "Finish with `COMPLETE:` and one JSON object, sent with the send_message"
             ' tool to `to: "argus"`, in exactly this shape:\n'
             '`COMPLETE: {"summary":"<one line>","data":{"verdict":"approve",'
@@ -1627,6 +1676,7 @@ async def spawn_reviewer(
             "task_id": parent["id"],
             "pr": pr,
             "head_sha": sha,
+            **({"branch": branch} if branch else {}),
             # Scoped write: push to this PR's branch, fast-forward only, no merge.
             "fix": {"pr": pr, "base_head_sha": sha, "force_push": False},
         },
@@ -2408,6 +2458,10 @@ async def on_review_child_complete(
                 **({"pr": reviewed_pr} if reviewed_pr else {}),
             },
         )
+        if reviewed and reviewed_pr is None and await holds_pr(tx.conn, parent):
+            # The PR waits for this approval; Argus opens it after the write.
+            await _block(tx, parent, AWAITING_PR_OPEN, actor, head_sha=reviewed)
+            return
         await _after_approval(tx, parent, forge, reviewed, reviewed_pr, actor)
         return
 

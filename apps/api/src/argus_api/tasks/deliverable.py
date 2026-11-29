@@ -8,6 +8,7 @@ outside the write transaction, and handed in; nothing here calls the network.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from argus_api.tasks.delivery import ChangedFiles
 
 REPOSITORY_WRITE = "repository:write"
+_FULL_SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$", re.IGNORECASE)
 # Also what an explicit binding (pr_binding.bind) records, so each sees the other's.
 BOUND_EVENT = "task.pr_reconciled"
 PR_DELIVERABLES = frozenset(
@@ -156,6 +158,7 @@ async def check_complete(
     gate: ForgeGate | None = None,
     acceptance: bool = True,
     pre_merge_review: bool = False,
+    held_pr: bool = False,
 ) -> bool:
     """Refuse a completion without the evidence Argus holds (3.4). True when the
     deliverable also depends on the forge, so the task must wait for review. With
@@ -165,6 +168,19 @@ async def check_complete(
     `pr_merged` completion does not demand a merge before review: an open PR with
     green checks passes into `in_review` so independent review runs first."""
     level = Deliverable(row["deliverable"])
+    if held_pr and level in PR_DELIVERABLES and not has_pr(have):
+        # `review.before_pr` (settings 3.14): the branch is pushed and the PR waits for
+        # independent review of the head the worker reports; Argus opens it.
+        if pushed_head(result) is not None:
+            return True
+        raise ValidationFailedError(
+            f"deliverable {level} is not met: report the pushed head",
+            code="deliverable_missing",
+            details=[
+                "this project holds the PR until independent review approves: put the"
+                " head_sha argus-task deliver printed in result.data and complete again"
+            ],
+        )
     advice = await _missing(conn, row, agent_id, result, have, level, search)
     if advice is None and level in FORGE_DELIVERABLES and (gate or not acceptance):
         advice = _forge_advice(level, gate, pre_merge_review=pre_merge_review)
@@ -198,6 +214,12 @@ def _forge_advice(
         "make the checks of the pull request head pass, then complete again;"
         f" the pull request is {gate.state}, checks {gate.checks or 'unread'}"
     )
+
+
+def pushed_head(result: TaskResult) -> str | None:
+    """The full head SHA a completion reports in `result.data` (`head_sha`)."""
+    head = (result.data or {}).get("head_sha")
+    return head.lower() if isinstance(head, str) and _FULL_SHA.fullmatch(head) else None
 
 
 def _has_artifact(have: Continuation, kind: ArtifactKind) -> bool:

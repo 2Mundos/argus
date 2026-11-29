@@ -3972,6 +3972,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tasks/{task_id}/workspace-preservations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Workspace Preservations
+         * @description Verified task workspace preservations on this node's recovery store (metadata).
+         */
+        get: operations["list_workspace_preservations_api_tasks__task_id__workspace_preservations_get"];
+        put?: never;
+        /**
+         * Preserve Task Workspace Route
+         * @description Admin: preserve one attempt's task workspace from its instance directory.
+         */
+        post: operations["preserve_task_workspace_route_api_tasks__task_id__workspace_preservations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/healthz": {
         parameters: {
             query?: never;
@@ -5741,6 +5765,11 @@ export interface components {
             requires_approval: boolean;
             result: components["schemas"]["TaskResult-Output"] | null;
             review: components["schemas"]["Review"];
+            /**
+             * Review Before Pr
+             * @default false
+             */
+            review_before_pr?: boolean;
             review_disposition?: components["schemas"]["ReviewDisposition"] | null;
             serving_account?: components["schemas"]["ServingAccount"] | null;
             /** Spec */
@@ -9856,6 +9885,8 @@ export interface components {
             };
             /** User */
             user?: string | null;
+            /** Workspace Recovery Dir */
+            workspace_recovery_dir?: string | null;
         };
         /**
          * NanoclawOptions
@@ -9897,6 +9928,8 @@ export interface components {
             };
             /** User */
             user: string | null;
+            /** Workspace Recovery Dir */
+            workspace_recovery_dir: string | null;
         };
         /**
          * NativeSessionReport
@@ -14668,6 +14701,48 @@ export interface components {
              * @enum {string}
              */
             owner_status?: "live" | "stale" | "ended" | "unknown";
+        };
+        /** WorkspacePreservationSummary */
+        WorkspacePreservationSummary: {
+            /** Agent Id */
+            agent_id?: string | null;
+            /** Attempt */
+            attempt?: number | null;
+            /** Branch */
+            branch?: string | null;
+            /**
+             * Has Wip
+             * @default false
+             */
+            has_wip?: boolean;
+            /** Preservation Id */
+            preservation_id: string;
+            /** Preserved At */
+            preserved_at?: string | null;
+            /** Source Instance Id */
+            source_instance_id?: string | null;
+            /** Verified */
+            verified: boolean;
+        };
+        /** WorkspacePreserveRequest */
+        WorkspacePreserveRequest: {
+            /** Attempt */
+            attempt: number;
+            /** Source Instance Id */
+            source_instance_id?: string | null;
+        };
+        /** WorkspacePreserveResult */
+        WorkspacePreserveResult: {
+            /** Attempt */
+            attempt: number;
+            /** Has Wip */
+            has_wip: boolean;
+            /** Preservation Id */
+            preservation_id: string;
+            /** Source Instance Id */
+            source_instance_id: string;
+            /** Task Id */
+            task_id: string;
         };
         /**
          * Yield
@@ -22170,6 +22245,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Task"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_workspace_preservations_api_tasks__task_id__workspace_preservations_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspacePreservationSummary"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preserve_task_workspace_route_api_tasks__task_id__workspace_preservations_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspacePreserveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspacePreserveResult"];
                 };
             };
             /** @description Validation Error */

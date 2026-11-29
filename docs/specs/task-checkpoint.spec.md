@@ -29,8 +29,9 @@ The scope is `integrations/nanoclaw/argus-checkpoint.ts`, its calls in
 
 # 2. Non-Goals
 
-- No cross-node transfer. No transport between nodes is proven; a checkpoint
-  from another node is refused, never copied or guessed.
+- No automatic cross-node transfer. Workers never import checkpoints; a checkpoint
+  from another node is refused unless an operator rewrote `node_id` through an
+  authorized transfer ([task workspace recovery](task-workspace-recovery.spec.md)).
 - No resume of the engine's session transcript, and no claim that an engine
   resumes. This spec moves files and commits only.
 - No account rotation or credential handling. Account switching stays separate
@@ -317,8 +318,8 @@ task's checkpoint directory in the store unblocks it.
 
 # 4. Open Questions
 
-- Which proven transport (object store, rsync over the fleet network) would make
-  a cross-node restore safe, and who authorizes it?
+- Operator transfer covers one node and one pool store; multi-node object transport
+  stays open ([task workspace recovery](task-workspace-recovery.spec.md) 4).
 - Should the reference be reported through the continuation `wip` field so the
   next attempt pins the exact checkpoint?
 - Should a task that finishes remove its checkpoints at once, instead of waiting

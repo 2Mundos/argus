@@ -251,8 +251,10 @@ attempt, with the attempt, owner, node, status and checkpoint step named:
   way out besides restoring it is the audited operator resolution: the node that holds the
   bytes verifies that a published commit covers them (task checkpoint 3.4.1) and the admin
   attest route then records `nothing_to_save` for that attempt (task finalization 3.3.1).
-  The fence itself is unchanged and trusts nothing but the recorded step.
-- `failed` (unless the attempt is `completed`), `running` (never finished, so stale), not reported, or a server that sends no
+  The fence itself is unchanged and trusts nothing but the recorded step. A preserved
+  workspace does not substitute for the checkpoint's bytes, so it never clears this row.
+- `failed` (unless the attempt's own structured completion was accepted, which is the
+  durable proof its work was published), `running` (never finished, so stale), not reported, or a server that sends no
   list on attempt > 1 (passes only when a workspace already exists or was restored, the
   legacy reuse): `env_workspace_prior_unverified`. Unknown is never reported as absent.
 
@@ -304,13 +306,10 @@ row still gives `env_workspace_prior_unavailable`.
 
 ## Open items
 
-- **Cross-instance recovery.** 3.7 refuses to start empty without proof, and
-  bytes stay on the other instance: nothing transfers them. An admin can attest
-  `nothing_to_save` for one ended, unreported attempt whose owner is no longer
-  live ([task finalization](task-finalization.spec.md) 3.3.1), and a recorded
-  `failed` one only with an explicit `override_failed` and a reason; saved
-  checkpoints still require the work to be published or restored from the
-  owning node.
+- **Cross-instance recovery.** Operator import of a saved checkpoint into this
+  node's store ([task workspace recovery](task-workspace-recovery.spec.md)) satisfies
+  `saved` rows when a fencing proof is present; publish and admin attestation paths
+  are unchanged. Unproven rows and `failed` still follow 3.7.
 - **No archive or publish fallback.** A refused workspace waits for an operator:
   there is no push (no grant for new refs) and no archive at the recorded path.
 

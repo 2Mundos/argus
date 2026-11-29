@@ -37,6 +37,7 @@ COMMAND_GUARD_KEY = "command_guard.enabled"
 AUTO_MERGE_KEY = "delivery.auto_merge"
 FORGE_AGENTIC_KEY = "review.forge_agentic"
 ACCEPTANCE_KEY = "review.acceptance"
+REVIEW_BEFORE_PR_KEY = "review.before_pr"
 POLICY_KEY = "review.policy"
 CHAIN_KEYS = frozenset({"execution.chains"})
 
@@ -365,6 +366,11 @@ async def forge_agentic_review_required(
 
     Independent of `review.independent`, which gates a backend `code_review` child."""
     return bool((await _setting(conn, Path(), project, FORGE_AGENTIC_KEY)).value)
+
+
+async def review_before_pr_enabled(conn: aiosqlite.Connection, project: str) -> bool:
+    """Whether the PR waits for independent review approval (`review.before_pr`)."""
+    return bool((await _setting(conn, Path(), project, REVIEW_BEFORE_PR_KEY)).value)
 
 
 async def acceptance_enabled(conn: aiosqlite.Connection, project: str) -> bool:

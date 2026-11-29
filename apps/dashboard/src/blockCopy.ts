@@ -45,6 +45,14 @@ export const BLOCK_COPY: Record<string, string> = {
     "no independent reviewer is eligible; review it manually from the open review decision",
   no_review_head:
     "the delivery names no commit to review; review it manually from the open review decision",
+  awaiting_pr_open:
+    "independent review approved the branch head; Argus is opening its pull request",
+  pr_open_failed:
+    "Argus could not open the approved branch's pull request on the forge; it tries again",
+  pr_open_head_mismatch:
+    "the branch is no longer at the approved head, so Argus opened no pull request; retry the reviewer",
+  pr_open_unapproved:
+    "no independent approval names the branch head, so Argus opened no pull request; retry the reviewer",
   budget_exhausted: "its budget is spent; raise the budget or cancel it",
 };
 
