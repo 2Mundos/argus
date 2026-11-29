@@ -332,7 +332,7 @@ why you are here.
 - [Replay engine](drafts/2026-10-31.replay-engine.draft.md) — a dev-only worker
   that plays back a recorded attempt through the real API, with no model
 - [Repeat-call reminder](drafts/2026-11-04.repeat-call-reminder.draft.md) — an
-  advisory `PostToolUse` hook that nudges a worker repeating an identical tool call
+  advisory `PostToolUse` hook that nudges a worker repeating an identical tool call; opt-in [acceptance runner](../integrations/nanoclaw/acceptance/README.md)
 - [Failure evidence audit](drafts/2026-11-04.failure-evidence-audit.draft.md) —
   classify failures only from evidence the work cannot write; two unanchored
   classifiers found (network class, Codex quota text)

@@ -360,3 +360,160 @@ describe("delegate to host, no token", () => {
     },
   );
 });
+
+// Deterministic protocol evidence: the real repeat guard hook process writes the relay file
+// and the host relay posts it. No model ran, so this is not live proof that Claude Code shows
+// the hook's feedback to a model (docs/drafts/2026-11-04.repeat-call-reminder.draft.md).
+const hook = path.join(import.meta.dirname, "engines", "repeat_guard.py");
+
+describe("deterministic protocol evidence: repeat guard hook to relay", () => {
+  const RUN_KEY = "r1:task-1:abc";
+
+  /** Runs the real hook once per call, as Claude Code does: JSON on stdin, identity in the env. */
+  function loop(
+    root: string,
+    calls: number,
+    over: Record<string, string> = {},
+    session = "s1",
+    tool = "Bash",
+  ) {
+    const relayFile = path.join(root, "group", MILESTONE_RELAY_FILE);
+    const env = {
+      PATH: process.env.PATH ?? "",
+      ARGUS_TASK_ID: "task-1",
+      ARGUS_ATTEMPT: "2",
+      ARGUS_RUN_KEY: RUN_KEY,
+      ARGUS_MILESTONE_RELAY_FILE: relayFile,
+      ...over,
+    };
+    const code = `
+import importlib.util, pathlib, sys
+s = importlib.util.spec_from_file_location("g", ${JSON.stringify(hook)})
+g = importlib.util.module_from_spec(s); s.loader.exec_module(g)
+g.STATE_DIR = pathlib.Path(${JSON.stringify(path.join(root, "state"))})
+sys.exit(g.main())`;
+    const outputs: string[] = [];
+    for (let i = 0; i < calls; i += 1) {
+      const run = spawnSync("python3", ["-I", "-c", code], {
+        env,
+        encoding: "utf8",
+        input: JSON.stringify({
+          hook_event_name: "PostToolUse",
+          session_id: session,
+          tool_name: tool,
+          tool_input: { command: "echo same" },
+        }),
+      });
+      expect(run.status, run.stderr).toBe(0);
+      outputs.push(run.stdout);
+    }
+    return { relayFile, outputs };
+  }
+
+  function relayFor(root: string, posted: MilestoneBody[]) {
+    return createMilestoneRelay({
+      file: path.join(root, "group", MILESTONE_RELAY_FILE),
+      task,
+      repository: REPO,
+      post: async (b) => void posted.push(b),
+    });
+  }
+
+  function tmp() {
+    const root = mkdtempSync(path.join(os.tmpdir(), "argus-looping-e2e-"));
+    dirs.push(root);
+    return root;
+  }
+
+  it.skipIf(!existsSync(hook))(
+    "threshold 8 posts one looping milestone for the right task, attempt and run",
+    async () => {
+      const root = tmp();
+      const { outputs } = loop(root, 10);
+      expect(outputs.map((o) => o !== "")).toEqual(
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => [3, 5, 8].includes(n)),
+      );
+      const posted: MilestoneBody[] = [];
+      const relay = relayFor(root, posted);
+      await relay.poll();
+      await relay.poll();
+      expect(posted).toEqual([
+        {
+          attempt: 2,
+          kind: "looping",
+          message: "Looping on Bash: 8 identical calls in a row",
+          data: { tool: "Bash", count: 8 },
+        },
+      ]);
+      expect(relay.stats).toMatchObject({ posted: 1, dropped: 0 });
+    },
+  );
+
+  it.skipIf(!existsSync(hook))(
+    "a second streak of 8 on the same attempt posts nothing more",
+    async () => {
+      const root = tmp();
+      loop(root, 8, {}, "s1");
+      loop(root, 8, {}, "s2");
+      const posted: MilestoneBody[] = [];
+      await relayFor(root, posted).poll();
+      expect(posted).toHaveLength(1);
+    },
+  );
+
+  it.skipIf(!existsSync(hook))("stops short of 8 posts nothing", async () => {
+    const root = tmp();
+    loop(root, 7);
+    const posted: MilestoneBody[] = [];
+    await relayFor(root, posted).poll();
+    expect(posted).toHaveLength(0);
+  });
+
+  it.skipIf(!existsSync(hook))(
+    "stale, cross-attempt and cross-task lines never reach the API",
+    async () => {
+      const root = tmp();
+      loop(root, 8, { ARGUS_ATTEMPT: "1" }); // a stale attempt
+      loop(root, 8, { ARGUS_ATTEMPT: "3" }, "s2"); // a later attempt
+      loop(root, 8, { ARGUS_TASK_ID: "task-2", ARGUS_RUN_KEY: "r1:task-2:x" }, "s3"); // another task
+      loop(root, 8, { ARGUS_RUN_KEY: "r1:task-2:x" }, "s4"); // this task, another task's run
+      const posted: MilestoneBody[] = [];
+      const relay = relayFor(root, posted);
+      await relay.poll();
+      expect(posted).toHaveLength(0);
+      expect(relay.stats.reasons).toEqual({ run_mismatch: 1 }); // other tasks and attempts are silent
+      loop(root, 8, {}, "s5"); // the right one still posts
+      await relay.poll();
+      expect(posted.map((b) => b.attempt)).toEqual([2]);
+    },
+  );
+
+  it.skipIf(!existsSync(hook))(
+    "malformed lines are dropped and do not stop a valid one",
+    async () => {
+      const root = tmp();
+      const relayFile = path.join(root, "group", MILESTONE_RELAY_FILE);
+      mkdirSync(path.dirname(relayFile), { recursive: true });
+      writeFileSync(
+        relayFile,
+        [
+          "not json",
+          '{"v":1,"task_id":"task-1","attempt":2',
+          JSON.stringify(record("looping", { tool: "Bash", count: 0 })),
+          JSON.stringify(record("looping", { tool: "Bash", count: 8, note: "x" })),
+          JSON.stringify(record("looping", { tool: "rm -rf /", count: 8 })),
+          JSON.stringify(record("looping", { tool: "Bash", count: 8 }, { v: 2 })),
+          JSON.stringify(record("looping", { tool: "Bash", count: 8 }, { run_key: "bad" })),
+          JSON.stringify(record("waiting_input", {})),
+          "",
+        ].join("\n"),
+      );
+      loop(root, 8);
+      const posted: MilestoneBody[] = [];
+      const relay = relayFor(root, posted);
+      await relay.poll();
+      expect(posted.map((b) => b.kind)).toEqual(["looping"]);
+      expect(relay.stats.dropped).toBe(8);
+    },
+  );
+});

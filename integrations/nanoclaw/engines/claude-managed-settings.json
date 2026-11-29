@@ -10,12 +10,24 @@
     "PostToolUse": [
       {
         "matcher": "*",
-        "hooks": [{ "type": "command", "command": "python3 /usr/local/lib/argus/repeat_guard.py" }]
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /usr/local/lib/argus/repeat_guard.py",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
       {
-        "hooks": [{ "type": "command", "command": "python3 /usr/local/lib/argus/repeat_guard.py" }]
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /usr/local/lib/argus/repeat_guard.py",
+            "timeout": 10
+          }
+        ]
       }
     ]
   }

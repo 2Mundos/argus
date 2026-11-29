@@ -26,7 +26,11 @@ STATE_DIR = Path("/tmp/argus-repeat-guard")  # noqa: S108 - container-local, not
 THRESHOLDS = (3, 5, 8)
 EXCLUDED = {"heartbeat", "wait_for_events", "TodoWrite"}  # repetition is the point
 MAX_ARGS_CHARS = 500
+MAX_INPUT_CHARS = 1_000_000  # hook JSON read from stdin; a larger event is ignored
 RELAY_FILE = "argus-milestones.jsonl"  # keep in step with engines/milestones.mjs
+RELAY_MAX_BYTES = (
+    256 * 1024
+)  # keep in step with MILESTONE_RELAY_MAX_BYTES in milestones.mjs
 TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,100}")
 
 
@@ -99,8 +103,11 @@ def record_looping(tool_name: str, count: int) -> None:
         "at": datetime.now(UTC).isoformat(timespec="milliseconds"),
     }
     os.makedirs(path.parent, exist_ok=True)
+    text = json.dumps(record) + "\n"
+    if path.exists() and path.stat().st_size + len(text) > RELAY_MAX_BYTES:
+        return  # the file is full: further lines are dropped, never grown without bound
     with open(path, "a") as f:
-        f.write(json.dumps(record) + "\n")
+        f.write(text)
 
 
 def post_tool_use(event: dict) -> None:
@@ -131,7 +138,10 @@ def post_tool_use(event: dict) -> None:
 
 def main() -> int:
     try:
-        event = json.load(sys.stdin)
+        raw = sys.stdin.read(MAX_INPUT_CHARS + 1)
+        if len(raw) > MAX_INPUT_CHARS:
+            return 0
+        event = json.loads(raw)
         name = event.get("hook_event_name")
         if name == "PostToolUse":
             post_tool_use(event)
