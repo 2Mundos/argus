@@ -581,6 +581,18 @@ open(p, "w").write(s.replace(old, "'ARGUS_COMMAND_GUARD', 'ARGUS_FORGE_REVIEW']"
 PY
   echo "patched $container_runner (host ARGUS_FORGE_REVIEW → agent contributedEnv)"
 fi
+# The trusted hold-the-PR flag (settings 3.14, `review.before_pr`) rides the same list.
+if [ -f "$container_runner" ] && ! grep -q "ARGUS_REVIEW_BEFORE_PR" "$container_runner"; then
+  python3 - "$container_runner" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = "'ARGUS_FORGE_REVIEW'"
+assert old in s, "container-runner forwarded-env list changed upstream"
+open(p, "w").write(s.replace(old, "'ARGUS_FORGE_REVIEW', 'ARGUS_REVIEW_BEFORE_PR'", 1))
+PY
+  echo "patched $container_runner (host ARGUS_REVIEW_BEFORE_PR → agent contributedEnv)"
+fi
 # The per-attempt merge authorization (github-repositories spec 3.4) rides the same list; its
 # own idempotent script also extends a runner that already carries ARGUS_FORGE_REVIEW and drops
 # a stale tuple from a prepopulated contribution or gateway env.

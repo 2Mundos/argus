@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-26
-updated: 2026-11-27
+updated: 2026-11-29
 ---
 
 # Settings
@@ -449,6 +449,43 @@ Keys `task_default_deliverable`, `task_default_priority`, `task_default_difficul
 its own, so a project that overrides one inherits the rest. Values, precedence,
 the creation snapshot and `GET /api/projects/{slug}/task-defaults` are in
 [task defaults](task-defaults.spec.md).
+
+## 3.14 Review before the pull request
+
+Key `review.before_pr`, scopes `global` and `project`, boolean, default `false`. A
+project value takes precedence over the global one. On, a code task under independent
+review (3.5) gets no pull request until its reviewer approves the pushed head, so a
+reviewer never reads code that is already open for merge.
+
+- **Claim.** The claim carries the value as `review_before_pr` for a code task whose
+  independent review is required, and for its `code_review` child. The NanoClaw
+  channel sets `ARGUS_REVIEW_BEFORE_PR=on|off` for the attempt and tells the worker
+  not to open a PR itself.
+- **Deliver.** `argus-task deliver` still runs the pre-push checks and pushes
+  `HEAD:refs/heads/<branch>`; a failing check pushes nothing. It does not open a PR
+  and reports `pushed: true, pr: null, awaiting_review: true` with the `head_sha`. A
+  PR already open for the branch is still updated as before.
+- **Completion.** A `pr_green` or `pr_merged` task with no PR bound completes into
+  `in_review` when `result.data.head_sha` names the full pushed head; without it the
+  completion is `422 deliverable_missing` ([task deliverable](task-deliverable.spec.md)
+  3.4). The reviewer's input names the `branch` in place of the PR.
+- **Approval.** The approval leaves the parent blocked `awaiting_pr_open`. Argus then
+  reads the forge outside any write: the branch must be at the approved head, and an
+  open PR of that branch at that head is bound instead of opening another; else it
+  opens one from the branch into `result.data.base` (or the default branch). The
+  write re-checks the task and the approval, binds the PR artifact (provenance
+  `argus_event`, `deliverable.bound {source: argus_opened | argus_found}`), records the
+  `pr_opened` milestone and records the approval again with the PR, so the merge gate
+  is unchanged: it still needs that approval for the exact head (3.5).
+- **Fail closed.** Nothing is opened, and the parent stays `in_review` with a reason:
+  `pr_open_head_mismatch` (the branch or its PR is at another head),
+  `pr_open_unapproved` (no approval names a head) or `pr_open_failed` (the forge read
+  or write failed). `awaiting_pr_open` and `pr_open_failed` are retried by the
+  review-settle loop; the others wait for a new review, and retrying the reviewer
+  clears them.
+
+Off, nothing changes: deliver opens the PR and a pushed head alone is no PR
+deliverable.
 
 # 4. Open Questions
 

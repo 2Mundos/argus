@@ -788,3 +788,7 @@ class ClaimedTask(Task):
     independent_review_required: bool = False
     independent_review_approved_pr: str | None = None
     independent_review_approved_head: str | None = None
+    # Effective `review.before_pr` with independent review required (settings 3.14):
+    # deliver pushes the branch and leaves the PR to Argus, which opens it once the
+    # review approves the branch's exact head.
+    review_before_pr: bool = False

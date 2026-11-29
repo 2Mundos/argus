@@ -1454,6 +1454,81 @@ describe("deliver", () => {
     git(["merge-base", "--is-ancestor", "main", "feature"], origin);
   });
 
+  describe("review.before_pr (ARGUS_REVIEW_BEFORE_PR=on)", () => {
+    const commitB = (work) => {
+      writeFileSync(join(work, "b.txt"), "new\n");
+      git(["add", "."], work);
+      git(["commit", "-qm", "Add b"], work);
+    };
+    const held = (g) => ({ ...g.options, env: { ...g.options.env, ARGUS_REVIEW_BEFORE_PR: "on" } });
+
+    it("checks, pushes the branch and opens no PR", async () => {
+      const { origin, work } = setup();
+      commitB(work);
+      const created = [];
+      const g = gateFixture();
+      const r = await run(["deliver"], { routes: forgeRoutes(created), cwd: work, ...held(g) });
+      assert.equal(r.code, EXIT.ok, r.err);
+      assert.equal(r.out.pushed, true);
+      assert.equal(r.out.pr, null);
+      assert.equal(r.out.awaiting_review, true);
+      assert.equal(r.out.branch, "feature");
+      assert.deepEqual(created, []);
+      assert.equal(git(["rev-parse", "refs/heads/feature"], origin), r.out.head_sha);
+      assert.ok(
+        g.lines().indexOf("make check-changed") < g.lines().findIndex((l) => l.startsWith("push")),
+      );
+    });
+
+    it("a failing check prevents the push", async () => {
+      const { origin, work } = setup();
+      commitB(work);
+      const created = [];
+      const g = gateFixture({ fail: "check-changed" });
+      const r = await run(["deliver"], { routes: forgeRoutes(created), cwd: work, ...held(g) });
+      assert.equal(r.code, EXIT.not_ready);
+      assert.deepEqual(r.out.reasons, ["pre_push_failed"]);
+      assert.equal(r.out.awaiting_review, undefined);
+      assert.ok(!g.lines().some((l) => l.startsWith("push")));
+      assert.equal(git(["for-each-ref", "refs/heads/feature"], origin), "");
+      assert.deepEqual(created, []);
+    });
+
+    it("keeps updating a PR that is already open", async () => {
+      const { work } = setup();
+      commitB(work);
+      const updated = [];
+      const routes = {
+        "GET /": { default_branch: "main" },
+        "GET /pulls": [
+          {
+            number: 8,
+            html_url: `${REPO}/pulls/8`,
+            head: { ref: "feature" },
+            base: { ref: "main" },
+          },
+        ],
+        "PATCH /pulls/8": (_, body) => {
+          updated.push(body);
+          return { number: 8, html_url: `${REPO}/pulls/8` };
+        },
+        "POST /pulls": () => {
+          throw new Error("must not create");
+        },
+      };
+      const r = await run(["deliver", "--title", "T"], {
+        routes,
+        cwd: work,
+        ...held(gateFixture()),
+      });
+      assert.equal(r.code, EXIT.ok, r.err);
+      assert.equal(r.out.number, 8);
+      assert.equal(r.out.created, false);
+      assert.equal(r.out.awaiting_review, undefined);
+      assert.deepEqual(updated, [{ title: "T" }]);
+    });
+  });
+
   describe("--undo-note", () => {
     const note = "repair the failing check";
     // The open PR 8 on `feature` whose head is `sha`; comments are collected in `posted`.

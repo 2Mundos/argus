@@ -289,6 +289,18 @@ REGISTRY: dict[str, SettingDefinition] = {
             "requested that exist still are."
         ),
     ),
+    "review.before_pr": SettingDefinition(
+        key="review.before_pr",
+        schema={"type": "boolean"},
+        default=False,
+        scopes=["global", "project"],
+        description=(
+            "Hold the pull request until independent review approves: deliver pushes "
+            "the branch without opening a PR, and Argus opens it once the approval "
+            "names the branch's exact head. Applies only while review.independent "
+            "is on for the task."
+        ),
+    ),
     "review.acceptance": SettingDefinition(
         key="review.acceptance",
         schema={"type": "boolean"},

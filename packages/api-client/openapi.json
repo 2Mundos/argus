@@ -5385,6 +5385,11 @@
           "review": {
             "$ref": "#/components/schemas/Review"
           },
+          "review_before_pr": {
+            "default": false,
+            "title": "Review Before Pr",
+            "type": "boolean"
+          },
           "review_disposition": {
             "anyOf": [
               {

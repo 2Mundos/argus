@@ -162,6 +162,7 @@
   "requires_approval": false,
   "result": null,
   "review": "none",
+  "review_before_pr": false,
   "review_disposition": null,
   "serving_account": null,
   "spec": "Implement corporate actions collection.",
