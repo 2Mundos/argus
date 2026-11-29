@@ -449,14 +449,17 @@ sys.exit(g.main())`;
     },
   );
 
-  it.skipIf(!existsSync(hook))("a second streak of 8 on the same attempt posts nothing more", async () => {
-    const root = tmp();
-    loop(root, 8, {}, "s1");
-    loop(root, 8, {}, "s2");
-    const posted: MilestoneBody[] = [];
-    await relayFor(root, posted).poll();
-    expect(posted).toHaveLength(1);
-  });
+  it.skipIf(!existsSync(hook))(
+    "a second streak of 8 on the same attempt posts nothing more",
+    async () => {
+      const root = tmp();
+      loop(root, 8, {}, "s1");
+      loop(root, 8, {}, "s2");
+      const posted: MilestoneBody[] = [];
+      await relayFor(root, posted).poll();
+      expect(posted).toHaveLength(1);
+    },
+  );
 
   it.skipIf(!existsSync(hook))("stops short of 8 posts nothing", async () => {
     const root = tmp();
@@ -485,29 +488,32 @@ sys.exit(g.main())`;
     },
   );
 
-  it.skipIf(!existsSync(hook))("malformed lines are dropped and do not stop a valid one", async () => {
-    const root = tmp();
-    const relayFile = path.join(root, "group", MILESTONE_RELAY_FILE);
-    mkdirSync(path.dirname(relayFile), { recursive: true });
-    writeFileSync(
-      relayFile,
-      [
-        "not json",
-        '{"v":1,"task_id":"task-1","attempt":2',
-        JSON.stringify(record("looping", { tool: "Bash", count: 0 })),
-        JSON.stringify(record("looping", { tool: "Bash", count: 8, note: "x" })),
-        JSON.stringify(record("looping", { tool: "rm -rf /", count: 8 })),
-        JSON.stringify(record("looping", { tool: "Bash", count: 8 }, { v: 2 })),
-        JSON.stringify(record("looping", { tool: "Bash", count: 8 }, { run_key: "bad" })),
-        JSON.stringify(record("waiting_input", {})),
-        "",
-      ].join("\n"),
-    );
-    loop(root, 8);
-    const posted: MilestoneBody[] = [];
-    const relay = relayFor(root, posted);
-    await relay.poll();
-    expect(posted.map((b) => b.kind)).toEqual(["looping"]);
-    expect(relay.stats.dropped).toBe(8);
-  });
+  it.skipIf(!existsSync(hook))(
+    "malformed lines are dropped and do not stop a valid one",
+    async () => {
+      const root = tmp();
+      const relayFile = path.join(root, "group", MILESTONE_RELAY_FILE);
+      mkdirSync(path.dirname(relayFile), { recursive: true });
+      writeFileSync(
+        relayFile,
+        [
+          "not json",
+          '{"v":1,"task_id":"task-1","attempt":2',
+          JSON.stringify(record("looping", { tool: "Bash", count: 0 })),
+          JSON.stringify(record("looping", { tool: "Bash", count: 8, note: "x" })),
+          JSON.stringify(record("looping", { tool: "rm -rf /", count: 8 })),
+          JSON.stringify(record("looping", { tool: "Bash", count: 8 }, { v: 2 })),
+          JSON.stringify(record("looping", { tool: "Bash", count: 8 }, { run_key: "bad" })),
+          JSON.stringify(record("waiting_input", {})),
+          "",
+        ].join("\n"),
+      );
+      loop(root, 8);
+      const posted: MilestoneBody[] = [];
+      const relay = relayFor(root, posted);
+      await relay.poll();
+      expect(posted.map((b) => b.kind)).toEqual(["looping"]);
+      expect(relay.stats.dropped).toBe(8);
+    },
+  );
 });
