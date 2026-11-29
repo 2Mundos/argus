@@ -161,7 +161,12 @@ valid checkpoint of the task into `<group>/task-workspaces/<task id>`:
   regenerate to the recorded hashes and each untracked file or link is identical.
   The same paths with different bytes are `env_checkpoint_conflict`. Both a restore
   and this no-op return a `RestoreProof` receipt for the prior-workspace fence
-  ([task workspace](task-workspace.spec.md) 3.7).
+  ([task workspace](task-workspace.spec.md) 3.7). The receipt also lists
+  `equivalentAttempts`: the attempts of the other complete checkpoints in the store that
+  verify for this task, repository and node and hold byte-identical work (same HEAD, file
+  digests and change sets; only id, attempt and time differ), such as the one a later
+  attempt saved right after restoring this one. A checkpoint that fails verification or
+  differs in any byte is not listed.
 - The workspace is absent or pristine (no commits, no changes): the restored
   repository is built in a temporary directory, verified against the manifest
   (HEAD, staged, unstaged and untracked sets, and their content hashes) and renamed into place.

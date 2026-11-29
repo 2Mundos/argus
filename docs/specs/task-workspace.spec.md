@@ -247,9 +247,12 @@ Recovery is only through supported inputs: a verified checkpoint in this node's 
 (restored before the fence, byte-checked by its manifest), or the work published from the
 other instance. A successful `restoreTaskWorkspace` (`restored` or `already_present`)
 carries a `RestoreProof` (task, repository, node, checkpoint id, manifest digest,
-manifest attempt) into `fencePriorWorkspaces`; it reconciles exactly one foreign
-`saved` row whose attempt matches that proof. `hasLocalWork` alone does not reconcile a
-foreign `saved` row; a mismatched task, repository, node, attempt, id or digest stays
+manifest attempt, equivalent attempts) into `fencePriorWorkspaces`; it reconciles the
+foreign `saved` rows whose attempt is the restored manifest's or one the proof lists as a
+byte-identical checkpoint (saved by a later attempt after restoring it). The proof stays
+pinned to the continuation's expected checkpoint; a newer checkpoint with different bytes
+is never trusted. `hasLocalWork` alone does not reconcile a
+foreign `saved` row; a mismatched task, repository, node, attempt, id or digest, or a newer saved row the proof does not list, stays
 `env_workspace_prior_unavailable`. Nothing is copied, reset or deleted, and the fence
 never writes, so concurrent attempts and stale leases cannot overwrite anything.
 

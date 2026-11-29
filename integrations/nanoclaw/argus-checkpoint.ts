@@ -113,6 +113,12 @@ export type RestoreProof = {
   checkpointId: string;
   manifestSha256: string;
   manifestAttempt: number;
+  /**
+   * Attempts of other complete checkpoints in this node's store whose verified manifest holds
+   * exactly the same work (task, repository, node, head, file digests, change sets): saved
+   * by a later attempt after it restored this one. Never includes different or newer work.
+   */
+  equivalentAttempts: number[];
   verified: "restored" | "already_present";
 };
 
@@ -133,6 +139,7 @@ function restoreProof(
   m: CheckpointManifest,
   manifestSha256: string,
   verified: RestoreProof["verified"],
+  equivalentAttempts: number[],
 ): RestoreProof {
   return {
     taskId: m.task_id,
@@ -141,6 +148,7 @@ function restoreProof(
     checkpointId: m.checkpoint_id,
     manifestSha256,
     manifestAttempt: m.attempt,
+    equivalentAttempts,
     verified,
   };
 }
@@ -695,6 +703,45 @@ async function completeIds(dir: string): Promise<string[]> {
   return out;
 }
 
+/** The work a manifest holds, without its identity (id, attempt, time) or repository spelling. */
+function workOf(m: CheckpointManifest): string {
+  const {
+    checkpoint_id: _id,
+    attempt: _attempt,
+    created_at: _at,
+    repository_url: _url,
+    ...work
+  } = m;
+  return JSON.stringify({
+    ...work,
+    files: [...m.files].sort((a, b) => a.name.localeCompare(b.name)),
+    staged: [...m.staged].sort(),
+    unstaged: [...m.unstaged].sort(),
+    untracked: [...m.untracked].sort((a, b) => a.path.localeCompare(b.path)),
+  });
+}
+
+/**
+ * Attempts of the other complete checkpoints of the task that verify (same task, repository
+ * and node, intact files) and hold byte-identical work to `m`. A checkpoint that fails any
+ * check, or differs in any byte, is skipped: it stays unreconciled.
+ */
+async function equivalentAttempts(
+  dir: string,
+  ids: string[],
+  chosen: string,
+  m: CheckpointManifest,
+  expect: { taskId: string; repositoryUrl: string; nodeId: string },
+): Promise<number[]> {
+  const out: number[] = [];
+  for (const id of ids) {
+    if (id === chosen) continue;
+    const other = await loadVerified(dir, id, expect).catch(() => null);
+    if (other && workOf(other.manifest) === workOf(m)) out.push(other.manifest.attempt);
+  }
+  return out;
+}
+
 /** Reads and verifies one checkpoint; throws Failure on any mismatch. */
 async function loadVerified(
   dir: string,
@@ -875,6 +922,7 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
       sha256: opts.expected?.sha256,
     });
     const cdir = path.join(dir, id);
+    const same = await equivalentAttempts(dir, ids, id, m, { taskId, repositoryUrl, nodeId });
     const ws = taskWorkspacePath(groupDir, taskId);
     const root = path.dirname(ws);
     await mkdir(root, { recursive: true, mode: 0o700 });
@@ -900,7 +948,7 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
           ok: true,
           restored: false,
           reason: "already_present",
-          proof: restoreProof(m, manifestSha256, "already_present"),
+          proof: restoreProof(m, manifestSha256, "already_present", same),
         };
       if (
         here.head ||
@@ -951,7 +999,7 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
       id,
       manifestSha256,
       head: m.head,
-      proof: restoreProof(m, manifestSha256, "restored"),
+      proof: restoreProof(m, manifestSha256, "restored", same),
     };
   } catch (err) {
     return toFailure(err, "env_checkpoint_invalid");

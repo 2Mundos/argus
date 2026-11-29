@@ -952,6 +952,7 @@ describe("fencePriorWorkspaces: restore proof reconciles one foreign saved row",
       checkpointId: expected.id,
       manifestSha256: expected.sha256,
       manifestAttempt: 1,
+      equivalentAttempts: [],
       verified: "restored",
     };
     const bad = tweak(base);
@@ -1032,6 +1033,90 @@ describe("fencePriorWorkspaces: restore proof reconciles one foreign saved row",
         expectedCheckpoint: expected,
       }),
     ).toBeNull();
+  });
+
+  describe("a byte-identical checkpoint saved by the attempt that restored the pinned one", () => {
+    const flow = async (editBeforeSave: boolean) => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "argus-fence-chain-"));
+      dirs.push(root);
+      const taskId = randomUUID();
+      const store = path.join(root, "store");
+      const [a, b, c] = ["a", "b", "c"].map((n) => path.join(root, n));
+      mkdirSync(store, { mode: 0o700 });
+      for (const d of [a, b, c]) mkdirSync(d);
+      const prep = await prepareTaskWorkspace({ groupDir: a, taskId, repositoryUrl: REPO });
+      if (!prep.ok) throw new Error(prep.error);
+      writeFileSync(path.join(prep.path, "wip.txt"), "draft\n");
+      const save = (groupDir: string, attempt: number) =>
+        checkpointTaskWorkspace({
+          groupDir,
+          storeRoot: store,
+          taskId,
+          attempt,
+          repositoryUrl: REPO,
+          nodeId: NODE,
+        });
+      const first = await save(a, 1);
+      if (!first.ok || first.empty) throw new Error("no first checkpoint");
+      const pinned = parseCheckpointRef(checkpointRef(first.id, first.manifestSha256));
+      const restore = (groupDir: string, attempt: number) =>
+        restoreTaskWorkspace({
+          groupDir,
+          storeRoot: store,
+          taskId,
+          repositoryUrl: REPO,
+          attempt,
+          nodeId: NODE,
+          expected: pinned,
+        });
+      expect(await restore(b, 2)).toMatchObject({ ok: true, restored: true });
+      if (editBeforeSave)
+        writeFileSync(path.join(taskWorkspacePath(b, taskId), "wip.txt"), "changed\n");
+      const second = await save(b, 2);
+      if (!second.ok || second.empty) throw new Error("no second checkpoint");
+      expect(second.id).not.toBe(first.id);
+      // Attempt 3 starts on a third instance; the continuation still pins attempt 1's checkpoint.
+      const third = await restore(c, 3);
+      if (!third.ok || !("proof" in third)) throw new Error("no restore proof");
+      return fencePriorWorkspaces({
+        ...fenceCtx(taskId, third.proof),
+        attempt: 3,
+        selfAgentId: "agent-c",
+        prior: [savedRow(1), savedRow(2)],
+        expectedCheckpoint: pinned,
+      });
+    };
+
+    it("lets the next attempt pass the fence without operator attestation", async () => {
+      expect(await flow(false)).toBeNull();
+    });
+
+    it("still refuses a newer checkpoint whose bytes differ", async () => {
+      expect((await flow(true))?.reason).toBe("env_workspace_prior_unavailable");
+    });
+
+    it("reconciles only attempts the proof names, from the same task, node and repository", () => {
+      const taskId = randomUUID();
+      const proof: RestoreProof = {
+        taskId,
+        repositoryUrl: REPO,
+        nodeId: NODE,
+        checkpointId: expected.id,
+        manifestSha256: expected.sha256,
+        manifestAttempt: 1,
+        equivalentAttempts: [2],
+        verified: "restored",
+      };
+      const ctx = { taskId, repositoryUrl: REPO, selfNodeId: NODE, expectedCheckpoint: expected };
+      expect(priorSavedReconciledByRestoreProof(savedRow(2), proof, ctx)).toBe(true);
+      expect(priorSavedReconciledByRestoreProof(savedRow(3), proof, ctx)).toBe(false);
+      expect(
+        priorSavedReconciledByRestoreProof(savedRow(2), proof, { ...ctx, selfNodeId: "other" }),
+      ).toBe(false);
+      expect(
+        priorSavedReconciledByRestoreProof(savedRow(2), proof, { ...ctx, taskId: randomUUID() }),
+      ).toBe(false);
+    });
   });
 });
 
