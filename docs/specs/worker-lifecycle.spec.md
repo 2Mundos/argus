@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-11-24
+updated: 2026-11-29
 ---
 
 # Worker Lifecycle and Task Coordination Spec
@@ -736,6 +736,12 @@ earlier tasks neither inflate its cost nor contaminate its replies
     (`buildCodexProcessEnv`, patched by `patch-codex-cli-path.py`) gets the same
     engine directory prepended to its forwarded `PATH` when that directory
     exists and is not already listed; no `PATH` is fabricated otherwise.
+    **Login shells** (`bash -l` / `bash -lc`) re-read Debian `/etc/profile`,
+    which resets non-root `PATH` and would drop the wrapper and `/pnpm` without
+    a root-owned `/etc/profile.d/argus-worker-path.sh` initializer installed by
+    `Dockerfile.tools-layer` (same prepend order, idempotent, no duplicate
+    segments). Verify with `bash -lc 'command -v git'` as uid 1000 inside a
+    built tools-layer image.
     Before spawning it, the harness creates `CODEX_HOME` and refuses with
     `codex_credential_missing` when the gateway's sentinel `auth.json` is not
     there ([Codex accounts](codex-accounts.spec.md), `patch-codex-credential.py`),

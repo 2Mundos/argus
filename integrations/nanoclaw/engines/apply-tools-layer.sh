@@ -18,7 +18,7 @@ ctx="$(mktemp -d)"
 trap 'rm -rf "$ctx"' EXIT
 shopt -s nullglob
 cp -p "$here"/*.mjs "$here"/*.json "$here/command_guard.py" "$here/commit_attribution.py" "$here/repeat_guard.py" "$here/probe-managed-settings.sh" "$here/install-kubectl.sh" "$ctx/"
-cp -p "$here/argus-git" "$ctx/"
+cp -p "$here/argus-git" "$here/argus-worker-login-path.sh" "$ctx/"
 mkdir -p "$ctx/git-hooks"
 cp -p "$here/git-hooks/commit-msg" "$ctx/git-hooks/"
 # Resource-hygiene shims (agent-resource-hygiene.spec.md) live one level up, next to their patch.
