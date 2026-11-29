@@ -18945,6 +18945,11 @@
             ],
             "title": "Checkpoint State"
           },
+          "completed": {
+            "default": false,
+            "title": "Completed",
+            "type": "boolean"
+          },
           "owner_agent_id": {
             "title": "Owner Agent Id",
             "type": "string"

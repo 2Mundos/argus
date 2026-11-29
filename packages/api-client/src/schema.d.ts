@@ -10894,6 +10894,11 @@ export interface components {
             attempt: number;
             /** Checkpoint State */
             checkpoint_state?: ("running" | "saved" | "nothing_to_save" | "failed") | null;
+            /**
+             * Completed
+             * @default false
+             */
+            completed?: boolean;
             /** Owner Agent Id */
             owner_agent_id: string;
             /** Owner Node Id */

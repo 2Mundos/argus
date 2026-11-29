@@ -1,5 +1,6 @@
 """Execution versus follow-up of an attempt (task-finalization.spec.md)."""
 
+import asyncio
 import hashlib
 import json
 from collections.abc import Generator
@@ -60,6 +61,14 @@ def fin(client: TestClient, task: dict) -> dict | None:
     return client.get(f"/api/tasks/{task['id']}").json()["finalization"]
 
 
+async def reopen(task_id: str) -> None:
+    # Stands in for review rework, which sends a succeeded task back to `ready`.
+    async with app.state.db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE tasks SET state = 'ready' WHERE id = ?", (task_id,)
+        )
+
+
 def test_execution_then_failed_follow_up_is_not_success(client: TestClient) -> None:
     worker = register(client)
     task = claim(client, worker)
@@ -102,8 +111,22 @@ def test_execution_then_failed_follow_up_is_not_success(client: TestClient) -> N
         == 204
     )
     assert report(client, worker, task, 1, "saved").status_code == 409
+    # The completed attempt's failed step is an audit note, flagged for the next claim.
+    events = client.get("/api/events", params={"subject_id": task["id"]}).json()
+    noted = [
+        e for e in events if e["kind"] == "task.checkpoint_failed_after_completion"
+    ]
+    assert len(noted) == 1
+    assert noted[0]["data"]["attempt"] == 1
+    assert noted[0]["data"]["detail"] == "env_checkpoint_limit"
     # The outcome of the attempt is untouched by the follow-up.
     assert client.get(f"/api/tasks/{task['id']}").json()["state"] == "succeeded"
+    # An operator retry's claim sees the completed attempt flagged, so its failed step cannot fence.
+    asyncio.run(reopen(task["id"]))
+    again = client.post("/api/tasks/claim", json={}, headers=register(client)).json()
+    assert [
+        (p["checkpoint_state"], p["completed"]) for p in again["prior_workspaces"]
+    ] == [("failed", True)]
 
 
 def test_report_is_fenced_to_the_attempt_and_its_holder(client: TestClient) -> None:
@@ -148,6 +171,7 @@ def test_silent_running_follow_up_is_unknown_not_a_result() -> None:
         "claim_ended_at": started.isoformat(),
         "claim_end_action": "fail",
         "checkpoint_state": "running",
+        "completed": False,
         "checkpoint_started_at": started.isoformat(),
         "checkpoint_ended_at": None,
         "checkpoint_detail": None,
@@ -297,6 +321,7 @@ def test_claim_offers_every_earlier_attempts_workspace_owner(
             "owner_node_id": None,
             "owner_status": "live",
             "checkpoint_state": "running",
+            "completed": False,
         }
     ]
     assert report(client, first, task, 1, "nothing_to_save").status_code == 204
@@ -340,6 +365,7 @@ def test_claim_offers_every_earlier_attempts_workspace_owner(
             "owner_node_id": None,
             "owner_status": "live",
             "checkpoint_state": "failed",
+            "completed": False,
         }
     ]
 
@@ -466,6 +492,7 @@ def test_admin_attestation_sets_nothing_to_save_and_audits_and_refuses_unsafe_ca
             "owner_node_id": None,
             "owner_status": "ended",
             "checkpoint_state": "nothing_to_save",
+            "completed": False,
         }
     ]
 

@@ -728,6 +728,9 @@ class PriorWorkspace(BaseModel):
     checkpoint_state: (
         Literal["running", "saved", "nothing_to_save", "failed"] | None
     ) = None
+    completed: bool = False
+    """The attempt's structured completion was accepted: a later `failed` checkpoint
+    step is then an audit note, not unpublished work."""
 
 
 class ClaimedTask(Task):
