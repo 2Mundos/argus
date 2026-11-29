@@ -93,6 +93,7 @@ import {
   defaultNodeId,
   maxCheckpointBytesFromEnv,
   parseCheckpointRef,
+  type RestoreProof,
   restoreTaskWorkspace,
   supersedeCheckpoints,
 } from "./argus-checkpoint.js";
@@ -4015,6 +4016,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
         )
       : false;
     let restoredWork = false;
+    let restoreProof: RestoreProof | undefined;
     if (needsWrite && storeRoot && task.attempt > 1) {
       // A retry resumes the previous attempt's unpublished work before anything else
       // touches the workspace; an untrusted checkpoint blocks instead of being ignored.
@@ -4028,6 +4030,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
         attempt: task.attempt,
       });
       if (!restored.ok) return restored;
+      if ("proof" in restored) restoreProof = restored.proof;
       if (restored.restored) {
         restoredWork = true;
         log.info("Restored checkpointed work", { task: task.id, checkpoint: restored.id });
@@ -4050,7 +4053,12 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
           attempt: task.attempt,
           selfAgentId: agentId,
           prior,
-          hasLocalWork: existed || restoredWork,
+          hasLocalWork: existed || restoredWork || restoreProof !== undefined,
+          restoreProof,
+          taskId: task.id,
+          repositoryUrl: task.repository_url,
+          selfNodeId: defaultNodeId(),
+          expectedCheckpoint: parseCheckpointRef(task.continuation?.wip?.ref),
           publishedHead,
         });
       let fenced = fence(task.prior_workspaces);
@@ -4070,7 +4078,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       }
       if (fenced) {
         // Refused before anything was created or restored: this attempt holds no work.
-        fencedEmpty = !existed && !restoredWork;
+        fencedEmpty = !existed && !restoredWork && restoreProof === undefined;
         return { ok: false, reason: fenced.reason, error: fenced.error };
       }
     }

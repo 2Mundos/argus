@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-29
-updated: 2026-11-11
+updated: 2026-11-29
 ---
 
 # Task checkpoint: keep a task's unpublished work across attempts and workers
@@ -159,7 +159,9 @@ valid checkpoint of the task into `<group>/task-workspaces/<task id>`:
 - The workspace already equals the checkpoint: no-op (idempotent). Equal means the
   same HEAD and path sets and the same content: the staged and unstaged patches
   regenerate to the recorded hashes and each untracked file or link is identical.
-  The same paths with different bytes are `env_checkpoint_conflict`.
+  The same paths with different bytes are `env_checkpoint_conflict`. Both a restore
+  and this no-op return a `RestoreProof` receipt for the prior-workspace fence
+  ([task workspace](task-workspace.spec.md) 3.7).
 - The workspace is absent or pristine (no commits, no changes): the restored
   repository is built in a temporary directory, verified against the manifest
   (HEAD, staged, unstaged and untracked sets, and their content hashes) and renamed into place.
@@ -296,7 +298,7 @@ task's checkpoint directory in the store unblocks it.
 # 6. Implementation Consequences
 
 - `integrations/nanoclaw/argus-checkpoint.ts`: `checkpointTaskWorkspace`,
-  `restoreTaskWorkspace`, `supersedeCheckpoints`, `checkpointRef`, `parseCheckpointRef`, `isSensitive`,
+  `restoreTaskWorkspace`, `RestoreProof`, `supersedeCheckpoints`, `checkpointRef`, `parseCheckpointRef`, `isSensitive`,
   with `argus-checkpoint.test.ts`. `argus-workspace.ts` exports `defaultGit` and
   `hasCredentials`.
 - `integrations/nanoclaw/argus.ts`: `workspacePreflight` restores before preparing

@@ -11,6 +11,39 @@ import { access, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm } from "no
 import path from "node:path";
 import { promisify } from "node:util";
 import { normalizeRepositoryUrl, sameRepositoryRemote } from "./argus-accounts.js";
+import type { RestoreProof } from "./argus-checkpoint.js";
+
+const CHECKPOINT_ID = /^\d{14}-[0-9a-f]{12}$/;
+const MANIFEST_SHA256 = /^[0-9a-f]{64}$/;
+
+/** Whether a verified restore receipt reconciles one foreign `saved` prior row. */
+export function priorSavedReconciledByRestoreProof(
+  prior: PriorWorkspace,
+  proof: RestoreProof,
+  ctx?: {
+    taskId?: string;
+    repositoryUrl?: string;
+    selfNodeId?: string;
+    expectedCheckpoint?: { id: string; sha256: string } | null;
+  },
+): boolean {
+  if (prior.checkpoint_state !== "saved" || prior.attempt !== proof.manifestAttempt) return false;
+  if (!CHECKPOINT_ID.test(proof.checkpointId) || !MANIFEST_SHA256.test(proof.manifestSha256))
+    return false;
+  if (proof.verified !== "restored" && proof.verified !== "already_present") return false;
+  if (ctx?.taskId && proof.taskId !== ctx.taskId) return false;
+  if (ctx?.selfNodeId && proof.nodeId !== ctx.selfNodeId) return false;
+  if (ctx?.repositoryUrl && !sameRepositoryRemote(proof.repositoryUrl, ctx.repositoryUrl))
+    return false;
+  if (ctx?.expectedCheckpoint) {
+    if (
+      proof.checkpointId !== ctx.expectedCheckpoint.id ||
+      proof.manifestSha256 !== ctx.expectedCheckpoint.sha256
+    )
+      return false;
+  }
+  return true;
+}
 
 const run = promisify(execFile);
 
@@ -424,6 +457,16 @@ export function fencePriorWorkspaces(opts: {
   /** A workspace already exists or was restored: an older server's silence then keeps the legacy reuse. */
   hasLocalWork?: boolean;
   /**
+   * A checkpoint restore or already_present verification immediately before the fence:
+   * reconciles exactly the prior attempt whose work was restored (one foreign `saved` row).
+   */
+  restoreProof?: RestoreProof | null;
+  taskId?: string;
+  repositoryUrl?: string | null;
+  selfNodeId?: string;
+  /** Continuation WIP checkpoint pin: the proof must name exactly this id and digest. */
+  expectedCheckpoint?: { id: string; sha256: string } | null;
+  /**
    * A review's branch and PR head are both published at the reviewed head
    * (`reviewHeadPublished`): earlier attempts without a checkpoint report hold nothing.
    * A saved checkpoint still blocks.
@@ -458,7 +501,17 @@ export function fencePriorWorkspaces(opts: {
     if (mine(p) && reconciled(p)) cutoff = i;
   }
   const elsewhere = opts.prior.slice(cutoff + 1).filter((p) => !mine(p));
-  const unavailable = elsewhere.filter((p) => p.checkpoint_state === "saved");
+  const proofCtx = {
+    taskId: opts.taskId,
+    repositoryUrl: opts.repositoryUrl ?? undefined,
+    selfNodeId: opts.selfNodeId,
+    expectedCheckpoint: opts.expectedCheckpoint,
+  };
+  const reconciledByRestore = (p: PriorWorkspace) =>
+    !!opts.restoreProof && priorSavedReconciledByRestoreProof(p, opts.restoreProof, proofCtx);
+  const unavailable = elsewhere.filter(
+    (p) => p.checkpoint_state === "saved" && !reconciledByRestore(p),
+  );
   if (unavailable.length)
     return refuse(
       "env_workspace_prior_unavailable",
@@ -468,7 +521,8 @@ export function fencePriorWorkspaces(opts: {
         "no empty workspace was created",
     );
   const unproven = elsewhere.filter(
-    (p) => p.checkpoint_state !== "nothing_to_save" && !opts.publishedHead,
+    (p) =>
+      p.checkpoint_state !== "nothing_to_save" && !reconciledByRestore(p) && !opts.publishedHead,
   );
   if (unproven.length)
     return refuse(
