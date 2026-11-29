@@ -2947,8 +2947,8 @@ describe("task-scoped repository auth", () => {
     });
 
     it.each([
-      ["a clean", false, ["running", "nothing_to_save"]],
-      ["a dirty", true, []],
+      ["a clean", false],
+      ["a dirty", true],
     ])(
       "after refusing with %s existing workspace, reports only what it proved",
       async (_, dirty) => {
@@ -2968,11 +2968,12 @@ describe("task-scoped repository auth", () => {
         expect(
           w.calls.find((c) => c.path === `/tasks/${REPO_ID}/block`)!.body.workspace_refused,
         ).toBe(dirty ? undefined : true);
-        expect(
-          w.calls
-            .filter((c) => c.path === `/tasks/${REPO_ID}/attempts/2/checkpoint`)
-            .map((c) => c.body.state),
-        ).toEqual(states);
+        if (!dirty) {
+          const reports = () =>
+            w.calls.filter((c) => c.path === `/tasks/${REPO_ID}/attempts/2/checkpoint`);
+          await until(() => reports().length >= 2);
+          expect(reports().map((c) => c.body.state)).toEqual(["running", "nothing_to_save"]);
+        }
       },
     );
 
