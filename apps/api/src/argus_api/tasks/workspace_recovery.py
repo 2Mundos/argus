@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -98,28 +99,38 @@ def _recovery_root(nc: dict) -> str | None:
     return root if isinstance(root, str) and root else None
 
 
+def _segment(value: str, what: str, pattern: re.Pattern[str]) -> str:
+    """One directory name from possibly user-provided data: it must match `pattern`
+    (which forbids separators and `..`) and is basenamed to drop any directory part."""
+    name = os.path.basename(value)
+    if name != value or not pattern.match(name):
+        raise ValidationFailedError(f"{what} is not a safe directory name")
+    return name
+
+
 def resolve_paths(
     instances_root: str,
     pool_name: str,
     instance_id: str,
     task_id: str,
 ) -> tuple[Path, Path]:
-    if not UUID.match(task_id):
-        raise ValidationFailedError("task id must be a canonical lowercase UUID")
-    # `instance_id` may come from the request body: it must name one directory below
-    # `instances_root`, never a path that leaves it (`..`, a separator, an absolute path).
-    if not UUID.match(instance_id):
-        raise ValidationFailedError("instance id must be a canonical lowercase UUID")
-    if not POOL_NAME.match(pool_name):
-        raise ValidationFailedError("pool name is not a valid NanoClaw directory name")
-    group = nanoclaw_group_folder(pool_name, instance_id)
-    if not POOL_NAME.match(group):
-        raise ValidationFailedError("pool name is not a valid NanoClaw directory name")
-    root = Path(instances_root)
-    base = root / instance_id / "groups" / group
-    workspace = base / "task-workspaces" / task_id
-    # Defence in depth: the resolved base must stay under instances_root.
-    if base.resolve().parent.parent.parent != root.resolve():
+    """The source group and task workspace on the host.
+
+    `instance_id` may come from the request body and `pool_name` from the pool row:
+    each becomes exactly one directory component, and the result is checked to stay
+    under `instances_root` by string work (never by touching the tainted path).
+    """
+    task = _segment(task_id, "task id", UUID)
+    instance = _segment(instance_id, "instance id", UUID)
+    pool = _segment(pool_name, "pool name", POOL_NAME)
+    group = _segment(nanoclaw_group_folder(pool, instance), "group folder", POOL_NAME)
+    root = Path(os.path.abspath(instances_root))
+    base = root / instance / "groups" / group
+    workspace = base / "task-workspaces" / task
+    parent = Path(os.path.abspath(os.path.dirname(base)))
+    if os.path.basename(base) != group or os.path.basename(parent) != "groups":
+        raise ValidationFailedError("source path does not resolve under instances_root")
+    if os.path.dirname(os.path.dirname(parent)) != str(root):
         raise ValidationFailedError("source path does not resolve under instances_root")
     return base, workspace
 
