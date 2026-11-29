@@ -29,7 +29,7 @@ from argus_api.events import record
 from argus_api.kinds import service as kinds
 from argus_api.tasks import continuation as cont
 from argus_api.tasks import cost as task_cost
-from argus_api.tasks import deliverable, log
+from argus_api.tasks import deliverable, finalization, log
 from argus_api.tasks.engine import can_serve, manages_accounts
 from argus_api.tasks.exits import (
     EXIT_ERROR_MAX,
@@ -523,6 +523,7 @@ async def block(
     attempt: int,
     reason: str,
     error: str | None = None,
+    workspace_refused: bool = False,
 ) -> Task:
     row = await _owned(tx, task_id, attempt, agent_id)
     kind = retry_class(reason)
@@ -542,6 +543,8 @@ async def block(
             data={"error": note[:500], "reason": reason, "retry_class": kind},
             exhausted=True,
         )
+        if workspace_refused:
+            await finalization.record_refused_claim(tx, task_id, attempt, reason)
         return await get_task(tx.conn, task_id)
     await _apply(
         tx,
@@ -552,6 +555,8 @@ async def block(
         data={"reason": reason, "retry_class": retry_class(reason)}
         | ({"error": error} if error else {}),
     )
+    if workspace_refused:
+        await finalization.record_refused_claim(tx, task_id, attempt, reason)
     return await get_task(tx.conn, task_id)
 
 

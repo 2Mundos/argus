@@ -234,6 +234,33 @@ async def report_checkpoint(
     )
 
 
+FENCE_REFUSALS = frozenset(
+    {"env_workspace_prior_unverified", "env_workspace_prior_unavailable"}
+)
+
+
+async def record_refused_claim(tx: Tx, task_id: str, attempt: int, reason: str) -> None:
+    """The workspace fence refused this claim before the worker created or changed
+    anything, so it holds no unpublished work: record `nothing_to_save` with the claim end,
+    durably, instead of relying on a follow-up report that can be lost. Only the fence's
+    own reasons, and only a step nobody reported yet (task workspace 3.7)."""
+    if reason not in FENCE_REFUSALS:
+        return
+    await tx.conn.execute(
+        "UPDATE task_attempts SET checkpoint_state = 'nothing_to_save',"
+        " checkpoint_started_at = ?, checkpoint_ended_at = ?, checkpoint_detail = ?"
+        " WHERE checkpoint_state IS NULL AND claim_ended_at IS NOT NULL AND id = ("
+        " SELECT max(id) FROM task_attempts WHERE task_id = ? AND attempt = ?)",
+        (
+            ts(tx.now),
+            ts(tx.now),
+            f"{reason}: refused by the workspace fence"[:200],
+            task_id,
+            attempt,
+        ),
+    )
+
+
 async def attest_nothing_to_save(
     tx: Tx,
     task_id: str,

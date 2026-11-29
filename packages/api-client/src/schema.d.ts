@@ -5088,6 +5088,11 @@ export interface components {
             error?: string | null;
             /** Reason */
             reason: string;
+            /**
+             * Workspace Refused
+             * @default false
+             */
+            workspace_refused?: boolean;
         };
         /** BlockedTask */
         BlockedTask: {

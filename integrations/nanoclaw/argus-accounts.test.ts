@@ -2946,6 +2946,36 @@ describe("task-scoped repository auth", () => {
       expect(h.inbound).toHaveLength(0);
     });
 
+    it.each([
+      ["a clean", false, ["running", "nothing_to_save"]],
+      ["a dirty", true, []],
+    ])(
+      "after refusing with %s existing workspace, reports only what it proved",
+      async (_, dirty) => {
+        const w = retryWorld(null);
+        const h = harness(
+          w,
+          true,
+          { repositories: { global: "https://git.example.test/org/repo" } },
+          {},
+        );
+        seedWorkspace(h.groupDir);
+        if (dirty)
+          writeFileSync(path.join(h.groupDir, "task-workspaces", REPO_ID, "notes.txt"), "wip");
+        live.push(h.adapter);
+        await h.adapter.setup(h.setup);
+        await until(() => w.calls.some((call) => call.path === `/tasks/${REPO_ID}/block`));
+        expect(
+          w.calls.find((c) => c.path === `/tasks/${REPO_ID}/block`)!.body.workspace_refused,
+        ).toBe(dirty ? undefined : true);
+        expect(
+          w.calls
+            .filter((c) => c.path === `/tasks/${REPO_ID}/attempts/2/checkpoint`)
+            .map((c) => c.body.state),
+        ).toEqual(states);
+      },
+    );
+
     it("reuses an existing workspace when the other attempt proved nothing_to_save", async () => {
       const w = retryWorld("nothing_to_save");
       const h = harness(
@@ -3398,6 +3428,59 @@ describe("task-scoped repository auth", () => {
     } finally {
       if (prevDir !== undefined) process.env.ARGUS_CHECKPOINT_DIR = prevDir;
     }
+  });
+
+  // The refusal is recorded by the block itself (durable) and the next attempt of the same
+  // worker is not fenced by it: no operator attestation sits between N and N+1.
+  it("reaches workspace creation on the attempt after one the fence refused", async () => {
+    const earlier = {
+      attempt: 1,
+      owner_agent_id: "other-instance-agent",
+      owner_node_id: "node-x",
+      owner_status: "ended",
+      checkpoint_state: "failed",
+    };
+    const refusedWorld = repoWorld({ ...repoTask(), attempt: 2, prior_workspaces: [earlier] });
+    const first = harness(
+      refusedWorld,
+      true,
+      { repositories: { global: "https://git.example.test/org/repo" } },
+      {},
+    );
+    live.push(first.adapter);
+    await first.adapter.setup(first.setup);
+    await until(() => refusedWorld.calls.some((c) => c.path === `/tasks/${REPO_ID}/block`));
+    expect(
+      refusedWorld.calls.find((c) => c.path === `/tasks/${REPO_ID}/block`)!.body,
+    ).toMatchObject({ reason: "env_workspace_prior_unverified", workspace_refused: true });
+    expect(existsSync(path.join(first.groupDir, "task-workspaces", REPO_ID))).toBe(false);
+
+    // The server now lists attempt 2 as the agent's own `nothing_to_save` row.
+    const next = repoWorld({
+      ...repoTask(),
+      attempt: 3,
+      prior_workspaces: [
+        earlier,
+        {
+          attempt: 2,
+          owner_agent_id: "ag",
+          owner_node_id: "node-x",
+          owner_status: "live",
+          checkpoint_state: "nothing_to_save",
+        },
+      ],
+    });
+    const second = harness(
+      next,
+      true,
+      { repositories: { global: "https://git.example.test/org/repo" } },
+      {},
+    );
+    live.push(second.adapter);
+    await second.adapter.setup(second.setup);
+    await until(() => second.inbound.length > 0);
+    expect(existsSync(path.join(second.groupDir, "task-workspaces", REPO_ID))).toBe(true);
+    expect(next.calls.some((c) => c.path === `/tasks/${REPO_ID}/block`)).toBe(false);
   });
 
   it("does not block when the earlier attempt's checkpoint report lands after the claim", async () => {

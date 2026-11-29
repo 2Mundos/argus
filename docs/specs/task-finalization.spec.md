@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-11-22
+updated: 2026-11-29
 ---
 
 # Task finalization
@@ -118,9 +118,11 @@ The channel sends `running` before it saves and the outcome after.
   different one is 409 `checkpoint_closed`. Reports never move backwards.
 - A report for attempt N never reads or writes attempt N+1; a worker that lost the
   attempt to someone else gets 409.
-- A claim the fence refused before any workspace existed reports `running` then
-  `nothing_to_save` after its block, naming the refusal ([task
-  workspace](task-workspace.spec.md) 3.7). A claim that finds an earlier attempt's report
+- A claim the fence refused without the attempt changing its workspace sends
+  `workspace_refused` with its block; the server then records `nothing_to_save` (detail
+  naming the refusal) in the block's own transaction, only for the fence's two reasons and
+  only while the step is unreported ([task workspace](task-workspace.spec.md) 3.7). An older
+  server ignores the field, so the worker also reports `running` then `nothing_to_save`. A claim that finds an earlier attempt's report
   not landed yet reads `GET /api/tasks/{id}/prior-workspaces?attempt=N` (the claim's
   `prior_workspaces` rows, read again) before its fence may block.
 
