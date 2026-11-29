@@ -882,7 +882,10 @@ async def attest_checkpoint_nothing_to_save(
     claims (409 `claim_open`), live owners (409 `owner_live`), and attempts that
     already have a recorded checkpoint state (409 `checkpoint_already_recorded`); a
     recorded `failed` state is replaced only with `override_failed: true`, and the
-    audit event carries the previous state and detail."""
+    audit event carries the previous state and detail. A recorded `saved` state is
+    replaced only by a resolution: `resolved_checkpoint` (equal to the recorded
+    reference) with `published_sha`, as the node that holds the bytes verified them
+    against published work; otherwise 409 `checkpoint_already_recorded`."""
     async with db.write() as tx:
         return await finalization.attest_nothing_to_save(
             tx, task_id, attempt, body, caller.actor

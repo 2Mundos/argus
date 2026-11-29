@@ -4408,11 +4408,35 @@
             ],
             "title": "Owner Agent Id"
           },
+          "published_sha": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Published Sha"
+          },
           "reason": {
             "maxLength": 500,
             "minLength": 1,
             "title": "Reason",
             "type": "string"
+          },
+          "resolved_checkpoint": {
+            "anyOf": [
+              {
+                "pattern": "^checkpoint:[0-9]{14}-[0-9a-f]{12}:[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Checkpoint"
           }
         },
         "required": [
@@ -4470,9 +4494,31 @@
             ],
             "title": "Previous State"
           },
+          "published_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Published Sha"
+          },
           "reason": {
             "title": "Reason",
             "type": "string"
+          },
+          "resolved_checkpoint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Checkpoint"
           },
           "task_id": {
             "title": "Task Id",
@@ -41468,7 +41514,7 @@
     },
     "/api/tasks/{task_id}/attempts/{attempt}/checkpoint/attest": {
       "post": {
-        "description": "Admin attestation that one ended attempt left no unpublished work when its\ncheckpoint step was never reported. Audited with actor and reason; refuses open\nclaims (409 `claim_open`), live owners (409 `owner_live`), and attempts that\nalready have a recorded checkpoint state (409 `checkpoint_already_recorded`); a\nrecorded `failed` state is replaced only with `override_failed: true`, and the\naudit event carries the previous state and detail.",
+        "description": "Admin attestation that one ended attempt left no unpublished work when its\ncheckpoint step was never reported. Audited with actor and reason; refuses open\nclaims (409 `claim_open`), live owners (409 `owner_live`), and attempts that\nalready have a recorded checkpoint state (409 `checkpoint_already_recorded`); a\nrecorded `failed` state is replaced only with `override_failed: true`, and the\naudit event carries the previous state and detail. A recorded `saved` state is\nreplaced only by a resolution: `resolved_checkpoint` (equal to the recorded\nreference) with `published_sha`, as the node that holds the bytes verified them\nagainst published work; otherwise 409 `checkpoint_already_recorded`.",
         "operationId": "attest_checkpoint_nothing_to_save_api_tasks__task_id__attempts__attempt__checkpoint_attest_post",
         "parameters": [
           {

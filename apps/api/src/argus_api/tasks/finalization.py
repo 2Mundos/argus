@@ -33,6 +33,15 @@ class CheckpointAttestation(BaseModel):
     owner_agent_id: str | None = Field(default=None, min_length=1, max_length=200)
     override_failed: bool = False
     """Supersede a recorded `failed` checkpoint state; no other state is replaced."""
+    resolved_checkpoint: str | None = Field(
+        default=None, pattern=r"^checkpoint:[0-9]{14}-[0-9a-f]{12}:[0-9a-f]{64}$"
+    )
+    """The `checkpoint:` reference of a recorded `saved` state whose node resolved it
+    against published work (`resolveStaleCheckpoint`); must equal the recorded one."""
+    published_sha: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{40}([0-9a-f]{24})?$"
+    )
+    """The published commit that resolution verified; required with the reference."""
 
     @field_validator("reason")
     @classmethod
@@ -54,6 +63,8 @@ class CheckpointAttestationResult(BaseModel):
     attested_at: datetime
     actor: str
     reason: str
+    resolved_checkpoint: str | None = None
+    published_sha: str | None = None
 
 
 class CheckpointFacts(BaseModel):
@@ -322,7 +333,31 @@ async def attest_nothing_to_save(
         )
     previous_state = row["checkpoint_state"]
     previous_detail = row["checkpoint_detail"]
-    if previous_state is not None and not (
+    resolving = body.resolved_checkpoint is not None
+    if resolving:
+        # A recorded `saved` state is replaced only when the node that holds its bytes
+        # resolved exactly that checkpoint against a published commit. A reason or flag
+        # alone never reaches here: the reference must equal the recorded one.
+        if body.published_sha is None:
+            raise ConflictError(
+                "a resolution needs the published commit", code="resolution_incomplete"
+            )
+        if previous_state != "saved":
+            raise ConflictError(
+                f"attempt {attempt} of task {task_id} has no saved checkpoint to resolve",
+                code="checkpoint_not_saved",
+            )
+        if previous_detail != body.resolved_checkpoint:
+            raise ConflictError(
+                f"attempt {attempt} of task {task_id} saved a different checkpoint",
+                code="checkpoint_ref_mismatch",
+            )
+    elif body.published_sha is not None:
+        raise ConflictError(
+            "a published commit is only accepted with a checkpoint reference",
+            code="resolution_incomplete",
+        )
+    elif previous_state is not None and not (
         previous_state == "failed" and body.override_failed
     ):
         raise ConflictError(
@@ -331,7 +366,8 @@ async def attest_nothing_to_save(
             code="checkpoint_already_recorded",
         )
     now_iso = ts(tx.now)
-    detail = f"attested by {actor}: {body.reason}"[:200]
+    verb = "resolved" if resolving else "attested"
+    detail = f"{verb} by {actor}: {body.reason}"[:200]
     await tx.conn.execute(
         "UPDATE task_attempts SET checkpoint_state = 'nothing_to_save',"
         " checkpoint_started_at = ?, checkpoint_ended_at = ?,"
@@ -343,7 +379,7 @@ async def attest_nothing_to_save(
         actor,
         "task",
         task_id,
-        "task.checkpoint_attested",
+        "task.checkpoint_resolved" if resolving else "task.checkpoint_attested",
         {
             "attempt": attempt,
             "attempt_id": row["id"],
@@ -353,6 +389,14 @@ async def attest_nothing_to_save(
             "reason": body.reason,
             "previous_state": previous_state,
             "previous_detail": previous_detail,
+            **(
+                {
+                    "resolved_checkpoint": body.resolved_checkpoint,
+                    "published_sha": body.published_sha,
+                }
+                if resolving
+                else {}
+            ),
         },
     )
     return CheckpointAttestationResult(
@@ -366,6 +410,8 @@ async def attest_nothing_to_save(
         attested_at=tx.now,
         actor=actor,
         reason=body.reason,
+        resolved_checkpoint=body.resolved_checkpoint,
+        published_sha=body.published_sha,
     )
 
 

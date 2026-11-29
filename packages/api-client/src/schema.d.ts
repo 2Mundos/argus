@@ -3184,7 +3184,10 @@ export interface paths {
          *     claims (409 `claim_open`), live owners (409 `owner_live`), and attempts that
          *     already have a recorded checkpoint state (409 `checkpoint_already_recorded`); a
          *     recorded `failed` state is replaced only with `override_failed: true`, and the
-         *     audit event carries the previous state and detail.
+         *     audit event carries the previous state and detail. A recorded `saved` state is
+         *     replaced only by a resolution: `resolved_checkpoint` (equal to the recorded
+         *     reference) with `published_sha`, as the node that holds the bytes verified them
+         *     against published work; otherwise 409 `checkpoint_already_recorded`.
          */
         post: operations["attest_checkpoint_nothing_to_save_api_tasks__task_id__attempts__attempt__checkpoint_attest_post"];
         delete?: never;
@@ -5434,8 +5437,12 @@ export interface components {
             override_failed?: boolean;
             /** Owner Agent Id */
             owner_agent_id?: string | null;
+            /** Published Sha */
+            published_sha?: string | null;
             /** Reason */
             reason: string;
+            /** Resolved Checkpoint */
+            resolved_checkpoint?: string | null;
         };
         /** CheckpointAttestationResult */
         CheckpointAttestationResult: {
@@ -5464,8 +5471,12 @@ export interface components {
             owner_status: "live" | "stale" | "ended" | "unknown";
             /** Previous State */
             previous_state?: string | null;
+            /** Published Sha */
+            published_sha?: string | null;
             /** Reason */
             reason: string;
+            /** Resolved Checkpoint */
+            resolved_checkpoint?: string | null;
             /** Task Id */
             task_id: string;
         };

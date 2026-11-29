@@ -502,6 +502,84 @@ def test_admin_attestation_sets_nothing_to_save_and_audits_and_refuses_unsafe_ca
     assert again.json()["detail"]["code"] == "checkpoint_already_recorded"
 
 
+def test_saved_checkpoint_is_replaced_only_by_a_matching_resolution(
+    client: TestClient,
+) -> None:
+    first = register(client)
+    task = claim(client, first, max_attempts=3)
+    task_id = task["id"]
+    ref = "checkpoint:20261129010203-0123456789ab:" + "a" * 64
+    sha = "b" * 40
+    assert (
+        client.post(
+            f"/api/tasks/{task_id}/fail",
+            json={"attempt": 1, "error": "boom"},
+            headers=first,
+        ).status_code
+        == 200
+    )
+    assert report(client, first, task, 1, "running").status_code == 204
+    assert report(client, first, task, 1, "saved", ref).status_code == 204
+    assert client.post("/api/agents/me/leave", headers=first).status_code == 200
+
+    def resolve(**extra: object):
+        body = {"reason": "work merged", **extra}
+        return client.post(
+            f"/api/tasks/{task_id}/attempts/1/checkpoint/attest",
+            json=body,
+            headers=ADMIN,
+        )
+
+    def code(res) -> str:
+        assert res.status_code == 409
+        return res.json()["detail"]["code"]
+
+    # A reason or flag alone never replaces a saved state.
+    assert code(resolve()) == "checkpoint_already_recorded"
+    assert (
+        code(
+            client.post(
+                f"/api/tasks/{task_id}/attempts/1/checkpoint/attest",
+                json={"reason": "x", "override_failed": True},
+                headers=ADMIN,
+            )
+        )
+        == "checkpoint_already_recorded"
+    )
+    other = "checkpoint:20261129010203-0123456789ab:" + "c" * 64
+    assert code(resolve(resolved_checkpoint=ref)) == "resolution_incomplete"
+    assert code(resolve(published_sha=sha)) == "resolution_incomplete"
+    assert (
+        code(resolve(resolved_checkpoint=other, published_sha=sha))
+        == "checkpoint_ref_mismatch"
+    )
+    assert resolve(resolved_checkpoint="garbage", published_sha=sha).status_code == 422
+    assert fin(client, task)["checkpoint"]["state"] == "saved"
+
+    ok = resolve(resolved_checkpoint=ref, published_sha=sha)
+    assert ok.status_code == 200
+    assert ok.json()["checkpoint_state"] == "nothing_to_save"
+    assert ok.json()["previous_state"] == "saved"
+    assert ok.json()["published_sha"] == sha
+    events = [
+        e
+        for e in client.get(
+            "/api/events", params={"subject_id": task_id}, headers=ADMIN
+        ).json()
+        if e["kind"] == "task.checkpoint_resolved"
+    ]
+    assert len(events) == 1
+    assert events[0]["actor"] == "admin:preset"
+    assert events[0]["data"]["previous_detail"] == ref
+    assert events[0]["data"]["resolved_checkpoint"] == ref
+    assert events[0]["data"]["published_sha"] == sha
+    # Resolved once: the state is nothing_to_save and is not replaced again.
+    assert code(resolve(resolved_checkpoint=ref, published_sha=sha)) == (
+        "checkpoint_not_saved"
+    )
+    assert fin(client, task)["checkpoint"]["state"] == "nothing_to_save"
+
+
 @pytest.mark.parametrize(
     ("reason", "refused", "recorded"),
     [

@@ -25,6 +25,7 @@ import {
   GIT_STEP_TIMEOUT_MS,
   type PublicationProof,
   parseCheckpointRef,
+  resolveStaleCheckpoint,
   restoreTaskWorkspace,
   supersedeCheckpoints,
 } from "./argus-checkpoint.js";
@@ -1268,5 +1269,146 @@ describe("checkpoint references", () => {
       `checkpoint:${id}:zz`,
     ])
       expect(parseCheckpointRef(bad)).toBeNull();
+  });
+});
+
+describe("operator resolution of a stale saved checkpoint", () => {
+  const saveOne = async (w: World) => {
+    const c = await ckpt(w);
+    if (!c.ok || c.empty) throw new Error("expected a checkpoint");
+    return { id: c.id, sha256: c.manifestSha256 };
+  };
+  const resolve = (
+    w: World,
+    checkpoint: { id: string; sha256: string },
+    published: PublicationProof | null,
+    over: Partial<Parameters<typeof resolveStaleCheckpoint>[0]> = {},
+  ) =>
+    resolveStaleCheckpoint({
+      groupDir: w.groupA,
+      storeRoot: w.store,
+      taskId: w.taskId,
+      attempt: 3,
+      repositoryUrl: REPO,
+      checkpoint,
+      published,
+      actor: "admin",
+      reason: "work merged",
+      nodeId: NODE,
+      ...over,
+    });
+  const resolutionFile = (w: World, id: string) => path.join(taskStore(w), id, "resolution.json");
+
+  it("records a resolution once the published commit covers the bytes, and keeps them", async () => {
+    const w = await world();
+    const ref = await saveOne(w);
+    const sha = publish(w);
+    const before = snapshot(w.wsA, false);
+    const r = await resolve(w, ref, proof(w, sha));
+    expect(r).toMatchObject({
+      ok: true,
+      already: false,
+      resolution: {
+        checkpoint_id: ref.id,
+        manifest_sha256: ref.sha256,
+        published_sha: sha,
+        actor: "admin",
+        reason: "work merged",
+        node_id: NODE,
+      },
+    });
+    expect(JSON.parse(readFileSync(resolutionFile(w, ref.id), "utf8")).published_sha).toBe(sha);
+    expect(existsSync(path.join(taskStore(w), ref.id, "manifest.json"))).toBe(true); // bytes kept
+    expect(snapshot(w.wsA, false)).toEqual(before);
+    // Idempotent, and a resolved checkpoint is never restored again.
+    expect(await resolve(w, ref, proof(w, sha))).toMatchObject({ ok: true, already: true });
+    expect(await restore(w, { attempt: 4 })).toEqual({ ok: true, restored: false, reason: "none" });
+  });
+
+  it("fails closed and records nothing for every missing or unverifiable piece of evidence", async () => {
+    const w = await world();
+    const ref = await saveOne(w);
+    const sha = publish(w);
+    const refused = async (
+      label: string,
+      reason: string,
+      run: () => ReturnType<typeof resolve>,
+    ) => {
+      expect(await run(), label).toMatchObject({ ok: false, reason });
+      expect(existsSync(resolutionFile(w, ref.id)), label).toBe(false);
+    };
+    // A reason or flag alone is never evidence.
+    await refused("no proof", "env_checkpoint_unavailable", () => resolve(w, ref, null));
+    await refused("flag alone", "env_checkpoint_unavailable", () =>
+      resolve(
+        w,
+        ref,
+        undefined as unknown as null,
+        { override: true, reason: "trust me" } as never,
+      ),
+    );
+    await refused("blank reason", "env_checkpoint_invalid", () =>
+      resolve(w, ref, proof(w, sha), { reason: "  " }),
+    );
+    // Unpublished work: the proof's commit predates the checkpoint's work.
+    const base = git(w.wsA, "rev-parse", "refs/remotes/origin/main");
+    await refused("unpublished", "env_checkpoint_conflict", () => resolve(w, ref, proof(w, base)));
+    // A commit the workspace has never seen cannot be compared.
+    await refused("unknown commit", "env_checkpoint_unavailable", () =>
+      resolve(w, ref, proof(w, "a".repeat(40))),
+    );
+    // Foreign task, repository or node on the proof; wrong pin.
+    await refused("proof for another task", "env_checkpoint_invalid", () =>
+      resolve(w, ref, proof(w, sha, { taskId: randomUUID() })),
+    );
+    await refused("foreign node (proof)", "env_checkpoint_invalid", () =>
+      resolve(w, ref, proof(w, sha, { nodeId: "node-b" })),
+    );
+    await refused("foreign node (store)", "env_checkpoint_unavailable", () =>
+      resolve(w, ref, proof(w, sha, { nodeId: "node-b" }), { nodeId: "node-b" }),
+    );
+    const other = "https://git.example.test/org/other.git";
+    await refused("foreign repository", "env_checkpoint_invalid", () =>
+      resolve(w, ref, proof(w, sha, { repositoryUrl: other }), { repositoryUrl: other }),
+    );
+    await refused("wrong manifest pin", "env_checkpoint_invalid", () =>
+      resolve(w, { id: ref.id, sha256: "0".repeat(64) }, proof(w, sha)),
+    );
+    // Unverifiable bytes: a stored file no longer matches its hash.
+    const bundle = path.join(taskStore(w), ref.id, "work.bundle");
+    const good = readFileSync(bundle);
+    writeFileSync(bundle, Buffer.concat([good, Buffer.from("x")]));
+    await refused("tampered bytes", "env_checkpoint_invalid", () => resolve(w, ref, proof(w, sha)));
+    writeFileSync(bundle, good);
+    // Corrupt, then missing manifest.
+    const manifest = path.join(taskStore(w), ref.id, "manifest.json");
+    const text = readFileSync(manifest);
+    writeFileSync(manifest, "{ not json");
+    await refused("corrupt manifest", "env_checkpoint_invalid", () =>
+      resolve(
+        w,
+        { id: ref.id, sha256: createHash("sha256").update("{ not json").digest("hex") },
+        proof(w, sha),
+      ),
+    );
+    rmSync(manifest);
+    await refused("missing manifest", "env_checkpoint_unavailable", () =>
+      resolve(w, ref, proof(w, sha)),
+    );
+    writeFileSync(manifest, text);
+    // Control: the intact checkpoint still resolves.
+    expect(await resolve(w, ref, proof(w, sha))).toMatchObject({ ok: true });
+  });
+
+  it("a checkpoint with no store on this node cannot be resolved", async () => {
+    const w = await world();
+    const ref = await saveOne(w);
+    const sha = publish(w);
+    expect(
+      await resolve(w, ref, proof(w, sha), { storeRoot: tmp("argus-ckpt-empty-") }),
+    ).toMatchObject({
+      ok: false,
+      reason: "env_checkpoint_unavailable",
+    });
   });
 });

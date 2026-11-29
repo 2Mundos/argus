@@ -142,8 +142,16 @@ instance has since been replaced):
   agent is `live` (409 `owner_live`), or when a `checkpoint_state` is already
   recorded (409 `checkpoint_already_recorded`). The one exception is `failed`
   with `override_failed: true`, for a failure the admin has since shown to be
-  false (for example, the "unpublished" commit is on the forge); `saved`,
-  `running` and `nothing_to_save` are never replaced.
+  false (for example, the "unpublished" commit is on the forge); `running` and
+  `nothing_to_save` are never replaced, and `saved` only by a resolution (below).
+- A resolution is the body fields `resolved_checkpoint` (a `checkpoint:<id>:<sha256>`
+  reference) and `published_sha`, posted after the node that holds the bytes ran
+  `resolveStaleCheckpoint` ([task checkpoint](task-checkpoint.spec.md) 3.4.1). The server
+  cannot read the bytes, so it checks only that the attempt's state is `saved` and its
+  recorded reference equals `resolved_checkpoint` (409 `checkpoint_not_saved`,
+  `checkpoint_ref_mismatch`, `resolution_incomplete`); a reason or flag alone leaves
+  `saved` in place (409 `checkpoint_already_recorded`). The audit event is
+  `task.checkpoint_resolved` with the reference and commit added.
 - Sets `checkpoint_state` to `nothing_to_save` on that single `task_attempts`
   row (`checkpoint_started_at = checkpoint_ended_at = tx.now`,
   `checkpoint_detail` recording actor and reason, truncated to 200 characters),
