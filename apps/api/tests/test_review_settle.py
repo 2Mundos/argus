@@ -13,7 +13,14 @@ from argus_api import model_policy
 from argus_api.db import Database
 from argus_api.decisions import store as decisions
 from argus_api.settings import service as settings_svc
-from argus_api.tasks import deliverable, delivery, review_settle, service, steward
+from argus_api.tasks import (
+    deliverable,
+    delivery,
+    review_settle,
+    service,
+    steers,
+    steward,
+)
 from argus_api.tasks import independent_review as indep
 from argus_core.delivery import (
     CheckState,
@@ -703,3 +710,178 @@ async def test_a_head_that_moves_between_the_read_and_the_write_does_nothing(
     await sweep_one(db, task_id)
     assert await events(db, task_id, steward.REQUESTED_EVENT) == []
     assert await events(db, task_id, steward.STOPPED_EVENT) == []
+
+
+async def execution(
+    tx: Any, task_id: str, provider: str, model: str, key: str = "k"
+) -> None:
+    await tx.conn.execute(
+        "INSERT INTO model_executions (id, task_id, key, attempt, layer, state,"
+        " provider, configured_model, recorded_at, updated_at)"
+        " VALUES (?, ?, ?, 1, 'harness', 'succeeded', ?, ?, ?, ?)",
+        (
+            f"{key}-{task_id}",
+            task_id,
+            key,
+            provider,
+            model,
+            tx.now.isoformat(),
+            tx.now.isoformat(),
+        ),
+    )
+
+
+async def approved_by_child(
+    db: Database,
+    clock: FakeClock,
+    forge_now: Forge,
+    *,
+    state: str,
+    later: tuple[str, str] | None = None,
+) -> tuple[str, str]:
+    """A parent authored by claude-opus, approved at HEAD by a clean code_review child
+    that is now `state` and, when `later` is set, also ran that (provider, model); then
+    broken on the forge."""
+    task_id = await waiting(db, clock, forge_now, max_repairs=1)
+    async with db.write() as tx:
+        await execution(tx, task_id, "claude", "claude-opus")
+        made = await service.create_task(
+            tx,
+            TaskCreate(
+                project="demo",
+                title="review",
+                kind=indep.CODE_REVIEW_KIND,
+                parent_id=task_id,
+                input={"task_id": task_id, "pr": PR, "head_sha": HEAD},
+            ),
+            "human:test",
+        )
+        await execution(tx, made.id, "codex", "gpt-5")
+        if state == "claimed":
+            await claim(tx, made.id)
+            await tx.conn.execute(
+                'UPDATE agents SET runtime = \'{"features": ["steer"]}\''
+            )
+        child = {"id": made.id, "parent_id": task_id, "input": "{}"}
+        await indep.on_review_child_complete(
+            tx,
+            child,  # ty: ignore[invalid-argument-type]
+            APPROVE,
+            setting=SETTING,
+            policy=POLICY,
+            actor="agent:reviewer",
+            forge=read(seen(PrState.OPEN, CheckState.PENDING, clock)),
+        )
+        if later is not None:
+            await execution(tx, made.id, *later, key="later")
+        if state != "claimed":
+            await tx.conn.execute(
+                "UPDATE tasks SET state = ? WHERE id = ?", (state, made.id)
+            )
+    forge_now.current = broken(clock)
+    return task_id, made.id
+
+
+async def step_one(db: Database, task_id: str, forge_now: Forge) -> bool:
+    """The steward's step alone: a live reviewer child is held back earlier by the
+    sweep's own gates."""
+    async with db.write() as tx:
+        row = await service.task_row(tx.conn, task_id)
+        pr, head = await indep.reviewed_approval_of(tx.conn, task_id)
+        return await steward.step(
+            tx, row, read(forge_now.current), pr, head, "system:review-settle"
+        )
+
+
+def assert_names_check_head_and_pr(text: str) -> None:
+    assert "`lint`" in text
+    assert HEAD in text
+    assert PR in text
+    assert "argus-task deliver --undo-note" in text
+
+
+async def test_an_unclaimed_approving_child_gets_the_repair_as_its_objective(
+    db: Database, clock: FakeClock, forge_now: Forge
+) -> None:
+    task_id, child_id = await approved_by_child(db, clock, forge_now, state="ready")
+    await step_one(db, task_id, forge_now)
+    async with db.read() as conn:
+        child = await service.task_row(conn, child_id)
+        parent_row = await service.task_row(conn, task_id)
+    assert_names_check_head_and_pr(json.loads(child["continuation"])["objective"])
+    assert (parent_row["state"], "PR repair" in parent_row["spec"]) == (
+        "in_review",
+        False,
+    )
+    (asked,) = await events(db, task_id, steward.REQUESTED_EVENT)
+    assert asked["child_id"] == child_id
+    assert asked["failed_checks"] == ["lint"]
+    # The child is working: a later sweep neither dispatches again nor stops.
+    await step_one(db, task_id, forge_now)
+    assert len(await events(db, task_id, steward.REQUESTED_EVENT)) == 1
+    assert await events(db, task_id, steward.STOPPED_EVENT) == []
+
+
+async def test_a_leased_approving_child_gets_the_repair_as_a_steer(
+    db: Database, clock: FakeClock, forge_now: Forge
+) -> None:
+    task_id, child_id = await approved_by_child(db, clock, forge_now, state="claimed")
+    await step_one(db, task_id, forge_now)
+    async with db.read() as conn:
+        (steer,) = (await steers.list_steers(conn, child_id, None)).items
+    assert_names_check_head_and_pr(steer.message)
+    (asked,) = await events(db, task_id, steward.REQUESTED_EVENT)
+    assert asked["child_id"] == child_id
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        ("claude", "claude-sonnet"),
+        ("codex", "claude-opus"),
+        ("custom", "claude-sonnet"),
+    ],
+    ids=["author_provider", "author_model", "author_vendor"],
+)
+async def test_a_child_that_used_the_authors_model_or_provider_is_skipped(
+    db: Database, clock: FakeClock, forge_now: Forge, later: tuple[str, str]
+) -> None:
+    task_id, child_id = await approved_by_child(
+        db, clock, forge_now, state="ready", later=later
+    )
+    async with db.read() as conn:
+        row = await service.task_row(conn, task_id)
+        assert await steward._approving_child(conn, row, SETTING, PR, HEAD) is None
+    # Not live any more, the parent repairs.
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE tasks SET state = 'succeeded' WHERE id = ?", (child_id,)
+        )
+    await step_one(db, task_id, forge_now)
+    assert (await outcome(db, task_id))[0] == "ready"
+    (asked,) = await events(db, task_id, steward.REQUESTED_EVENT)
+    assert "child_id" not in asked
+
+
+async def test_no_approving_child_repairs_the_parent(
+    db: Database, clock: FakeClock, forge_now: Forge
+) -> None:
+    task_id = await waiting(db, clock, forge_now, max_repairs=1)
+    forge_now.current = broken(clock)
+    await step_one(db, task_id, forge_now)
+    assert (await outcome(db, task_id))[0] == "ready"
+    (asked,) = await events(db, task_id, steward.REQUESTED_EVENT)
+    assert "child_id" not in asked
+
+
+async def test_a_spent_budget_opens_the_decision_instead_of_dispatching(
+    db: Database, clock: FakeClock, forge_now: Forge
+) -> None:
+    task_id, child_id = await approved_by_child(db, clock, forge_now, state="ready")
+    await configure(db, 0)
+    await step_one(db, task_id, forge_now)
+    assert await outcome(db, task_id) == ("in_review", None, 1)
+    assert await events(db, task_id, steward.REQUESTED_EVENT) == []
+    assert len(await events(db, task_id, steward.STOPPED_EVENT)) == 1
+    async with db.read() as conn:
+        assert (await service.task_row(conn, child_id))["continuation"] is None

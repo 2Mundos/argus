@@ -1381,12 +1381,15 @@ async def _no_head(tx: Tx, parent: aiosqlite.Row, pr: str | None, actor: str) ->
     )
 
 
-async def has_active_reviewer(conn: aiosqlite.Connection, parent_id: str) -> bool:
+async def has_active_reviewer(
+    conn: aiosqlite.Connection, parent_id: str, *, except_id: str | None = None
+) -> bool:
     async with conn.execute(
-        "SELECT 1 FROM tasks WHERE parent_id = ? AND kind IN (?, ?)"
+        "SELECT 1 FROM tasks WHERE parent_id = ? AND id IS NOT ? AND kind IN (?, ?)"
         " AND state NOT IN (?, ?, ?) LIMIT 1",
         (
             parent_id,
+            except_id,
             CODE_REVIEW_KIND,
             VERIFICATION_KIND,
             TaskState.SUCCEEDED,

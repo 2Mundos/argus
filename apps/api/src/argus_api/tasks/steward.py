@@ -19,13 +19,21 @@ from argus_core.decisions import (
     DecisionKind,
 )
 from argus_core.delivery import CheckState, PrState
-from argus_core.tasks import FORGE_DELIVERABLES, Action, Deliverable, TaskState
+from argus_core.tasks import (
+    FORGE_DELIVERABLES,
+    TERMINAL,
+    Action,
+    Deliverable,
+    TaskState,
+)
 
 from argus_api.db import Tx
 from argus_api.decisions import store as decisions
+from argus_api.errors import ConflictError, RateLimitedError
 from argus_api.events import record
 from argus_api.settings import service as settings_svc
-from argus_api.tasks import deliverable, readiness
+from argus_api.tasks import continuation as cont
+from argus_api.tasks import deliverable, readiness, steers
 from argus_api.tasks import independent_review as indep
 
 REQUESTED_EVENT = "review.steward_repair_requested"
@@ -123,16 +131,21 @@ async def record_pushed(
     )
 
 
-def _repair_note(
-    attempt: int, pr: str, head: str, classes: list[str], failed: list[str]
-) -> str:
-    lines = [f"## PR repair (attempt {attempt})", ""]
-    lines.append(f"Independent review approved {pr} at {head}, but it cannot merge:")
+def _what_broke(pr: str, head: str, classes: list[str], failed: list[str]) -> list[str]:
+    lines = [f"Independent review approved {pr} at {head}, but it cannot merge:"]
     if "ci_failed" in classes:
         names = ", ".join(f"`{n}`" for n in failed) or "a check"
         lines.append(f"- failed checks: {names}")
     if "not_mergeable" in classes:
         lines.append("- the branch conflicts with its base and does not merge cleanly")
+    return lines
+
+
+def _repair_note(
+    attempt: int, pr: str, head: str, classes: list[str], failed: list[str]
+) -> str:
+    lines = [f"## PR repair (attempt {attempt})", ""]
+    lines += _what_broke(pr, head, classes, failed)
     lines += [
         "",
         "Change only what makes those checks pass or the branch merge cleanly; add no"
@@ -145,6 +158,93 @@ def _repair_note(
         " check), change nothing and say so in the completion.",
     ]
     return "\n".join(lines)
+
+
+def _reviewer_repair_note(
+    pr: str, head: str, classes: list[str], failed: list[str]
+) -> str:
+    lines = ["PR repair.", *_what_broke(pr, head, classes, failed)]
+    lines += [
+        f"Read failures with `argus-task ci-digest --sha {head}`.",
+        "The only allowed change is what makes those checks pass or the branch merge"
+        " cleanly. Do not merge, force-push, open a new PR or touch another branch;"
+        " resolve a conflict by merging the base into the PR branch.",
+        "Finish with verdict `fixed`, one normal fast-forward commit, pushed through"
+        ' `argus-task deliver --undo-note "<reason>"`. The new head gets a fresh'
+        " independent review before any merge.",
+    ]
+    return "\n".join(lines)[: steers.MAX_MESSAGE]
+
+
+async def _approving_child(
+    conn: aiosqlite.Connection,
+    parent: aiosqlite.Row,
+    setting: Any,
+    reviewed_pr: str | None,
+    reviewed_head: str | None,
+) -> aiosqlite.Row | None:
+    """The unfinished reviewer child that approved this PR and head, when it used no
+    author model, provider or vendor; else None and the parent repairs."""
+    task_id = parent["id"]
+    kind, data = await indep._latest_approval_event(conn, task_id)
+    child_id = data.get("child_id")
+    if (
+        kind != indep.PASSED_EVENT
+        or not isinstance(child_id, str)
+        or not indep._same_pr(data.get("pr"), reviewed_pr)
+        or not indep._same_sha(data.get("head_sha"), reviewed_head)
+    ):
+        return None
+    async with conn.execute(
+        "SELECT * FROM tasks WHERE id = ? AND parent_id = ? AND kind = ?",
+        (child_id, task_id, indep.CODE_REVIEW_KIND),
+    ) as cur:
+        child = await cur.fetchone()
+    if child is None or child["state"] in TERMINAL:
+        return None
+    models, providers = await indep.authors(conn, task_id)
+    used_models, used_providers = await indep.authors(conn, child_id)
+    if (
+        not used_models.isdisjoint(models)
+        or not used_providers.isdisjoint(providers)
+        or not indep.author_vendors(used_models, used_providers).isdisjoint(
+            indep.author_vendors(models, providers)
+        )
+        or not await indep.child_models_clean(
+            conn,
+            child_id,
+            mode=setting.mode,
+            author_models=models,
+            author_providers=providers,
+            parent_id=task_id,
+        )
+    ):
+        return None
+    return child
+
+
+async def _dispatch(tx: Tx, child: aiosqlite.Row, text: str, actor: str) -> bool | None:
+    """Hand the repair to the child: a steer when it holds the lease, else its
+    objective. None when the child cannot take it and the parent repairs; False when
+    it should be tried again."""
+    if child["state"] == TaskState.CLAIMED:
+        try:
+            await steers.create(tx, child["id"], text, actor)
+        except RateLimitedError:
+            return False
+        except ConflictError:
+            return None
+        return True
+    have = await cont.current(tx, child["id"])
+    await cont.store(
+        tx,
+        child["id"],
+        have,
+        have.model_copy(update={"objective": text[:1000]}),
+        actor,
+        "pr_repair",
+    )
+    return True
 
 
 async def _stop(
@@ -215,12 +315,16 @@ async def step(
         or parent["block_reason"] != indep.AWAITING_FORGE
         or parent["kind"] == indep.CODE_REVIEW_KIND
         or Deliverable(parent["deliverable"]) not in FORGE_DELIVERABLES
-        or await indep.has_active_reviewer(tx.conn, task_id)
         or await decisions.open_ids(tx.conn, "task", task_id, (DecisionKind.REVIEW,))
     ):
         return False
     setting, _ = await indep._load_settings(tx.conn, parent["project"])
     if setting.mode == "off":
+        return False
+    child = await _approving_child(tx.conn, parent, setting, reviewed_pr, reviewed_head)
+    if await indep.has_active_reviewer(
+        tx.conn, task_id, except_id=child["id"] if child else None
+    ) or (child and await repaired_for_approval(tx.conn, task_id)):
         return False
     seen = forge.delivery if forge is not None else None
     forge_policy = readiness.forge_review_policy(
@@ -239,6 +343,28 @@ async def step(
         and not await repaired_for_approval(tx.conn, task_id)
         and await repairs_requested(tx.conn, task_id) < setting.max_repairs
     ):
+        sent = None
+        if child is not None:
+            text = _reviewer_repair_note(seen.pr, head or "", classes, failed)
+            sent = await _dispatch(tx, child, text, actor)
+            if sent is False:
+                return False
+        data = {
+            "pr": seen.pr,
+            "head_sha": head,
+            "classes": classes,
+            "failed_checks": failed,
+        }
+        if sent and child is not None:
+            await record(
+                tx,
+                actor,
+                "task",
+                task_id,
+                REQUESTED_EVENT,
+                {**data, "child_id": child["id"]},
+            )
+            return True
         note = _repair_note(parent["attempt"] + 1, seen.pr, head or "", classes, failed)
         await tasks_svc._apply(
             tx,
@@ -255,12 +381,7 @@ async def step(
             "task",
             task_id,
             REQUESTED_EVENT,
-            {
-                "pr": seen.pr,
-                "head_sha": head,
-                "classes": classes,
-                "failed_checks": failed,
-            },
+            data,
         )
         return True
     await _stop(tx, parent, classes[0], seen.pr, head, failed, actor)

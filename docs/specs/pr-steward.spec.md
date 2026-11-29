@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-24
-updated: 2026-11-24
+updated: 2026-11-29
 ---
 
 # PR steward: keep an approved pull request moving
@@ -81,6 +81,17 @@ re-read inside the write transaction:
   so a cycle of approve, break and repair cannot loop.
 
 Otherwise the decision of 3.3 opens.
+
+When the newest approving `code_review` child of the parent is still unfinished and
+ran no author model, provider or vendor, the repair goes to it instead of the parent: a
+steer when it holds the lease, else its continuation objective. The text names the
+failed checks, the approved head and the PR, and allows only the change that makes the
+checks pass or the branch merge cleanly: no merge, force-push, new PR or other branch;
+the child finishes with verdict `fixed` and one fast-forward commit pushed through
+`argus-task deliver --undo-note`, and the new head is reviewed again by the fix flow
+(pre-merge 3.7). The request is recorded as below with `child_id`, counts against
+`max_repairs` and, while that child runs, a later pass waits. With no such child, or
+when the child cannot take it, the parent is requeued as follows.
 
 The requeue uses the `reject` transition the merge continuation uses, so attempt and
 budget limits apply unchanged (a spent budget blocks the task, [task
