@@ -48,7 +48,11 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
             return False
         reviewed_pr, reviewed = await indep.reviewed_approval_of(conn, task_id)
         forge = None
-        if await indep.awaits_settlement(conn, row):
+        # An active approving child may still take a repair, so a reviewer alone does
+        # not stop the read.
+        if await indep.settles_alone(conn, row) and not await decisions.open_ids(
+            conn, "task", task_id, (DecisionKind.REVIEW,)
+        ):
             task = await tasks.get_task(conn, task_id)
             forge = await review_policy.with_files(
                 conn,
@@ -60,11 +64,34 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
         row = await tasks.task_row(tx.conn, task_id)
         if row["state"] != "in_review" or row["block_reason"] != indep.AWAITING_FORGE:
             return False  # settled, cancelled or answered meanwhile
-        if await indep.has_active_reviewer(tx.conn, task_id):
-            return False
         if await decisions.open_ids(tx.conn, "task", task_id, (DecisionKind.REVIEW,)):
             return False
-        if not await indep.settles_alone(tx.conn, row):
+        settles_alone = await indep.settles_alone(tx.conn, row)
+        repair = (
+            await steward.repair_child(
+                tx.conn, row, forge, reviewed_pr, reviewed, tx.now
+            )
+            if settles_alone
+            and await indep.reviewed_approval_of(tx.conn, task_id)
+            == (reviewed_pr, reviewed)
+            else None
+        )
+        if await indep.has_active_reviewer(
+            tx.conn, task_id, except_id=repair["id"] if repair else None
+        ):
+            return False
+        if repair is not None:
+            # The approving reviewer is unfinished: hand it the repair, never settle.
+            await steward.step(
+                tx,
+                await tasks.task_row(tx.conn, task_id),
+                forge,
+                reviewed_pr,
+                reviewed,
+                ACTOR,
+            )
+            return False
+        if not settles_alone:
             # Manual review or acceptance was switched on while waiting: the regular
             # review decision applies instead.
             await tx.conn.execute(
