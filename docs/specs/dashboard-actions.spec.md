@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-11-01
+updated: 2026-11-29
 ---
 
 # Dashboard action feedback
@@ -58,6 +58,24 @@ In a toolbar of several mutations, one `useAction` keys the active action:
 only the clicked button shows the spinner; siblings disable via
 `disabled={action.busy}`.
 
+## 3.4 Client-only clipboard actions (Task detail share)
+
+Copying a task id or a shareable deep link is a **client-only** action: plain
+`<button>`s, not `ActionButton` / `useAction`. The server is not involved, so
+the mutation spinner rule above does not apply.
+
+- **Copy task ID** writes the full task id (the same string the API uses).
+- **Copy task link** writes an absolute same-origin URL:
+  `origin + pathname + #tasks/<full-id>`. The pathname keeps a deployment
+  prefix; the hash is only `#tasks/<id>` (no page search, no stale hash from
+  whichever view opened the drawer).
+- After click, a short inline `role="status"` line beside the controls reports
+  success or failure. Clipboard unavailable or `writeText` rejection is caught:
+  no throw, no false success line.
+- Changing the open task clears any copy feedback; it does not change attempt
+  selection or navigation. A clipboard write still in flight for the previous
+  task must not repopulate feedback after the switch.
+
 # 4. Open Questions
 
 - Whether a shared form-level error banner should sit beside `useAction`
@@ -77,11 +95,14 @@ only the clicked button shows the spinner; siblings disable via
   `setBusy` / `setSaving` for the same job are removed where the primitive
   covers them.
 - Unit tests for single-flight, keyed pending, and unmount mid-flight.
+- `TaskDetail` copy controls and `taskShareUrl` covered in
+  `TaskDetail.test.tsx` (clipboard success, rejection, task switch, delayed
+  clipboard across task switch, canonical URL, accessibility, attempt selection).
 
 ## Verification boundary
 
 - Commands:
-  - `pnpm --filter @argus/dashboard exec vitest run src/ActionButton.test.tsx src/Working.test.tsx`
+  - `pnpm --filter @argus/dashboard exec vitest run src/ActionButton.test.tsx src/Working.test.tsx src/views/TaskDetail.test.tsx`
   - `make test` runs the whole Python and Node suite.
 - Verified: unit level under jsdom. `ActionButton` and the shared pending primitives
   are tested for disabling, `aria-busy` and the spinner; views are not individually

@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { download } from "../api";
-import { TaskDetail } from "./TaskDetail";
+import { TaskDetail, taskShareUrl } from "./TaskDetail";
 import { Tasks } from "./Tasks";
 
 const mock = vi.hoisted(() => ({
@@ -18,6 +18,7 @@ const mock = vi.hoisted(() => ({
   prereqFail: [] as Error[],
   reviews: { rounds: [] } as Record<string, unknown>,
   posts: [] as { path: string; body: unknown }[],
+  attemptSummaries: [] as { attempt: number }[],
 }));
 vi.mock("../api", () => ({
   api: {
@@ -49,7 +50,7 @@ vi.mock("../api", () => ({
     if (path.includes("delivery") || path.endsWith("/route")) return null;
     if (path.includes("artifacts")) return mock.artifacts;
     if (path.includes("events")) return mock.events;
-    if (path.includes("/attempts")) return [];
+    if (path.includes("/attempts")) return mock.attemptSummaries;
     const taskId = path.match(/^\/api\/tasks\/([^/]+)$/)?.[1];
     if (taskId && taskId in mock.tasksById) return mock.tasksById[taskId];
     return mock.task;
@@ -129,6 +130,10 @@ const base = {
   pr_gate: null,
 };
 
+const clipboard = vi.hoisted(() => ({
+  writeText: vi.fn<(text: string) => Promise<void>>(),
+}));
+
 afterEach(() => {
   cleanup();
   mock.tasksById = {};
@@ -140,8 +145,143 @@ afterEach(() => {
   mock.prereq = {};
   mock.prereqFail = [];
   mock.reviews = { rounds: [] };
+  mock.attemptSummaries = [];
   window.location.hash = "";
+  clipboard.writeText.mockReset();
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: clipboard.writeText },
+  });
 });
+describe("taskShareUrl", () => {
+  it("uses origin, deployment pathname, and a bare #tasks/id hash", () => {
+    const keep = window.location.href;
+    window.history.replaceState({}, "", "/prefix/app/?ignore=1#tasks/stale?state=failed");
+    expect(taskShareUrl("full-task-id-xyz")).toBe(
+      `${window.location.origin}/prefix/app/#tasks/full-task-id-xyz`,
+    );
+    window.history.replaceState({}, "", keep);
+  });
+});
+
+describe("TaskDetail share", () => {
+  const fullId = "abcdef12-3456-7890-abcd-ef1234567890";
+
+  const open = async (taskId = fullId, taskPatch: Record<string, unknown> = {}) => {
+    mock.task = { ...base, id: taskId, ...taskPatch };
+    mock.trace = { executions: [], timeline: [] };
+    await act(async () => {
+      render(<TaskDetail taskId={taskId} onClose={() => {}} />);
+    });
+  };
+
+  it("exposes accessible copy controls and copies the full task id", async () => {
+    clipboard.writeText.mockResolvedValue(undefined);
+    await open();
+    const idBtn = screen.getByRole("button", { name: "Copy task ID" });
+    const linkBtn = screen.getByRole("button", { name: "Copy task link" });
+    expect(screen.getByRole("group", { name: "Share task" })).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(idBtn);
+    });
+    expect(clipboard.writeText).toHaveBeenCalledWith(fullId);
+    expect(screen.getByRole("status").textContent).toBe("Task ID copied.");
+    const keep = window.location.href;
+    window.history.replaceState({}, "", "/argus/#inbox");
+    await act(async () => {
+      fireEvent.click(linkBtn);
+    });
+    const expected = taskShareUrl(fullId);
+    expect(clipboard.writeText).toHaveBeenLastCalledWith(expected);
+    expect(expected).toBe(`${window.location.origin}/argus/#tasks/${fullId}`);
+    expect(screen.getByRole("status").textContent).toBe("Task link copied.");
+    window.history.replaceState({}, "", keep);
+  });
+
+  it("reports failure when the clipboard is missing or rejects", async () => {
+    await open();
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy task ID" }));
+    });
+    expect(screen.getByRole("status").textContent).toBe("Could not copy task ID.");
+    clipboard.writeText.mockRejectedValue(new Error("denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: clipboard.writeText },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy task link" }));
+    });
+    expect(screen.getByRole("status").textContent).toBe("Could not copy task link.");
+  });
+
+  it("ignores a delayed clipboard result after switching tasks", async () => {
+    let release!: () => void;
+    clipboard.writeText.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const otherId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+    mock.task = { ...base, id: fullId };
+    mock.trace = { executions: [], timeline: [] };
+    mock.tasksById = { [otherId]: { ...base, id: otherId, title: "Switched task" } };
+    const view = render(<TaskDetail taskId={fullId} onClose={() => {}} />);
+    await screen.findByText(/trace task/);
+    fireEvent.click(screen.getByRole("button", { name: "Copy task ID" }));
+    expect(screen.queryByRole("status")).toBeNull();
+    view.rerender(<TaskDetail taskId={otherId} onClose={() => {}} />);
+    await screen.findByText(/Switched task/);
+    await act(async () => {
+      release();
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(clipboard.writeText).toHaveBeenCalledWith(fullId);
+  });
+
+  it("clears copy feedback when the task changes and keeps attempt selection", async () => {
+    clipboard.writeText.mockResolvedValue(undefined);
+    const otherId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    mock.task = { ...base, id: fullId, attempt: 2 };
+    mock.trace = { executions: [], timeline: [] };
+    mock.tasksById = { [otherId]: { ...base, id: otherId, title: "Other task", attempt: 2 } };
+    mock.attemptSummaries = [{ attempt: 1 }, { attempt: 2 }];
+    const onClose = vi.fn();
+    const view = render(<TaskDetail taskId={fullId} onClose={onClose} />);
+    await screen.findByText(/trace task/);
+    fireEvent.click(screen.getByRole("button", { name: "Attempt 1" }));
+    expect(screen.getByRole("button", { name: "Attempt 1" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy task ID" }));
+    });
+    expect(screen.getByRole("status").textContent).toBe("Task ID copied.");
+    view.rerender(<TaskDetail taskId={otherId} onClose={onClose} />);
+    await screen.findByText(/Other task/);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(window.location.hash).toBe("");
+    view.unmount();
+    cleanup();
+    mock.attemptSummaries = [{ attempt: 1 }, { attempt: 2 }];
+    await act(async () => {
+      render(<TaskDetail taskId={fullId} onClose={() => {}} />);
+    });
+    await screen.findByText(/trace task/);
+    fireEvent.click(screen.getByRole("button", { name: "Attempt 1" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy task link" }));
+    });
+    expect(screen.getByRole("button", { name: "Attempt 1" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+  });
+});
+
 describe("TaskDetail loading", () => {
   it("paints the task before the forge delivery read settles", async () => {
     mock.task = base;
