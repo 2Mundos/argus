@@ -255,11 +255,16 @@ other instance. A successful `restoreTaskWorkspace` (`restored` or `already_pres
 carries a `RestoreProof` (task, repository, node, checkpoint id, manifest digest,
 manifest attempt, equivalent attempts) into `fencePriorWorkspaces`; it reconciles the
 foreign `saved` rows whose attempt is the restored manifest's or one the proof lists as a
-byte-identical checkpoint (saved by a later attempt after restoring it). The proof stays
+byte-identical checkpoint (saved by a later attempt after restoring it), and whose
+reported `owner_node_id`, when present, is the proof's node. Rows carry no checkpoint id,
+so a proof reconciles at most one foreign `saved` row per attempt number: if a retry
+generation reused an attempt and two foreign `saved` rows match, which one's bytes were
+restored is unknown and the proof reconciles neither. The proof stays
 pinned to the continuation's expected checkpoint; a newer checkpoint with different bytes
 is never trusted. `hasLocalWork` alone does not reconcile a
-foreign `saved` row; a mismatched task, repository, node, attempt, id or digest, or a newer saved row the proof does not list, stays
-`env_workspace_prior_unavailable`. Nothing is copied, reset or deleted, and the fence
+foreign `saved` row; a mismatched task, repository, node, attempt, id or digest, a row
+owned by another node, an ambiguous attempt, or a newer saved row the proof does not
+list, stays `env_workspace_prior_unavailable`. Nothing is copied, reset or deleted, and the fence
 never writes, so concurrent attempts and stale leases cannot overwrite anything.
 
 A `code_review` attempt reviews a PR head the forge already holds, so that commit is

@@ -968,6 +968,53 @@ describe("fencePriorWorkspaces: restore proof reconciles one foreign saved row",
     );
   });
 
+  it("reconciles none when two foreign saved rows share the proof's attempt", () => {
+    const taskId = randomUUID();
+    const proof: RestoreProof = {
+      taskId,
+      repositoryUrl: REPO,
+      nodeId: NODE,
+      checkpointId: expected.id,
+      manifestSha256: expected.sha256,
+      manifestAttempt: 1,
+      equivalentAttempts: [],
+      verified: "restored",
+    };
+    const other: PriorWorkspace = {
+      ...savedRow(1),
+      owner_agent_id: "agent-z",
+      owner_node_id: NODE,
+    };
+    // Control: one match reconciles it.
+    expect(fencePriorWorkspaces({ ...fenceCtx(taskId, proof) })).toBeNull();
+    expect(
+      fencePriorWorkspaces({ ...fenceCtx(taskId, proof), prior: [savedRow(1), other] })?.reason,
+    ).toBe("env_workspace_prior_unavailable");
+    // A row reported on a different node than the proof's is never reconciled by it.
+    const elsewhereNode = { ...savedRow(1), owner_node_id: "node-other" };
+    expect(priorSavedReconciledByRestoreProof(elsewhereNode, proof)).toBe(false);
+    expect(
+      fencePriorWorkspaces({ ...fenceCtx(taskId, proof), prior: [savedRow(1), elsewhereNode] })
+        ?.reason,
+    ).toBe("env_workspace_prior_unavailable");
+    // Two rows share attempt 1 and differ in owner node and agent: the other-node row is never
+    // reconciled, and the pair still fails the fence.
+    const otherNodeRow: PriorWorkspace = {
+      ...savedRow(1),
+      owner_agent_id: "agent-y",
+      owner_node_id: "node-other-z",
+    };
+    expect(priorSavedReconciledByRestoreProof(otherNodeRow, proof)).toBe(false);
+    expect(
+      fencePriorWorkspaces({ ...fenceCtx(taskId, proof), prior: [savedRow(1), otherNodeRow] })
+        ?.reason,
+    ).toBe("env_workspace_prior_unavailable");
+    expect(
+      fencePriorWorkspaces({ ...fenceCtx(taskId, proof), prior: [otherNodeRow, savedRow(1)] })
+        ?.reason,
+    ).toBe("env_workspace_prior_unavailable");
+  });
+
   it("reconciles after save and restore across two group directories", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "argus-fence-restore-"));
     dirs.push(root);

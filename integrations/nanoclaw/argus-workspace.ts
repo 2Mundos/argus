@@ -35,6 +35,7 @@ export function priorSavedReconciledByRestoreProof(
   if (!CHECKPOINT_ID.test(proof.checkpointId) || !MANIFEST_SHA256.test(proof.manifestSha256))
     return false;
   if (proof.verified !== "restored" && proof.verified !== "already_present") return false;
+  if (prior.owner_node_id && prior.owner_node_id !== proof.nodeId) return false;
   if (ctx?.taskId && proof.taskId !== ctx.taskId) return false;
   if (ctx?.selfNodeId && proof.nodeId !== ctx.selfNodeId) return false;
   if (ctx?.repositoryUrl && !sameRepositoryRemote(proof.repositoryUrl, ctx.repositoryUrl))
@@ -511,8 +512,18 @@ export function fencePriorWorkspaces(opts: {
     selfNodeId: opts.selfNodeId,
     expectedCheckpoint: opts.expectedCheckpoint,
   };
+  // Rows carry no checkpoint id, so a proof is only trusted where it names one row per attempt:
+  // if a retry generation reused an attempt number and two foreign saved rows match, it is
+  // ambiguous which one's bytes were restored and the proof reconciles none of them.
+  const proof = opts.restoreProof;
+  const matched = proof
+    ? elsewhere.filter((p) => priorSavedReconciledByRestoreProof(p, proof, proofCtx))
+    : [];
+  const ambiguous = new Set<number>();
+  const seen = new Set<number>();
+  for (const p of matched) (seen.has(p.attempt) ? ambiguous : seen).add(p.attempt);
   const reconciledByRestore = (p: PriorWorkspace) =>
-    !!opts.restoreProof && priorSavedReconciledByRestoreProof(p, opts.restoreProof, proofCtx);
+    !!proof && !ambiguous.has(p.attempt) && priorSavedReconciledByRestoreProof(p, proof, proofCtx);
   const unavailable = elsewhere.filter(
     (p) => p.checkpoint_state === "saved" && !reconciledByRestore(p),
   );
