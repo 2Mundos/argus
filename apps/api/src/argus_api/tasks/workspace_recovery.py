@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 import aiosqlite
 from pydantic import BaseModel, Field
 
 from argus_api import events
-from argus_api.db import Tx
+from argus_api.db import Database
 from argus_api.errors import NotFoundError, ValidationFailedError
 from argus_api.fleet.task_workspace_recovery import (
     Provenance,
@@ -20,6 +22,8 @@ from argus_api.fleet.task_workspace_recovery import (
 )
 from argus_api.fleet.workspace_archive import ArchiveError, Git
 from argus_api.tasks.pr_binding import task_branch
+
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
 class WorkspacePreserveRequest(BaseModel):
@@ -51,37 +55,43 @@ def nanoclaw_group_folder(pool_name: str, instance_id: str) -> str:
     return f"argus-{pool_name}-{prefix}"
 
 
+_ATTEMPT_SQL = (
+    "SELECT ta.id, ta.agent_id, ta.attempt, a.instance_id, a.name AS agent_name,"
+    " a.runtime, p.name AS pool_name"
+    " FROM task_attempts ta"
+    " JOIN agents a ON a.id = ta.agent_id"
+    " JOIN instances i ON i.id = a.instance_id"
+    " JOIN pools p ON p.name = i.pool"
+    " WHERE ta.task_id = ? AND ta.attempt = ?"
+)
+
+
 async def _attempt_row(
     conn: aiosqlite.Connection, task_id: str, attempt: int
 ) -> aiosqlite.Row:
-    async with conn.execute(
-        "SELECT ta.id, ta.agent_id, ta.attempt, a.instance_id, a.name AS agent_name,"
-        " a.runtime, p.name AS pool_name"
-        " FROM task_attempts ta"
-        " JOIN agents a ON a.id = ta.agent_id"
-        " JOIN pools p ON p.id = a.pool_id"
-        " WHERE ta.task_id = ? AND ta.attempt = ?",
-        (task_id, attempt),
-    ) as cur:
+    async with conn.execute(_ATTEMPT_SQL, (task_id, attempt)) as cur:
         row = await cur.fetchone()
     if row is None:
         raise NotFoundError(f"attempt not found: {task_id} #{attempt}")
     return row
 
 
-async def _pool_row(conn: aiosqlite.Connection, pool_name: str) -> aiosqlite.Row:
+async def _pool_nanoclaw(conn: aiosqlite.Connection, pool_name: str) -> dict:
     async with conn.execute(
-        "SELECT nanoclaw FROM pools WHERE name = ?", (pool_name,)
+        "SELECT config FROM pools WHERE name = ?", (pool_name,)
     ) as cur:
         row = await cur.fetchone()
-    if row is None or row["nanoclaw"] is None:
+    if row is None:
         raise ValidationFailedError("task worker is not on a nanoclaw pool")
-    return row
+    nc = json.loads(row["config"]).get("nanoclaw")
+    if not isinstance(nc, dict):
+        raise ValidationFailedError("task worker is not on a nanoclaw pool")
+    return nc
 
 
-def _recovery_root(nc_json: str) -> str | None:
-    data = json.loads(nc_json)
-    return data.get("workspace_recovery_dir")
+def _recovery_root(nc: dict) -> str | None:
+    root = nc.get("workspace_recovery_dir")
+    return root if isinstance(root, str) and root else None
 
 
 def resolve_paths(
@@ -90,6 +100,8 @@ def resolve_paths(
     instance_id: str,
     task_id: str,
 ) -> tuple[Path, Path]:
+    if not UUID.match(task_id):
+        raise ValidationFailedError("task id must be a canonical lowercase UUID")
     group = nanoclaw_group_folder(pool_name, instance_id)
     base = Path(instances_root) / instance_id / "groups" / group
     workspace = base / "task-workspaces" / task_id
@@ -100,67 +112,89 @@ async def list_for_task(
     conn: aiosqlite.Connection, task_id: str, recovery_root: str
 ) -> list[WorkspacePreservationSummary]:
     rows = await asyncio.to_thread(list_preservations, Path(recovery_root), task_id)
-    return [WorkspacePreservationSummary(**r) for r in rows]
+    return [
+        WorkspacePreservationSummary(
+            preservation_id=r["preservation_id"],
+            verified=bool(r["verified"]),
+            attempt=r.get("attempt"),
+            agent_id=r.get("agent_id"),
+            source_instance_id=r.get("source_instance_id"),
+            preserved_at=r.get("preserved_at"),
+            has_wip=bool(r.get("has_wip", False)),
+            branch=r.get("branch"),
+        )
+        for r in rows
+    ]
 
 
 async def preserve(
-    tx: Tx,
+    db: Database,
     task_id: str,
     body: WorkspacePreserveRequest,
     actor: str,
     *,
     max_bytes: int,
 ) -> WorkspacePreserveResult:
-    async with tx.conn.execute(
-        "SELECT repository_url FROM tasks WHERE id = ?", (task_id,)
-    ) as cur:
-        task = await cur.fetchone()
-    if task is None:
-        raise NotFoundError(f"task not found: {task_id}")
-    if not task["repository_url"]:
-        raise ValidationFailedError("task has no repository")
+    """Archive outside the write transaction; record the audit event in a short write."""
+    if not UUID.match(task_id):
+        raise ValidationFailedError("task id must be a canonical lowercase UUID")
 
-    row = await _attempt_row(tx.conn, task_id, body.attempt)
-    instance_id = body.source_instance_id or row["instance_id"]
-    if not instance_id:
-        raise ValidationFailedError("source instance unknown")
-    pool = await _pool_row(tx.conn, row["pool_name"])
-    recovery_root = _recovery_root(pool["nanoclaw"])
-    if not recovery_root:
-        raise ValidationFailedError("pool has no workspace_recovery_dir")
+    async with db.read() as conn:
+        async with conn.execute(
+            "SELECT t.id, p.repository_url FROM tasks t"
+            " LEFT JOIN projects p ON p.slug = t.project WHERE t.id = ?",
+            (task_id,),
+        ) as cur:
+            task = await cur.fetchone()
+        if task is None:
+            raise NotFoundError(f"task not found: {task_id}")
+        if not task["repository_url"]:
+            raise ValidationFailedError("task has no repository")
 
-    nc = json.loads(pool["nanoclaw"])
-    instances_root = nc["instances_root"]
-    group_dir, workspace = resolve_paths(
-        instances_root, row["pool_name"], instance_id, task_id
-    )
-    if not group_dir.is_dir():
-        raise ValidationFailedError("source group directory missing")
-    if not workspace.is_dir():
-        raise ValidationFailedError("source task workspace missing")
+        row = await _attempt_row(conn, task_id, body.attempt)
+        instance_id = body.source_instance_id or row["instance_id"]
+        if not instance_id:
+            raise ValidationFailedError("source instance unknown")
+        nc = await _pool_nanoclaw(conn, row["pool_name"])
+        recovery_root = _recovery_root(nc)
+        if not recovery_root:
+            raise ValidationFailedError("pool has no workspace_recovery_dir")
 
-    owner_node: str | None = None
-    async with tx.conn.execute(
-        "SELECT runtime FROM agents WHERE id = ?", (row["agent_id"],)
-    ) as cur:
-        agent = await cur.fetchone()
-    if agent and agent["runtime"]:
-        try:
-            runtime = json.loads(agent["runtime"])
-            owner_node = runtime.get("node_id")
-        except (TypeError, json.JSONDecodeError):
-            owner_node = None
+        instances_root = nc["instances_root"]
+        group_dir, workspace = resolve_paths(
+            instances_root, row["pool_name"], instance_id, task_id
+        )
+        if not group_dir.is_dir():
+            raise ValidationFailedError("source group directory missing")
+        if not workspace.is_dir():
+            raise ValidationFailedError("source task workspace missing")
+
+        owner_node: str | None = None
+        async with conn.execute(
+            "SELECT runtime FROM agents WHERE id = ?", (row["agent_id"],)
+        ) as cur:
+            agent = await cur.fetchone()
+        if agent and agent["runtime"]:
+            try:
+                runtime = json.loads(agent["runtime"])
+                owner_node = runtime.get("node_id")
+            except (TypeError, json.JSONDecodeError):
+                owner_node = None
+
+        claim_id = row["id"]
+        agent_id = row["agent_id"]
+        repository_url = task["repository_url"]
 
     provenance = Provenance(
         task_id=task_id,
         attempt=body.attempt,
-        claim_id=row["id"],
-        agent_id=row["agent_id"],
+        claim_id=claim_id,
+        agent_id=agent_id,
         owner_node_id=owner_node,
         source_instance_id=instance_id,
-        repository_url=task["repository_url"],
+        repository_url=repository_url,
         branch=task_branch(task_id),
-        preserved_at=tx.now.isoformat(),
+        preserved_at=datetime.now(UTC).isoformat(),
         preserved_by=actor,
     )
 
@@ -174,8 +208,7 @@ async def preserve(
             max_bytes=max_bytes,
         )
         manifest = read_manifest(archive)
-        repo = manifest["repos"][0] if manifest.get("repos") else {}
-        return archive, bool(repo.get("has_wip"))
+        return archive, bool(manifest.get("has_wip", False))
 
     try:
         archive_dir, has_wip = await asyncio.to_thread(_run)
@@ -183,18 +216,20 @@ async def preserve(
         raise ValidationFailedError(str(exc)) from exc
 
     preservation_id = archive_dir.name
-    events.record(
-        tx,
-        "task.workspace_preserved",
-        task_id,
-        {
-            "attempt": body.attempt,
-            "preservation_id": preservation_id,
-            "source_instance_id": instance_id,
-            "has_wip": has_wip,
-        },
-        actor=actor,
-    )
+    async with db.write() as tx:
+        await events.record(
+            tx,
+            actor,
+            "task",
+            task_id,
+            "task.workspace_preserved",
+            {
+                "attempt": body.attempt,
+                "preservation_id": preservation_id,
+                "source_instance_id": instance_id,
+                "has_wip": has_wip,
+            },
+        )
     return WorkspacePreserveResult(
         task_id=task_id,
         preservation_id=preservation_id,

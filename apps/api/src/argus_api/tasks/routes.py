@@ -1114,20 +1114,24 @@ async def get_task_recovery(
 
 async def _workspace_recovery_root(conn, task_id: str) -> str:
     async with conn.execute(
-        "SELECT p.nanoclaw FROM task_attempts ta"
+        "SELECT p.config FROM task_attempts ta"
         " JOIN agents a ON a.id = ta.agent_id"
-        " JOIN pools p ON p.id = a.pool_id"
+        " JOIN instances i ON i.id = a.instance_id"
+        " JOIN pools p ON p.name = i.pool"
         " WHERE ta.task_id = ? ORDER BY ta.id DESC LIMIT 1",
         (task_id,),
     ) as cur:
         pool = await cur.fetchone()
     if pool is None:
         raise NotFoundError(f"task not found: {task_id}")
-    if pool["nanoclaw"] is None:
+    nc = json.loads(pool["config"]).get("nanoclaw")
+    if not isinstance(nc, dict):
         raise ValidationFailedError("task has no nanoclaw pool")
-    root = json.loads(pool["nanoclaw"]).get("workspace_recovery_dir")
+    root = nc.get("workspace_recovery_dir")
     if not root:
-        raise ValidationFailedError("workspace recovery is not configured for this pool")
+        raise ValidationFailedError(
+            "workspace recovery is not configured for this pool"
+        )
     return root
 
 
@@ -1151,10 +1155,9 @@ async def preserve_task_workspace_route(
     settings: SettingsDep,
 ) -> workspace_recovery.WorkspacePreserveResult:
     """Admin: preserve one attempt's task workspace from its instance directory."""
-    async with db.write() as tx:
-        return await workspace_recovery.preserve(
-            tx, task_id, body, caller.actor, max_bytes=DEFAULT_MAX_BYTES
-        )
+    return await workspace_recovery.preserve(
+        db, task_id, body, caller.actor, max_bytes=DEFAULT_MAX_BYTES
+    )
 
 
 @router.get("/{task_id}/attempts")

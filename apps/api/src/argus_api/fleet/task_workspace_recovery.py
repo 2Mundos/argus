@@ -1,7 +1,8 @@
 """Node-local preservation of one task workspace (task-workspace-recovery.spec.md).
 
-Preserves read-only into a hash-verified archive; restores into an empty or
-pristine workspace. Synchronous filesystem and git work only.
+Preserves read-only into a hash-verified archive. Restore into a fresh workspace
+is performed by the NanoClaw channel in TypeScript; this module keeps a CLI
+restore for operators on the API host. Synchronous filesystem and git work only.
 """
 
 from __future__ import annotations
@@ -21,9 +22,7 @@ from argus_api.fleet import workspace_archive as wa
 from argus_api.fleet.workspace_archive import ArchiveError, Git, Scan, scan
 from argus_api.fleet.workspace_restore import restore as restore_archive
 
-UUID = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-)
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 PRESERVATION_FORMAT = 1
 DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 TASK_WORKSPACES = "task-workspaces"
@@ -67,8 +66,8 @@ def new_preservation_id(now: datetime | None = None) -> str:
 
 
 def manifest_sha256(archive_dir: Path) -> str:
-  nbytes = (archive_dir / "manifest.json").read_bytes()
-  return hashlib.sha256(nbytes).hexdigest()
+    nbytes = (archive_dir / "manifest.json").read_bytes()
+    return hashlib.sha256(nbytes).hexdigest()
 
 
 def _write_manifest_digest(archive_dir: Path, manifest_bytes: bytes) -> None:
@@ -106,10 +105,19 @@ def _assert_restore_expect(manifest: dict[str, Any], expect: RestoreExpect) -> N
 
 def verify_preservation(archive_dir: Path) -> dict[str, Any]:
     """Re-hash every artifact and the manifest digest; return the manifest."""
-    manifest = wa.verify(archive_dir)
+    try:
+        manifest = wa.verify(archive_dir)
+    except ArchiveError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ArchiveError("archive_error", str(exc)) from exc
     if manifest.get("kind") != "task_workspace_preservation":
         raise ArchiveError("not_preservation")
     _verify_manifest_digest(archive_dir)
+    prov = manifest.get("provenance") or {}
+    task_id = prov.get("task_id")
+    if not isinstance(task_id, str) or not UUID.match(task_id):
+        raise ArchiveError("invalid_task_id")
     return manifest
 
 
@@ -122,13 +130,20 @@ def preserve_task_workspace(
     *,
     max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> Path:
-    """Archive the task workspace under `group_dir`; return the archive directory."""
+    """Archive the task workspace under `group_dir`; return the archive directory.
+
+    Scans only `<group_dir>/task-workspaces/<task_id>` (never sibling tasks).
+    Read-only on the source tree.
+    """
     if provenance.task_id != task_id:
         raise ArchiveError("provenance_mismatch")
-    rel = task_workspace_rel(task_id)
-    base = Path(os.path.abspath(group_dir))
-    scanned = scan(base, git)
-    repos = [r for r in scanned.repos if r.rel == rel]
+    task_workspace_rel(task_id)
+    group = Path(os.path.abspath(group_dir))
+    workspace = group / TASK_WORKSPACES / task_id
+    if not workspace.is_dir():
+        raise ArchiveError("workspace_missing")
+    scanned = scan(workspace, git)
+    repos = [r for r in scanned.repos if r.rel == "."]
     if not repos:
         raise ArchiveError("workspace_missing")
     if len(repos) > 1:
@@ -138,7 +153,7 @@ def preserve_task_workspace(
     created_at = provenance.preserved_at
     recovery_root.mkdir(parents=True, exist_ok=True)
     archive_dir = wa.archive(
-        base,
+        workspace,
         filtered,
         recovery_root,
         task_id,
@@ -149,11 +164,13 @@ def preserve_task_workspace(
     )
     manifest = wa.verify(archive_dir)
     branch = repos[0].branch or provenance.branch
+    has_wip = bool(repos[0].has_wip)
     manifest["format"] = PRESERVATION_FORMAT
     manifest["kind"] = "task_workspace_preservation"
     manifest["provenance"] = provenance.to_json()
     manifest["repository_url"] = provenance.repository_url
     manifest["branch"] = branch
+    manifest["has_wip"] = has_wip
     manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode()
     manifest_path = archive_dir / "manifest.json"
     manifest_path.write_bytes(manifest_bytes)
@@ -177,7 +194,6 @@ def list_preservations(recovery_root: Path, task_id: str) -> list[dict[str, Any]
             prov = manifest.get("provenance") or {}
             if prov.get("task_id") != task_id:
                 continue
-            repo = manifest["repos"][0] if manifest.get("repos") else {}
             out.append(
                 {
                     "preservation_id": child.name,
@@ -188,7 +204,7 @@ def list_preservations(recovery_root: Path, task_id: str) -> list[dict[str, Any]
                     "agent_id": prov.get("agent_id"),
                     "source_instance_id": prov.get("source_instance_id"),
                     "preserved_at": prov.get("preserved_at"),
-                    "has_wip": repo.get("has_wip", False),
+                    "has_wip": bool(manifest.get("has_wip", False)),
                     "branch": manifest.get("branch"),
                 }
             )
@@ -208,7 +224,10 @@ def restore_task_workspace(
     *,
     expect: RestoreExpect | None = None,
 ) -> str:
-    """Restore one preservation into `workspace_path` (must not exist). Returns manifest sha256."""
+    """Restore one preservation into `workspace_path` (must not exist). Returns manifest sha256.
+
+    Operator CLI on the API host; the NanoClaw channel restores in TypeScript.
+    """
     manifest = read_manifest(archive_dir)
     if expect is not None:
         _assert_restore_expect(manifest, expect)
@@ -222,14 +241,30 @@ def restore_task_workspace(
         git = git or Git()
         restored = restore_archive(archive_dir, staging, git)
         if not restored:
-            raise ArchiveError("nothing_to_restore")
+            # No-WIP preservation: empty repo state — init from manifest alone.
+            repo = (manifest.get("repos") or [None])[0]
+            if not isinstance(repo, dict):
+                raise ArchiveError("nothing_to_restore")
+            staging.mkdir(parents=True, exist_ok=True)
+            branch = manifest.get("branch") or repo.get("branch")
+            git.run(["init", "-q", "--template=", str(staging)])
+            if branch:
+                git.run(
+                    ["symbolic-ref", "HEAD", f"refs/heads/{branch}"],
+                    cwd=staging,
+                )
+            os.rename(staging, workspace_path)
+            return manifest_sha256(archive_dir)
         (candidate,) = restored
         if not candidate.is_dir():
             raise ArchiveError("restore_layout")
         workspace_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.rename(candidate, workspace_path)
-        if staging.is_dir() and not any(staging.iterdir()):
-            staging.rmdir()
+        if staging.is_dir() and staging.resolve() != workspace_path.resolve():
+            if not any(staging.iterdir()):
+                staging.rmdir()
+            else:
+                wa._discard(staging)
     except Exception:
         wa._discard(staging)
         raise
