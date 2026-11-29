@@ -440,10 +440,13 @@ describe("Inbox empty states", () => {
     expect(await screen.findByText("Nothing matches the blocking-only filter.")).toBeTruthy();
   });
 
-  it("does not show row counts while the read is still loading", async () => {
+  it("shows no empty state or row counts while the read is still loading", async () => {
     net.inboxLoading = true;
     render(<Inbox />);
     expect(screen.queryByText(/Showing the first/i)).toBeNull();
+    expect(screen.queryByText(/Nothing waiting for a decision\./)).toBeNull();
+    fireEvent.click(screen.getByLabelText("Blocking only"));
+    expect(screen.queryByText(/Nothing matches the blocking-only filter\./)).toBeNull();
   });
 
   it("does not show the empty state when the read fails", async () => {
