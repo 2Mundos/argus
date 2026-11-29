@@ -251,6 +251,27 @@ def test_preserve_refuses_non_canonical_id_and_missing_workspace(
         preserve_task_workspace(group, TASK_ID, recovery, _provenance(), Git())
 
 
+@pytest.mark.parametrize(
+    ("instance_id", "pool_name"),
+    [
+        ("../../etc", "nc"),
+        ("/etc/passwd", "nc"),
+        ("8698f6d7-7fd6-4669-bf5a-b6d1c84c2e84/../x", "nc"),
+        ("8698f6d7-7fd6-4669-bf5a-b6d1c84c2e84", "../pool"),
+        ("8698f6d7-7fd6-4669-bf5a-b6d1c84c2e84", "a/b"),
+    ],
+)
+def test_resolve_paths_refuses_traversal_from_the_request_body(
+    tmp_path: Path, instance_id: str, pool_name: str
+) -> None:
+    """`source_instance_id` is user input: it must name one directory under instances_root."""
+    from argus_api.tasks import workspace_recovery as wr
+
+    root = tmp_path / "instances"
+    with pytest.raises(wr.ValidationFailedError):
+        wr.resolve_paths(str(root), pool_name, instance_id, TASK_ID)
+
+
 def test_no_wip_preserve_succeeds(tmp_path: Path) -> None:
     group = tmp_path / "groups" / "argus-pool-abcdef01"
     ws = group / task_workspace_rel(TASK_ID)

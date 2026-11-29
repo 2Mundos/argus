@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import aiosqlite
+from argus_core.fleet import POOL_NAME_PATTERN
 from pydantic import BaseModel, Field
 
 from argus_api import events
@@ -24,6 +25,9 @@ from argus_api.fleet.workspace_archive import ArchiveError, Git
 from argus_api.tasks.pr_binding import task_branch
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+# A pool name becomes a directory component (`argus-<pool>-<prefix>`): the same
+# constraint the pool upsert enforces, so no separator or traversal can appear.
+POOL_NAME = re.compile(POOL_NAME_PATTERN)
 
 
 class WorkspacePreserveRequest(BaseModel):
@@ -102,9 +106,21 @@ def resolve_paths(
 ) -> tuple[Path, Path]:
     if not UUID.match(task_id):
         raise ValidationFailedError("task id must be a canonical lowercase UUID")
+    # `instance_id` may come from the request body: it must name one directory below
+    # `instances_root`, never a path that leaves it (`..`, a separator, an absolute path).
+    if not UUID.match(instance_id):
+        raise ValidationFailedError("instance id must be a canonical lowercase UUID")
+    if not POOL_NAME.match(pool_name):
+        raise ValidationFailedError("pool name is not a valid NanoClaw directory name")
     group = nanoclaw_group_folder(pool_name, instance_id)
-    base = Path(instances_root) / instance_id / "groups" / group
+    if not POOL_NAME.match(group):
+        raise ValidationFailedError("pool name is not a valid NanoClaw directory name")
+    root = Path(instances_root)
+    base = root / instance_id / "groups" / group
     workspace = base / "task-workspaces" / task_id
+    # Defence in depth: the resolved base must stay under instances_root.
+    if base.resolve().parent.parent.parent != root.resolve():
+        raise ValidationFailedError("source path does not resolve under instances_root")
     return base, workspace
 
 
