@@ -323,6 +323,144 @@ describe("checkpoint and restore across two isolated instances", () => {
   });
 });
 
+describe("restore verifies content, not git's auto-abbreviated object names", () => {
+  /** A whole-tree staged workspace with no commit, as captured on the measured node. */
+  async function wholeTree(manyObjects = false) {
+    const taskId = randomUUID();
+    const root = tmp("argus-ckpt-abbrev-");
+    const groupA = path.join(root, "a");
+    const groupB = path.join(root, "b");
+    mkdirSync(groupA);
+    mkdirSync(groupB);
+    const p = await prepareTaskWorkspace({ groupDir: groupA, taskId, repositoryUrl: REPO });
+    if (!p.ok) throw new Error(p.error);
+    if (manyObjects) {
+      // enough loose objects that git abbreviates ids to 8 hex here and 7 in a fresh repository
+      const names = Array.from({ length: 17000 }, (_x, i) => {
+        const f = path.join(root, `o${i}`);
+        writeFileSync(f, `object ${i}\n`);
+        return f;
+      });
+      execFileSync("git", ["hash-object", "-w", "--stdin-paths"], {
+        cwd: p.path,
+        env: gitEnv(),
+        input: names.join("\n"),
+        stdio: ["pipe", "ignore", "inherit"],
+      });
+    }
+    mkdirSync(path.join(p.path, "tree"));
+    for (let i = 0; i < 300; i++)
+      writeFileSync(path.join(p.path, "tree", `f${i}.txt`), `file ${i}\n`.repeat(20));
+    writeFileSync(path.join(p.path, "tree", "blob.bin"), Buffer.from([0, 1, 2, 255, 0, 9]));
+    writeFileSync(path.join(p.path, "tree", "run.sh"), "#!/bin/sh\n", { mode: 0o755 });
+    chmodSync(path.join(p.path, "tree", "run.sh"), 0o755);
+    git(p.path, "add", "tree");
+    const w: World = { taskId, store: path.join(root, "store"), groupA, groupB, wsA: p.path };
+    return w;
+  }
+
+  /** Rewrites a saved checkpoint as format 1 with 8-hex abbreviated ids and fixed-up hashes. */
+  function asLegacy(w: World, abbrev: number) {
+    const dir = checkpointDir(w);
+    const mfile = path.join(dir, "manifest.json");
+    const m = JSON.parse(readFileSync(mfile, "utf8"));
+    m.format = 1;
+    for (const f of m.files as { name: string; bytes: number; sha256: string }[]) {
+      if (!f.name.endsWith(".patch")) continue;
+      const file = path.join(dir, f.name);
+      const text = readFileSync(file)
+        .toString("latin1")
+        .replace(
+          // git keeps full ids on binary hunks, which cannot be applied otherwise
+          /^index ([0-9a-f]+)\.\.([0-9a-f]+)(?=[^\n]*\n(?!GIT binary patch))/gm,
+          (_x, a: string, b: string) => `index ${a.slice(0, abbrev)}..${b.slice(0, abbrev)}`,
+        );
+      chmodSync(file, 0o600);
+      writeFileSync(file, Buffer.from(text, "latin1"));
+      f.bytes = statSync(file).size;
+      f.sha256 = createHash("sha256").update(readFileSync(file)).digest("hex");
+    }
+    chmodSync(mfile, 0o600);
+    writeFileSync(mfile, JSON.stringify(m, null, 2));
+  }
+
+  it("restores a whole-tree, head-null checkpoint captured with longer object ids", async () => {
+    const w = await wholeTree(true);
+    expect(await ckpt(w)).toMatchObject({ ok: true, empty: false });
+    const patch = readFileSync(path.join(checkpointDir(w), "staged.patch"), "latin1");
+    expect(patch).toMatch(/^index 0{40}\.\.[0-9a-f]{40}/m); // stable, full-length ids
+    const r = await restore(w);
+    expect(r).toMatchObject({ ok: true, restored: true, head: null });
+    if (!r.ok || !r.restored) throw new Error("unreachable");
+    expect(r.proof).toBeTruthy();
+    expect(git(wsB(w), "diff", "--cached", "--name-only").split("\n")).toHaveLength(302);
+    expect(snapshot(wsB(w))).toEqual(snapshot(w.wsA));
+  });
+
+  it("still restores a format 1 checkpoint recorded with shorter, differently sized ids", async () => {
+    const w = await wholeTree(true);
+    expect(await ckpt(w)).toMatchObject({ ok: true });
+    asLegacy(w, 8);
+    expect(
+      JSON.parse(readFileSync(path.join(checkpointDir(w), "manifest.json"), "utf8")).format,
+    ).toBe(1);
+    expect(await restore(w)).toMatchObject({ ok: true, restored: true, head: null });
+    expect(snapshot(wsB(w))).toEqual(snapshot(w.wsA));
+  });
+
+  it("fails closed when a recorded object id lies about the content", async () => {
+    const w = await wholeTree();
+    expect(await ckpt(w)).toMatchObject({ ok: true });
+    const dir = checkpointDir(w);
+    const mfile = path.join(dir, "manifest.json");
+    const m = JSON.parse(readFileSync(mfile, "utf8"));
+    const f = m.files.find((x: { name: string }) => x.name === "staged.patch");
+    const file = path.join(dir, "staged.patch");
+    const text = readFileSync(file, "latin1").replace(
+      /^(index 0{40}\.\.)[0-9a-f]/m,
+      (_x, a: string) => `${a}${_x.endsWith("f") ? "0" : "f"}`,
+    );
+    chmodSync(file, 0o600);
+    writeFileSync(file, Buffer.from(text, "latin1"));
+    f.bytes = statSync(file).size;
+    f.sha256 = createHash("sha256").update(readFileSync(file)).digest("hex");
+    chmodSync(mfile, 0o600);
+    writeFileSync(mfile, JSON.stringify(m, null, 2));
+    expect(await restore(w)).toMatchObject({ ok: false, reason: "env_checkpoint_invalid" });
+    expect(existsSync(wsB(w))).toBe(false);
+  });
+
+  for (const legacy of [false, true]) {
+    it(`does not report already_present after a one-byte change (format ${legacy ? 1 : 2})`, async () => {
+      const w = await wholeTree();
+      expect(await ckpt(w)).toMatchObject({ ok: true });
+      if (legacy) asLegacy(w, 8);
+      expect(await restore(w)).toMatchObject({ ok: true, restored: true });
+      expect(await restore(w)).toMatchObject({
+        ok: true,
+        restored: false,
+        reason: "already_present",
+      });
+      const f = path.join(wsB(w), "tree", "f7.txt");
+      writeFileSync(f, readFileSync(f, "utf8").replace("file 7", "file 8"));
+      git(wsB(w), "add", "tree/f7.txt"); // same names, one byte different
+      expect(await restore(w)).toMatchObject({ ok: false, reason: "env_checkpoint_conflict" });
+      git(wsB(w), "reset", "-q", "--hard");
+    });
+  }
+
+  it("does not report already_present after a mode change or a missing file", async () => {
+    const w = await wholeTree();
+    expect(await ckpt(w)).toMatchObject({ ok: true });
+    expect(await restore(w)).toMatchObject({ ok: true, restored: true });
+    chmodSync(path.join(wsB(w), "tree", "run.sh"), 0o644);
+    git(wsB(w), "add", "tree/run.sh");
+    expect(await restore(w)).toMatchObject({ ok: false, reason: "env_checkpoint_conflict" });
+    git(wsB(w), "rm", "-q", "-f", "tree/f1.txt");
+    expect(await restore(w)).toMatchObject({ ok: false, reason: "env_checkpoint_conflict" });
+  });
+});
+
 describe("a GitHub repository spelled in another letter case", () => {
   const CONFIGURED = "https://github.com/org/repo.git";
   const CANONICAL = "https://github.com/Org/Repo.git";
