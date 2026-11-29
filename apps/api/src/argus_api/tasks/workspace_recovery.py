@@ -114,11 +114,12 @@ def resolve_paths(
     instance_id: str,
     task_id: str,
 ) -> tuple[Path, Path]:
-    """The source group and task workspace on the host.
+    """The source group and task workspace on the host, proved to exist.
 
     `instance_id` may come from the request body and `pool_name` from the pool row:
     each becomes exactly one directory component, and the result is checked to stay
     under `instances_root` by string work (never by touching the tainted path).
+    Returns the real directories; raises when either is missing or unsafe.
     """
     task = _segment(task_id, "task id", UUID)
     instance = _segment(instance_id, "instance id", UUID)
@@ -132,6 +133,10 @@ def resolve_paths(
         raise ValidationFailedError("source path does not resolve under instances_root")
     if os.path.dirname(os.path.dirname(parent)) != str(root):
         raise ValidationFailedError("source path does not resolve under instances_root")
+    if not base.is_dir():
+        raise ValidationFailedError("source group directory missing")
+    if not workspace.is_dir():
+        raise ValidationFailedError("source task workspace missing")
     return base, workspace
 
 
@@ -188,13 +193,11 @@ async def preserve(
             raise ValidationFailedError("pool has no workspace_recovery_dir")
 
         instances_root = nc["instances_root"]
-        group_dir, workspace = resolve_paths(
+        # resolve_paths returns real directories or raises; `preserve_task_workspace`
+        # re-derives the task workspace under the scanned base.
+        group_dir, _workspace = resolve_paths(
             instances_root, row["pool_name"], instance_id, task_id
         )
-        if not group_dir.is_dir():
-            raise ValidationFailedError("source group directory missing")
-        if not workspace.is_dir():
-            raise ValidationFailedError("source task workspace missing")
 
         owner_node: str | None = None
         async with conn.execute(
