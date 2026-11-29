@@ -272,6 +272,22 @@ def test_resolve_paths_refuses_traversal_from_the_request_body(
         wr.resolve_paths(str(root), pool_name, instance_id, TASK_ID)
 
 
+def test_resolve_paths_accepts_a_pool_name_at_the_length_limit(tmp_path: Path) -> None:
+    """A legal 40-character pool name must still resolve (the group folder is longer)."""
+    from argus_api.tasks import workspace_recovery as wr
+
+    pool_name = "p" * 40
+    instance_id = "8698f6d7-7fd6-4669-bf5a-b6d1c84c2e84"
+    group = wr.nanoclaw_group_folder(pool_name, instance_id)
+    base = tmp_path / "instances" / instance_id / "groups" / group
+    (base / "task-workspaces" / TASK_ID).mkdir(parents=True)
+    resolved, workspace = wr.resolve_paths(
+        str(tmp_path / "instances"), pool_name, instance_id, TASK_ID
+    )
+    assert resolved == base
+    assert workspace == base / "task-workspaces" / TASK_ID
+
+
 def test_no_wip_preserve_succeeds(tmp_path: Path) -> None:
     group = tmp_path / "groups" / "argus-pool-abcdef01"
     ws = group / task_workspace_rel(TASK_ID)

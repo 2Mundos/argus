@@ -29,6 +29,8 @@ UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 # A pool name becomes a directory component (`argus-<pool>-<prefix>`): the same
 # constraint the pool upsert enforces, so no separator or traversal can appear.
 POOL_NAME = re.compile(POOL_NAME_PATTERN)
+# The group folder is `argus-<pool>-<8 hex>`, longer than a pool name may be.
+GROUP_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 
 class WorkspacePreserveRequest(BaseModel):
@@ -108,33 +110,43 @@ def _segment(value: str, what: str, pattern: re.Pattern[str]) -> str:
     return name
 
 
+def _listed_entry(parent: Path, name: str) -> Path:
+    """`parent` / the entry of `parent` whose name is exactly `name`.
+
+    The returned path is built from the directory listing (`os.listdir`), never from
+    `name`, so no caller-supplied string can add a `..` or a separator: `name` is
+    only compared, never joined. Raises when the entry is absent.
+    """
+    try:
+        return parent / next(entry for entry in os.listdir(parent) if entry == name)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise ValidationFailedError(f"source path component missing: {name}") from exc
+    except StopIteration as exc:
+        raise ValidationFailedError(f"source path component missing: {name}") from exc
+
+
 def resolve_paths(
     instances_root: str,
     pool_name: str,
     instance_id: str,
     task_id: str,
 ) -> tuple[Path, Path]:
-    """The source group and task workspace on the host, proved to exist.
+    """The source group and task workspace on the host, proved to exist and stay put.
 
-    `instance_id` may come from the request body and `pool_name` from the pool row:
-    each becomes exactly one directory component, and the result is checked to stay
-    under `instances_root` by string work (never by touching the tainted path).
-    Returns the real directories; raises when either is missing or unsafe.
+    `instance_id` may come from the request body and `pool_name` from the pool row.
+    Each is only compared against the names the filesystem lists, and every returned
+    path is built from listing entries, so neither a `..` nor a separator in the
+    input can move the result out of `instances_root`.
     """
     task = _segment(task_id, "task id", UUID)
     instance = _segment(instance_id, "instance id", UUID)
     pool = _segment(pool_name, "pool name", POOL_NAME)
-    group = _segment(nanoclaw_group_folder(pool, instance), "group folder", POOL_NAME)
+    group = _segment(nanoclaw_group_folder(pool, instance), "group folder", GROUP_NAME)
     root = Path(os.path.abspath(instances_root))
-    base = root / instance / "groups" / group
-    workspace = base / "task-workspaces" / task
-    parent = Path(os.path.abspath(os.path.dirname(base)))
-    if os.path.basename(base) != group or os.path.basename(parent) != "groups":
-        raise ValidationFailedError("source path does not resolve under instances_root")
-    if os.path.dirname(os.path.dirname(parent)) != str(root):
-        raise ValidationFailedError("source path does not resolve under instances_root")
+    base = _listed_entry(_listed_entry(root, instance) / "groups", group)
+    workspace = _listed_entry(base / "task-workspaces", task)
     if not base.is_dir():
-        raise ValidationFailedError("source group directory missing")
+        raise ValidationFailedError("source group directory is not a directory")
     if not workspace.is_dir():
         raise ValidationFailedError("source task workspace missing")
     return base, workspace
