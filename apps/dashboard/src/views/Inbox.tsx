@@ -112,9 +112,13 @@ export function Inbox() {
         </label>
       </PageHeader>
       {error && <p className="error">{error.message}</p>}
-      {page?.items.length === 0 && (
-        <p className="muted empty-state">Nothing waiting for a decision.</p>
-      )}
+      {page?.items.length === 0 &&
+        !error &&
+        (blockingOnly ? (
+          <p className="muted empty-state">Nothing matches the blocking-only filter.</p>
+        ) : (
+          <p className="muted empty-state">Nothing waiting for a decision.</p>
+        ))}
       {page && page.total > page.items.length && (
         <p className="muted small">
           Showing the first {page.items.length} of {page.total} rows.
