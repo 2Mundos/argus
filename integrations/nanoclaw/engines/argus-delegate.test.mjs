@@ -836,8 +836,10 @@ cat >/dev/null
 case "$*" in *sonnet*) echo '{"is_error":true,"result":"context exceeded"}';; *) echo '{"result":"ok"}';; esac`,
   );
   const policy = { harness: { codex: ["luna"] }, implementation: { claude: ["sonnet", "opus"] } };
+  const file = path.join(s.dir, "policy.json");
+  fs.writeFileSync(file, JSON.stringify(policySnapshot(policy)));
   const { code, report } = await run(["claude", "--cwd", s.work], {
-    env: { ...s.env, ANTHROPIC_API_KEY: "x", ARGUS_MODEL_POLICY: JSON.stringify(policy) },
+    env: { ...s.env, ANTHROPIC_API_KEY: "x", ARGUS_MODEL_POLICY_FILE: file },
   });
   assert.equal(code, 0);
   assert.equal(report.engine, "codex");
