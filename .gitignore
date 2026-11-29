@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Node
+node_modules
+.pnpm-store/
+.turbo/
+*.tsbuildinfo
+.vite/
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# graft local graph cache (regenerable)
+/graft/
+
+# Local Argus data (SQLite, artifacts)
+/data/
+
+# Delegate runtime scratch (local auth stubs / chat state) and delegate reports (--out)
+.argus-delegate-runtime/
+/.argus-delegate/
+
+# Per-checkout dev state (make dev-api)
+/.argus/
+
+# Eval run output (model results and cost)
+runs/

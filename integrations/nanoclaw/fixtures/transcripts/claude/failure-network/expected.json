@@ -1,0 +1,17 @@
+{
+  "result": {},
+  "rateLimitError": null,
+  "rateLimitFailure": null,
+  "authExpiredError": null,
+  "authExpiredFailure": null,
+  "sessionTail": {
+    "exitCode": null,
+    "oomKill": false,
+    "bytes": 4632,
+    "truncated": false,
+    "failure": {
+      "kind": "failed",
+      "reason": "the agent run failed (log: {\"type\": \"system\", \"subtype\": \"api_retry\", \"attempt\": 7, \"max_retries\": 10, \"retry_delay_ms\": 34512, \"error_status\": null, \"error\": \"unknown\", \"session_id\": \"fe421424-f9c3-47bb-a6cd-a9bf565b1c96\", \"uuid\": \"afb1a73a-3d55-4976-b6b6-9cfb08ab563a\"} | {\"type\": \"system\", \"subtype\": \"api_retry\", \"attempt\":)"
+    }
+  }
+}

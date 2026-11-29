@@ -1,0 +1,531 @@
+"""Binding a pull request the worker never reported (task deliverable spec 3.7), and
+taking a task that failed for want of it to review once it merged (3.8).
+
+The forge is read first, outside any write transaction; the write then re-checks the
+task and records the change with its audit event. The binding changes no state; the
+delivery reconciliation only opens the normal review decision, so no gate is waived.
+"""
+
+import json
+import re
+from datetime import datetime
+
+import aiosqlite
+from argus_core.continuation import (
+    ArtifactKind,
+    ArtifactState,
+    Continuation,
+    ContinuationArtifact,
+    ContinuationProvenance,
+    clean,
+)
+from argus_core.delivery import DeliveryReconciliation, PrBinding, PrState
+from argus_core.tasks import FORGE_DELIVERABLES, Deliverable, Task
+
+from argus_api.db import Database
+from argus_api.errors import ConflictError, ValidationFailedError
+from argus_api.events import record
+from argus_api.tasks import continuation as cont
+from argus_api.tasks import deliverable, delivery, service
+
+EVENT = deliverable.BOUND_EVENT
+DELIVERY_EVENT = "task.delivery_reconciled"
+# What the channel sends when Argus refuses a COMPLETE for want of the deliverable
+# (failure classes 3.1: a `channel_error` fail). Its text is fixed by the channel.
+_DELIVERABLE_MISSING = re.compile(r"\(422 deliverable_missing\)")
+
+
+def task_branch(task_id: str) -> str:
+    """The branch the channel creates for a task (task workspace spec 3)."""
+    return f"argus/task-{task_id[:8]}"
+
+
+async def find_pr(
+    db: Database,
+    checker: delivery.PrChecker,
+    task_id: str,
+    agent_id: str,
+    attempt: int,
+) -> deliverable.PrSearch | None:
+    """The one automatic attempt to bind a PR before a completion is refused for want
+    of one (task deliverable spec 3.4). One forge list, here and outside the write,
+    reads the project's repository's PRs created since the task was; none when no
+    search is due (another deliverable, a PR already reported, a caller that is not
+    the assignee). A PR counts only when it is on the task's branch or at a commit
+    the task pushed, and its head is not past what the task pushed. A list that
+    cannot be read in full binds nothing."""
+    async with db.read() as conn:
+        row = await service.task_row(conn, task_id)
+        if (
+            Deliverable(row["deliverable"]) not in deliverable.PR_DELIVERABLES
+            or row["state"] != "claimed"
+            or row["assignee_agent_id"] != agent_id
+            or row["attempt"] != attempt
+        ):
+            return None
+        have = cont.load(row)
+        if deliverable.has_pr(have):
+            return None
+        proven = (await delivery.repositories(conn)).get(row["project"])
+        branch = task_branch(task_id)
+        if proven is None:
+            return deliverable.PrSearch(
+                None, f"Argus found no repository configured for {row['project']}."
+            )
+        pushed = _pushed_heads(have)
+        since = datetime.fromisoformat(row["created_at"])
+        listed = await checker.list_since(conn, proven, since)
+    where = f"https://{'/'.join(proven)}"
+    searched = f"Argus searched {where} for a pull request from {branch}"
+    if pushed:
+        searched += (
+            f" or a head you pushed ({', '.join(sorted(h[:12] for h in pushed))})"
+        )
+    if listed is None:
+        return deliverable.PrSearch(
+            None,
+            f"{searched}; the search could not be completed (the forge list could not"
+            " be read in full).",
+        )
+    notes = [f"{len(listed)} pull requests read"]
+    matches: list[tuple[delivery.PrRef, delivery.ForgeSnapshot]] = []
+    for ref, snap in listed:
+        at_pushed = snap.head_sha is not None and any(
+            snap.head_sha.startswith(h) or h.startswith(snap.head_sha) for h in pushed
+        )
+        if snap.head_ref != branch and not at_pushed:
+            continue  # not a candidate: another branch's PR is not worth a note
+        why = _verdict(snap, branch, pushed)
+        notes.append(f"#{ref.number} {why or 'matches'}")
+        if why is None:
+            matches.append((ref, snap))
+    report = f"{searched}; {', '.join(notes)}."
+    if len(matches) != 1:
+        if matches:
+            report += " More than one matches, so Argus bound none."
+        return deliverable.PrSearch(None, report)
+    ref, snap = matches[0]
+    assert snap.head_sha is not None
+    return deliverable.PrSearch(
+        deliverable.PrMatch(where, ref.number, ref.url, snap.head_sha, snap.pr_state),
+        report,
+    )
+
+
+async def reported_pr_rejection(
+    db: Database,
+    checker: delivery.PrChecker,
+    task_id: str,
+    agent_id: str,
+    attempt: int,
+    kind: str | None,
+    data: dict | None,
+) -> str | None:
+    """Why a `pr_opened` milestone is not this task's PR, or None to record it
+    (progress milestones spec 3.3). One forge read, outside the write. The PR must be
+    in the project's repository (another one is not judged), on the task's branch or at a head the task pushed,
+    and created at or after the task. A PR the forge cannot show is not judged (an
+    outage must not drop a real PR), nor is a project with no repository configured."""
+    if kind != "pr_opened" or not data:
+        return None
+    async with db.read() as conn:
+        row = await service.task_row(conn, task_id)
+        if (
+            row["state"] != "claimed"
+            or row["assignee_agent_id"] != agent_id
+            or row["attempt"] != attempt
+        ):
+            return None  # the write refuses a caller that does not hold the task
+        proven = (await delivery.repositories(conn)).get(row["project"])
+        if proven is None:
+            return None
+        ref = delivery.url_ref(str(data.get("url")), proven)
+        if ref is None:
+            return None  # another repository: the project's forge cannot judge it
+        if ref.number != data.get("number"):
+            return f"{data.get('url')} is not pull request #{data.get('number')}"
+        pushed = _pushed_heads(cont.load(row))
+        snap = await checker.snapshot(conn, ref)
+    if snap.pr_state is PrState.UNKNOWN or snap.head_sha is None:
+        return None
+    branch = task_branch(task_id)
+    # `_verdict`'s "not one you pushed" is for a bind: a PR reported while the worker
+    # keeps pushing is ahead of the heads recorded so far, so it is not judged here.
+    why = _verdict(snap, branch, pushed if snap.head_ref != branch else set())
+    if why is None and (
+        snap.created_at is not None
+        and snap.created_at < datetime.fromisoformat(row["created_at"])
+    ):
+        why = "was created before the task"
+    return None if why is None else f"#{ref.number} {why}"
+
+
+async def read_gate(
+    db: Database,
+    checker: delivery.PrChecker,
+    task_id: str,
+    agent_id: str,
+    attempt: int,
+    search: deliverable.PrSearch | None,
+) -> deliverable.ForgeGate | None:
+    """The forge's word a completion needs when it may not wait in review (task
+    deliverable spec 3.4): a `pr_merged` task under `delivery.auto_merge`, or a
+    green or merged one with `review.acceptance` off. Read here and outside the
+    write. None when no such gate is due (the settings leave the review path, another
+    deliverable, a caller that is not the assignee)."""
+    from argus_api.settings import service as settings_svc
+
+    async with db.read() as conn:
+        row = await service.task_row(conn, task_id)
+        level = Deliverable(row["deliverable"])
+        if (
+            level not in FORGE_DELIVERABLES
+            or row["state"] != "claimed"
+            or row["assignee_agent_id"] != agent_id
+            or row["attempt"] != attempt
+        ):
+            return None
+        project = row["project"]
+        if not await settings_svc.acceptance_enabled(conn, project) or (
+            level is Deliverable.PR_MERGED
+            and await settings_svc.auto_merge_enabled(conn, project)
+        ):
+            if search is not None and search.match is not None:
+                return deliverable.ForgeGate(search.match.state, None)
+            seen = await delivery.delivery_of(
+                conn, checker, await service.get_task(conn, task_id)
+            )
+        else:
+            return None
+    if seen is None:
+        return deliverable.ForgeGate(PrState.UNKNOWN, None)
+    return deliverable.ForgeGate(seen.pr_state, seen.checks_combined)
+
+
+def _pushed_heads(have: Continuation) -> set[str]:
+    heads = {
+        a.head_sha
+        for a in have.artifacts
+        if a.kind in (ArtifactKind.COMMIT, ArtifactKind.BRANCH) and a.head_sha
+    }
+    if have.wip and have.wip.ref:
+        heads.add(have.wip.ref)
+    return {h.lower() for h in heads}
+
+
+def _verdict(snap: delivery.ForgeSnapshot, branch: str, pushed: set[str]) -> str | None:
+    """Why a PR is not this attempt's, or None when it is."""
+    if snap.pr_state is PrState.UNKNOWN or snap.head_sha is None:
+        return "unreadable"
+    if snap.pr_state is PrState.CLOSED:
+        return "closed"
+    at_pushed = any(
+        snap.head_sha.startswith(h) or h.startswith(snap.head_sha) for h in pushed
+    )
+    if snap.head_ref != branch and not at_pushed:
+        return f"is from {snap.head_ref or 'an unknown branch'}, not this attempt's"
+    if pushed and not at_pushed:
+        return f"head {snap.head_sha[:12]} is not one you pushed"
+    return None
+
+
+async def bind(
+    db: Database,
+    checker: delivery.PrChecker,
+    task_id: str,
+    body: PrBinding,
+    actor: str,
+) -> Task:
+    async with db.read() as conn:
+        row = await service.task_row(conn, task_id)
+        ref = delivery.PrRef(*await _repository(conn, row, body), body.number)
+        if await _bound(conn, task_id, ref, body.head_sha):
+            return await service.get_task(conn, task_id)
+        seen = await checker.snapshot(conn, ref)
+    if seen.pr_state is PrState.UNKNOWN or seen.head_sha is None:
+        raise ConflictError(
+            f"the forge could not confirm pull request {ref.url}",
+            code="pr_unverified",
+            details=[f"pr_state: {seen.pr_state}", *seen.partial],
+        )
+    if seen.head_sha != body.head_sha:
+        raise ConflictError(
+            f"pull request {ref.url} is at {seen.head_sha}, not {body.head_sha}",
+            code="pr_stale_head",
+            details=[f"forge head: {seen.head_sha}"],
+        )
+    async with db.write() as tx:
+        row = await service.task_row(tx.conn, task_id)
+        if await _bound(tx.conn, task_id, ref, body.head_sha):
+            return await service.get_task(tx.conn, task_id)
+        have = cont.load(row)
+        pr = ContinuationArtifact(
+            kind=ArtifactKind.PR,
+            ref=str(ref.number),
+            url=ref.url,
+            head_sha=body.head_sha,
+            state=ArtifactState(seen.pr_state.value),
+            provenance=ContinuationProvenance.ORCHESTRATOR,
+            observed_at=tx.now,
+            note="bound by reconciliation after a forge read",
+        )
+        after = await cont.store(
+            tx,
+            task_id,
+            have,
+            have.model_copy(
+                update={"artifacts": cont.upsert_artifact(have.artifacts, pr)}
+            ),
+            actor,
+            EVENT,
+            audit=False,  # the event below says who and why
+        )
+        await record(
+            tx,
+            actor,
+            "task",
+            task_id,
+            EVENT,
+            {
+                "reason": clean(body.reason, 1000),
+                "repository": f"https://{ref.host}/{ref.owner}/{ref.repo}",
+                "number": ref.number,
+                "url": ref.url,
+                "head_sha": body.head_sha,
+                "pr_state": seen.pr_state.value,
+                "task_state": row["state"],
+                "revision": after.revision,
+            },
+        )
+        return await service.get_task(tx.conn, task_id)
+
+
+async def _repository(
+    conn: aiosqlite.Connection, row: aiosqlite.Row, body: PrBinding
+) -> tuple[str, str, str]:
+    """The task project's proven repository, which the caller must have named. Checked
+    before the forge read, so a credential never goes to a repository from input."""
+    project = row["project"]
+    proven = (await delivery.repositories(conn)).get(project)
+    if proven is None:
+        raise ValidationFailedError(
+            f"project {project} has no repository configured",
+            code="deliverable_repository",
+            details=[f"project: {project}"],
+        )
+    if delivery.parse_repository(body.repository) != proven:
+        raise ValidationFailedError(
+            f"{body.repository} is not the repository of project {project}",
+            code="pr_wrong_repository",
+            details=[f"repository: https://{'/'.join(proven)}"],
+        )
+    return proven
+
+
+async def _bound(
+    conn: aiosqlite.Connection, task_id: str, ref: delivery.PrRef, head: str
+) -> bool:
+    """True when this PR is already bound to this head; a PR bound to another head is
+    refused rather than rebound."""
+    async with conn.execute(
+        "SELECT data FROM events WHERE subject_type = 'task' AND subject_id = ?"
+        " AND kind = ?",
+        (task_id, EVENT),
+    ) as cur:
+        for (raw,) in await cur.fetchall():
+            data = json.loads(raw)
+            if data.get("url") != ref.url:
+                continue
+            if data.get("head_sha") == head:
+                return True
+            raise ConflictError(
+                f"pull request {ref.url} is bound to head {data.get('head_sha')}",
+                code="pr_already_bound",
+                details=[f"bound head: {data.get('head_sha')}"],
+            )
+    return False
+
+
+async def reconcile_delivery(
+    db: Database,
+    checker: delivery.PrChecker,
+    task_id: str,
+    body: DeliveryReconciliation,
+    actor: str,
+) -> Task:
+    """`failed` (deliverable_missing) -> `in_review` when the bound PR merged at the
+    named head. Every check runs again inside the write, so of concurrent requests
+    exactly one moves the task and the others replay."""
+    async with db.read() as conn:
+        row = await service.task_row(conn, task_id)
+        ref = delivery.PrRef(*await _repository(conn, row, body), body.number)
+        if await _reconciled(conn, task_id, ref, body):
+            return await service.get_task(conn, task_id)
+        await _eligible(conn, row, ref, body)
+        seen = await checker.snapshot(conn, ref)
+    if seen.pr_state is PrState.UNKNOWN or seen.head_sha is None:
+        raise ConflictError(
+            f"the forge could not confirm pull request {ref.url}",
+            code="pr_unverified",
+            details=[f"pr_state: {seen.pr_state}", *seen.partial],
+        )
+    if seen.head_sha != body.head_sha:
+        raise ConflictError(
+            f"pull request {ref.url} is at {seen.head_sha}, not {body.head_sha}",
+            code="pr_stale_head",
+            details=[f"forge head: {seen.head_sha}"],
+        )
+    if seen.pr_state is not PrState.MERGED:
+        raise ConflictError(
+            f"pull request {ref.url} is {seen.pr_state}, not merged",
+            code="pr_not_merged",
+            details=[f"pr_state: {seen.pr_state}"],
+        )
+    if seen.merge_sha is None:
+        raise ConflictError(
+            f"the forge reports no merge commit for {ref.url}",
+            code="pr_unverified",
+            details=["merge_commit_sha: missing", *seen.partial],
+        )
+    async with db.write() as tx:
+        row = await service.task_row(tx.conn, task_id)
+        if await _reconciled(tx.conn, task_id, ref, body):
+            return await service.get_task(tx.conn, task_id)
+        failure = await _eligible(tx.conn, row, ref, body)
+        branches = {
+            a.ref for a in cont.load(row).artifacts if a.kind is ArtifactKind.BRANCH
+        }
+        if branches and seen.head_ref not in branches:
+            raise ConflictError(
+                f"pull request {ref.url} is from {seen.head_ref}, not the task's branch",
+                code="pr_branch_mismatch",
+                details=[f"task branch: {b}" for b in sorted(branches)],
+            )
+        return await service.review_failed(
+            tx,
+            row,
+            actor,
+            DELIVERY_EVENT,
+            {
+                "reason": clean(body.reason, 1000),
+                "failure_event_id": body.failure_event_id,
+                "failure_reason": failure.get("reason"),
+                "failure_class": "deliverable_missing",
+                "repository": f"https://{ref.host}/{ref.owner}/{ref.repo}",
+                "number": ref.number,
+                "url": ref.url,
+                "head_sha": body.head_sha,
+                "head_ref": seen.head_ref,
+                "merge_sha": seen.merge_sha,
+                "merged_at": seen.merged_at.isoformat() if seen.merged_at else None,
+                "revision": cont.load(row).revision,
+            },
+        )
+
+
+async def _eligible(
+    conn: aiosqlite.Connection,
+    row: aiosqlite.Row,
+    ref: delivery.PrRef,
+    body: DeliveryReconciliation,
+) -> dict:
+    """The facts Argus holds, checked before the forge read and again in the write:
+    the failure the caller named is the current one and is `deliverable_missing`, and
+    the named PR is the one bound to the task at the named head. Returns that
+    failure's event data."""
+    if row["state"] != "failed":
+        raise ConflictError(
+            f"task is {row['state']}, not failed", code="task_not_failed"
+        )
+    async with conn.execute(
+        "SELECT id, data FROM events WHERE subject_type = 'task' AND subject_id = ?"
+        " AND json_extract(data, '$.to') = 'failed' ORDER BY id DESC LIMIT 1",
+        (row["id"],),
+    ) as cur:
+        found = await cur.fetchone()
+    if (
+        found is None
+        or found[0] != body.failure_event_id
+        or row["attempt"] != body.attempt
+    ):
+        raise ConflictError(
+            "the task's failure is not the one named",
+            code="stale_failure",
+            details=[
+                f"attempt: {row['attempt']}",
+                f"failure_event_id: {found[0] if found else None}",
+            ],
+        )
+    failure = json.loads(found[1])
+    if failure.get("reason") != "channel_error" or not _DELIVERABLE_MISSING.search(
+        str(failure.get("error") or "")
+    ):
+        raise ConflictError(
+            "the task did not fail for a missing deliverable",
+            code="failure_not_deliverable_missing",
+            details=[f"failure reason: {failure.get('reason')}"],
+        )
+    bound = await _bound_heads(conn, row["id"], ref)
+    if body.head_sha not in bound:
+        raise ConflictError(
+            f"pull request {ref.url} is not bound at {body.head_sha}",
+            code="pr_stale_head" if bound else "pr_not_bound",
+            details=[f"bound head: {h}" for h in bound]
+            or ["bind it first with reconcile-pr"],
+        )
+    repos = await delivery.repositories(conn)
+    others = {
+        r
+        for r in [
+            delivery.extract([], [a], repos.get(row["project"]), set(repos.values()))
+            for a in cont.load(row).artifacts
+            if a.kind is ArtifactKind.PR
+        ]
+        if r != ref
+    }
+    if others:
+        raise ConflictError(
+            "the task holds more than one pull request",
+            code="pr_ambiguous",
+            details=[f"also: {r.url if r else 'an unresolved PR'}" for r in others],
+        )
+    return failure
+
+
+async def _bound_heads(
+    conn: aiosqlite.Connection, task_id: str, ref: delivery.PrRef
+) -> list[str]:
+    async with conn.execute(
+        "SELECT data FROM events WHERE subject_type = 'task' AND subject_id = ?"
+        " AND kind = ?",
+        (task_id, EVENT),
+    ) as cur:
+        rows = [json.loads(raw) for (raw,) in await cur.fetchall()]
+    return [d["head_sha"] for d in rows if d.get("url") == ref.url]
+
+
+async def _reconciled(
+    conn: aiosqlite.Connection,
+    task_id: str,
+    ref: delivery.PrRef,
+    body: DeliveryReconciliation,
+) -> bool:
+    """True when this failure was already reconciled with this PR and head (a replay);
+    another PR or head for the same failure is refused."""
+    async with conn.execute(
+        "SELECT data FROM events WHERE subject_type = 'task' AND subject_id = ?"
+        " AND kind = ?",
+        (task_id, DELIVERY_EVENT),
+    ) as cur:
+        for (raw,) in await cur.fetchall():
+            data = json.loads(raw)
+            if data.get("failure_event_id") != body.failure_event_id:
+                continue
+            if (data.get("url"), data.get("head_sha")) == (ref.url, body.head_sha):
+                return True
+            raise ConflictError(
+                "this failure was reconciled with another pull request or head",
+                code="delivery_already_reconciled",
+                details=[f"url: {data.get('url')}", f"head: {data.get('head_sha')}"],
+            )
+    return False

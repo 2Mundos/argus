@@ -1,0 +1,33 @@
+[project]
+name = "argus-api"
+version = "0.1.0"
+description = "Argus control-plane API"
+requires-python = ">=3.12"
+dependencies = [
+    "aiosqlite>=0.22.1",
+    "argus-core",
+    "docker>=7.1",
+    "fastapi>=0.165.0",
+    "jsonschema>=4.26.0",
+    "kubernetes>=37.0.2,<38",
+    "mcp>=1.20",
+    "uvicorn[standard]>=0.54.0",
+]
+
+[project.scripts]
+argus-replay = "argus_api.replay.cli:main"  # refuses to run without ARGUS_DEV_REPLAY=1
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "argus_api"
+
+[tool.uv.sources]
+argus-core = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "prometheus-client>=0.26.0",
+]

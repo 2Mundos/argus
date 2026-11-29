@@ -1,0 +1,1 @@
+- Skill `radar-security-evidence-lane` patch: added an imperative rule (partial evidence, content verification, not status/label alone). No duplicate; content verified before apply. No external .py change; triage file under .hermes/cache/scratch kept (redacted evidence, deterministic checks, worker benchmarks).

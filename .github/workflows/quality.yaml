@@ -1,0 +1,419 @@
+name: Quality
+# Release notes alone (`docs/releases/`) land through a pull request, then a tag;
+# Release CI owns the tag push. Skip Quality when the diff is only those files so
+# the notes PR and its merge commit do not re-run the full suite next to publish.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "docs/releases/**"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/releases/**"
+  workflow_dispatch:
+
+concurrency:
+  group: quality-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync --all-packages --group dev --frozen
+      - name: Install sops and age (secret store tests)
+        run: |
+          curl -sSfL -o /tmp/sops https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.linux.amd64
+          echo "e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b  /tmp/sops" | sha256sum -c -
+          sudo install -m 755 /tmp/sops /usr/local/bin/
+          curl -sSfL -o /tmp/age.tgz https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-linux-amd64.tar.gz
+          echo "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10  /tmp/age.tgz" | sha256sum -c -
+          tar -xzf /tmp/age.tgz -C /tmp && sudo install -m 755 /tmp/age/age /tmp/age/age-keygen /usr/local/bin/
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run python scripts/check_tests.py --strict
+      - run: uv run ty check
+      - name: Git identity for the temp repos the path-gate tests commit in
+        run: |
+          git config --global user.name "Argus CI"
+          git config --global user.email "ci@example.invalid"
+      - run: uv run pytest -n auto
+      - name: OpenAPI contract drift
+        run: uv run python scripts/export_openapi.py --check
+
+  node:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.0.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Client types match the committed contract
+        run: make openapi-client-check
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+
+  # Build and boot the control-plane image (deploy/Dockerfile.api). On PRs, skip
+  # when no image inputs changed (job still runs so a required "image" check gets
+  # a green status). Buildx + actions/cache keeps layer reuse across runs.
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Decide whether image inputs changed
+        id: need
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          # Paths copied by deploy/Dockerfile.api (or that change its context).
+          # Compose overlays are docs for operators; they do not change the image.
+          pattern='^(deploy/Dockerfile\.api$|deploy/entrypoint\.sh$|deploy/argus$|docs/releases/|deploy/litestream\.yml$|\.dockerignore$|package\.json$|pnpm-lock\.yaml$|pnpm-workspace\.yaml$|\.npmrc$|tsconfig\.base\.json$|packages/api-client/|apps/dashboard/|pyproject\.toml$|uv\.lock$|apps/api/|packages/core/|integrations/nanoclaw/engines/model-policy\.defaults\.json$|\.github/workflows/quality\.yaml$)'
+          if git diff --name-only "$BASE" HEAD | grep -E "$pattern" >/dev/null; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping image build: no Dockerfile inputs changed"
+          fi
+      - uses: docker/setup-buildx-action@v4
+        if: steps.need.outputs.build == 'true'
+      - uses: actions/cache@v6
+        if: steps.need.outputs.build == 'true'
+        with:
+          path: /tmp/.buildx-cache
+          key: ${{ runner.os }}-buildx-${{ hashFiles('deploy/Dockerfile.api', 'uv.lock', 'pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-buildx-
+      - name: Ensure buildx cache dir
+        if: steps.need.outputs.build == 'true'
+        run: mkdir -p /tmp/.buildx-cache
+      - name: Build image
+        if: steps.need.outputs.build == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile.api
+          tags: argus:ci
+          load: true
+          cache-from: type=local,src=/tmp/.buildx-cache
+          cache-to: type=local,dest=/tmp/.buildx-cache-new,mode=max
+      - name: Rotate buildx cache
+        if: steps.need.outputs.build == 'true'
+        run: |
+          rm -rf /tmp/.buildx-cache
+          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
+      - name: Smoke the image (healthz, readyz, admin token)
+        if: steps.need.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          docker rm -f argus-ci >/dev/null 2>&1 || true
+          docker volume rm argus-ci-data >/dev/null 2>&1 || true
+          # Probe inside the image: no host port to publish or collide with.
+          docker run -d --name argus-ci \
+            -v argus-ci-data:/data \
+            argus:ci
+          cleanup() { docker rm -f argus-ci >/dev/null 2>&1 || true; docker volume rm argus-ci-data >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          probe() {
+            docker exec argus-ci python3 -c \
+              "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/$1', timeout=2); sys.exit(0 if b'\"status\"' in r.read() else 1)" \
+              2>/dev/null
+          }
+          # Cold import has taken ~31–90s on CI runners.
+          for i in $(seq 1 180); do
+            if probe healthz; then
+              break
+            fi
+            sleep 1
+            if [ "$i" -eq 180 ]; then
+              docker logs argus-ci >&2 || true
+              echo "healthz did not become ready" >&2
+              exit 1
+            fi
+          done
+          probe readyz
+          token=$(docker exec argus-ci cat /data/admin-token)
+          case "$token" in
+            argus_admin_*) ;;
+            *) echo "expected admin token in /data/admin-token, got: ${token:0:20}…" >&2; exit 1 ;;
+          esac
+          # The launcher, release notes and age-keygen ship in the image (launcher spec 3.1).
+          docker exec argus-ci sh -n /app/bin/argus
+          docker exec argus-ci sh -c 'ls /app/releases/*.ref.md >/dev/null'
+          docker exec argus-ci age-keygen >/dev/null 2>&1
+          echo "image smoke ok"
+
+  # Companion images the control plane expects on a Docker host: NanoClaw host
+  # runtime and the echo-worker reference. Agent images (6 GB) stay host builds
+  # (provision.sh). On PRs, skip when their inputs did not change.
+  companion-images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Decide whether companion image inputs changed
+        id: need
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          if git diff --name-only "$BASE" HEAD | grep -E '^(deploy/nanoclaw-host/|examples/echo-worker/|\.github/workflows/quality\.yaml$)' >/dev/null; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping companion images: inputs unchanged"
+          fi
+      - name: Build nanoclaw-host and echo-worker
+        if: steps.need.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          docker build -t argus-nanoclaw-host:ci deploy/nanoclaw-host
+          docker build -t argus-echo-worker:ci examples/echo-worker
+          docker run --rm --entrypoint docker argus-nanoclaw-host:ci --version
+          docker run --rm --entrypoint python argus-echo-worker:ci -c \
+            'import pathlib; assert pathlib.Path("/worker.py").is_file()'
+      - name: Remove the CI images
+        if: always() && steps.need.outputs.build == 'true'
+        run: docker rmi -f argus-nanoclaw-host:ci argus-echo-worker:ci >/dev/null 2>&1 || true
+
+  # The NanoClaw tools layer builds from this checkout alone (apply-tools-layer.sh's
+  # staged context) and argus-delegate loads every module it imports. The base is
+  # node:22-slim plus git, the part of NanoClaw's image the layer relies on; the
+  # full agent image (6 GB, pinned CLIs) stays a host build (provision.sh). The
+  # engines Dockerfile patch is covered by pytest on real Dockerfile states. On
+  # PRs, skips when integrations/nanoclaw/ did not change.
+  tools-layer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Decide whether tools-layer inputs changed
+        id: need
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          if git diff --name-only "$BASE" HEAD | grep -E '^(integrations/nanoclaw/|\.github/workflows/quality\.yaml$)' >/dev/null; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping tools-layer build: integrations/nanoclaw/ unchanged"
+          fi
+      - name: Build the tools layer on a minimal base
+        if: steps.need.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          printf 'FROM node:22-slim\nRUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*\n' \
+            | docker build -t argus-tools-layer-ci-base -
+          integrations/nanoclaw/engines/apply-tools-layer.sh argus-tools-layer-ci-base argus-tools-layer:ci
+      - name: Smoke the layer
+        if: steps.need.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          # 64 is argus-delegate's usage exit (no EXECUTOR): it got past every import;
+          # a missing module exits 1 before that.
+          docker run --rm --user 1000:1000 argus-tools-layer:ci sh -c '
+            test -r /etc/claude-code/managed-settings.json
+            test -x /usr/local/lib/argus
+            test -x /usr/local/lib/argus/bin/git
+            test -r /usr/local/lib/argus/argus-oom-priority.sh
+            argus-delegate >/dev/null 2>&1; rc=$?; [ "$rc" = 64 ] || { echo "argus-delegate exited $rc"; exit 1; }
+            for m in account-settings model-policy milestones livelog usage anthropic-redirect; do
+              node -e "import(\"/usr/local/bin/$m.mjs\")" || exit 1
+            done
+            for b in ssh rsync git python3 uv make rg jq wget patch argus-gitea-api argus-github-api argus-task; do command -v "$b" >/dev/null || { echo "missing $b"; exit 1; }; done'
+      - name: Probe the worker tools offline as uid 1000
+        if: steps.need.outputs.build == 'true'
+        run: integrations/nanoclaw/engines/probe-worker-tools.sh argus-tools-layer:ci
+      - name: Remove the CI images
+        if: always() && steps.need.outputs.build == 'true'
+        run: docker rmi -f argus-tools-layer:ci argus-tools-layer-ci-base >/dev/null 2>&1 || true
+
+  # NanoClaw's own vitest suite with the Argus overlay, on a fresh checkout of the
+  # pinned commit: `provision.sh check` (clone, install.sh, gateway adapter,
+  # engines overlay, pnpm build, vitest) stops before any Docker step, so nothing
+  # is built, tagged or saved. The node job's `pnpm test` does not reach these
+  # tests: they only run inside a NanoClaw checkout. On PRs, skips when
+  # integrations/nanoclaw/ did not change.
+  # The published NanoClaw host image (local workers spec 3.1), host part only:
+  # its build runs `provision.sh check` (fresh pinned NanoClaw, engines overlay,
+  # the Argus vitest suite) on the image's own Node. The ~6 GB agent image is
+  # built by the release workflow.
+  nanoclaw-vitest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Decide whether NanoClaw inputs changed
+        id: need
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          if git diff --name-only "$BASE" HEAD | grep -E '^(integrations/nanoclaw/|deploy/nanoclaw-host/|\.github/workflows/quality\.yaml$)' >/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping NanoClaw vitest: integrations/nanoclaw/ unchanged"
+          fi
+      - name: Build the release host image (provision.sh check inside)
+        if: steps.need.outputs.run == 'true'
+        run: deploy/nanoclaw-host/build-release.sh argus-nanoclaw-host:release-ci
+      - name: Remove the image
+        if: always() && steps.need.outputs.run == 'true'
+        run: docker rmi -f argus-nanoclaw-host:release-ci >/dev/null 2>&1 || true
+
+  # Real Docker: Argus starts echo-worker containers that must reach it back via
+  # host.docker.internal. Manual until verified on GitHub-hosted runners.
+  docker-integration:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --all-packages --group dev --frozen
+      - run: make test-docker
+
+  # Real Kubernetes: a throwaway kind cluster, so the test never touches a shared
+  # cluster. Manual until verified on the runner (needs Docker and outbound
+  # network). Pods reach the test's Argus through the kind network's gateway.
+  kubernetes-integration:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --all-packages --group dev --frozen
+      - name: Install kind (checksum pinned)
+        run: |
+          curl -sSfL -o /tmp/kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  /tmp/kind" | sha256sum -c -
+          sudo install -m 755 /tmp/kind /usr/local/bin/
+      - run: kind create cluster --name argus-it --wait 180s
+      - name: Run the Kubernetes integration test
+        run: |
+          gateway="$(docker network inspect kind --format '{{range .IPAM.Config}}{{println .Gateway}}{{end}}' | grep -E '^[0-9.]+$' | head -1)"
+          ARGUS_IT_HOST="$gateway" ARGUS_K8S_CONTEXT=kind-argus-it ARGUS_KIND_CLUSTER=argus-it make test-k8s
+      - name: Delete the cluster
+        if: always()
+        run: kind delete cluster --name argus-it
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 scripts/validate_docs.py
+      - run: python3 scripts/check_specs.py
+
+  # Path/type gate: files a change adds must make sense for their type and
+  # location (scripts/path_policy.json). Server-side twin of the pre-push and
+  # deliver checks, so a bypassed hook is still caught. Not path-gated: a stray
+  # file can land anywhere. A PR is judged against its base; the whole tree is
+  # checked on push to main and manual runs as the baseline proof.
+  path-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: New files in the PR
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/check_paths.py --base "$BASE"
+      - name: Baseline, every tracked file
+        run: python3 scripts/check_paths.py --all
+
+  # English-only prose gate: docs, code comments and commit messages added by
+  # the PR must be English. Cheap (diff-scoped, stdlib-only), so it is not
+  # path-gated -- like secret-scan, a violation can land in any file, and
+  # commit messages never appear in path flags. Legacy text is untouched:
+  # only the PR range is checked.
+  language-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history so the PR base..head range resolves for commit
+          # messages and the diff.
+          fetch-depth: 0
+      - name: Check new prose is English
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+        run: |
+          if [ -n "$BASE" ]; then
+            range="$BASE..$HEAD_SHA"
+          elif [ -n "$BEFORE" ] && [ "${BEFORE//0/}" != "" ]; then
+            range="$BEFORE..$AFTER"
+          else
+            range="HEAD~1..HEAD"
+          fi
+          python3 scripts/validate_language.py --range "$range"
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks
+        run: |
+          v=8.30.1
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${v}/gitleaks_${v}_linux_x64.tar.gz" | sudo tar -xz -C /usr/local/bin gitleaks
+      - name: Scan
+        env:
+          SECRET_SCAN_RANGE: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || '' }}
+        run: make secret-scan
+
+  audit:
+    runs-on: ubuntu-latest
+    # Advisories appear without code changes: run on a schedule-like manual trigger and on lockfile PRs.
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.0.0
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --all-packages --group dev --frozen
+      - run: pnpm install --frozen-lockfile
+      - run: make audit

@@ -1,0 +1,12 @@
+# Single source of truth for toolchain versions: `mise install`.
+[tools]
+python = "3.12"
+node = "22"
+pnpm = "10.0.0"
+uv = "0.11"
+gitleaks = "8.30.1"
+sops = "3.13.3"
+age = "1.3.2"
+
+[env]
+_.python.venv = { path = ".venv", create = true }
