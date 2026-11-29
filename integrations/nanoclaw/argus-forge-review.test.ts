@@ -1,6 +1,12 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { forgeReviewLines, forgeReviewPolicy, scopeForgeReview } from "./argus-forge-review.js";
+import {
+  forgeReviewLines,
+  forgeReviewPolicy,
+  reviewBeforePrLines,
+  scopeForgeReview,
+  scopeReviewBeforePr,
+} from "./argus-forge-review.js";
 
 const CASES = JSON.parse(
   readFileSync(new URL("./fixtures/merge-decision/cases.json", import.meta.url), "utf8"),
@@ -47,5 +53,19 @@ describe("forge review policy", () => {
     expect(required).toContain("argus-task wait review");
     expect(required).toContain("--skip-review does not apply");
     expect(forgeReviewLines({}).join("\n")).toBe(required);
+  });
+
+  it("holds the PR only for an explicit review_before_pr and clears it between tasks", () => {
+    const env: NodeJS.ProcessEnv = {};
+    scopeReviewBeforePr(env, { review_before_pr: true });
+    expect(env.ARGUS_REVIEW_BEFORE_PR).toBe("on");
+    for (const value of [false, undefined, "true", 1]) {
+      scopeReviewBeforePr(env, { review_before_pr: value });
+      expect(env.ARGUS_REVIEW_BEFORE_PR).toBe("off");
+    }
+    scopeReviewBeforePr(env, undefined);
+    expect("ARGUS_REVIEW_BEFORE_PR" in env).toBe(false);
+    expect(reviewBeforePrLines({ review_before_pr: true }).join("\n")).toContain("opens no PR");
+    expect(reviewBeforePrLines({})).toEqual([]);
   });
 });

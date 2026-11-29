@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-11-27
+updated: 2026-11-29
 ---
 
 # Task deliverable
@@ -134,6 +134,11 @@ Missing evidence is `422 deliverable_missing` with `details` naming what to do
 recorded and the worker keeps its claim, so it can fix the gap in the same
 attempt; if it cannot, it fails or blocks as before. The gate runs before
 the checklist and review steps.
+
+**Held PR.** With `review.before_pr` on and independent review required
+([settings](settings.spec.md) 3.14), a `pr_green` or `pr_merged` completion with no PR
+artifact passes the gate when `result.data.head_sha` is the full pushed head: Argus
+opens the PR after the approval. Without that head it is `deliverable_missing`.
 
 The NanoClaw channel returns `deliverable_missing` to the worker in the same
 attempt, keeping its claim, so the worker can report the missing evidence and

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-02
-updated: 2026-11-27
+updated: 2026-11-29
 ---
 
 # Task helpers (`argus-task`)
@@ -267,6 +267,12 @@ rebase applies cleanly; on a conflict it aborts the rebase it started, leaves th
 as it was, and exits 12 with `reasons: ["rebase_conflict"]` and the conflicting paths. It
 never force-pushes a branch it did not just rebase, and pushes with `--force-with-lease`
 when it did.
+
+With `ARGUS_REVIEW_BEFORE_PR=on` ([settings](settings.spec.md) 3.14) and no open PR for
+the branch, `deliver` runs the same checks and push but creates no PR: it prints
+`{pushed: true, pr: null, awaiting_review: true, head_sha, branch, base}`, and Argus
+opens the PR once independent review approves that head. An open PR for the branch is
+still updated.
 
 `--undo-note` (one line, at most 200 characters) is for pushes nobody reviewed first: a
 PR repair or a reviewer fix ([PR steward](pr-steward.spec.md) 3.4). When the push moves

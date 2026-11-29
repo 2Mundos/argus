@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import aiosqlite
 import httpx2 as httpx
@@ -73,6 +73,7 @@ _URL = re.compile(
     r"https://[^\s/<>()\[\]\"']+/[^\s/<>()\[\]\"']+/[^\s/<>()\[\]\"']+/pulls?/(\d{1,9})(?![\w/])"
 )
 _SHA = re.compile(r"^[0-9a-f]{7,64}$", re.IGNORECASE)
+_FULL_SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$", re.IGNORECASE)
 
 _FAILED_CONCLUSIONS = frozenset(
     {
@@ -887,6 +888,85 @@ class PrChecker:
         except (httpx.HTTPError, ValueError, AttributeError, TypeError):
             log.info("pr list unavailable for %s/%s/%s", *repo)
             return None
+
+    async def _send(
+        self,
+        conn: aiosqlite.Connection,
+        repo: tuple[str, str, str],
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+    ) -> tuple[int, Any] | None:
+        """(status, JSON body) of one request to `repo` with its project's forge
+        login; None without a login or when the request failed."""
+        ref = PrRef(*repo, 0)
+        login = await self.login(conn, ref)
+        if login is None:
+            return None
+        base, headers, basic = self._client(ref, login)
+        try:
+            async with httpx.AsyncClient(
+                transport=self.transport, timeout=TIMEOUT_S, follow_redirects=False
+            ) as client:
+                res = await client.request(
+                    method, f"{base}{path}", headers=headers, auth=basic, json=body
+                )
+                return res.status_code, res.json() if res.content else None
+        except (httpx.HTTPError, ValueError, TypeError):
+            log.info("forge %s %s unavailable for %s/%s/%s", method, path, *repo)
+            return None
+
+    async def branch_head(
+        self, conn: aiosqlite.Connection, repo: tuple[str, str, str], branch: str
+    ) -> str | None:
+        """The full head SHA of `branch` on the forge, or None when unread."""
+        got = await self._send(
+            conn, repo, "GET", f"/branches/{quote(branch, safe='/')}"
+        )
+        if got is None or got[0] != 200 or not isinstance(got[1], dict):
+            return None
+        commit = got[1].get("commit")
+        sha = (
+            commit.get("sha") or commit.get("id") if isinstance(commit, dict) else None
+        )
+        return (
+            sha.lower() if isinstance(sha, str) and _FULL_SHA.fullmatch(sha) else None
+        )
+
+    async def default_branch(
+        self, conn: aiosqlite.Connection, repo: tuple[str, str, str]
+    ) -> str | None:
+        got = await self._send(conn, repo, "GET", "")
+        if got is None or got[0] != 200 or not isinstance(got[1], dict):
+            return None
+        name = got[1].get("default_branch")
+        return name if isinstance(name, str) and name else None
+
+    async def create_pull_request(
+        self,
+        conn: aiosqlite.Connection,
+        repo: tuple[str, str, str],
+        *,
+        head: str,
+        base: str,
+        title: str,
+        body: str,
+    ) -> tuple[PrRef, ForgeSnapshot] | None:
+        """Open a PR from `head` into `base`; None unless the forge created it."""
+        got = await self._send(
+            conn,
+            repo,
+            "POST",
+            "/pulls",
+            {"title": title, "head": head, "base": base, "body": body},
+        )
+        if got is None or got[0] != 201 or not isinstance(got[1], dict):
+            return None
+        number = got[1].get("number")
+        if not isinstance(number, int):
+            return None
+        github = repository_provider(repo[0]) == "github"
+        return PrRef(*repo, number), self._parse_pr(got[1], utcnow(), github)
 
     def _parse_pr(
         self, body: dict[str, Any], checked_at: datetime, github: bool

@@ -105,7 +105,12 @@ import {
   removeCustomHarnessFile,
   writeCustomHarnessFile,
 } from "./argus-custom-harness.js";
-import { forgeReviewLines, scopeForgeReview } from "./argus-forge-review.js";
+import {
+  forgeReviewLines,
+  reviewBeforePrLines,
+  scopeForgeReview,
+  scopeReviewBeforePr,
+} from "./argus-forge-review.js";
 import {
   claimedGitIdentity,
   type GitIdentity,
@@ -681,6 +686,8 @@ export interface ArgusTask {
   independent_review_required?: boolean;
   independent_review_approved_pr?: string | null;
   independent_review_approved_head?: string | null;
+  /** Effective `review.before_pr` (settings 3.14): deliver pushes and Argus opens the PR after approval. */
+  review_before_pr?: boolean;
   /** Integration ids (Kubernetes or MCP) the task opted into (integrations spec 3.6); never a secret. */
   integrations?: string[];
 }
@@ -854,7 +861,8 @@ function repositoryTaskLines(
           `To open a PR (you can; push your branch first, then): ${helper} create --repository ${task.repository_url} --title "<title>" --head <branch> --base <base-branch> --body "<text>"   (a long body may use --body-file <path> or --body-stdin when --help lists them; older images silently ignore unsupported options, so check the returned PR body). create is idempotent: if an open PR for the same head and base exists it is returned instead of a duplicate. To edit one: ${helper} update --repository ${task.repository_url} --number <N> [--title T] [--body-file PATH | --body TEXT] [--base B] [--state open|closed]. Both print the PR JSON (number, html_url, head.sha).`,
         ]),
   ];
-  if (!readOnly) lines.push(...forgeReviewLines(task), ...issueClosureLines(task));
+  if (!readOnly)
+    lines.push(...forgeReviewLines(task), ...reviewBeforePrLines(task), ...issueClosureLines(task));
   if (!readOnly && taskMayMerge(task)) {
     lines.push(
       "This task explicitly authorizes merge when every precondition below holds; otherwise stop after CI/review without merging.",
@@ -2323,6 +2331,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
   /** The claim's forge-review policy in the host env for this task (settings 3.12). */
   function scopeTaskForgeReview(task: ArgusTask | undefined) {
     scopeForgeReview(process.env, task);
+    scopeReviewBeforePr(process.env, task);
   }
   /** The channel-issued merge authorization of this attempt in the host env; none between tasks. */
   function scopeTaskMerge(task: ArgusTask | undefined) {

@@ -5741,6 +5741,11 @@ export interface components {
             requires_approval: boolean;
             result: components["schemas"]["TaskResult-Output"] | null;
             review: components["schemas"]["Review"];
+            /**
+             * Review Before Pr
+             * @default false
+             */
+            review_before_pr?: boolean;
             review_disposition?: components["schemas"]["ReviewDisposition"] | null;
             serving_account?: components["schemas"]["ServingAccount"] | null;
             /** Spec */

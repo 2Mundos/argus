@@ -42,3 +42,29 @@ export function forgeReviewLines(task: { forge_agentic_review_required?: unknown
     internal,
   ];
 }
+
+/**
+ * `review.before_pr` (settings 3.14), sent in the claim as `review_before_pr` only when
+ * independent review is also required. The channel puts it in `ARGUS_REVIEW_BEFORE_PR=on|off`
+ * for the attempt; `argus-task deliver` then pushes the branch and leaves the PR to Argus.
+ * Only an explicit `true` holds the PR.
+ */
+const BEFORE_PR_ENV = "ARGUS_REVIEW_BEFORE_PR";
+
+export function reviewBeforePr(task: { review_before_pr?: unknown }): boolean {
+  return task.review_before_pr === true;
+}
+
+/** Sets the flag for the attempt; `undefined` (between tasks) removes it. */
+export function scopeReviewBeforePr(env: NodeJS.ProcessEnv, task: object | undefined): void {
+  if (task) env[BEFORE_PR_ENV] = reviewBeforePr(task) ? "on" : "off";
+  else delete env[BEFORE_PR_ENV];
+}
+
+/** Trusted prompt line for a task whose PR waits for independent review. */
+export function reviewBeforePrLines(task: { review_before_pr?: unknown }): string[] {
+  if (!reviewBeforePr(task)) return [];
+  return [
+    "This project holds the pull request until independent review approves: argus-task deliver pushes your branch and opens no PR (it reports awaiting_review: true). Do not open one yourself. Reply COMPLETE with the head_sha deliver printed; Argus opens the PR once the review approves that exact head.",
+  ];
+}

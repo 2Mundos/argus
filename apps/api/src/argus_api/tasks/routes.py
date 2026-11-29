@@ -76,6 +76,7 @@ from argus_api.tasks import (
     independent_review,
     log,
     pr_binding,
+    pr_open,
     prerequisites,
     queue,
     quota_resume,
@@ -439,6 +440,16 @@ async def claim_task(
                         and task.kind != independent_review.CODE_REVIEW_KIND
                         and not await independent_review.is_waived(conn, task.id)
                     )
+                    # A reviewer's fix push of a held branch opens no PR either.
+                    before_pr = (
+                        indep_required
+                        or (
+                            indep_setting.mode != "off"
+                            and task.kind == independent_review.CODE_REVIEW_KIND
+                        )
+                    ) and await settings_svc.review_before_pr_enabled(
+                        conn, task.project
+                    )
                     approved_pr, approved_head = (
                         await independent_review.reviewed_approval_of(conn, task.id)
                         if indep_required
@@ -527,6 +538,7 @@ async def claim_task(
                     independent_review_required=indep_required,
                     independent_review_approved_pr=approved_pr,
                     independent_review_approved_head=approved_head,
+                    review_before_pr=before_pr,
                 )
             remaining = deadline - loop.time()
             try:
@@ -650,7 +662,7 @@ async def complete_task(
         settings.model_policy_path,
     )
     async with db.write() as tx:
-        return await service.complete(
+        done = await service.complete(
             tx,
             agent_id,
             task_id,
@@ -661,6 +673,11 @@ async def complete_task(
             pr_gate=gate,
             forge=forge,
         )
+    # An approval of a branch held without a PR opens it now (settings 3.14); a
+    # failure is retried by the review-settle loop.
+    if done.kind == independent_review.CODE_REVIEW_KIND and done.parent_id:
+        await pr_open.open_reviewed(db, request.app.state.pr_checker, done.parent_id)
+    return done
 
 
 @router.post("/{task_id}/progress")

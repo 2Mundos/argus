@@ -38,6 +38,7 @@ from argus_api.settings import service as settings_svc
 from argus_api.tasks import (
     deliverable,
     delivery,
+    pr_open,
     review_settle,
 )
 from argus_api.tasks import (
@@ -1522,3 +1523,323 @@ async def test_terminal_parent_never_gets_a_replacement_reviewer(
         )
         assert await indep.retry_reviewer(tx, parent.id, "human:test") is None
     assert await _review_children(db, parent.id) == before
+
+
+# ---------------------------------------------------------------------------
+# review.before_pr: the PR is opened by Argus only after independent review
+# approves the pushed head (settings spec 3.14)
+# ---------------------------------------------------------------------------
+
+
+class HeldForge(StatefulForge):
+    """StatefulForge plus the branch read, repository read and PR create."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.branches: dict[str, str] = {}
+        self.create_status = 201
+        self.created: list[dict[str, Any]] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if "/branches/" in path:
+            sha = self.branches.get(path.split("/branches/", 1)[1])
+            if sha is None:
+                return httpx.Response(404, json={"message": "Branch not found"})
+            return httpx.Response(200, json={"commit": {"sha": sha}})
+        if path == "/repos/acme/widget":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if path.endswith("/pulls") and request.method == "POST":
+            body = json.loads(request.content)
+            if self.create_status != 201:
+                return httpx.Response(self.create_status, json={"message": "boom"})
+            number = 900 + len(self.created)
+            self.created.append(body)
+            self.set_pr(
+                number, head_sha=self.branches[body["head"]], head_ref=body["head"]
+            )
+            return httpx.Response(201, json=self.prs[number])
+        if path.endswith("/pulls"):
+            return httpx.Response(200, json=list(reversed(self.prs.values())))
+        return super().handler(request)
+
+
+def _events(client: TestClient, task_id: str, kind: str) -> list[dict[str, Any]]:
+    async def read() -> list[dict[str, Any]]:
+        db = client.app.state.db  # type: ignore[attr-defined] - Starlette State dynamic attr
+        async with (
+            db.read() as conn,
+            conn.execute(
+                "SELECT data FROM events WHERE subject_type = 'task'"
+                " AND subject_id = ? AND kind = ? ORDER BY id",
+                (task_id, kind),
+            ) as cur,
+        ):
+            return [json.loads(r[0]) for r in await cur.fetchall()]
+
+    return asyncio.run(read())
+
+
+def _open_reviewed(client: TestClient, task_id: str) -> bool:
+    return asyncio.run(
+        pr_open.open_reviewed(
+            client.app.state.db,  # type: ignore[attr-defined] - Starlette State dynamic attr
+            client.app.state.pr_checker,  # type: ignore[attr-defined] - Starlette State dynamic attr
+            task_id,
+        )
+    )
+
+
+def _held_approval(
+    client: TestClient, forge: HeldForge, *, before_pr: bool = True
+) -> tuple[str, str]:
+    """A pr_merged task delivered as a pushed branch at HEAD_1, then approved by its
+    independent reviewer; returns (parent id, branch)."""
+    _configure_chains(client)
+    for key, value in (
+        ("review.independent", {"mode": "different_provider", "max_rounds": 3}),
+        ("delivery.auto_merge", True),
+        ("review.acceptance", False),
+        ("review.before_pr", before_pr),
+    ):
+        res = client.put(f"/api/settings/{key}", json={"value": value})
+        assert res.status_code == 200, res.text
+    _, w_headers = _register_worker(client)
+    parent_id = client.post(
+        "/api/tasks",
+        json={
+            "title": "Ship held PR",
+            "project": "demo",
+            "spec": "implement",
+            "difficulty": "standard",
+            "deliverable": "pr_merged",
+            "review": "none",
+            "required_capabilities": ["repository:write"],
+        },
+    ).json()["id"]
+    branch = f"argus/task-{parent_id[:8]}"
+    impl = _claim(client, w_headers)
+    assert impl["id"] == parent_id
+    assert impl["review_before_pr"] is before_pr
+    forge.branches[branch] = HEAD_1
+    forge.set_ci(HEAD_1, "success")
+    _record_model(
+        client,
+        w_headers,
+        impl,
+        engine="claude",
+        provider="anthropic",
+        model="claude-opus-5-5",
+    )
+    # A held task with no PR still needs the pushed head it delivered.
+    missing = client.post(
+        f"/api/tasks/{parent_id}/complete",
+        json={"attempt": 1, "result": {"summary": "pushed"}},
+        headers=w_headers,
+    )
+    assert missing.status_code == 422
+    assert missing.json()["detail"]["code"] == "deliverable_missing"
+    done = client.post(
+        f"/api/tasks/{parent_id}/complete",
+        json={
+            "attempt": 1,
+            "result": {
+                "summary": "pushed",
+                "data": {"head_sha": HEAD_1, "branch": branch, "base": "main"},
+            },
+        },
+        headers=w_headers,
+    )
+    if not before_pr:
+        # Without the setting a pushed head is no PR deliverable.
+        assert done.status_code == 422
+        assert done.json()["detail"]["code"] == "deliverable_missing"
+        return parent_id, branch
+    assert done.status_code == 200, done.text
+    assert done.json()["state"] == "in_review"
+
+    rev = _claim(client, w_headers)
+    assert rev["kind"] == "code_review"
+    assert rev["review_before_pr"] is True
+    assert rev["input"]["pr"] is None
+    assert rev["input"]["branch"] == branch
+    assert rev["input"]["head_sha"] == HEAD_1
+    _record_model(
+        client, w_headers, rev, engine="codex", provider="openai", model="gpt-5.5"
+    )
+    approved = client.post(
+        f"/api/tasks/{rev['id']}/complete",
+        json={
+            "attempt": rev["attempt"],
+            "result": {
+                "summary": "LGTM",
+                "data": {"verdict": "approve", "findings": [], "head_sha": HEAD_1},
+            },
+        },
+        headers=w_headers,
+    )
+    assert approved.status_code == 200, approved.text
+    return parent_id, branch
+
+
+def test_review_before_pr_opens_the_pr_once_after_approval(
+    api_client: TestClient,
+) -> None:
+    forge = HeldForge()
+    checker = forge.install(api_client)
+    parent_id, branch = _held_approval(api_client, forge)
+
+    # The approval opened exactly one PR from the branch at the approved head.
+    assert [(c["head"], c["base"]) for c in forge.created] == [(branch, "main")]
+    detail = api_client.get(f"/api/tasks/{parent_id}").json()
+    assert detail["state"] == "in_review"
+    assert detail["block_reason"] == "awaiting_forge"
+    prs = [a for a in detail["continuation"]["artifacts"] if a["kind"] == "pr"]
+    assert [(p["url"], p["head_sha"], p["provenance"]) for p in prs] == [
+        (f"{REPO}/pull/900", HEAD_1, "argus_event")
+    ]
+    assert detail["progress_kind"] == "pr_opened"
+    milestones = [
+        e["data"]
+        for e in _events(api_client, parent_id, "task.progress")
+        if e["kind"] == "pr_opened"
+    ]
+    assert milestones == [
+        {"number": 900, "url": f"{REPO}/pull/900", "head_sha": HEAD_1}
+    ]
+    bound = _events(api_client, parent_id, deliverable.BOUND_EVENT)
+    assert [b["source"] for b in bound] == ["argus_opened"]
+    passed = _events(api_client, parent_id, indep.PASSED_EVENT)
+    assert passed[-1]["pr"] == f"{REPO}/pull/900"
+    assert passed[-1]["head_sha"] == HEAD_1
+
+    # The merge gate is unchanged: the approved PR at its exact head may merge...
+    assert detail["merge"]["may_merge"] is True
+    # ...and a retry opens nothing more.
+    assert _open_reviewed(api_client, parent_id) is False
+    assert (
+        asyncio.run(
+            review_settle.sweep(api_client.app.state.db, checker, {})  # type: ignore[attr-defined] - Starlette State dynamic attr
+        )
+        == []
+    )
+    assert len(forge.created) == 1
+    # A push past the approved head is not approved.
+    forge.set_pr(900, head_sha=HEAD_2, head_ref=branch)
+    forge.set_ci(HEAD_2, "success")
+    checker._cache.clear()
+    assert (
+        api_client.get(f"/api/tasks/{parent_id}").json()["merge"]["may_merge"] is False
+    )
+
+
+def test_review_before_pr_binds_the_open_pr_instead_of_opening_another(
+    api_client: TestClient,
+) -> None:
+    forge = HeldForge()
+    forge.create_status = 422  # "A pull request already exists"
+    forge.install(api_client)
+    parent_id, branch = _held_approval(api_client, forge)
+    assert api_client.get(f"/api/tasks/{parent_id}").json()["block_reason"] == (
+        "pr_open_failed"
+    )
+    # A PR for the branch appeared at the approved head (a lost create reply, or
+    # one opened by hand): the retry binds it.
+    forge.set_pr(8, head_sha=HEAD_1, head_ref=branch)
+    assert _open_reviewed(api_client, parent_id) is True
+
+    assert forge.created == []
+    detail = api_client.get(f"/api/tasks/{parent_id}").json()
+    assert [
+        a["url"] for a in detail["continuation"]["artifacts"] if a["kind"] == "pr"
+    ] == [f"{REPO}/pull/8"]
+    bound = _events(api_client, parent_id, deliverable.BOUND_EVENT)
+    assert [b["source"] for b in bound] == ["argus_found"]
+
+
+@pytest.mark.parametrize(
+    ("setup", "reason"),
+    [
+        ("other_head", "pr_open_head_mismatch"),
+        ("forge_write_fails", "pr_open_failed"),
+    ],
+)
+def test_review_before_pr_refuses_and_opens_nothing(
+    api_client: TestClient, setup: str, reason: str
+) -> None:
+    forge = HeldForge()
+    checker = forge.install(api_client)
+    if setup == "forge_write_fails":
+        forge.create_status = 500
+    real_handler = forge.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if (
+            setup == "other_head"
+            and request.method == "GET"
+            and "/branches/" in (request.url.path)
+        ):
+            # The branch moved after the reviewer approved HEAD_1.
+            forge.branches = dict.fromkeys(forge.branches, HEAD_2)
+        return real_handler(request)
+
+    forge.handler = handler  # type: ignore[method-assign] - test hook
+    forge.install(api_client)
+    parent_id, _ = _held_approval(api_client, forge)
+
+    detail = api_client.get(f"/api/tasks/{parent_id}").json()
+    assert detail["state"] == "in_review"
+    assert detail["block_reason"] == reason
+    assert not [a for a in detail["continuation"]["artifacts"] if a["kind"] == "pr"]
+    assert forge.created == []
+    assert _events(api_client, parent_id, deliverable.BOUND_EVENT) == []
+    assert detail["merge"]["may_merge"] is False
+
+    if setup == "forge_write_fails":
+        # A forge failure is retried by the settle loop once the forge recovers.
+        forge.create_status = 201
+        asyncio.run(
+            review_settle.sweep(api_client.app.state.db, checker, {})  # type: ignore[attr-defined] - Starlette State dynamic attr
+        )
+        assert len(forge.created) == 1
+        assert (
+            api_client.get(f"/api/tasks/{parent_id}").json()["block_reason"]
+            == "awaiting_forge"
+        )
+    else:
+        # A refused head is not retried: it waits for a new review.
+        assert _open_reviewed(api_client, parent_id) is False
+        assert forge.created == []
+
+
+def test_review_before_pr_without_an_approval_opens_nothing(
+    api_client: TestClient,
+) -> None:
+    forge = HeldForge()
+    forge.create_status = 500
+    forge.install(api_client)
+    parent_id, _ = _held_approval(api_client, forge)
+    assert api_client.get(f"/api/tasks/{parent_id}").json()["block_reason"] == (
+        "pr_open_failed"
+    )
+
+    async def void() -> None:
+        async with api_client.app.state.db.write() as tx:  # type: ignore[attr-defined] - Starlette State dynamic attr
+            await record(
+                tx, "admin:test", "task", parent_id, "review.independent_void", {}
+            )
+
+    asyncio.run(void())
+    forge.create_status = 201
+    assert _open_reviewed(api_client, parent_id) is False
+    detail = api_client.get(f"/api/tasks/{parent_id}").json()
+    assert detail["block_reason"] == "pr_open_unapproved"
+    assert forge.created == []
+    assert not [a for a in detail["continuation"]["artifacts"] if a["kind"] == "pr"]
+
+
+def test_review_before_pr_off_keeps_the_pr_deliverable(api_client: TestClient) -> None:
+    forge = HeldForge()
+    forge.install(api_client)
+    _held_approval(api_client, forge, before_pr=False)
+    assert forge.created == []

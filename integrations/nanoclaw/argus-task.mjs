@@ -1486,6 +1486,26 @@ async function deliver(api, o, ctx) {
   const head = gitStep(git, ["rev-parse", "HEAD"], cwd);
   const body = o["body-file"] === undefined ? undefined : readFileSync(o["body-file"], "utf8");
   const existing = before ?? (await api.findOpenPullRequest(branch, base));
+  // `review.before_pr` (settings 3.14): the branch is pushed and Argus opens the PR once
+  // independent review approves this exact head. A PR that already exists is kept current.
+  if (!existing && ctx.env?.ARGUS_REVIEW_BEFORE_PR === "on")
+    return {
+      code: EXIT.ok,
+      result: {
+        pushed: true,
+        pr: null,
+        awaiting_review: true,
+        head_sha: head,
+        branch,
+        base,
+        rebased,
+        ...(notApplicable.length ? { checks_not_applicable: notApplicable } : {}),
+        sync: rebased
+          ? `rebased the branch onto origin/${base}`
+          : `branch already contains origin/${base}; no rebase needed`,
+        next: "reply COMPLETE with this head_sha; Argus opens the PR after independent review approves it",
+      },
+    };
   let pr = existing;
   if (existing) {
     const update = {};
@@ -1971,7 +1991,7 @@ const COMMANDS = {
   },
   deliver: {
     summary:
-      'the one delivery step after you commit: fetch the base, rebase onto it when behind, run the pre-push checks, push, create or update the PR (--undo-note "<reason>" leaves an undo comment when the push moves an open PR\'s head); exits 12 on a rebase conflict or failed check. Every error carries an `action`',
+      'the one delivery step after you commit: fetch the base, rebase onto it when behind, run the pre-push checks, push, create or update the PR (with ARGUS_REVIEW_BEFORE_PR=on and no open PR, only push: Argus opens it after review approves the head) (--undo-note "<reason>" leaves an undo comment when the push moves an open PR\'s head); exits 12 on a rebase conflict or failed check. Every error carries an `action`',
     options: { title: "string", "body-file": "string", base: "string", "undo-note": "string" },
     noPr: true,
     run: deliver,

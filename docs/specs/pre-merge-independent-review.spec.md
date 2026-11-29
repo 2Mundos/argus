@@ -1,7 +1,7 @@
 ---
 status: draft
 created: 2026-11-21
-updated: 2026-11-25
+updated: 2026-11-29
 ---
 
 # Pre-merge independent review workflow
@@ -57,6 +57,10 @@ not itself a `code_review` child), `deliverable.check_complete` does not require
   path merges the PR at that exact head SHA, and the forge confirms the merged
   state via `review_settle` or the review decision accept gate.
 - When `review.independent.mode` is `off`, `pr_merged` completion is unchanged.
+- With `review.before_pr` on ([settings](settings.spec.md) 3.14) the reviewer reviews
+  the pushed branch before any PR exists. The approval opens the PR at the approved
+  head and records the approval again with it, so the merge gate below still needs an
+  approval for that PR at its exact head.
 
 ## 3.2 Exact PR and head SHA binding
 
