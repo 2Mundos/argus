@@ -33,6 +33,24 @@ import { TaskTerminal } from "./TaskTerminal";
 const HISTORY_LIMIT = 50;
 const ERROR_EXCERPT = 160;
 
+type CopyTarget = "id" | "link";
+type CopyFeedback = { target: CopyTarget; ok: boolean };
+
+/** Absolute same-origin task deep link; pathname keeps the deployment prefix. */
+export function taskShareUrl(taskId: string): string {
+  return `${window.location.origin}${window.location.pathname}#tasks/${taskId}`;
+}
+
+async function writeClipboard(text: string): Promise<boolean> {
+  try {
+    if (!navigator.clipboard?.writeText) return false;
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const CHECKPOINT_TEXT = {
   available: "work can be restored",
   unavailable: "work cannot be restored or inspected",
@@ -98,6 +116,7 @@ export function TaskDetail({
     null,
   );
   const [steerOpen, setSteerOpen] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<CopyFeedback | null>(null);
   // The task itself paints the panel; every other section fills in on its own, so a
   // slow forge read (delivery) or a large read (models) never holds the whole view.
   const { data: task, reload: reloadTask } = useLiveData(
@@ -176,11 +195,14 @@ export function TaskDetail({
   const current = task?.attempt ?? 0;
   const prevTaskId = useRef(taskId);
   const prevCurrent = useRef<number | null>(null);
+  const openTaskId = useRef(taskId);
+  openTaskId.current = taskId;
   // A new current attempt (or another task) closes the steer composer.
   useEffect(() => {
     const taskChanged = prevTaskId.current !== taskId;
     if (taskChanged) {
       setSteerOpen(false);
+      setCopyFeedback(null);
       prevCurrent.current = null;
     } else if (prevCurrent.current !== null && prevCurrent.current !== current) {
       setSteerOpen(false);
@@ -188,6 +210,14 @@ export function TaskDetail({
     prevTaskId.current = taskId;
     if (current > 0) prevCurrent.current = current;
   }, [taskId, current]);
+
+  async function copyTask(target: CopyTarget) {
+    const forTask = taskId;
+    const text = target === "id" ? forTask : taskShareUrl(forTask);
+    const ok = await writeClipboard(text);
+    if (forTask !== openTaskId.current) return;
+    setCopyFeedback({ target, ok });
+  }
   const attemptNumbers = Array.isArray(attemptList) ? attemptList.map((a) => a.attempt) : [];
   const steerable = task?.state === "claimed" && current > 0;
   const assigneeId = task?.assignee_agent_id ?? null;
@@ -259,6 +289,35 @@ export function TaskDetail({
       <h2>{task ? <TaskLabel title={task.title} project={task.project} /> : "…"}</h2>
       {task && (
         <div className="panel-titlebar-actions" role="group" aria-label="Task actions">
+          <div className="task-share-actions" role="group" aria-label="Share task">
+            <button
+              type="button"
+              className="compact"
+              aria-label="Copy task ID"
+              onClick={() => copyTask("id")}
+            >
+              Copy task ID
+            </button>
+            <button
+              type="button"
+              className="compact"
+              aria-label="Copy task link"
+              onClick={() => copyTask("link")}
+            >
+              Copy task link
+            </button>
+          </div>
+          {copyFeedback && (
+            <p className="small muted task-copy-feedback" role="status" aria-live="polite">
+              {copyFeedback.ok
+                ? copyFeedback.target === "id"
+                  ? "Task ID copied."
+                  : "Task link copied."
+                : copyFeedback.target === "id"
+                  ? "Could not copy task ID."
+                  : "Could not copy task link."}
+            </p>
+          )}
           {(task.editable_fields ?? []).length > 0 && !editing && (
             <button type="button" className="compact" onClick={() => setEditing(true)}>
               Edit
