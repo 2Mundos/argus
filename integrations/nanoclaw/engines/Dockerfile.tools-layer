@@ -11,8 +11,8 @@
 ARG BASE
 FROM ${BASE}
 USER root
-RUN mkdir -p /etc/claude-code /usr/local/lib/argus/bin /usr/local/lib/argus/git-hooks /usr/local/lib/argus/pycpu \
- && chmod 755 /etc/claude-code /usr/local/lib/argus /usr/local/lib/argus/bin /usr/local/lib/argus/git-hooks /usr/local/lib/argus/pycpu
+RUN mkdir -p /etc/claude-code /etc/profile.d /usr/local/lib/argus/bin /usr/local/lib/argus/git-hooks /usr/local/lib/argus/pycpu \
+ && chmod 755 /etc/claude-code /etc/profile.d /usr/local/lib/argus /usr/local/lib/argus/bin /usr/local/lib/argus/git-hooks /usr/local/lib/argus/pycpu
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       openssh-client rsync python3 python3-venv make ca-certificates curl \
@@ -42,6 +42,7 @@ COPY --chmod=0755 probe-managed-settings.sh /usr/local/lib/argus/probe-managed-s
 # The worker checks this file for the command guard hook before it starts a Claude task.
 ENV ARGUS_CLAUDE_MANAGED_SETTINGS=/etc/claude-code/managed-settings.json
 COPY --chmod=0755 argus-git /usr/local/lib/argus/bin/git
+COPY --chmod=0644 argus-worker-login-path.sh /etc/profile.d/argus-worker-path.sh
 COPY --chmod=0755 git-hooks/commit-msg /usr/local/lib/argus/git-hooks/commit-msg
 RUN echo '{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}' \
       | python3 /usr/local/lib/argus/command_guard.py | grep -q '"deny"' \

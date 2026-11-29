@@ -29,9 +29,10 @@ def _docker_daemon() -> bool:
 
 def test_dockerfile_makes_argus_dirs_traversable() -> None:
     text = DOCKERFILE.read_text()
-    assert "chmod 755 /etc/claude-code /usr/local/lib/argus" in text
+    assert "chmod 755 /etc/claude-code /etc/profile.d /usr/local/lib/argus" in text
     assert "/usr/local/lib/argus/bin/git" in text
     assert "/usr/local/lib/argus/git-hooks/commit-msg" in text
+    assert "argus-worker-login-path.sh /etc/profile.d/argus-worker-path.sh" in text
 
 
 WORKER_TOOLS = ("rg", "jq", "wget", "patch")
