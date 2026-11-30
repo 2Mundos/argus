@@ -2625,6 +2625,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       const { error, oomKill } = await facts();
       const report = { taskId: task.id, attempt: task.attempt, error, oomKill };
       exitReport = report;
+      if (await handedOff(task)) return finishExit(task);
       const { data } = await client.call("POST", `/tasks/${task.id}/fail`, {
         attempt: task.attempt,
         error: report.error,
@@ -2650,10 +2651,38 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
     } finally {
       exitReporting = null;
     }
+    finishExit(task);
+  }
+
+  function finishExit(task: Claim): void {
     if (current !== task) return; // the claim ended meanwhile (abandoned, finished)
     current = null;
     void cfg.runtime?.cleanup(task.id).catch(() => undefined);
     finishTask();
+  }
+
+  /**
+   * The run ended without COMPLETE: Argus hands a PR it confirms on the forge to the
+   * independent review (delivery process spec 3.8). A refusal, an older server or an
+   * error leaves the exit to the fail report, as before.
+   */
+  async function handedOff(task: Claim): Promise<boolean> {
+    try {
+      const { data } = await client.call("POST", `/tasks/${task.id}/run-ended`, {
+        attempt: task.attempt,
+      });
+      const ended = data as { handed_off?: boolean; refusal?: string | null } | null;
+      log.info("Argus read the run end", {
+        task: task.id,
+        attempt: task.attempt,
+        handedOff: ended?.handed_off === true,
+        refusal: ended?.refusal ?? null,
+      });
+      return ended?.handed_off === true;
+    } catch (err) {
+      log.warn("Could not report the run end", { task: task.id, err: String(err).slice(0, 200) });
+      return false;
+    }
   }
 
   /** The confirmed exit of this attempt still to be recorded, if any. */
