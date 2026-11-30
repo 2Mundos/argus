@@ -289,6 +289,7 @@ export function TaskLogContent({
           source={steers}
           composerOpen={steerOpen}
           onComposerOpenChange={setSteerOpen}
+          compact
         />
       )}
       {error && <p className="term-error">{error}</p>}

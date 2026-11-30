@@ -10,6 +10,7 @@ const mock = vi.hoisted(() => ({
   query: undefined as unknown,
   queries: [] as { after?: number }[],
   connection: 1,
+  steers: [] as unknown[],
   listener: undefined as undefined | ((e: unknown) => void),
 }));
 
@@ -21,10 +22,26 @@ vi.mock("../api", () => ({
       return { path, after: opts.params.query.after };
     },
   },
-  call: async (req: { after?: number }) => (req.after == null ? mock.page : mock.after),
+  call: async (req: { path?: string; after?: number }) =>
+    req.path?.endsWith("/steers")
+      ? { items: mock.steers }
+      : req.after == null
+        ? mock.page
+        : mock.after,
 }));
 
-vi.mock("../live", () => {
+vi.mock("./Activity", () => ({ useNow: () => Date.now() }));
+vi.mock("../DateChip", () => ({ DateChip: () => null }));
+
+vi.mock("../live", async () => {
+  const React = await import("react");
+  const useLiveData = (load: (signal: AbortSignal) => Promise<unknown>, deps: unknown[]) => {
+    const [data, setData] = React.useState<unknown>();
+    React.useEffect(() => {
+      load(new AbortController().signal).then(setData);
+    }, deps);
+    return { data, error: undefined, reload: () => {} };
+  };
   const live = {
     subscribe: (fn: (e: unknown) => void) => {
       mock.listener = fn;
@@ -34,7 +51,7 @@ vi.mock("../live", () => {
     },
   };
   // `subscribe` is stable, like the real context value.
-  return { useLive: () => ({ ...live, connection: mock.connection }) };
+  return { useLiveData, useLive: () => ({ ...live, connection: mock.connection }) };
 });
 
 const at = "2026-10-19T12:00:00Z";
@@ -53,6 +70,7 @@ beforeEach(() => {
   mock.query = undefined;
   mock.queries = [];
   mock.connection = 1;
+  mock.steers = [];
 });
 afterEach(cleanup);
 
@@ -285,5 +303,43 @@ describe("TaskLog", () => {
       expect(next).not.toContain("from delegate");
       expect(clicked.at(-1)).toBe("argus-task-t1-attempt-3-all.txt");
     });
+  });
+});
+
+describe("TaskLog steer history", () => {
+  it("keeps the log in view and folds delivered steers behind a count", async () => {
+    const long = (n: number) => `steer ${n}: ${"decision text ".repeat(30)}`;
+    mock.steers = [1, 2, 3].map((n) => ({
+      id: `s${n}`,
+      message: long(n),
+      state: "delivered",
+      created_at: `2026-10-19T12:0${n}:00Z`,
+      delivered_at: `2026-10-19T12:0${n}:30Z`,
+    }));
+    const { container } = render(
+      <TaskLog
+        taskId="t1"
+        attempt={2}
+        steer={{ claimed: true, assigneeId: "w1", supportsSteer: true }}
+      />,
+    );
+    await screen.findByText("first");
+    const details = container.querySelector("details.steer-history") as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    expect(screen.getByText(/3 messages delivered/)).toBeTruthy();
+    const log = container.querySelector("pre.term-body") as HTMLElement;
+    expect(log.textContent).toContain("first");
+    // Folded list is a closed <details>: nothing above the log is expanded.
+    expect(details.querySelectorAll("li")).toHaveLength(3);
+    fireEvent.click(screen.getByText(/3 messages delivered/));
+    expect(details.open).toBe(true);
+    const lis = [...details.querySelectorAll("li")] as HTMLElement[];
+    expect(lis[0]?.textContent).toContain("steer 3:"); // newest first
+    const expanders = screen.getAllByText("Show full message");
+    expect(expanders).toHaveLength(3);
+    fireEvent.click(expanders[0] as HTMLElement);
+    expect(lis[0]?.querySelector(".steer-message")?.className).not.toContain("clamped");
+    expect(lis[0]?.textContent).toContain(long(3));
+    expect(lis[1]?.querySelector(".steer-message")?.className).toContain("clamped");
   });
 });
