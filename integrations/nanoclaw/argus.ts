@@ -105,6 +105,7 @@ import {
   removeCustomHarnessFile,
   writeCustomHarnessFile,
 } from "./argus-custom-harness.js";
+import { PROCESS_ENV, processLines } from "./argus-delivery-process.js";
 import {
   forgeReviewLines,
   reviewBeforePrLines,
@@ -214,7 +215,6 @@ import {
   stderrTailMediaType,
   utf8Bytes,
 } from "./argus-stderr-tail.js";
-import { PROCESS_ENV, processLines } from "./argus-delivery-process.js";
 import {
   createWaitingRelay,
   markSteer,
