@@ -8,6 +8,8 @@ the scoped merge authorization and flips the PR to merged on the mock forge.
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import timedelta
 from typing import Any
 
 import httpx2 as httpx
@@ -219,6 +221,33 @@ def test_run_end_that_cannot_be_verified_names_one_reason_and_stays_claimed(
     flow.refuse(reason)
     (refused,) = flow.events(delivery_handoff.REFUSED_EVENT)
     assert refused["reason"] == reason
+    flow.never_merged()
+
+
+@pytest.mark.parametrize("forge_state", ["missing", "stale", "headless"])
+def test_no_pr_identity_is_named_before_an_unread_forge(
+    api_client: TestClient,  # noqa: F811 - fixture
+    monkeypatch: pytest.MonkeyPatch,
+    forge_state: str,
+) -> None:
+    """A task holding no structured PR identity refuses as no_pr_identity whatever the
+    forge snapshot is: missing, stale or headless (never forge_unread)."""
+    flow = Handoff(api_client)
+    flow.start(opened=False)  # the PR exists on the forge, the task never reported it
+    flow.forge.set_pr(PR_450_NUM, head_sha=HEAD_1, head_ref=flow.ref)
+    real = delivery_handoff.forge_read
+
+    async def read(*args: Any, **kwargs: Any) -> Any:
+        seen = await real(*args, **kwargs)
+        if forge_state == "missing" or seen is None or seen.delivery is None:
+            return None
+        if forge_state == "stale":
+            old = seen.delivery.checked_at - timedelta(hours=1)
+            return replace(seen, delivery=replace(seen.delivery, checked_at=old))
+        return replace(seen, delivery=replace(seen.delivery, head=None))
+
+    monkeypatch.setattr(delivery_handoff, "forge_read", read)
+    flow.refuse("no_pr_identity")
     flow.never_merged()
 
 
