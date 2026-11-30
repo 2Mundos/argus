@@ -50,7 +50,10 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
         forge = None
         # An active approving child may still take a repair, so a reviewer alone does
         # not stop the read.
-        if await indep.settles_alone(conn, row) and not await decisions.open_ids(
+        if (
+            await indep.settles_alone(conn, row)
+            or await indep.merge_continuation_due(conn, row)
+        ) and not await decisions.open_ids(
             conn, "task", task_id, (DecisionKind.REVIEW,)
         ):
             task = await tasks.get_task(conn, task_id)
@@ -67,11 +70,23 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
         if await decisions.open_ids(tx.conn, "task", task_id, (DecisionKind.REVIEW,)):
             return False
         settles_alone = await indep.settles_alone(tx.conn, row)
+        # Acceptance is on and the PR is not merged: the merge continuation runs before
+        # acceptance (merged, or no read, falls to the regular review decision below).
+        continues = (
+            not settles_alone
+            and await indep.merge_continuation_due(tx.conn, row)
+            and forge is not None
+            and indep.forge_verdict(
+                row, forge, reviewed, tx.now, reviewed_pr=reviewed_pr
+            )
+            is not None
+        )
+        eligible = settles_alone or continues
         repair = (
             await steward.repair_child(
                 tx.conn, row, forge, reviewed_pr, reviewed, tx.now
             )
-            if settles_alone
+            if eligible
             and await indep.reviewed_approval_of(tx.conn, task_id)
             == (reviewed_pr, reviewed)
             else None
@@ -91,7 +106,7 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
                 ACTOR,
             )
             return False
-        if not settles_alone:
+        if not eligible:
             # Manual review or acceptance was switched on while waiting: the regular
             # review decision applies instead.
             await tx.conn.execute(
