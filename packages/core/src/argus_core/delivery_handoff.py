@@ -1,13 +1,12 @@
-"""Server-owned delivery handoff keys and plans (task delivery process open items).
+"""Server-owned delivery handoff when a worker run ends without COMPLETE
+(task delivery process spec 3.8).
 
-Pure: no I/O. The API records dispatches and reconciles them against the forge."""
+Pure: no I/O. The API reads the forge, then applies the plan in one write."""
 
 from __future__ import annotations
 
-import hashlib
 import re
 from enum import StrEnum
-from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,197 +21,90 @@ from argus_core.delivery_process import (
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 
 
-class DispatchAction(StrEnum):
-    REVIEW_HANDOFF = "review_handoff"
-    MERGE_DISPATCH = "merge_dispatch"
+class HandoffRefusal(StrEnum):
+    """Why a run end did not enter the review handoff: one precise reason."""
+
+    REVIEW_OFF = "review_off"  # no independent review gates this task
+    FORGE_UNREAD = "forge_unread"  # no fresh forge read of the task's own PR
+    NO_PR_IDENTITY = "no_pr_identity"  # no PR artifact, or no full reported head
+    WRONG_PR = "wrong_pr"  # the forge read another PR than the task's artifact
+    HEAD_MOVED = "head_moved"  # the forge head is not the reported head
+    PR_NOT_OPEN = "pr_not_open"
+    REVIEW_NOT_PENDING = "review_not_pending"
+    CHECKS_FAILED = "checks_failed"  # the worker fixes CI first
+    NOT_HANDOFF_STEP = "not_handoff_step"  # the projection names other work
 
 
 class PrIdentity(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    ref: str
-    url: str | None = None
+    pr: str  # the PR URL
     head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
+def _same_pr(a: str | None, b: str | None) -> bool:
+    return bool(a and b and a.rstrip("/").lower() == b.rstrip("/").lower())
 
 
 def validated_pr_identity(
     continuation: EffectiveContinuation | None,
     *,
-    forge_head: str | None = None,
-    forge_pr: str | None = None,
-) -> PrIdentity | None:
-    """Structured PR + full head from task artifacts, optionally confirmed by the forge.
+    forge_pr: str,
+    forge_head: str | None,
+) -> PrIdentity | HandoffRefusal:
+    """The task's own structured PR and head, confirmed by an independent forge read.
 
-    Without a forge read, the newest PR artifact with a full sha wins. With forge
-    fields, the task head must equal the forge head or the identity is refused."""
-    if continuation is None:
-        return None
-    prs = [a for a in continuation.artifacts if a.kind is ArtifactKind.PR]
+    The newest PR artifact names the PR; the head is that artifact's head or else the
+    newest reported commit, from structured milestones, never from prose. Both must
+    equal the forge."""
+    arts = continuation.artifacts if continuation else []
+    prs = [a for a in arts if a.kind is ArtifactKind.PR]
+    commits = [a for a in arts if a.kind is ArtifactKind.COMMIT and a.head_sha]
     if not prs:
-        return None
+        return HandoffRefusal.NO_PR_IDENTITY
     art = max(prs, key=lambda a: a.observed_at)
-    sha = (art.head_sha or "").lower()
-    if not _FULL_SHA.fullmatch(sha):
-        return None
-    if forge_head is not None:
-        live = forge_head.lower()
-        if not _FULL_SHA.fullmatch(live) or live != sha:
-            return None
-    if forge_pr is not None and art.ref and not _same_pr(art.ref, forge_pr):
-        return None
-    return PrIdentity(ref=art.ref, url=art.url, head_sha=sha)
-
-
-def _same_pr(a: str | None, b: str | None) -> bool:
-    if not a or not b:
-        return False
-    return a.rstrip("/").lower() == b.rstrip("/").lower()
-
-
-def dispatch_dedupe_key(
-    *,
-    task_id: str,
-    attempt: int,
-    process_revision: str,
-    action: DispatchAction | str,
-    pr: str,
-    head_sha: str,
-) -> str:
-    """Stable id for one handoff or merge dispatch at an exact head."""
-    material = "|".join(
-        (
-            task_id,
-            str(attempt),
-            process_revision,
-            str(action),
-            pr.rstrip("/").lower(),
-            head_sha.lower(),
-        )
+    head = art.head_sha or (
+        max(commits, key=lambda a: a.observed_at).head_sha if commits else None
     )
-    return hashlib.sha256(material.encode()).hexdigest()
+    if not head or not _FULL_SHA.fullmatch(head.lower()):
+        return HandoffRefusal.NO_PR_IDENTITY
+    if not _same_pr(art.url, forge_pr):
+        return HandoffRefusal.WRONG_PR
+    if (forge_head or "").lower() != head.lower():
+        return HandoffRefusal.HEAD_MOVED
+    return PrIdentity(pr=forge_pr, head_sha=head.lower())
 
 
-RunEndAction = Literal[
-    "complete",
-    "fail",
-    "block",
-    "expire",
-    "release",
-    "requeue",
-    "cancel",
-]
-
-RUN_END_ACTIONS: frozenset[str] = frozenset(
+# Next actions after which review may start: the worker would only report, or wait.
+_HANDOFF_ACTIONS = frozenset(
     (
-        "complete",
-        "fail",
-        "block",
-        "expire",
-        "release",
-        "requeue",
-        "cancel",
+        ActionKind.SEND_COMPLETE,
+        ActionKind.WAIT_CI,
+        ActionKind.WAIT_REVIEW,
+        ActionKind.READ_EVIDENCE,
     )
 )
 
 
-def as_run_end_action(end_action: str) -> RunEndAction | None:
-    """Narrow a worker or claim end string to a known run-end action."""
-    if end_action not in RUN_END_ACTIONS:
-        return None
-    return cast(RunEndAction, end_action)
-
-
-class HandoffPlan(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    action: DispatchAction
-    reason: str
-    pr: str
-    head_sha: str
-
-
-def plan_after_run_ended(
+def plan_handoff(
     *,
-    process: DeliveryProcess | None,
-    end_action: RunEndAction,
-    identity: PrIdentity | None,
-    independent_review_on: bool,
-) -> HandoffPlan | None:
-    """Whether a worker run end should enqueue server-owned delivery work.
+    process: DeliveryProcess,
+    identity: PrIdentity | HandoffRefusal,
+    pr_open: bool,
+) -> PrIdentity | HandoffRefusal:
+    """Whether a worker run that ended without COMPLETE enters the pre-merge review.
 
-    Uses the delivery projection only, not worker prose. Review handoff applies after
-    a successful completion that left independent review pending; merge dispatch when
-    the projection's next action is merge for the worker."""
-    if identity is None or process is None:
-        return None
-    if not independent_review_on:
-        if (
-            end_action == "complete"
-            and process.next_action.action is ActionKind.MERGE
-            and process.next_action.actor == "worker"
-        ):
-            return HandoffPlan(
-                action=DispatchAction.MERGE_DISPATCH,
-                reason="merge_step_pending_for_worker",
-                pr=identity.url or identity.ref,
-                head_sha=identity.head_sha,
-            )
-        return None
+    Reads the forge-confirmed identity and the delivery projection only, never worker
+    prose. Returns the identity to review, or a refusal naming exactly one reason."""
+    if isinstance(identity, HandoffRefusal):
+        return identity
+    if not pr_open:
+        return HandoffRefusal.PR_NOT_OPEN
     step = next((s for s in process.steps if s.kind is StepKind.CODE_REVIEW), None)
-    if step is None or not step.required:
-        return None
-    if end_action != "complete":
-        return None
-    if step.status is StepStatus.DONE:
-        return None
-    if step.status not in (
-        StepStatus.PENDING,
-        StepStatus.UNKNOWN,
-        StepStatus.WAITING,
-    ):
-        return None
-    if process.next_action.action not in (
-        ActionKind.WAIT_REVIEW,
-        ActionKind.SEND_COMPLETE,
-        ActionKind.READ_EVIDENCE,
-    ):
-        return None
-    return HandoffPlan(
-        action=DispatchAction.REVIEW_HANDOFF,
-        reason="independent_review_after_worker_run",
-        pr=identity.url or identity.ref,
-        head_sha=identity.head_sha,
-    )
-
-
-def plan_after_approval(
-    *,
-    process: DeliveryProcess | None,
-    identity: PrIdentity | None,
-    independent_review_on: bool,
-) -> HandoffPlan | None:
-    """Enqueue an authorized worker merge after independent review approves.
-
-    The projection must name merge for the worker on the approved head; Argus never
-    merges from this path, it only requeues once all forge gates pass in reconcile."""
-    if not independent_review_on or identity is None or process is None:
-        return None
-    merge_step = next((s for s in process.steps if s.kind is StepKind.MERGE), None)
-    if merge_step is None or not merge_step.required:
-        return None
-    if merge_step.status not in (
-        StepStatus.PENDING,
-        StepStatus.UNKNOWN,
-        StepStatus.WAITING,
-    ):
-        return None
-    if process.next_action.action is not ActionKind.MERGE:
-        return None
-    if process.next_action.actor != "worker":
-        return None
-    return HandoffPlan(
-        action=DispatchAction.MERGE_DISPATCH,
-        reason="merge_after_independent_approval",
-        pr=identity.url or identity.ref,
-        head_sha=identity.head_sha,
-    )
+    if step is None or not step.required or step.status is StepStatus.DONE:
+        return HandoffRefusal.REVIEW_NOT_PENDING
+    if process.next_action.action is ActionKind.FIX_CI:
+        return HandoffRefusal.CHECKS_FAILED
+    if process.next_action.action not in _HANDOFF_ACTIONS:
+        return HandoffRefusal.NOT_HANDOFF_STEP
+    return identity

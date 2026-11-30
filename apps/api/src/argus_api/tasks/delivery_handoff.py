@@ -1,509 +1,138 @@
-"""Server-owned delivery handoff and idempotent worker dispatch.
+"""Server-owned review handoff when a worker run ends without COMPLETE
+(task delivery process spec 3.8).
 
-The worker run ending (claim end) enqueues delivery work from the projection; a
-reconcile pass reads the forge and calls the existing review or merge paths. See
-docs/specs/task-delivery-process.spec.md open items.
+A clean model exit, final prose or a `pr_opened` milestone is not completion. When the
+worker surface reports that the run ended, the forge is read outside any write; the
+task's own structured PR and reported head must equal that read. Then the server
+moves the task to `in_review` (`Action.HANDOFF`, no worker result is written) and
+spawns the ordinary independent reviewer. The authorized merge after approval stays
+the existing path (`merge_resume`, pre-merge independent review spec 3.6).
 """
 
 from __future__ import annotations
 
-import json
 import logging
-import re
+from datetime import timedelta
 from pathlib import Path
-from typing import Any
 
-import aiosqlite
-from argus_core.continuation import effective as effective_cont
-from argus_core.decisions import MERGE_ASSISTANCE_RESOURCE
+from argus_core.delivery import PrState
 from argus_core.delivery_handoff import (
-    DispatchAction,
-    HandoffPlan,
+    HandoffRefusal,
     PrIdentity,
-    as_run_end_action,
-    dispatch_dedupe_key,
-    plan_after_approval,
-    plan_after_run_ended,
+    plan_handoff,
     validated_pr_identity,
 )
-from argus_core.delivery_process import DeliveryProcess
-from argus_core.tasks import TaskState
+from argus_core.tasks import Action, Review, TaskState
 
-from argus_api.db import Database, Tx, ts
+from argus_api.db import Database, Tx
 from argus_api.events import record
 from argus_api.settings import service as settings_svc
-from argus_api.tasks import continuation as cont
-from argus_api.tasks.finalization import WORKER_ENDS
+from argus_api.tasks import deliverable, delivery, review_policy
+from argus_api.tasks import delivery_process as proc
+from argus_api.tasks import independent_review as indep
 
 log = logging.getLogger(__name__)
 
-_FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
-
 ACTOR = "system:delivery-handoff"
-RUN_ENDED_EVENT = "task.worker_run_ended"
-DISPATCHED_EVENT = "task.delivery_dispatch_done"
-FAILED_EVENT = "task.delivery_dispatch_failed"
-PATH = Path("data/model-policy.json")
+RUN_ENDED_EVENT = "task.run_ended"
+REFUSED_EVENT = "task.handoff_refused"
 
 
-async def _stored_process(row: aiosqlite.Row) -> DeliveryProcess | None:
-    raw = row["delivery_process"]
-    if not raw:
-        return None
-    try:
-        return DeliveryProcess.model_validate_json(raw)
-    except Exception:
-        return None
-
-
-async def _independent_on(conn: aiosqlite.Connection, row: aiosqlite.Row) -> bool:
-    from argus_api.tasks import independent_review as indep
-
-    if row["kind"] == indep.CODE_REVIEW_KIND:
-        return False
-    setting = await settings_svc.get_review(conn, PATH, row["project"])
-    return setting.mode != "off"
-
-
-async def record_run_ended(
-    tx: Tx, row: aiosqlite.Row, end_action: str, *, process_revision: str | None
-) -> None:
-    """Record a structural worker run end (not inferred from worker prose)."""
-    await record(
-        tx,
-        ACTOR,
-        "task",
-        row["id"],
-        RUN_ENDED_EVENT,
-        {
-            "attempt": row["attempt"],
-            "end_action": end_action,
-            "process_revision": process_revision,
-        },
-    )
-
-
-async def plan_and_enqueue(
-    tx: Tx,
-    row: aiosqlite.Row,
-    end_action: str,
-    process: DeliveryProcess,
-) -> bool:
-    """Enqueue durable delivery work from a refreshed projection."""
-    run_end = as_run_end_action(end_action)
-    if run_end is None:
-        return False
-    ir_on = await _independent_on(tx.conn, row)
-    identity = _task_pr_identity(row)
-    plan = plan_after_run_ended(
-        process=process,
-        end_action=run_end,
-        identity=identity,
-        independent_review_on=ir_on,
-    )
-    if plan is None:
-        return False
-    return await _enqueue(tx, row, row["attempt"], plan, process.policy.revision)
-
-
-async def plan_and_enqueue_approval(
-    tx: Tx,
-    row: aiosqlite.Row,
-    process: DeliveryProcess,
-    *,
-    approved_pr: str | None,
-    approved_head: str | None,
-) -> bool:
-    """Enqueue merge dispatch after independent review approval at an exact head."""
-    head = (approved_head or "").lower()
-    if not _FULL_SHA.fullmatch(head):
-        return False
-    ir_on = await _independent_on(tx.conn, row)
-    ref = approved_pr or ""
-    identity = PrIdentity(
-        ref=ref,
-        url=ref if ref.startswith("http") else None,
-        head_sha=head,
-    )
-    plan = plan_after_approval(
-        process=process,
-        identity=identity,
-        independent_review_on=ir_on,
-    )
-    if plan is None:
-        return False
-    return await _enqueue(tx, row, row["attempt"], plan, process.policy.revision)
-
-
-async def _enqueue(
-    tx: Tx,
-    row: aiosqlite.Row,
-    attempt: int,
-    plan: HandoffPlan,
-    process_revision: str,
-) -> bool:
-    key = dispatch_dedupe_key(
-        task_id=row["id"],
-        attempt=attempt,
-        process_revision=process_revision,
-        action=plan.action,
-        pr=plan.pr,
-        head_sha=plan.head_sha,
-    )
-    async with tx.conn.execute(
-        "SELECT state FROM task_delivery_dispatches WHERE dedupe_key = ?", (key,)
-    ) as cur:
-        existing = await cur.fetchone()
-    if existing is not None:
-        return False
-    try:
-        await tx.conn.execute(
-            "INSERT INTO task_delivery_dispatches"
-            " (dedupe_key, task_id, attempt, action, pr, head_sha,"
-            " process_revision, state, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
-            (
-                key,
-                row["id"],
-                attempt,
-                plan.action.value,
-                plan.pr,
-                plan.head_sha.lower(),
-                process_revision,
-                ts(tx.now),
-            ),
-        )
-    except aiosqlite.IntegrityError:
-        return False
-    return True
-
-
-async def pending_for(conn: aiosqlite.Connection, task_id: str) -> list[aiosqlite.Row]:
-    async with conn.execute(
-        "SELECT * FROM task_delivery_dispatches"
-        " WHERE task_id = ? AND state = 'pending' ORDER BY created_at, dedupe_key",
-        (task_id,),
-    ) as cur:
-        return list(await cur.fetchall())
-
-
-async def reconcile(
-    tx: Tx,
-    row: aiosqlite.Row,
-    forge: Any,
-    *,
-    actor: str = ACTOR,
-) -> list[dict[str, Any]]:
-    """Forge readback then execute pending dispatches; returns outcomes."""
-    outcomes: list[dict[str, Any]] = []
-    for item in await pending_for(tx.conn, row["id"]):
-        out = await _execute_one(tx, row, item, forge, actor)
-        outcomes.append(out)
-    return outcomes
-
-
-async def _execute_one(
-    tx: Tx,
-    row: aiosqlite.Row,
-    item: aiosqlite.Row,
-    forge: Any,
-    actor: str,
-) -> dict[str, Any]:
-    key = item["dedupe_key"]
-    head = item["head_sha"]
-    pr = item["pr"]
-    fresh = await _row_fresh(tx.conn, row["id"])
-    if fresh is None:
-        return {"dedupe_key": key, "skipped": "task_gone"}
-    row = fresh
-    identity = _identity_from_forge(forge, row, pr, head)
-    if identity is None:
-        await _fail(tx, key, "forge_pr_identity_mismatch")
-        await _assistance_if_needed(tx, row, pr, head, actor)
-        return {"dedupe_key": key, "failed": "forge_pr_identity_mismatch"}
-    if item["action"] == DispatchAction.REVIEW_HANDOFF.value:
-        ok = await _review_handoff(tx, row, identity, forge, actor)
-    elif item["action"] == DispatchAction.MERGE_DISPATCH.value:
-        ok = await _merge_dispatch(tx, row, identity, forge, actor)
-    else:
-        await _fail(tx, key, "unknown_action")
-        return {"dedupe_key": key, "failed": "unknown_action"}
-    if ok:
-        await _done(tx, key, {"pr": identity.ref, "head_sha": identity.head_sha})
-        return {"dedupe_key": key, "done": item["action"]}
-    return {"dedupe_key": key, "waiting": item["action"]}
-
-
-def _task_pr_identity(row: aiosqlite.Row) -> Any:
-    acceptance = json.loads(row["acceptance"] or "[]")
-    return validated_pr_identity(effective_cont(cont.load(row), acceptance))
-
-
-def _identity_from_forge(
-    forge: Any,
-    row: aiosqlite.Row,
-    pr: str,
-    head: str,
-) -> Any:
-    from argus_api.tasks import independent_review as indep
-
-    forge_head = None
-    forge_pr = None
-    if forge is not None and forge.delivery is not None:
-        if forge.delivery.head is not None:
-            forge_head = forge.delivery.head.sha
-        forge_pr = forge.delivery.pr
-    acceptance = json.loads(row["acceptance"] or "[]")
-    identity = validated_pr_identity(
-        effective_cont(cont.load(row), acceptance),
-        forge_head=forge_head,
-        forge_pr=forge_pr,
-    )
-    if identity is None:
-        return None
-    if not indep._same_sha(identity.head_sha, head):
-        return None
-    if not indep._same_pr(pr, identity.ref) and not (
-        identity.url and indep._same_pr(pr, identity.url)
-    ):
-        return None
-    return identity
-
-
-async def _row_fresh(conn: aiosqlite.Connection, task_id: str) -> aiosqlite.Row | None:
+async def forge_read(
+    db: Database, checker: delivery.PrChecker, task_id: str
+) -> deliverable.ForgeRead | None:
+    """The forge's word on the task's own PR, read before and outside the write.
+    A failure is an unread, never a pass."""
     from argus_api.tasks import service as tasks_svc
-
-    return await tasks_svc.task_row(conn, task_id)
-
-
-async def _review_handoff(
-    tx: Tx,
-    row: aiosqlite.Row,
-    identity: Any,
-    forge: Any,
-    actor: str,
-) -> bool:
-    from argus_api.tasks import independent_review as indep
-
-    if row["state"] != TaskState.IN_REVIEW.value:
-        return False
-    if await indep.has_active_reviewer(tx.conn, row["id"]):
-        return True
-    setting = await settings_svc.get_review(tx.conn, PATH, row["project"])
-    policy, _ = await settings_svc.effective_model_policy(tx.conn, PATH, row["project"])
-    child = await indep.spawn_reviewer(
-        tx,
-        row,
-        pr=identity.url or identity.ref,
-        head_sha=identity.head_sha,
-        setting=setting,
-        policy=policy,
-        actor=actor,
-        forge=forge,
-    )
-    return child is not None or row["block_reason"] is not None
-
-
-async def _merge_dispatch(
-    tx: Tx,
-    row: aiosqlite.Row,
-    identity: Any,
-    forge: Any,
-    actor: str,
-) -> bool:
-    from datetime import timedelta
-
-    from argus_core.delivery import PrState
-
-    from argus_api.tasks import independent_review as indep
-    from argus_api.tasks import merge_resume, readiness
-
-    if row["state"] != TaskState.IN_REVIEW.value:
-        return False
-    approved_pr, approved_head = await indep.reviewed_approval_of(tx.conn, row["id"])
-    if not approved_head or not indep._same_sha(approved_head, identity.head_sha):
-        return False
-    if approved_pr and not (
-        indep._same_pr(approved_pr, identity.ref)
-        or (identity.url and indep._same_pr(approved_pr, identity.url))
-    ):
-        return False
-    seen = forge.delivery if forge is not None else None
-    if seen is None or seen.head is None:
-        return False
-    if seen.pr_state is not PrState.OPEN or seen.stale:
-        return False
-    if tx.now - seen.checked_at > timedelta(seconds=indep.FORGE_FRESH_S):
-        return False
-    forge_policy = readiness.forge_review_policy(
-        await settings_svc.forge_agentic_review_required(tx.conn, row["project"])
-    )
-    if not readiness.pr_gate(seen, forge_policy).ready:
-        return False
-    return await merge_resume.resume_merge(
-        tx, row, forge, approved_pr, approved_head, actor
-    )
-
-
-async def _done(tx: Tx, key: str, data: dict[str, Any]) -> None:
-    await tx.conn.execute(
-        "UPDATE task_delivery_dispatches SET state = 'done', closed_at = ?, failure = NULL"
-        " WHERE dedupe_key = ? AND state = 'pending'",
-        (ts(tx.now), key),
-    )
-    async with tx.conn.execute(
-        "SELECT task_id FROM task_delivery_dispatches WHERE dedupe_key = ?", (key,)
-    ) as cur:
-        row = await cur.fetchone()
-    if row is None:
-        return
-    await record(
-        tx, ACTOR, "task", row["task_id"], DISPATCHED_EVENT, data | {"dedupe_key": key}
-    )
-
-
-async def _fail(tx: Tx, key: str, reason: str) -> None:
-    await tx.conn.execute(
-        "UPDATE task_delivery_dispatches SET state = 'failed', closed_at = ?, failure = ?"
-        " WHERE dedupe_key = ? AND state = 'pending'",
-        (ts(tx.now), reason[:200], key),
-    )
-    async with tx.conn.execute(
-        "SELECT task_id FROM task_delivery_dispatches WHERE dedupe_key = ?", (key,)
-    ) as cur:
-        row = await cur.fetchone()
-    if row is None:
-        return
-    await record(
-        tx,
-        ACTOR,
-        "task",
-        row["task_id"],
-        FAILED_EVENT,
-        {"dedupe_key": key, "reason": reason},
-    )
-
-
-async def _assistance_if_needed(
-    tx: Tx, row: aiosqlite.Row, pr: str, head: str, actor: str
-) -> None:
-    from argus_core.decisions import Audience, DecisionKind
-
-    from argus_api.decisions import store as decisions
-
-    open_ids = await decisions.open_ids(
-        tx.conn,
-        "task",
-        row["id"],
-        (DecisionKind.QUESTION,),
-    )
-    if open_ids:
-        return
-    await decisions.open_decision(
-        tx,
-        subject_type="task",
-        subject_id=row["id"],
-        kind=DecisionKind.QUESTION,
-        question=(
-            f"Delivery handoff for {row['title']!r} could not verify {pr} at {head}"
-            f" against the forge. Merge or fix the PR, then reconcile delivery."
-        ),
-        options=None,
-        audience=Audience.ORCHESTRATOR,
-        requested_by=actor,
-        payload={
-            "attempt": row["attempt"],
-            "category": "assistance",
-            "resource": MERGE_ASSISTANCE_RESOURCE,
-        },
-    )
-
-
-async def after_approval_handoff(
-    tx: Tx,
-    row: aiosqlite.Row,
-    forge: Any,
-    *,
-    approved_pr: str | None,
-    approved_head: str | None,
-    actor: str = ACTOR,
-) -> None:
-    """Refresh, enqueue merge dispatch, and reconcile within the approval transaction."""
-    from argus_api.tasks import delivery_process as proc
-
-    delivery = (
-        forge.delivery if forge is not None and forge.delivery is not None else None
-    )
-    process = await proc.refresh(tx, row["id"], delivery)
-    enqueued = await plan_and_enqueue_approval(
-        tx, row, process, approved_pr=approved_pr, approved_head=approved_head
-    )
-    if enqueued:
-        await reconcile(tx, row, forge, actor=actor)
-
-
-async def on_claim_ended(
-    tx: Tx,
-    row: aiosqlite.Row,
-    end_action: str,
-) -> None:
-    """Record worker run end and enqueue durable handoff work from the projection."""
-    if end_action not in WORKER_ENDS and end_action not in (
-        "expire",
-        "release",
-        "requeue",
-    ):
-        return
-    process = await _stored_process(row)
-    if process is None and end_action == "complete":
-        from argus_api.tasks import delivery_process as proc
-
-        process = await proc.refresh(tx, row["id"], None)
-    rev = process.policy.revision if process else None
-    await record_run_ended(tx, row, end_action, process_revision=rev)
-    if end_action == "complete" and process is not None:
-        from argus_api.tasks import service as tasks_svc
-
-        row = await tasks_svc.task_row(tx.conn, row["id"])
-        await plan_and_enqueue(tx, row, end_action, process)
-
-
-async def reconcile_task(
-    db: Database, checker: Any, task_id: str
-) -> list[dict[str, Any]]:
-    """Read the forge, refresh the projection, reconcile pending dispatches."""
-    from argus_api.tasks import delivery_process as proc
-    from argus_api.tasks import service as tasks_svc
-    from argus_api.tasks.deliverable import ForgeRead
 
     async with db.read() as conn:
         task = await tasks_svc.get_task(conn, task_id)
-        forge_delivery = await proc.read_forge(conn, checker, task)
-    forge = ForgeRead(forge_delivery) if forge_delivery is not None else None
-    async with db.write() as tx:
-        await proc.refresh(tx, task_id, forge_delivery)
-        row = await tasks_svc.task_row(tx.conn, task_id)
-        return await reconcile(tx, row, forge)
-
-
-async def sweep(db: Database, checker: Any, limit: int = 10) -> int:
-    """Reconcile pending dispatches for tasks that have them."""
-    async with (
-        db.read() as conn,
-        conn.execute(
-            "SELECT DISTINCT task_id FROM task_delivery_dispatches"
-            " WHERE state = 'pending' ORDER BY created_at LIMIT ?",
-            (limit,),
-        ) as cur,
-    ):
-        ids = [r[0] for r in await cur.fetchall()]
-    done = 0
-    for task_id in ids:
+        if task.state is not TaskState.CLAIMED:
+            return None
         try:
-            await reconcile_task(db, checker, task_id)
-            done += 1
-        except Exception:
-            log.warning(
-                "delivery handoff reconcile failed for %s", task_id, exc_info=True
+            seen = await delivery.delivery_of(conn, checker, task)
+            if seen is None:
+                return None
+            return await review_policy.with_files(
+                conn, checker, task, deliverable.ForgeRead(seen)
             )
-    return done
+        except Exception:
+            log.warning("handoff forge read failed for %s", task_id, exc_info=True)
+            return None
+
+
+async def run_ended(
+    tx: Tx,
+    agent_id: str,
+    task_id: str,
+    attempt: int,
+    forge: deliverable.ForgeRead | None,
+    *,
+    model_policy_path: Path,
+) -> HandoffRefusal | None:
+    """The worker surface reports the run of `attempt` ended without COMPLETE.
+
+    Returns None when the task entered review, else the one refusal reason; a refused
+    task stays claimed and its run ends the way it does today."""
+    from argus_api.tasks import service as tasks_svc
+
+    row = await tasks_svc._owned(tx, task_id, attempt, agent_id)
+    await record(
+        tx, f"agent:{agent_id}", "task", task_id, RUN_ENDED_EVENT, {"attempt": attempt}
+    )
+    seen = forge.delivery if forge is not None else None
+    process = await proc.refresh(tx, task_id, seen)
+    setting = await settings_svc.get_review(tx.conn, model_policy_path, row["project"])
+    plan: PrIdentity | HandoffRefusal
+    if setting.mode == "off" or row["kind"] == indep.CODE_REVIEW_KIND:
+        plan = HandoffRefusal.REVIEW_OFF
+    elif (
+        seen is None
+        or seen.head is None
+        or tx.now - seen.checked_at > timedelta(seconds=indep.FORGE_FRESH_S)
+    ):
+        plan = HandoffRefusal.FORGE_UNREAD
+    else:
+        task = await tasks_svc.get_task(tx.conn, task_id)
+        plan = plan_handoff(
+            process=process,
+            identity=validated_pr_identity(
+                task.continuation,
+                forge_pr=seen.pr,
+                forge_head=seen.head.sha,
+            ),
+            pr_open=seen.pr_state is PrState.OPEN,
+        )
+    if isinstance(plan, HandoffRefusal):
+        await record(
+            tx,
+            ACTOR,
+            "task",
+            task_id,
+            REFUSED_EVENT,
+            {"attempt": attempt, "reason": plan},
+        )
+        return plan
+    await tasks_svc._apply(
+        tx,
+        row,
+        Action.HANDOFF,
+        ACTOR,
+        data={"pr": plan.pr, "head_sha": plan.head_sha, "run_ended_by": agent_id},
+        review=Review.ORCHESTRATOR,
+        open_review_decision=False,
+    )
+    policy, _ = await settings_svc.effective_model_policy(
+        tx.conn, model_policy_path, row["project"]
+    )
+    await indep.spawn_reviewer(
+        tx,
+        await tasks_svc.task_row(tx.conn, task_id),
+        pr=plan.pr,
+        head_sha=plan.head_sha,
+        setting=setting,
+        policy=policy,
+        actor=ACTOR,
+        forge=forge,
+    )
+    return None
