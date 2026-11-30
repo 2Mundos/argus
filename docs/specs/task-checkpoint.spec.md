@@ -57,7 +57,7 @@ other access; a symlink or a wider mode is `env_checkpoint_invalid`.
 
 `<store>/<task id>/<checkpoint id>/` holds `manifest.json`, `work.bundle` (a git
 bundle of all refs, when HEAD exists), `staged.patch` and `unstaged.patch`
-(binary, byte-exact), and one copy per untracked file. A checkpoint is complete
+(binary, byte-exact, with full-length object ids, 3.2), and one copy per untracked file. A checkpoint is complete
 only once its manifest exists: it is written in a temporary directory and renamed.
 A directory without a manifest is ignored by restore and is never trusted.
 
@@ -68,6 +68,16 @@ URL (no credentials), node id (`ARGUS_NODE_ID`, else the hostname), attempt, HEA
 the list of staged, unstaged and untracked paths, and the size and sha256 of every
 file. Its own sha256 is the checkpoint reference
 `checkpoint:<id>:<manifest sha256>`.
+
+The manifest `format` is 2. Patches are written with `--full-index`: git otherwise
+abbreviates object ids to a length that scales with the object count of the repository
+that produced them, and a restore always rebuilds in a fresh repository, so the same work
+would regenerate to different bytes. Format 1 manifests (abbreviated ids) are still
+accepted and stay verifiable: their files are checked against the manifest hashes like
+any other, and the rebuilt workspace is compared with the stored patches after dropping
+the object ids from the `index` lines (path, mode, hunk and binary payload still have to
+match byte for byte). Stored checkpoints are never rewritten. Any other format is
+`env_checkpoint_invalid`. The resolution record keeps its own format (1).
 
 Restore verifies, in order: the manifest parses and is within limits; every file
 exists with the recorded size and hash; task id, branch, repository URL and node id
@@ -163,7 +173,8 @@ valid checkpoint of the task into `<group>/task-workspaces/<task id>`:
   starting over.
 - The workspace already equals the checkpoint: no-op (idempotent). Equal means the
   same HEAD and path sets and the same content: the staged and unstaged patches
-  regenerate to the recorded hashes and each untracked file or link is identical.
+  regenerate to the recorded hashes (format 1: to the stored patches, object ids
+  aside, 3.2) and each untracked file or link is identical.
   The same paths with different bytes are `env_checkpoint_conflict`. Both a restore
   and this no-op return a `RestoreProof` receipt for the prior-workspace fence
   ([task workspace](task-workspace.spec.md) 3.7). The receipt also lists
@@ -271,12 +282,21 @@ and no attempt is spent.
 | `env_checkpoint_busy` | Another holder has the task's lease |
 | `env_checkpoint_limit` | The work exceeds the byte or file limit |
 
+A checkpoint whose HEAD is null (no commits) with a whole tree staged is restored as
+recorded: capture does not refuse it and records no base revision. Refusing would drop
+legitimate unborn-branch work (3.8), and a base revision cannot be proven from a
+workspace that has none; the staged tree is the work. Whether capture should also record
+the revision a workspace was built from is left open, because it changes the manifest
+contract and not the verification.
+
 ## 3.8 Verified capabilities and limits
 
 Verified by `argus-checkpoint.test.ts`, with real git, disposable fixtures and two
 group directories sharing only the store: commits, staged, unstaged (including
 binary) and untracked work restore with identical hashes and task identity;
-unborn branches; idempotent and concurrent restores; refusal of tampered,
+unborn branches, including a whole-tree staged checkpoint captured in a repository with
+a different object count (and a format 1 one rewritten with abbreviated ids); a tampered
+object id, a one-byte change, a mode change or a missing file never verifies; idempotent and concurrent restores; refusal of tampered,
 truncated, incomplete, foreign-task, foreign-repository and foreign-node
 checkpoints; a GitHub origin or recorded URL in another letter case accepted
 without rewriting origin, while another repository, a Gitea case mismatch or a

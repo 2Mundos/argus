@@ -49,7 +49,11 @@ const run = promisify(execFile);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const CKPT_ID = /^[0-9]{14}-[0-9a-f]{12}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
-const FORMAT = 1;
+/** Current manifest format: patches carry full-length object ids. Format 1 is still verifiable. */
+const FORMAT = 2;
+const LEGACY_FORMAT = 1;
+/** The resolution record's own format, independent of the manifest's (its digest is pinned). */
+const RESOLUTION_FORMAT = 1;
 const DEFAULT_MAX_BYTES = 256 * 1024 * 1024;
 const MAX_UNTRACKED_FILES = 5000;
 const MAX_NAMES = 5000;
@@ -772,7 +776,7 @@ async function loadVerified(
   } catch {
     throw new Failure("env_checkpoint_invalid", "the manifest is not valid JSON");
   }
-  if (m.format !== FORMAT)
+  if (m.format !== FORMAT && m.format !== LEGACY_FORMAT)
     throw new Failure("env_checkpoint_invalid", "unsupported checkpoint format");
   if (
     m.task_id !== expect.taskId ||
@@ -946,7 +950,7 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
       const here = await observe(ctx as WorkspaceCtx, git);
       if (
         matchesManifest(here, m, await localHeadsMatch(ctx as WorkspaceCtx, git, m)) &&
-        (await contentMatches(ctx as WorkspaceCtx, m, realRoot))
+        (await contentMatches(ctx as WorkspaceCtx, m, realRoot, cdir))
       )
         return {
           ok: true,
@@ -973,7 +977,7 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
     const after = await observe({ ws: tmp, ceiling: realRoot }, git);
     if (
       !matchesManifest(after, m, true) ||
-      !(await contentMatches({ ws: tmp, ceiling: realRoot }, m, realRoot))
+      !(await contentMatches({ ws: tmp, ceiling: realRoot }, m, realRoot, cdir))
     )
       throw new Failure(
         "env_checkpoint_invalid",
@@ -1319,7 +1323,7 @@ export async function resolveStaleCheckpoint(opts: ResolveOpts): Promise<Resolve
     const why = await uncovered(ctx, dir, cdir, manifest, published.sha, git);
     if (why) throw new Failure("env_checkpoint_conflict", `the work is not published: ${why}`);
     const resolution: CheckpointResolution = {
-      format: FORMAT,
+      format: RESOLUTION_FORMAT,
       task_id: taskId,
       repository_url: manifest.repository_url,
       node_id: nodeId,
@@ -1453,9 +1457,19 @@ const PATCH_ARGS = [
   "--no-textconv",
   "--no-color",
   "--no-renames",
+  "--full-index",
   "--src-prefix=a/",
   "--dst-prefix=b/",
 ];
+
+/**
+ * Format 1 patches were written with git's auto-abbreviated object ids, whose length depends on
+ * the object count of the repository that produced them. Dropping the ids from the `index`
+ * lines (keeping the mode) leaves every path, mode, hunk and binary payload to compare.
+ */
+function dropObjectIds(buf: Buffer): string {
+  return buf.toString("latin1").replace(/^index [0-9a-f]+\.\.[0-9a-f]+/gm, "index");
+}
 
 /**
  * True when the workspace content equals the manifest: the staged and unstaged patches
@@ -1466,6 +1480,7 @@ async function contentMatches(
   ctx: WorkspaceCtx,
   m: CheckpointManifest,
   scratchRoot: string,
+  cdir: string,
 ): Promise<boolean> {
   const scratch = await mkdtemp(path.join(scratchRoot, ".tmp-compare-"));
   try {
@@ -1482,7 +1497,14 @@ async function contentMatches(
         ctx.ceiling,
         file,
       );
-      if ((await hashFile(file)).sha256 !== want) return false;
+      if (m.format === LEGACY_FORMAT) {
+        // The stored patch was already verified against the manifest hash when it was loaded.
+        const [recorded, now] = await Promise.all([
+          readFile(path.join(cdir, `${label}.patch`)),
+          readFile(file),
+        ]);
+        if (dropObjectIds(recorded) !== dropObjectIds(now)) return false;
+      } else if ((await hashFile(file)).sha256 !== want) return false;
     }
     for (const u of m.untracked) {
       const full = path.join(ctx.ws, u.path);
