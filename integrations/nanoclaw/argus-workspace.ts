@@ -38,9 +38,14 @@ export function priorSavedReconciledByRestoreProof(
   },
 ): boolean {
   if (prior.checkpoint_state !== "saved") return false;
-  // The restored checkpoint's own attempt, or a later one whose verified manifest is
-  // byte-identical to it (saved after a restore): no other newer attempt is trusted.
-  if (prior.attempt !== proof.manifestAttempt && !proof.equivalentAttempts.includes(prior.attempt))
+  // The restored checkpoint's own attempt, a later one whose verified manifest is
+  // byte-identical to it (saved after a restore), or an older one an audited supersession
+  // record binds to it with its bytes still verifying: never a row by its order alone.
+  if (
+    prior.attempt !== proof.manifestAttempt &&
+    !proof.equivalentAttempts.includes(prior.attempt) &&
+    !(proof.supersededAttempts ?? []).includes(prior.attempt)
+  )
     return false;
   if (!CHECKPOINT_ID.test(proof.checkpointId) || !MANIFEST_SHA256.test(proof.manifestSha256))
     return false;
@@ -590,7 +595,8 @@ export function fencePriorWorkspaces(opts: {
       `a checkpoint of unpublished work exists but is not restorable here: ` +
         `${unavailable.map(describePrior).join("; ")}. The checkpoint store of that node ` +
         "must be reachable (ARGUS_CHECKPOINT_DIR) or the work published from there " +
-        "(an operator can then resolve the checkpoint against the published commit); " +
+        "(an operator can then resolve the checkpoint against the published commit, or " +
+        "supersede it by a newer checkpoint saved at that commit); " +
         "no empty workspace was created",
     );
   const unproven = elsewhere.filter(
