@@ -10023,7 +10023,7 @@ export interface components {
              * Action
              * @enum {string}
              */
-            action: "answer_decision" | "escalate_to_human" | "unblock_task" | "set_project_repository" | "raise_task_budget" | "fix_account" | "retry_dependency" | "inspect_stall" | "reread" | "none";
+            action: "answer_decision" | "escalate_to_human" | "unblock_task" | "set_project_repository" | "raise_task_budget" | "fix_account" | "refill_account" | "retry_dependency" | "inspect_stall" | "reread" | "none";
             /** Args */
             args: {
                 [key: string]: string;
