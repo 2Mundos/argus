@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-11-24
+updated: 2026-11-30
 ---
 
 # Global account selection
@@ -175,8 +175,12 @@ isolation or sandbox/TLS restrictions.
     failure: Argus marks the holder's engine account exhausted (until the parsed
     reset, else the cooldown; an existing later mark is never shortened),
     releases the lease, and puts the task back to
-    `ready` on the **same attempt** with `failures` unchanged. With no account
-    left it becomes `blocked` / `awaiting_quota`. A claim still bumps `attempt`
+    `ready` on the **same attempt** with `failures` unchanged when a next
+    account exists (ending that attempt so the next claim leases afresh; no
+    mid-attempt credential swap). With no account left, a `steer`-capable
+    assignee pauses in place (`pause_reason = 'quota'`, claim and lease held;
+    [session continuity](session-continuity.spec.md) 3.2); others become
+    `blocked` / `awaiting_quota`. A claim still bumps `attempt`
     (that is how stale writers are fenced), but the attempt is "not consumed":
     `max_attempts` counts `failures`, which a quota pause never touches. It is
     fenced on owner and attempt (an expired lease is accepted, as for `fail`); a
@@ -185,18 +189,21 @@ isolation or sandbox/TLS restrictions.
     `task_id`/`attempt`. The pattern set is mirrored in
     `integrations/nanoclaw/argus-accounts.ts` and both are tested against
     `packages/core/tests/fixtures/quota-notices.json`.
-  - *Awaiting quota.* `blocked` with `block_reason=awaiting_quota` replaces
-    `no_account` (rows with the old value are still read and released the same
-    way; no migration). `Task.refill_at` is the earliest `exhausted_until` of the
-    accounts that would serve it, derived on read. `recover()` (reaper), a new or
-    re-enabled account and a secrets reload return these tasks to `ready`. A
-    `ready` task nobody can lease for is also marked: the channel calls
-    `POST /accounts/awaiting-quota` (capabilities, runtime providers) when its
-    lease fails with `no_account`; the endpoint refuses (409 `account_available`)
-    while any account is usable, and only blocks tasks that worker could claim.
-    A harness pin does not narrow this: a task parks only when every provider its
-    `account_providers` allows is exhausted or leased out, not when only the
-    pinned one is ([task models](task-models.spec.md) 3.2).
+  - *Awaiting quota / pause in place.* `blocked` with `block_reason=awaiting_quota`
+    remains for non-`steer` workers and for claim-time parking when nobody can
+    lease (rows with the old `no_account` value are still read the same way).
+    `Task.refill_at` is the earliest `exhausted_until` of the accounts that would
+    serve it (or, on a claimed quota pause, of `pause_account_id`), derived on
+    read. `recover()` (reaper), a new or re-enabled account and a secrets reload
+    clear `awaiting_quota` back to `ready` and wake `pause_reason = 'quota'`
+    claims with an internal resume steer. A `ready` task nobody can lease for is
+    also marked: the channel calls `POST /accounts/awaiting-quota` (capabilities,
+    runtime providers) when its lease fails with `no_account`; the endpoint
+    refuses (409 `account_available`) while any account is usable, and only
+    blocks tasks that worker could claim. A harness pin does not narrow this: a
+    task parks only when every provider its `account_providers` allows is
+    exhausted or leased out, not when only the pinned one is
+    ([task models](task-models.spec.md) 3.2).
   - *Claim gate and waking (2026-10-21).* Leases are bound to a claim, so a
     worker claims first; Argus therefore gates the claim itself. With
     `runtime_providers` and a fleet that manages model accounts, a task (restricted

@@ -501,6 +501,72 @@ def test_claim_advance_exhaust_and_reset_over_http(client: TestClient) -> None:
     }
 
 
+def test_chain_quota_pause_in_place_when_no_next_and_steer(client: TestClient) -> None:
+    """Session continuity 3.2: last alternative + quota + steer keeps the claim."""
+    cloud = account(client, "anthropic")
+    chain = {
+        "version": 1,
+        "difficulties": {
+            "hard": [direct(cloud, "anthropic", id="only")],
+        },
+    }
+    assert put(client, chain).status_code == 200
+    project(client)
+    boot = client.post("/api/agents/bootstrap-tokens", json={}, headers=ADMIN).json()
+    reg = client.post("/api/agents/register", json={"bootstrap_token": boot["token"]})
+    assert reg.status_code == 201, reg.text
+    worker = {"Authorization": f"Bearer {reg.json()['token']}"}
+    # Declare steer so a quota with no next alternative can pause in place.
+    hb = client.post(
+        "/api/agents/me/heartbeat",
+        json={"runtime": {"features": ["steer"]}},
+        headers=worker,
+    )
+    assert hb.status_code == 200, hb.text
+
+    create = client.post(
+        "/api/tasks",
+        json={"project": "demo", "title": "pause chain", "difficulty": "hard"},
+        headers=ADMIN,
+    )
+    assert create.status_code == 201, create.text
+    task_id = create.json()["id"]
+    claimed = client.post(
+        "/api/tasks/claim",
+        json={"capabilities": CAPS, "runtime_providers": ["anthropic"]},
+        headers=worker,
+    )
+    assert claimed.status_code == 200, claimed.text
+    body = claimed.json()
+    attempt = body["attempt"]
+    generation = body["execution"]["generation"]
+    url = f"/api/tasks/{task_id}/execution"
+
+    # Probe without stopping: server pauses and keeps the claim + leases.
+    paused = client.post(
+        url,
+        json={
+            "attempt": attempt,
+            "generation": generation,
+            "action": "advance",
+            "stopped": False,
+            "reason": "quota",
+        },
+        headers=worker,
+    )
+    assert paused.status_code == 200, paused.text
+    assert paused.json() == {"paused": True, "pause_reason": "quota"}
+
+    task = client.get(f"/api/tasks/{task_id}", headers=ADMIN).json()
+    assert task["state"] == "claimed"
+    assert task["pause_reason"] == "quota"
+    assert task["attempt"] == attempt
+    route = client.get(f"/api/tasks/{task_id}/route", headers=ADMIN).json()
+    assert route["state"] == "claimed"
+    assert route["execution"]["cursor"] == 0
+    assert route["execution"]["generation"] == generation
+
+
 FAKE_GOOGLE_ACCESS = "ya29.FAKE_OAUTH_EXEC_CHAIN_0000000000"
 FAKE_GOOGLE_REFRESH = "1//FAKE_OAUTH_REFRESH_CHAIN_00000000"
 GOOGLE_CAPS = [*CAPS, "nanoclaw:executor:agy:google"]

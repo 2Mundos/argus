@@ -70,6 +70,7 @@ Action = Literal[
     "set_project_repository",
     "raise_task_budget",
     "fix_account",
+    "refill_account",
     "retry_dependency",
     "inspect_stall",
     "reread",
@@ -206,15 +207,25 @@ _ACCOUNT_ACTIONS = {
 
 
 async def _account_names(snap: Snapshot, tasks: dict[str, Task]) -> dict[str, str]:
-    """The account each account-blocked task last ran on (its newest attempt's agent's
-    newest engine lease), by task id; a task whose account is unknown is left out."""
+    """The account each account-blocked or quota-paused task last ran on (its newest
+    attempt's agent's newest engine lease), by task id; a task whose account is
+    unknown is left out."""
     names: dict[str, str] = {}
     for task in tasks.values():
-        if (
-            task.state is not TaskState.BLOCKED
-            or task.block_reason not in _ACCOUNT_ACTIONS
-        ):
+        paused_quota = task.state is TaskState.CLAIMED and task.pause_reason == "quota"
+        blocked_account = (
+            task.state is TaskState.BLOCKED and task.block_reason in _ACCOUNT_ACTIONS
+        )
+        if not paused_quota and not blocked_account:
             continue
+        if paused_quota and task.pause_account_id:
+            async with snap.conn.execute(
+                "SELECT name FROM accounts WHERE id = ?", (task.pause_account_id,)
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                names[task.id] = row["name"]
+                continue
         async with snap.conn.execute(
             "SELECT a.name FROM task_attempts t"
             " JOIN account_leases l ON l.agent_id = t.agent_id AND l.role = 'engine'"
@@ -510,6 +521,16 @@ def _next(
     if task is None:
         return NextAction(action="none", args={}, reason="nothing to act on")
     args = {"task_id": task.id}
+    if task.state is TaskState.CLAIMED and task.pause_reason == "quota":
+        who = f"account {account}" if account else "the model account (not recorded)"
+        return NextAction(
+            action="refill_account",
+            args=args | ({"account": account} if account else {}),
+            reason=(
+                f"{who}: {_ACCOUNT_ACTIONS['awaiting_quota']}; the claim stays held"
+                " until the quota clears"
+            ),
+        )
     if task.state is TaskState.BLOCKED:
         why, _ = _short(task.block_reason or "unknown")
         if task.block_reason == "env_repository_unconfigured":

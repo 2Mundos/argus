@@ -276,7 +276,7 @@ const CLAIM_WAIT_S = 20;
 const PRIOR_RECHECKS = 5; // re-reads of an unreported earlier checkpoint step before the fence blocks
 const MAX_PAGE_CHARS = 4000;
 const MAX_PAGES_INLINED = 3;
-const MAX_RESENDS = 3; // account switches for one attempt before giving up
+const MAX_RESENDS = 3; // already_answered re-injects; mid-attempt account switch removed
 
 /** Before a chat turn sent again on another account (internal orchestrator spec 3.1). */
 const SWITCH_NOTE =
@@ -981,15 +981,32 @@ export function parseFramedSteer(text: string): { message: string } {
   return { message: parsed.message };
 }
 
-/** The one operator message that resumes an interrupted session (quota resume spec 3.5). */
+/** The one operator message that resumes an interrupted session (quota resume /
+ * session continuity). */
+export type QuotaResumeCause =
+  | "quota"
+  | "session_lost"
+  | "agent_ended"
+  | "released"
+  | "review_rejected"
+  | "auth_expired";
+
 export function renderQuotaResume(
   task: { id: string; attempt: number },
-  cause: "quota" | "session_lost" = "quota",
+  cause: QuotaResumeCause = "quota",
 ): string {
   const why =
     cause === "session_lost"
       ? "Your previous session ended unexpectedly."
-      : "Your previous account hit a usage limit and the account was switched.";
+      : cause === "agent_ended"
+        ? "Your previous worker host ended."
+        : cause === "released"
+          ? "Your previous attempt was released by an operator."
+          : cause === "review_rejected"
+            ? "Review requested changes; continue from the previous session."
+            : cause === "auth_expired"
+              ? "Your previous account's login expired and the account was switched."
+              : "Your previous account hit a usage limit and the account was switched.";
   return renderSteer({
     actor: "argus:quota-resume",
     task_id: task.id,
@@ -2668,6 +2685,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
     const missingS = Math.round((now - workspaceMissingSince) / 1000);
     if (now - workspaceMissingSince < SESSION_GONE_GRACE_MS || obs.delegate === "active") return;
     log.warn("Agent group directory missing; blocking the attempt", { task: task.id, missingS });
+    const native_session = await observedNativeSession();
     await client
       .call("POST", `/tasks/${task.id}/block`, {
         attempt: task.attempt,
@@ -2675,6 +2693,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
         error:
           `the Argus agent group directory (workspace) is missing on the host for ${missingS} s ` +
           "while the task was claimed; heartbeat alive",
+        ...(native_session ? { native_session } : {}),
       })
       .catch(() => undefined);
     current = null;
@@ -2702,6 +2721,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
         await watchWorkspace(observation);
         if (!current) return; // watchWorkspace blocked the task
       }
+      const native_session = current ? await observedNativeSession(account?.provider) : undefined;
       const { data } = await client.call("POST", "/agents/me/heartbeat", {
         leases: current
           ? [
@@ -2710,6 +2730,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
                 attempt: current.attempt,
                 ...(activity_at ? { activity_at } : {}),
                 observation,
+                ...(native_session ? { native_session } : {}),
               },
             ]
           : [],
@@ -3415,7 +3436,57 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
           });
         });
     };
-    if (!task.execution || !cfg.accounts?.recycleRuntime) {
+    if (!task.execution) {
+      await reportFail("channel_error", "execution runtime stop unavailable");
+      clearLocal();
+      finishTask();
+      return;
+    }
+    const effectiveRole: "harness" | "executor" =
+      failedRole === "executor" && task.execution.executor ? "executor" : "harness";
+    const advanceBody = (stopped: boolean) => ({
+      attempt: task.attempt,
+      generation: task.execution!.generation,
+      action: "advance" as const,
+      stopped,
+      reason,
+      failed_role: effectiveRole,
+    });
+    // Session continuity 3.2: probe pause-in-place before tearing down the session.
+    // The server returns paused without requiring a stop when no next account or
+    // alternative remains; otherwise it answers stop_required and we advance for real.
+    if (reason === "quota") {
+      try {
+        const { data } = await client.call(
+          "POST",
+          `/tasks/${task.id}/execution`,
+          advanceBody(false),
+        );
+        if (data?.paused) {
+          log.warn("Execution-chain quota pause in place", {
+            task: task.id,
+            attempt: task.attempt,
+            pause_reason: data.pause_reason ?? "quota",
+          });
+          return;
+        }
+      } catch (err) {
+        if (!(err instanceof ArgusError && err.code === "stop_required")) {
+          const detail = safeText(err instanceof Error ? err.message : String(err), 300);
+          log.error("Execution route pause probe failed; failing attempt", {
+            task: task.id,
+            attempt: task.attempt,
+            reason,
+            err: detail,
+          });
+          await reportFail("channel_error", `execution advance failed (${reason}): ${detail}`);
+          clearLocal();
+          finishTask();
+          return;
+        }
+      }
+    }
+    if (!cfg.accounts?.recycleRuntime) {
       await reportFail("channel_error", "execution runtime stop unavailable");
       clearLocal();
       finishTask();
@@ -3433,17 +3504,8 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       finishTask();
       return;
     }
-    const effectiveRole: "harness" | "executor" =
-      failedRole === "executor" && task.execution.executor ? "executor" : "harness";
     try {
-      await client.call("POST", `/tasks/${task.id}/execution`, {
-        attempt: task.attempt,
-        generation: task.execution.generation,
-        action: "advance",
-        stopped: true,
-        reason,
-        failed_role: effectiveRole,
-      });
+      await client.call("POST", `/tasks/${task.id}/execution`, advanceBody(true));
     } catch (err) {
       const detail = safeText(err instanceof Error ? err.message : String(err), 300);
       log.error("Execution route advance failed; failing attempt to avoid stranded claim", {
@@ -3527,7 +3589,6 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
     const nativeSession = () => observedNativeSession(pausedProvider);
     if (f.kind === "exhausted" && cfg.accounts && account) {
       const exhausted = account;
-      account = null;
       const native_session = await nativeSession();
       const { data } = await client.call("POST", `/accounts/${exhausted.id}/exhausted`, {
         until: f.until,
@@ -3543,77 +3604,21 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
         native_session,
       });
       log.warn("Argus account exhausted", { account: exhausted.name, until: f.until });
-      const nextInfo = data.next_account_id
-        ? {
-            account_id: data.next_account_id,
-            name: data.next_account_name,
-            provider: data.next_provider,
-          }
-        : undefined;
       log.warn(
         `account_failover ${JSON.stringify({
           from: exhausted.name,
-          to: nextInfo?.name ?? null,
+          to: data.next_account_name ?? null,
           reason: f.reason,
           task_id: task.id,
           attempt: task.attempt,
+          paused: Boolean(data.paused),
         })}`,
       );
-      if (nextInfo) {
-        const { data: leased } = await client.call("POST", "/accounts/lease", {
-          runtime_providers: runtimeProviders("engine"),
-          task_id: task.id,
-          attempt: task.attempt,
-        });
-        const lease = leased as AccountLease;
-        try {
-          // The old container holds the previous account's stubs: it must be gone
-          // before the new account is written and before the task is sent again.
-          await cfg.accounts.recycleRuntime?.();
-        } catch (err) {
-          log.error("The previous runtime could not be stopped; not applying the new account", {
-            err,
-          });
-          // Argus releases the engine lease and blocks the task without spending
-          // an attempt; the next lease recycles the runtime first.
-          recycleOnLease = true;
-          await client.call("POST", `/tasks/${task.id}/fail`, {
-            attempt: task.attempt,
-            error: await failError(`${f.reason}; the previous worker runtime could not be stopped`),
-            reason: "runtime_switch_failed",
-          });
-          finishTask();
-          return;
-        }
-        await applyAndSelect(cfg.accounts, lease, "exhausted", task);
-        account = { id: lease.account_id, name: lease.name, provider: lease.provider };
-        leasedAt = cfg.now?.() ?? Date.now();
-        log.info("Switched to another Argus account", { account: lease.name });
-        if (currentClaim) await prepareModels(currentClaim);
-        if (currentText && resends < MAX_RESENDS) {
-          resends += 1;
-          currentText = renderCurrent?.() ?? currentText;
-          await injectTask(
-            task.id,
-            task.attempt,
-            `[Argus] The previous run hit a provider limit and the account was switched. ` +
-              `Please continue this task.\n\n${currentText}`,
-          );
-          return;
-        }
-      }
-      // No replacement (Argus blocked the task as no_account), or too many switches.
-      if (!data.task_blocked) {
-        // With no replacement account the limit is not the task's fault: Argus
-        // requeues it without consuming an attempt and holds claims until an
-        // account refills.
-        await client.call("POST", `/tasks/${task.id}/fail`, {
-          attempt: task.attempt,
-          error: await failError(f.reason),
-          reason: nextInfo ? "provider_failure" : "quota",
-          native_session,
-        });
-      }
+      // Session continuity: pause in place keeps the claim, lease and session.
+      if (data.paused) return;
+      // A next account (or awaiting_quota block) ends this attempt; no mid-attempt
+      // credential swap or task-text replay (session continuity 3.5).
+      account = null;
       finishTask();
       return;
     }
@@ -3624,13 +3629,11 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       // Argus keeps it only when it recognises the notice as a quota (spec 3.2).
       native_session: await nativeSession(),
     });
-    // Argus may have recognised a quota notice itself and moved this worker to
-    // another account (account selection 3.6): drop the stale one; the next lease
-    // is applied and the runtime recycled.
+    if ((failed as { pause_reason?: string } | null)?.pause_reason) return;
+    // A recognised quota that requeued (non-steer / next account) ends the attempt.
     const switched = (failed as { failover?: { attempt?: number } } | null)?.failover;
     if (switched?.attempt === task.attempt && account) {
       account = null;
-      recycleOnLease = true;
     }
     finishTask();
   }
@@ -4700,6 +4703,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
           reason: envBlock.reason,
           error: redactSessionTail(envBlock.error).slice(0, 1500),
         });
+        const native_session = await observedNativeSession();
         await client
           .call("POST", `/tasks/${task.id}/block`, {
             attempt: task.attempt,
@@ -4707,6 +4711,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
             error: redactSessionTail(envBlock.error).slice(0, 1500),
             // The server records the refusal's checkpoint step with the block, durably.
             ...(refusedNoWork && isFenceRefusal ? { workspace_refused: true } : {}),
+            ...(native_session ? { native_session } : {}),
           })
           .catch((err) => {
             log.error("Could not block the task after the environment preflight failed", {
@@ -5542,6 +5547,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
     await storeCompletionTail(t);
     const extra = [...attached.keys()];
     const missing = attachFailures.length ? `\n\n[Not stored: ${attachFailures.join("; ")}]` : "";
+    const native_session = await observedNativeSession();
     if (chars(text + missing).length <= SUMMARY_MAX_CHARS) {
       await client.call("POST", `/tasks/${t.id}/complete`, {
         attempt: t.attempt,
@@ -5552,6 +5558,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
           ...(checklist?.length ? { checklist } : {}),
           ...(extra.length ? { artifacts: extra } : {}),
         },
+        ...(native_session ? { native_session } : {}),
       });
       completedAttempt = `${t.id}:${t.attempt}`;
       return;
@@ -5573,6 +5580,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
         ...(checklist?.length ? { checklist } : {}),
         artifacts: [...new Set([artifactId, ...extra])],
       },
+      ...(native_session ? { native_session } : {}),
     });
     completedAttempt = `${t.id}:${t.attempt}`;
   }
@@ -6059,10 +6067,12 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
           finishTask();
         } else if (d.kind === "fail" && d.environment) {
           // The environment, not the task, is broken: a human fixes it, no attempt spent.
+          const native_session = await observedNativeSession();
           await client.call("POST", `/tasks/${task.id}/block`, {
             attempt: task.attempt,
             reason: "worker_env",
             error: redactSessionTail(d.text || "environment missing").slice(0, 1500),
+            ...(native_session ? { native_session } : {}),
           });
           finishTask();
         } else if (d.kind === "fail") {
@@ -6074,7 +6084,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
           finishTask();
         } else if (d.kind === "ask" || d.kind === "assist") {
           await reportHarness(task, "succeeded");
-          await client.call("POST", `/tasks/${task.id}/ask`, {
+          const { data: asked } = await client.call("POST", `/tasks/${task.id}/ask`, {
             attempt: task.attempt,
             question: d.text || "?",
             // A missing tool/environment goes to the orchestrator, never to a human.
@@ -6082,6 +6092,8 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
               ? { category: "assistance", ...(d.resource ? { resource: d.resource } : {}) }
               : {}),
           });
+          // Session continuity: a pause-in-place ask keeps the claim and session.
+          if ((asked as { paused?: boolean } | null)?.paused) return;
           finishTask();
         } else {
           queueProgress(task, d.text);

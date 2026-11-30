@@ -4,12 +4,14 @@ import { shortId } from "./format";
 import { useLiveData } from "./live";
 import { workerEvent } from "./liveEvents";
 
-export type WorkerKind = "busy" | "idle" | "draining" | "quiet" | "ended" | "unknown";
+export type WorkerKind = "busy" | "idle" | "draining" | "quiet" | "paused" | "ended" | "unknown";
 
 export function workerKind(agent: Agent | undefined): WorkerKind {
   if (!agent) return "unknown";
   if (agent.state === "lost" || agent.state === "gone") return "ended";
   if (agent.state === "draining") return "draining";
+  // Ask/quota hold on a claimed task (session continuity 3.2); ahead of quiet.
+  if (agent.paused_since) return "paused";
   if (agent.quiet_since) return "quiet";
   return agent.claimed_tasks > 0 ? "busy" : "idle";
 }

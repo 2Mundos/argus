@@ -135,9 +135,11 @@ def _resource(payload: dict | None) -> str:
 _ASSISTANCE = (
     "SELECT DISTINCT t.id FROM tasks t JOIN decisions d"
     " ON d.subject_type = 'task' AND d.subject_id = t.id"
-    " WHERE t.state = 'blocked' AND t.archived_at IS NULL AND d.state = 'open'"
+    " WHERE t.archived_at IS NULL AND d.state = 'open'"
     " AND d.kind = 'question'"
     " AND json_extract(d.payload, '$.category') = 'assistance'"
+    " AND (t.state = 'blocked'"
+    "  OR (t.state = 'claimed' AND t.pause_reason = 'ask'))"
 )
 _RESOURCE = " AND lower(trim(coalesce(json_extract(d.payload, '$.resource'), ''))) "
 _NOT_AUDITED = (
@@ -168,7 +170,8 @@ async def _plan(conn: aiosqlite.Connection, task_id: str) -> _Plan:
     """Everything Argus holds that makes this block a superseded merge request, or the
     reason it is not. Run before the forge read and again inside the write."""
     row = await tasks.task_row(conn, task_id)
-    if row["state"] != "blocked" or row["archived_at"] is not None:
+    paused_ask = row["state"] == "claimed" and row["pause_reason"] == "ask"
+    if row["archived_at"] is not None or (row["state"] != "blocked" and not paused_ask):
         raise Skip("not_blocked", audit=False)
     open_ids = await store.open_ids(conn, "task", task_id, (DecisionKind.QUESTION,))
     if not open_ids:
@@ -185,7 +188,7 @@ async def _plan(conn: aiosqlite.Connection, task_id: str) -> _Plan:
         "agent:"
     ):
         raise Skip("not_a_worker_request", first.id)
-    if row["block_reason"] != f"waiting for decision {first.id}":
+    if not paused_ask and row["block_reason"] != f"waiting for decision {first.id}":
         raise Skip("other_blocker", first.id, block_reason=row["block_reason"])
     proven = (await delivery.repositories(conn)).get(row["project"])
     if proven is None:

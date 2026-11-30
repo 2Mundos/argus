@@ -3067,9 +3067,9 @@ export interface paths {
         put?: never;
         /**
          * Ask
-         * @description Ask a question about the task you hold. The task is blocked until it is
-         *     answered; the answer is added to the task spec under "Clarifications" and
-         *     the task returns to ready.
+         * @description Ask a question about the task you hold. Steer-capable assignees pause in
+         *     place (`paused: true`); others block until answered. The answer is added to
+         *     the task spec under "Clarifications".
          */
         post: operations["ask_api_tasks__task_id__ask_post"];
         delete?: never;
@@ -3411,6 +3411,9 @@ export interface paths {
         /**
          * Report Execution
          * @description Acknowledge the exact selection, or advance after stopping the complete runtime.
+         *
+         *     Returns 200 with `paused: true` when a quota hold keeps the claim in place
+         *     (session continuity 3.2); otherwise 204.
          */
         post: operations["report_execution_api_tasks__task_id__execution_post"];
         delete?: never;
@@ -4530,6 +4533,8 @@ export interface components {
             last_heartbeat_at: string;
             /** Name */
             name: string;
+            /** Paused Since */
+            paused_since?: string | null;
             /** Quiet Since */
             quiet_since?: string | null;
             role: components["schemas"]["Role"];
@@ -4969,6 +4974,57 @@ export interface components {
             /** Resource */
             resource?: string | null;
         };
+        /**
+         * AskResult
+         * @description POST /ask response: the decision, plus whether the claim stayed held.
+         */
+        AskResult: {
+            /** Answer Choice */
+            answer_choice: string | null;
+            /** Answer Text */
+            answer_text: string | null;
+            audience: components["schemas"]["Audience"];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Decided At */
+            decided_at: string | null;
+            /** Decided By */
+            decided_by: string | null;
+            /** Id */
+            id: string;
+            kind: components["schemas"]["DecisionKind"];
+            /** Options */
+            options: string[] | null;
+            /** Pause Reason */
+            pause_reason?: string | null;
+            /**
+             * Paused
+             * @default false
+             */
+            paused?: boolean;
+            /** Payload */
+            payload?: {
+                [key: string]: unknown;
+            } | null;
+            /** Project */
+            project?: string | null;
+            /** Question */
+            question: string;
+            /** Request Id */
+            request_id?: string | null;
+            /** Requested By */
+            requested_by: string;
+            state: components["schemas"]["DecisionState"];
+            /** Subject Id */
+            subject_id: string;
+            /** Subject Title */
+            subject_title?: string | null;
+            /** Subject Type */
+            subject_type: string;
+        };
         /** AttemptCost */
         AttemptCost: {
             /** Attempt */
@@ -5117,6 +5173,7 @@ export interface components {
             attempt: number;
             /** Error */
             error?: string | null;
+            native_session?: components["schemas"]["NativeSessionReport"] | null;
             /** Reason */
             reason: string;
             /**
@@ -5733,6 +5790,14 @@ export interface components {
             output_at?: string | null;
             /** Parent Id */
             parent_id: string | null;
+            /** Pause Account Id */
+            pause_account_id?: string | null;
+            /** Pause Decision Id */
+            pause_decision_id?: string | null;
+            /** Pause Reason */
+            pause_reason?: ("ask" | "quota") | null;
+            /** Paused At */
+            paused_at?: string | null;
             /**
              * Prior Workspaces
              * @default []
@@ -5907,6 +5972,7 @@ export interface components {
         CompleteRequest: {
             /** Attempt */
             attempt: number;
+            native_session?: components["schemas"]["NativeSessionReport"] | null;
             result: components["schemas"]["TaskResult-Input"];
         };
         /** ComponentRef */
@@ -8296,6 +8362,13 @@ export interface components {
             next_account_name?: string | null;
             /** Next Provider */
             next_provider?: string | null;
+            /** Pause Reason */
+            pause_reason?: ("ask" | "quota") | null;
+            /**
+             * Paused
+             * @default false
+             */
+            paused?: boolean;
             /**
              * Task Blocked
              * @default false
@@ -9261,6 +9334,7 @@ export interface components {
             activity_at?: string | null;
             /** Attempt */
             attempt: number;
+            native_session?: components["schemas"]["NativeSessionReport"] | null;
             observation?: components["schemas"]["LeaseObservation"] | null;
             /** Task Id */
             task_id: string;
@@ -9949,7 +10023,7 @@ export interface components {
              * Action
              * @enum {string}
              */
-            action: "answer_decision" | "escalate_to_human" | "unblock_task" | "set_project_repository" | "raise_task_budget" | "fix_account" | "retry_dependency" | "inspect_stall" | "reread" | "none";
+            action: "answer_decision" | "escalate_to_human" | "unblock_task" | "set_project_repository" | "raise_task_budget" | "fix_account" | "refill_account" | "retry_dependency" | "inspect_stall" | "reread" | "none";
             /** Args */
             args: {
                 [key: string]: string;
@@ -11403,7 +11477,7 @@ export interface components {
              * @default quota
              * @enum {string}
              */
-            cause?: "quota" | "session_lost";
+            cause?: "quota" | "session_lost" | "agent_ended" | "released" | "review_rejected" | "auth_expired";
             /** Engine */
             engine: string;
             /** From Attempt */
@@ -12977,6 +13051,14 @@ export interface components {
             output_at?: string | null;
             /** Parent Id */
             parent_id: string | null;
+            /** Pause Account Id */
+            pause_account_id?: string | null;
+            /** Pause Decision Id */
+            pause_decision_id?: string | null;
+            /** Pause Reason */
+            pause_reason?: ("ask" | "quota") | null;
+            /** Paused At */
+            paused_at?: string | null;
             /** Priority */
             priority: number;
             /** Progress At */
@@ -13455,6 +13537,14 @@ export interface components {
             output_at?: string | null;
             /** Parent Id */
             parent_id: string | null;
+            /** Pause Account Id */
+            pause_account_id?: string | null;
+            /** Pause Decision Id */
+            pause_decision_id?: string | null;
+            /** Pause Reason */
+            pause_reason?: ("ask" | "quota") | null;
+            /** Paused At */
+            paused_at?: string | null;
             /** Priority */
             priority: number;
             /** Progress At */
@@ -13897,6 +13987,14 @@ export interface components {
             output_at?: string | null;
             /** Parent Id */
             parent_id: string | null;
+            /** Pause Account Id */
+            pause_account_id?: string | null;
+            /** Pause Decision Id */
+            pause_decision_id?: string | null;
+            /** Pause Reason */
+            pause_reason?: ("ask" | "quota") | null;
+            /** Paused At */
+            paused_at?: string | null;
             pr_gate?: components["schemas"]["PrGate"] | null;
             /** Priority */
             priority: number;
@@ -14094,6 +14192,8 @@ export interface components {
             output_at?: string | null;
             /** Parent Id */
             parent_id: string | null;
+            /** Pause Reason */
+            pause_reason?: ("ask" | "quota") | null;
             /** Priority */
             priority: number;
             /** Progress At */
@@ -20759,7 +20859,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Decision"];
+                    "application/json": components["schemas"]["AskResult"];
                 };
             };
             /** @description Validation Error */
@@ -21329,11 +21429,13 @@ export interface operations {
         };
         responses: {
             /** @description Successful Response */
-            204: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": unknown;
+                };
             };
             /** @description Validation Error */
             422: {

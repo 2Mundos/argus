@@ -1658,6 +1658,18 @@
             "title": "Name",
             "type": "string"
           },
+          "paused_since": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paused Since"
+          },
           "quiet_since": {
             "anyOf": [
               {
@@ -3025,6 +3037,183 @@
         "title": "Ask",
         "type": "object"
       },
+      "AskResult": {
+        "description": "POST /ask response: the decision, plus whether the claim stayed held.",
+        "properties": {
+          "answer_choice": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answer Choice"
+          },
+          "answer_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answer Text"
+          },
+          "audience": {
+            "$ref": "#/components/schemas/Audience"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "decided_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided At"
+          },
+          "decided_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided By"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DecisionKind"
+          },
+          "options": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Options"
+          },
+          "pause_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Reason"
+          },
+          "paused": {
+            "default": false,
+            "title": "Paused",
+            "type": "boolean"
+          },
+          "payload": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Payload"
+          },
+          "project": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
+          "requested_by": {
+            "title": "Requested By",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/DecisionState"
+          },
+          "subject_id": {
+            "title": "Subject Id",
+            "type": "string"
+          },
+          "subject_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Title"
+          },
+          "subject_type": {
+            "title": "Subject Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "subject_type",
+          "subject_id",
+          "kind",
+          "question",
+          "options",
+          "audience",
+          "state",
+          "answer_choice",
+          "answer_text",
+          "requested_by",
+          "decided_by",
+          "created_at",
+          "decided_at"
+        ],
+        "title": "AskResult",
+        "type": "object"
+      },
       "AttemptCost": {
         "properties": {
           "attempt": {
@@ -3480,6 +3669,16 @@
               }
             ],
             "title": "Error"
+          },
+          "native_session": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NativeSessionReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "reason": {
             "minLength": 1,
@@ -5253,6 +5452,55 @@
             ],
             "title": "Parent Id"
           },
+          "pause_account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Account Id"
+          },
+          "pause_decision_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Decision Id"
+          },
+          "pause_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "ask",
+                  "quota"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Reason"
+          },
+          "paused_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paused At"
+          },
           "prior_workspaces": {
             "default": [],
             "items": {
@@ -5842,6 +6090,16 @@
           "attempt": {
             "title": "Attempt",
             "type": "integer"
+          },
+          "native_session": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NativeSessionReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "result": {
             "$ref": "#/components/schemas/TaskResult-Input"
@@ -11629,6 +11887,26 @@
             ],
             "title": "Next Provider"
           },
+          "pause_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "ask",
+                  "quota"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Reason"
+          },
+          "paused": {
+            "default": false,
+            "title": "Paused",
+            "type": "boolean"
+          },
           "task_blocked": {
             "default": false,
             "title": "Task Blocked",
@@ -14353,6 +14631,16 @@
             "title": "Attempt",
             "type": "integer"
           },
+          "native_session": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NativeSessionReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "observation": {
             "anyOf": [
               {
@@ -16331,6 +16619,7 @@
               "set_project_repository",
               "raise_task_budget",
               "fix_account",
+              "refill_account",
               "retry_dependency",
               "inspect_stall",
               "reread",
@@ -20326,7 +20615,11 @@
             "default": "quota",
             "enum": [
               "quota",
-              "session_lost"
+              "session_lost",
+              "agent_ended",
+              "released",
+              "review_rejected",
+              "auth_expired"
             ],
             "title": "Cause",
             "type": "string"
@@ -24935,6 +25228,55 @@
             ],
             "title": "Parent Id"
           },
+          "pause_account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Account Id"
+          },
+          "pause_decision_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Decision Id"
+          },
+          "pause_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "ask",
+                  "quota"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Reason"
+          },
+          "paused_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paused At"
+          },
           "priority": {
             "title": "Priority",
             "type": "integer"
@@ -26496,6 +26838,55 @@
             ],
             "title": "Parent Id"
           },
+          "pause_account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Account Id"
+          },
+          "pause_decision_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Decision Id"
+          },
+          "pause_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "ask",
+                  "quota"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Reason"
+          },
+          "paused_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paused At"
+          },
           "priority": {
             "title": "Priority",
             "type": "integer"
@@ -27943,6 +28334,55 @@
             ],
             "title": "Parent Id"
           },
+          "pause_account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Account Id"
+          },
+          "pause_decision_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Decision Id"
+          },
+          "pause_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "ask",
+                  "quota"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Reason"
+          },
+          "paused_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paused At"
+          },
           "pr_gate": {
             "anyOf": [
               {
@@ -28697,6 +29137,21 @@
               }
             ],
             "title": "Parent Id"
+          },
+          "pause_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "ask",
+                  "quota"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Reason"
           },
           "priority": {
             "title": "Priority",
@@ -41413,7 +41868,7 @@
     },
     "/api/tasks/{task_id}/ask": {
       "post": {
-        "description": "Ask a question about the task you hold. The task is blocked until it is\nanswered; the answer is added to the task spec under \"Clarifications\" and\nthe task returns to ready.",
+        "description": "Ask a question about the task you hold. Steer-capable assignees pause in\nplace (`paused: true`); others block until answered. The answer is added to\nthe task spec under \"Clarifications\".",
         "operationId": "ask_api_tasks__task_id__ask_post",
         "parameters": [
           {
@@ -41441,7 +41896,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Decision"
+                  "$ref": "#/components/schemas/AskResult"
                 }
               }
             },
@@ -42432,7 +42887,7 @@
     },
     "/api/tasks/{task_id}/execution": {
       "post": {
-        "description": "Acknowledge the exact selection, or advance after stopping the complete runtime.",
+        "description": "Acknowledge the exact selection, or advance after stopping the complete runtime.\n\nReturns 200 with `paused: true` when a quota hold keeps the claim in place\n(session continuity 3.2); otherwise 204.",
         "operationId": "report_execution_api_tasks__task_id__execution_post",
         "parameters": [
           {
@@ -42456,7 +42911,12 @@
           "required": true
         },
         "responses": {
-          "204": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
             "description": "Successful Response"
           },
           "422": {

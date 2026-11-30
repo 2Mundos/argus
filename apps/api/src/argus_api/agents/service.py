@@ -450,7 +450,9 @@ _SELECT = (
     "SELECT a.*, (SELECT count(*) FROM tasks t WHERE t.state = 'claimed'"
     " AND t.assignee_agent_id = a.id) AS claimed_tasks,"
     " (SELECT min(t.quiet_at) FROM tasks t WHERE t.state = 'claimed'"
-    " AND t.assignee_agent_id = a.id AND t.quiet_at IS NOT NULL) AS quiet_since"
+    " AND t.assignee_agent_id = a.id AND t.quiet_at IS NOT NULL) AS quiet_since,"
+    " (SELECT min(t.paused_at) FROM tasks t WHERE t.state = 'claimed'"
+    " AND t.assignee_agent_id = a.id AND t.pause_reason IS NOT NULL) AS paused_since"
     " FROM agents a"
 )
 

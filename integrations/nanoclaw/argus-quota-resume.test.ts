@@ -158,6 +158,18 @@ describe("renderQuotaResume", () => {
     const exited = renderQuotaResume({ id: "t1", attempt: 2 }, "session_lost");
     expect(parseFramedSteer(exited).message).toContain("session ended unexpectedly");
     expect(parseFramedSteer(exited).message).not.toContain("usage limit");
+    expect(
+      parseFramedSteer(renderQuotaResume({ id: "t1", attempt: 2 }, "agent_ended")).message,
+    ).toContain("worker host ended");
+    expect(
+      parseFramedSteer(renderQuotaResume({ id: "t1", attempt: 2 }, "released")).message,
+    ).toContain("released by an operator");
+    expect(
+      parseFramedSteer(renderQuotaResume({ id: "t1", attempt: 2 }, "review_rejected")).message,
+    ).toContain("Review requested changes");
+    expect(
+      parseFramedSteer(renderQuotaResume({ id: "t1", attempt: 2 }, "auth_expired")).message,
+    ).toContain("login expired");
   });
 });
 

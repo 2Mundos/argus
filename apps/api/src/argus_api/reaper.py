@@ -70,8 +70,16 @@ async def reap(
             failed_stages.append(name)
             return []
 
-    # Lease expiry runs first and independently: a live agent's overdue lease
-    # expires too. Then lost agents release whatever leases they still hold.
+    # Safety net for ask/quota pauses first: extend still-valid leases before
+    # expiry stages so a late reaper pass cannot requeue a paused session that
+    # was still within its TTL at the start of this pass (session continuity 3.2).
+    # Already-expired leases are never revived; mark_lost still ends a silent host.
+    await stage(
+        "renew_paused",
+        lambda: _renew_paused_ids(tx),
+    )
+    # Lease expiry runs next: a live agent's overdue lease expires too. Then
+    # lost agents release whatever leases they still hold.
     expired = await stage(
         "expire_leases", lambda: tasks.expire_leases(tx, failed_tasks)
     )
@@ -101,6 +109,12 @@ async def reap(
         failed_quiet,
         quieted,
     )
+
+
+async def _renew_paused_ids(tx: Tx) -> list[str]:
+    from argus_api.tasks import pause as task_pause
+
+    return [r.task_id for r in await task_pause.renew_paused(tx)]
 
 
 async def run(

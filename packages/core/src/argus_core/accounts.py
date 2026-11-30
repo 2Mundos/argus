@@ -745,6 +745,9 @@ class FallbackResult(BaseModel):
     next_provider: str | None = None
     earliest_reset: datetime | None = None
     task_blocked: bool = False
+    # Session continuity: claim stayed held with pause_reason (3.2).
+    paused: bool = False
+    pause_reason: Literal["ask", "quota"] | None = None
 
 
 # The API's own attempt placeholder key (account usage 3.10); never a client's.

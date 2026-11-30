@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-11-29
+updated: 2026-11-30
 ---
 
 # Worker Lifecycle and Task Coordination Spec
@@ -1166,21 +1166,24 @@ database never holds a secret.
   account: the best remaining usable account of any provider, by priority. Accounts
   return to `available` on their own when the reset time passes (reaper).
 - **No accounts left**: the response carries no lease and the earliest reset
-  time; the given task is blocked with reason `awaiting_quota` (`refill_at` on the
-  task is that earliest reset; the legacy value `no_account` is read the same way).
-  A `provider_failure` `FAIL` whose error is a quota notice does the same without
-  consuming an attempt or a failure (see
-  [account selection](account-selection.spec.md) 3.6). Such tasks return to
-  `ready` as soon as any account becomes usable again (recovery, a new account,
-  re-enabling, or a secrets reload), and whoever claims them leases afresh.
-- **Codex usage limit, reset provenance, runtime switch**: a Codex "You've hit
+  time. A `steer`-capable assignee
+  [pauses in place](session-continuity.spec.md) (`pause_reason = 'quota'`, claim
+  and account lease held); others block with reason `awaiting_quota`
+  (`refill_at` on the task is that earliest reset; the legacy value `no_account`
+  is read the same way). A `provider_failure` `FAIL` whose error is a quota
+  notice follows the same split without consuming an attempt or a failure (see
+  [account selection](account-selection.spec.md) 3.6). Blocked tasks return to
+  `ready` when any account becomes usable again; paused claims wake with an
+  internal resume steer on that exact account's recovery.
+- **Codex usage limit, reset provenance, next account**: a Codex "You've hit
   your usage limit … try again at <date>" is a quota like any other. The
   provider's reset text is kept as words (`reset_text`, `reset_status`) and a
-  zoneless date is never given a zone. A rotation resumes the same task on the
-  same attempt after the old runtime is confirmed stopped; if it cannot be
-  stopped the task is blocked `runtime_switch_failed` with no attempt spent. A
-  claim from an agent whose engine account is exhausted is refused
-  (`lease_account_unusable`). See [account selection](account-selection.spec.md) 3.6.
+  zoneless date is never given a zone. When a next account exists the attempt
+  ends cleanly (no mid-attempt credential swap); pause-in-place applies only
+  when none remains. A claim from an agent whose engine account is exhausted is
+  refused (`lease_account_unusable`). See
+  [account selection](account-selection.spec.md) 3.6 and
+  [session continuity](session-continuity.spec.md).
 - **Usage is recorded, not enforced**: `result.usage.account_id` on completion,
   plus interim `POST /api/accounts/{id}/usage`. Accounts list usage for the last
   24 h and in total.

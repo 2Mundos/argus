@@ -2,6 +2,7 @@ from collections import Counter
 from datetime import datetime
 from typing import Annotated
 
+from argus_core.accounts import NativeSessionReport
 from argus_core.agents import (
     HEARTBEAT_INTERVAL_S,
     Agent,
@@ -21,6 +22,7 @@ from argus_api.db import utcnow
 from argus_api.deps import AdminDep, AgentDep, CallerDep, DbDep, ManagerDep, SettingsDep
 from argus_api.errors import ConflictError
 from argus_api.modeltrace import service as modeltrace
+from argus_api.tasks import quota_resume
 from argus_api.tasks.steers import SteerNotice
 
 router = APIRouter(prefix="/agents", tags=["agents"])
@@ -44,6 +46,9 @@ class LeaseRef(BaseModel):
     activity_at: datetime | None = None
     # What the host saw for this lease (stall visibility 3.7); unknown keys ignored.
     observation: LeaseObservation | None = None
+    # Observed engine session once the attempt's transcript appears (session
+    # continuity 3.4); first write wins on the attempt row.
+    native_session: NativeSessionReport | None = None
 
 
 class HeartbeatRequest(BaseModel):
@@ -182,6 +187,19 @@ async def heartbeat(
             body.steer_acks,
             token_ttl_s=settings.agent_token_ttl_s,
         )
+        renewed_ids = {(r.task_id, r.attempt) for r in hb.renewed}
+        for lease in body.leases:
+            if lease.native_session is None:
+                continue
+            if (lease.task_id, lease.attempt) not in renewed_ids:
+                continue
+            await quota_resume.record_session(
+                tx,
+                agent_id,
+                lease.task_id,
+                lease.attempt,
+                lease.native_session,
+            )
     return HeartbeatResponse(
         state=hb.state,
         renewed=[RenewedLease(**vars(r)) for r in hb.renewed],

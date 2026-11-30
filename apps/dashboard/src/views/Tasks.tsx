@@ -444,6 +444,12 @@ const TaskCard = memo(
           </span>
         ) : null}
         {task.state === "claimed" && <TaskSignal task={task} now={now} />}
+        {task.state === "claimed" && task.pause_reason === "ask" && (
+          <span className="small muted">paused · waiting for an answer</span>
+        )}
+        {task.state === "claimed" && task.pause_reason === "quota" && (
+          <span className="small muted">paused · waiting for quota</span>
+        )}
         {task.block_reason && task.state === "blocked" && (
           <span className="small muted">{task.block_reason}</span>
         )}
@@ -474,6 +480,7 @@ function cardFields(task: TaskSummary) {
     task.assignee_agent_id,
     task.lease_expires_at,
     task.block_reason,
+    task.pause_reason,
     task.models?.used,
     task.progress_message,
     task.progress_percent,

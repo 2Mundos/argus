@@ -16,6 +16,7 @@ from argus_core.execution_chains import (
     Alternative,
     ExecutionChains,
     ExecutionReport,
+    ExecutionReportResult,
     ExecutionSelection,
     PairedAlternative,
     ResolvedSelector,
@@ -672,10 +673,14 @@ async def current(
     return ExecutionSelection.model_validate(value) if value else None
 
 
-async def report(tx: Tx, task_id: str, agent_id: str, body: ExecutionReport) -> None:
+async def report(
+    tx: Tx, task_id: str, agent_id: str, body: ExecutionReport
+) -> ExecutionReportResult:
     from argus_core.tasks import Action
 
+    from argus_api.tasks import pause as task_pause
     from argus_api.tasks import service as tasks
+    from argus_api.tasks import steers
     from argus_api.tasks.transitions import _apply
 
     await tasks.check_lease(tx, task_id, body.attempt, agent_id)
@@ -728,14 +733,9 @@ async def report(tx: Tx, task_id: str, agent_id: str, body: ExecutionReport) -> 
                 "task.execution_route_applied",
                 {"generation": body.generation},
             )
-        return
+        return ExecutionReportResult()
     if body.reason is None:
         raise ValidationFailedError("advance requires a classified reason")
-    # The worker attests it stopped the complete runtime before reporting advance.
-    if not body.stopped:
-        raise ValidationFailedError(
-            "advance requires complete runtime stop acknowledgement"
-        )
     failed = selection.harness if body.failed_role == "harness" else selection.executor
     if failed is None:
         raise ValidationFailedError("single layer has no executor failure")
@@ -743,6 +743,11 @@ async def report(tx: Tx, task_id: str, agent_id: str, body: ExecutionReport) -> 
         # Lost-ownership race: release any still-active lease of this exact tuple
         # only, bump generation so duplicate reports stay fenced, and fail the
         # attempt cleanly so the task is never stranded claimed.
+        if not body.stopped:
+            raise ValidationFailedError(
+                "advance requires complete runtime stop acknowledgement",
+                code="stop_required",
+            )
         for resolved in {
             s.lease_id: s
             for s in (selection.harness, selection.executor)
@@ -765,7 +770,87 @@ async def report(tx: Tx, task_id: str, agent_id: str, body: ExecutionReport) -> 
             f"execution tuple no longer owned before advance ({body.reason})",
             "execution_lease_missing",
         )
-        return
+        return ExecutionReportResult()
+
+    failed_role_key: LeaseRole = "engine" if failed is selection.harness else "executor"
+    harness_pin, executor_pin = pins(selection.alternative)
+    pinned = (
+        harness_pin is not None
+        if failed is selection.harness
+        else executor_pin is not None
+    )
+    failed_accounts: dict[str, dict[str, list[str]]] = (
+        json.loads(state["failed_accounts"]) if state["failed_accounts"] else {}
+    )
+    failure_class = "auth_expired" if body.reason == "auth_expired" else "quota"
+    ready_candidates: list[str] = []
+    busy_candidates: list[str] = []
+    # Simulate excluding this account before any write so a stopped=false probe
+    # that must advance does not leave the account exhausted.
+    if body.reason in {"quota", "auth_expired"} and not pinned:
+        alt_key = str(selection.index)
+        alt_failed = failed_accounts.setdefault(alt_key, {})
+        role_failed = alt_failed.setdefault(failed_role_key, [])
+        if failed.account_id not in role_failed:
+            role_failed.append(failed.account_id)
+        if shared_native(selection.alternative):
+            other_role: LeaseRole = (
+                "executor" if failed_role_key == "engine" else "engine"
+            )
+            other_failed = alt_failed.setdefault(other_role, [])
+            if failed.account_id not in other_failed:
+                other_failed.append(failed.account_id)
+        ready_candidates, busy_candidates = await _failover_candidates(
+            tx.conn,
+            tx.now,
+            selection.alternative,
+            failed_role_key,
+            alt_failed,
+        )
+    has_account_failover = bool(ready_candidates or busy_candidates)
+    has_next_alternative = selection.index + 1 < len(selection.candidates)
+
+    # Session continuity 3.2: last alternative, no replacement account, quota, and
+    # a steer-capable assignee → pause in place without stopping the runtime.
+    if body.reason == "quota" and not has_account_failover and not has_next_alternative:
+        async with tx.conn.execute(
+            "SELECT a.runtime FROM tasks t JOIN agents a ON a.id = t.assignee_agent_id"
+            " WHERE t.id = ?",
+            (task_id,),
+        ) as cur:
+            agent = await cur.fetchone()
+        if agent is not None and steers.accepts(agent["runtime"]):
+            from argus_api.accounts import service as accounts
+
+            await accounts._mark_exhausted(
+                tx,
+                agent_id,
+                failed.account_id,
+                body.until,
+                "execution_route_quota",
+                timedelta(minutes=5),
+            )
+            await tx.conn.execute(
+                "UPDATE task_execution_routes SET failed_accounts=? WHERE task_id=?",
+                (json.dumps(failed_accounts), task_id),
+            )
+            await task_pause.set_pause(
+                tx,
+                agent_id,
+                task_id,
+                body.attempt,
+                "quota",
+                account_id=failed.account_id,
+            )
+            return ExecutionReportResult(paused=True, pause_reason="quota")
+
+    # Ending the attempt: the worker must attest it stopped the complete runtime.
+    if not body.stopped:
+        raise ValidationFailedError(
+            "advance requires complete runtime stop acknowledgement",
+            code="stop_required",
+        )
+
     reset_at = None
     if body.reason == "quota":
         from argus_api.accounts import service as accounts
@@ -802,101 +887,70 @@ async def report(tx: Tx, task_id: str, agent_id: str, body: ExecutionReport) -> 
             raise ConflictError(
                 "execution lease no longer owned", code="execution_lease_missing"
             )
-    failed_role_key: LeaseRole = "engine" if failed is selection.harness else "executor"
-    harness_pin, executor_pin = pins(selection.alternative)
-    pinned = (
-        harness_pin is not None
-        if failed is selection.harness
-        else executor_pin is not None
-    )
-    failed_accounts: dict[str, dict[str, list[str]]] = (
-        json.loads(state["failed_accounts"]) if state["failed_accounts"] else {}
-    )
-    failure_class = "auth_expired" if body.reason == "auth_expired" else "quota"
-    if body.reason in {"quota", "auth_expired"} and not pinned:
-        alt_key = str(selection.index)
-        alt_failed = failed_accounts.setdefault(alt_key, {})
-        role_failed = alt_failed.setdefault(failed_role_key, [])
-        if failed.account_id not in role_failed:
-            role_failed.append(failed.account_id)
-        if shared_native(selection.alternative):
-            other_role: LeaseRole = (
-                "executor" if failed_role_key == "engine" else "engine"
-            )
-            other_failed = alt_failed.setdefault(other_role, [])
-            if failed.account_id not in other_failed:
-                other_failed.append(failed.account_id)
-        ready_candidates, busy_candidates = await _failover_candidates(
-            tx.conn,
-            tx.now,
-            selection.alternative,
-            failed_role_key,
-            alt_failed,
+    if has_account_failover:
+        cursor = selection.index
+        await tx.conn.execute(
+            "UPDATE task_execution_routes SET cursor=?, generation=generation+1, applied=0, failed_accounts=? WHERE task_id=?",
+            (cursor, json.dumps(failed_accounts), task_id),
         )
-        if ready_candidates or busy_candidates:
-            cursor = selection.index
-            await tx.conn.execute(
-                "UPDATE task_execution_routes SET cursor=?, generation=generation+1, applied=0, failed_accounts=? WHERE task_id=?",
-                (cursor, json.dumps(failed_accounts), task_id),
-            )
-            await tasks.pause_for_quota(
+        await tasks.pause_for_quota(
+            tx,
+            agent_id,
+            task_id,
+            body.attempt,
+            body.reason,
+            wait=False,
+            reason=failure_class
+            if body.reason == "auth_expired"
+            else "quota_exhausted",
+        )
+        if ready_candidates:
+            await record(
                 tx,
-                agent_id,
+                f"agent:{agent_id}",
+                "task",
                 task_id,
-                body.attempt,
-                body.reason,
-                wait=False,
-                reason=failure_class
-                if body.reason == "auth_expired"
-                else "quota_exhausted",
+                "task.execution_route_account_failover",
+                {
+                    "generation": body.generation,
+                    "alternative_id": selection.alternative.id,
+                    "cursor": cursor,
+                    "role": failed_role_key,
+                    "model": failed.model,
+                    "old_account_id": failed.account_id,
+                    "new_account_id": ready_candidates[0],
+                    "reason": body.reason,
+                    "failure_class": failure_class,
+                    "until": ts(reset_at) if reset_at else None,
+                    "until_kind": (
+                        "stated"
+                        if body.until is not None and body.until > tx.now
+                        else "cooldown"
+                    )
+                    if body.reason == "quota" and reset_at is not None
+                    else None,
+                },
             )
-            if ready_candidates:
-                await record(
-                    tx,
-                    f"agent:{agent_id}",
-                    "task",
-                    task_id,
-                    "task.execution_route_account_failover",
-                    {
-                        "generation": body.generation,
-                        "alternative_id": selection.alternative.id,
-                        "cursor": cursor,
-                        "role": failed_role_key,
-                        "model": failed.model,
-                        "old_account_id": failed.account_id,
-                        "new_account_id": ready_candidates[0],
-                        "reason": body.reason,
-                        "failure_class": failure_class,
-                        "until": ts(reset_at) if reset_at else None,
-                        "until_kind": (
-                            "stated"
-                            if body.until is not None and body.until > tx.now
-                            else "cooldown"
-                        )
-                        if body.reason == "quota" and reset_at is not None
-                        else None,
-                    },
-                )
-            else:
-                await record(
-                    tx,
-                    f"agent:{agent_id}",
-                    "task",
-                    task_id,
-                    "task.execution_route_busy_wait",
-                    {
-                        "generation": body.generation,
-                        "alternative_id": selection.alternative.id,
-                        "cursor": cursor,
-                        "role": failed_role_key,
-                        "model": failed.model,
-                        "old_account_id": failed.account_id,
-                        "busy_account_ids": busy_candidates,
-                        "reason": body.reason,
-                        "failure_class": failure_class,
-                    },
-                )
-            return
+        else:
+            await record(
+                tx,
+                f"agent:{agent_id}",
+                "task",
+                task_id,
+                "task.execution_route_busy_wait",
+                {
+                    "generation": body.generation,
+                    "alternative_id": selection.alternative.id,
+                    "cursor": cursor,
+                    "role": failed_role_key,
+                    "model": failed.model,
+                    "old_account_id": failed.account_id,
+                    "busy_account_ids": busy_candidates,
+                    "reason": body.reason,
+                    "failure_class": failure_class,
+                },
+            )
+        return ExecutionReportResult()
     cursor = selection.index + 1
     await tx.conn.execute(
         "UPDATE task_execution_routes SET cursor=?, generation=generation+1, applied=0, failed_accounts=? WHERE task_id=?",
@@ -948,6 +1002,7 @@ async def report(tx: Tx, task_id: str, agent_id: str, body: ExecutionReport) -> 
             "failure_class": body.reason,
         },
     )
+    return ExecutionReportResult()
 
 
 async def executor_delivery(

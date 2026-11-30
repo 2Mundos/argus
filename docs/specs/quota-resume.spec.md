@@ -1,23 +1,25 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-11-06
+updated: 2026-11-30
 ---
 
 # Session resume: resume the same native conversation after an interruption
 
 # 1. Purpose and Scope
 
-[Account selection](account-selection.spec.md) pauses a task on a provider quota
-notice without spending an attempt: it goes back to `ready`, or parks as
-`awaiting_quota`. A confirmed session exit (`session_lost`) ends the attempt the
-same way, with a new attempt on the same task. Either way the next claim starts a
-new agent session and the [task checkpoint](task-checkpoint.spec.md) restores
-files, but the model starts over. This spec keeps the native conversation across
-both interruptions: the ended attempt records the Claude Code session id, and the
-next claim on the same node and engine hands the agent one framed operator message
+[Account selection](account-selection.spec.md) handles a provider quota notice
+without spending an attempt. A `steer`-capable worker often
+[pauses in place](session-continuity.spec.md) (same attempt, same session); when
+the attempt *does* end (next account, non-`steer`, `session_lost`, release, …)
+the next claim starts a new agent session and the
+[task checkpoint](task-checkpoint.spec.md) restores files, but the model would
+start over. This spec keeps the native conversation across those *ended*
+attempts: the ended attempt records the Claude Code session id, and the next
+claim on the same node and engine hands the agent one framed operator message
 instead of a cold start. When that is not possible the claim behaves exactly as
-before.
+before. Pause-in-place needs no native-session handoff because the container
+stays up.
 
 The scope is `task_attempts.native_session` (migration `0066`),
 `argus_api/tasks/quota_resume.py`, the `native_session` field of the `/fail` and
@@ -31,12 +33,13 @@ The scope is `task_attempts.native_session` (migration `0066`),
   session is gone, and no cross-node or cross-engine resume. Those stay in P4 of
   [worker efficiency](../drafts/2026-10-24.worker-efficiency.draft.md).
 - No Codex, Cursor, Copilot, custom or local resume (3.6).
-- No resume on a mid-attempt account switch: the conversation is replayed from the
-  task text (4.2).
-- No claim that the credential swap works inside a live session (4.2).
+- No mid-attempt account switch or credential swap inside a live session
+  ([session continuity](session-continuity.spec.md) 3.5); a next account ends
+  the attempt instead.
 - No change to the attempt counter, failure counts, the quota patterns or
-  `awaiting_quota`.
-- No dashboard change, no MCP tool: the data is channel-to-API plumbing (6).
+  `awaiting_quota` / pause-in-place accounting beyond recording `native_session`
+  when an attempt ends.
+- No MCP tool: the data is channel-to-API plumbing (6).
 
 # 3. Decisions Made
 

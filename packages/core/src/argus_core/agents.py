@@ -70,6 +70,8 @@ class Agent(BaseModel):
     runtime: AgentRuntime | None = None  # last reported on heartbeat
     # Earliest quiet_at among claimed tasks; null when none are quiet.
     quiet_since: datetime | None = None
+    # Earliest paused_at among claimed tasks with pause_reason (session continuity 3.2).
+    paused_since: datetime | None = None
 
 
 class BootstrapTokenCreate(BaseModel):

@@ -776,13 +776,14 @@ async def ask_question(
     resource: str | None = None,
 ) -> dict:
     """Ask for a real choice of scope, cost or permission that you cannot make yourself.
-    Your task is paused (its lease is released) until someone answers; the answer is
-    recorded as an effective decision and in the spec's "Clarifications" history, and
-    the task becomes claimable again. Never ask whether to run a gate, accept a partial
-    result or verify merged work: resolve facts within your authorization.
-    A missing tool, credential or service is `category="assistance"` with the `resource`
-    name: it goes to the orchestrator (never a human) and is not a decision about the
-    goal. 409 already_answered: the question has an effective answer (in the message)."""
+    Your attempt stays claimed and the session stays open until someone answers; the
+    answer is injected as a steer, recorded as an effective decision and in the
+    spec's "Clarifications" history. Never ask whether to run a gate, accept a
+    partial result or verify merged work: resolve facts within your authorization.
+    A missing tool, credential or service is `category="assistance"` with the
+    `resource` name: it goes to the orchestrator (never a human) and is not a
+    decision about the goal. 409 already_answered: the question has an effective
+    answer (in the message). 409 already_paused: the claim is already paused."""
     return await _call(
         ctx,
         "POST",

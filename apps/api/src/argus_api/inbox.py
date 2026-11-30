@@ -128,6 +128,12 @@ _ROWS = (
     " FROM tasks t"
     " WHERE t.state = 'claimed' AND t.quiet_at IS NOT NULL"
     " UNION ALL"
+    # Quota pause in place (session continuity 3.2): waiting since paused_at.
+    " SELECT 'task', t.id, t.title, t.project, t.state, t.kind, t.attempt,"
+    " t.updated_at, NULL, NULL, NULL, t.paused_at, t.id, NULL"
+    " FROM tasks t"
+    " WHERE t.state = 'claimed' AND t.pause_reason = 'quota'"
+    " UNION ALL"
     " SELECT d.subject_type, d.subject_id,"
     " coalesce(kp.title, ro.title, ac.name, d.subject_id), coalesce(kp.project, ro.project),"
     " NULL, NULL, NULL, NULL, d.id, d.kind, d.audience, d.created_at, d.id, NULL"

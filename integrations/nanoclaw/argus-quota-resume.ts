@@ -11,8 +11,15 @@ export interface QuotaResumeOffer {
   engine: string;
   node: string;
   from_attempt: number;
-  /** Older APIs omit it; every session they recorded came from a quota pause. */
-  cause?: "quota" | "session_lost";
+  /** Older APIs omit it; every session they recorded came from a quota pause.
+   * Widened by session-continuity.spec.md 3.4. */
+  cause?:
+    | "quota"
+    | "session_lost"
+    | "agent_ended"
+    | "released"
+    | "review_rejected"
+    | "auth_expired";
 }
 
 /** Only Claude Code sessions are resumed; the Argus provider name is the engine. */
