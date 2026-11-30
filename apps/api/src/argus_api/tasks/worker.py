@@ -221,9 +221,9 @@ async def complete(
 
 async def _handoff_after_complete(tx: Tx, task_id: str) -> None:
     """Record the worker run end and enqueue durable delivery work (idempotent)."""
-    from argus_api.tasks import delivery_handoff
+    from argus_api.tasks import delivery_dispatch
 
-    await delivery_handoff.on_claim_ended(tx, await _row(tx.conn, task_id), "complete")
+    await delivery_dispatch.on_claim_ended(tx, await _row(tx.conn, task_id), "complete")
 
 
 PROGRESS_MIN_INTERVAL_S = 10

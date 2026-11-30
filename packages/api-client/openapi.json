@@ -23667,6 +23667,48 @@
         "title": "RoutingOptions",
         "type": "object"
       },
+      "RunEnded": {
+        "description": "`refusal` names the one reason the run did not enter review; the task then\nstays claimed (task delivery process spec 3.8).",
+        "properties": {
+          "handed_off": {
+            "title": "Handed Off",
+            "type": "boolean"
+          },
+          "refusal": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refusal"
+          },
+          "task": {
+            "$ref": "#/components/schemas/Task"
+          }
+        },
+        "required": [
+          "handed_off",
+          "task"
+        ],
+        "title": "RunEnded",
+        "type": "object"
+      },
+      "RunEndedRequest": {
+        "properties": {
+          "attempt": {
+            "title": "Attempt",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "attempt"
+        ],
+        "title": "RunEndedRequest",
+        "type": "object"
+      },
       "RuntimeImage": {
         "description": "An image the operator configured for a NanoClaw template, with what was\nmeasured about it on the node. `present` is None when it cannot be checked.",
         "properties": {
@@ -44783,6 +44825,64 @@
           }
         ],
         "summary": "Get Route",
+        "tags": [
+          "tasks"
+        ]
+      }
+    },
+    "/api/tasks/{task_id}/run-ended": {
+      "post": {
+        "description": "The worker surface reports that the run of `attempt` ended without COMPLETE.\nWith the task's own PR and head confirmed by a fresh forge read, the server hands\nit to the independent reviewer; otherwise it names why not.",
+        "operationId": "run_ended_api_tasks__task_id__run_ended_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunEndedRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunEnded"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Run Ended",
         "tags": [
           "tasks"
         ]

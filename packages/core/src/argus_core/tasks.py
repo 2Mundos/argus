@@ -244,6 +244,8 @@ class Action(StrEnum):
     DEPS_ADDED = "deps_added"  # an unfinished dependency was added to a ready task
     CLAIM = "claim"
     COMPLETE = "complete"
+    # The server handed a run that ended without COMPLETE to review (delivery 3.8).
+    HANDOFF = "handoff"
     FAIL = "fail"
     EXPIRE = "expire"
     BLOCK = "block"
@@ -467,6 +469,8 @@ def transition(state: TaskState, action: Action, ctx: TransitionContext) -> Task
             return S.CLAIMED
         case S.CLAIMED, A.COMPLETE:
             return S.SUCCEEDED if ctx.review is Review.NONE else S.IN_REVIEW
+        case S.CLAIMED, A.HANDOFF:
+            return S.IN_REVIEW
         case S.CLAIMED, A.FAIL | A.EXPIRE:
             return S.READY if ctx.failures + 1 < ctx.max_attempts else S.FAILED
         case S.CLAIMED, A.REQUEUE | A.RELEASE:

@@ -1,229 +1,178 @@
-"""Delivery handoff identity and planning (task delivery process)."""
+"""Run-end review handoff planner (task delivery process spec 3.8)."""
 
-from datetime import UTC, datetime
+from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
+import pytest
 from argus_core.continuation import (
     ArtifactKind,
-    ArtifactState,
     ContinuationArtifact,
-    ContinuationPhase,
     ContinuationProvenance,
     EffectiveContinuation,
 )
-from argus_core.delivery import CheckState, PrState
 from argus_core.delivery_handoff import (
-    DispatchAction,
+    HandoffRefusal,
     PrIdentity,
-    dispatch_dedupe_key,
-    plan_after_approval,
-    plan_after_run_ended,
+    plan_handoff,
     validated_pr_identity,
 )
 from argus_core.delivery_process import (
-    CheckEvidence,
+    ActionKind,
     DeliveryProcess,
-    PolicyField,
-    PrEvidence,
-    ProcessEvidence,
-    ReviewEvidence,
-    build_process,
+    ProcessNextAction,
+    ProcessStep,
+    StepKind,
+    StepStatus,
 )
-from argus_core.tasks import TaskState
 
+PR = "https://github.com/acme/demo/pull/450"
 HEAD = "a" * 40
-OTHER = "b" * 40
-PR = "https://github.com/acme/widget/pull/9"
-NOW = datetime(2026, 11, 30, tzinfo=UTC)
+T0 = datetime(2026, 11, 1, tzinfo=UTC)
 
 
-def _cont(head: str = HEAD) -> EffectiveContinuation:
-    return EffectiveContinuation(
-        revision=1,
-        phase=ContinuationPhase.RESUME,
-        phase_source="derived",
-        objective=None,
-        artifacts=[
-            ContinuationArtifact(
-                kind=ArtifactKind.PR,
-                ref=PR,
-                url=PR,
-                head_sha=head,
-                state=ArtifactState.OPEN,
-                observed_at=NOW,
-                provenance=ContinuationProvenance.WORKER,
+def _art(kind: ArtifactKind, ref: str, at: int, **kw: str) -> ContinuationArtifact:
+    return ContinuationArtifact(
+        kind=kind,
+        ref=ref,
+        provenance=ContinuationProvenance.WORKER,
+        observed_at=T0 + timedelta(minutes=at),
+        **kw,  # type: ignore[arg-type] - url / head_sha only
+    )
+
+
+def _cont(*arts: ContinuationArtifact) -> EffectiveContinuation:
+    return EffectiveContinuation.model_construct(artifacts=list(arts))
+
+
+REPORTED = _cont(
+    _art(ArtifactKind.COMMIT, "b" * 40, 0, head_sha="b" * 40),
+    _art(ArtifactKind.COMMIT, HEAD, 1, head_sha=HEAD),
+    _art(ArtifactKind.PR, "450", 2, url=PR),
+)
+
+
+@pytest.mark.parametrize(
+    ("continuation", "forge_pr", "forge_head", "expected"),
+    [
+        (REPORTED, PR, HEAD, PrIdentity(pr=PR, head_sha=HEAD)),
+        (REPORTED, PR + "/", HEAD.upper(), PrIdentity(pr=PR + "/", head_sha=HEAD)),
+        (None, PR, HEAD, HandoffRefusal.NO_PR_IDENTITY),
+        (
+            _cont(_art(ArtifactKind.PR, "450", 0, url=PR)),
+            PR,
+            HEAD,
+            HandoffRefusal.NO_PR_IDENTITY,
+        ),
+        (
+            _cont(_art(ArtifactKind.COMMIT, HEAD, 0, head_sha=HEAD)),
+            PR,
+            HEAD,
+            HandoffRefusal.NO_PR_IDENTITY,
+        ),
+        (
+            _cont(
+                _art(ArtifactKind.COMMIT, "abc1234", 0, head_sha="abc1234"),
+                _art(ArtifactKind.PR, "450", 1, url=PR),
+            ),
+            PR,
+            HEAD,
+            HandoffRefusal.NO_PR_IDENTITY,
+        ),
+        (
+            REPORTED,
+            "https://github.com/other/demo/pull/450",
+            HEAD,
+            HandoffRefusal.WRONG_PR,
+        ),
+        (REPORTED, PR, "b" * 40, HandoffRefusal.HEAD_MOVED),
+        (REPORTED, PR, None, HandoffRefusal.HEAD_MOVED),
+    ],
+)
+def test_identity_needs_structured_pr_and_head_equal_to_the_forge(
+    continuation: EffectiveContinuation | None,
+    forge_pr: str,
+    forge_head: str | None,
+    expected: PrIdentity | HandoffRefusal,
+) -> None:
+    got = validated_pr_identity(continuation, forge_pr=forge_pr, forge_head=forge_head)
+    assert got == expected
+
+
+def _process(
+    action: ActionKind,
+    review: StepStatus | None = StepStatus.PENDING,
+    *,
+    required: bool = True,
+) -> DeliveryProcess:
+    steps = (
+        []
+        if review is None
+        else [
+            ProcessStep(
+                kind=StepKind.CODE_REVIEW, required=required, status=review, reason="x"
             )
-        ],
-        wip=None,
-        interruption=None,
-        checklist=[],
-        checklist_state="unstructured",
-        pending=[],
-        decisions=[],
-        environment=[],
-        reconciliation=[],
-        gaps=[],
+        ]
+    )
+    return DeliveryProcess.model_construct(
+        steps=steps,
+        next_action=ProcessNextAction.model_construct(action=action),
     )
 
 
-def _process(**kw) -> DeliveryProcess:
-    ev = ProcessEvidence(
-        head_sha=HEAD,
-        pr=PrEvidence(
-            ref=PR, url=PR, state=PrState.OPEN, head_sha=HEAD, source="forge"
+IDENTITY = PrIdentity(pr=PR, head_sha=HEAD)
+
+
+@pytest.mark.parametrize(
+    ("process", "identity", "pr_open", "expected"),
+    [
+        (_process(ActionKind.SEND_COMPLETE), IDENTITY, True, IDENTITY),
+        (_process(ActionKind.WAIT_CI), IDENTITY, True, IDENTITY),
+        (
+            _process(ActionKind.SEND_COMPLETE),
+            HandoffRefusal.HEAD_MOVED,
+            True,
+            HandoffRefusal.HEAD_MOVED,
         ),
-        checks=CheckEvidence(head_sha=HEAD, combined=CheckState.SUCCESS),
-        independent_review=None,
-    )
-    return build_process(
-        task_id="t1",
-        state=kw.get("state", TaskState.IN_REVIEW),
-        layers={
-            PolicyField.DELIVERABLE: {"default": "pr_merged"},
-            PolicyField.INDEPENDENT_REVIEW: {"default": {"mode": "different_model"}},
-            PolicyField.REVIEW_POLICY: {"default": {"mode": "off"}},
-            PolicyField.FORGE_REVIEW: {"default": False},
-            PolicyField.CI: {"default": True},
-            PolicyField.ACCEPTANCE: {"default": True},
-            PolicyField.AUTO_MERGE: {"default": False},
-            PolicyField.MERGE: {"default": False},
-            PolicyField.BEFORE_PR: {"default": False},
-        },
-        evidence=ev,
-        refreshed_at=NOW,
-    )
-
-
-def test_validated_pr_identity_requires_full_sha() -> None:
-    assert validated_pr_identity(_cont("abc1234")) is None
-    got = validated_pr_identity(_cont())
-    assert got is not None and got.head_sha == HEAD
-
-
-def test_forge_readback_refuses_head_mismatch() -> None:
-    assert validated_pr_identity(_cont(), forge_head=OTHER, forge_pr=PR) is None
-
-
-def test_dispatch_dedupe_key_stable() -> None:
-    a = dispatch_dedupe_key(
-        task_id="t1",
-        attempt=2,
-        process_revision="rev",
-        action=DispatchAction.REVIEW_HANDOFF,
-        pr=PR,
-        head_sha=HEAD,
-    )
-    b = dispatch_dedupe_key(
-        task_id="t1",
-        attempt=2,
-        process_revision="rev",
-        action=DispatchAction.REVIEW_HANDOFF,
-        pr=PR,
-        head_sha=HEAD,
-    )
-    assert a == b
-    c = dispatch_dedupe_key(
-        task_id="t1",
-        attempt=3,
-        process_revision="rev",
-        action=DispatchAction.REVIEW_HANDOFF,
-        pr=PR,
-        head_sha=HEAD,
-    )
-    assert c != a
-
-
-def test_plan_review_handoff_after_complete() -> None:
-    proc = _process(state=TaskState.IN_REVIEW)
-    plan = plan_after_run_ended(
-        process=proc,
-        end_action="complete",
-        identity=validated_pr_identity(_cont()),
-        independent_review_on=True,
-    )
-    assert plan is not None
-    assert plan.action is DispatchAction.REVIEW_HANDOFF
-
-
-def test_plan_skips_non_complete_end() -> None:
-    proc = _process(state=TaskState.IN_REVIEW)
-    assert (
-        plan_after_run_ended(
-            process=proc,
-            end_action="expire",
-            identity=validated_pr_identity(_cont()),
-            independent_review_on=True,
-        )
-        is None
-    )
-
-
-def test_plan_merge_dispatch_when_independent_off() -> None:
-    ev = ProcessEvidence(
-        head_sha=HEAD,
-        pr=PrEvidence(
-            ref=PR, url=PR, state=PrState.OPEN, head_sha=HEAD, source="forge"
+        (
+            _process(ActionKind.SEND_COMPLETE),
+            IDENTITY,
+            False,
+            HandoffRefusal.PR_NOT_OPEN,
         ),
-        checks=CheckEvidence(head_sha=HEAD, combined=CheckState.SUCCESS),
-        independent_review=None,
-    )
-    proc = build_process(
-        task_id="t1",
-        state=TaskState.IN_REVIEW,
-        layers={
-            PolicyField.DELIVERABLE: {"default": "pr_merged"},
-            PolicyField.INDEPENDENT_REVIEW: {"default": {"mode": "off"}},
-            PolicyField.REVIEW_POLICY: {"default": {"mode": "off"}},
-            PolicyField.FORGE_REVIEW: {"default": False},
-            PolicyField.CI: {"default": True},
-            PolicyField.ACCEPTANCE: {"default": False},
-            PolicyField.AUTO_MERGE: {"default": True},
-            PolicyField.MERGE: {"default": True},
-            PolicyField.BEFORE_PR: {"default": False},
-        },
-        evidence=ev,
-        refreshed_at=NOW,
-    )
-    plan = plan_after_run_ended(
-        process=proc,
-        end_action="complete",
-        identity=validated_pr_identity(_cont()),
-        independent_review_on=False,
-    )
-    assert plan is not None
-    assert plan.action is DispatchAction.MERGE_DISPATCH
-
-
-def test_plan_after_approval_merge() -> None:
-    ev = ProcessEvidence(
-        head_sha=HEAD,
-        pr=PrEvidence(
-            ref=PR, url=PR, state=PrState.OPEN, head_sha=HEAD, source="forge"
+        (
+            _process(ActionKind.SEND_COMPLETE, None),
+            IDENTITY,
+            True,
+            HandoffRefusal.REVIEW_NOT_PENDING,
         ),
-        checks=CheckEvidence(head_sha=HEAD, combined=CheckState.SUCCESS),
-        independent_review=ReviewEvidence(verdict="approve", head_sha=HEAD),
-    )
-    proc = build_process(
-        task_id="t1",
-        state=TaskState.IN_REVIEW,
-        layers={
-            PolicyField.DELIVERABLE: {"default": "pr_merged"},
-            PolicyField.INDEPENDENT_REVIEW: {"default": {"mode": "different_model"}},
-            PolicyField.REVIEW_POLICY: {"default": {"mode": "off"}},
-            PolicyField.FORGE_REVIEW: {"default": False},
-            PolicyField.CI: {"default": True},
-            PolicyField.ACCEPTANCE: {"default": False},
-            PolicyField.AUTO_MERGE: {"default": True},
-            PolicyField.MERGE: {"default": True},
-            PolicyField.BEFORE_PR: {"default": False},
-        },
-        evidence=ev,
-        refreshed_at=NOW,
-    )
-    identity = PrIdentity(ref=PR, url=PR, head_sha=HEAD)
-    plan = plan_after_approval(
-        process=proc,
-        identity=identity,
-        independent_review_on=True,
-    )
-    assert plan is not None
-    assert plan.action is DispatchAction.MERGE_DISPATCH
+        (
+            _process(ActionKind.SEND_COMPLETE, StepStatus.DONE),
+            IDENTITY,
+            True,
+            HandoffRefusal.REVIEW_NOT_PENDING,
+        ),
+        (
+            _process(ActionKind.SEND_COMPLETE, required=False),
+            IDENTITY,
+            True,
+            HandoffRefusal.REVIEW_NOT_PENDING,
+        ),
+        (_process(ActionKind.FIX_CI), IDENTITY, True, HandoffRefusal.CHECKS_FAILED),
+        (
+            _process(ActionKind.PUSH_BRANCH),
+            IDENTITY,
+            True,
+            HandoffRefusal.NOT_HANDOFF_STEP,
+        ),
+        (_process(ActionKind.MERGE), IDENTITY, True, HandoffRefusal.NOT_HANDOFF_STEP),
+    ],
+)
+def test_plan_names_exactly_one_reason_or_the_identity_to_review(
+    process: DeliveryProcess,
+    identity: PrIdentity | HandoffRefusal,
+    pr_open: bool,
+    expected: PrIdentity | HandoffRefusal,
+) -> None:
+    got = plan_handoff(process=process, identity=identity, pr_open=pr_open)
+    assert got == expected

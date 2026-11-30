@@ -74,6 +74,7 @@ from argus_api.tasks import (
     command_blocked,
     deliverable,
     delivery,
+    delivery_handoff,
     execution_routes,
     finalization,
     independent_review,
@@ -140,6 +141,19 @@ class CompleteRequest(BaseModel):
     result: TaskResult
     # Session continuity 3.4: first write wins on the attempt row.
     native_session: NativeSessionReport | None = None
+
+
+class RunEndedRequest(BaseModel):
+    attempt: int
+
+
+class RunEnded(BaseModel):
+    """`refusal` names the one reason the run did not enter review; the task then
+    stays claimed (task delivery process spec 3.8)."""
+
+    handed_off: bool
+    refusal: str | None = None
+    task: Task
 
 
 class ProgressRequest(BaseModel):
@@ -726,6 +740,32 @@ async def complete_task(
     return done
 
 
+@router.post("/{task_id}/run-ended")
+async def run_ended(
+    task_id: str,
+    body: RunEndedRequest,
+    request: Request,
+    db: DbDep,
+    agent_id: AgentDep,
+    settings: SettingsDep,
+) -> RunEnded:
+    """The worker surface reports that the run of `attempt` ended without COMPLETE.
+    With the task's own PR and head confirmed by a fresh forge read, the server hands
+    it to the independent reviewer; otherwise it names why not."""
+    forge = await delivery_handoff.forge_read(db, request.app.state.pr_checker, task_id)
+    async with db.write() as tx:
+        refusal = await delivery_handoff.run_ended(
+            tx,
+            agent_id,
+            task_id,
+            body.attempt,
+            forge,
+            model_policy_path=settings.model_policy_path,
+        )
+        task = await service.get_task(tx.conn, task_id)
+    return RunEnded(handed_off=refusal is None, refusal=refusal, task=task)
+
+
 @router.post("/{task_id}/progress")
 async def report_progress(
     task_id: str,
@@ -1141,9 +1181,9 @@ async def reconcile_delivery_handoff(
 ) -> dict[str, Any]:
     """Refresh the delivery projection, read the forge, and execute pending server
     dispatches (review handoff or authorized merge requeue). Idempotent."""
-    from argus_api.tasks import delivery_handoff
+    from argus_api.tasks import delivery_dispatch
 
-    outcomes = await delivery_handoff.reconcile_task(
+    outcomes = await delivery_dispatch.reconcile_task(
         db, request.app.state.pr_checker, task_id
     )
     return {"outcomes": outcomes}
