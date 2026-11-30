@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-29
-updated: 2026-11-29
+updated: 2026-11-30
 ---
 
 # Task checkpoint: keep a task's unpublished work across attempts and workers
@@ -56,7 +56,8 @@ directory must be real directories owned by the worker user with no group or
 other access; a symlink or a wider mode is `env_checkpoint_invalid`.
 
 `<store>/<task id>/<checkpoint id>/` holds `manifest.json`, `work.bundle` (a git
-bundle of all refs, when HEAD exists), `staged.patch` and `unstaged.patch`
+bundle of the task's own refs, when HEAD exists: `refs/heads/<task branch>` and `refs/stash` when
+it exists; never other branches or remote-tracking refs of the clone), `staged.patch` and `unstaged.patch`
 (binary, byte-exact, with full-length object ids, 3.2), and one copy per untracked file. A checkpoint is complete
 only once its manifest exists: it is written in a temporary directory and renamed.
 A directory without a manifest is ignored by restore and is never trusted.
@@ -144,8 +145,10 @@ provably holds everything it carries:
 
 - it passes the restore verification (3.2) for this task, repository and node;
   an invalid or foreign-node checkpoint is retained;
-- every ref in its bundle, including `refs/stash` and other branches, is the
-  published commit or its ancestor;
+- its own refs in the bundle, `refs/heads/<task branch>` (which must equal the manifest
+  head) and `refs/stash` when present, are the published commit or its ancestor. Other refs
+  an older bundle carries (remote-tracking branches of other tasks, other local branches)
+  are not its work and are not judged; a checkpoint is never resolvable by them alone;
 - the checkpoint, rebuilt in a temporary directory inside the store, has for each
   staged, unstaged and untracked path the published tree's entry (mode and blob
   id, or absence for a deletion; binary files and symlinks included) in its
@@ -208,9 +211,24 @@ supersession; no new network code). Under the task's lease it requires, all of:
 - the proof is for this task, repository, branch and node, and its commit is in the task
   workspace's history;
 - that commit holds all of the checkpoint's work, by the supersession check: every bundled
-  ref is an ancestor of it (the manifest head resolves in the published history, such as
+  own ref (3.4 bundle scope) is an ancestor of it (the manifest head resolves in the published history, such as
   a merged PR's commit) and every staged, unstaged and untracked path is byte-equal, in
   index and tree, to the published entry.
+
+Proof scope: only the checkpoint's own work is judged (its task branch and stash refs, and
+its changed paths). Before this scope, a bundle held every ref of the clone, so a workspace
+with other tasks' remote-tracking branches could never resolve (`refs/remotes/origin/argus/
+task-02badd64 is not in the published commit`). Resolution neither widens nor narrows the
+proof for a checkpoint whose own refs or paths are unpublished: it stays `env_checkpoint_conflict`
+naming the ref or path.
+
+Known limit (measured, task e16d485e): the store keeps one workspace per task, and a restore of
+any older attempt returns `already_present` with the newest checkpoint's proof (`manifestAttempt`
+6 for attempts 1 and 2, `equivalentAttempts` empty). The caller's fence compares each saved
+row's attempt with `proof.manifestAttempt`, so an older `saved` row never receives its own
+proof; this module reconciles an older attempt only by byte-equal work (`equivalentAttempts`),
+never by row order. Resolving each stale checkpoint by its own reference (above) is the
+supported way out; changing the fence or attempt state is outside this spec.
 
 Anything unverifiable or unpublished is `env_checkpoint_*` and changes nothing. The actor
 and reason are recorded and are never evidence: without a proof the call fails. On success it
@@ -251,15 +269,15 @@ directories 0700. Credentials are never migrated.
 The list matches exact names, case-sensitively, by file name only. Other places a
 secret can sit are not covered: names such as `*.p12`, `.npmrc`, `.pypirc` or
 `kubeconfig`, a secret inside an innocuous file, and anything committed or
-stashed. The bundle carries every ref (`--all`, including `refs/stash`), so a
+stashed. The bundle carries the task branch and `refs/stash`, so a
 credential the worker committed or stashed is stored in the checkpoint. Its path
 is listed in `sensitive_in_commits` when the name matches. The store is
 therefore as confidential as the workspace itself.
 
 Limit: `ARGUS_CHECKPOINT_MAX_BYTES` (default 256 MiB), at most 5000 untracked
 files; over it the save fails `env_checkpoint_limit` and the workspace is left as
-is. A restore is offline, so the bundle must hold the full history (`--all`), not
-only the unpublished commits, and the limit applies to the whole repository. A
+is. A restore is offline, so the bundle holds the full history of those refs, not
+only the unpublished commits, and the limit applies to it. A
 fixture with 64 MiB of incompressible history saved in about 2 s and restored in
 about 1 s. With 300 MiB the save fails `env_checkpoint_limit`, after the bundle
 was written to a temporary directory and removed. Each git step also has a fixed

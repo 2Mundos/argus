@@ -1582,3 +1582,103 @@ describe("operator resolution of a stale saved checkpoint", () => {
     });
   });
 });
+
+describe("a checkpoint carries and proves only its own refs", () => {
+  /** Other tasks' branches in the clone: a remote-tracking and a local one, with their own commits. */
+  const addForeignBranches = (w: World) => {
+    const tree = git(w.wsA, "rev-parse", "refs/remotes/origin/main^{tree}");
+    for (const [ref, msg] of [
+      ["refs/remotes/origin/argus/task-02badd64", "another task"],
+      ["refs/heads/other-local", "another local branch"],
+    ] as const) {
+      const c = git(w.wsA, "commit-tree", tree, "-m", msg);
+      git(w.wsA, "update-ref", ref, c);
+    }
+  };
+  /** The capture of earlier versions: every ref of the clone. */
+  const bundlesAll: GitRunner = (args, cwd, ceiling) =>
+    defaultGit(
+      args[0] === "bundle" && args[1] === "create" ? [...args.slice(0, 3), "--all"] : args,
+      cwd,
+      ceiling,
+    );
+  const heads = (w: World) =>
+    git(w.wsA, "bundle", "list-heads", path.join(checkpointDir(w), "work.bundle"))
+      .split("\n")
+      .map((l) => l.split(" ")[1])
+      .sort();
+  const resolveWith = (w: World, c: Awaited<ReturnType<typeof ckpt>>, sha: string) => {
+    if (!c.ok || c.empty) throw new Error("expected a checkpoint");
+    return resolveStaleCheckpoint({
+      groupDir: w.groupA,
+      storeRoot: w.store,
+      taskId: w.taskId,
+      attempt: 3,
+      repositoryUrl: REPO,
+      checkpoint: { id: c.id, sha256: c.manifestSha256 },
+      published: proof(w, sha),
+      actor: "admin",
+      reason: "work merged",
+      nodeId: NODE,
+    });
+  };
+
+  it("bundles the task branch (and a stash), never other branches of the clone", async () => {
+    const w = await world();
+    addForeignBranches(w);
+    savedId(await ckpt(w));
+    expect(heads(w)).toEqual([`refs/heads/${BRANCH(w)}`]);
+    git(w.wsA, "stash", "push", "-q", "-m", "wip");
+    savedId(await ckpt(w, { now: () => Date.now() + 60_000 })); // ids sort by second
+    expect(heads(w)).toEqual([`refs/heads/${BRANCH(w)}`, "refs/stash"]);
+    // The bundle still restores everything.
+    expect(await restore(w)).toMatchObject({ ok: true, restored: true });
+  });
+
+  it("resolves a legacy checkpoint with foreign refs once its own work is published", async () => {
+    const w = await world();
+    addForeignBranches(w);
+    const c = await ckpt(w, { git: bundlesAll });
+    expect(heads(w).length).toBeGreaterThan(2);
+    const sha = publish(w);
+    expect(await resolveWith(w, c, sha)).toMatchObject({ ok: true, already: false });
+  });
+
+  it("still fails closed when the checkpoint's own branch or paths are not published", async () => {
+    const w = await world();
+    addForeignBranches(w);
+    const c = await ckpt(w, { git: bundlesAll });
+    const base = git(w.wsA, "rev-parse", "refs/remotes/origin/main");
+    expect(await resolveWith(w, c, base)).toMatchObject({
+      ok: false,
+      reason: "env_checkpoint_conflict",
+      error: expect.stringContaining(`refs/heads/${BRANCH(w)} is not in the published commit`),
+    });
+    // Commits published, but a staged path differs from what was published.
+    publish(w);
+    writeFileSync(path.join(w.wsA, "staged-new.txt"), "changed after the checkpoint\n");
+    git(w.wsA, "commit", "-q", "-am", "diverge");
+    expect(await resolveWith(w, c, git(w.wsA, "rev-parse", "HEAD"))).toMatchObject({
+      ok: false,
+      reason: "env_checkpoint_conflict",
+      error: expect.stringContaining("staged-new.txt differs from the published commit"),
+    });
+  });
+
+  it("states that the store keeps one workspace per task: older attempts take the newer proof", async () => {
+    const w = await world();
+    savedId(await ckpt(w, { attempt: 1 }));
+    expect(await restore(w, { attempt: 2 })).toMatchObject({ ok: true, restored: true });
+    // Ids are stamped to the second: a later clock keeps attempt 2 the newest.
+    savedId(await ckpt(w, { attempt: 2, now: () => Date.now() + 60_000 }));
+    const again = await restore(w, { attempt: 1 });
+    // The proof names the newest attempt that wrote the workspace; an older attempt's row is
+    // never matched to it by order alone, only by byte-equal work (equivalentAttempts).
+    expect(again).toMatchObject({
+      ok: true,
+      restored: false,
+      reason: "already_present",
+      proof: { manifestAttempt: 2 },
+    });
+  });
+});
