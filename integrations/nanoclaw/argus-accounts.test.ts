@@ -336,6 +336,8 @@ function world(opts: {
   rejectHeartbeat?: boolean;
   /** Answer an empty claim after this many ms (an idle long-poll) instead of hanging. */
   idleClaimMs?: number;
+  /** `POST .../execution` advance with `stopped=false` returns a pause-in-place. */
+  executionPaused?: boolean;
 }) {
   const calls: Call[] = [];
   const leases = [...opts.leases];
@@ -471,6 +473,22 @@ function world(opts: {
           reject(new DOMException("aborted", "AbortError")),
         );
       });
+    }
+    // Session continuity 3.2: stopped=false is a pause probe. Pause in place when
+    // asked; otherwise require a stop acknowledgement (mirrors execution_routes).
+    if (/^\/tasks\/[^/]+\/execution$/.test(path) && body?.action === "advance") {
+      if (body.stopped === false) {
+        if (opts.executionPaused) {
+          return json(200, { paused: true, pause_reason: "quota" });
+        }
+        return json(409, {
+          detail: {
+            code: "stop_required",
+            message: "advance requires complete runtime stop acknowledgement",
+          },
+        });
+      }
+      return json(200, {});
     }
     return json(200, {});
   }) as unknown as typeof fetch;
@@ -846,7 +864,7 @@ describe("channel with accounts", () => {
     expect(h.inbound.map((m) => m.id)).toEqual(["argus-t1-2"]);
   }, 15_000);
 
-  it("on a rate-limit failure: reports the account, switches, and re-sends the task", async () => {
+  it("on a rate-limit failure: reports the account and ends the attempt (no mid-attempt switch)", async () => {
     const w = world({
       leases: [lease("a", "sk-ant-AAAA"), lease("b", "sk-ant-BBBB")],
       tasks: [task()],
@@ -867,14 +885,14 @@ describe("channel with accounts", () => {
       task_id: "t1",
       attempt: 1,
     });
-    expect(w.onecli.secrets[0]!.value).toBe("sk-ant-BBBB"); // switched in the vault
-    await until(() => h.inbound.length === 2);
-    expect(h.inbound[1].content.text).toContain("account was switched");
-    expect(h.inbound[1].content.text).toContain("Write the report");
-    expect(w.calls.some((c) => c.path.endsWith("/fail"))).toBe(false); // still the same attempt
+    // Session continuity 3.5: next account is taken on a new claim, not applied here.
+    expect(w.onecli.secrets[0]!.value).toBe("sk-ant-AAAA");
+    expect(h.inbound).toHaveLength(1);
+    expect(w.calls.some((c) => c.path.endsWith("/fail"))).toBe(false);
 
+    const before = w.calls.length;
     await h.adapter.deliver("local", h.thread(), { kind: "chat", content: "COMPLETE: done" });
-    expect(w.calls.some((c) => c.path === "/tasks/t1/complete")).toBe(true);
+    expect(w.calls.slice(before).some((c) => c.path === "/tasks/t1/complete")).toBe(false);
   });
 
   it("with no replacement: Argus blocks the task and the channel lets go of it", async () => {
@@ -892,11 +910,11 @@ describe("channel with accounts", () => {
     expect(w.calls.slice(before).some((c) => c.path.endsWith("/complete"))).toBe(false);
   });
 
-  it("a Claude session limit with nothing to switch to fails the attempt as quota", async () => {
+  it("a Claude session limit with nothing to switch to lets the exhausted report end the attempt", async () => {
     const w = world({
       leases: [lease("a", "sk-ant-AAAA")],
       tasks: [task()],
-      exhaustedResponse: () => ({ lease: null, next_account_id: null, task_blocked: false }),
+      exhaustedResponse: () => ({ lease: null, next_account_id: null, task_blocked: true }),
     });
     const h = harness(w);
     live.push(h.adapter);
@@ -908,8 +926,9 @@ describe("channel with accounts", () => {
       failure("You've hit your session limit · resets 11:50pm (UTC)"),
     );
     expect(w.calls.some((c) => c.path === "/accounts/a-a/exhausted")).toBe(true);
-    const fail = w.calls.find((c) => c.path === "/tasks/t1/fail")!;
-    expect(fail.body).toMatchObject({ attempt: 1, reason: "quota" });
+    // Channel does not fail locally; Argus already parked or requeued the claim.
+    expect(w.calls.some((c) => c.path === "/tasks/t1/fail")).toBe(false);
+    expect(h.inbound).toHaveLength(1);
   });
 
   it("gives the account back when it cannot be applied to the vault", async () => {
@@ -1857,7 +1876,7 @@ describe("structured providerFailure on a failure notice", () => {
     w.calls.filter((c) => /\/exhausted$/.test(c.path));
   const ok = { provider: "codex", kind: "auth_expired" };
 
-  it("exhausts the openai engine lease with a fixed reason, switches and resends", async () => {
+  it("exhausts the openai engine lease with a fixed reason and ends the attempt", async () => {
     const { w, h } = await run(
       [
         codexLease(),
@@ -1879,8 +1898,8 @@ describe("structured providerFailure on a failure notice", () => {
       task_id: "t1",
       attempt: 1,
     });
-    await until(() => h.inbound.length > 1);
-    expect(h.inbound[1].content.text).toContain("account was switched");
+    // Session continuity 3.5: no mid-attempt vault switch or task resend.
+    expect(h.inbound).toHaveLength(1);
     const seen = JSON.stringify([w.calls.filter((c) => c.who === "argus"), h.inbound]);
     expect(seen).not.toContain("SECRET-ERR-STRING");
     expect(seen).not.toContain("sk-SYNTH");
@@ -4430,7 +4449,7 @@ describe("a Claude rate limit that only the structured field or the log shows", 
     expect(classifyLogTail(line, "openai", now)).toBeNull();
   });
 
-  it("generic notice + structured rate_limit: exhausts, switches, resends on the same attempt", async () => {
+  it("generic notice + structured rate_limit: exhausts and ends the attempt", async () => {
     const w = world({ leases: [A, B], tasks: [task()] });
     const h = harness(w);
     live.push(h.adapter);
@@ -4446,13 +4465,12 @@ describe("a Claude rate limit that only the structured field or the log shows", 
     });
     const report = w.calls.find((c) => c.path === "/accounts/a-a/exhausted")!;
     expect(report.body).toMatchObject({ until: resets, task_id: "t1", attempt: 1 });
-    await until(() => h.inbound.length === 2);
-    expect(h.inbound[1].content.text).toContain("account was switched");
+    expect(h.inbound).toHaveLength(1);
     expect(w.calls.some((c) => c.path.endsWith("/fail"))).toBe(false);
-    expect(w.onecli.secrets[0]!.value).toBe("sk-ant-BBBB");
+    expect(w.onecli.secrets[0]!.value).toBe("sk-ant-AAAA");
   });
 
-  it("generic notice + log tail: same flow, reset parsed from the log", async () => {
+  it("generic notice + log tail: same end-attempt flow, reset parsed from the log", async () => {
     const w = world({ leases: [A, B], tasks: [task()] });
     const h = harness(
       w,
@@ -4468,7 +4486,7 @@ describe("a Claude rate limit that only the structured field or the log shows", 
     await h.adapter.deliver("local", h.thread(), failure(GENERIC));
     const report = w.calls.find((c) => c.path === "/accounts/a-a/exhausted")!;
     expect(report.body).toMatchObject({ until: resets, attempt: 1 });
-    await until(() => h.inbound.length === 2);
+    expect(h.inbound).toHaveLength(1);
     expect(w.calls.some((c) => c.path.endsWith("/fail"))).toBe(false);
   });
 
@@ -4495,7 +4513,7 @@ describe("a Claude rate limit that only the structured field or the log shows", 
         },
       ],
     ])(
-      "%s: A exhausted until the reset, the task resent on B in the same attempt",
+      "%s: A exhausted until the reset; attempt ends without a mid-attempt switch to B",
       async (_n, msg) => {
         const w = world({ leases: [A, B], tasks: [task()] });
         const h = harness(w);
@@ -4503,12 +4521,12 @@ describe("a Claude rate limit that only the structured field or the log shows", 
         await h.adapter.setup(h.setup);
         await until(() => h.inbound.length === 1);
         await h.adapter.deliver("local", h.thread(), msg as any);
-        await until(() => h.inbound.length === 2);
+        await until(() => w.calls.some((c) => c.path === "/accounts/a-a/exhausted"));
         const report = w.calls.find((c) => c.path === "/accounts/a-a/exhausted")!;
         expect(report.body).toMatchObject({ until: NEXT_2AM, task_id: "t1", attempt: 1 });
-        expect(h.inbound[1].content.text).toContain("account was switched");
+        expect(h.inbound).toHaveLength(1);
         expect(w.calls.some((c) => c.path.endsWith("/fail"))).toBe(false);
-        expect(w.onecli.secrets[0]!.value).toBe("sk-ant-BBBB");
+        expect(w.onecli.secrets[0]!.value).toBe("sk-ant-AAAA");
       },
     );
 
@@ -5339,8 +5357,12 @@ describe("complete execution contract consumption", () => {
             },
           };
       await h.adapter.deliver("local", h.thread(), notice as never);
+      // A stopped=false probe is allowed; a stopped=true advance must not land.
       expect(
-        w.calls.some((c) => c.path.endsWith("/execution") && c.body.action === "advance"),
+        w.calls.some(
+          (c) =>
+            c.path.endsWith("/execution") && c.body.action === "advance" && c.body.stopped,
+        ),
       ).toBe(false);
       expect(w.calls.find((c) => c.path === "/tasks/t1/fail")?.body.reason).toBe(
         stopFails ? "runtime_switch_failed" : "worker_fail",
@@ -5355,8 +5377,10 @@ describe("complete execution contract consumption", () => {
     const order: string[] = [];
     const fetchImpl = w.fetchImpl;
     w.fetchImpl = (async (...args: Parameters<typeof fetch>) => {
-      if (String(args[0]).endsWith("/execution") && String(args[1]?.body).includes("advance"))
-        order.push("advance");
+      if (String(args[0]).endsWith("/execution") && String(args[1]?.body).includes("advance")) {
+        const body = JSON.parse(String(args[1]?.body));
+        order.push(body.stopped ? "advance" : "probe");
+      }
       return fetchImpl(...args);
     }) as typeof fetch;
     const h = harness(
@@ -5377,9 +5401,11 @@ describe("complete execution contract consumption", () => {
       h.thread(),
       failure("You've hit your limit · resets 10pm (UTC)") as never,
     );
-    expect(order).toEqual(["stopped", "advance"]);
+    // Pause probe first (stopped=false → stop_required), then stop, then advance.
+    expect(order).toEqual(["probe", "stopped", "advance"]);
     const report = w.calls.find(
-      (c) => c.path === "/tasks/t1/execution" && c.body.action === "advance",
+      (c) =>
+        c.path === "/tasks/t1/execution" && c.body.action === "advance" && c.body.stopped,
     );
     expect(report?.body).toMatchObject({ generation: 7, stopped: true, reason: "quota" });
     expect(w.calls.some((c) => /\/exhausted$/.test(c.path))).toBe(false);
