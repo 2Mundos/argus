@@ -62,6 +62,8 @@ const LEASE_TTL_MS = 120_000;
 const LEASE_FILE = ".lease";
 const MANIFEST = "manifest.json";
 const RESOLUTION = "resolution.json";
+const SUPERSESSION = "supersession.json";
+const SUPERSESSION_FORMAT = 1;
 
 export type CheckpointFailureReason =
   | "env_checkpoint_unavailable" // expected, but absent, incomplete, or from another node
@@ -124,6 +126,13 @@ export type RestoreProof = {
    * by a later attempt after it restored this one. Never includes different or newer work.
    */
   equivalentAttempts: number[];
+  /**
+   * Attempts of older checkpoints in this node's store that an audited supersession record
+   * (`supersedeOlderCheckpoint`) binds to this checkpoint, directly or through a chain of
+   * such records: each one still verifies with the recorded digest, so its bytes are on
+   * disk. Never inferred from order, and never includes newer work.
+   */
+  supersededAttempts?: number[];
   verified: "restored" | "already_present";
 };
 
@@ -145,6 +154,7 @@ function restoreProof(
   manifestSha256: string,
   verified: RestoreProof["verified"],
   equivalentAttempts: number[],
+  supersededAttempts: number[],
 ): RestoreProof {
   return {
     taskId: m.task_id,
@@ -154,6 +164,7 @@ function restoreProof(
     manifestSha256,
     manifestAttempt: m.attempt,
     equivalentAttempts,
+    supersededAttempts,
     verified,
   };
 }
@@ -698,9 +709,15 @@ function safeLinkTarget(rel: string, target: string): boolean {
   );
 }
 
-/** Keep the newest KEEP_PER_TASK complete checkpoints; only this task's, never the one just written. */
+/**
+ * Keep the newest KEEP_PER_TASK complete checkpoints; only this task's, never the one just
+ * written. A superseded checkpoint is kept and not counted: its bytes are the evidence that
+ * reconciles its attempt (3.4.2), and supersessions are bounded by the task's attempts.
+ */
 async function prune(dir: string, keep: string): Promise<void> {
-  const ids = (await completeIds(dir)).sort();
+  const ids: string[] = [];
+  for (const id of (await completeIds(dir)).sort())
+    if (!(await supersessionOf(path.join(dir, id)))) ids.push(id);
   for (const id of ids.slice(0, Math.max(0, ids.length - KEEP_PER_TASK))) {
     if (id !== keep) await rm(path.join(dir, id), { recursive: true, force: true });
   }
@@ -751,12 +768,58 @@ async function equivalentAttempts(
   chosen: string,
   m: CheckpointManifest,
   expect: { taskId: string; repositoryUrl: string; nodeId: string },
-): Promise<number[]> {
-  const out: number[] = [];
+): Promise<Array<{ id: string; sha256: string; attempt: number }>> {
+  const out: Array<{ id: string; sha256: string; attempt: number }> = [];
   for (const id of ids) {
     if (id === chosen) continue;
     const other = await loadVerified(dir, id, expect).catch(() => null);
-    if (other && workOf(other.manifest) === workOf(m)) out.push(other.manifest.attempt);
+    if (other && workOf(other.manifest) === workOf(m))
+      out.push({ id, sha256: other.manifestSha256, attempt: other.manifest.attempt });
+  }
+  return out;
+}
+
+/**
+ * Attempts of the other checkpoints whose supersession record binds them, directly or
+ * through other such checkpoints, to one in `covered` (the chosen checkpoint and its
+ * byte-equal ones, by id and manifest digest). Each superseded checkpoint must still verify
+ * with the digest its record names and be older than its successor; a missing, damaged,
+ * rewritten or unbound one is not listed, so its row keeps blocking.
+ */
+async function supersededAttempts(
+  dir: string,
+  ids: string[],
+  covered: Map<string, string>,
+  expect: { taskId: string; repositoryUrl: string; nodeId: string },
+): Promise<number[]> {
+  const out: number[] = [];
+  const pending = new Set(ids.filter((id) => !covered.has(id)));
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const id of pending) {
+      const s = await supersessionOf(path.join(dir, id));
+      if (!s) {
+        pending.delete(id);
+        continue;
+      }
+      if (covered.get(s.superseded_by.checkpoint_id) !== s.superseded_by.manifest_sha256) continue;
+      pending.delete(id);
+      const v = await loadVerified(dir, id, { ...expect, sha256: s.manifest_sha256 }).catch(
+        () => null,
+      );
+      if (
+        !v ||
+        s.checkpoint_id !== id ||
+        s.task_id !== expect.taskId ||
+        s.node_id !== expect.nodeId ||
+        s.attempt !== v.manifest.attempt ||
+        !(s.superseded_by.attempt > v.manifest.attempt)
+      )
+        continue;
+      covered.set(id, v.manifestSha256);
+      out.push(v.manifest.attempt);
+      grew = true;
+    }
   }
   return out;
 }
@@ -944,7 +1007,10 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
       sha256: opts.expected?.sha256,
     });
     const cdir = path.join(dir, id);
-    const same = await equivalentAttempts(dir, ids, id, m, { taskId, repositoryUrl, nodeId });
+    const equal = await equivalentAttempts(dir, ids, id, m, { taskId, repositoryUrl, nodeId });
+    const same = equal.map((e) => e.attempt);
+    const covered = new Map([[id, manifestSha256], ...equal.map((e) => [e.id, e.sha256] as const)]);
+    const older = await supersededAttempts(dir, ids, covered, { taskId, repositoryUrl, nodeId });
     const ws = taskWorkspacePath(groupDir, taskId);
     const root = path.dirname(ws);
     await mkdir(root, { recursive: true, mode: 0o700 });
@@ -970,7 +1036,7 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
           ok: true,
           restored: false,
           reason: "already_present",
-          proof: restoreProof(m, manifestSha256, "already_present", same),
+          proof: restoreProof(m, manifestSha256, "already_present", same, older),
         };
       if (
         here.head ||
@@ -1021,7 +1087,7 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
       id,
       manifestSha256,
       head: m.head,
-      proof: restoreProof(m, manifestSha256, "restored", same),
+      proof: restoreProof(m, manifestSha256, "restored", same, older),
     };
   } catch (err) {
     return toFailure(err, "env_checkpoint_invalid");
@@ -1148,6 +1214,11 @@ export async function supersedeCheckpoints(opts: SupersedeOpts): Promise<Superse
       let why: string | null;
       try {
         const { manifest } = await loadVerified(dir, id, { taskId, repositoryUrl, nodeId });
+        // Its bytes reconcile its attempt's row (3.4.2): removing them would block it again.
+        if (await supersessionOf(path.join(dir, id))) {
+          retained.push({ id, reason: "the checkpoint is superseded; its bytes are kept" });
+          continue;
+        }
         why = await uncovered(ctx, dir, path.join(dir, id), manifest, published.sha, git);
       } catch (err) {
         const f = toFailure(err, "env_checkpoint_invalid");
@@ -1361,6 +1432,215 @@ export async function resolveStaleCheckpoint(opts: ResolveOpts): Promise<Resolve
   }
 }
 
+/**
+ * The audited record that an older checkpoint was superseded by a newer one at the published
+ * head (3.4.2). Distinct from a resolution: the older work need not be in the published
+ * commit; its bytes stay in the store and must keep verifying for the record to count.
+ */
+export interface CheckpointSupersession {
+  format: number;
+  task_id: string;
+  repository_url: string;
+  node_id: string;
+  checkpoint_id: string;
+  manifest_sha256: string;
+  attempt: number;
+  superseded_by: { checkpoint_id: string; manifest_sha256: string; attempt: number; head: string };
+  published_sha: string;
+  branch: string;
+  /** `published` when the commit holds all of the older work, else the first path it replaced. */
+  content: string;
+  actor: string;
+  reason: string;
+  superseded_at: string;
+}
+
+export type SupersedeOlderResult =
+  | { ok: true; supersession: CheckpointSupersession; already: boolean }
+  | CheckpointFailure;
+
+async function supersessionOf(cdir: string): Promise<CheckpointSupersession | null> {
+  const raw = await readFile(path.join(cdir, SUPERSESSION), "utf8").catch(() => null);
+  if (raw === null) return null;
+  try {
+    const s = JSON.parse(raw) as CheckpointSupersession;
+    // Unreadable or malformed is not a supersession: the checkpoint keeps blocking.
+    if (
+      s?.format !== SUPERSESSION_FORMAT ||
+      typeof s.superseded_by?.checkpoint_id !== "string" ||
+      typeof s.superseded_by.manifest_sha256 !== "string" ||
+      typeof s.superseded_by.attempt !== "number"
+    )
+      return null;
+    return s;
+  } catch {
+    return null;
+  }
+}
+
+export interface SupersedeOlderOpts {
+  groupDir: string | null;
+  storeRoot: string | null;
+  taskId: string;
+  attempt: number;
+  repositoryUrl: string | null | undefined;
+  /** The older `saved` checkpoint, by its exact `checkpoint:` reference. */
+  older: { id: string; sha256: string };
+  /** The newer `saved` checkpoint whose head is the published commit. */
+  newer: { id: string; sha256: string };
+  /** A host-side forge read of the task branch's head. */
+  published: PublicationProof | null | undefined;
+  /** Who decided and why: recorded, never evidence. */
+  actor: string;
+  reason: string;
+  nodeId?: string;
+  git?: GitRunner;
+  now?: () => number;
+  leaseTtlMs?: number;
+}
+
+/**
+ * Operator path for an older `saved` checkpoint once a newer one of the same task is saved
+ * at the published head (3.4.2). On the node that wrote both and under the task's lease:
+ * both checkpoints verify by their exact references, the older one is from an earlier
+ * attempt and was written first, the newer one's head is the proof's commit, that commit
+ * is in the task workspace's history, and every own ref of the older bundle (task branch,
+ * stash) is that commit or its ancestor. Its staged, unstaged and untracked content may
+ * differ from the published tree (a whole-tree snapshot on an older base): it is recorded,
+ * not judged, and the bytes stay on disk. A missing, damaged or foreign older checkpoint is
+ * `env_checkpoint_unavailable`/`invalid`, and an unpublished own ref (the only copy of a
+ * commit) is `env_checkpoint_conflict`. Writes `supersession.json` beside the older manifest
+ * and deletes nothing. Never touches the workspace or the network.
+ */
+export async function supersedeOlderCheckpoint(
+  opts: SupersedeOlderOpts,
+): Promise<SupersedeOlderResult> {
+  const { groupDir, storeRoot, taskId, repositoryUrl, published, older, newer } = opts;
+  const git = opts.git ?? defaultGit;
+  const now = opts.now ?? Date.now;
+  const nodeId = opts.nodeId ?? defaultNodeId();
+  if (!groupDir || !storeRoot || !repositoryUrl)
+    return fail(
+      "env_checkpoint_unavailable",
+      "the group directory, store or repository is not configured",
+    );
+  if (hasCredentials(repositoryUrl))
+    return fail("env_checkpoint_invalid", "the repository URL carries credentials");
+  if (!published) return fail("env_checkpoint_unavailable", "no publication proof");
+  const actor = opts.actor.trim();
+  const reason = opts.reason.trim();
+  if (!actor || !reason)
+    return fail("env_checkpoint_invalid", "an actor and a reason are required");
+  let release: (() => Promise<void>) | null = null;
+  try {
+    if (
+      published.taskId !== taskId ||
+      published.repositoryUrl !== repositoryUrl ||
+      published.branch !== taskBranch(taskId) ||
+      (published.nodeId !== undefined && published.nodeId !== nodeId) ||
+      !OID.test(published.sha)
+    )
+      throw new Failure("env_checkpoint_invalid", "the publication proof is for another task");
+    for (const ref of [older, newer])
+      if (!CKPT_ID.test(ref.id) || !SHA256.test(ref.sha256))
+        throw new Failure("env_checkpoint_invalid", "a checkpoint reference is malformed");
+    if (older.id === newer.id)
+      throw new Failure("env_checkpoint_invalid", "a checkpoint cannot supersede itself");
+    const dir = await taskDir(storeRoot, taskId, false);
+    if (!dir)
+      throw new Failure("env_checkpoint_unavailable", "this node's store has no such checkpoint");
+    release = await acquireLease(
+      dir,
+      `supersede-older:${opts.attempt}`,
+      now,
+      opts.leaseTtlMs ?? LEASE_TTL_MS,
+    );
+    const expect = { taskId, repositoryUrl, nodeId };
+    const n = await loadVerified(dir, newer.id, { ...expect, sha256: newer.sha256 });
+    if (n.manifest.head !== published.sha)
+      throw new Failure(
+        "env_checkpoint_conflict",
+        "the newer checkpoint's head is not the published commit",
+      );
+    // Fails closed when the older bytes are gone: then it may be the only copy of the work.
+    if (!(await lstat(path.join(dir, older.id)).catch(() => null)))
+      throw new Failure(
+        "env_checkpoint_unavailable",
+        "the older checkpoint is not in this node's store; nothing proves its work survives",
+      );
+    const o = await loadVerified(dir, older.id, { ...expect, sha256: older.sha256 });
+    if (
+      !(o.manifest.attempt < n.manifest.attempt) ||
+      !(older.id < newer.id) ||
+      !(Date.parse(o.manifest.created_at) < Date.parse(n.manifest.created_at))
+    )
+      throw new Failure(
+        "env_checkpoint_invalid",
+        "the older checkpoint is not from an earlier attempt than the newer one",
+      );
+    const cdir = path.join(dir, older.id);
+    const prior = await supersessionOf(cdir);
+    if (
+      prior?.manifest_sha256 === o.manifestSha256 &&
+      prior.superseded_by.checkpoint_id === newer.id &&
+      prior.superseded_by.manifest_sha256 === n.manifestSha256 &&
+      prior.published_sha === published.sha
+    )
+      return { ok: true, supersession: prior, already: true };
+    const ctx = await openWorkspace(groupDir, taskId, repositoryUrl, git);
+    if (!ctx) throw new Failure("env_checkpoint_unavailable", "the task has no workspace");
+    await assertInertGit(ctx, git);
+    const known = await git(
+      ["cat-file", "-t", `${published.sha}^{commit}`],
+      ctx.ws,
+      ctx.ceiling,
+    ).catch(() => "");
+    if (known !== "commit")
+      throw new Failure(
+        "env_checkpoint_unavailable",
+        "the published commit is not in the task workspace; fetch it first",
+      );
+    const refs = await ownRefsUnpublished(ctx, cdir, o.manifest, published.sha, git);
+    if (refs)
+      throw new Failure(
+        "env_checkpoint_conflict",
+        `the older checkpoint holds unpublished commits: ${refs}`,
+      );
+    const content =
+      (await uncovered(ctx, dir, cdir, o.manifest, published.sha, git)) ?? "published";
+    const supersession: CheckpointSupersession = {
+      format: SUPERSESSION_FORMAT,
+      task_id: taskId,
+      repository_url: o.manifest.repository_url,
+      node_id: nodeId,
+      checkpoint_id: older.id,
+      manifest_sha256: o.manifestSha256,
+      attempt: o.manifest.attempt,
+      superseded_by: {
+        checkpoint_id: newer.id,
+        manifest_sha256: n.manifestSha256,
+        attempt: n.manifest.attempt,
+        head: published.sha,
+      },
+      published_sha: published.sha,
+      branch: o.manifest.branch,
+      content: content.slice(0, 500),
+      actor,
+      reason: reason.slice(0, 500),
+      superseded_at: new Date(now()).toISOString(),
+    };
+    await writeFile(path.join(cdir, SUPERSESSION), `${JSON.stringify(supersession, null, 2)}\n`, {
+      mode: 0o600,
+      flag: prior ? "w" : "wx",
+    });
+    return { ok: true, supersession, already: false };
+  } catch (err) {
+    return toFailure(err, "env_checkpoint_invalid");
+  } finally {
+    if (release) await release();
+  }
+}
+
 /** Null when the published commit holds all of the checkpoint's work, else why not. */
 async function uncovered(
   ctx: WorkspaceCtx,
@@ -1373,28 +1653,8 @@ async function uncovered(
   // Skipped sensitive files and nested repositories were never saved, so removing the
   // checkpoint loses none of them: only what it holds is judged.
   const w = (args: string[]) => git(args, ctx.ws, ctx.ceiling);
-  if (m.head) {
-    const heads = (await w(["bundle", "list-heads", path.join(cdir, "work.bundle")]))
-      .split("\n")
-      .filter(Boolean);
-    // Only the manifest's own refs are judged: its task branch and the stash. Other refs in
-    // an older bundle (remote-tracking branches of other tasks) are not its work.
-    const mine = new Map<string, string>();
-    for (const line of heads) {
-      const [oid, ref] = line.split(" ", 2);
-      if (ref === `refs/heads/${m.branch}` || ref === "refs/stash") mine.set(ref, oid);
-    }
-    const branchRef = `refs/heads/${m.branch}`;
-    if (mine.get(branchRef) === undefined) return `${branchRef} is not in the checkpoint bundle`;
-    if (mine.get(branchRef) !== m.head) return `${branchRef} is not the checkpoint's head`;
-    for (const [ref, oid] of mine) {
-      const ok = await w(["merge-base", "--is-ancestor", oid, sha]).then(
-        () => true,
-        () => false,
-      );
-      if (!ok) return `${ref} is not in the published commit`;
-    }
-  }
+  const refs = await ownRefsUnpublished(ctx, cdir, m, sha, git);
+  if (refs) return refs;
   const paths = [...new Set([...m.staged, ...m.unstaged, ...m.untracked.map((u) => u.path)])];
   if (!paths.length) return null;
   if (!paths.every(safeRel)) return "the manifest names an unsafe path";
@@ -1443,6 +1703,42 @@ async function uncovered(
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
+}
+
+/**
+ * Null when every own ref of the checkpoint's bundle (its task branch, which must be the
+ * manifest head, and the stash) is the published commit or its ancestor, else why not.
+ * Other refs an older bundle carries (remote-tracking branches of other tasks) are not its
+ * work. An unborn checkpoint has no refs.
+ */
+async function ownRefsUnpublished(
+  ctx: WorkspaceCtx,
+  cdir: string,
+  m: CheckpointManifest,
+  sha: string,
+  git: GitRunner,
+): Promise<string | null> {
+  if (!m.head) return null;
+  const w = (args: string[]) => git(args, ctx.ws, ctx.ceiling);
+  const heads = (await w(["bundle", "list-heads", path.join(cdir, "work.bundle")]))
+    .split("\n")
+    .filter(Boolean);
+  const mine = new Map<string, string>();
+  for (const line of heads) {
+    const [oid, ref] = line.split(" ", 2);
+    if (ref === `refs/heads/${m.branch}` || ref === "refs/stash") mine.set(ref, oid);
+  }
+  const branchRef = `refs/heads/${m.branch}`;
+  if (mine.get(branchRef) === undefined) return `${branchRef} is not in the checkpoint bundle`;
+  if (mine.get(branchRef) !== m.head) return `${branchRef} is not the checkpoint's head`;
+  for (const [ref, oid] of mine) {
+    const ok = await w(["merge-base", "--is-ancestor", oid, sha]).then(
+      () => true,
+      () => false,
+    );
+    if (!ok) return `${ref} is not in the published commit`;
+  }
+  return null;
 }
 
 /** A path as git would record it, `<mode> <blob id>`; undefined when absent. */

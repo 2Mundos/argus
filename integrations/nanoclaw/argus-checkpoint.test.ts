@@ -20,6 +20,7 @@ import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   acquireLease,
+  type CheckpointSupersession,
   checkpointRef,
   checkpointTaskWorkspace,
   GIT_STEP_TIMEOUT_MS,
@@ -29,10 +30,13 @@ import {
   resolveStaleCheckpoint,
   restoreTaskWorkspace,
   supersedeCheckpoints,
+  supersedeOlderCheckpoint,
 } from "./argus-checkpoint.js";
 import {
   defaultGit,
+  fencePriorWorkspaces,
   type GitRunner,
+  type PriorWorkspace,
   prepareTaskWorkspace,
   TASK_WORKSPACES_DIR,
   taskWorkspacePath,
@@ -1680,5 +1684,284 @@ describe("a checkpoint carries and proves only its own refs", () => {
       reason: "already_present",
       proof: { manifestAttempt: 2 },
     });
+  });
+});
+
+describe("an older saved checkpoint superseded by a newer one at the published head", () => {
+  const later = (s: number) => () => Date.now() + s * 1000; // ids are stamped to the second
+  const ref = (c: Awaited<ReturnType<typeof ckpt>>) => {
+    if (!c.ok || c.empty) throw new Error("expected a checkpoint");
+    return { id: c.id, sha256: c.manifestSha256 };
+  };
+  const supersedeOlder = (
+    w: World,
+    older: { id: string; sha256: string },
+    newer: { id: string; sha256: string },
+    published: PublicationProof | null,
+    over: Partial<Parameters<typeof supersedeOlderCheckpoint>[0]> = {},
+  ) =>
+    supersedeOlderCheckpoint({
+      groupDir: w.groupA,
+      storeRoot: w.store,
+      taskId: w.taskId,
+      attempt: 6,
+      repositoryUrl: REPO,
+      older,
+      newer,
+      published,
+      actor: "admin",
+      reason: "newer checkpoint at the published head",
+      nodeId: NODE,
+      ...over,
+    });
+  const record = (w: World, id: string) => path.join(taskStore(w), id, "supersession.json");
+  /** Both saved rows ran on another instance of this node; attempt 6 claims here. */
+  const row = (attempt: number): PriorWorkspace => ({
+    attempt,
+    owner_agent_id: "agent-a",
+    owner_node_id: NODE,
+    owner_status: "ended",
+    checkpoint_state: "saved",
+  });
+  const fence = async (w: World, rows: number[]) => {
+    const r = await restore(w, { attempt: 6 });
+    if (!r.ok || !("proof" in r)) throw new Error(`no restore proof: ${JSON.stringify(r)}`);
+    return {
+      proof: r.proof,
+      refusal: fencePriorWorkspaces({
+        attempt: 6,
+        selfAgentId: "agent-b",
+        prior: rows.map(row),
+        restoreProof: r.proof,
+        taskId: w.taskId,
+        repositoryUrl: REPO,
+        selfNodeId: NODE,
+      }),
+    };
+  };
+
+  /**
+   * Task 5fed5438: attempt 1 saved an unborn branch with the whole worker baseline staged
+   * plus the implementation; the work was then published on a moved main (so the staged
+   * snapshot differs from the published tree), and attempt 5 saved 5 files beyond it.
+   */
+  async function caseA() {
+    const taskId = randomUUID();
+    const root = tmp("argus-ckpt-");
+    const w: World = {
+      taskId,
+      store: path.join(root, "store"),
+      groupA: path.join(root, "instance-a", "groups", "argus"),
+      groupB: path.join(root, "instance-b", "groups", "argus"),
+      wsA: "",
+    };
+    mkdirSync(w.groupA, { recursive: true });
+    mkdirSync(w.groupB, { recursive: true });
+    const prepared = await prepareTaskWorkspace({
+      groupDir: w.groupA,
+      taskId,
+      repositoryUrl: REPO,
+    });
+    if (!prepared.ok) throw new Error(prepared.error);
+    w.wsA = prepared.path;
+    mkdirSync(path.join(w.wsA, "apps"), { recursive: true });
+    for (let i = 0; i < 40; i++) writeFileSync(path.join(w.wsA, "apps", `m${i}.py`), `m = ${i}\n`);
+    writeFileSync(path.join(w.wsA, "mcp_server.py"), "baseline\nimplementation\n");
+    git(w.wsA, "add", "-A");
+    const older = ref(await ckpt(w, { attempt: 1 }));
+    // Published on a moved main: the same file now holds main's change too.
+    writeFileSync(path.join(w.wsA, "mcp_server.py"), "baseline\nmain moved\nimplementation\n");
+    const sha = push(w);
+    for (let i = 0; i < 5; i++) writeFileSync(path.join(w.wsA, "apps", `m${i}.py`), `m = -${i}\n`);
+    const newer = ref(await ckpt(w, { attempt: 5, now: later(60) }));
+    return { w, older, newer, sha };
+  }
+
+  /**
+   * Task e16d485e: the older checkpoint holds commits that never merged; what was published
+   * is different work on the base, and the newer checkpoint sits on that.
+   */
+  async function caseB() {
+    const w = await world();
+    const older = ref(await ckpt(w, { attempt: 1 }));
+    git(w.wsA, "reset", "-q", "--hard", "refs/remotes/origin/main");
+    git(w.wsA, "clean", "-fdq");
+    writeFileSync(path.join(w.wsA, "tracked.txt"), "what merged instead\n");
+    const sha = push(w);
+    writeFileSync(path.join(w.wsA, "base.txt"), "later work\n");
+    const newer = ref(await ckpt(w, { attempt: 2, now: later(60) }));
+    return { w, older, newer, sha };
+  }
+
+  it("case A (5fed5438): unblocks the fence once superseded, keeping the older bytes", async () => {
+    const { w, older, newer, sha } = await caseA();
+    // As measured: the older row never gets its own proof, and resolution refuses its content.
+    const blocked = await fence(w, [1, 5]);
+    expect(blocked.proof).toMatchObject({ manifestAttempt: 5, supersededAttempts: [] });
+    expect(blocked.refusal?.reason).toBe("env_workspace_prior_unavailable");
+    expect(
+      await resolveStaleCheckpoint({
+        groupDir: w.groupA,
+        storeRoot: w.store,
+        taskId: w.taskId,
+        attempt: 6,
+        repositoryUrl: REPO,
+        checkpoint: older,
+        published: proof(w, sha),
+        actor: "admin",
+        reason: "work merged",
+        nodeId: NODE,
+      }),
+    ).toMatchObject({ ok: false, reason: "env_checkpoint_conflict" });
+
+    const before = snapshot(w.wsA, false);
+    const r = await supersedeOlder(w, older, newer, proof(w, sha));
+    expect(r).toMatchObject({
+      ok: true,
+      already: false,
+      supersession: {
+        checkpoint_id: older.id,
+        manifest_sha256: older.sha256,
+        attempt: 1,
+        superseded_by: {
+          checkpoint_id: newer.id,
+          manifest_sha256: newer.sha256,
+          attempt: 5,
+          head: sha,
+        },
+        published_sha: sha,
+        content: expect.stringContaining("mcp_server.py differs from the published commit"),
+        actor: "admin",
+      },
+    });
+    expect(JSON.parse(readFileSync(record(w, older.id), "utf8")).superseded_by.head).toBe(sha);
+    expect(existsSync(path.join(taskStore(w), older.id, "work.bundle"))).toBe(false); // unborn
+    expect(existsSync(path.join(taskStore(w), older.id, "manifest.json"))).toBe(true); // kept
+    expect(snapshot(w.wsA, false)).toEqual(before);
+    expect(await supersedeOlder(w, older, newer, proof(w, sha))).toMatchObject({
+      ok: true,
+      already: true,
+    });
+
+    const open = await fence(w, [1, 5]);
+    expect(open.proof).toMatchObject({ manifestAttempt: 5, supersededAttempts: [1] });
+    expect(open.refusal).toBeNull();
+    // Superseded is not resolved: the bytes stay restorable by their exact reference.
+    expect(existsSync(path.join(taskStore(w), older.id, "resolution.json"))).toBe(false);
+    // Retention keeps the superseded checkpoint while newer ones come and go.
+    for (const s of [120, 180, 240]) savedId(await ckpt(w, { attempt: 5, now: later(s) }));
+    expect(existsSync(path.join(taskStore(w), older.id, "manifest.json"))).toBe(true);
+  });
+
+  it("case B (e16d485e): stays blocked while the older checkpoint holds commits that never merged", async () => {
+    const { w, older, newer, sha } = await caseB();
+    expect(await supersedeOlder(w, older, newer, proof(w, sha))).toMatchObject({
+      ok: false,
+      reason: "env_checkpoint_conflict",
+      error: expect.stringContaining(`refs/heads/${BRANCH(w)} is not in the published commit`),
+    });
+    expect(existsSync(record(w, older.id))).toBe(false);
+    const { proof: p, refusal } = await fence(w, [1, 2]);
+    expect(p).toMatchObject({ manifestAttempt: 2, supersededAttempts: [] });
+    expect(refusal?.reason).toBe("env_workspace_prior_unavailable");
+  });
+
+  it("never supersedes by order alone: needs the newer checkpoint at the published commit", async () => {
+    const { w, older, newer, sha } = await caseA();
+    const refused = async (
+      label: string,
+      reason: string,
+      run: () => ReturnType<typeof supersedeOlder>,
+    ) => {
+      expect(await run(), label).toMatchObject({ ok: false, reason });
+      expect(existsSync(record(w, older.id)), label).toBe(false);
+    };
+    await refused("no proof", "env_checkpoint_unavailable", () =>
+      supersedeOlder(w, older, newer, null),
+    );
+    await refused("blank reason", "env_checkpoint_invalid", () =>
+      supersedeOlder(w, older, newer, proof(w, sha), { reason: " " }),
+    );
+    await refused("another task's proof", "env_checkpoint_invalid", () =>
+      supersedeOlder(w, older, newer, proof(w, sha, { taskId: randomUUID() })),
+    );
+    // The newer checkpoint is not at the published head: a later commit, or an unknown one.
+    const moved = git(w.wsA, "commit-tree", `${sha}^{tree}`, "-p", sha, "-m", "published later");
+    await refused("newer head is not the proof", "env_checkpoint_conflict", () =>
+      supersedeOlder(w, older, newer, proof(w, moved)),
+    );
+    await refused("unknown commit", "env_checkpoint_conflict", () =>
+      supersedeOlder(w, older, newer, proof(w, "a".repeat(40))),
+    );
+    // Order reversed (the "newer" one is not at the head), a checkpoint superseding itself,
+    // or a later-written checkpoint from an earlier attempt.
+    await refused("reversed", "env_checkpoint_conflict", () =>
+      supersedeOlder(w, newer, older, proof(w, sha)),
+    );
+    const earlierAttempt = ref(await ckpt(w, { attempt: 3, now: later(120) }));
+    await refused("earlier attempt", "env_checkpoint_invalid", () =>
+      supersedeOlder(w, newer, earlierAttempt, proof(w, sha)),
+    );
+    rmSync(path.join(taskStore(w), earlierAttempt.id), { recursive: true, force: true });
+    await refused("itself", "env_checkpoint_invalid", () =>
+      supersedeOlder(w, newer, newer, proof(w, sha)),
+    );
+    // A wrong pin on either side.
+    await refused("older pin", "env_checkpoint_invalid", () =>
+      supersedeOlder(w, { ...older, sha256: "f".repeat(64) }, newer, proof(w, sha)),
+    );
+    await refused("newer pin", "env_checkpoint_invalid", () =>
+      supersedeOlder(w, older, { ...newer, sha256: "f".repeat(64) }, proof(w, sha)),
+    );
+    // Without a record, the fence never reconciles the older row (the order alone proves nothing).
+    expect((await fence(w, [1, 5])).refusal?.reason).toBe("env_workspace_prior_unavailable");
+  });
+
+  it("still blocks when the older checkpoint is the only copy of unpublished work", async () => {
+    const { w, older, newer, sha } = await caseA();
+    // Its bytes are gone before the transition: nothing proves the work survives.
+    const aside = path.join(w.store, "aside");
+    renameSync(path.join(taskStore(w), older.id), aside);
+    expect(await supersedeOlder(w, older, newer, proof(w, sha))).toMatchObject({
+      ok: false,
+      reason: "env_checkpoint_unavailable",
+    });
+    renameSync(aside, path.join(taskStore(w), older.id));
+    expect(await supersedeOlder(w, older, newer, proof(w, sha))).toMatchObject({ ok: true });
+    expect((await fence(w, [1, 5])).refusal).toBeNull();
+    // Damaged after the record: the record no longer counts and the row blocks again.
+    const odir = path.join(taskStore(w), older.id);
+    const first = JSON.parse(readFileSync(path.join(odir, "manifest.json"), "utf8")).files[0].name;
+    writeFileSync(path.join(odir, first), "tampered\n");
+    const damaged = await fence(w, [1, 5]);
+    expect(damaged.proof.supersededAttempts).toEqual([]);
+    expect(damaged.refusal?.reason).toBe("env_workspace_prior_unavailable");
+    // Removed after the record: the same.
+    rmSync(path.join(taskStore(w), older.id), { recursive: true, force: true });
+    expect((await fence(w, [1, 5])).refusal?.reason).toBe("env_workspace_prior_unavailable");
+  });
+
+  it("counts a record only when it binds the restored checkpoint, digest and order", async () => {
+    const { w, older, newer, sha } = await caseA();
+    expect(await supersedeOlder(w, older, newer, proof(w, sha))).toMatchObject({ ok: true });
+    const file = record(w, older.id);
+    const good = readFileSync(file, "utf8");
+    const edit = (f: (r: CheckpointSupersession) => void) => {
+      const r = JSON.parse(good) as CheckpointSupersession;
+      f(r);
+      writeFileSync(file, JSON.stringify(r));
+    };
+    for (const [label, change] of [
+      ["another successor", (r) => (r.superseded_by.checkpoint_id = "20200101000000-000000000000")],
+      ["another digest", (r) => (r.superseded_by.manifest_sha256 = "e".repeat(64))],
+      ["another older digest", (r) => (r.manifest_sha256 = "e".repeat(64))],
+      ["a newer attempt", (r) => (r.superseded_by.attempt = 1)],
+      ["unknown format", (r) => (r.format = 99)],
+    ] as Array<[string, (r: CheckpointSupersession) => void]>) {
+      edit(change);
+      expect((await fence(w, [1, 5])).proof.supersededAttempts, label).toEqual([]);
+    }
+    writeFileSync(file, good);
+    expect((await fence(w, [1, 5])).proof.supersededAttempts).toEqual([1]);
   });
 });

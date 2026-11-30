@@ -185,7 +185,9 @@ valid checkpoint of the task into `<group>/task-workspaces/<task id>`:
   verify for this task, repository and node and hold byte-identical work (same HEAD, file
   digests and change sets; only id, attempt and time differ), such as the one a later
   attempt saved right after restoring this one. A checkpoint that fails verification or
-  differs in any byte is not listed.
+  differs in any byte is not listed. It also lists `supersededAttempts`: the attempts of
+  older checkpoints that carry a valid supersession record (3.4.2) whose successor is the
+  restored checkpoint, an equivalent one, or another such superseded checkpoint.
 - The workspace is absent or pristine (no commits, no changes): the restored
   repository is built in a temporary directory, verified against the manifest
   (HEAD, staged, unstaged and untracked sets, and their content hashes) and renamed into place.
@@ -226,9 +228,11 @@ Known limit (measured, task e16d485e): the store keeps one workspace per task, a
 any older attempt returns `already_present` with the newest checkpoint's proof (`manifestAttempt`
 6 for attempts 1 and 2, `equivalentAttempts` empty). The caller's fence compares each saved
 row's attempt with `proof.manifestAttempt`, so an older `saved` row never receives its own
-proof; this module reconciles an older attempt only by byte-equal work (`equivalentAttempts`),
-never by row order. Resolving each stale checkpoint by its own reference (above) is the
-supported way out; changing the fence or attempt state is outside this spec.
+proof; this module reconciles an older attempt only by byte-equal work (`equivalentAttempts`)
+or by an audited supersession record (3.4.2, `supersededAttempts`), never by row order.
+Resolving each stale checkpoint by its own reference (above) applies when the published commit
+holds all of its work; supersession (3.4.2) applies when a newer checkpoint saved at the
+published commit replaced it.
 
 Anything unverifiable or unpublished is `env_checkpoint_*` and changes nothing. The actor
 and reason are recorded and are never evidence: without a proof the call fails. On success it
@@ -244,6 +248,52 @@ merged as that commit, and replaces the `saved` state only then.
 
 `resolveStaleCheckpoint` has no caller in the channel yet: running it and posting its
 evidence is a manual operator step, so the spec's status stays as is until a command wires it.
+
+## 3.4.2 Superseding an older checkpoint by a newer one
+
+A `saved` checkpoint can be replaced rather than contained by what merged: the newer
+attempt rewrote a staged file, so resolution (3.4.1) correctly refuses. `supersedeOlderCheckpoint`
+is the bounded operator transition for that case. It marks the older checkpoint
+**superseded**, which is distinct from resolved: it does not claim the published commit holds
+the older work, only that a newer saved checkpoint of the same task, at the published commit,
+replaced it while the older bytes stay on disk. Under the task's lease it requires, all of:
+
+- a `PublicationProof` for this task, repository, branch and node (as in 3.4.1), and a
+  non-empty actor and reason (recorded, never evidence);
+- both checkpoints named by exact `checkpoint:<id>:<sha256>` references, distinct, and both
+  verify (manifest digest and every file) for this task, repository and node. A missing
+  older directory is `env_checkpoint_unavailable`; a corrupt one fails closed;
+- the older one is older on every axis: lower attempt, earlier id and earlier `created_at`.
+  Any disagreement is `env_checkpoint_invalid`, so the transition never relies on one order;
+- the newer checkpoint's head equals the published commit, and that commit is present in
+  the task workspace's history; otherwise `env_checkpoint_conflict` / `env_checkpoint_unavailable`;
+- the older checkpoint's own refs (task branch and stash, 3.4.1 proof scope) are ancestors of
+  the published commit. A commit or stash that is not is `env_checkpoint_conflict` naming the
+  ref: the older row is then the only copy of unpublished commits and stays blocking. An
+  unborn head has no own refs.
+
+The older content is compared with the published commit and the outcome is recorded in
+`content` (`published`, or the first differing path), not judged: the newer checkpoint at the
+published head is the work that replaced it. On success it writes `supersession.json` beside
+the older manifest (task, repository, node, checkpoint, manifest digest, attempt, the newer
+checkpoint's id, digest, attempt and head, published commit, branch, content, actor, reason,
+time) and deletes nothing. A replay with the same references returns the existing record.
+
+The record counts only while it still binds: restore lists the older attempt in
+`supersededAttempts` only when the record's successor id and digest match a checkpoint covered
+by this restore, the older checkpoint still verifies against the recorded digest, and the
+attempts are ordered. Removing or damaging the older bytes, or a record edited to name another
+successor, digest or format, drops the attempt and the row blocks again. A superseded
+checkpoint is kept by retention and by automatic supersession (3.3) and is not counted
+against `KEEP_PER_TASK`. Restore never selects one, since a newer checkpoint exists.
+
+Measured on the two incidents: task 5fed5438 (an unborn-head checkpoint of the whole staged
+tree, replaced by a newer checkpoint at published commit 8702cd5d) unblocks; task e16d485e
+(an older checkpoint with a commit on its task branch that is not in the published commit)
+stays `env_checkpoint_conflict`, correctly, because its row is the only copy of that commit.
+
+Like resolution, the transition has no caller in the channel yet; running it is a manual
+operator step.
 
 ## 3.5 Concurrency and leases
 
@@ -335,7 +385,14 @@ untracked, binary, mode or symlink content, including staged content later
 edited again; superseded when staged, unstaged and untracked work, deletions and
 modes are all published; foreign-node, tampered and newer uncovered checkpoints
 retained; a live lease `env_checkpoint_busy` with nothing removed and an expired
-one taken over; replay and an interrupted removal. `argus-accounts.test.ts` verifies that a `/complete` refused by the
+one taken over; replay and an interrupted removal. Supersession of an older checkpoint (3.4.2):
+the unborn whole-tree shape unblocks the fence while the content difference is recorded and
+resolution still refuses; an older checkpoint with an unpublished task-branch commit stays
+blocked; no proof, blank reason, another task's proof, a newer head that is not the published
+commit, reversed or self references, an earlier attempt written later, and wrong pins are
+refused; missing older bytes are `env_checkpoint_unavailable`, and damaged or removed bytes, or
+a record naming another successor, digest, attempt or format, block again; retention keeps the
+superseded checkpoint. `argus-accounts.test.ts` verifies that a `/complete` refused by the
 API (409) still saves a checkpoint, since the attempt is marked complete only
 after the API accepts it.
 
@@ -362,8 +419,9 @@ task's checkpoint directory in the store unblocks it.
   next attempt pins the exact checkpoint?
 - Should a task that finishes remove its checkpoints at once, instead of waiting
   for retention?
-- Should a checkpoint whose work a later published commit replaced (not merely
-  contains) be superseded too, and on what proof (3.8)?
+- Should a clean save whose head equals the published commit supersede older checkpoints
+  automatically (3.4.2), instead of the operator step? A supersession chain must reach the
+  restored checkpoint; a later checkpoint with different bytes and no record breaks it.
 - Should the store be a shared mount for `nanoclaw` host containers, with a
   stable `ARGUS_NODE_ID` per node, so a retry on another instance can restore?
 
@@ -379,7 +437,8 @@ task's checkpoint directory in the store unblocks it.
 # 6. Implementation Consequences
 
 - `integrations/nanoclaw/argus-checkpoint.ts`: `checkpointTaskWorkspace`,
-  `restoreTaskWorkspace`, `RestoreProof`, `supersedeCheckpoints`, `checkpointRef`, `parseCheckpointRef`, `isSensitive`,
+  `restoreTaskWorkspace`, `RestoreProof`, `supersedeCheckpoints`, `resolveStaleCheckpoint`,
+  `supersedeOlderCheckpoint`, `checkpointRef`, `parseCheckpointRef`, `isSensitive`,
   with `argus-checkpoint.test.ts`. `argus-workspace.ts` exports `defaultGit` and
   `hasCredentials`.
 - `integrations/nanoclaw/argus.ts`: `workspacePreflight` restores before preparing
