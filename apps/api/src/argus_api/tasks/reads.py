@@ -8,9 +8,11 @@ import aiosqlite
 from argus_core.agents import AgentState
 from argus_core.continuation import effective
 from argus_core.custom_accounts import CustomConfig
+from argus_core.delivery_process import DeliveryProcess
 from argus_core.quota import failure_class
 from argus_core.task_edit import editable_fields
 from argus_core.tasks import Failover, ServingAccount, Task, TaskState
+from pydantic import ValidationError
 
 from argus_api.accounts.eligibility import engine_pool
 from argus_api.db import ts
@@ -87,6 +89,16 @@ async def _deps(conn: aiosqlite.Connection, task_id: str) -> list[str]:
         return [r[0] for r in await cur.fetchall()]
 
 
+def _process(raw: str | None) -> DeliveryProcess | None:
+    """The stored delivery process; one of an older shape reads as not refreshed."""
+    if raw is None:
+        return None
+    try:
+        return DeliveryProcess.model_validate(json.loads(raw))
+    except (ValidationError, json.JSONDecodeError):
+        return None
+
+
 async def _to_task(conn: aiosqlite.Connection, row: aiosqlite.Row) -> Task:
     data = dict(row)
     for f in _JSON_FIELDS:
@@ -103,6 +115,7 @@ async def _to_task(conn: aiosqlite.Connection, row: aiosqlite.Row) -> Task:
         if data[f] is not None:
             data[f] = json.loads(data[f])
     data["requires_approval"] = bool(data["requires_approval"])
+    data["delivery_process"] = _process(data.get("delivery_process"))
     data["continuation"] = effective(cont.load(row), data["acceptance"])
     data["version"] = row["updated_at"]
     data["editable_fields"] = editable_fields(

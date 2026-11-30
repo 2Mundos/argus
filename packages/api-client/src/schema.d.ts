@@ -3660,6 +3660,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tasks/{task_id}/process": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Process
+         * @description Refresh and return the task's delivery process: effective policy with source
+         *     and revision per field, every step with its skip, wait or block reason, and the
+         *     typed next action. Unread evidence fails closed.
+         */
+        get: operations["get_process_api_tasks__task_id__process_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tasks/{task_id}/progress": {
         parameters: {
             query?: never;
@@ -4351,6 +4373,11 @@ export interface components {
              */
             no_credential: number;
         };
+        /**
+         * ActionKind
+         * @enum {string}
+         */
+        ActionKind: "none" | "push_branch" | "open_pr" | "wait_pr" | "wait_ci" | "fix_ci" | "send_complete" | "wait_claim" | "wait_review" | "address_review" | "wait_forge_review" | "merge" | "request_merge" | "wait_acceptance" | "read_evidence" | "resolve_block";
         /** Actionable */
         Actionable: {
             authority: components["schemas"]["Authority"];
@@ -5685,6 +5712,7 @@ export interface components {
             created_by: string;
             /** @default response */
             deliverable?: components["schemas"]["Deliverable"];
+            delivery_process?: components["schemas"]["DeliveryProcess"] | null;
             /** Depends On */
             depends_on: string[];
             /** @default standard */
@@ -6866,6 +6894,24 @@ export interface components {
             status: "unknown" | "stale" | "conflict" | "fresh";
             stored: components["schemas"]["Evidence"];
         };
+        /** DeliveryProcess */
+        DeliveryProcess: {
+            current_step: components["schemas"]["StepKind"] | null;
+            deliverable: components["schemas"]["Deliverable"];
+            /** Head Sha */
+            head_sha?: string | null;
+            /** Invalidated */
+            invalidated?: components["schemas"]["StepKind"][];
+            next_action: components["schemas"]["ProcessNextAction"];
+            policy: components["schemas"]["EffectiveDeliveryPolicy"];
+            /**
+             * Refreshed At
+             * Format: date-time
+             */
+            refreshed_at: string;
+            /** Steps */
+            steps: components["schemas"]["ProcessStep"][];
+        };
         /**
          * DeliveryReconciliation
          * @description Move a task that failed `deliverable_missing` to review because its bound PR
@@ -7177,6 +7223,34 @@ export interface components {
              * @enum {string}
              */
             status?: "effective" | "unresolved" | "superseded";
+        };
+        /** EffectiveDeliveryPolicy */
+        EffectiveDeliveryPolicy: {
+            acceptance: components["schemas"]["EffectivePolicyField"];
+            auto_merge: components["schemas"]["EffectivePolicyField"];
+            before_pr: components["schemas"]["EffectivePolicyField"];
+            ci: components["schemas"]["EffectivePolicyField"];
+            deliverable: components["schemas"]["EffectivePolicyField"];
+            forge_review: components["schemas"]["EffectivePolicyField"];
+            independent_review: components["schemas"]["EffectivePolicyField"];
+            merge: components["schemas"]["EffectivePolicyField"];
+            review_policy: components["schemas"]["EffectivePolicyField"];
+            /** Revision */
+            revision: string;
+        };
+        /** EffectivePolicyField */
+        EffectivePolicyField: {
+            /** Revision */
+            revision: string;
+            /** Shadowed */
+            shadowed?: ("task" | "project" | "global" | "default")[];
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "task" | "project" | "global" | "default";
+            /** Value */
+            value: unknown;
         };
         /**
          * EffortModelRule
@@ -7996,6 +8070,27 @@ export interface components {
          * @enum {string}
          */
         EvidenceClass: "recorded_metadata" | "receipt_only" | "current_read" | "unobserved" | "unknown";
+        /** EvidenceRef */
+        EvidenceRef: {
+            /** Head Sha */
+            head_sha?: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "branch" | "pr" | "checks" | "independent_review" | "forge_review" | "task";
+            /** Observed At */
+            observed_at?: string | null;
+            /** Ref */
+            ref?: string | null;
+            /**
+             * Stale
+             * @default false
+             */
+            stale?: boolean;
+            /** State */
+            state: string;
+        };
         /** Execution */
         Execution: {
             /** Account Id */
@@ -10325,6 +10420,11 @@ export interface components {
             /** Text */
             text: string;
         };
+        /**
+         * PolicyField
+         * @enum {string}
+         */
+        PolicyField: "deliverable" | "independent_review" | "review_policy" | "forge_review" | "ci" | "acceptance" | "auto_merge" | "merge" | "before_pr";
         /** PolicyReport */
         PolicyReport: {
             /** Days */
@@ -11016,6 +11116,35 @@ export interface components {
              * @enum {string}
              */
             owner_status?: "live" | "stale" | "ended" | "unknown";
+        };
+        /** ProcessNextAction */
+        ProcessNextAction: {
+            action: components["schemas"]["ActionKind"];
+            /**
+             * Actor
+             * @enum {string}
+             */
+            actor: "worker" | "argus" | "reviewer" | "owner" | "none";
+            /** Args */
+            args?: {
+                [key: string]: unknown;
+            };
+            progress_kind?: components["schemas"]["ProgressKind"] | null;
+            /** Reason */
+            reason: string;
+            step?: components["schemas"]["StepKind"] | null;
+        };
+        /** ProcessStep */
+        ProcessStep: {
+            /** Evidence */
+            evidence?: components["schemas"]["EvidenceRef"][];
+            kind: components["schemas"]["StepKind"];
+            policy?: components["schemas"]["PolicyField"] | null;
+            /** Reason */
+            reason: string;
+            /** Required */
+            required: boolean;
+            status: components["schemas"]["StepStatus"];
         };
         /**
          * ProgressKind
@@ -12833,6 +12962,16 @@ export interface components {
             items?: components["schemas"]["Steer"][];
         };
         /**
+         * StepKind
+         * @enum {string}
+         */
+        StepKind: "completion" | "branch" | "pr_open" | "ci" | "code_review" | "forge_review" | "merge" | "acceptance";
+        /**
+         * StepStatus
+         * @enum {string}
+         */
+        StepStatus: "done" | "waived" | "pending" | "waiting" | "failed" | "blocked" | "unknown" | "skipped";
+        /**
          * StewardState
          * @description The newest PR steward event (PR steward spec 3.5): a repair requested, a repair
          *     pushed, or the steward stopped with a decision.
@@ -12983,6 +13122,7 @@ export interface components {
             created_by: string;
             /** @default response */
             deliverable?: components["schemas"]["Deliverable"];
+            delivery_process?: components["schemas"]["DeliveryProcess"] | null;
             /** Depends On */
             depends_on: string[];
             /** @default standard */
@@ -13467,6 +13607,7 @@ export interface components {
             decision_ids: string[];
             /** @default response */
             deliverable?: components["schemas"]["Deliverable"];
+            delivery_process?: components["schemas"]["DeliveryProcess"] | null;
             /** Depends On */
             depends_on: string[];
             /** @default standard */
@@ -13908,6 +14049,7 @@ export interface components {
             created_by: string;
             /** @default response */
             deliverable?: components["schemas"]["Deliverable"];
+            delivery_process?: components["schemas"]["DeliveryProcess"] | null;
             /** Depends On */
             depends_on: string[];
             /** @default standard */
@@ -21844,6 +21986,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PriorWorkspace"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_process_api_tasks__task_id__process_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryProcess"];
                 };
             };
             /** @description Validation Error */

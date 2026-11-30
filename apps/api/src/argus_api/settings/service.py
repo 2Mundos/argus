@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import aiosqlite
+from argus_core.delivery_process import resolve_field
 from argus_core.difficulty import as_jsonable, parse_difficulty_executors
 from argus_core.execution_chains import ExecutionChains
 from argus_core.settings import (
@@ -192,25 +193,42 @@ async def _setting(
             ),
         )
 
-    project_row = None if scope == GLOBAL else await _row(conn, scope, key)
-    if project_row is not None:
-        return SettingValue(
-            key=key,
-            value=json.loads(project_row["value"]),
-            source="project",
-            updated_at=datetime.fromisoformat(project_row["updated_at"]),
-            updated_by=project_row["updated_by"],
-        )
-    global_row = await _row(conn, GLOBAL, key)
-    if global_row is not None:
-        return SettingValue(
-            key=key,
-            value=json.loads(global_row["value"]),
-            source="global",
-            updated_at=datetime.fromisoformat(global_row["updated_at"]),
-            updated_by=global_row["updated_by"],
-        )
-    return SettingValue(key=key, value=defn.default, source="default")
+    source, row = resolve_field(await _layer_rows(conn, scope, key))
+    if row is None or source == "task" or source == "default":
+        return SettingValue(key=key, value=defn.default, source="default")
+    return SettingValue(
+        key=key,
+        value=json.loads(row["value"]),
+        source=source,
+        updated_at=datetime.fromisoformat(row["updated_at"]),
+        updated_by=row["updated_by"],
+    )
+
+
+async def _layer_rows(
+    conn: aiosqlite.Connection, scope: str, key: str
+) -> dict[str, aiosqlite.Row | None]:
+    """The stored layers of a plain key that are set, and the default (as None)."""
+    rows: dict[str, aiosqlite.Row | None] = {}
+    if scope != GLOBAL and (row := await _row(conn, scope, key)) is not None:
+        rows["project"] = row
+    if (row := await _row(conn, GLOBAL, key)) is not None:
+        rows["global"] = row
+    rows["default"] = None
+    return rows
+
+
+async def setting_layers(
+    conn: aiosqlite.Connection, scope: str, key: str
+) -> dict[str, Any]:
+    """Every set layer of a plain key with its value, for `resolve_field`."""
+    defn = registry.definition(key)
+    if defn is None:
+        raise ValidationFailedError(f"unknown setting key: {key}", code="unknown_key")
+    return {
+        source: defn.default if row is None else json.loads(row["value"])
+        for source, row in (await _layer_rows(conn, scope, key)).items()
+    }
 
 
 async def global_value(conn: aiosqlite.Connection, key: str) -> Any:

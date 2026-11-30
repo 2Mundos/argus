@@ -847,6 +847,13 @@ async def task_resumability_preflight(
 
 
 @tool(ANYONE)
+async def get_task_process(ctx: Context, task_id: str) -> dict:
+    """Refresh and read the task's delivery process: effective policy (source and
+    revision per field), steps with skip, wait or block reasons, and next_action."""
+    return await _call(ctx, "GET", f"/tasks/{task_id}/process")
+
+
+@tool(ANYONE)
 async def get_task_delivery(ctx: Context, task_id: str) -> dict | None:
     """Bounded read-only delivery projection for a task's PR (inbox review evidence).
     Top-level: pr, pr_state (open|merged|closed|unknown; unknown means unread, not open),

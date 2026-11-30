@@ -1,0 +1,189 @@
+---
+status: partial
+created: 2026-11-29
+updated: 2026-11-30
+---
+
+# Task delivery process
+
+# 1. Purpose and Scope
+
+A code task moves through a branch, a pull request, CI, independent code review, the
+forge's agentic review, a merge and acceptance. Which of those apply depends on the
+[deliverable](task-deliverable.spec.md), on [settings](settings.spec.md) at three
+layers and on the task's own input. Workers, the inbox and the dashboard each
+re-derived that combination, and each could get it wrong differently.
+
+This spec adds one authoritative, persisted **delivery process** per task: the
+effective policy with the source and revision of every field, every step in delivery
+order with its status and the reason it is skipped, waiting or blocked, the evidence
+each step rests on, the current step and a typed next action.
+
+In scope: core resolution and step rules (`argus_core.delivery_process`), the
+`tasks.delivery_process` column, `GET /api/tasks/{id}/process`, MCP
+`get_task_process`, the projection on task reads, the dashboard badge, and the audit
+event for a changed policy revision.
+
+# 2. Non-Goals
+
+- Driving anything from the projection. The finalization gates, the merge gate and
+  `argus-task` keep their own checks; this projection reports, it does not decide a
+  transition (see Open items).
+- Spawning reviewers or completing a worker attempt.
+- New progress kinds. `next_action.progress_kind` uses only the existing
+  `ProgressKind` values.
+- Forge writes. The refresh reads the forge through `delivery_of`, never inside the
+  write transaction.
+
+# 3. Decisions Made
+
+## 3.1 Storage
+
+Migration `0097_task_delivery_process.sql` adds `tasks.delivery_process`, a JSON
+document matching `DeliveryProcess`, or `NULL` when never refreshed. A stored document
+that no longer validates reads as `NULL`. A refresh does not bump `updated_at`: it is
+not an edit of the task.
+
+## 3.2 Precedence
+
+`resolve_field` in `argus_core.delivery_process` is the only place that orders layers:
+**task > project > global > default**. A layer is set when present, even with a falsy
+value; the default layer is always present. `settings_svc._setting` resolves stored
+settings through it, so settings reads and the projection cannot disagree.
+
+## 3.3 Effective policy
+
+Each field is an `EffectivePolicyField`: `value`, `source`, `revision` (SHA-256 of the
+canonical JSON value) and `shadowed` (weaker layers that were set). `policy.revision`
+hashes every field's name, source and revision, so moving a value to another layer
+changes it.
+
+| Field | Layers |
+| --- | --- |
+| `deliverable` | the task's value; `task` when the creator sent it, else the layer of `task_default_deliverable` named in `task.created` |
+| `independent_review` | `review.independent`; a `code_review` task has a task layer `mode: off` |
+| `review_policy` | `review.policy` |
+| `forge_review` | `review.forge_agentic` |
+| `ci` | default `true` (the ladder requires green checks) |
+| `acceptance` | `review.acceptance` |
+| `auto_merge` | `delivery.auto_merge` |
+| `merge` | default `false`; `delivery.auto_merge` layers only for `pr_merged`; a task layer `false` for an owner's `deny_merge`, else `true` for `allow_merge` |
+| `before_pr` | `review.before_pr` |
+
+`merge` agrees with `readiness.decide_merge(...).authorized` for every combination;
+worker-trust input is never authority (task deliverable 3.3.1).
+
+When `policy.revision` differs from the stored one, the refresh records
+`task.delivery_process_revised` with `from`, `to` and the changed fields with their
+source and revision.
+
+## 3.4 Steps
+
+Every task lists all eight steps: `completion`, `branch`, `pr_open`, `ci`,
+`code_review`, `forge_review`, `merge`, `acceptance`. A step is required or
+`skipped`, and a skipped step names why: `deliverable_<d>_needs_no_<step>`,
+`deliverable_<d>_has_no_review_gate`, or `<field>_off_by_<source>` for a policy that
+turned it off. Independent code review, forge agentic review, CI and acceptance stay
+separate steps.
+
+| Deliverable | Required ladder steps |
+| --- | --- |
+| response, knowledge, artifact, subtasks | none |
+| `branch` | branch |
+| `pr_open` | branch, pr_open |
+| `pr_green` | branch, pr_open, ci |
+| `pr_merged` | branch, pr_open, ci, merge |
+
+`code_review` and `forge_review` apply only to `pr_green` and `pr_merged`, each when its
+policy is on. `completion` is always required; `acceptance` when `review.acceptance`
+is on.
+
+Order: with `before_pr` and independent review required, the branch is reviewed before
+Argus opens the PR (branch, completion, code_review, pr_open, ci, forge_review, merge,
+acceptance). A self-merging task (merge authorized, no independent review) merges
+before it completes. Otherwise: branch, pr_open, ci, completion, code_review,
+forge_review, merge, acceptance.
+
+Statuses: `done`, `waived` (an operator waiver), `pending`, `waiting`, `failed`,
+`blocked`, `unknown`, `skipped`. Only `done` and `waived` satisfy a required step.
+`skipped` never does: checks whose combined state is `skipped` block the CI step with
+`ci_skipped_is_not_success`.
+
+## 3.5 Evidence and failing closed
+
+Each step carries `EvidenceRef`s (`kind`, `ref`, `head_sha`, `state`, `observed_at`,
+`stale`). Unread evidence is `unknown`, never success: no forge read (`ci_unread`), a
+task-reported PR the forge did not confirm (`pr_unread`), a branch never observed
+(`branch_unread`), forge reviews not read (`forge_review_unread`), a review child that
+ended without a verdict (`review_verdict_unknown`). A failed forge read is unread.
+
+The current head is the forge PR head, else the task-reported head. An approval, a
+change request, checks or forge reviews recorded for any other head are `stale`: the
+approval becomes `pending` and the checks and forge review `unknown`, all with
+`head_moved`, and the step is listed in `invalidated`. A merged PR satisfies CI.
+
+## 3.6 Current step and next action
+
+`current_step` is the first required step that is not satisfied. `next_action` has
+`action`, `actor` (`worker`, `argus`, `reviewer`, `owner`, `none`), `step`, `reason`,
+`progress_kind` and `args` (`task_id`, `pr`, `head_sha`, `child_id`).
+
+| Current step and status | Action | Actor | Progress kind |
+| --- | --- | --- | --- |
+| terminal task, or nothing left | `none` | none | |
+| task blocked | `resolve_block` | owner | |
+| any `unknown` | `read_evidence` | argus | |
+| branch pending | `push_branch` | worker | `commit_created` |
+| pr_open pending | `open_pr` | worker | `pr_opened` |
+| pr_open waiting (held for review) | `wait_pr` | argus | |
+| ci waiting | `wait_ci` | worker | `ci_running` |
+| ci failed or blocked | `fix_ci` | worker | `ci_failed` |
+| completion pending | `send_complete` | worker | |
+| code_review pending | `send_complete` while claimed, else `wait_review` | worker, argus | |
+| code_review waiting | `wait_review` | reviewer | |
+| code_review failed | `address_review` | worker | |
+| forge_review waiting | `wait_forge_review` | reviewer | |
+| merge pending (authorized) | `merge` | worker | |
+| merge waiting (not authorized or denied) | `request_merge` | owner | |
+| acceptance waiting | `wait_acceptance` | owner | |
+
+## 3.7 Reads
+
+`GET /api/tasks/{id}/process` reads the forge, then refreshes, stores and returns the
+projection. Task reads include the stored `delivery_process`. MCP `get_task_process`
+calls the route. The dashboard shows the next action as a badge on task detail.
+
+## Open items
+
+- Refresh on task transitions and forge events, not only on read.
+- Consumers: finalization, the merge gate, the inbox and `argus-task` reading the
+  projection instead of re-deriving it.
+- Handing a finished worker run to the independent reviewer from the projection.
+
+# 4. Open Questions
+
+None.
+
+# 5. Constraints
+
+- One precedence function; no copy of the layer order elsewhere.
+- No forge read inside a write transaction.
+
+# 6. Implementation Consequences
+
+- `packages/core/src/argus_core/delivery_process.py`, `tasks.py`
+- `apps/api/src/argus_api/tasks/delivery_process.py`, `routes.py`, `reads.py`
+- `apps/api/src/argus_api/settings/service.py`
+- `apps/api/src/argus_api/mcp_server.py`
+- `apps/api/src/argus_api/db/migrations/0097_task_delivery_process.sql`
+- `apps/dashboard/src/views/TaskDetail.tsx`
+- Tests: `packages/core/tests/test_delivery_process.py`,
+  `apps/api/tests/test_task_delivery_process.py`, `apps/api/tests/test_task_delivery.py`
+
+## Verification boundary
+
+- Verified by tests: precedence, step and status rules, fail-closed reads and
+  head-moved invalidation in core tables; layers, merge parity with
+  `decide_merge`, persistence and the revision event against SQLite with a fake
+  forge.
+- Not verified: a live forge read, and workers acting on `next_action`.

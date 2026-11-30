@@ -545,6 +545,15 @@ export function TaskDetail({
                   {task.pause_reason === "quota" && (
                     <span className="muted"> · paused · waiting for quota</span>
                   )}
+                  {task.delivery_process?.next_action?.action &&
+                    task.delivery_process.next_action.action !== "none" && (
+                      <span
+                        className="badge muted"
+                        title={task.delivery_process.next_action.reason}
+                      >
+                        {task.delivery_process.next_action.action}
+                      </span>
+                    )}
                   {task.block_reason && (
                     <span className="muted"> · {blockReasonText(task.block_reason)}</span>
                   )}

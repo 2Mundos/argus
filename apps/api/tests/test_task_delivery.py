@@ -1104,6 +1104,20 @@ def full_forge(pr_body, statuses=None, reviews=None, protection=None):
     return handler
 
 
+def test_rest_process_is_refreshed_persisted_and_on_the_task(client) -> None:
+    setup_repository(client)
+    forge(client, full_forge({"merged": False, "state": "open"}))
+    tid = review_task(client, "Answered")
+    got = client.get(f"/api/tasks/{tid}/process")
+    assert got.status_code == 200, got.text
+    process = got.json()
+    assert process["deliverable"] == "response"
+    assert process["current_step"] == "acceptance"
+    assert process["next_action"]["action"] == "wait_acceptance"
+    assert {s["kind"]: s["status"] for s in process["steps"]}["ci"] == "skipped"
+    assert client.get(f"/api/tasks/{tid}").json()["delivery_process"] == process
+
+
 def test_rest_merged_pr_flags_and_offers_the_existing_review_accept(client) -> None:
     setup_repository(client)
     forge(
