@@ -1,12 +1,13 @@
 """Server-owned delivery handoff keys and plans (task delivery process open items).
 
 Pure: no I/O. The API records dispatches and reconciles them against the forge."""
+
 from __future__ import annotations
 
 import hashlib
 import re
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -101,6 +102,25 @@ RunEndAction = Literal[
     "cancel",
 ]
 
+RUN_END_ACTIONS: frozenset[str] = frozenset(
+    (
+        "complete",
+        "fail",
+        "block",
+        "expire",
+        "release",
+        "requeue",
+        "cancel",
+    )
+)
+
+
+def as_run_end_action(end_action: str) -> RunEndAction | None:
+    """Narrow a worker or claim end string to a known run-end action."""
+    if end_action not in RUN_END_ACTIONS:
+        return None
+    return cast(RunEndAction, end_action)
+
 
 class HandoffPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -121,7 +141,7 @@ def plan_after_run_ended(
     """Whether a worker run end should enqueue server-owned delivery work.
 
     Uses the delivery projection only, not worker prose. Review handoff applies after
-  a successful completion that left independent review pending; merge dispatch when
+    a successful completion that left independent review pending; merge dispatch when
     the projection's next action is merge for the worker."""
     if identity is None or process is None:
         return None
@@ -160,6 +180,39 @@ def plan_after_run_ended(
     return HandoffPlan(
         action=DispatchAction.REVIEW_HANDOFF,
         reason="independent_review_after_worker_run",
+        pr=identity.url or identity.ref,
+        head_sha=identity.head_sha,
+    )
+
+
+def plan_after_approval(
+    *,
+    process: DeliveryProcess | None,
+    identity: PrIdentity | None,
+    independent_review_on: bool,
+) -> HandoffPlan | None:
+    """Enqueue an authorized worker merge after independent review approves.
+
+    The projection must name merge for the worker on the approved head; Argus never
+    merges from this path, it only requeues once all forge gates pass in reconcile."""
+    if not independent_review_on or identity is None or process is None:
+        return None
+    merge_step = next((s for s in process.steps if s.kind is StepKind.MERGE), None)
+    if merge_step is None or not merge_step.required:
+        return None
+    if merge_step.status not in (
+        StepStatus.PENDING,
+        StepStatus.UNKNOWN,
+        StepStatus.WAITING,
+    ):
+        return None
+    if process.next_action.action is not ActionKind.MERGE:
+        return None
+    if process.next_action.actor != "worker":
+        return None
+    return HandoffPlan(
+        action=DispatchAction.MERGE_DISPATCH,
+        reason="merge_after_independent_approval",
         pr=identity.url or identity.ref,
         head_sha=identity.head_sha,
     )

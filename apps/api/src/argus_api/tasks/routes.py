@@ -1135,6 +1135,20 @@ async def reconcile_pr(
     )
 
 
+@router.post("/{task_id}/reconcile-delivery-handoff")
+async def reconcile_delivery_handoff(
+    task_id: str, request: Request, db: DbDep, caller: ManagerDep
+) -> dict[str, Any]:
+    """Refresh the delivery projection, read the forge, and execute pending server
+    dispatches (review handoff or authorized merge requeue). Idempotent."""
+    from argus_api.tasks import delivery_handoff
+
+    outcomes = await delivery_handoff.reconcile_task(
+        db, request.app.state.pr_checker, task_id
+    )
+    return {"outcomes": outcomes}
+
+
 @router.post("/{task_id}/reconcile-delivery")
 async def reconcile_delivery(
     task_id: str,

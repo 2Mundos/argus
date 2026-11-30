@@ -35,6 +35,7 @@ class _Checker:
     async def delivery_of(self, conn, task):
         return self._delivery
 
+
 HEAD = "a" * 40
 PR = "https://github.com/acme/widget/pull/9"
 AT = datetime(2026, 11, 30, tzinfo=UTC)
@@ -109,10 +110,13 @@ async def _parent(db, deliverable: Deliverable = Deliverable.PR_MERGED):
 
 
 async def _events(db, task_id: str) -> list[str]:
-    async with db.read() as conn, conn.execute(
-        "SELECT kind FROM events WHERE subject_type = 'task' AND subject_id = ?",
-        (task_id,),
-    ) as cur:
+    async with (
+        db.read() as conn,
+        conn.execute(
+            "SELECT kind FROM events WHERE subject_type = 'task' AND subject_id = ?",
+            (task_id,),
+        ) as cur,
+    ):
         return [r[0] for r in await cur.fetchall()]
 
 
@@ -125,6 +129,35 @@ async def test_worker_run_ended_recorded_on_claim_end(db) -> None:
         row = await tasks_svc.task_row(tx.conn, parent.id)
         await delivery_handoff.on_claim_ended(tx, row, "fail")
     assert delivery_handoff.RUN_ENDED_EVENT in await _events(db, parent.id)
+
+
+@pytest.mark.asyncio
+async def test_worker_run_complete_enqueues_durable_dispatch(db) -> None:
+    parent = await _parent(db)
+    async with db.write() as tx:
+        from argus_api.tasks import delivery_process as proc
+        from argus_api.tasks import service as tasks_svc
+
+        await tx.conn.execute(
+            "UPDATE tasks SET state = 'in_review' WHERE id = ?", (parent.id,)
+        )
+        row = await tasks_svc.task_row(tx.conn, parent.id)
+        await proc.refresh(tx, parent.id, _forge())
+        row = await tasks_svc.task_row(tx.conn, parent.id)
+        await delivery_handoff.on_claim_ended(tx, row, "complete")
+        await delivery_handoff.on_claim_ended(tx, row, "complete")
+    assert delivery_handoff.RUN_ENDED_EVENT in await _events(db, parent.id)
+    async with (
+        db.read() as conn,
+        conn.execute(
+            "SELECT action, state FROM task_delivery_dispatches WHERE task_id = ?",
+            (parent.id,),
+        ) as cur,
+    ):
+        rows = await cur.fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == DispatchAction.REVIEW_HANDOFF.value
+    assert rows[0][1] == "pending"
 
 
 @pytest.mark.asyncio
@@ -167,7 +200,7 @@ async def test_reconcile_handoff_spawns_reviewer_idempotent(db) -> None:
             (key,),
         ) as cur:
             state = (await cur.fetchone())[0]
-        assert state in ("done", "pending", "failed")
+        assert state == "done"
 
 
 @pytest.mark.asyncio
@@ -204,3 +237,76 @@ async def test_forge_mismatch_fails_dispatch(db) -> None:
         outcomes = await delivery_handoff.reconcile(tx, row, ForgeRead(bad))
     assert outcomes
     assert outcomes[0].get("failed") == "forge_pr_identity_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_merge_dispatch_waits_until_forge_gates(db) -> None:
+    from argus_api.events import record
+    from argus_api.tasks import service as tasks_svc
+    from argus_api.tasks.deliverable import ForgeRead
+
+    parent = await _parent(db, deliverable=Deliverable.PR_MERGED)
+    async with db.write() as tx:
+        await settings_svc.put_setting(
+            tx, Path(), "demo", "delivery.auto_merge", True, "admin:test"
+        )
+        await tx.conn.execute(
+            "UPDATE tasks SET state = 'in_review', block_reason = 'awaiting_forge'"
+            " WHERE id = ?",
+            (parent.id,),
+        )
+        await record(
+            tx,
+            "test",
+            "task",
+            parent.id,
+            indep.PASSED_EVENT,
+            {"child_id": "rev1", "verdict": "approve", "pr": PR, "head_sha": HEAD},
+        )
+        from argus_api.tasks import delivery_process as proc
+
+        row = await tasks_svc.task_row(tx.conn, parent.id)
+        process = await proc.refresh(tx, parent.id, _forge())
+        assert await delivery_handoff.plan_and_enqueue_approval(
+            tx, row, process, approved_pr=PR, approved_head=HEAD
+        )
+    pending_ci = _forge()
+    pending_ci.checks_combined = CheckState.PENDING
+    pending_ci.checks = []
+    async with db.write() as tx:
+        row = await tasks_svc.task_row(tx.conn, parent.id)
+        outcomes = await delivery_handoff.reconcile(tx, row, ForgeRead(pending_ci))
+    assert outcomes and outcomes[0].get("waiting") == "merge_dispatch"
+    await delivery_handoff.reconcile_task(db, _Checker(_forge()), parent.id)
+
+
+@pytest.mark.asyncio
+async def test_failed_dispatch_tries_end_in_one_assistance_blocker(db) -> None:
+    from argus_api.tasks import service as tasks_svc
+
+    parent = await _parent(db)
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE tasks SET state = 'in_review' WHERE id = ?", (parent.id,)
+        )
+        from argus_api.tasks import delivery_process as proc
+
+        await proc.refresh(tx, parent.id, _forge())
+        row = await tasks_svc.task_row(tx.conn, parent.id)
+        await delivery_handoff.on_claim_ended(tx, row, "complete")
+    for _ in range(delivery_handoff.MAX_TRIES + 2):
+        await delivery_handoff.record_failed_try(db, parent.id, "boom")
+    async with db.read() as conn:
+        async with conn.execute(
+            "SELECT state, tries FROM task_delivery_dispatches WHERE task_id = ?",
+            (parent.id,),
+        ) as cur:
+            rows = [tuple(r) for r in await cur.fetchall()]
+        async with conn.execute(
+            "SELECT COUNT(*) FROM decisions WHERE subject_id = ? AND state = 'open'",
+            (parent.id,),
+        ) as cur:
+            opened = (await cur.fetchone())[0]
+    assert rows == [("failed", delivery_handoff.MAX_TRIES)]
+    assert opened == 1
+    assert (await _events(db, parent.id)).count(delivery_handoff.FAILED_EVENT) == 1

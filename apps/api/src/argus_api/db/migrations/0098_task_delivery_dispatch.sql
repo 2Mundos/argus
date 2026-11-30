@@ -10,6 +10,7 @@ CREATE TABLE task_delivery_dispatches (
   process_revision TEXT NOT NULL,
   state TEXT NOT NULL DEFAULT 'pending'
     CHECK (state IN ('pending', 'done', 'failed')),
+  tries INTEGER NOT NULL DEFAULT 0,
   failure TEXT,
   created_at TEXT NOT NULL,
   closed_at TEXT

@@ -7,8 +7,10 @@ docs/specs/task-delivery-process.spec.md open items.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +20,10 @@ from argus_core.decisions import MERGE_ASSISTANCE_RESOURCE
 from argus_core.delivery_handoff import (
     DispatchAction,
     HandoffPlan,
+    PrIdentity,
+    as_run_end_action,
     dispatch_dedupe_key,
+    plan_after_approval,
     plan_after_run_ended,
     validated_pr_identity,
 )
@@ -33,11 +38,14 @@ from argus_api.tasks.finalization import WORKER_ENDS
 
 log = logging.getLogger(__name__)
 
+_FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+
 ACTOR = "system:delivery-handoff"
 RUN_ENDED_EVENT = "task.worker_run_ended"
 DISPATCHED_EVENT = "task.delivery_dispatch_done"
 FAILED_EVENT = "task.delivery_dispatch_failed"
 PATH = Path("data/model-policy.json")
+MAX_TRIES = 3
 
 
 async def _stored_process(row: aiosqlite.Row) -> DeliveryProcess | None:
@@ -84,11 +92,43 @@ async def plan_and_enqueue(
     process: DeliveryProcess,
 ) -> bool:
     """Enqueue durable delivery work from a refreshed projection."""
+    run_end = as_run_end_action(end_action)
+    if run_end is None:
+        return False
     ir_on = await _independent_on(tx.conn, row)
     identity = _task_pr_identity(row)
     plan = plan_after_run_ended(
         process=process,
-        end_action=end_action,  # type: ignore[arg-type]
+        end_action=run_end,
+        identity=identity,
+        independent_review_on=ir_on,
+    )
+    if plan is None:
+        return False
+    return await _enqueue(tx, row, row["attempt"], plan, process.policy.revision)
+
+
+async def plan_and_enqueue_approval(
+    tx: Tx,
+    row: aiosqlite.Row,
+    process: DeliveryProcess,
+    *,
+    approved_pr: str | None,
+    approved_head: str | None,
+) -> bool:
+    """Enqueue merge dispatch after independent review approval at an exact head."""
+    head = (approved_head or "").lower()
+    if not _FULL_SHA.fullmatch(head):
+        return False
+    ir_on = await _independent_on(tx.conn, row)
+    ref = approved_pr or ""
+    identity = PrIdentity(
+        ref=ref,
+        url=ref if ref.startswith("http") else None,
+        head_sha=head,
+    )
+    plan = plan_after_approval(
+        process=process,
         identity=identity,
         independent_review_on=ir_on,
     )
@@ -146,7 +186,7 @@ async def pending_for(conn: aiosqlite.Connection, task_id: str) -> list[aiosqlit
         " WHERE task_id = ? AND state = 'pending' ORDER BY created_at, dedupe_key",
         (task_id,),
     ) as cur:
-        return await cur.fetchall()
+        return list(await cur.fetchall())
 
 
 async def reconcile(
@@ -215,12 +255,19 @@ def _identity_from_forge(
         if forge.delivery.head is not None:
             forge_head = forge.delivery.head.sha
         forge_pr = forge.delivery.pr
-    identity = _task_pr_identity(row)
+    acceptance = json.loads(row["acceptance"] or "[]")
+    identity = validated_pr_identity(
+        effective_cont(cont.load(row), acceptance),
+        forge_head=forge_head,
+        forge_pr=forge_pr,
+    )
     if identity is None:
         return None
-    if forge_head is not None and identity.head_sha != forge_head.lower():
+    if not indep._same_sha(identity.head_sha, head):
         return None
-    if forge_pr is not None and not indep._same_pr(forge_pr, pr):
+    if not indep._same_pr(pr, identity.ref) and not (
+        identity.url and indep._same_pr(pr, identity.url)
+    ):
         return None
     return identity
 
@@ -266,15 +313,34 @@ async def _merge_dispatch(
     forge: Any,
     actor: str,
 ) -> bool:
+    from datetime import timedelta
+
+    from argus_core.delivery import PrState
+
     from argus_api.tasks import independent_review as indep
-    from argus_api.tasks import merge_resume
+    from argus_api.tasks import merge_resume, readiness
 
     if row["state"] != TaskState.IN_REVIEW.value:
         return False
     approved_pr, approved_head = await indep.reviewed_approval_of(tx.conn, row["id"])
     if not approved_head or not indep._same_sha(approved_head, identity.head_sha):
         return False
-    if not indep._same_pr(approved_pr, identity.ref):
+    if approved_pr and not (
+        indep._same_pr(approved_pr, identity.ref)
+        or (identity.url and indep._same_pr(approved_pr, identity.url))
+    ):
+        return False
+    seen = forge.delivery if forge is not None else None
+    if seen is None or seen.head is None:
+        return False
+    if seen.pr_state is not PrState.OPEN or seen.stale:
+        return False
+    if tx.now - seen.checked_at > timedelta(seconds=indep.FORGE_FRESH_S):
+        return False
+    forge_policy = readiness.forge_review_policy(
+        await settings_svc.forge_agentic_review_required(tx.conn, row["project"])
+    )
+    if not readiness.pr_gate(seen, forge_policy).ready:
         return False
     return await merge_resume.resume_merge(
         tx, row, forge, approved_pr, approved_head, actor
@@ -293,7 +359,9 @@ async def _done(tx: Tx, key: str, data: dict[str, Any]) -> None:
         row = await cur.fetchone()
     if row is None:
         return
-    await record(tx, ACTOR, "task", row["task_id"], DISPATCHED_EVENT, data | {"dedupe_key": key})
+    await record(
+        tx, ACTOR, "task", row["task_id"], DISPATCHED_EVENT, data | {"dedupe_key": key}
+    )
 
 
 async def _fail(tx: Tx, key: str, reason: str) -> None:
@@ -319,7 +387,12 @@ async def _fail(tx: Tx, key: str, reason: str) -> None:
 
 
 async def _assistance_if_needed(
-    tx: Tx, row: aiosqlite.Row, pr: str, head: str, actor: str
+    tx: Tx,
+    row: aiosqlite.Row,
+    pr: str,
+    head: str,
+    actor: str,
+    reason: str = "could not verify the PR against the forge",
 ) -> None:
     from argus_core.decisions import Audience, DecisionKind
 
@@ -339,8 +412,8 @@ async def _assistance_if_needed(
         subject_id=row["id"],
         kind=DecisionKind.QUESTION,
         question=(
-            f"Delivery handoff for {row['title']!r} could not verify {pr} at {head}"
-            f" against the forge. Merge or fix the PR, then reconcile delivery."
+            f"Delivery handoff for {row['title']!r} failed for {pr} at {head}:"
+            f" {reason}. Merge or fix the PR, then reconcile delivery."
         ),
         options=None,
         audience=Audience.ORCHESTRATOR,
@@ -353,12 +426,35 @@ async def _assistance_if_needed(
     )
 
 
+async def after_approval_handoff(
+    tx: Tx,
+    row: aiosqlite.Row,
+    forge: Any,
+    *,
+    approved_pr: str | None,
+    approved_head: str | None,
+    actor: str = ACTOR,
+) -> None:
+    """Refresh, enqueue merge dispatch, and reconcile within the approval transaction."""
+    from argus_api.tasks import delivery_process as proc
+
+    delivery = (
+        forge.delivery if forge is not None and forge.delivery is not None else None
+    )
+    process = await proc.refresh(tx, row["id"], delivery)
+    enqueued = await plan_and_enqueue_approval(
+        tx, row, process, approved_pr=approved_pr, approved_head=approved_head
+    )
+    if enqueued:
+        await reconcile(tx, row, forge, actor=actor)
+
+
 async def on_claim_ended(
     tx: Tx,
     row: aiosqlite.Row,
     end_action: str,
 ) -> None:
-    """Called when a claim ends; records the structural run-ended signal only."""
+    """Record worker run end and enqueue durable handoff work from the projection."""
     if end_action not in WORKER_ENDS and end_action not in (
         "expire",
         "release",
@@ -366,8 +462,17 @@ async def on_claim_ended(
     ):
         return
     process = await _stored_process(row)
+    if process is None and end_action == "complete":
+        from argus_api.tasks import delivery_process as proc
+
+        process = await proc.refresh(tx, row["id"], None)
     rev = process.policy.revision if process else None
     await record_run_ended(tx, row, end_action, process_revision=rev)
+    if end_action == "complete" and process is not None:
+        from argus_api.tasks import service as tasks_svc
+
+        row = await tasks_svc.task_row(tx.conn, row["id"])
+        await plan_and_enqueue(tx, row, end_action, process)
 
 
 async def reconcile_task(
@@ -390,17 +495,65 @@ async def reconcile_task(
 
 async def sweep(db: Database, checker: Any, limit: int = 10) -> int:
     """Reconcile pending dispatches for tasks that have them."""
-    async with db.read() as conn, conn.execute(
-        "SELECT DISTINCT task_id FROM task_delivery_dispatches"
-        " WHERE state = 'pending' ORDER BY created_at LIMIT ?",
-        (limit,),
-    ) as cur:
+    async with (
+        db.read() as conn,
+        conn.execute(
+            "SELECT DISTINCT task_id FROM task_delivery_dispatches"
+            " WHERE state = 'pending' ORDER BY created_at LIMIT ?",
+            (limit,),
+        ) as cur,
+    ):
         ids = [r[0] for r in await cur.fetchall()]
     done = 0
     for task_id in ids:
         try:
             await reconcile_task(db, checker, task_id)
             done += 1
-        except Exception:
-            log.warning("delivery handoff reconcile failed for %s", task_id, exc_info=True)
+        except Exception as err:
+            log.warning(
+                "delivery handoff reconcile failed for %s", task_id, exc_info=True
+            )
+            await record_failed_try(db, task_id, f"{type(err).__name__}: {err}")
     return done
+
+
+async def record_failed_try(db: Database, task_id: str, reason: str) -> None:
+    """Count a failed dispatch try; at MAX_TRIES close it and open one assistance
+    blocker. The reconcile transaction rolled back, so this runs in its own write."""
+    from argus_api.tasks import service as tasks_svc
+
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE task_delivery_dispatches SET tries = tries + 1"
+            " WHERE task_id = ? AND state = 'pending'",
+            (task_id,),
+        )
+        async with tx.conn.execute(
+            "SELECT * FROM task_delivery_dispatches"
+            " WHERE task_id = ? AND state = 'pending' AND tries >= ?",
+            (task_id, MAX_TRIES),
+        ) as cur:
+            exhausted = list(await cur.fetchall())
+        for item in exhausted:
+            await _fail(tx, item["dedupe_key"], f"dispatch_failed: {reason}")
+        if exhausted:
+            row = await tasks_svc.task_row(tx.conn, task_id)
+            first = exhausted[0]
+            await _assistance_if_needed(
+                tx,
+                row,
+                first["pr"],
+                first["head_sha"],
+                ACTOR,
+                f"{MAX_TRIES} dispatch tries failed ({reason[:120]})",
+            )
+
+
+async def run(db: Database, checker: Any, interval_s: float) -> None:
+    """Background loop: reconcile pending dispatches (crash-safe, restart-safe)."""
+    while True:
+        await asyncio.sleep(interval_s)
+        try:
+            await sweep(db, checker)
+        except Exception:
+            log.exception("delivery handoff pass failed; trying again next interval")

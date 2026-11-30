@@ -13,7 +13,9 @@ from argus_core.continuation import (
 from argus_core.delivery import CheckState, PrState
 from argus_core.delivery_handoff import (
     DispatchAction,
+    PrIdentity,
     dispatch_dedupe_key,
+    plan_after_approval,
     plan_after_run_ended,
     validated_pr_identity,
 )
@@ -23,6 +25,7 @@ from argus_core.delivery_process import (
     PolicyField,
     PrEvidence,
     ProcessEvidence,
+    ReviewEvidence,
     build_process,
 )
 from argus_core.tasks import TaskState
@@ -97,9 +100,7 @@ def test_validated_pr_identity_requires_full_sha() -> None:
 
 
 def test_forge_readback_refuses_head_mismatch() -> None:
-    assert (
-        validated_pr_identity(_cont(), forge_head=OTHER, forge_pr=PR) is None
-    )
+    assert validated_pr_identity(_cont(), forge_head=OTHER, forge_pr=PR) is None
 
 
 def test_dispatch_dedupe_key_stable() -> None:
@@ -154,3 +155,75 @@ def test_plan_skips_non_complete_end() -> None:
         )
         is None
     )
+
+
+def test_plan_merge_dispatch_when_independent_off() -> None:
+    ev = ProcessEvidence(
+        head_sha=HEAD,
+        pr=PrEvidence(
+            ref=PR, url=PR, state=PrState.OPEN, head_sha=HEAD, source="forge"
+        ),
+        checks=CheckEvidence(head_sha=HEAD, combined=CheckState.SUCCESS),
+        independent_review=None,
+    )
+    proc = build_process(
+        task_id="t1",
+        state=TaskState.IN_REVIEW,
+        layers={
+            PolicyField.DELIVERABLE: {"default": "pr_merged"},
+            PolicyField.INDEPENDENT_REVIEW: {"default": {"mode": "off"}},
+            PolicyField.REVIEW_POLICY: {"default": {"mode": "off"}},
+            PolicyField.FORGE_REVIEW: {"default": False},
+            PolicyField.CI: {"default": True},
+            PolicyField.ACCEPTANCE: {"default": False},
+            PolicyField.AUTO_MERGE: {"default": True},
+            PolicyField.MERGE: {"default": True},
+            PolicyField.BEFORE_PR: {"default": False},
+        },
+        evidence=ev,
+        refreshed_at=NOW,
+    )
+    plan = plan_after_run_ended(
+        process=proc,
+        end_action="complete",
+        identity=validated_pr_identity(_cont()),
+        independent_review_on=False,
+    )
+    assert plan is not None
+    assert plan.action is DispatchAction.MERGE_DISPATCH
+
+
+def test_plan_after_approval_merge() -> None:
+    ev = ProcessEvidence(
+        head_sha=HEAD,
+        pr=PrEvidence(
+            ref=PR, url=PR, state=PrState.OPEN, head_sha=HEAD, source="forge"
+        ),
+        checks=CheckEvidence(head_sha=HEAD, combined=CheckState.SUCCESS),
+        independent_review=ReviewEvidence(verdict="approve", head_sha=HEAD),
+    )
+    proc = build_process(
+        task_id="t1",
+        state=TaskState.IN_REVIEW,
+        layers={
+            PolicyField.DELIVERABLE: {"default": "pr_merged"},
+            PolicyField.INDEPENDENT_REVIEW: {"default": {"mode": "different_model"}},
+            PolicyField.REVIEW_POLICY: {"default": {"mode": "off"}},
+            PolicyField.FORGE_REVIEW: {"default": False},
+            PolicyField.CI: {"default": True},
+            PolicyField.ACCEPTANCE: {"default": False},
+            PolicyField.AUTO_MERGE: {"default": True},
+            PolicyField.MERGE: {"default": True},
+            PolicyField.BEFORE_PR: {"default": False},
+        },
+        evidence=ev,
+        refreshed_at=NOW,
+    )
+    identity = PrIdentity(ref=PR, url=PR, head_sha=HEAD)
+    plan = plan_after_approval(
+        process=proc,
+        identity=identity,
+        independent_review_on=True,
+    )
+    assert plan is not None
+    assert plan.action is DispatchAction.MERGE_DISPATCH
