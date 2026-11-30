@@ -5,21 +5,19 @@ from datetime import datetime, timedelta
 import pytest
 from api_support import insert_agent
 from argus_api.accounts import service as accounts
+from argus_api.auth import Identity
 from argus_api.db import Database, ts
 from argus_api.decisions import service as decisions
-from argus_api.reaper import reap
-from argus_api.tasks import pause as task_pause
-from argus_api.tasks import service as tasks
-from argus_api.tasks import steers
-from argus_core.auth import Scope
-from argus_core.accounts import NativeSessionReport
-from argus_core.decisions import Ask, Audience, DecisionAnswer, DecisionKind
-from argus_core.tasks import TaskCreate
-from argus_api.auth import Identity
 from argus_api.decisions import store as decision_store
 from argus_api.errors import ConflictError
-from argus_api.tasks import quota_resume
-
+from argus_api.reaper import reap
+from argus_api.tasks import pause as task_pause
+from argus_api.tasks import quota_resume, steers
+from argus_api.tasks import service as tasks
+from argus_core.accounts import NativeSessionReport
+from argus_core.auth import Scope
+from argus_core.decisions import Ask, Audience, DecisionAnswer, DecisionKind
+from argus_core.tasks import TaskCreate
 
 A = "agent-a"
 ADMIN = Identity("t-admin", Scope.ADMIN, None, "test")
@@ -48,9 +46,11 @@ async def allow_steer(db: Database, agent: str = A) -> None:
 
 
 async def row(db: Database, task_id: str):
-    async with db.read() as conn:
-        async with conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)) as cur:
-            return await cur.fetchone()
+    async with (
+        db.read() as conn,
+        conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)) as cur,
+    ):
+        return await cur.fetchone()
 
 
 @pytest.fixture
@@ -117,9 +117,7 @@ async def test_answer_clears_ask_pause_delivers_internal_steer(
     assert after["pause_reason"] is None and after["state"] == "claimed"
 
 
-async def test_release_while_ask_paused_moves_to_blocked(
-    db: Database, claimed
-) -> None:
+async def test_release_while_ask_paused_moves_to_blocked(db: Database, claimed) -> None:
     async with db.write() as tx:
         asked = await decisions.ask(
             tx, A, claimed.id, Ask(attempt=claimed.attempt, question="Ship it?")
@@ -141,7 +139,9 @@ async def test_release_while_ask_paused_moves_to_blocked(
             (claimed.id,),
         ) as cur:
             payloads = [__import__("json").loads(r[0]) for r in await cur.fetchall()]
-    assert any(p.get("from") == "claimed" and p.get("to") == "blocked" for p in payloads)
+    assert any(
+        p.get("from") == "claimed" and p.get("to") == "blocked" for p in payloads
+    )
 
 
 async def test_paused_claim_skips_quiet_stall_timeout_and_shifts_on_resume(
@@ -187,7 +187,9 @@ async def test_paused_claim_skips_quiet_stall_timeout_and_shifts_on_resume(
     )
 
 
-async def test_quota_pause_keeps_lease_and_wakes_on_recover(db: Database, claimed) -> None:
+async def test_quota_pause_keeps_lease_and_wakes_on_recover(
+    db: Database, claimed
+) -> None:
     async with db.write() as tx:
         await tx.conn.execute(
             "INSERT INTO accounts (id, name, provider, kind, secret_ref, state,"
@@ -250,7 +252,9 @@ async def test_second_ask_while_paused_conflicts(db: Database, claimed) -> None:
     assert exc.value.code == "already_paused"
 
 
-async def test_set_pause_quota_is_idempotent_for_same_account(db: Database, claimed) -> None:
+async def test_set_pause_quota_is_idempotent_for_same_account(
+    db: Database, claimed
+) -> None:
     async with db.write() as tx:
         await tx.conn.execute(
             "INSERT INTO accounts (id, name, provider, kind, secret_ref, state,"

@@ -45,13 +45,12 @@ async def set_pause(
     409 `already_paused` when a different pause is already set."""
     row = await _owned(tx, task_id, attempt, agent_id)
     if reason == "quota" and not account_id:
-        raise ConflictError("quota pause needs pause_account_id", code="account_required")
+        raise ConflictError(
+            "quota pause needs pause_account_id", code="account_required"
+        )
     if row["pause_reason"] is not None:
         same = row["pause_reason"] == reason and (
-            (
-                reason == "quota"
-                and row["pause_account_id"] == account_id
-            )
+            (reason == "quota" and row["pause_account_id"] == account_id)
             or (
                 reason == "ask"
                 and (
@@ -108,7 +107,9 @@ async def clear_pause(
         row = await cur.fetchone()
     if row is None:
         return None
-    return await _clear_row(tx, row, cleared_by=cleared_by, steer_message=steer_message, actor=actor)
+    return await _clear_row(
+        tx, row, cleared_by=cleared_by, steer_message=steer_message, actor=actor
+    )
 
 
 async def clear_quota_pauses(
@@ -157,7 +158,9 @@ async def renew_paused(tx: Tx) -> list[PausedLease]:
     return renewed
 
 
-def shift_timeout(timeout_at: str | None, paused_at: str | None, now: datetime) -> str | None:
+def shift_timeout(
+    timeout_at: str | None, paused_at: str | None, now: datetime
+) -> str | None:
     """Advance `timeout_at` by the pause hold so a long hold never expires on the
     next reaper pass after resume."""
     if timeout_at is None or paused_at is None:

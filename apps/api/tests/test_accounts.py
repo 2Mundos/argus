@@ -274,14 +274,18 @@ async def test_recovery_is_considered_at_the_next_lease_without_preemption(
             store,
         )
     assert fallback.lease is None and fallback.next_account_id == o1
+    # Next account ends the attempt; the next claim leases the fallback.
+    async with db.write() as tx:
+        task = await tasks.claim(tx, A, [])
+    assert task is not None and task.id == task_id
     async with db.write() as tx:
         await accounts.lease(
             tx,
             A,
             ["anthropic", "openai"],
             store,
-            task_id=task_id,
-            attempt=attempt,
+            task_id=task.id,
+            attempt=task.attempt,
         )
     clock.advance(7200)
     async with db.write() as tx:
@@ -595,6 +599,10 @@ async def test_executor_exhaustion_stays_in_its_role(db: Database, store) -> Non
     assert result.lease is None
     assert result.next_account_id == c2
     assert ("engine", engine.account_id) in await active(db)
+    # Next account ends the attempt; the next claim keeps the executor role.
+    async with db.write() as tx:
+        task = await tasks.claim(tx, A, [])
+    assert task is not None and task.id == task_id
     async with db.write() as tx:
         await accounts.lease(
             tx,
@@ -602,8 +610,8 @@ async def test_executor_exhaustion_stays_in_its_role(db: Database, store) -> Non
             ["anthropic"],
             store,
             "executor",
-            task_id=task_id,
-            attempt=attempt,
+            task_id=task.id,
+            attempt=task.attempt,
         )
     assert ("executor", c2) in await active(db)
 

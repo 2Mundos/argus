@@ -513,9 +513,7 @@ def test_chain_quota_pause_in_place_when_no_next_and_steer(client: TestClient) -
     assert put(client, chain).status_code == 200
     project(client)
     boot = client.post("/api/agents/bootstrap-tokens", json={}, headers=ADMIN).json()
-    reg = client.post(
-        "/api/agents/register", json={"bootstrap_token": boot["token"]}
-    )
+    reg = client.post("/api/agents/register", json={"bootstrap_token": boot["token"]})
     assert reg.status_code == 201, reg.text
     worker = {"Authorization": f"Bearer {reg.json()['token']}"}
     # Declare steer so a quota with no next alternative can pause in place.

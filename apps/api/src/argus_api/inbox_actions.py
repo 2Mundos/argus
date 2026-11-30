@@ -70,6 +70,7 @@ Action = Literal[
     "set_project_repository",
     "raise_task_budget",
     "fix_account",
+    "refill_account",
     "retry_dependency",
     "inspect_stall",
     "reread",
@@ -211,12 +212,9 @@ async def _account_names(snap: Snapshot, tasks: dict[str, Task]) -> dict[str, st
     unknown is left out."""
     names: dict[str, str] = {}
     for task in tasks.values():
-        paused_quota = (
-            task.state is TaskState.CLAIMED and task.pause_reason == "quota"
-        )
+        paused_quota = task.state is TaskState.CLAIMED and task.pause_reason == "quota"
         blocked_account = (
-            task.state is TaskState.BLOCKED
-            and task.block_reason in _ACCOUNT_ACTIONS
+            task.state is TaskState.BLOCKED and task.block_reason in _ACCOUNT_ACTIONS
         )
         if not paused_quota and not blocked_account:
             continue

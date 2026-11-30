@@ -82,9 +82,7 @@ async def record_session(
     )
 
 
-async def set_cause(
-    tx: Tx, task_id: str, attempt: int, cause: ResumeCause
-) -> None:
+async def set_cause(tx: Tx, task_id: str, attempt: int, cause: ResumeCause) -> None:
     """Stamp an ending cause onto an existing native_session row (heartbeat may
     have stored the identity first). No-op when none is stored."""
     async with tx.conn.execute(

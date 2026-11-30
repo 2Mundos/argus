@@ -2049,53 +2049,53 @@ export async function main(argv, e = process.env, { claudeStub = CLAUDE_GATEWAY_
   const attempts = [];
   let outcome;
   try {
-  do {
-    outcome = await runAttempt(
-      executor,
-      opts,
-      e,
-      identity,
-      version,
-      cwd,
-      prompt,
-      snapshot,
-      selection,
-      deadline,
-      settings,
-    );
-    attempts.push(outcome.report);
-    if (
-      outcome.exit === 0 ||
-      !selection.has_next ||
-      outcome.report.timed_out ||
-      outcome.report.signal ||
-      outcome.report.interrupted ||
-      outcome.report.exit_code === 127 ||
-      outcome.report.blocked ||
-      /quota|rate.?limit|out of credits|unauthori[sz]ed|authentication|invalid.?api.?key|insufficient.*(credit|balance)/i.test(
-        outcome.report.tail + " " + outcome.report.stderr_tail,
+    do {
+      outcome = await runAttempt(
+        executor,
+        opts,
+        e,
+        identity,
+        version,
+        cwd,
+        prompt,
+        snapshot,
+        selection,
+        deadline,
+        settings,
+      );
+      attempts.push(outcome.report);
+      if (
+        outcome.exit === 0 ||
+        !selection.has_next ||
+        outcome.report.timed_out ||
+        outcome.report.signal ||
+        outcome.report.interrupted ||
+        outcome.report.exit_code === 127 ||
+        outcome.report.blocked ||
+        /quota|rate.?limit|out of credits|unauthori[sz]ed|authentication|invalid.?api.?key|insufficient.*(credit|balance)/i.test(
+          outcome.report.tail + " " + outcome.report.stderr_tail,
+        )
       )
-    )
-      break;
-    const previous = selection;
-    selection = selectModel(
-      snapshot,
-      selection.scope,
-      executor,
-      selection.model_attempt + 1,
-      outcome.report.executor_error?.kind || "executor_failed",
-    );
-    selection.previous_model = previous.configured_model;
-    if (previous.configured_effort)
-      Object.assign(selection, {
-        configured_effort: previous.configured_effort,
-        observed_effort: null,
-      });
-  } while (Date.now() < deadline);
-  const code = outcome.exit;
-  const report = { ...outcome.report, attempts };
-  releaseAttempt();
-  finish(code, report);
+        break;
+      const previous = selection;
+      selection = selectModel(
+        snapshot,
+        selection.scope,
+        executor,
+        selection.model_attempt + 1,
+        outcome.report.executor_error?.kind || "executor_failed",
+      );
+      selection.previous_model = previous.configured_model;
+      if (previous.configured_effort)
+        Object.assign(selection, {
+          configured_effort: previous.configured_effort,
+          observed_effort: null,
+        });
+    } while (Date.now() < deadline);
+    const code = outcome.exit;
+    const report = { ...outcome.report, attempts };
+    releaseAttempt();
+    finish(code, report);
   } finally {
     releaseAttempt();
   }
@@ -2146,8 +2146,7 @@ function holdAttempt(cwd, context, executor, model) {
     if (released) return;
     released = true;
     try {
-      if (fs.readFileSync(lockPath, "utf8").trim() === String(process.pid))
-        fs.unlinkSync(lockPath);
+      if (fs.readFileSync(lockPath, "utf8").trim() === String(process.pid)) fs.unlinkSync(lockPath);
     } catch {
       /* ignore */
     }

@@ -139,9 +139,13 @@ async def test_local_when_anthropic_exhausted_and_openai_disabled(
         )
     assert held.provider == "anthropic"
     await exhaust(db, store, anthropic_id, A, clock, task_id, attempt)
+    # Next account ends the attempt; the next claim picks local (openai disabled).
+    async with db.write() as tx:
+        task = await tasks.claim(tx, A, [])
+    assert task is not None and task.id == task_id
     async with db.write() as tx:
         got = await accounts.lease(
-            tx, A, RUNTIME, store, task_id=task_id, attempt=attempt
+            tx, A, RUNTIME, store, task_id=task.id, attempt=task.attempt
         )
     assert got.provider == "local"
     assert got.credential["base_url"] == "http://host.docker.internal:8080"

@@ -51,3 +51,5 @@ python-version = "3.12"
 addopts = "--import-mode=importlib"
 pythonpath = [".", "apps/api/tests", "scripts"]
 asyncio_mode = "auto"
+# Live preview data under /data can contain agent-written *.py that is not a test.
+norecursedirs = ["data", ".*", "build", "dist", "node_modules", "__pycache__"]

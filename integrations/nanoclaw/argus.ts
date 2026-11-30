@@ -2721,9 +2721,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
         await watchWorkspace(observation);
         if (!current) return; // watchWorkspace blocked the task
       }
-      const native_session = current
-        ? await observedNativeSession(account?.provider)
-        : undefined;
+      const native_session = current ? await observedNativeSession(account?.provider) : undefined;
       const { data } = await client.call("POST", "/agents/me/heartbeat", {
         leases: current
           ? [

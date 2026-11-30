@@ -812,11 +812,7 @@ async def report(
 
     # Session continuity 3.2: last alternative, no replacement account, quota, and
     # a steer-capable assignee → pause in place without stopping the runtime.
-    if (
-        body.reason == "quota"
-        and not has_account_failover
-        and not has_next_alternative
-    ):
+    if body.reason == "quota" and not has_account_failover and not has_next_alternative:
         async with tx.conn.execute(
             "SELECT a.runtime FROM tasks t JOIN agents a ON a.id = t.assignee_agent_id"
             " WHERE t.id = ?",

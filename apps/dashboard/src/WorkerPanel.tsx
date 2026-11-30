@@ -4,14 +4,7 @@ import { shortId } from "./format";
 import { useLiveData } from "./live";
 import { workerEvent } from "./liveEvents";
 
-export type WorkerKind =
-  | "busy"
-  | "idle"
-  | "draining"
-  | "quiet"
-  | "paused"
-  | "ended"
-  | "unknown";
+export type WorkerKind = "busy" | "idle" | "draining" | "quiet" | "paused" | "ended" | "unknown";
 
 export function workerKind(agent: Agent | undefined): WorkerKind {
   if (!agent) return "unknown";

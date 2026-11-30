@@ -98,6 +98,10 @@ async def test_0057_marks_pending_steers_dispatched(tmp_path: Path) -> None:
         await tx.conn.execute("ALTER TABLE tasks ADD COLUMN budget_usd REAL")
         await tx.conn.execute("ALTER TABLE tasks ADD COLUMN review_disposition TEXT")
         await tx.conn.execute("ALTER TABLE tasks ADD COLUMN execution_route TEXT")
+        await tx.conn.execute("ALTER TABLE tasks ADD COLUMN pause_reason TEXT")
+        await tx.conn.execute("ALTER TABLE tasks ADD COLUMN paused_at TEXT")
+        await tx.conn.execute("ALTER TABLE tasks ADD COLUMN pause_account_id TEXT")
+        await tx.conn.execute("ALTER TABLE tasks ADD COLUMN pause_decision_id TEXT")
         await tx.conn.execute(
             "CREATE TABLE task_integrations (task_id TEXT, integration_id TEXT)"
         )
@@ -111,6 +115,10 @@ async def test_0057_marks_pending_steers_dispatched(tmp_path: Path) -> None:
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN budget_usd")
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN review_disposition")
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN execution_route")
+        await tx.conn.execute("ALTER TABLE tasks DROP COLUMN pause_reason")
+        await tx.conn.execute("ALTER TABLE tasks DROP COLUMN paused_at")
+        await tx.conn.execute("ALTER TABLE tasks DROP COLUMN pause_account_id")
+        await tx.conn.execute("ALTER TABLE tasks DROP COLUMN pause_decision_id")
         await tx.conn.execute("DROP TABLE task_integrations")
         await tx.conn.execute(
             "UPDATE agents SET runtime = '{\"features\": [\"steer\"]}' WHERE id = 'a'"
@@ -266,8 +274,19 @@ async def test_0060_upgrade_keeps_data_and_reopen_is_a_no_op(tmp_path: Path) -> 
     migrations = load_migrations()
     assert migrations[59].name == "0060_account_auth_health_indexes.sql"
     db = await Database.open(path, migrations=migrations[:59])
+    # create_account wakes waiting tasks; stub columns a later migration adds.
+    async with db.write() as tx:
+        await tx.conn.execute("ALTER TABLE tasks ADD COLUMN pause_reason TEXT")
+        await tx.conn.execute("ALTER TABLE tasks ADD COLUMN paused_at TEXT")
+        await tx.conn.execute("ALTER TABLE tasks ADD COLUMN pause_account_id TEXT")
+        await tx.conn.execute("ALTER TABLE tasks ADD COLUMN pause_decision_id TEXT")
     [account_id] = await _accounts(db, "claude-1")
     await _fill(db, [account_id], 3)
+    async with db.write() as tx:
+        await tx.conn.execute("ALTER TABLE tasks DROP COLUMN pause_reason")
+        await tx.conn.execute("ALTER TABLE tasks DROP COLUMN paused_at")
+        await tx.conn.execute("ALTER TABLE tasks DROP COLUMN pause_account_id")
+        await tx.conn.execute("ALTER TABLE tasks DROP COLUMN pause_decision_id")
     await db.close()
     assert await _user_version(path) == 59
 

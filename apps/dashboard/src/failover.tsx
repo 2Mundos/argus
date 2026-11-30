@@ -70,9 +70,7 @@ export function TaskFailover({ task, now = Date.now() }: { task: FailoverInfo; n
             ) : (
               "until an account recovers"
             )}
-            {task.pause_reason === "quota" && (
-              <span className="muted"> · paused in place</span>
-            )}
+            {task.pause_reason === "quota" && <span className="muted"> · paused in place</span>}
           </dd>
         </div>
       )}

@@ -171,9 +171,7 @@ async def _plan(conn: aiosqlite.Connection, task_id: str) -> _Plan:
     reason it is not. Run before the forge read and again inside the write."""
     row = await tasks.task_row(conn, task_id)
     paused_ask = row["state"] == "claimed" and row["pause_reason"] == "ask"
-    if row["archived_at"] is not None or (
-        row["state"] != "blocked" and not paused_ask
-    ):
+    if row["archived_at"] is not None or (row["state"] != "blocked" and not paused_ask):
         raise Skip("not_blocked", audit=False)
     open_ids = await store.open_ids(conn, "task", task_id, (DecisionKind.QUESTION,))
     if not open_ids:

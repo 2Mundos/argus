@@ -6,7 +6,7 @@ See docs/specs/worker-lifecycle.spec.md 3.3.
 
 import json
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import aiosqlite
 from argus_core.continuation import (
@@ -517,7 +517,19 @@ def _usage_outcome_reason(action: Action, data: dict[str, Any]) -> str:
     return "no_report"  # complete, fail, block
 
 
-def _resume_cause(action: Action, data: dict[str, Any]) -> str | None:
+def _resume_cause(
+    action: Action, data: dict[str, Any]
+) -> (
+    Literal[
+        "quota",
+        "session_lost",
+        "agent_ended",
+        "released",
+        "review_rejected",
+        "auth_expired",
+    ]
+    | None
+):
     """Eligible native-resume cause for this attempt ending, or None (3.4)."""
     if action is Action.RELEASE:
         return "released"

@@ -225,6 +225,7 @@ LIST_COLUMNS = (
     "assignee_agent_id",
     "lease_expires_at",
     "block_reason",
+    "pause_reason",
     "progress_message",
     "progress_percent",
     "progress_at",
