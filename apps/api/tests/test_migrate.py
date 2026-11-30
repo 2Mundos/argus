@@ -485,3 +485,80 @@ async def test_0075_keeps_pools_and_accepts_the_builtin_pair(tmp_path: Path) -> 
                     )
     finally:
         await db.close()
+
+
+async def _task_columns(path: Path) -> list[tuple]:
+    async with (
+        aiosqlite.connect(path) as conn,
+        conn.execute(
+            'SELECT name, type, "notnull", dflt_value FROM '
+            "pragma_table_info('tasks') ORDER BY name"
+        ) as cur,
+    ):
+        return [tuple(r) for r in await cur.fetchall()]
+
+
+async def _schema(path: Path) -> list[tuple]:
+    async with (
+        aiosqlite.connect(path) as conn,
+        conn.execute("SELECT type, name FROM sqlite_master ORDER BY type, name") as cur,
+    ):
+        return [tuple(r) for r in await cur.fetchall()]
+
+
+async def test_0096_adds_pause_decision_id_from_95_and_from_zero(
+    tmp_path: Path,
+) -> None:
+    migrations = load_migrations()
+    assert migrations[94].name == "0095_task_pause.sql"
+    assert migrations[95].name == "0096_task_pause_decision.sql"
+    assert "pause_decision_id" not in migrations[94].sql
+
+    fresh = tmp_path / "fresh.db"
+    await (await Database.open(fresh, migrations=migrations)).close()
+
+    # A database that applied the original 0095 (no pause_decision_id).
+    old = tmp_path / "old.db"
+    await (await Database.open(old, migrations=migrations[:95])).close()
+    assert await _user_version(old) == 95
+    assert "pause_decision_id" not in [c[0] for c in await _task_columns(old)]
+    await (await Database.open(old, migrations=migrations)).close()
+
+    # The preview host: column added by hand, user_version raised to 96 by the
+    # operator, so the runner has nothing to apply and must not fail.
+    repaired = tmp_path / "repaired.db"
+    await (await Database.open(repaired, migrations=migrations[:95])).close()
+    async with aiosqlite.connect(repaired) as conn:
+        await conn.execute("ALTER TABLE tasks ADD COLUMN pause_decision_id TEXT")
+        await conn.execute("PRAGMA user_version = 96")
+        await conn.commit()
+    await (await Database.open(repaired, migrations=migrations)).close()
+
+    for path in (fresh, old, repaired):
+        assert await _user_version(path) == len(migrations)
+    assert await _task_columns(old) == await _task_columns(fresh)
+    assert await _task_columns(repaired) == await _task_columns(fresh)
+    assert await _schema(old) == await _schema(fresh)
+    names = [c[0] for c in await _task_columns(fresh)]
+    for col in ("pause_reason", "paused_at", "pause_account_id", "pause_decision_id"):
+        assert col in names
+
+
+async def test_claim_selects_pause_decision_id_on_hand_repaired_database(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "argus.db"
+    migrations = load_migrations()
+    await (await Database.open(path, migrations=migrations[:95])).close()
+    async with aiosqlite.connect(path) as conn:
+        await conn.execute("ALTER TABLE tasks ADD COLUMN pause_decision_id TEXT")
+        await conn.execute("PRAGMA user_version = 96")
+        await conn.commit()
+    db = await Database.open(path, migrations=migrations)
+    await insert_agent(db, "a")
+    await insert_project(db)
+    async with db.write() as tx:
+        await tasks.create_task(tx, TaskCreate(project="demo", title="t"), "admin:test")
+        claimed = await tasks.claim(tx, "a", [])
+    await db.close()
+    assert claimed is not None

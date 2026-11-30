@@ -4,5 +4,3 @@
 ALTER TABLE tasks ADD COLUMN pause_reason TEXT;
 ALTER TABLE tasks ADD COLUMN paused_at TEXT;
 ALTER TABLE tasks ADD COLUMN pause_account_id TEXT;
--- The QUESTION that opened an ask pause; answer clears only when it matches.
-ALTER TABLE tasks ADD COLUMN pause_decision_id TEXT;
