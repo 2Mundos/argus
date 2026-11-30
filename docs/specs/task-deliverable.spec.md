@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-11-29
+updated: 2026-11-30
 ---
 
 # Task deliverable
@@ -305,6 +305,11 @@ the task as its PR artifact, given `repository` (`https://host/owner/repo`),
   completion gate (3.4) looks for; `pr_green` and `pr_merged` still pass the
   closure gate (3.5) against the forge, and open checklist items still send a
   completion to review.
+- **Read back.** The gate and the delivery read treat a PR bound here as the
+  task's even when the forge shows it on another task's branch (a sibling's
+  branch), as long as the forge head is still the bound head; a moved head, a PR
+  that predates the task, or an unbound PR on another branch is still refused. A
+  squash-merged PR (`closed`, `merged=true`) reads as merged.
 
 What that means per state:
 

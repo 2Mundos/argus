@@ -1503,3 +1503,126 @@ def test_acceptance_off_records_that_the_task_was_not_reviewed(
         "verification_missing",
         "verification_missing",
     ]
+
+
+# -- a PR bound by reconciliation on a sibling task's branch ------------------------
+
+SIBLING = "argus/task-5ead5a3b"
+
+
+def bound_sibling_pr(client: TestClient, pull: dict, statuses=CI_OK, **bind_body):
+    """The 5cd84d87 case: an auto-merge `pr_merged` task on its own branch, holding a
+    PR the orchestrator bound but that the forge shows on a sibling's branch."""
+    assert client.put(AUTO_MERGE, json={"value": True}).status_code == 200
+    w = worker(client)
+    task_id = create(
+        client, "pr_merged", review="none", acceptance=["it is merged"]
+    ).json()["id"]
+    claimed = claim(client, w)
+    item = claimed["continuation"]["checklist"][0]["id"]
+    branch(client, w, claimed)  # declares `feat`, not the sibling's branch
+    forge(client, full_forge(pull, statuses=statuses))
+    res = bind(client, task_id, **bind_body)
+    assert res.status_code == 200, res.text
+    client.app.state.pr_checker._cache.clear()  # ty: ignore[unresolved-attribute]
+    done = [{"id": item, "status": "done", "evidence": "PR #12 merged"}]
+    return task_id, w, claimed, done
+
+
+def sibling(**extra) -> dict:
+    return open_pr(head={"sha": HEAD, "ref": SIBLING}, **extra)
+
+
+def test_a_bound_pr_on_a_sibling_branch_is_read_while_open(client: TestClient) -> None:
+    task_id, w, claimed, done = bound_sibling_pr(client, sibling())
+    res = complete(client, w, claimed, checklist=done)
+    assert (res.status_code, code(res)) == (422, "deliverable_missing")
+    advice = res.json()["detail"]["details"][0]
+    assert "merge the pull request" in advice, advice  # read, not "could not confirm"
+    assert state(client, task_id) == "claimed"
+
+
+def test_a_bound_pr_the_forge_reports_closed_and_merged_is_merged(
+    client: TestClient,
+) -> None:
+    task_id, w, claimed, done = bound_sibling_pr(client, sibling())
+    # GitHub reports a squash-merged PR as closed with merged=true.
+    forge(
+        client,
+        full_forge(
+            sibling(
+                state="closed",
+                merged=True,
+                created_at=SOON,
+                merged_at=SOON,
+                merge_commit_sha="d" * 40,
+            ),
+            statuses=CI_OK,
+        ),
+    )
+    client.app.state.pr_checker._cache.clear()  # ty: ignore[unresolved-attribute]
+    res = complete(client, w, claimed, checklist=done)
+    assert res.status_code == 200, res.text
+    assert state(client, task_id) == "succeeded"
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_a_sibling_pr_that_was_never_bound_or_moved_stays_refused(
+    client: TestClient, moved: bool
+) -> None:
+    """Without a binding, or once the head moved past the bound one, the PR is read
+    as another task's: the gate cannot confirm it."""
+    assert client.put(AUTO_MERGE, json={"value": True}).status_code == 200
+    w = worker(client)
+    task_id = create(
+        client, "pr_merged", review="none", acceptance=["it is merged"]
+    ).json()["id"]
+    claimed = claim(client, w)
+    item = claimed["continuation"]["checklist"][0]["id"]
+    branch(client, w, claimed)
+    pr_opened(client, w, claimed)  # worker-reported, not an orchestrator binding
+    if moved:
+        forge(client, full_forge(sibling(), statuses=CI_OK))
+        assert bind(client, task_id).status_code == 200
+        forge(
+            client,
+            full_forge(open_pr(head={"sha": OTHER, "ref": SIBLING}), statuses=CI_OK),
+        )
+        client.app.state.pr_checker._cache.clear()  # ty: ignore[unresolved-attribute]
+    else:
+        forge(client, full_forge(sibling(), statuses=CI_OK))
+    done = [{"id": item, "status": "done", "evidence": "PR #12 merged"}]
+    res = complete(client, w, claimed, checklist=done)
+    assert (res.status_code, code(res)) == (422, "deliverable_missing")
+    assert "could not confirm" in res.json()["detail"]["details"][0]
+    assert state(client, task_id) == "claimed"
+
+
+@pytest.mark.parametrize(
+    ("pull", "statuses", "want"),
+    [
+        (sibling(mergeable=False, mergeable_state="dirty"), CI_OK, "merge the pull"),
+        (sibling(), CI_RED, "merge the pull"),
+    ],
+)
+def test_a_bound_pr_that_is_red_or_unmergeable_is_still_not_merged(
+    client: TestClient, pull: dict, statuses: list, want: str
+) -> None:
+    task_id, w, claimed, done = bound_sibling_pr(client, pull, statuses)
+    res = complete(client, w, claimed, checklist=done)
+    assert (res.status_code, code(res)) == (422, "deliverable_missing")
+    assert want in res.json()["detail"]["details"][0]
+    assert state(client, task_id) == "claimed"
+
+
+def test_a_task_with_no_pr_artifact_keeps_the_no_pr_reason(client: TestClient) -> None:
+    assert client.put(AUTO_MERGE, json={"value": True}).status_code == 200
+    w = worker(client)
+    create(client, "pr_merged", review="none", acceptance=["it is merged"])
+    claimed = claim(client, w)
+    item = claimed["continuation"]["checklist"][0]["id"]
+    forge(client, full_forge(open_pr(), statuses=CI_OK))
+    done = [{"id": item, "status": "done", "evidence": "merged"}]
+    res = complete(client, w, claimed, checklist=done)
+    assert (res.status_code, code(res)) == (422, "deliverable_missing")
+    assert "pull request" in res.json()["detail"]["details"][0]
