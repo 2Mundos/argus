@@ -264,7 +264,8 @@ None.
 - Tests: `packages/core/tests/test_delivery_process.py`,
   `apps/api/tests/test_task_delivery_process.py`, `apps/api/tests/test_task_delivery.py`,
   `packages/core/tests/test_delivery_handoff.py`, `apps/api/tests/test_delivery_handoff.py`,
-  `packages/core/tests/test_delivery_dispatch.py`, `apps/api/tests/test_delivery_dispatch.py`
+  `packages/core/tests/test_delivery_dispatch.py`, `apps/api/tests/test_delivery_dispatch.py`,
+  `apps/api/tests/test_delivery_ladder.py`
 
 ## Verification boundary
 
@@ -272,5 +273,9 @@ None.
   head-moved invalidation in core tables; layers, merge parity with
   `decide_merge`, persistence and the revision event against SQLite with a fake
   forge; the run-end handoff end to end (worker API, review, approval, merge resume,
-  forge merge) and its refusals and merge blockers against a stateful fake forge.
+  forge merge) and its refusals and merge blockers against a stateful fake forge;
+  `test_delivery_ladder.py` keeps the whole contract honest offline: the persisted
+  step at each stage for `pr_open`, `pr_green` and `pr_merged`, auto-merge on and off,
+  review required and skipped, fail-closed negatives, late and cross-attempt
+  completion, a crash between dispatch and ack, and bounded recovery.
 - Not verified: a live forge read, and workers acting on `next_action`.
