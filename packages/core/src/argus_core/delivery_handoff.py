@@ -1,0 +1,165 @@
+"""Server-owned delivery handoff keys and plans (task delivery process open items).
+
+Pure: no I/O. The API records dispatches and reconciles them against the forge."""
+from __future__ import annotations
+
+import hashlib
+import re
+from enum import StrEnum
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from argus_core.continuation import ArtifactKind, EffectiveContinuation
+from argus_core.delivery_process import (
+    ActionKind,
+    DeliveryProcess,
+    StepKind,
+    StepStatus,
+)
+
+_FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+class DispatchAction(StrEnum):
+    REVIEW_HANDOFF = "review_handoff"
+    MERGE_DISPATCH = "merge_dispatch"
+
+
+class PrIdentity(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ref: str
+    url: str | None = None
+    head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
+def validated_pr_identity(
+    continuation: EffectiveContinuation | None,
+    *,
+    forge_head: str | None = None,
+    forge_pr: str | None = None,
+) -> PrIdentity | None:
+    """Structured PR + full head from task artifacts, optionally confirmed by the forge.
+
+    Without a forge read, the newest PR artifact with a full sha wins. With forge
+    fields, the task head must equal the forge head or the identity is refused."""
+    if continuation is None:
+        return None
+    prs = [a for a in continuation.artifacts if a.kind is ArtifactKind.PR]
+    if not prs:
+        return None
+    art = max(prs, key=lambda a: a.observed_at)
+    sha = (art.head_sha or "").lower()
+    if not _FULL_SHA.fullmatch(sha):
+        return None
+    if forge_head is not None:
+        live = forge_head.lower()
+        if not _FULL_SHA.fullmatch(live) or live != sha:
+            return None
+    if forge_pr is not None and art.ref and not _same_pr(art.ref, forge_pr):
+        return None
+    return PrIdentity(ref=art.ref, url=art.url, head_sha=sha)
+
+
+def _same_pr(a: str | None, b: str | None) -> bool:
+    if not a or not b:
+        return False
+    return a.rstrip("/").lower() == b.rstrip("/").lower()
+
+
+def dispatch_dedupe_key(
+    *,
+    task_id: str,
+    attempt: int,
+    process_revision: str,
+    action: DispatchAction | str,
+    pr: str,
+    head_sha: str,
+) -> str:
+    """Stable id for one handoff or merge dispatch at an exact head."""
+    material = "|".join(
+        (
+            task_id,
+            str(attempt),
+            process_revision,
+            str(action),
+            pr.rstrip("/").lower(),
+            head_sha.lower(),
+        )
+    )
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
+RunEndAction = Literal[
+    "complete",
+    "fail",
+    "block",
+    "expire",
+    "release",
+    "requeue",
+    "cancel",
+]
+
+
+class HandoffPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: DispatchAction
+    reason: str
+    pr: str
+    head_sha: str
+
+
+def plan_after_run_ended(
+    *,
+    process: DeliveryProcess | None,
+    end_action: RunEndAction,
+    identity: PrIdentity | None,
+    independent_review_on: bool,
+) -> HandoffPlan | None:
+    """Whether a worker run end should enqueue server-owned delivery work.
+
+    Uses the delivery projection only, not worker prose. Review handoff applies after
+  a successful completion that left independent review pending; merge dispatch when
+    the projection's next action is merge for the worker."""
+    if identity is None or process is None:
+        return None
+    if not independent_review_on:
+        if (
+            end_action == "complete"
+            and process.next_action.action is ActionKind.MERGE
+            and process.next_action.actor == "worker"
+        ):
+            return HandoffPlan(
+                action=DispatchAction.MERGE_DISPATCH,
+                reason="merge_step_pending_for_worker",
+                pr=identity.url or identity.ref,
+                head_sha=identity.head_sha,
+            )
+        return None
+    step = next((s for s in process.steps if s.kind is StepKind.CODE_REVIEW), None)
+    if step is None or not step.required:
+        return None
+    if end_action != "complete":
+        return None
+    if step.status is StepStatus.DONE:
+        return None
+    if step.status not in (
+        StepStatus.PENDING,
+        StepStatus.UNKNOWN,
+        StepStatus.WAITING,
+    ):
+        return None
+    if process.next_action.action not in (
+        ActionKind.WAIT_REVIEW,
+        ActionKind.SEND_COMPLETE,
+        ActionKind.READ_EVIDENCE,
+    ):
+        return None
+    return HandoffPlan(
+        action=DispatchAction.REVIEW_HANDOFF,
+        reason="independent_review_after_worker_run",
+        pr=identity.url or identity.ref,
+        head_sha=identity.head_sha,
+    )
