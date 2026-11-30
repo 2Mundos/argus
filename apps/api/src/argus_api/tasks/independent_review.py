@@ -1790,21 +1790,9 @@ async def _after_approval(
     if await settles_alone(tx.conn, parent) and not await decisions.open_ids(
         tx.conn, "task", parent_id, (DecisionKind.REVIEW,)
     ):
-        settled = await settle_or_wait(
+        await settle_or_wait(
             tx, parent, forge, reviewed, actor, reviewed_pr=reviewed_pr
         )
-        if not settled and forge is not None and reviewed:
-            from argus_api.tasks import delivery_handoff
-
-            parent = await tasks_svc._row(tx.conn, parent_id)
-            await delivery_handoff.after_approval_handoff(
-                tx,
-                parent,
-                forge,
-                approved_pr=reviewed_pr,
-                approved_head=reviewed,
-                actor=actor,
-            )
     elif review is not Review.NONE or open_items or forge_gated:
         await decisions.open_decision(
             tx,

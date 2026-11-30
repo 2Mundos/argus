@@ -218,6 +218,14 @@ async def _execute_one(
     if fresh is None:
         return {"dedupe_key": key, "skipped": "task_gone"}
     row = fresh
+    if (
+        item["action"] == DispatchAction.MERGE_DISPATCH.value
+        and row["state"] != TaskState.IN_REVIEW.value
+    ):
+        # The task moved on (a worker run already ended or it was settled): a late
+        # dispatch must not requeue it again or raise a second blocker.
+        await _done(tx, key, {"superseded": "task_not_in_review"})
+        return {"dedupe_key": key, "skipped": "task_not_in_review"}
     identity = _identity_from_forge(forge, row, pr, head)
     if identity is None:
         await _fail(tx, key, "forge_pr_identity_mismatch")
@@ -247,29 +255,29 @@ def _identity_from_forge(
     pr: str,
     head: str,
 ) -> Any:
+    """The dispatch's own PR and full head, confirmed against the forge read.
+
+    A moved head or a different PR (a late or out-of-order event) yields None."""
     from argus_api.tasks import independent_review as indep
 
-    forge_head = None
-    forge_pr = None
+    if not _FULL_SHA.fullmatch(head.lower()):
+        return None
     if forge is not None and forge.delivery is not None:
-        if forge.delivery.head is not None:
-            forge_head = forge.delivery.head.sha
-        forge_pr = forge.delivery.pr
-    acceptance = json.loads(row["acceptance"] or "[]")
-    identity = validated_pr_identity(
-        effective_cont(cont.load(row), acceptance),
-        forge_head=forge_head,
-        forge_pr=forge_pr,
-    )
-    if identity is None:
-        return None
-    if not indep._same_sha(identity.head_sha, head):
-        return None
-    if not indep._same_pr(pr, identity.ref) and not (
-        identity.url and indep._same_pr(pr, identity.url)
+        seen = forge.delivery
+        if seen.head is not None and not indep._same_sha(seen.head.sha, head):
+            return None
+        if seen.pr is not None and not indep._same_pr(seen.pr, pr):
+            return None
+    art = _task_pr_identity(row)
+    if (
+        art is not None
+        and not indep._same_pr(art.ref, pr)
+        and not (art.url and indep._same_pr(art.url, pr))
     ):
         return None
-    return identity
+    return PrIdentity(
+        ref=pr, url=pr if pr.startswith("http") else None, head_sha=head.lower()
+    )
 
 
 async def _row_fresh(conn: aiosqlite.Connection, task_id: str) -> aiosqlite.Row | None:
@@ -426,29 +434,6 @@ async def _assistance_if_needed(
     )
 
 
-async def after_approval_handoff(
-    tx: Tx,
-    row: aiosqlite.Row,
-    forge: Any,
-    *,
-    approved_pr: str | None,
-    approved_head: str | None,
-    actor: str = ACTOR,
-) -> None:
-    """Refresh, enqueue merge dispatch, and reconcile within the approval transaction."""
-    from argus_api.tasks import delivery_process as proc
-
-    delivery = (
-        forge.delivery if forge is not None and forge.delivery is not None else None
-    )
-    process = await proc.refresh(tx, row["id"], delivery)
-    enqueued = await plan_and_enqueue_approval(
-        tx, row, process, approved_pr=approved_pr, approved_head=approved_head
-    )
-    if enqueued:
-        await reconcile(tx, row, forge, actor=actor)
-
-
 async def on_claim_ended(
     tx: Tx,
     row: aiosqlite.Row,
@@ -461,6 +446,8 @@ async def on_claim_ended(
         "requeue",
     ):
         return
+    if _task_pr_identity(row) is None:
+        return  # no PR bound: no delivery to hand off, nothing to record
     process = await _stored_process(row)
     if process is None and end_action == "complete":
         from argus_api.tasks import delivery_process as proc

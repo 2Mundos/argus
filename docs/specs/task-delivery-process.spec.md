@@ -176,12 +176,28 @@ every step as `required, <status>`, `(current)` or `skipped: <reason>`, then
 - The dashboard and the worker tests read
   `integrations/nanoclaw/fixtures/delivery-process/` so the renderings cannot drift.
 
+## 3.9 Durable dispatch
+
+A worker `complete` and an independent-review approval enqueue a row in
+`task_delivery_dispatches` (migration `0098`), keyed by the SHA-256 of task, attempt,
+process revision, action, PR and full head. The primary key makes a duplicate, concurrent
+or replayed enqueue a no-op. A background loop and
+`POST /api/tasks/{id}/reconcile-delivery-handoff` read the forge outside the write
+transaction, then execute pending rows: a review handoff spawns one reviewer, a merge
+dispatch requeues the worker only when the approved head equals the live head and the
+forge gates pass. A head or PR that no longer matches closes the row `failed` and opens
+one assistance decision (late and out-of-order events never act on a stale head).
+An error counts a try; after `MAX_TRIES` (3) the row closes `failed` and one assistance
+decision opens, with no model retry. Argus never merges from this path.
+
 ## Open items
+
+- Merge dispatch after approval is planned and executed by `delivery_handoff`, but the
+  approval path still settles through `review_settle` and `merge_resume`; unify them.
 
 - Refresh on task transitions and forge events, not only on read.
 - Consumers: finalization, the merge gate, the inbox and `argus-task` reading the
   projection instead of re-deriving it.
-- Handing a finished worker run to the independent reviewer from the projection.
 
 # 4. Open Questions
 
@@ -199,6 +215,7 @@ None.
 - `apps/api/src/argus_api/settings/service.py`
 - `apps/api/src/argus_api/mcp_server.py`
 - `apps/api/src/argus_api/db/migrations/0097_task_delivery_process.sql`
+- `apps/api/src/argus_api/db/migrations/0098_task_delivery_dispatch.sql`, `tasks/delivery_handoff.py`, `argus_core/delivery_handoff.py`
 - `apps/dashboard/src/views/TaskDetail.tsx`, `apps/dashboard/src/deliveryProcess.ts`
 - `integrations/nanoclaw/argus-task.mjs`, `argus-delivery-process.ts`, `argus.ts`
 - Tests: `packages/core/tests/test_delivery_process.py`,

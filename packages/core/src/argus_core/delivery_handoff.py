@@ -66,7 +66,15 @@ def validated_pr_identity(
 def _same_pr(a: str | None, b: str | None) -> bool:
     if not a or not b:
         return False
-    return a.rstrip("/").lower() == b.rstrip("/").lower()
+    left = a.strip().rstrip("/").lower()
+    right = b.strip().rstrip("/").lower()
+    if left == right:
+        return True
+    # A bare number (`450`, `#450`) names the PR a URL ends with.
+    for num, url in ((left.lstrip("#"), right), (right.lstrip("#"), left)):
+        if num.isdigit() and "/" in url and url.rsplit("/", 1)[-1] == num:
+            return True
+    return False
 
 
 def dispatch_dedupe_key(
