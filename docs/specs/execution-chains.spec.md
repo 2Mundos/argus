@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-17
-updated: 2026-11-27
+updated: 2026-11-30
 ---
 
 # Execution chains
@@ -319,14 +319,19 @@ performs bounded **same-alternative account failover**:
   `task.execution_route_busy_wait`), not quota exhaustion.
 - If the failed role is pinned (`account_id` set, or either side of a
   same-provider native pair pinned) or no eligible replacement account remains,
-  advance `cursor` to `index + 1` (or block `execution_chain_exhausted` after the
-  final alternative).
+  advance `cursor` to `index + 1`. After the final alternative on `quota`, a
+  `steer`-capable assignee pauses in place
+  ([session continuity](session-continuity.spec.md) 3.2) with
+  `pause_reason = 'quota'` and `pause_account_id` set, keeping the claim and
+  account leases; non-`steer` workers (and `auth_expired` / other route
+  failures) still block `execution_chain_exhausted`.
 
 | Condition | Action | Task accounting |
 | --- | --- | --- |
 | Missing credential, disabled/full account, unserved required local model, unavailable runtime/CLI before start | Record bounded skip reason; inspect next alternative | No attempt or failure spent |
 | No complete alternative currently admissible | Block `awaiting_execution_route`; wake on capacity/health/runtime changes | No new attempt; cursor does not permanently blacklist transient skips |
-| Quota/provider unavailability after start | Stop runtime; release tuple; advance cursor; requeue for next complete alternative | Existing quota handling: no task failure; no simultaneous sessions |
+| Quota/provider unavailability after start with a next account or alternative | Stop runtime; release tuple; advance cursor (or same-alt failover); requeue | No task failure; attempt ends; no mid-attempt credential swap |
+| Quota after start with no next account or alternative (`steer`-capable) | Keep runtime; hold claim and leases; `pause_reason = 'quota'` | Attempt stays; wake on that account's recovery steer |
 | Provider/model/CLI protocol failure classified as route failure | Stop and release; advance; next ordinary claim is a new attempt | Count one failure under existing retry limits |
 | Context overflow, verification failure or review rejection | Apply existing difficulty escalation; resolve the new difficulty next claim | Existing failure/review accounting; record route invalidation |
 | Disk/budget/security denial, stale claim or failure to stop old runtime | Block/reject under existing guard | Never fall through to evade the guard |
@@ -345,14 +350,18 @@ Persist cursor and transition generation with task routing state, keyed by a
 fingerprint of route-affecting task fields (not the event/state version),
 difficulty and effective policy revision. Progress, lease renewal and ordinary
 claim state transitions must not reset the traversal. The current
-attempt always uses its frozen snapshot. A quota transition releases the tuple
-and requeues atomically after stop acknowledgement; a crash is recovered through
-existing lease expiry/reaper fencing, not a second live run. On restart do not
-return to the first already failed alternative by losing in-memory state.
+attempt always uses its frozen snapshot. A quota (or other route) advance that
+ends the attempt releases the tuple and requeues atomically after stop
+acknowledgement; a crash is recovered through existing lease expiry/reaper
+fencing, not a second live run. A final-alternative `quota` pause keeps the
+tuple and does not bump generation until the attempt ends another way. On
+restart do not return to the first already failed alternative by losing
+in-memory state.
 
 Preflight skips are transient and reconsidered on wake. A runtime failure
-advances monotonically within a traversal; after the final alternative, block
-with `execution_chain_exhausted` and diagnostic evidence. No wraparound, legacy
+advances monotonically within a traversal; after the final alternative,
+`steer`-capable workers pause in place on `quota`, and other cases block with
+`execution_chain_exhausted` and diagnostic evidence. No wraparound, legacy
 cloud fallback or automatic paid retry. Managers can explicitly retry/reset the
 route traversal using the existing retry/unblock surfaces extended with
 `reset_execution_route: true`, with an audit event and normal state guards.

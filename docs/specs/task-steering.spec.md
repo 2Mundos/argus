@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-23
-updated: 2026-10-30
+updated: 2026-11-30
 ---
 
 # Task steering
@@ -93,13 +93,18 @@ edit](task-edit.spec.md).
   | `pending` | `unknown` | the session dies (`session_lost`, `agent_ended` or lease expiry, as classified in [failure classes](failure-classes.spec.md) 3.2) or the attempt ends, while the steer is dispatched (`dispatched_at` set) and not acknowledged (`delivered` not reached); same transaction as the attempt end |
   | `pending` | `expired` | the attempt ends with the steer never dispatched, in the same transaction |
 
-- **An attempt ends** on every transition out of `claimed`: complete, fail, ask
-  (block), release, lease expiry, reassignment, cancel and retry. Each of those
-  closes the attempt's `pending` steers with `closed_at = tx.now`: `expired` when the
-  steer was never dispatched, `unknown` when it was dispatched and not acknowledged
-  (the channel may have injected it). A steer never carries over to the next
+- **An attempt ends** on every transition out of `claimed` that leaves the
+  claim: complete, fail, ask that blocks (non-`steer`), release, lease expiry,
+  reassignment, cancel and retry. An ask or quota
+  [pause in place](session-continuity.spec.md) keeps `claimed` and does not
+  close pending steers. Each attempt-ending transition closes the attempt's
+  `pending` steers with `closed_at = tx.now`: `expired` when the steer was never
+  dispatched, `unknown` when it was dispatched and not acknowledged (the
+  channel may have injected it). A steer never carries over to the next
   attempt: the next attempt starts from the task as it is, and the operator
-  re-steers or edits the task if the instruction should last.
+  re-steers or edits the task if the instruction should last. Answer and
+  quota-clear wakes use internal steers that bypass the manager cap and rate
+  limit (session continuity 3.2).
 - **`unknown` is terminal.** The dashboard shows it as "unknown: may have been
   delivered". It is never returned in a heartbeat and never injected again.
 - **`steer_unknown`.** `task_attempts` gains a counter `steer_unknown`: the number of

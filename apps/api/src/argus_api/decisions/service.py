@@ -43,9 +43,19 @@ from argus_api.tasks import deliverable, delivery, independent_review
 from argus_api.tasks import service as tasks
 
 
-async def ask(tx: Tx, agent_id: str, task_id: str, body: Ask) -> Decision:
-    """A worker asks a question about the task it holds. The task is blocked
-    (its lease released) until the question is answered."""
+class AskResult(Decision):
+    """POST /ask response: the decision, plus whether the claim stayed held."""
+
+    paused: bool = False
+    pause_reason: str | None = None
+
+
+async def ask(tx: Tx, agent_id: str, task_id: str, body: Ask) -> AskResult:
+    """A worker asks a question about the task it holds.
+
+    Steer-capable assignees pause in place (`pause_reason = ask`); others keep
+    today's blocked behavior so they cannot wait for a steer they never read
+    (session-continuity.spec.md 3.2)."""
     await tasks.check_lease(tx, task_id, body.attempt, agent_id)
     assistance = body.category == "assistance"
     if not assistance and (
@@ -69,10 +79,30 @@ async def ask(tx: Tx, agent_id: str, task_id: str, body: Ask) -> Decision:
         if assistance
         else None,
     )
+    from argus_api.tasks import pause as task_pause
+    from argus_api.tasks import steers
+
+    async with tx.conn.execute(
+        "SELECT a.runtime FROM tasks t JOIN agents a ON a.id = t.assignee_agent_id"
+        " WHERE t.id = ?",
+        (task_id,),
+    ) as cur:
+        agent = await cur.fetchone()
+    decision = await store.get(tx.conn, decision_id)
+    if agent is not None and steers.accepts(agent["runtime"]):
+        await task_pause.set_pause(
+            tx,
+            agent_id,
+            task_id,
+            body.attempt,
+            "ask",
+            decision_id=decision_id,
+        )
+        return AskResult(**decision.model_dump(), paused=True, pause_reason="ask")
     await tasks.block(
         tx, agent_id, task_id, body.attempt, f"waiting for decision {decision_id}"
     )
-    return await store.get(tx.conn, decision_id)
+    return AskResult(**decision.model_dump())
 
 
 class AnsweredDecision(Decision):
@@ -364,7 +394,34 @@ async def _apply_answer(
                     task_project=task.project,
                     actor=caller.actor,
                 )
-            await tasks.unblock(tx, task_id, caller.actor)
+            from argus_api.tasks import pause as task_pause
+
+            async with tx.conn.execute(
+                "SELECT state, pause_reason, pause_decision_id FROM tasks WHERE id = ?",
+                (task_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            # Clear only the ask pause opened by this decision (session continuity 3.2).
+            if (
+                row is not None
+                and row["pause_reason"] == "ask"
+                and row["pause_decision_id"] == decision.id
+            ):
+                # Pause in place: do not re-send the continuation; the framed
+                # answer steer is the only text injected into the live session.
+                await task_pause.clear_pause(
+                    tx,
+                    task_id,
+                    cleared_by="decision_answered",
+                    steer_message=(
+                        f"Answer to your question:\nQ: {decision.question}\n"
+                        f"A: {answer_text}\nContinue from where you stopped."
+                    ),
+                    actor=caller.actor,
+                )
+            elif row is not None and row["state"] == "blocked":
+                await tasks.unblock(tx, task_id, caller.actor)
+            # else: claimed but paused for a different decision — leave the hold.
         case Effect.KNOWLEDGE_ACCEPT | Effect.KNOWLEDGE_REJECT as effect:
             await knowledge.resolve_proposal(
                 tx,

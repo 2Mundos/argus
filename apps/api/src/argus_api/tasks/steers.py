@@ -116,6 +116,53 @@ async def create(tx: Tx, task_id: str, message: str, actor: str) -> Steer:
             raise RateLimitedError(
                 f"at most one steer per {MIN_INTERVAL_S:g} s; retry in {wait:.1f} s"
             )
+    return await _insert(tx, row, message, actor, attempt)
+
+
+async def create_internal(
+    tx: Tx,
+    task_id: str,
+    message: str,
+    *,
+    actor: str = "system",
+    attempt: int | None = None,
+) -> Steer:
+    """Server-authored resume steer (session continuity 3.2): bypasses ManagerDep,
+    the 10-pending cap and the 1/s rate limit so a busy steer queue cannot block
+    waking a paused attempt. The claim must still be claimed and steer-capable."""
+    row = await _task(tx.conn, task_id)
+    if row["state"] != "claimed" or not row["assignee_agent_id"]:
+        raise ConflictError(f"task is {row['state']}, not claimed", code="not_claimed")
+    if attempt is not None and attempt != row["attempt"]:
+        raise ConflictError(
+            f"task {task_id} is at attempt {row['attempt']}, not {attempt}",
+            code="stale_attempt",
+        )
+    async with tx.conn.execute(
+        "SELECT runtime FROM agents WHERE id = ?", (row["assignee_agent_id"],)
+    ) as cur:
+        agent = await cur.fetchone()
+    if agent is None or not accepts(agent["runtime"]):
+        raise ConflictError(
+            "the assignee does not accept steers", code="steer_unsupported"
+        )
+    trimmed = message.strip()
+    if not 1 <= len(trimmed) <= MAX_MESSAGE:
+        raise ConflictError(
+            f"message must be 1 to {MAX_MESSAGE} characters", code="bad_message"
+        )
+    return await _insert(tx, row, trimmed, actor, row["attempt"], internal=True)
+
+
+async def _insert(
+    tx: Tx,
+    row: aiosqlite.Row,
+    message: str,
+    actor: str,
+    attempt: int,
+    *,
+    internal: bool = False,
+) -> Steer:
     steer_id = str(uuid4())
     created = ts(tx.now)
     await tx.conn.execute(
@@ -124,7 +171,7 @@ async def create(tx: Tx, task_id: str, message: str, actor: str) -> Steer:
         " VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
         (
             steer_id,
-            task_id,
+            row["id"],
             attempt,
             row["assignee_agent_id"],
             message,
@@ -136,13 +183,14 @@ async def create(tx: Tx, task_id: str, message: str, actor: str) -> Steer:
         tx,
         actor,
         "task",
-        task_id,
+        row["id"],
         "task.steered",
         {
             "steer_id": steer_id,
             "attempt": attempt,
             "chars": len(message),
             "preview": message[:PREVIEW_CHARS],
+            **({"internal": True} if internal else {}),
         },
     )
     return Steer(

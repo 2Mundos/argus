@@ -143,8 +143,22 @@ async def _apply(
             "lease_expires_at": None,
             "timeout_at": None,
             "paused_disk_at": None,  # a disk pause belongs to one attempt
+            "pause_reason": None,
+            "paused_at": None,
+            "pause_account_id": None,
+            "pause_decision_id": None,
             "oom_kill": (set_ or {}).get("oom_kill", 0),
         }
+        # An open ask pause keeps the QUESTION: requeue becomes blocked so a new
+        # worker is never dispatched without the answer (session continuity 3.2).
+        if row["pause_reason"] == "ask" and new is S.READY:
+            open_q = await decisions.open_ids(
+                tx.conn, "task", row["id"], (DecisionKind.QUESTION,)
+            )
+            if open_q:
+                new = S.BLOCKED
+                fields["state"] = new
+                fields["block_reason"] = f"waiting for decision {open_q[0]}"
     assignments = ", ".join(f"{k} = ?" for k in fields)
     await tx.conn.execute(
         f"UPDATE tasks SET {assignments} WHERE id = ?",  # noqa: S608 - keys are code-controlled
@@ -173,6 +187,10 @@ async def _apply(
                 tx, row["id"], row["attempt"], str(action.value)
             )
             await _ensure_usage_outcome(tx, row, action, data or {})
+            from argus_api.tasks import quota_resume
+
+            if cause := _resume_cause(action, data or {}):
+                await quota_resume.set_cause(tx, row["id"], row["attempt"], cause)
     # Decisions that waited on the old state are moot once the task leaves it
     # (an answered decision is already closed before its transition runs).
     if (moot := moot_decisions(old, new)) is not None:
@@ -497,3 +515,23 @@ def _usage_outcome_reason(action: Action, data: dict[str, Any]) -> str:
             return why
         return "lost"  # lease_expired, agent_ended, and unknown expiry
     return "no_report"  # complete, fail, block
+
+
+def _resume_cause(action: Action, data: dict[str, Any]) -> str | None:
+    """Eligible native-resume cause for this attempt ending, or None (3.4)."""
+    if action is Action.RELEASE:
+        return "released"
+    if action is Action.EXPIRE:
+        why = str(data.get("reason") or "")
+        if why == "agent_ended":
+            return "agent_ended"
+        if why == "session_lost":
+            return "session_lost"
+        return None  # lease_expired, timeout, stalled: not offered
+    if action is Action.REQUEUE and data.get("reason") in ("quota_exhausted", "quota"):
+        return "quota"
+    if action is Action.BLOCK and data.get("reason") == "auth_expired":
+        return "auth_expired"
+    if action is Action.REJECT:
+        return "review_rejected"
+    return None

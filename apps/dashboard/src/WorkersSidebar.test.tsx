@@ -50,6 +50,7 @@ const liveWorker: Agent = {
   claimed_tasks: 1,
   last_heartbeat_at: "2026-10-29T14:59:50Z",
   quiet_since: null,
+  paused_since: null,
   ended_at: null,
   end_reason: null,
   runtime: { engine: "cursor" },
@@ -130,6 +131,23 @@ describe("WorkersSidebar quiet and ended workers", () => {
     expect(chip.getAttribute("title")).toContain("quiet");
     expect(chip.querySelector(".worker-age")?.textContent).toBe("25m");
     expect(chip.textContent).not.toContain("10s");
+  });
+
+  it("shows state paused with the age of paused_since ahead of quiet", async () => {
+    calls.agents = [
+      {
+        ...liveWorker,
+        paused_since: "2026-10-29T14:50:00Z",
+        quiet_since: "2026-10-29T14:35:00Z",
+      },
+    ];
+    renderRail();
+    const chip = await screen.findByRole("button", {
+      name: /Open worker nanoclaw-socket-abc12345 \(paused\)/i,
+    });
+    expect(chip.getAttribute("title")).toContain("paused");
+    expect(chip.querySelector(".worker-age")?.textContent).toBe("10m");
+    expect(screen.getByText(/1 paused/)).toBeTruthy();
   });
 
   it("lists at most eight ended workers, newest first, dimmed with end_reason", async () => {

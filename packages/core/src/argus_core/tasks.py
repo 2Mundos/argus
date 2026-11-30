@@ -648,6 +648,13 @@ class Task(BaseModel):
     # earlier attempt's, and the task was requeued or claimed again since.
     error_scope: Literal["current", "previous"] | None = None
     block_reason: str | None
+    # Session continuity: ask/quota pause on the current claimed attempt
+    # (session-continuity.spec.md 3.2). Orthogonal to paused_disk_at.
+    pause_reason: Literal["ask", "quota"] | None = None
+    paused_at: datetime | None = None
+    pause_account_id: str | None = None
+    # QUESTION that opened an ask pause; only that answer clears it (3.2).
+    pause_decision_id: str | None = None
     # Set when the task succeeds: accepted, with a deviation, or not reviewed.
     review_disposition: ReviewDisposition | None = None
     # The attempt that ended last was OOM-killed (failure classes 3.2.1).
@@ -712,7 +719,15 @@ class QuotaResume(NativeSessionReport):
     node: str
     from_attempt: int
     # Attempts recorded before `cause` existed were quota pauses.
-    cause: Literal["quota", "session_lost"] = "quota"
+    # Widened by session-continuity.spec.md 3.4.
+    cause: Literal[
+        "quota",
+        "session_lost",
+        "agent_ended",
+        "released",
+        "review_rejected",
+        "auth_expired",
+    ] = "quota"
 
 
 class PriorWorkspace(BaseModel):

@@ -742,9 +742,10 @@ async def exhausted(
 ) -> FallbackResult:
     """The agent hit a quota on its leased account: mark it exhausted, then fall
     back to the best remaining usable account of any provider (priority order, no
-    preference for the previous provider). With nothing left, the agent's task (if
-    given) is blocked as `awaiting_quota` and resumes when one frees up. The task
-    keeps its attempt and failures either way.
+    preference for the previous provider). With nothing left, a steer-capable
+    assignee pauses in place; others block as `awaiting_quota`. A next account
+    ends the attempt cleanly (no mid-attempt credential swap). The task keeps
+    its attempt and failures either way.
 
     Without a task (the internal orchestrator's engine; the route checks who may)
     nothing narrows the fallback, nothing is blocked, and the failover event is on
@@ -800,7 +801,6 @@ async def exhausted(
             report.source or "structured",
             role=role,
         )
-    await release(tx, agent_id, "exhausted", role)
     if task_id is None:
         scope = _Scope(report.runtime_providers, None, None)
         prefer_local = False
@@ -819,6 +819,28 @@ async def exhausted(
         ),
         scope.account,
     )
+    # Pause in place when nothing remains and the assignee can take a resume
+    # steer: keep the account lease and the claim (session continuity 3.2).
+    from argus_api.tasks import pause as task_pause
+    from argus_api.tasks import steers
+
+    pause_in_place = False
+    if (
+        not next_candidate
+        and task_id is not None
+        and attempt is not None
+        and report.reason_code != "auth_expired"
+    ):
+        async with tx.conn.execute(
+            "SELECT a.runtime FROM tasks t JOIN agents a ON a.id = t.assignee_agent_id"
+            " WHERE t.id = ?",
+            (task_id,),
+        ) as cur:
+            agent = await cur.fetchone()
+        pause_in_place = agent is not None and steers.accepts(agent["runtime"])
+
+    if not pause_in_place:
+        await release(tx, agent_id, "exhausted", role)
     # The switch itself happens at the next claim, through a lease bound to it.
     await _failover(
         tx,
@@ -833,6 +855,15 @@ async def exhausted(
         detail | {"reset_at": reset_at},
     )
     if next_candidate:
+        # End the attempt cleanly; no mid-attempt credential swap (3.3 / 3.5).
+        if task_id is not None and attempt is not None:
+            await tasks.pause_for_quota(
+                tx, agent_id, task_id, attempt, reason, wait=False
+            )
+            if report.native_session is not None:
+                await quota_resume.record_session(
+                    tx, agent_id, task_id, attempt, report.native_session, "quota"
+                )
         return FallbackResult(
             lease=None,
             next_account_id=next_candidate[0]["id"],
@@ -842,6 +873,16 @@ async def exhausted(
     if task_id is None or attempt is None:
         return FallbackResult(
             lease=None, earliest_reset=await earliest_reset(tx, role, allowed)
+        )
+    if pause_in_place:
+        await task_pause.set_pause(
+            tx, agent_id, task_id, attempt, "quota", account_id=account_id
+        )
+        return FallbackResult(
+            lease=None,
+            earliest_reset=await earliest_reset(tx, role, allowed),
+            paused=True,
+            pause_reason="quota",
         )
     await tasks.pause_for_quota(tx, agent_id, task_id, attempt, reason, wait=True)
     if report.native_session is not None:
@@ -1000,7 +1041,6 @@ async def fail_task(
     previous, reset_at = await _mark_exhausted(
         tx, agent_id, held["id"], hit.until, hit.reason, cooldown, detail
     )
-    await release(tx, agent_id, "exhausted", "engine")
     scope = await _scope(
         tx, task_id, "engine", json.loads(held["providers"]) or None, agent_id
     )
@@ -1015,13 +1055,20 @@ async def fail_task(
         ),
         scope.account,
     )
-    task = await tasks.pause_for_quota(
-        tx, agent_id, task_id, attempt, hit.reason, wait=not next_candidate
-    )
-    if native_session is not None:
-        await quota_resume.record_session(
-            tx, agent_id, task_id, attempt, native_session, "quota"
-        )
+    from argus_api.tasks import pause as task_pause
+    from argus_api.tasks import steers
+
+    pause_in_place = False
+    if not next_candidate:
+        async with tx.conn.execute(
+            "SELECT a.runtime FROM tasks t JOIN agents a ON a.id = t.assignee_agent_id"
+            " WHERE t.id = ?",
+            (task_id,),
+        ) as cur:
+            agent = await cur.fetchone()
+        pause_in_place = agent is not None and steers.accepts(agent["runtime"])
+    if not pause_in_place:
+        await release(tx, agent_id, "exhausted", "engine")
     await _failover(
         tx,
         agent_id,
@@ -1034,6 +1081,17 @@ async def fail_task(
         next_candidate[0]["id"] if next_candidate else None,
         detail | {"reset_at": reset_at},
     )
+    if pause_in_place:
+        return await task_pause.set_pause(
+            tx, agent_id, task_id, attempt, "quota", account_id=held["id"]
+        )
+    task = await tasks.pause_for_quota(
+        tx, agent_id, task_id, attempt, hit.reason, wait=not next_candidate
+    )
+    if native_session is not None:
+        await quota_resume.record_session(
+            tx, agent_id, task_id, attempt, native_session, "quota"
+        )
     return await tasks.get_task(tx.conn, task.id)
 
 
@@ -1127,7 +1185,7 @@ async def _auth_expired_failover(
     )
     if native_session is not None:
         await quota_resume.record_session(
-            tx, agent_id, task_id, attempt, native_session, "quota"
+            tx, agent_id, task_id, attempt, native_session, "auth_expired"
         )
     await _failover(
         tx,
@@ -1147,7 +1205,10 @@ async def _auth_expired_failover(
 async def mark_available(tx: Tx, account_id: str, actor: str) -> None:
     """Clear a login block by hand (`account.auth_cleared`), make an exhausted
     account available again, close the account's open notice and wake the tasks
-    that waited for an account. A disabled account stays disabled."""
+    that waited for an account (including in-place quota pauses). A disabled
+    account stays disabled."""
+    from argus_api.tasks import pause as task_pause
+
     await _row(tx.conn, account_id)  # NotFoundError for an unknown id
     await tx.conn.execute(
         "UPDATE accounts SET state = 'available', exhausted_until = NULL,"
@@ -1156,6 +1217,7 @@ async def mark_available(tx: Tx, account_id: str, actor: str) -> None:
     )
     await record(tx, actor, "account", account_id, "account.auth_cleared", {})
     await decision_store.cancel_open(tx, "account", account_id)
+    await task_pause.clear_quota_pauses(tx, account_id, cleared_by="account_available")
     await release_waiting_tasks(tx)
 
 
@@ -1384,7 +1446,10 @@ def _hit_detail(hit: QuotaHit, source: str) -> dict[str, Any]:
 
 
 async def recover(tx: Tx) -> list[str]:
-    """Exhausted accounts past their reset become available; waiting tasks resume."""
+    """Exhausted accounts past their reset become available; waiting tasks resume
+    and in-place quota pauses on those accounts wake with a resume steer."""
+    from argus_api.tasks import pause as task_pause
+
     async with tx.conn.execute(
         "SELECT id FROM accounts WHERE state = 'exhausted' AND exhausted_until <= ?",
         (ts(tx.now),),
@@ -1397,6 +1462,7 @@ async def recover(tx: Tx) -> list[str]:
             (ts(tx.now), account_id),
         )
         await record(tx, "system", "account", account_id, "account.available")
+        await task_pause.clear_quota_pauses(tx, account_id)
     # A passed check or an accepted run lifts the login block by itself; its notice
     # is moot then.
     async with tx.conn.execute(
@@ -1464,8 +1530,20 @@ async def sync_local_health(
 async def release_waiting_tasks(tx: Tx) -> list[str]:
     """Unblock tasks waiting for quota (`awaiting_quota`, or the older `no_account`)
     when an account becomes usable: as many as the accounts can serve now, highest
-    priority first (`tasks.wake_waiting`). Whichever agent claims one leases afresh;
-    one that still finds nothing parks it again without spending an attempt."""
+    priority first (`tasks.wake_waiting`). Also wake in-place quota pauses whose
+    `pause_account_id` is available again. Whichever agent claims one leases
+    afresh; one that still finds nothing parks it again without spending an
+    attempt."""
+    from argus_api.tasks import pause as task_pause
+
+    async with tx.conn.execute(
+        "SELECT DISTINCT t.pause_account_id FROM tasks t"
+        " JOIN accounts a ON a.id = t.pause_account_id"
+        " WHERE t.state = 'claimed' AND t.pause_reason = 'quota'"
+        " AND a.state = 'available' ORDER BY t.pause_account_id"
+    ) as cur:
+        for row in await cur.fetchall():
+            await task_pause.clear_quota_pauses(tx, row[0])
     return await tasks.wake_waiting(tx)
 
 

@@ -178,9 +178,11 @@ async def answer_decisions(
 
 
 @router.post("/tasks/{task_id}/ask", status_code=status.HTTP_201_CREATED)
-async def ask(task_id: str, body: Ask, db: DbDep, agent_id: AgentDep) -> Decision:
-    """Ask a question about the task you hold. The task is blocked until it is
-    answered; the answer is added to the task spec under "Clarifications" and
-    the task returns to ready."""
+async def ask(
+    task_id: str, body: Ask, db: DbDep, agent_id: AgentDep
+) -> service.AskResult:
+    """Ask a question about the task you hold. Steer-capable assignees pause in
+    place (`paused: true`); others block until answered. The answer is added to
+    the task spec under "Clarifications"."""
     async with db.write() as tx:
         return await service.ask(tx, agent_id, task_id, body)

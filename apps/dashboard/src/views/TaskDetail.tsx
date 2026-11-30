@@ -531,12 +531,20 @@ export function TaskDetail({
             <dl className="facts task-facts">
               <div
                 className={
-                  task.block_reason || task.oom_kill ? "task-fact task-fact-wide" : "task-fact"
+                  task.block_reason || task.oom_kill || task.pause_reason
+                    ? "task-fact task-fact-wide"
+                    : "task-fact"
                 }
               >
                 <dt>State</dt>
                 <dd className="task-state-line">
                   <TaskStateBadge state={task.state} />
+                  {task.pause_reason === "ask" && (
+                    <span className="muted"> · paused · waiting for an answer</span>
+                  )}
+                  {task.pause_reason === "quota" && (
+                    <span className="muted"> · paused · waiting for quota</span>
+                  )}
                   {task.block_reason && (
                     <span className="muted"> · {blockReasonText(task.block_reason)}</span>
                   )}

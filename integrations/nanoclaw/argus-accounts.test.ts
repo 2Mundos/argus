@@ -3616,7 +3616,7 @@ describe("executor credential probe in the channel (failure-classes 3.3.1)", () 
   });
 });
 
-describe("runtime recycling on an account rotation", () => {
+describe("account exhaustion ends the attempt (session continuity)", () => {
   const expired = {
     kind: "chat",
     content: {
@@ -3632,36 +3632,31 @@ describe("runtime recycling on an account rotation", () => {
     name: "codex-2",
   };
 
-  it("stops the old runtime before the new account is applied and the task is resent", async () => {
+  it("ends the attempt when a next account exists; no mid-attempt recycle or resend", async () => {
     const w = world({
       leases: [codexLease(), "no_account", codex2, "no_account"],
       tasks: [task()],
     });
-    const order: string[] = [];
-    const recycleRuntime = vi.fn(async () => {
-      order.push(`recycle(inbound=${h.inbound.length}, secret=${w.onecli.secrets.length})`);
-    });
+    const recycleRuntime = vi.fn(async () => undefined);
     const h = harness(w, true, {
-      selectEngine: vi.fn(async () => false), // codex -> codex: the harness does not change
+      selectEngine: vi.fn(async () => false),
       recycleRuntime,
     });
     live.push(h.adapter);
     await h.adapter.setup(h.setup);
     await until(() => h.inbound.length === 1);
-    expect(recycleRuntime).not.toHaveBeenCalled(); // the initial lease kills nothing
     await h.adapter.deliver("local", h.thread(), expired as any);
-    await until(() => h.inbound.length === 2);
-    expect(recycleRuntime).toHaveBeenCalledTimes(1);
-    // Recycled before the replacement's secret was written (account-selection.spec.md 3.6).
-    expect(order[0]).toMatch(/^recycle\(inbound=1, secret=1\)$/);
-    expect(h.inbound[1].content.text).toContain("account was switched");
-    // Same task and attempt: nothing was failed or retried to renew the session.
+    await until(() => w.calls.some((c) => /\/exhausted$/.test(c.path)));
+    // Session continuity 3.5: the next account is claimed on a new attempt, not
+    // applied inside this one.
+    expect(recycleRuntime).not.toHaveBeenCalled();
+    expect(h.inbound).toHaveLength(1);
     expect(w.calls.some((c) => /\/tasks\/t1\/fail$/.test(c.path))).toBe(false);
     const selected = w.calls.filter((c) => c.path === "/engines/selected").map((c) => c.body);
-    expect(selected.map((b) => b.account_id)).toEqual(["a-codex-1", "a-codex-2"]);
+    expect(selected.map((b) => b.account_id)).toEqual(["a-codex-1"]);
   });
 
-  it("also runs on a cross-provider fallback, before the new engine is selected", async () => {
+  it("ends the attempt on a cross-provider next account without recycling mid-attempt", async () => {
     const w = world({
       leases: [codexLease(), "no_account", lease("claude-1", "sk-ant")],
       tasks: [task()],
@@ -3675,9 +3670,9 @@ describe("runtime recycling on an account rotation", () => {
     await h.adapter.setup(h.setup);
     await until(() => h.inbound.length === 1);
     await h.adapter.deliver("local", h.thread(), expired as any);
-    await until(() => h.inbound.length === 2);
-    // The old runtime stops before the new account is written and its engine selected.
-    expect(calls).toEqual(["select:codex", "recycle", "select:claude"]);
+    await until(() => w.calls.some((c) => /\/exhausted$/.test(c.path)));
+    expect(calls).toEqual(["select:codex"]);
+    expect(h.inbound).toHaveLength(1);
   });
 
   it("does not recycle when no replacement account exists", async () => {
@@ -3692,26 +3687,28 @@ describe("runtime recycling on an account rotation", () => {
     expect(recycleRuntime).not.toHaveBeenCalled();
   });
 
-  it("does not resend or report success when the old runtime cannot be stopped", async () => {
+  it("stays inside the attempt when the server pauses in place", async () => {
     const w = world({
-      leases: [codexLease(), "no_account", codex2, "no_account"],
+      leases: [codexLease(), "no_account"],
       tasks: [task()],
+      exhaustedResponse: () => ({
+        lease: null,
+        earliest_reset: null,
+        paused: true,
+        pause_reason: "quota",
+      }),
     });
-    const recycleRuntime = vi.fn(async () => {
-      throw new Error("session s1 did not stop");
-    });
+    const recycleRuntime = vi.fn(async () => undefined);
     const h = harness(w, true, { recycleRuntime });
     live.push(h.adapter);
     await h.adapter.setup(h.setup);
     await until(() => h.inbound.length === 1);
     await h.adapter.deliver("local", h.thread(), expired as any);
-    await until(() => w.calls.some((c) => /\/tasks\/t1\/fail$/.test(c.path)));
-    const fail = w.calls.find((c) => /\/tasks\/t1\/fail$/.test(c.path))!;
-    expect(fail.body.attempt).toBe(1);
-    expect(fail.body.error).toContain("could not be stopped");
-    expect(fail.body.reason).toBe("runtime_switch_failed");
-    expect(h.inbound).toHaveLength(1); // the old process got nothing more
-    expect(w.calls.some((c) => c.path === "/tasks/t1/complete")).toBe(false);
+    await until(() => w.calls.some((c) => /\/exhausted$/.test(c.path)));
+    expect(recycleRuntime).not.toHaveBeenCalled();
+    expect(h.inbound).toHaveLength(1);
+    // Still claimed: no fail/complete that would end the session.
+    expect(w.calls.some((c) => /\/tasks\/t1\/(fail|complete)$/.test(c.path))).toBe(false);
   });
 });
 

@@ -126,6 +126,20 @@ async def _to_task(conn: aiosqlite.Connection, row: aiosqlite.Row) -> Task:
 
 async def _refill_at(conn: aiosqlite.Connection, row: aiosqlite.Row) -> datetime | None:
     """When the earliest exhausted account a model run could use resets."""
+    # Session continuity: a claimed quota pause waits on that exact account.
+    if (
+        row["state"] == S.CLAIMED
+        and row["pause_reason"] == "quota"
+        and row["pause_account_id"]
+    ):
+        async with conn.execute(
+            "SELECT exhausted_until FROM accounts WHERE id = ?",
+            (row["pause_account_id"],),
+        ) as cur:
+            acc = await cur.fetchone()
+        if acc is None or acc["exhausted_until"] is None:
+            return None
+        return datetime.fromisoformat(acc["exhausted_until"])
     if row["state"] != S.BLOCKED or row["block_reason"] not in QUOTA_WAIT_REASONS:
         return None
     return (await engine_pool(conn, None)).next_reset

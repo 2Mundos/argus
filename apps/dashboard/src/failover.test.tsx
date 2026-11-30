@@ -54,6 +54,20 @@ describe("TaskFailover", () => {
     expect(screen.getByText(/acct-a → no account left/)).toBeTruthy();
   });
 
+  it("shows a claimed quota pause in place with refill", () => {
+    renderDl({
+      ...base,
+      state: "claimed",
+      pause_reason: "quota",
+      refill_at: "2026-10-20T23:50:00Z",
+      serving_account: { id: "a-a", name: "acct-a", provider: "anthropic" },
+      failover: null,
+    });
+    expect(screen.getByText("Waiting for quota")).toBeTruthy();
+    expect(screen.getByText(/paused in place/)).toBeTruthy();
+    expect(screen.getByTitle("2026-10-20T23:50:00.000Z")).toBeTruthy();
+  });
+
   it("separates the codes, keeps an ambiguous reset as words and shows a failed switch", () => {
     renderDl({
       ...base,

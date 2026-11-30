@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-10-24
-updated: 2026-11-28
+updated: 2026-11-30
 ---
 
 # Failure classes
@@ -66,7 +66,7 @@ reasons and adds `failure_class` to each failure row and a count per class.
 
 | Class | Action | Spends an attempt |
 | --- | --- | --- |
-| `admission` | unchanged: requeue or `awaiting_quota` | no |
+| `admission` | requeue, `awaiting_quota`, or pause in place (`pause_reason = 'quota'`) on a `steer`-capable claim | no |
 | `environment` | `blocked` with the `env_*` reason (including `env_provider_auth`, below); inbox row; a manager unblocks | no |
 | `transient` | requeue after a backoff (below) | yes |
 | `session` | requeue once after a confirmed exit; a further automatic requeue needs progress since the last automatic resume, else the task fails with the cause | yes |
@@ -102,17 +102,19 @@ reasons and adds `failure_class` to each failure row and a count per class.
   `auth_rejected`, see [account usage](account-usage.spec.md)) and
   `account.auth_expired` (account id, task id, attempt, matched pattern; never a
   token), opens one notice per account ([account
-  selection](account-selection.spec.md) 3.14), releases the lease and requeues the task
-  (`awaiting_quota` when no other account of its providers is left) with `failures`
-  and `attempt` unchanged. The blocked account is no candidate at the next claim,
-  so another account of the same provider, or the next chain alternative, serves
-  it. A task on an explicit execution route reaches the same result through
-  `POST /tasks/{id}/execution` with `action` `advance` and reason `auth_expired`
-  ([execution chains](execution-chains.spec.md)): the failed alternative's account is blocked with the same
-  events and notice, the attempt is requeued with `failures` and `attempt`
-  unchanged, and the cursor moves to the next alternative. With no alternative
-  left the task blocks as `execution_chain_exhausted` (not failed) until an
-  account is marked available.
+  selection](account-selection.spec.md) 3.14), releases the lease and ends the
+  attempt (requeue, or `awaiting_quota` when no other account of its providers is
+  left) with `failures` and `attempt` unchanged. `auth_expired` never pauses in
+  place ([session continuity](session-continuity.spec.md) 3.3). The blocked
+  account is no candidate at the next claim, so another account of the same
+  provider, or the next chain alternative, serves it. A task on an explicit
+  execution route reaches the same result through `POST /tasks/{id}/execution`
+  with `action` `advance` and reason `auth_expired`
+  ([execution chains](execution-chains.spec.md)): the failed alternative's
+  account is blocked with the same events and notice, the attempt is requeued
+  with `failures` and `attempt` unchanged, and the cursor moves to the next
+  alternative. With no alternative left the task blocks as
+  `execution_chain_exhausted` (not failed) until an account is marked available.
 - **Backoff.** A `transient` fail that requeues sets `tasks.retry_at` to
   `tx.now + min(60 · 2^(failures − 1), 900)` s, `failures` counted after this
   fail (60 s, 120 s, 240 s, …, at most 15 min). `claim()` skips a ready task
@@ -197,7 +199,8 @@ reasons and adds `failure_class` to each failure row and a count per class.
   the 6th ends the task `failed` (terminal, no automatic way back to `ready`) with the
   reason, `retry budget of 5 blocks spent` and the last error, and its event data keeps
   `retry_class`. Operator `retry` resets the budget, as it resets attempt and failures.
-  The budget counts `env_*` blocks only; a quota pause (`awaiting_quota`) is admission
+  The budget counts `env_*` blocks only; a quota pause (`awaiting_quota` or
+  pause-in-place) is admission
   and never counts, and no block spends a failure.
 - **Login expiry and quota name the account.** The actionable inbox (`get_inbox
   view=actionable`) gives a task blocked as `env_provider_auth`, `awaiting_quota` or

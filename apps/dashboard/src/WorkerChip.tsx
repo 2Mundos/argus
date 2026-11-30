@@ -13,7 +13,9 @@ function dotKind(kind: WorkerKind): WorkerKind {
 }
 
 function stateWord(kind: WorkerKind): string {
-  return kind === "busy" ? "running" : kind;
+  if (kind === "busy") return "running";
+  if (kind === "paused") return "paused";
+  return kind;
 }
 
 /** Compact age for the workers rail: "12s", "3m", "2h". */
@@ -28,19 +30,21 @@ function age(iso: string, now: number): string {
 /** Rail status mark: icon instead of a text pill so the name keeps the width. */
 function WorkerStateIcon({ kind, titled = true }: { kind: WorkerKind; titled?: boolean }) {
   const label = stateWord(kind);
-  // play, pause, hourglass, moon, stop — one path each, 24 viewBox.
+  // play, pause bars, hold, hourglass, moon, stop — one path each, 24 viewBox.
   const path =
     kind === "busy"
       ? "M8 5.5v13l11-6.5Z"
-      : kind === "idle"
-        ? "M8 5h3v14H8Zm5 0h3v14h-3Z"
-        : kind === "draining"
-          ? "M7 3h10v3.5L13.5 11 17 15.5V21H7v-5.5L10.5 11 7 6.5Zm2 2.7 3.5 3.8L15 5.7Zm0 12.6h6v-1.8l-3-3.5-3 3.5Z"
-          : kind === "quiet"
-            ? "M12 3.5A7.5 7.5 0 1 0 19.2 15 6.2 6.2 0 0 1 12 3.5Z"
-            : kind === "ended"
-              ? "M7 7h10v10H7Z"
-              : "M12 4a8 8 0 1 1 0 16 8 8 0 0 1 0-16Zm0 2a6 6 0 1 0 0 12 6 6 0 0 0 0-12Z";
+      : kind === "paused"
+        ? "M7 5h3v14H7Zm7 0h3v14h-3Z"
+        : kind === "idle"
+          ? "M8 5h3v14H8Zm5 0h3v14h-3Z"
+          : kind === "draining"
+            ? "M7 3h10v3.5L13.5 11 17 15.5V21H7v-5.5L10.5 11 7 6.5Zm2 2.7 3.5 3.8L15 5.7Zm0 12.6h6v-1.8l-3-3.5-3 3.5Z"
+            : kind === "quiet"
+              ? "M12 3.5A7.5 7.5 0 1 0 19.2 15 6.2 6.2 0 0 1 12 3.5Z"
+              : kind === "ended"
+                ? "M7 7h10v10H7Z"
+                : "M12 4a8 8 0 1 1 0 16 8 8 0 0 1 0-16Zm0 2a6 6 0 1 0 0 12 6 6 0 0 0 0-12Z";
   return (
     <span
       className={`worker-state worker-state-${kind}`}
@@ -115,9 +119,11 @@ export function WorkerChip({
                   ? resolved.ended_at
                     ? age(resolved.ended_at, now)
                     : "—"
-                  : kind === "quiet" && resolved.quiet_since
-                    ? age(resolved.quiet_since, now)
-                    : age(resolved.last_heartbeat_at, now)}
+                  : kind === "paused" && resolved.paused_since
+                    ? age(resolved.paused_since, now)
+                    : kind === "quiet" && resolved.quiet_since
+                      ? age(resolved.quiet_since, now)
+                      : age(resolved.last_heartbeat_at, now)}
               </span>
               <WorkerStateIcon kind={kind} />
             </>

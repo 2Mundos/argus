@@ -37,8 +37,16 @@ async def expire_leases(tx: Tx, failed: list[str] | None = None) -> list[str]:
 async def expire_timeouts(tx: Tx, failed: list[str] | None = None) -> list[str]:
     """Expire every attempt past its wall-clock deadline, however healthy its
     heartbeats: a holder that is alive but never finishes must not hold a task
-    forever. It counts as a failure and retries until max_attempts."""
-    return await _expire_where(tx, "timeout_at <= ?", ts(tx.now), "timeout", failed)
+    forever. It counts as a failure and retries until max_attempts. Claims with
+    `pause_reason` are skipped (session continuity 3.2); resume shifts
+    `timeout_at` by the hold."""
+    return await _expire_where(
+        tx,
+        "timeout_at <= ? AND pause_reason IS NULL",
+        ts(tx.now),
+        "timeout",
+        failed,
+    )
 
 
 async def expire_stalled(
@@ -49,13 +57,14 @@ async def expire_stalled(
     heartbeats. A session that stopped working but still answers its lease would
     otherwise hold the task until the wall-clock timeout. Counts as a failure.
     0 disables; the attempt must already be flagged quiet, so the inbox warned first.
-    A claim the disk guard paused is skipped: its silence is the guard's doing."""
+    A claim the disk guard paused, or one with `pause_reason`, is skipped."""
     if stall_after_s <= 0:
         return []
     cutoff = tx.now - timedelta(seconds=stall_after_s)
     return await _expire_where(
         tx,
-        "quiet_at IS NOT NULL AND paused_disk_at IS NULL AND ? IS NOT NULL",
+        "quiet_at IS NOT NULL AND paused_disk_at IS NULL"
+        " AND pause_reason IS NULL AND ? IS NOT NULL",
         ts(tx.now),
         "stalled",
         failed,
@@ -268,12 +277,12 @@ async def flag_quiet(
     """Flag claimed tasks with no signal for `quiet_after_s` (stall visibility).
 
     Sets `quiet_at` once per silence and emits `task.quiet`. Never expires. A claim
-    the disk guard paused is skipped (operations.spec.md 3.5)."""
+    the disk guard paused, or one with `pause_reason`, is skipped."""
     async with tx.conn.execute(
         "SELECT t.*, a.claimed_at FROM tasks t"
         " JOIN task_attempts a ON a.task_id = t.id AND a.attempt = t.attempt"
         " WHERE t.state = 'claimed' AND t.quiet_at IS NULL"
-        " AND t.paused_disk_at IS NULL ORDER BY t.id"
+        " AND t.paused_disk_at IS NULL AND t.pause_reason IS NULL ORDER BY t.id"
     ) as cur:
         rows = await cur.fetchall()
     quieted: list[str] = []
@@ -287,7 +296,7 @@ async def flag_quiet(
             async with tx.savepoint():
                 await tx.conn.execute(
                     "UPDATE tasks SET quiet_at = ? WHERE id = ? AND quiet_at IS NULL"
-                    " AND paused_disk_at IS NULL",
+                    " AND paused_disk_at IS NULL AND pause_reason IS NULL",
                     (ts(tx.now), row["id"]),
                 )
                 await record(

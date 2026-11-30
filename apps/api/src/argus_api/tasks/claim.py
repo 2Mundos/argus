@@ -236,6 +236,10 @@ async def claim(
             **held_note,
             "session_gone_at": None,
             "paused_disk_at": None,
+            "pause_reason": None,
+            "paused_at": None,
+            "pause_account_id": None,
+            "pause_decision_id": None,
             "lease_expires_at": _deadline(tx.now, row["lease_ttl_s"]),
             "timeout_at": (
                 _deadline(tx.now, timeout)

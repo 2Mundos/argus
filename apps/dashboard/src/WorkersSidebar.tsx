@@ -62,15 +62,18 @@ export function WorkersSidebar({ selectedId }: { selectedId: string | null }) {
   const { agents, agentsError: error } = useWorkerPanel();
   const workers = liveWorkers(agents);
   const ended = recentlyEnded(agents);
-  const busy = workers.filter((a) => a.claimed_tasks > 0).length;
-  const quiet = workers.filter((a) => a.quiet_since).length;
+  const paused = workers.filter((a) => a.paused_since).length;
+  const busy = workers.filter((a) => a.claimed_tasks > 0 && !a.paused_since).length;
+  const quiet = workers.filter((a) => a.quiet_since && !a.paused_since).length;
   const listed = [...workers, ...ended];
   const summary =
     agents === undefined
       ? ""
       : `${workers.length} live${busy > 0 ? ` · ${busy} busy` : ""}${
-          quiet > 0 ? ` · ${quiet} quiet` : ""
-        }${ended.length > 0 ? ` · ${ended.length} ended` : ""}`;
+          paused > 0 ? ` · ${paused} paused` : ""
+        }${quiet > 0 ? ` · ${quiet} quiet` : ""}${
+          ended.length > 0 ? ` · ${ended.length} ended` : ""
+        }`;
 
   function toggleCollapsed() {
     setCollapsed((value) => {

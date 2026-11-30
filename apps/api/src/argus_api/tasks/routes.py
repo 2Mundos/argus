@@ -14,7 +14,7 @@ from argus_core.continuation import (
 from argus_core.cost import TaskCost
 from argus_core.delivery import Delivery, DeliveryReconciliation, PrBinding
 from argus_core.difficulty import chain_for
-from argus_core.execution_chains import ExecutionReport
+from argus_core.execution_chains import ExecutionReport, ExecutionReportResult
 from argus_core.resumability import DEFAULT_READ_BOUND, ResumabilityReport
 from argus_core.task_edit import (
     RetryOverrides,
@@ -115,18 +115,27 @@ class ClaimRequest(BaseModel):
     runtime_providers: list[str] = []
 
 
-@router.post("/{task_id}/execution", status_code=204)
+@router.post("/{task_id}/execution", response_model=None)
 async def report_execution(
     task_id: str, body: ExecutionReport, db: DbDep, agent_id: AgentDep
-) -> None:
-    """Acknowledge the exact selection, or advance after stopping the complete runtime."""
+) -> ExecutionReportResult | Response:
+    """Acknowledge the exact selection, or advance after stopping the complete runtime.
+
+    Returns 200 with `paused: true` when a quota hold keeps the claim in place
+    (session continuity 3.2); otherwise 204.
+    """
     async with db.write() as tx:
-        await execution_routes.report(tx, task_id, agent_id, body)
+        result = await execution_routes.report(tx, task_id, agent_id, body)
+    if result.paused:
+        return result
+    return Response(status_code=204)
 
 
 class CompleteRequest(BaseModel):
     attempt: int
     result: TaskResult
+    # Session continuity 3.4: first write wins on the attempt row.
+    native_session: NativeSessionReport | None = None
 
 
 class ProgressRequest(BaseModel):
@@ -236,6 +245,8 @@ class BlockRequest(BaseModel):
     """The workspace fence refused the claim before it created or changed anything: the
     server records the attempt's checkpoint step as `nothing_to_save` in the same
     transaction (task workspace 3.7). Honoured only for the fence's own reasons."""
+    native_session: NativeSessionReport | None = None
+    """Observed engine session for the ending attempt (session continuity 3.4)."""
 
     @field_validator("reason")
     @classmethod
@@ -676,6 +687,10 @@ async def complete_task(
             pr_gate=gate,
             forge=forge,
         )
+        if body.native_session is not None:
+            await quota_resume.record_session(
+                tx, agent_id, task_id, body.attempt, body.native_session
+            )
     # An approval of a branch held without a PR opens it now (settings 3.14); a
     # failure is retried by the review-settle loop.
     if done.kind == independent_review.CODE_REVIEW_KIND and done.parent_id:
@@ -937,7 +952,7 @@ async def block_task(
     task_id: str, body: BlockRequest, db: DbDep, agent_id: AgentDep
 ) -> Task:
     async with db.write() as tx:
-        return await service.block(
+        blocked = await service.block(
             tx,
             agent_id,
             task_id,
@@ -946,6 +961,11 @@ async def block_task(
             body.error,
             workspace_refused=body.workspace_refused,
         )
+        if body.native_session is not None:
+            await quota_resume.record_session(
+                tx, agent_id, task_id, body.attempt, body.native_session
+            )
+        return blocked
 
 
 @router.post("/{task_id}/unblock")

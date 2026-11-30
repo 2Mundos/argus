@@ -8,7 +8,7 @@ type FailoverInfo = Pick<
   Task,
   "state" | "block_reason" | "refill_at" | "serving_account" | "failover"
 > &
-  Partial<Pick<Task, "failure_class">>;
+  Partial<Pick<Task, "failure_class" | "pause_reason">>;
 
 // What stopped the run, in words an operator can tell apart.
 const CODES: Record<string, string> = {
@@ -36,7 +36,9 @@ function resetNote(f: NonNullable<Task["failover"]>): string | null {
 /** Serving account, the last switch with Argus's literal reason, and when quota is back. */
 export function TaskFailover({ task, now = Date.now() }: { task: FailoverInfo; now?: number }) {
   const f = task.failover;
-  const waiting = task.state === "blocked" && task.block_reason === "awaiting_quota";
+  const waiting =
+    (task.state === "blocked" && task.block_reason === "awaiting_quota") ||
+    (task.state === "claimed" && task.pause_reason === "quota");
   const cls = task.failure_class && !f ? label(task.failure_class) : null;
   if (!task.serving_account && !f && !waiting && !cls) return null;
   return (
@@ -67,6 +69,9 @@ export function TaskFailover({ task, now = Date.now() }: { task: FailoverInfo; n
               </>
             ) : (
               "until an account recovers"
+            )}
+            {task.pause_reason === "quota" && (
+              <span className="muted"> · paused in place</span>
             )}
           </dd>
         </div>

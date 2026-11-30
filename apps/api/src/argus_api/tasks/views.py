@@ -82,6 +82,8 @@ class TaskSummary(Refs):
     assignee_agent_id: str | None
     lease_expires_at: datetime | None
     block_reason: str | None
+    # Session continuity 3.2: ask/quota hold on a still-claimed attempt.
+    pause_reason: Literal["ask", "quota"] | None = None
     progress_message: str | None
     progress_percent: int | None
     progress_at: datetime | None

@@ -237,9 +237,11 @@ async def test_awaiting_quota_pause_keeps_the_session_too(
     assert resume.session_id == SESSION.session_id
 
 
-async def test_a_mid_attempt_switch_keeps_the_attempt_but_no_native_session(
+async def test_exhausted_with_a_next_account_ends_the_attempt(
     db: Database, store: MemorySecretStore
 ) -> None:
+    """Session continuity 3.5: no mid-attempt credential swap; the next account
+    is taken on the next claim, and the native session is kept for resume."""
     a = await add(db, store, "acct-a", priority=100)
     await add(db, store, "acct-b", priority=90)
     task = await new_task(db)
@@ -255,18 +257,13 @@ async def test_a_mid_attempt_switch_keeps_the_attempt_but_no_native_session(
         )  # fmt: skip
     assert result.next_account_id is not None and not result.task_blocked
     now = await get(db, task.id)
-    assert (now.state, now.attempt, now.failures) == (S.CLAIMED, 1, 0)
-    async with (
-        db.read() as conn,
-        conn.execute(
-            "SELECT native_session FROM task_attempts "
-            "WHERE task_id = ? AND attempt = 1",
-            (task.id,),
-        ) as cur,
-    ):
-        assert all(row[0] is None for row in await cur.fetchall())
-    assert await offered(db, task.id, 2) is None
-    assert await events(db, "task.quota_resume") == []
+    assert (now.state, now.attempt, now.failures) == (S.READY, 1, 0)
+    async with db.write() as tx:
+        again = await tasks.claim(tx, A, [])
+    assert again is not None and again.attempt == 2
+    resume = await offered(db, task.id, again.attempt)
+    assert resume is not None and resume.session_id == SESSION.session_id
+    assert resume.cause == "quota"
 
 
 async def test_the_session_is_taken_once_and_a_retry_does_not_send_again(
@@ -337,10 +334,15 @@ async def test_exhausted_top_account_is_skipped_and_costs_no_attempt(
             ),
             store,
         )
-    assert (await lease(db, store, B)).name == "acct-b"  # A is out of rotation
-    task = await new_task(db, B)
     assert held.name == "acct-a"
-    assert (task.attempt, task.failures) == (1, 0)
+    # Next account ends the attempt without spending a failure (session continuity).
+    after = await get(db, task.id)
+    assert (after.state, after.failures) == (S.READY, 0)
+    async with db.write() as tx:
+        again = await tasks.claim(tx, B, [])
+    assert again is not None and again.id == task.id
+    assert (again.attempt, again.failures) == (2, 0)
+    assert (await lease(db, store, B, task=again)).name == "acct-b"
 
 
 async def test_stale_exhausted_mark_past_reset_does_not_demote(
@@ -570,7 +572,8 @@ async def test_exhausted_report_is_fenced_and_repeat_is_refused(
     [event] = await events(db, "account.failover")
     assert (event["from"], event["to"]) == ("acct-a", "acct-b")
     got = await get(db, task.id)
-    assert (got.state, got.attempt, got.failures) == (S.CLAIMED, 1, 0)
+    # Next account ends the attempt (session continuity 3.3 / 3.5).
+    assert (got.state, got.attempt, got.failures) == (S.READY, 1, 0)
 
 
 # -- awaiting quota ----------------------------------------------------------------------

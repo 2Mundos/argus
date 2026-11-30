@@ -2043,8 +2043,12 @@ export async function main(argv, e = process.env, { claudeStub = CLAUDE_GATEWAY_
   prompt = preparePrompt(prompt, { readOnly: opts.readOnly });
 
   const deadline = Date.now() + opts.timeout * 1000;
+  // Session continuity 3.6: one executor process per attempt; sequential calls
+  // must keep the frozen executor and model.
+  const releaseAttempt = holdAttempt(cwd, snapshot.context, executor, selection.configured_model);
   const attempts = [];
   let outcome;
+  try {
   do {
     outcome = await runAttempt(
       executor,
@@ -2088,7 +2092,67 @@ export async function main(argv, e = process.env, { claudeStub = CLAUDE_GATEWAY_
         observed_effort: null,
       });
   } while (Date.now() < deadline);
-  finish(outcome.exit, { ...outcome.report, attempts });
+  const code = outcome.exit;
+  const report = { ...outcome.report, attempts };
+  releaseAttempt();
+  finish(code, report);
+  } finally {
+    releaseAttempt();
+  }
+}
+
+/** Refuse a concurrent second executor for the same attempt, and refuse a
+ * mid-attempt executor/model switch (session continuity 3.6). Sequential calls
+ * with the same pin are allowed. */
+function holdAttempt(cwd, context, executor, model) {
+  const taskId = context?.task_id;
+  const attempt = Number(context?.attempt);
+  if (!taskId || !Number.isSafeInteger(attempt) || attempt < 1) return () => {};
+  // Outside the task worktree: checkpoints/commits must not pick these up, and
+  // check_paths would reject `.argus-delegate/` under the repo (session continuity 3.6).
+  const dir = path.join(os.tmpdir(), "argus-delegate-attempts");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const base = path.join(dir, `attempt-${taskId}-${attempt}`);
+  const lockPath = `${base}.pid`;
+  const pinPath = `${base}.pin`;
+  const pin = `${executor}\n${model || ""}`;
+  if (fs.existsSync(lockPath)) {
+    const pid = Number(fs.readFileSync(lockPath, "utf8").trim());
+    if (Number.isSafeInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, 0);
+        finish(64, {
+          error: "concurrent_executor",
+          detail: `attempt ${taskId}#${attempt} already has executor pid ${pid}`,
+        });
+      } catch {
+        // stale lock from a dead process
+      }
+    }
+  }
+  if (fs.existsSync(pinPath)) {
+    const previous = fs.readFileSync(pinPath, "utf8");
+    if (previous !== pin)
+      finish(64, {
+        error: "frozen_alternative",
+        detail: `executor/model switch mid-attempt refused (was ${JSON.stringify(previous)}, now ${JSON.stringify(pin)})`,
+      });
+  } else {
+    fs.writeFileSync(pinPath, pin, { mode: 0o600 });
+  }
+  fs.writeFileSync(lockPath, String(process.pid), { mode: 0o600 });
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      if (fs.readFileSync(lockPath, "utf8").trim() === String(process.pid))
+        fs.unlinkSync(lockPath);
+    } catch {
+      /* ignore */
+    }
+    // Keep the pin for sequential calls on this attempt; it lives outside the worktree.
+  };
 }
 
 /** The body of POST /api/accounts/{id}/usage: identifiers and figures only, never a credential. */

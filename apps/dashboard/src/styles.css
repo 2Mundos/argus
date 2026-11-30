@@ -1850,6 +1850,10 @@ main > section.home > .page-header {
   color: var(--warn);
   border-color: color-mix(in srgb, var(--warn) 55%, var(--border));
 }
+.worker-state-paused {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+}
 .worker-state-ended {
   color: var(--muted);
 }
@@ -3752,7 +3756,8 @@ th {
   background: var(--accent);
 }
 .worker-dot.worker-state-draining,
-.worker-dot.worker-state-quiet {
+.worker-dot.worker-state-quiet,
+.worker-dot.worker-state-paused {
   background: var(--warn);
 }
 .rail-title {

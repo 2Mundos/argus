@@ -398,6 +398,8 @@ class ExecutionReport(ClosedModel):
     stopped: bool = False
     failed_role: Literal["harness", "executor"] = "harness"
     # An advance attests the previous runtime stopped. Free text never selects a route.
+    # Exception: `stopped` may be false when the server can pause in place on quota
+    # with no next account or alternative (session-continuity.spec.md 3.2).
     reason: (
         Literal[
             "quota",
@@ -412,6 +414,13 @@ class ExecutionReport(ClosedModel):
         | None
     ) = None
     until: datetime | None = None  # provider-reported reset time, when known
+
+
+class ExecutionReportResult(ClosedModel):
+    """Outcome of POST /tasks/{id}/execution (session continuity 3.2)."""
+
+    paused: bool = False
+    pause_reason: Literal["quota"] | None = None
 
 
 class ExecutionCapability(ClosedModel):
