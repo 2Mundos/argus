@@ -104,6 +104,16 @@ acceptance). A self-merging task (merge authorized, no independent review) merge
 before it completes. Otherwise: branch, pr_open, ci, completion, code_review,
 forge_review, merge, acceptance.
 
+A `pr_merged` completion under independent review never demands the merge first: an
+open PR with green checks completes into `in_review` (task deliverable spec 3.4), the
+reviewer approves the exact head, and the merge follows through the per-attempt grant
+(pre-merge independent review spec 3.6). That holds with `review.acceptance` on too: a
+parent with no manual review asked and a merge grant waits `awaiting_forge` after the
+approval and is requeued for the merge, and acceptance, which needs the merged PR,
+comes after it. Without a merge grant the regular acceptance decision opens instead.
+A red, unmergeable, closed or moved head, or one without an approved exact head,
+neither completes into a merge nor receives the grant.
+
 Statuses: `done`, `waived` (an operator waiver), `pending`, `waiting`, `failed`,
 `blocked`, `unknown`, `skipped`. Only `done` and `waived` satisfy a required step.
 `skipped` never does: checks whose combined state is `skipped` block the CI step with

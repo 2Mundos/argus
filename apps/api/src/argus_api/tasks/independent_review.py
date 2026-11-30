@@ -346,6 +346,35 @@ async def settles_alone(conn: aiosqlite.Connection, parent: aiosqlite.Row) -> bo
     )
 
 
+async def merge_continuation_due(
+    conn: aiosqlite.Connection, parent: aiosqlite.Row
+) -> bool:
+    """True for an in-review `pr_merged` parent whose result is still held by
+    `review.acceptance`, with no manual review asked, and whose own grants let the
+    worker merge. Approval of the exact head hands such a parent to the merge
+    continuation (`merge_resume`) before acceptance: acceptance of a `pr_merged`
+    deliverable needs the merge, and the merge needs the approval, so waiting for
+    acceptance first could never close (task delivery process spec 3.9)."""
+    from argus_api.settings import service as settings_svc
+    from argus_api.tasks import readiness
+    from argus_api.tasks import service as tasks_svc
+
+    if (
+        parent["state"] != TaskState.IN_REVIEW
+        or Review(parent["review"]) is not Review.NONE
+        or Deliverable(parent["deliverable"]) is not Deliverable.PR_MERGED
+        or not await settings_svc.acceptance_enabled(conn, parent["project"])
+    ):
+        return False
+    task = await tasks_svc.get_task(conn, parent["id"])
+    return readiness.decide_merge(
+        task,
+        await settings_svc.auto_merge_setting(conn, task.project),
+        independent_review_required=True,
+        independent_review_approved=True,
+    ).may_merge
+
+
 async def awaits_settlement(conn: aiosqlite.Connection, parent: aiosqlite.Row) -> bool:
     """`settles_alone` and nothing else holds the parent: no open review decision (an
     explicit request) and no active reviewer."""
@@ -1790,6 +1819,17 @@ async def _after_approval(
     if await settles_alone(tx.conn, parent) and not await decisions.open_ids(
         tx.conn, "task", parent_id, (DecisionKind.REVIEW,)
     ):
+        await settle_or_wait(
+            tx, parent, forge, reviewed, actor, reviewed_pr=reviewed_pr
+        )
+    elif (
+        not await decisions.open_ids(tx.conn, "task", parent_id, (DecisionKind.REVIEW,))
+        and await merge_continuation_due(tx.conn, parent)
+        and forge_verdict(parent, forge, reviewed, tx.now, reviewed_pr=reviewed_pr)
+        is not None
+    ):
+        # Not merged yet: wait for the merge continuation instead of asking for an
+        # acceptance that the unmerged deliverable would refuse.
         await settle_or_wait(
             tx, parent, forge, reviewed, actor, reviewed_pr=reviewed_pr
         )

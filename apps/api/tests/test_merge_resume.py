@@ -33,16 +33,21 @@ fleet = _fleet_fixture
 
 
 class Flow:
-    def __init__(self, client: TestClient) -> None:
+    def __init__(
+        self,
+        client: TestClient,
+        mode: str = "different_provider",
+        acceptance: bool = False,
+    ) -> None:
         self.client = client
         self.forge = StatefulForge()
         self.checker = self.forge.install(client)
         self.db = client.app.state.db  # type: ignore[attr-defined] - Starlette State dynamic attr
         _configure_chains(client)
         for key, value in (
-            ("review.independent", {"mode": "different_provider", "max_rounds": 3}),
+            ("review.independent", {"mode": mode, "max_rounds": 3}),
             ("delivery.auto_merge", True),
-            ("review.acceptance", False),
+            ("review.acceptance", acceptance),
         ):
             res = client.put(f"/api/settings/{key}", json={"value": value})
             assert res.status_code == 200, res.text
@@ -205,6 +210,7 @@ def test_merge_attempt_that_leaves_pr_open_asks_instead_of_looping(
     assert len(flow.events(merge_resume.RESUMED_EVENT)) == 1
 
 
+@pytest.mark.parametrize("acceptance", [False, True])
 @pytest.mark.parametrize(
     "change",
     ["head_moved", "pr_closed", "ci_failed", "ci_pending", "grant_revoked"],
@@ -212,8 +218,9 @@ def test_merge_attempt_that_leaves_pr_open_asks_instead_of_looping(
 def test_changed_forge_or_grants_never_resume_the_merge(
     api_client: TestClient,  # noqa: F811 - fixture
     change: str,
+    acceptance: bool,
 ) -> None:
-    flow = Flow(api_client)
+    flow = Flow(api_client, mode="different_model", acceptance=acceptance)
     flow.open_and_review()
     flow.approve()
     ref = f"argus/task-{flow.parent_id[:8]}"
@@ -232,8 +239,49 @@ def test_changed_forge_or_grants_never_resume_the_merge(
     assert flow.settle() is False
     assert flow.task()["state"] == "in_review"
     assert flow.events(merge_resume.RESUMED_EVENT) == []
-    if change == "grant_revoked":
+    if change == "grant_revoked" and acceptance:
+        # No merge grant: the regular acceptance decision applies, nothing merges.
+        assert len(asyncio.run(open_decisions(flow.db, flow.parent_id))) == 1
+    elif change == "grant_revoked":
         (blocked,) = flow.events(merge_resume.BLOCKED_EVENT)
         assert blocked["reason"] == "merge_not_authorized"
         assert flow.settle() is False
         assert len(flow.events(merge_resume.BLOCKED_EVENT)) == 1  # not repeated
+
+
+def test_pr_merged_under_acceptance_and_independent_review_closes_without_owner_merge(
+    api_client: TestClient,  # noqa: F811 - fixture
+) -> None:
+    """Regression: with `review.acceptance` on (the default) an approved `pr_merged`
+    parent used to open an acceptance decision that `check_accept` refused until the
+    PR was merged, while the merge grant waited for acceptance. The completion of the
+    open, green PR is accepted into `in_review` (the server `check_complete` layer
+    never refused it); approval of the exact head now hands the parent to the worker
+    merge, and acceptance comes after the merge."""
+    flow = Flow(api_client, mode="different_model", acceptance=True)
+    flow.open_and_review()  # asserts the open, green PR completes into in_review
+    flow.approve()
+    assert flow.task()["block_reason"] == "awaiting_forge"
+    assert asyncio.run(open_decisions(flow.db, flow.parent_id)) == []
+
+    assert flow.settle() is False
+    assert flow.task()["state"] == "ready"
+    merge_attempt = _claim(api_client, flow.headers)
+    assert merge_attempt["attempt"] == 2
+    assert merge_attempt["independent_review_approved_head"] == HEAD_1
+    assert merge_attempt["independent_review_approved_pr"] == PR_450_URL
+
+    flow.forge.set_pr(
+        PR_450_NUM, head_sha=HEAD_1, merged=True, head_ref=f"argus/task-{flow.parent_id[:8]}"
+    )  # fmt: skip
+    flow.checker._cache.clear()
+    done = api_client.post(
+        f"/api/tasks/{flow.parent_id}/complete",
+        json={"attempt": 2, "result": {"summary": "merged"}},
+        headers=flow.headers,
+    )
+    assert done.status_code == 200, done.text
+    assert flow.reviewers() == 1  # the merged head is not reviewed again
+    # The merged, approved head settles the task: no owner merge, no state edit.
+    assert flow.task()["state"] == "succeeded"
+    assert asyncio.run(open_decisions(flow.db, flow.parent_id)) == []
