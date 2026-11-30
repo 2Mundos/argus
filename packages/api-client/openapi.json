@@ -988,6 +988,28 @@
         "title": "AccountsSummary",
         "type": "object"
       },
+      "ActionKind": {
+        "enum": [
+          "none",
+          "push_branch",
+          "open_pr",
+          "wait_pr",
+          "wait_ci",
+          "fix_ci",
+          "send_complete",
+          "wait_claim",
+          "wait_review",
+          "address_review",
+          "wait_forge_review",
+          "merge",
+          "request_merge",
+          "wait_acceptance",
+          "read_evidence",
+          "resolve_block"
+        ],
+        "title": "ActionKind",
+        "type": "string"
+      },
       "Actionable": {
         "properties": {
           "authority": {
@@ -5074,6 +5096,16 @@
             "$ref": "#/components/schemas/Deliverable",
             "default": "response"
           },
+          "delivery_process": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryProcess"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "depends_on": {
             "items": {
               "type": "string"
@@ -8670,6 +8702,70 @@
         "title": "DeliveryEvidence",
         "type": "object"
       },
+      "DeliveryProcess": {
+        "additionalProperties": false,
+        "properties": {
+          "current_step": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StepKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "deliverable": {
+            "$ref": "#/components/schemas/Deliverable"
+          },
+          "head_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Head Sha"
+          },
+          "invalidated": {
+            "items": {
+              "$ref": "#/components/schemas/StepKind"
+            },
+            "title": "Invalidated",
+            "type": "array"
+          },
+          "next_action": {
+            "$ref": "#/components/schemas/ProcessNextAction"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/EffectiveDeliveryPolicy"
+          },
+          "refreshed_at": {
+            "format": "date-time",
+            "title": "Refreshed At",
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/ProcessStep"
+            },
+            "title": "Steps",
+            "type": "array"
+          }
+        },
+        "required": [
+          "refreshed_at",
+          "policy",
+          "deliverable",
+          "steps",
+          "current_step",
+          "next_action"
+        ],
+        "title": "DeliveryProcess",
+        "type": "object"
+      },
       "DeliveryReconciliation": {
         "additionalProperties": false,
         "description": "Move a task that failed `deliverable_missing` to review because its bound PR\nmerged (task deliverable spec 3.8). `attempt` and `failure_event_id` name the\nfailure the caller looked at; a newer one makes the request stale.",
@@ -9480,6 +9576,98 @@
           "decided_at"
         ],
         "title": "EffectiveDecision",
+        "type": "object"
+      },
+      "EffectiveDeliveryPolicy": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance": {
+            "$ref": "#/components/schemas/EffectivePolicyField"
+          },
+          "auto_merge": {
+            "$ref": "#/components/schemas/EffectivePolicyField"
+          },
+          "before_pr": {
+            "$ref": "#/components/schemas/EffectivePolicyField"
+          },
+          "ci": {
+            "$ref": "#/components/schemas/EffectivePolicyField"
+          },
+          "deliverable": {
+            "$ref": "#/components/schemas/EffectivePolicyField"
+          },
+          "forge_review": {
+            "$ref": "#/components/schemas/EffectivePolicyField"
+          },
+          "independent_review": {
+            "$ref": "#/components/schemas/EffectivePolicyField"
+          },
+          "merge": {
+            "$ref": "#/components/schemas/EffectivePolicyField"
+          },
+          "review_policy": {
+            "$ref": "#/components/schemas/EffectivePolicyField"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "deliverable",
+          "independent_review",
+          "review_policy",
+          "forge_review",
+          "ci",
+          "acceptance",
+          "auto_merge",
+          "merge",
+          "before_pr",
+          "revision"
+        ],
+        "title": "EffectiveDeliveryPolicy",
+        "type": "object"
+      },
+      "EffectivePolicyField": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "shadowed": {
+            "items": {
+              "enum": [
+                "task",
+                "project",
+                "global",
+                "default"
+              ],
+              "type": "string"
+            },
+            "title": "Shadowed",
+            "type": "array"
+          },
+          "source": {
+            "enum": [
+              "task",
+              "project",
+              "global",
+              "default"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value"
+          }
+        },
+        "required": [
+          "value",
+          "source",
+          "revision"
+        ],
+        "title": "EffectivePolicyField",
         "type": "object"
       },
       "EffortModelRule": {
@@ -10612,6 +10800,72 @@
         ],
         "title": "EvidenceClass",
         "type": "string"
+      },
+      "EvidenceRef": {
+        "additionalProperties": false,
+        "properties": {
+          "head_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Head Sha"
+          },
+          "kind": {
+            "enum": [
+              "branch",
+              "pr",
+              "checks",
+              "independent_review",
+              "forge_review",
+              "task"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed At"
+          },
+          "ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ref"
+          },
+          "stale": {
+            "default": false,
+            "title": "Stale",
+            "type": "boolean"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "state"
+        ],
+        "title": "EvidenceRef",
+        "type": "object"
       },
       "Execution": {
         "properties": {
@@ -17374,6 +17628,21 @@
         "title": "PendingItem",
         "type": "object"
       },
+      "PolicyField": {
+        "enum": [
+          "deliverable",
+          "independent_review",
+          "review_policy",
+          "forge_review",
+          "ci",
+          "acceptance",
+          "auto_merge",
+          "merge",
+          "before_pr"
+        ],
+        "title": "PolicyField",
+        "type": "string"
+      },
       "PolicyReport": {
         "properties": {
           "days": {
@@ -19301,6 +19570,105 @@
           "owner_agent_id"
         ],
         "title": "PriorWorkspace",
+        "type": "object"
+      },
+      "ProcessNextAction": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ActionKind"
+          },
+          "actor": {
+            "enum": [
+              "worker",
+              "argus",
+              "reviewer",
+              "owner",
+              "none"
+            ],
+            "title": "Actor",
+            "type": "string"
+          },
+          "args": {
+            "additionalProperties": true,
+            "title": "Args",
+            "type": "object"
+          },
+          "progress_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProgressKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "step": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StepKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "actor",
+          "reason"
+        ],
+        "title": "ProcessNextAction",
+        "type": "object"
+      },
+      "ProcessStep": {
+        "additionalProperties": false,
+        "properties": {
+          "evidence": {
+            "items": {
+              "$ref": "#/components/schemas/EvidenceRef"
+            },
+            "title": "Evidence",
+            "type": "array"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/StepKind"
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyField"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "required": {
+            "title": "Required",
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/StepStatus"
+          }
+        },
+        "required": [
+          "kind",
+          "required",
+          "status",
+          "reason"
+        ],
+        "title": "ProcessStep",
         "type": "object"
       },
       "ProgressKind": {
@@ -24568,6 +24936,34 @@
         "title": "SteerPage",
         "type": "object"
       },
+      "StepKind": {
+        "enum": [
+          "completion",
+          "branch",
+          "pr_open",
+          "ci",
+          "code_review",
+          "forge_review",
+          "merge",
+          "acceptance"
+        ],
+        "title": "StepKind",
+        "type": "string"
+      },
+      "StepStatus": {
+        "enum": [
+          "done",
+          "waived",
+          "pending",
+          "waiting",
+          "failed",
+          "blocked",
+          "unknown",
+          "skipped"
+        ],
+        "title": "StepStatus",
+        "type": "string"
+      },
       "StewardState": {
         "description": "The newest PR steward event (PR steward spec 3.5): a repair requested, a repair\npushed, or the steward stopped with a decision.",
         "properties": {
@@ -24996,6 +25392,16 @@
           "deliverable": {
             "$ref": "#/components/schemas/Deliverable",
             "default": "response"
+          },
+          "delivery_process": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryProcess"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "depends_on": {
             "items": {
@@ -26593,6 +26999,16 @@
             "$ref": "#/components/schemas/Deliverable",
             "default": "response"
           },
+          "delivery_process": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryProcess"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "depends_on": {
             "items": {
               "type": "string"
@@ -28058,6 +28474,16 @@
           "deliverable": {
             "$ref": "#/components/schemas/Deliverable",
             "default": "response"
+          },
+          "delivery_process": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryProcess"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "depends_on": {
             "items": {
@@ -43664,6 +44090,54 @@
           }
         ],
         "summary": "List Prior Workspaces",
+        "tags": [
+          "tasks"
+        ]
+      }
+    },
+    "/api/tasks/{task_id}/process": {
+      "get": {
+        "description": "Refresh and return the task's delivery process: effective policy with source\nand revision per field, every step with its skip, wait or block reason, and the\ntyped next action. Unread evidence fails closed.",
+        "operationId": "get_process_api_tasks__task_id__process_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryProcess"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Process",
         "tags": [
           "tasks"
         ]

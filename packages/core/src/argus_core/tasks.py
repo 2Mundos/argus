@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -28,6 +28,9 @@ from argus_core.execution_chains import ExecutionSelection
 from argus_core.knowledge import KnowledgeRef
 from argus_core.model_trace import ModelsSummary
 from argus_core.quota import FailureClass
+
+if TYPE_CHECKING:  # a cycle: delivery_process reads this module's enums
+    from argus_core.delivery_process import DeliveryProcess
 
 
 def validate_account_providers(value: list[str] | None) -> list[str] | None:
@@ -700,6 +703,8 @@ class Task(BaseModel):
     models: ModelsSummary = ModelsSummary()
     # The continuation contract (task continuation spec): stored facts + derived view.
     continuation: EffectiveContinuation | None = None
+    # Persisted delivery projection (task delivery process spec 3.1); null when unset.
+    delivery_process: "DeliveryProcess | None" = None
 
     @computed_field  # deprecated: read `difficulty`
     @property
@@ -810,3 +815,17 @@ class ClaimedTask(Task):
     # deliver pushes the branch and leaves the PR to Argus, which opens it once the
     # review approves the branch's exact head.
     review_before_pr: bool = False
+
+
+def _rebuild_task_models() -> None:
+    # Whichever of this module and delivery_process loads second completes the models.
+    from argus_core import delivery_process
+
+    process = getattr(delivery_process, "DeliveryProcess", None)
+    if process is None:
+        return
+    for model in (Task, ClaimedTask):
+        model.model_rebuild(_types_namespace={"DeliveryProcess": process})
+
+
+_rebuild_task_models()

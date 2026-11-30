@@ -13,6 +13,7 @@ from argus_core.continuation import (
 )
 from argus_core.cost import TaskCost
 from argus_core.delivery import Delivery, DeliveryReconciliation, PrBinding
+from argus_core.delivery_process import DeliveryProcess
 from argus_core.difficulty import chain_for
 from argus_core.execution_chains import ExecutionReport, ExecutionReportResult
 from argus_core.resumability import DEFAULT_READ_BOUND, ResumabilityReport
@@ -93,6 +94,9 @@ from argus_api.tasks import (
 )
 from argus_api.tasks import (
     cost as task_cost,
+)
+from argus_api.tasks import (
+    delivery_process as task_process,
 )
 from argus_api.tasks.prerequisites import PrerequisitesView
 from argus_api.tasks.quota_resume import QuotaResumeTaken
@@ -592,6 +596,21 @@ async def get_review_rounds(
         await require_task_readable(conn, caller, task_id)
         await service.task_row(conn, task_id)  # 404 for an unknown task
         return await review_rounds.review_rounds(conn, task_id)
+
+
+@router.get("/{task_id}/process")
+async def get_process(
+    task_id: str, request: Request, db: DbDep, caller: CallerDep
+) -> DeliveryProcess:
+    """Refresh and return the task's delivery process: effective policy with source
+    and revision per field, every step with its skip, wait or block reason, and the
+    typed next action. Unread evidence fails closed."""
+    async with db.read() as conn:
+        await require_task_readable(conn, caller, task_id)
+        task = await service.get_task(conn, task_id)
+        forge = await task_process.read_forge(conn, request.app.state.pr_checker, task)
+    async with db.write() as tx:
+        return await task_process.refresh(tx, task_id, forge)
 
 
 @router.get("/{task_id}/delivery")

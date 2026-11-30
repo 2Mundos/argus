@@ -70,6 +70,7 @@
   "created_at": "<volatile>",
   "created_by": "admin:test",
   "deliverable": "response",
+  "delivery_process": null,
   "depends_on": [],
   "difficulty": "standard",
   "difficulty_executors": null,
