@@ -18,6 +18,11 @@ type Props = {
   onComposerOpenChange: (open: boolean) => void;
   /** False for the composer in the task actions row: the Live panel owns the list. */
   showList?: boolean;
+  /**
+   * For the terminal: delivered history collapses behind a count row, newest first, and
+   * long messages clamp behind an expander, so the log stays the primary content.
+   */
+  compact?: boolean;
 };
 
 export interface SteersSource {
@@ -105,6 +110,7 @@ function Steers({
   composerOpen,
   onComposerOpenChange,
   showList = true,
+  compact = false,
 }: Props) {
   const now = useNow();
   const [draft, setDraft] = useState("");
@@ -192,6 +198,56 @@ function Steers({
   const showComposer = composerOpen && claimed && known;
   if (!showComposer && items.length === 0) return null;
 
+  // Compact: what still needs the owner (pending, unknown) stays visible; the rest folds.
+  const byNewest = compact
+    ? [...items].sort((a, b) => b.created_at.localeCompare(a.created_at))
+    : items;
+  const visible = compact
+    ? byNewest.filter((i) => i.state === "pending" || i.state === "unknown")
+    : items;
+  const folded = compact
+    ? byNewest.filter((i) => i.state !== "pending" && i.state !== "unknown")
+    : [];
+
+  const row = (item: (typeof items)[number]) => (
+    <li key={item.id}>
+      <span className={`badge steer-${item.state}`}>
+        {item.state === "unknown" ? "unknown: may have been delivered" : item.state}
+      </span>
+      {compact ? (
+        <SteerMessage text={item.message} />
+      ) : (
+        <span className="steer-message">{item.message}</span>
+      )}
+      <span className="muted small">
+        {item.state === "delivered" && item.delivered_at ? (
+          <>
+            delivered <DateChip at={item.delivered_at} now={now} />
+          </>
+        ) : item.state === "pending" ? (
+          <>
+            sent <DateChip at={item.created_at} now={now} />
+          </>
+        ) : item.state === "unknown" ? null : (
+          item.state
+        )}
+        {item.state === "pending" && (
+          <>
+            {" "}
+            <ActionButton
+              className="link"
+              pending={action.is(`cancel:${item.id}`)}
+              disabled={action.busy}
+              action={() => cancel(item.id)}
+            >
+              Cancel
+            </ActionButton>
+          </>
+        )}
+      </span>
+    </li>
+  );
+
   return (
     <section className="steer" aria-label="Steers">
       {showComposer && (
@@ -224,44 +280,35 @@ function Steers({
         </>
       )}
       {error && <p className="error">{error}</p>}
-      {items.length > 0 && (
-        <ul className="steer-list">
-          {items.map((item) => (
-            <li key={item.id}>
-              <span className={`badge steer-${item.state}`}>
-                {item.state === "unknown" ? "unknown: may have been delivered" : item.state}
-              </span>
-              <span className="steer-message">{item.message}</span>
-              <span className="muted small">
-                {item.state === "delivered" && item.delivered_at ? (
-                  <>
-                    delivered <DateChip at={item.delivered_at} now={now} />
-                  </>
-                ) : item.state === "pending" ? (
-                  <>
-                    sent <DateChip at={item.created_at} now={now} />
-                  </>
-                ) : item.state === "unknown" ? null : (
-                  item.state
-                )}
-                {item.state === "pending" && (
-                  <>
-                    {" "}
-                    <ActionButton
-                      className="link"
-                      pending={action.is(`cancel:${item.id}`)}
-                      disabled={action.busy}
-                      action={() => cancel(item.id)}
-                    >
-                      Cancel
-                    </ActionButton>
-                  </>
-                )}
-              </span>
-            </li>
-          ))}
-        </ul>
+      {visible.length > 0 && <ul className="steer-list">{visible.map(row)}</ul>}
+      {folded.length > 0 && (
+        <details className="steer-history">
+          <summary>
+            {folded.length} {folded.length === 1 ? "message" : "messages"}
+            {folded.every((i) => i.state === "delivered") ? " delivered" : ""}
+          </summary>
+          <ul className="steer-list">{folded.map(row)}</ul>
+        </details>
       )}
     </section>
+  );
+}
+
+const CLAMP_CHARS = 160;
+const CLAMP_LINES = 3;
+
+/** A message clamped to a few lines; the expander shows all of it. */
+function SteerMessage({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  const long = text.length > CLAMP_CHARS || text.split("\n").length > CLAMP_LINES;
+  return (
+    <span className="steer-message-wrap">
+      <span className={`steer-message${long && !open ? " clamped" : ""}`}>{text}</span>
+      {long && (
+        <button type="button" className="link" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? "Show less" : "Show full message"}
+        </button>
+      )}
+    </span>
   );
 }
