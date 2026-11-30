@@ -31,8 +31,11 @@ fleet = _fleet_fixture
 
 
 class Handoff(Flow):
-    def start(self, *, task_input: dict[str, Any] | None = None) -> None:
-        """Attempt 1 commits HEAD_1 and opens PR 450 (green), then its run ends."""
+    def start(
+        self, *, task_input: dict[str, Any] | None = None, opened: bool = True
+    ) -> None:
+        """Attempt 1 commits HEAD_1 and opens PR 450 (green), then its run ends.
+        Without `opened` the run ends after the commit: no PR on the forge or task."""
         created = self.client.post(
             "/api/tasks",
             json={
@@ -50,12 +53,14 @@ class Handoff(Flow):
         self.parent_id = created.json()["id"]
         self.ref = f"argus/task-{self.parent_id[:8]}"
         impl = _claim(self.client, self.headers)
-        self.forge.set_pr(PR_450_NUM, head_sha=HEAD_1, head_ref=self.ref)
+        milestones: list[tuple[str, dict[str, Any]]] = [
+            ("commit_created", {"branch": self.ref, "sha": HEAD_1})
+        ]
+        if opened:
+            self.forge.set_pr(PR_450_NUM, head_sha=HEAD_1, head_ref=self.ref)
+            milestones.append(("pr_opened", {"number": PR_450_NUM, "url": PR_450_URL}))
         self.forge.set_ci(HEAD_1, "success")
-        for kind, data in (
-            ("commit_created", {"branch": self.ref, "sha": HEAD_1}),
-            ("pr_opened", {"number": PR_450_NUM, "url": PR_450_URL}),
-        ):
+        for kind, data in milestones:
             res = self.client.post(
                 f"/api/tasks/{self.parent_id}/progress",
                 json={"attempt": 1, "message": kind, "kind": kind, "data": data},
@@ -174,6 +179,7 @@ def test_run_end_without_complete_reviews_and_resumes_the_authorized_merge(
         ("wrong_repository", "wrong_pr"),
         ("pr_closed", "pr_not_open"),
         ("review_off", "review_off"),
+        ("no_pr", "no_pr_identity"),  # no PR to read is not an unread forge
     ],
 )
 def test_run_end_that_cannot_be_verified_names_one_reason_and_stays_claimed(
@@ -182,8 +188,10 @@ def test_run_end_that_cannot_be_verified_names_one_reason_and_stays_claimed(
     reason: str,
 ) -> None:
     flow = Handoff(api_client)
-    flow.start()
-    if change == "ci_failed":
+    flow.start(opened=change != "no_pr")
+    if change == "no_pr":
+        pass
+    elif change == "ci_failed":
         flow.forge.set_ci(HEAD_1, "failure")
     elif change == "head_moved":
         flow.forge.set_pr(PR_450_NUM, head_sha=HEAD_2, head_ref=flow.ref)
