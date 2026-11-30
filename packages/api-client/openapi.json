@@ -44363,6 +44363,56 @@
         ]
       }
     },
+    "/api/tasks/{task_id}/reconcile-delivery-handoff": {
+      "post": {
+        "description": "Refresh the delivery projection, read the forge, and execute pending server\ndispatches (review handoff or authorized merge requeue). Idempotent.",
+        "operationId": "reconcile_delivery_handoff_api_tasks__task_id__reconcile_delivery_handoff_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Reconcile Delivery Handoff Api Tasks  Task Id  Reconcile Delivery Handoff Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Reconcile Delivery Handoff",
+        "tags": [
+          "tasks"
+        ]
+      }
+    },
     "/api/tasks/{task_id}/reconcile-pr": {
       "post": {
         "description": "Bind a pull request the worker opened but never reported (orchestrator or\nadmin). The forge must show that PR in the project's repository at exactly\n`head_sha`; it is then recorded as the task's PR artifact and audited. The task's\nstate is unchanged and no gate is waived. Replaying the same binding changes\nnothing; another head for a bound PR is 409 `pr_already_bound`.",

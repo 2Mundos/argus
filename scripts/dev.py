@@ -87,6 +87,7 @@ KEEP_TABLES = (
     "task_changes",
     "task_command_blocks",
     "task_creation_keys",
+    "task_delivery_dispatches",
     "task_deps",
     "task_draft_publications",
     "task_drafts",
