@@ -390,6 +390,7 @@ export async function acquireLease(
 interface WorkspaceCtx {
   ws: string;
   ceiling: string;
+  branch: string;
 }
 
 /** Identity checks of a source workspace, read-only: real directory, our origin, our branch. */
@@ -425,7 +426,7 @@ async function openWorkspace(
   const head = await git(["symbolic-ref", "-q", "HEAD"], ws, ceiling).catch(() => "");
   if (head !== `refs/heads/${taskBranch(taskId)}`)
     throw new Failure("env_checkpoint_invalid", "the workspace is not on the task branch");
-  return { ws, ceiling };
+  return { ws, ceiling, branch: taskBranch(taskId) };
 }
 
 /** Fails closed unless the workspace's git setup can neither run a program nor read elsewhere. */
@@ -445,8 +446,17 @@ interface Observed {
   sensitiveInCommits: string[];
 }
 
+/** The task branch and the stash: the only refs a checkpoint's own work rests on. */
+async function ownRefs(ctx: WorkspaceCtx, git: GitRunner): Promise<string[]> {
+  const stash = await git(["rev-parse", "--verify", "-q", "refs/stash"], ctx.ws, ctx.ceiling).catch(
+    () => "",
+  );
+  return [`refs/heads/${ctx.branch}`, ...(stash ? ["refs/stash"] : [])];
+}
+
 async function observe(ctx: WorkspaceCtx, git: GitRunner): Promise<Observed> {
   const { ws, ceiling } = ctx;
+  const own = await ownRefs(ctx, git);
   const head =
     (await git(["rev-parse", "--verify", "-q", "HEAD"], ws, ceiling).catch(() => "")) || null;
   const diff = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z"];
@@ -457,14 +467,14 @@ async function observe(ctx: WorkspaceCtx, git: GitRunner): Promise<Observed> {
   let sensitiveInCommits: string[] = [];
   if (head) {
     localCommits = Number(
-      (await git(["rev-list", "--count", "--all", "--not", "--remotes"], ws, ceiling)) || 0,
+      (await git(["rev-list", "--count", ...own, "--not", "--remotes"], ws, ceiling)) || 0,
     );
     if (localCommits > 0)
       sensitiveInCommits = [
         ...new Set(
           z(
             await git(
-              ["log", "--all", "--not", "--remotes", "--name-only", "-z", "--format="],
+              ["log", ...own, "--not", "--remotes", "--name-only", "-z", "--format="],
               ws,
               ceiling,
             ),
@@ -562,7 +572,11 @@ export async function checkpointTaskWorkspace(opts: CheckpointOpts): Promise<Che
       return h;
     };
     if (seen.head) {
-      await git(["bundle", "create", path.join(tmp, "work.bundle"), "--all"], ctx.ws, ctx.ceiling);
+      await git(
+        ["bundle", "create", path.join(tmp, "work.bundle"), ...(await ownRefs(ctx, git))],
+        ctx.ws,
+        ctx.ceiling,
+      );
       await git(["bundle", "verify", "-q", path.join(tmp, "work.bundle")], ctx.ws, ctx.ceiling);
       await chmod(path.join(tmp, "work.bundle"), 0o600);
       await record("work.bundle");
@@ -974,10 +988,10 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
     tmp = path.join(realRoot, `.tmp-restore-${taskId}-${randomBytes(4).toString("hex")}`);
     await mkdir(tmp, { mode: 0o700 });
     await rebuild(tmp, realRoot, cdir, m, repositoryUrl, git);
-    const after = await observe({ ws: tmp, ceiling: realRoot }, git);
+    const after = await observe({ ws: tmp, ceiling: realRoot, branch: m.branch }, git);
     if (
       !matchesManifest(after, m, true) ||
-      !(await contentMatches({ ws: tmp, ceiling: realRoot }, m, realRoot, cdir))
+      !(await contentMatches({ ws: tmp, ceiling: realRoot, branch: m.branch }, m, realRoot, cdir))
     )
       throw new Failure(
         "env_checkpoint_invalid",
@@ -1363,14 +1377,22 @@ async function uncovered(
     const heads = (await w(["bundle", "list-heads", path.join(cdir, "work.bundle")]))
       .split("\n")
       .filter(Boolean);
+    // Only the manifest's own refs are judged: its task branch and the stash. Other refs in
+    // an older bundle (remote-tracking branches of other tasks) are not its work.
+    const mine = new Map<string, string>();
     for (const line of heads) {
       const [oid, ref] = line.split(" ", 2);
-      // Stash, other branches, anything not in the published history.
+      if (ref === `refs/heads/${m.branch}` || ref === "refs/stash") mine.set(ref, oid);
+    }
+    const branchRef = `refs/heads/${m.branch}`;
+    if (mine.get(branchRef) === undefined) return `${branchRef} is not in the checkpoint bundle`;
+    if (mine.get(branchRef) !== m.head) return `${branchRef} is not the checkpoint's head`;
+    for (const [ref, oid] of mine) {
       const ok = await w(["merge-base", "--is-ancestor", oid, sha]).then(
         () => true,
         () => false,
       );
-      if (!ok) return `${ref ?? oid} is not in the published commit`;
+      if (!ok) return `${ref} is not in the published commit`;
     }
   }
   const paths = [...new Set([...m.staged, ...m.unstaged, ...m.untracked.map((u) => u.path)])];
