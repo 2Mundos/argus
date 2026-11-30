@@ -3914,6 +3914,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tasks/{task_id}/run-ended": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Ended
+         * @description The worker surface reports that the run of `attempt` ended without COMPLETE.
+         *     With the task's own PR and head confirmed by a fresh forge read, the server hands
+         *     it to the independent reviewer; otherwise it names why not.
+         */
+        post: operations["run_ended_api_tasks__task_id__run_ended_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tasks/{task_id}/steers": {
         parameters: {
             query?: never;
@@ -12532,6 +12554,23 @@ export interface components {
              * @default []
              */
             quantizations?: string[];
+        };
+        /**
+         * RunEnded
+         * @description `refusal` names the one reason the run did not enter review; the task then
+         *     stays claimed (task delivery process spec 3.8).
+         */
+        RunEnded: {
+            /** Handed Off */
+            handed_off: boolean;
+            /** Refusal */
+            refusal?: string | null;
+            task: components["schemas"]["Task"];
+        };
+        /** RunEndedRequest */
+        RunEndedRequest: {
+            /** Attempt */
+            attempt: number;
         };
         /**
          * RuntimeImage
@@ -22358,6 +22397,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TaskRoute"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    run_ended_api_tasks__task_id__run_ended_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunEndedRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunEnded"];
                 };
             };
             /** @description Validation Error */

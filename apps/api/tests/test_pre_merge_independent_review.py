@@ -100,6 +100,8 @@ class StatefulForge:
     def __init__(self) -> None:
         self.prs: dict[int, dict[str, Any]] = {}
         self.statuses: dict[str, list[dict[str, Any]]] = {}
+        self.check_runs: dict[str, list[dict[str, Any]]] = {}
+        self.required: list[str] | None = None  # None: protection not disclosed
 
     def set_pr(
         self,
@@ -142,8 +144,11 @@ class StatefulForge:
             if path.endswith(f"/commits/{sha}/status"):
                 return httpx.Response(200, json={"statuses": items})
             if path.endswith(f"/commits/{sha}/check-runs"):
-                return httpx.Response(200, json={"check_runs": []})
+                runs = self.check_runs.get(sha, [])
+                return httpx.Response(200, json={"check_runs": runs})
         if path.endswith("/required_status_checks"):
+            if self.required is not None:
+                return httpx.Response(200, json={"contexts": self.required})
             return httpx.Response(404, json={"message": "not disclosed"})
         return httpx.Response(404, json={"message": f"unhandled {path}"})
 

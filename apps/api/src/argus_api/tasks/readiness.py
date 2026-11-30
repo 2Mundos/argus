@@ -111,6 +111,9 @@ def pr_gate(delivery: Delivery, review: ForgeReview) -> PrGate:
             reasons.append("ci_missing")
         elif delivery.checks_combined in _CI_REASONS:
             reasons.append(_CI_REASONS[delivery.checks_combined])
+        elif any(c.required and c.state is CheckState.SKIPPED for c in delivery.checks):
+            # A required gate that did not run is not a pass.
+            reasons.append("ci_required_skipped")
         if review == "required" and not approvals:
             reasons.append("review_required")
         if delivery.merge and delivery.merge.mergeable is False:
