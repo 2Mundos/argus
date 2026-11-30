@@ -5360,8 +5360,7 @@ describe("complete execution contract consumption", () => {
       // A stopped=false probe is allowed; a stopped=true advance must not land.
       expect(
         w.calls.some(
-          (c) =>
-            c.path.endsWith("/execution") && c.body.action === "advance" && c.body.stopped,
+          (c) => c.path.endsWith("/execution") && c.body.action === "advance" && c.body.stopped,
         ),
       ).toBe(false);
       expect(w.calls.find((c) => c.path === "/tasks/t1/fail")?.body.reason).toBe(
@@ -5404,8 +5403,7 @@ describe("complete execution contract consumption", () => {
     // Pause probe first (stopped=false → stop_required), then stop, then advance.
     expect(order).toEqual(["probe", "stopped", "advance"]);
     const report = w.calls.find(
-      (c) =>
-        c.path === "/tasks/t1/execution" && c.body.action === "advance" && c.body.stopped,
+      (c) => c.path === "/tasks/t1/execution" && c.body.action === "advance" && c.body.stopped,
     );
     expect(report?.body).toMatchObject({ generation: 7, stopped: true, reason: "quota" });
     expect(w.calls.some((c) => /\/exhausted$/.test(c.path))).toBe(false);
