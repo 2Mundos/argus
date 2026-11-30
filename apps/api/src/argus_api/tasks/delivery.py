@@ -24,7 +24,12 @@ from urllib.parse import quote, urlsplit
 import aiosqlite
 import httpx2 as httpx
 from argus_core.accounts import repository_provider
-from argus_core.continuation import ArtifactKind, ContinuationArtifact, ItemStatus
+from argus_core.continuation import (
+    ArtifactKind,
+    ContinuationArtifact,
+    ContinuationProvenance,
+    ItemStatus,
+)
 from argus_core.delivery import (
     AUTH_NOTES,
     MERGED_PENDING_REVIEW,
@@ -239,13 +244,30 @@ def declared_branch(task: Task) -> str | None:
     return max(found, key=lambda a: a.observed_at).ref if found else None
 
 
-def implausible(snap: ForgeSnapshot, task: Task, branch: str | None) -> str | None:
+def orchestrator_bound(task: Task, ref: PrRef, snap: ForgeSnapshot) -> bool:
+    """True when the orchestrator bound this PR to the task at the head the forge
+    still shows. A binding follows a forge read and a named head, so the PR may sit
+    on a sibling task's branch; a head that moved since is not what was bound."""
+    return any(
+        a.kind is ArtifactKind.PR
+        and a.provenance is ContinuationProvenance.ORCHESTRATOR
+        and a.ref == str(ref.number)
+        and a.head_sha is not None
+        and snap.head_sha == a.head_sha.lower()
+        for a in (task.continuation.artifacts if task.continuation else [])
+    )
+
+
+def implausible(
+    snap: ForgeSnapshot, task: Task, branch: str | None, *, bound: bool = False
+) -> str | None:
     """Why this PR cannot be the task's deliverable, or None when it can.
 
     A PR that existed before its task cannot be what the task delivered, and a PR
-    whose head is not the branch the task declared belongs to other work. Both are
-    decided from forge facts (`created_at`, `merged_at`, `head.ref`) and the task's
-    own record, never from text."""
+    whose head is not the branch the task declared belongs to other work, unless the
+    orchestrator bound it at this head (`bound`). Both are decided from forge facts
+    (`created_at`, `merged_at`, `head.ref`) and the task's own record, never from
+    text."""
     since = task.created_at
     if since.tzinfo is None:
         since = since.replace(tzinfo=UTC)
@@ -253,7 +275,7 @@ def implausible(snap: ForgeSnapshot, task: Task, branch: str | None) -> str | No
         return "predates_task"
     if snap.merged_at is not None and snap.merged_at < since:
         return "merged_before_task"
-    if branch and snap.head_ref and snap.head_ref != branch:
+    if branch and snap.head_ref and snap.head_ref != branch and not bound:
         return "foreign_branch"
     return None
 
@@ -1512,7 +1534,8 @@ async def delivery_of(
     if ref is None:
         return None
     snap = await checker.snapshot(conn, ref)
-    if (why := implausible(snap, task, declared_branch(task))) is not None:
+    bound = orchestrator_bound(task, ref, snap)
+    if (why := implausible(snap, task, declared_branch(task), bound=bound)) is not None:
         log.info("delivery rejected %s for task %s: %s", ref.url, task.id, why)
         return None
     merged = snap.pr_state is PrState.MERGED
