@@ -20,6 +20,7 @@ from argus_core.delivery_handoff import (
     HandoffRefusal,
     PrIdentity,
     plan_handoff,
+    reported_pr_identity,
     validated_pr_identity,
 )
 from argus_core.tasks import Action, Review, TaskState
@@ -83,9 +84,15 @@ async def run_ended(
     seen = forge.delivery if forge is not None else None
     process = await proc.refresh(tx, task_id, seen)
     setting = await settings_svc.get_review(tx.conn, model_policy_path, row["project"])
+    task = await tasks_svc.get_task(tx.conn, task_id)
     plan: PrIdentity | HandoffRefusal
     if setting.mode == "off" or row["kind"] == indep.CODE_REVIEW_KIND:
         plan = HandoffRefusal.REVIEW_OFF
+    elif isinstance(
+        reported := reported_pr_identity(task.continuation), HandoffRefusal
+    ):
+        # No structured PR and head of its own: nothing the forge read could confirm.
+        plan = reported
     elif (
         seen is None
         or seen.head is None
@@ -93,7 +100,6 @@ async def run_ended(
     ):
         plan = HandoffRefusal.FORGE_UNREAD
     else:
-        task = await tasks_svc.get_task(tx.conn, task_id)
         plan = plan_handoff(
             process=process,
             identity=validated_pr_identity(

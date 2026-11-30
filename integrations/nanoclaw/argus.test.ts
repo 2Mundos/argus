@@ -919,7 +919,10 @@ describe("Argus channel", () => {
     });
   });
 
-  it("fails with session_lost when a seen session container vanishes", async () => {
+  it.each([
+    ["fails with session_lost", false],
+    ["hands a verified PR to review instead of failing", true],
+  ])("%s when a seen session container vanishes", async (_name, handedOff) => {
     const fake = fakeArgus({ tasks: [task()] });
     let containers = ["ctr-alive"];
     // Skip project-runtime prepare so the task is injected on the base image.
@@ -930,6 +933,11 @@ describe("Argus channel", () => {
         return new Response(JSON.stringify({ state: "disabled", reason: "test" }), {
           status: 200,
         });
+      }
+      if (path === "/tasks/t1/run-ended") {
+        await baseFetch(url, init); // recorded
+        const refusal = handedOff ? null : "no_pr_identity";
+        return new Response(JSON.stringify({ handed_off: handedOff, refusal }), { status: 200 });
       }
       return baseFetch(url, init);
     }) as unknown as typeof fetch;
@@ -971,6 +979,14 @@ describe("Argus channel", () => {
       2500,
     );
     h.advance(91_000);
+    // The run ended without COMPLETE: the server may hand its PR to review first.
+    await until(() => fake.calls.some((c) => c.path === "/tasks/t1/run-ended"), 4000);
+    expect(fake.calls.find((c) => c.path === "/tasks/t1/run-ended")!.body).toEqual({ attempt: 1 });
+    if (handedOff) {
+      await heartbeats(fake);
+      expect(fake.calls.some((c) => c.path === "/tasks/t1/fail")).toBe(false);
+      return;
+    }
     await until(
       () =>
         fake.calls.some((c) => c.path === "/tasks/t1/fail" && c.body?.reason === "session_lost"),

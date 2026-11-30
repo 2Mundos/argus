@@ -193,10 +193,12 @@ the worker surface reports that a run ended without `COMPLETE`
 (`POST /api/tasks/{id}/run-ended` with the attempt, lease holder only), the server
 decides from structured facts, never from worker prose:
 
-- The forge is read outside the write: the task's own PR on the project repository
-  (`delivery_of`); a failed or older-than-120 s read is unread, never a pass.
 - The identity: the newest PR artifact names the PR, its head or else the newest
-  `commit_created` head names the commit. Both must equal the forge read.
+  `commit_created` head names the commit. Without both the run is `no_pr_identity`,
+  whatever the forge shows.
+- The forge is read outside the write: the task's own PR on the project repository
+  (`delivery_of`); a failed or older-than-120 s read is unread, never a pass. The
+  PR and head it shows must equal the identity.
 - The projection must be at a step that only waits or reports (`send_complete`,
   `wait_ci`, `wait_review`, `read_evidence`) with a required code review still open.
 
@@ -212,6 +214,11 @@ Otherwise the run is refused with exactly one reason, recorded as
 `task.handoff_refused` and returned: `review_off`, `forge_unread`, `no_pr_identity`,
 `wrong_pr`, `head_moved`, `pr_not_open`, `review_not_pending`, `checks_failed` or
 `not_handoff_step`. The task stays claimed and its run ends the way it does today.
+
+The NanoClaw channel posts `run-ended` when it confirms that the attempt's session
+container exited without a reply, before it reports `session_lost`. When the server
+hands the task off, the channel ends the attempt without a fail; a refusal, an
+older server or an error falls through to the fail report.
 Leases, heartbeats and activity renewal are unchanged.
 
 The merge gate (`pr_gate`) counts a required check that was skipped as
@@ -239,7 +246,6 @@ decision opens, with no model retry. Argus never merges from this path.
 - Refresh on task transitions and forge events, not only on read.
 - Consumers: finalization, the merge gate, the inbox and `argus-task` reading the
   projection instead of re-deriving it.
-- The channel posting `run-ended` when a task run ends with no directive.
 
 # 4. Open Questions
 

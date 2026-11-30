@@ -46,19 +46,15 @@ def _same_pr(a: str | None, b: str | None) -> bool:
     return bool(a and b and a.rstrip("/").lower() == b.rstrip("/").lower())
 
 
-def validated_pr_identity(
+def reported_pr_identity(
     continuation: EffectiveContinuation | None,
-    *,
-    forge_pr: str,
-    forge_head: str | None,
 ) -> PrIdentity | HandoffRefusal:
-    """The task's own structured PR and head, confirmed by an independent forge read.
+    """The task's own structured PR and head, before any forge read.
 
     The newest PR artifact names the PR; the head is that artifact's head or else the
-    newest reported commit, from structured milestones, never from prose. Both must
-    equal the forge."""
+    newest reported commit, from structured milestones, never from prose."""
     arts = continuation.artifacts if continuation else []
-    prs = [a for a in arts if a.kind is ArtifactKind.PR]
+    prs = [a for a in arts if a.kind is ArtifactKind.PR and a.url]
     commits = [a for a in arts if a.kind is ArtifactKind.COMMIT and a.head_sha]
     if not prs:
         return HandoffRefusal.NO_PR_IDENTITY
@@ -68,11 +64,25 @@ def validated_pr_identity(
     )
     if not head or not _FULL_SHA.fullmatch(head.lower()):
         return HandoffRefusal.NO_PR_IDENTITY
-    if not _same_pr(art.url, forge_pr):
+    return PrIdentity(pr=art.url or "", head_sha=head.lower())
+
+
+def validated_pr_identity(
+    continuation: EffectiveContinuation | None,
+    *,
+    forge_pr: str,
+    forge_head: str | None,
+) -> PrIdentity | HandoffRefusal:
+    """The task's own structured PR and head, confirmed by an independent forge read:
+    both must equal the forge."""
+    reported = reported_pr_identity(continuation)
+    if isinstance(reported, HandoffRefusal):
+        return reported
+    if not _same_pr(reported.pr, forge_pr):
         return HandoffRefusal.WRONG_PR
-    if (forge_head or "").lower() != head.lower():
+    if (forge_head or "").lower() != reported.head_sha:
         return HandoffRefusal.HEAD_MOVED
-    return PrIdentity(pr=forge_pr, head_sha=head.lower())
+    return PrIdentity(pr=forge_pr, head_sha=reported.head_sha)
 
 
 # Next actions after which review may start: the worker would only report, or wait.
