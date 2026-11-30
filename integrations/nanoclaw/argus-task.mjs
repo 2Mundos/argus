@@ -1954,7 +1954,75 @@ attempt), 1 error (no channel support, file changed while read, storage failed, 
 the error JSON on stderr says retryable), 2 usage.
 `;
 
+// One text rendering of a task's delivery process (docs/specs/task-delivery-process.spec.md).
+// `argus-task process` and `argus-task --help` print these lines. The task prompt
+// (argus-delivery-process.ts) and the dashboard (apps/dashboard/src/deliveryProcess.ts) keep
+// their own copies; all three tests read fixtures/delivery-process/ so they cannot drift apart.
+/** Env var carrying the claim's projection to `argus-task` for the attempt. */
+export const PROCESS_ENV = "ARGUS_DELIVERY_PROCESS";
+
+const shortSha = (sha) => (sha ? String(sha).slice(0, 7) : "none");
+
+/** The lines for a `DeliveryProcess`, or the unread notice for a missing one. */
+export function processLines(process) {
+  if (!process || !Array.isArray(process.steps)) {
+    return [
+      "Delivery process: not read yet. Ask Argus for it (MCP get_task_process, GET /api/tasks/{id}/process); until then follow the task's deliverable.",
+    ];
+  }
+  const lines = [
+    `Delivery process (policy ${String(process.policy?.revision ?? "").slice(0, 12)}, head ${shortSha(process.head_sha)}, refreshed ${process.refreshed_at}):`,
+  ];
+  process.steps.forEach((step, i) => {
+    const label = step.required ? `required, ${step.status}` : "skipped";
+    const current = step.kind === process.current_step ? " (current)" : "";
+    const reason = step.reason ? `: ${step.reason}` : "";
+    lines.push(`  ${i + 1}. ${step.kind}: ${label}${current}${reason}`);
+  });
+  if (process.invalidated?.length)
+    lines.push(`  Invalidated by a moved head: ${process.invalidated.join(", ")}`);
+  const next = process.next_action;
+  if (next) {
+    const step = next.step ? ` on ${next.step}` : "";
+    const progress = next.progress_kind ? ` [progress kind: ${next.progress_kind}]` : "";
+    lines.push(`Next action: ${next.action} (${next.actor})${step}: ${next.reason}${progress}`);
+  }
+  return lines;
+}
+
+/** The projection `argus-task` should print, from the attempt's env; null when unset or malformed. */
+export function processFromEnv(env) {
+  const raw = env?.[PROCESS_ENV];
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function processCommand(_api, _o, ctx) {
+  const process = processFromEnv(ctx.env);
+  const next = process?.next_action ?? null;
+  return {
+    code: EXIT.ok,
+    result: {
+      delivery_process: process,
+      next_action: next,
+      lines: processLines(process),
+    },
+  };
+}
+
 const COMMANDS = {
+  process: {
+    summary:
+      "process: the task's delivery process from the claim: every step required, current, skipped or waiting with its reason, and the next action (action, actor, reason, progress kind). Start here; run it again after each step",
+    options: {},
+    local: true,
+    run: processCommand,
+  },
   attach: {
     summary:
       "attach --file PATH [--name N] [--role R]: store a report or delegate output as an artifact before COMPLETE; exits 0 only with the channel's receipt",
@@ -1998,11 +2066,17 @@ const COMMANDS = {
   },
 };
 
-function usageText() {
+function usageText(env = {}) {
   const lines = Object.entries(COMMANDS).map(([name, c]) => `  ${name.padEnd(10)} ${c.summary}`);
   return `usage: argus-task COMMAND [options]
 
 ${lines.join("\n")}
+
+${processLines(processFromEnv(env)).join("\n")}
+Next required action: the "Next action" line above (run \`argus-task process\` for it as JSON). The actor says who moves:
+worker means you, argus or reviewer means wait (\`argus-task wait ...\`), owner means ask. COMPLETE is your handoff, not the end
+of delivery: send it when the next action is send_complete (or wait_review once the review child runs), never as a way to skip a
+required step; Argus accepts the task only after the forge shows the deliverable (a merged PR when merge is required).
 
 Global options: --repository URL (default ARGUS_REPOSITORY_URL, else the task's only allowed repository).
 Delivery path, no raw git push: commit, then \`argus-task deliver\`, then, when the task carries a merge grant (pr_merged
@@ -2036,7 +2110,7 @@ export async function main(argv, env = process.env, io = {}) {
   try {
     let [command, ...rest] = argv;
     if (!command || ["help", "--help", "-h"].includes(command)) {
-      stdout.write(usageText());
+      stdout.write(usageText(env));
       return EXIT.ok;
     }
     const definition = Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : null;

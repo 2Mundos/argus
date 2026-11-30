@@ -14,7 +14,16 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
-import { ciSummary, digestLog, EXIT, main, pollDelay, waitCap } from "./argus-task.mjs";
+import {
+  ciSummary,
+  digestLog,
+  EXIT,
+  main,
+  PROCESS_ENV,
+  pollDelay,
+  processLines,
+  waitCap,
+} from "./argus-task.mjs";
 
 const REPO = "https://git.example.com/team/project";
 const ENV = {
@@ -2114,6 +2123,40 @@ describe("usage", () => {
     assert.match(help, /no completion subcommand/);
     assert.match(help, /COMPLETE:/);
     assert.doesNotMatch(help, /^\s+(complete|done)\s/m);
+  });
+});
+
+describe("delivery process", () => {
+  const fixture = JSON.parse(
+    readFileSync(new URL("./fixtures/delivery-process/ci-waiting.json", import.meta.url), "utf8"),
+  );
+  const env = { ...ENV, [PROCESS_ENV]: JSON.stringify(fixture.process) };
+
+  it("renders the fixture lines the dashboard also renders", () => {
+    assert.deepEqual(processLines(fixture.process), fixture.lines);
+  });
+
+  it("--help alone names the current, skipped and waiting steps and the next action", async () => {
+    const out = [];
+    assert.equal(await main(["--help"], env, { stdout: { write: (s) => out.push(s) } }), EXIT.ok);
+    const help = out.join("");
+    for (const line of fixture.lines) assert.ok(help.includes(line), line);
+    assert.match(help, /argus-task process/);
+  });
+
+  it("process prints the projection and its next action as JSON", async () => {
+    const r = await run(["process"], { env });
+    assert.equal(r.code, EXIT.ok);
+    const body = r.out;
+    assert.equal(body.next_action.action, "wait_ci");
+    assert.deepEqual(body.lines, fixture.lines);
+  });
+
+  it("says the process is unread when the claim carried none", async () => {
+    const r = await run(["process"]);
+    assert.equal(r.code, EXIT.ok);
+    assert.equal(r.out.delivery_process, null);
+    assert.match(r.out.lines[0], /not read yet/);
   });
 });
 

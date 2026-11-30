@@ -1,0 +1,55 @@
+{
+  "process": {
+    "refreshed_at": "2026-11-30T16:00:00Z",
+    "policy": { "revision": "0123456789abcdef0123" },
+    "deliverable": "pr_merged",
+    "head_sha": "abcdef0123456789",
+    "steps": [
+      { "kind": "branch", "required": true, "status": "done", "reason": "" },
+      { "kind": "pr_open", "required": true, "status": "done", "reason": "" },
+      { "kind": "ci", "required": true, "status": "waiting", "reason": "checks are running" },
+      { "kind": "completion", "required": true, "status": "pending", "reason": "" },
+      {
+        "kind": "code_review",
+        "required": false,
+        "status": "skipped",
+        "reason": "independent_review_off_by_global"
+      },
+      {
+        "kind": "forge_review",
+        "required": false,
+        "status": "skipped",
+        "reason": "forge_review_off_by_project"
+      },
+      { "kind": "merge", "required": true, "status": "pending", "reason": "" },
+      {
+        "kind": "acceptance",
+        "required": false,
+        "status": "skipped",
+        "reason": "acceptance_off_by_default"
+      }
+    ],
+    "current_step": "ci",
+    "invalidated": [],
+    "next_action": {
+      "action": "wait_ci",
+      "actor": "worker",
+      "step": "ci",
+      "reason": "checks are running on the current head",
+      "progress_kind": "ci_running",
+      "args": {}
+    }
+  },
+  "lines": [
+    "Delivery process (policy 0123456789ab, head abcdef0, refreshed 2026-11-30T16:00:00Z):",
+    "  1. branch: required, done",
+    "  2. pr_open: required, done",
+    "  3. ci: required, waiting (current): checks are running",
+    "  4. completion: required, pending",
+    "  5. code_review: skipped: independent_review_off_by_global",
+    "  6. forge_review: skipped: forge_review_off_by_project",
+    "  7. merge: required, pending",
+    "  8. acceptance: skipped: acceptance_off_by_default",
+    "Next action: wait_ci (worker) on ci: checks are running on the current head [progress kind: ci_running]"
+  ]
+}

@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import fixture from "../../../../integrations/nanoclaw/fixtures/delivery-process/ci-waiting.json";
 import { download } from "../api";
+import { processLines } from "../deliveryProcess";
 import { TaskDetail, taskShareUrl } from "./TaskDetail";
 import { Tasks } from "./Tasks";
 
@@ -161,6 +163,29 @@ describe("taskShareUrl", () => {
       `${window.location.origin}/prefix/app/#tasks/full-task-id-xyz`,
     );
     window.history.replaceState({}, "", keep);
+  });
+});
+
+describe("TaskDetail delivery process", () => {
+  it("renders the same required, current, skipped and waiting steps the worker is told", async () => {
+    mock.task = { ...base, state: "running", delivery_process: fixture.process };
+    mock.trace = { executions: [], timeline: [] };
+    await act(async () => {
+      render(<TaskDetail taskId="t1" onClose={() => {}} />);
+    });
+    const pre = document.querySelector(".task-process-lines");
+    expect(pre?.textContent).toBe(fixture.lines.join("\n"));
+    expect(processLines(fixture.process as never)).toEqual(fixture.lines);
+    expect(mock.paths.some((p) => p.includes("/process"))).toBe(false);
+  });
+
+  it("shows no process panel before the projection exists", async () => {
+    mock.task = { ...base, state: "running", delivery_process: null };
+    mock.trace = { executions: [], timeline: [] };
+    await act(async () => {
+      render(<TaskDetail taskId="t1" onClose={() => {}} />);
+    });
+    expect(document.querySelector(".task-process")).toBeNull();
   });
 });
 

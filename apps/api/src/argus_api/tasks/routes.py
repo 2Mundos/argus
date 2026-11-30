@@ -535,8 +535,17 @@ async def claim_task(
                     executor_lease = await local_health.deliver(
                         request.app.state.local_health, executor_lease, "worker"
                     )
+                async with db.read() as conn:
+                    forge = await task_process.read_forge(
+                        conn, request.app.state.pr_checker, task
+                    )
+                # The worker's guidance carries the same projection the dashboard shows.
+                async with db.write() as tx:
+                    process = await task_process.refresh(tx, task.id, forge)
                 return ClaimedTask(
-                    **task.model_dump(),
+                    **task.model_copy(
+                        update={"delivery_process": process}
+                    ).model_dump(),
                     knowledge_refs=refs,
                     engine_lease=engine_lease,
                     execution=execution,
