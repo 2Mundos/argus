@@ -1955,9 +1955,9 @@ the error JSON on stderr says retryable), 2 usage.
 `;
 
 // One text rendering of a task's delivery process (docs/specs/task-delivery-process.spec.md).
-// The task prompt, `argus-task process` and `argus-task --help` print these lines, and the
-// dashboard's task detail renders the same ones (apps/dashboard/src/deliveryProcess.ts);
-// both tests read fixtures/delivery-process/ so the surfaces cannot drift apart.
+// `argus-task process` and `argus-task --help` print these lines. The task prompt
+// (argus-delivery-process.ts) and the dashboard (apps/dashboard/src/deliveryProcess.ts) keep
+// their own copies; all three tests read fixtures/delivery-process/ so they cannot drift apart.
 /** Env var carrying the claim's projection to `argus-task` for the attempt. */
 export const PROCESS_ENV = "ARGUS_DELIVERY_PROCESS";
 

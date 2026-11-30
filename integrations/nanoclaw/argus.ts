@@ -214,7 +214,7 @@ import {
   stderrTailMediaType,
   utf8Bytes,
 } from "./argus-stderr-tail.js";
-import { PROCESS_ENV, processLines } from "./argus-task.mjs";
+import { PROCESS_ENV, processLines } from "./argus-delivery-process.js";
 import {
   createWaitingRelay,
   markSteer,

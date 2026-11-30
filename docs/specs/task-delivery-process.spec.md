@@ -157,7 +157,8 @@ transaction) and returns it as `delivery_process`.
 ## 3.8 One worker-facing contract
 
 The projection is rendered as the same lines everywhere (`processLines` in
-`integrations/nanoclaw/argus-task.mjs`, `apps/dashboard/src/deliveryProcess.ts`):
+`integrations/nanoclaw/argus-task.mjs`, `argus-delivery-process.ts` and
+`apps/dashboard/src/deliveryProcess.ts`):
 every step as `required, <status>`, `(current)` or `skipped: <reason>`, then
 `Next action: <action> (<actor>) ...`.
 
@@ -199,7 +200,7 @@ None.
 - `apps/api/src/argus_api/mcp_server.py`
 - `apps/api/src/argus_api/db/migrations/0097_task_delivery_process.sql`
 - `apps/dashboard/src/views/TaskDetail.tsx`, `apps/dashboard/src/deliveryProcess.ts`
-- `integrations/nanoclaw/argus-task.mjs`, `argus.ts`
+- `integrations/nanoclaw/argus-task.mjs`, `argus-delivery-process.ts`, `argus.ts`
 - Tests: `packages/core/tests/test_delivery_process.py`,
   `apps/api/tests/test_task_delivery_process.py`, `apps/api/tests/test_task_delivery.py`
 
