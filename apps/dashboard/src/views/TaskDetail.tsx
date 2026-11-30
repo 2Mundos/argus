@@ -6,6 +6,7 @@ import { blockReasonText } from "../blockCopy";
 import { DateChip } from "../DateChip";
 import { deliverableLabel } from "../deliverables";
 import { TaskDelivery } from "../delivery";
+import { processLines } from "../deliveryProcess";
 import { TaskFailover } from "../failover";
 import { bytes, shortId } from "../format";
 import { useLiveData } from "../live";
@@ -527,6 +528,14 @@ export function TaskDetail({
             />
           )}
           {task.kind !== "code_review" && <TaskReviews taskId={taskId} />}
+          {task.delivery_process && (
+            <details className="task-process" open={task.state !== "succeeded"}>
+              <summary>Delivery process</summary>
+              <pre className="task-process-lines">
+                {processLines(task.delivery_process).join("\n")}
+              </pre>
+            </details>
+          )}
           <div className="task-meta-card">
             <dl className="facts task-facts">
               <div

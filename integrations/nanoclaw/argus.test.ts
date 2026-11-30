@@ -289,6 +289,27 @@ describe("deliverableLines", () => {
   });
 });
 
+describe("deliverableLines delivery process", () => {
+  it("prints the projection the helper and dashboard print, and no COMPLETE-versus-merge contradiction", () => {
+    const fixture = JSON.parse(
+      fs.readFileSync(
+        fileURLToPath(new URL("./fixtures/delivery-process/ci-waiting.json", import.meta.url)),
+        "utf8",
+      ),
+    );
+    const t = {
+      ...task(),
+      deliverable: "pr_merged",
+      independent_review_required: true,
+      delivery_process: fixture.process,
+    } as any;
+    const text = deliverableLines(t).join("\n");
+    for (const line of fixture.lines) expect(text).toContain(line);
+    expect(text).toContain("that COMPLETE is the handoff");
+    expect(text).toContain("argus-task process");
+  });
+});
+
 describe("renderTask", () => {
   it("renders acceptance with its ac-* ids inside the untrusted frame and states the contract outside", () => {
     const cont = JSON.parse(

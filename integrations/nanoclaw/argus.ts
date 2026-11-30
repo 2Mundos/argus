@@ -214,6 +214,7 @@ import {
   stderrTailMediaType,
   utf8Bytes,
 } from "./argus-stderr-tail.js";
+import { PROCESS_ENV, processLines } from "./argus-task.mjs";
 import {
   createWaitingRelay,
   markSteer,
@@ -690,6 +691,8 @@ export interface ArgusTask {
   independent_review_approved_head?: string | null;
   /** Effective `review.before_pr` (settings 3.14): deliver pushes and Argus opens the PR after approval. */
   review_before_pr?: boolean;
+  /** Persisted delivery process (task delivery process spec 3.7); null/missing when never read. */
+  delivery_process?: Record<string, unknown> | null;
   /** Integration ids (Kubernetes or MCP) the task opted into (integrations spec 3.6); never a secret. */
   integrations?: string[];
 }
@@ -1475,7 +1478,7 @@ export function deliverableLines(task: ArgusTask): string[] {
       ? taskDeniesMerge(task)
         ? " The owner explicitly denied merge for this task (input.delivery.deny_merge): never merge it, whatever the project settings say; a person merges."
         : waitingReview
-          ? " Do not merge before independent review approves the exact PR head: open the PR, ensure checks pass on that head, and complete for review."
+          ? " Do not merge before independent review approves the exact PR head: open the PR, ensure checks pass on that head, then send COMPLETE to hand the head to review; that COMPLETE is the handoff, and the task is accepted only once the forge shows the PR merged."
           : taskAuthorizesMerge(task)
             ? task.auto_merge === true
               ? " You must merge it yourself once the checks pass: COMPLETE is accepted only after the forge shows it merged."
@@ -1484,6 +1487,8 @@ export function deliverableLines(task: ArgusTask): string[] {
       : "";
   return [
     `Deliverable (Argus-checked, from task metadata): ${task.deliverable}. COMPLETE is refused until you ${rule}${merge}`,
+    ...processLines(task.delivery_process),
+    "The same process is printed by `argus-task process` and `argus-task --help` and shown on the task detail; follow its Next action.",
   ];
 }
 
@@ -2351,6 +2356,8 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
   function scopeTaskForgeReview(task: ArgusTask | undefined) {
     scopeForgeReview(process.env, task);
     scopeReviewBeforePr(process.env, task);
+    if (task?.delivery_process) process.env[PROCESS_ENV] = JSON.stringify(task.delivery_process);
+    else delete process.env[PROCESS_ENV];
   }
   /** The channel-issued merge authorization of this attempt in the host env; none between tasks. */
   function scopeTaskMerge(task: ArgusTask | undefined) {

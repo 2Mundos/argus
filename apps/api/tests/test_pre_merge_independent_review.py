@@ -381,6 +381,9 @@ def test_pre_merge_e2e_open_ci_review_changes_re_review_authorized_merge_settle(
     assert impl_1["independent_review_required"] is True
     assert impl_1["independent_review_approved_head"] is None
     assert impl_1["execution"]["harness"]["model"] == "claude-opus-5-5"
+    # The claim carries the refreshed delivery process the worker's guidance prints.
+    assert impl_1["delivery_process"]["next_action"]["action"]
+    assert impl_1["delivery_process"]["steps"][0]["kind"] in {"branch", "completion"}
 
     # PR #450 opened at HEAD_1 with pending CI first: completion must fail closed
     # until exact-head CI is green, and merge is denied before independent review.

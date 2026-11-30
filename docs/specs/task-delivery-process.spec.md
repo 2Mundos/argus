@@ -151,7 +151,29 @@ approval becomes `pending` and the checks and forge review `unknown`, all with
 
 `GET /api/tasks/{id}/process` reads the forge, then refreshes, stores and returns the
 projection. Task reads include the stored `delivery_process`. MCP `get_task_process`
-calls the route. The dashboard shows the next action as a badge on task detail.
+calls the route. The claim refreshes the projection (forge read outside the write
+transaction) and returns it as `delivery_process`.
+
+## 3.8 One worker-facing contract
+
+The projection is rendered as the same lines everywhere (`processLines` in
+`integrations/nanoclaw/argus-task.mjs`, `apps/dashboard/src/deliveryProcess.ts`):
+every step as `required, <status>`, `(current)` or `skipped: <reason>`, then
+`Next action: <action> (<actor>) ...`.
+
+- The task prompt prints them after the deliverable line, from the claim.
+- `argus-task --help` prints them for the attempt, and `argus-task process` prints the
+  projection and its next action as JSON, so a worker finds the next required action
+  from the help alone. The channel passes the claim's projection in
+  `ARGUS_DELIVERY_PROCESS`.
+- Task detail shows them in a Delivery process panel beside the next-action badge. A
+  step or retry never adds a board card; iterations stay in the original task.
+- `COMPLETE` is the worker's handoff, never the end of delivery: with independent review
+  required it hands the exact head to review before the merge, and the task is accepted
+  only once the forge shows the deliverable. The prompt says so instead of forbidding
+  `COMPLETE` before the merge.
+- The dashboard and the worker tests read
+  `integrations/nanoclaw/fixtures/delivery-process/` so the renderings cannot drift.
 
 ## Open items
 
@@ -176,7 +198,8 @@ None.
 - `apps/api/src/argus_api/settings/service.py`
 - `apps/api/src/argus_api/mcp_server.py`
 - `apps/api/src/argus_api/db/migrations/0097_task_delivery_process.sql`
-- `apps/dashboard/src/views/TaskDetail.tsx`
+- `apps/dashboard/src/views/TaskDetail.tsx`, `apps/dashboard/src/deliveryProcess.ts`
+- `integrations/nanoclaw/argus-task.mjs`, `argus.ts`
 - Tests: `packages/core/tests/test_delivery_process.py`,
   `apps/api/tests/test_task_delivery_process.py`, `apps/api/tests/test_task_delivery.py`
 
