@@ -9,6 +9,7 @@ from argus_core.delivery import CheckState, PrState
 from argus_core.delivery_process import (
     SATISFIED,
     ActionKind,
+    ArtifactEvidence,
     BranchEvidence,
     CheckEvidence,
     ForgeReviewEvidence,
@@ -19,6 +20,7 @@ from argus_core.delivery_process import (
     StepKind,
     StepStatus,
     build_process,
+    is_publishable,
     merge_layers,
     resolve_field,
     resolve_policy,
@@ -207,7 +209,7 @@ def test_every_deliverable_lists_every_step(deliverable: Deliverable) -> None:
         green(), deliverable={"task": deliverable.value, "default": "response"}
     )
     assert proc.deliverable is deliverable
-    assert {s.kind for s in proc.steps} == set(StepKind)
+    assert {s.kind for s in proc.steps} == set(StepKind) - {StepKind.ARTIFACT_PUBLISHED}
     assert {s.kind for s in proc.steps if s.required} == REQUIRED[deliverable]
     for s in proc.steps:
         assert s.required or (s.status is StepStatus.SKIPPED and s.reason)
@@ -474,3 +476,60 @@ def test_self_merge_completes_after_the_merge() -> None:
     order = [s.kind for s in proc.steps if s.required]
     assert order.index(StepKind.MERGE) < order.index(StepKind.COMPLETION)
     assert proc.next_action.action is ActionKind.MERGE
+
+
+ART = ArtifactEvidence(id="art-1", name="fix.patch", sha256="d" * 64)
+
+
+def test_publishable_is_one_predicate() -> None:
+    assert is_publishable("fix.patch") and is_publishable("FIX.PATCH")
+    assert not is_publishable("report.md") and not is_publishable("patch")
+
+
+def response(evidence: ProcessEvidence, **kw: Any):
+    return process(
+        evidence,
+        deliverable={"task": "response", "default": "response"},
+        acceptance={"default": False},
+        **kw,
+    )
+
+
+def test_a_response_artifact_adds_a_pending_step_until_a_pr_is_bound() -> None:
+    proc = response(ProcessEvidence(artifact=ART))
+    gate = step(proc, StepKind.ARTIFACT_PUBLISHED)
+    assert (gate.required, gate.status) == (True, StepStatus.PENDING)
+    assert gate.reason == "artifact_not_published:fix.patch"
+    assert [(e.kind, e.ref, e.state) for e in gate.evidence] == [
+        ("artifact", "art-1", f"sha256:{'d' * 64}")
+    ]
+    assert proc.current_step is StepKind.ARTIFACT_PUBLISHED
+    assert (proc.next_action.action, proc.next_action.actor) == (
+        ActionKind.PUBLISH_ARTIFACT,
+        "owner",
+    )
+    assert proc.next_action.args["artifact_id"] == "art-1"
+
+    bound = ProcessEvidence(artifact=ART, pr=green().pr)
+    gate = step(response(bound), StepKind.ARTIFACT_PUBLISHED)
+    assert (gate.status, gate.reason) == (StepStatus.DONE, "pr_bound")
+    assert [e.kind for e in gate.evidence] == ["artifact", "pr"]
+    assert response(bound).current_step is None
+
+    closed = green().pr.model_copy(update={"state": PrState.CLOSED})
+    gate = step(
+        response(ProcessEvidence(artifact=ART, pr=closed)), StepKind.ARTIFACT_PUBLISHED
+    )
+    assert gate.status is StepStatus.PENDING
+
+
+def test_the_artifact_step_only_exists_for_a_response() -> None:
+    for d in set(Deliverable) - {Deliverable.RESPONSE}:
+        proc = process(
+            ProcessEvidence(artifact=ART),
+            deliverable={"task": d.value, "default": "response"},
+        )
+        assert StepKind.ARTIFACT_PUBLISHED not in {s.kind for s in proc.steps}
+    proc = response(ProcessEvidence())
+    assert StepKind.ARTIFACT_PUBLISHED not in {s.kind for s in proc.steps}
+    assert step(proc, StepKind.BRANCH).reason == "deliverable_response_needs_no_branch"

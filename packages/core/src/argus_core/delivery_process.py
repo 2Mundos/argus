@@ -22,6 +22,15 @@ from argus_core.delivery import CheckState, PrState
 from argus_core.settings import IndependentReviewSetting
 from argus_core.tasks import FORGE_DELIVERABLES, Deliverable, ProgressKind, TaskState
 
+# What counts as a publishable artifact: one predicate, so a future `role=patch`
+# joins it here (task delivery spec 3.4).
+PUBLISHABLE_SUFFIXES = (".patch",)
+
+
+def is_publishable(name: str) -> bool:
+    return name.lower().endswith(PUBLISHABLE_SUFFIXES)
+
+
 PolicySource = Literal["task", "project", "global", "default"]
 # Strongest first: the first layer that is set decides the field.
 PRECEDENCE: tuple[PolicySource, ...] = ("task", "project", "global", "default")
@@ -125,6 +134,8 @@ def merge_layers(
 
 class StepKind(StrEnum):
     COMPLETION = "completion"  # the worker reports its result
+    # A `response` attempt uploaded a publishable artifact: a bound PR carries it.
+    ARTIFACT_PUBLISHED = "artifact_published"
     BRANCH = "branch"
     PR_OPEN = "pr_open"
     CI = "ci"
@@ -153,7 +164,13 @@ class EvidenceRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal[
-        "branch", "pr", "checks", "independent_review", "forge_review", "task"
+        "branch",
+        "pr",
+        "checks",
+        "independent_review",
+        "forge_review",
+        "task",
+        "artifact",
     ]
     ref: str | None = None
     head_sha: str | None = None
@@ -190,6 +207,7 @@ class ActionKind(StrEnum):
     MERGE = "merge"
     REQUEST_MERGE = "request_merge"
     WAIT_ACCEPTANCE = "wait_acceptance"
+    PUBLISH_ARTIFACT = "publish_artifact"  # the owner opens and binds the PR
     READ_EVIDENCE = "read_evidence"
     RESOLVE_BLOCK = "resolve_block"
 
@@ -257,6 +275,16 @@ class ForgeReviewEvidence(BaseModel):
     approvals: int | None  # null: not read, never zero
 
 
+class ArtifactEvidence(BaseModel):
+    """A publishable artifact the completing attempt uploaded."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str
+    sha256: str
+
+
 class ProcessEvidence(BaseModel):
     """What Argus holds for the task. `None` means not read, which fails closed."""
 
@@ -268,6 +296,8 @@ class ProcessEvidence(BaseModel):
     checks: CheckEvidence | None = None
     independent_review: ReviewEvidence | None = None
     forge_review: ForgeReviewEvidence | None = None
+    # Newest publishable artifact of the current attempt; only a response reads it.
+    artifact: ArtifactEvidence | None = None
 
 
 class DeliveryProcess(BaseModel):
@@ -555,6 +585,28 @@ def _merge(ev: ProcessEvidence, policy: EffectiveDeliveryPolicy) -> ProcessStep:
     )
 
 
+def _artifact_published(art: ArtifactEvidence, ev: ProcessEvidence) -> ProcessStep:
+    """The artifact's bytes are published once a PR is bound; the step never opens or
+    merges one. Evidence names the artifact id and sha256 (the bytes), then the PR."""
+    refs = [EvidenceRef(kind="artifact", ref=art.id, state=f"sha256:{art.sha256}")]
+    if ev.pr is None:
+        status, reason = StepStatus.PENDING, f"artifact_not_published:{art.name}"
+    elif ev.pr.state is PrState.CLOSED:
+        refs.append(_pr_ref(ev.pr))
+        status, reason = StepStatus.PENDING, f"bound_pr_closed:{art.name}"
+    else:  # open, merged, or bound by reconciliation after a forge read
+        refs.append(_pr_ref(ev.pr))
+        status, reason = StepStatus.DONE, "pr_bound"
+    return ProcessStep(
+        kind=StepKind.ARTIFACT_PUBLISHED,
+        required=True,
+        status=status,
+        reason=reason,
+        policy=PolicyField.DELIVERABLE,
+        evidence=refs,
+    )
+
+
 def _acceptance(state: TaskState) -> tuple[StepStatus, str]:
     if state is TaskState.SUCCEEDED:
         return StepStatus.DONE, "accepted"
@@ -664,7 +716,13 @@ def build_steps(
         order = (B, P, CI, R, F, M, C, A)
     else:
         order = (B, P, CI, C, R, F, M, A)
-    return [steps[k] for k in order]
+    ordered = [steps[k] for k in order]
+    if deliverable is Deliverable.RESPONSE and evidence.artifact is not None:
+        # Only a response that uploaded a publishable artifact gains the step; every
+        # other projection is unchanged.
+        at = ordered.index(steps[C]) + 1
+        ordered.insert(at, _artifact_published(evidence.artifact, evidence))
+    return ordered
 
 
 def current_step(steps: list[ProcessStep]) -> ProcessStep | None:
@@ -732,6 +790,11 @@ _ACTIONS: dict[
         "owner",
         None,
     ),
+    (StepKind.ARTIFACT_PUBLISHED, StepStatus.PENDING): (
+        ActionKind.PUBLISH_ARTIFACT,
+        "owner",
+        None,
+    ),
 }
 
 
@@ -761,6 +824,8 @@ def next_action(
             reason="every_required_step_satisfied",
             args=args,
         )
+    if step.kind is StepKind.ARTIFACT_PUBLISHED and step.evidence:
+        args["artifact_id"] = step.evidence[0].ref
     if step.kind is StepKind.CODE_REVIEW and step.evidence and step.evidence[0].ref:
         args["child_id"] = step.evidence[0].ref
     if state is TaskState.BLOCKED:

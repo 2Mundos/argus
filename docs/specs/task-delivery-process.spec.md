@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-29
-updated: 2026-11-30
+updated: 2026-12-01
 ---
 
 # Task delivery process
@@ -79,8 +79,9 @@ source and revision.
 
 ## 3.4 Steps
 
-Every task lists all eight steps: `completion`, `branch`, `pr_open`, `ci`,
-`code_review`, `forge_review`, `merge`, `acceptance`. A step is required or
+Every task lists eight steps: `completion`, `branch`, `pr_open`, `ci`,
+`code_review`, `forge_review`, `merge`, `acceptance`; a ninth, `artifact_published`,
+joins a `response` task only in the case below. A step is required or
 `skipped`, and a skipped step names why: `deliverable_<d>_needs_no_<step>`,
 `deliverable_<d>_has_no_review_gate`, or `<field>_off_by_<source>` for a policy that
 turned it off. Independent code review, forge agentic review, CI and acceptance stay
@@ -97,6 +98,26 @@ separate steps.
 `code_review` and `forge_review` apply only to `pr_green` and `pr_merged`, each when its
 policy is on. `completion` is always required; `acceptance` when `review.acceptance`
 is on.
+
+**`artifact_published`.** A `response` ladder is only `completion`, so a worker that
+sends a diff as an artifact would end `succeeded` with nothing publishing it. When the
+completing attempt uploaded a publishable artifact (the one predicate
+`argus_core.delivery_process.is_publishable`: a name ending `.patch`; a future
+`role=patch` joins it there), the projection gains a required `artifact_published`
+step right after `completion`, and the completion holds the task in `in_review` with an
+open review decision, whatever `review.acceptance` says, instead of `succeeded`.
+Only a `response` deliverable and only an artifact of the current attempt turn it on;
+every other deliverable, and a `response` without such an artifact, keeps today's
+projection byte for byte (no ninth step, the `deliverable_response_needs_no_*` skips).
+
+The step is `pending` with reason `artifact_not_published:<name>` until a PR is bound
+to the task (`reconcile_task_pr` or a reported PR); it is `done` (`pr_bound`) once an
+open or merged PR is bound and `pending` again (`bound_pr_closed:<name>`) if that PR
+closed unmerged. Its evidence lists an `artifact` ref (artifact id; state
+`sha256:<hex>`, the bytes that must be published) and, once bound, the `pr` ref. The next
+action is `publish_artifact`, actor `owner`, with `artifact_id` in its args. The gate
+only reads the attempt's artifacts and the projection: it never pushes, opens or
+merges a PR and uses no credential.
 
 Order: with `before_pr` and independent review required, the branch is reviewed before
 Argus opens the PR (branch, completion, code_review, pr_open, ci, forge_review, merge,
@@ -156,6 +177,7 @@ approval becomes `pending` and the checks and forge review `unknown`, all with
 | merge pending (authorized) | `merge` | worker | |
 | merge waiting (not authorized or denied) | `request_merge` | owner | |
 | acceptance waiting | `wait_acceptance` | owner | |
+| artifact_published pending | `publish_artifact` | owner | |
 
 ## 3.7 Reads
 

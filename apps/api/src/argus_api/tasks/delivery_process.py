@@ -32,12 +32,12 @@ from argus_core.settings import (
     ReviewPolicySetting,
     SettingValue,
 )
-from argus_core.tasks import Task
+from argus_core.tasks import Deliverable, Task
 
 from argus_api.db import Tx
 from argus_api.events import record
 from argus_api.settings import service as settings_svc
-from argus_api.tasks import delivery, readiness
+from argus_api.tasks import deliverable, delivery, readiness
 from argus_api.tasks import independent_review as indep
 from argus_api.tasks.reads import get_task
 
@@ -193,6 +193,9 @@ async def evidence(
         checks=checks,
         independent_review=await _review(conn, task),
         forge_review=forge_review,
+        artifact=await deliverable.publishable_artifact(conn, task.id, task.attempt)
+        if task.deliverable is Deliverable.RESPONSE
+        else None,
     )
 
 
