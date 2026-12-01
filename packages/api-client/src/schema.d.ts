@@ -4420,7 +4420,7 @@ export interface components {
          * ActionKind
          * @enum {string}
          */
-        ActionKind: "none" | "push_branch" | "open_pr" | "wait_pr" | "wait_ci" | "fix_ci" | "send_complete" | "wait_claim" | "wait_review" | "address_review" | "wait_forge_review" | "merge" | "request_merge" | "wait_acceptance" | "read_evidence" | "resolve_block";
+        ActionKind: "none" | "push_branch" | "open_pr" | "wait_pr" | "wait_ci" | "fix_ci" | "send_complete" | "wait_claim" | "wait_review" | "address_review" | "wait_forge_review" | "merge" | "request_merge" | "wait_acceptance" | "publish_artifact" | "read_evidence" | "resolve_block";
         /** Actionable */
         Actionable: {
             authority: components["schemas"]["Authority"];
@@ -8121,7 +8121,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "branch" | "pr" | "checks" | "independent_review" | "forge_review" | "task";
+            kind: "branch" | "pr" | "checks" | "independent_review" | "forge_review" | "task" | "artifact";
             /** Observed At */
             observed_at?: string | null;
             /** Ref */
@@ -13025,7 +13025,7 @@ export interface components {
          * StepKind
          * @enum {string}
          */
-        StepKind: "completion" | "branch" | "pr_open" | "ci" | "code_review" | "forge_review" | "merge" | "acceptance";
+        StepKind: "completion" | "artifact_published" | "branch" | "pr_open" | "ci" | "code_review" | "forge_review" | "merge" | "acceptance";
         /**
          * StepStatus
          * @enum {string}

@@ -1626,3 +1626,82 @@ def test_a_task_with_no_pr_artifact_keeps_the_no_pr_reason(client: TestClient) -
     res = complete(client, w, claimed, checklist=done)
     assert (res.status_code, code(res)) == (422, "deliverable_missing")
     assert "pull request" in res.json()["detail"]["details"][0]
+
+
+# -- a response that uploaded a patch waits for its PR (delivery process 3.4) --------
+
+
+def patch(client: TestClient, w: dict[str, str], t: dict, name: str = "fix.patch"):
+    res = client.post(
+        f"/api/tasks/{t['id']}/artifacts",
+        params={"attempt": t["attempt"], "name": name},
+        content=b"diff --git a/x b/x\n",
+        headers={**w, "Content-Type": "text/x-diff"},
+    )
+    assert res.status_code == 201, res.text
+    return res.json()
+
+
+def process_steps(client: TestClient, task_id: str) -> dict[str, dict]:
+    res = client.get(f"/api/tasks/{task_id}/process")
+    assert res.status_code == 200, res.text
+    return {s["kind"]: s for s in res.json()["steps"]}
+
+
+@pytest.mark.parametrize("acceptance", [True, False])
+def test_a_response_with_a_patch_is_held_until_a_pr_is_bound(
+    client: TestClient, acceptance: bool
+) -> None:
+    assert client.put(ACCEPTANCE, json={"value": acceptance}).status_code == 200
+    w = worker(client)
+    task_id = create(client, "response").json()["id"]
+    claimed = claim(client, w)
+    art = patch(client, w, claimed)
+    res = complete(client, w, claimed, artifacts=[art["id"]])
+    assert res.status_code == 200, res.text
+    assert state(client, task_id) == "in_review"
+    decisions = client.get("/api/decisions", params={"subject_id": task_id}).json()
+    assert len(decisions["items"]) == 1
+
+    step = process_steps(client, task_id)["artifact_published"]
+    assert (step["required"], step["status"]) == (True, "pending")
+    assert step["reason"] == "artifact_not_published:fix.patch"
+    [ref] = step["evidence"]
+    assert (ref["kind"], ref["ref"], ref["state"]) == (
+        "artifact",
+        art["id"],
+        f"sha256:{art['sha256']}",
+    )
+    action = client.get(f"/api/tasks/{task_id}/process").json()["next_action"]
+    assert (action["action"], action["actor"]) == ("publish_artifact", "owner")
+
+    watched_forge(client, open_pr(), statuses=CI_OK)
+    assert bind(client, task_id).status_code == 200
+    step = process_steps(client, task_id)["artifact_published"]
+    assert (step["status"], step["reason"]) == ("done", "pr_bound")
+    assert [e["kind"] for e in step["evidence"]] == ["artifact", "pr"]
+    assert client.get(f"/api/tasks/{task_id}/process").json()["next_action"][
+        "action"
+    ] in ("none", "wait_acceptance")
+
+
+@pytest.mark.parametrize("name", ["report.md", None])
+def test_a_response_without_a_patch_keeps_its_projection(
+    client: TestClient, name: str | None
+) -> None:
+    w = worker(client)
+    task_id = create(client, "response").json()["id"]
+    claimed = claim(client, w)
+    result = {}
+    if name is not None:
+        result["artifacts"] = [
+            patch(client, w, claimed, name)["id"],
+        ]
+    assert complete(client, w, claimed, **result).status_code == 200
+    assert state(client, task_id) == "succeeded"
+    steps = process_steps(client, task_id)
+    assert "artifact_published" not in steps
+    assert {k: steps[k]["reason"] for k in ("branch", "pr_open", "ci", "merge")} == {
+        k: f"deliverable_response_needs_no_{k}"
+        for k in ("branch", "pr_open", "ci", "merge")
+    }

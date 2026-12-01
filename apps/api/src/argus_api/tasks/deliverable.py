@@ -22,6 +22,7 @@ from argus_core.continuation import (
     ContinuationProvenance,
 )
 from argus_core.delivery import CheckState, Delivery, PrState
+from argus_core.delivery_process import ArtifactEvidence, is_publishable
 from argus_core.tasks import (
     CODE_DELIVERABLES,
     FORGE_DELIVERABLES,
@@ -228,6 +229,22 @@ def _has_artifact(have: Continuation, kind: ArtifactKind) -> bool:
 
 def has_pr(have: Continuation) -> bool:
     return _has_artifact(have, ArtifactKind.PR)
+
+
+async def publishable_artifact(
+    conn: aiosqlite.Connection, task_id: str, attempt: int
+) -> ArtifactEvidence | None:
+    """The newest publishable artifact (`is_publishable`) the worker uploaded in this
+    attempt, or None. A `response` task that holds one is not done until a PR carries
+    it (task delivery spec 3.4)."""
+    async with conn.execute(
+        "SELECT id, name, sha256 FROM artifacts WHERE task_id = ? AND attempt = ?"
+        " AND source = 'worker' ORDER BY created_at DESC, id DESC",
+        (task_id, attempt),
+    ) as cur:
+        rows = await cur.fetchall()
+    found = next((r for r in rows if is_publishable(r["name"])), None)
+    return ArtifactEvidence(**dict(found)) if found is not None else None
 
 
 async def bind_found(

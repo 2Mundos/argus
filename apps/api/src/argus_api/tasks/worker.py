@@ -13,6 +13,7 @@ from argus_core.tasks import (
     ENV_PROVIDER_AUTH,
     RETRY_BUDGET,
     Action,
+    Deliverable,
     RetryClass,
     Review,
     Task,
@@ -108,6 +109,12 @@ async def complete(
         acceptance,
         pre_merge_review=pre_merge_review,
         held_pr=pre_merge_review and await indep.holds_pr(tx.conn, row),
+    )
+    # A `response` that uploaded a patch is held for the owner until a PR carries it.
+    unpublished = (
+        await deliverable.publishable_artifact(tx.conn, task_id, attempt)
+        if row["deliverable"] == Deliverable.RESPONSE and not deliverable.has_pr(have)
+        else None
     )
     held = merge_acceptance(have.checklist, json.loads(row["acceptance"]))
     # A report naming an item this task does not hold came from another task's work
@@ -205,11 +212,18 @@ async def complete(
         data=(
             ({"acceptance_open": open_items} if open_items else {})
             | ({"deliverable_pending": row["deliverable"]} if awaits_forge else {})
+            | ({"artifact_unpublished": unpublished.id} if unpublished else {})
         )
         or None,
         disposition=("not_reviewed", None if acceptance else "acceptance_off"),
         # Open criteria, or a PR that must still turn green or merge, need a decision.
-        review=Review.NONE
+        review=(
+            Review(row["review"])
+            if row["review"] != Review.NONE
+            else Review.ORCHESTRATOR
+        )
+        if unpublished is not None
+        else Review.NONE
         if not acceptance
         else Review.ORCHESTRATOR
         if (open_items or awaits_forge) and Review(row["review"]) is Review.NONE

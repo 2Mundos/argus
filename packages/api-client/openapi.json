@@ -1004,6 +1004,7 @@
           "merge",
           "request_merge",
           "wait_acceptance",
+          "publish_artifact",
           "read_evidence",
           "resolve_block"
         ],
@@ -10822,7 +10823,8 @@
               "checks",
               "independent_review",
               "forge_review",
-              "task"
+              "task",
+              "artifact"
             ],
             "title": "Kind",
             "type": "string"
@@ -24981,6 +24983,7 @@
       "StepKind": {
         "enum": [
           "completion",
+          "artifact_published",
           "branch",
           "pr_open",
           "ci",
