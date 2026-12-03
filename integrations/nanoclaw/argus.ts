@@ -97,6 +97,8 @@ import {
   defaultNodeId,
   maxCheckpointBytesFromEnv,
   parseCheckpointRef,
+  parsePreservationRef,
+  preservationRef,
   type RestoreProof,
   restoreTaskWorkspace,
   supersedeCheckpoints,
@@ -3307,7 +3309,11 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
    */
   async function deriveWorkspaceWip(task: ArgusTask, workspace: TaskWorkspace): Promise<void> {
     const wip = task.continuation?.wip;
-    if (wip?.ref && (parseCheckpointRef(wip.ref) || parseInputRef(wip.ref))) return;
+    if (
+      wip?.ref &&
+      (parseCheckpointRef(wip.ref) || parsePreservationRef(wip.ref) || parseInputRef(wip.ref))
+    )
+      return;
     try {
       const probe = await probeTaskBranch({ path: workspace.path, branch: workspace.branch });
       // Nothing claimed and nothing found is nothing to say.
@@ -4068,6 +4074,31 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
    * The task's stable workspace, prepared after repository preflight when the project
    * has a configured repository. Null when skipped or on checkpoint failure payload.
    */
+  /** Best effort: the restore stands even when Argus cannot be told about it. */
+  async function observePreservationRestore(
+    task: ArgusTask,
+    id: string | undefined,
+    sha256: string | undefined,
+  ): Promise<void> {
+    if (!id || !sha256) return;
+    try {
+      const { data } = await client.call("POST", `/tasks/${task.id}/observations`, {
+        attempt: task.attempt,
+        wip: {
+          summary: `Workspace restored from preservation ${id}.`,
+          ref: preservationRef(id, sha256),
+        },
+      });
+      const updated = (data as { continuation?: ContinuationContract } | null)?.continuation;
+      if (updated) task.continuation = updated;
+    } catch (err) {
+      log.warn("Could not record the preservation restore; the workspace stays restored", {
+        task: task.id,
+        err: String(err),
+      });
+    }
+  }
+
   async function workspacePreflight(
     task: ArgusTask,
   ): Promise<WorkspaceResult | CheckpointFailure | null> {
@@ -4133,6 +4164,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
           task: task.id,
           preservation: rec.preservationId,
         });
+        await observePreservationRestore(task, rec.preservationId, rec.proof?.manifestSha256);
       }
     }
     if (needsWrite) {

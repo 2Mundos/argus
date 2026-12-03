@@ -489,6 +489,14 @@ reviewer never reads code that is already open for merge.
 Off, nothing changes: deliver opens the PR and a pushed head alone is no PR
 deliverable.
 
+## 3.15 Workspace preservation retention
+
+Keys `workspace_recovery.max_preservations` (integer 1-50, default 3) and
+`workspace_recovery.retain_days` (integer 1-365, default 7), scope `global` only:
+a project override is a `scope_not_allowed` 422. They bound the preservations kept
+by [task workspace recovery](task-workspace-recovery.spec.md) 3.10. A change applies
+to the next prune or hourly sweep.
+
 # 4. Open Questions
 
 - Should orchestrators be allowed to write project overrides? Phase 1 says admin

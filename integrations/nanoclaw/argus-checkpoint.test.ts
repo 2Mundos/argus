@@ -26,6 +26,8 @@ import {
   GIT_STEP_TIMEOUT_MS,
   type PublicationProof,
   parseCheckpointRef,
+  parsePreservationRef,
+  preservationRef,
   resolutionEvidence,
   resolveStaleCheckpoint,
   restoreTaskWorkspace,
@@ -1412,6 +1414,10 @@ describe("checkpoint references", () => {
       `checkpoint:${id}:zz`,
     ])
       expect(parseCheckpointRef(bad)).toBeNull();
+    // The preservation family is distinct: neither parser accepts the other's references.
+    expect(parsePreservationRef(preservationRef(id, sha))).toEqual({ id, sha256: sha });
+    expect(parseCheckpointRef(preservationRef(id, sha))).toBeNull();
+    expect(parsePreservationRef(checkpointRef(id, sha))).toBeNull();
   });
 });
 

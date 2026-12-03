@@ -192,12 +192,42 @@ work, and a missing workspace are skipped, so a repeated termination records no
 second entry or event. The source is only read; operator routes and refusals are
 unchanged.
 
+## 3.9 Preserve writes no checkpoint
+
+Preserve (3.4, 3.8) writes only its own archive under `workspace_recovery_dir`. It
+never writes into a shared `checkpoint_dir`, even when both mounts are configured:
+the two stores keep separate proofs and fencing rules ([checkpoint](task-checkpoint.spec.md)).
+A regression test pins this.
+
+## 3.10 Retention
+
+- Count: after a preserve, only the newest `workspace_recovery.max_preservations`
+  (default 3) verified preservations of that task are kept; older ones are deleted.
+  The operator CLI preserve prunes with the default, since it has no database.
+- Age: `workspace_recovery.retain_days` (default 7) after a task reaches a terminal
+  state (`updated_at`), all of its preservations are deleted. A supervised hourly
+  loop (`fleet/preservation_retention.py`) applies both rules to every task
+  directory in the store of each pool that sets `workspace_recovery_dir`.
+- Both keys are global-only admin settings ([settings](settings.spec.md) 3.15).
+- Only `<recovery_dir>/<task uuid>/` directories are touched. The sweep skips
+  checkpoint directories, relative or symlinked paths, non-uuid names, and tasks
+  that are not in the database. Each removal records
+  `task.workspace_preservations_removed` (`preservation_ids`, `reason`).
+
+## 3.11 Restore reports a wip observation
+
+After a channel restore returns `restored: true`, `workspacePreflight` POSTs
+`/tasks/<id>/observations` for this attempt with a `wip` claim:
+`ref = preservation:<preservation id>:<manifest sha256>` and a summary saying the
+workspace was restored from that preservation. The call is best effort: a failure is
+logged and the restore stands. Nothing is posted when `restored` is false.
+`deriveWorkspaceWip` leaves a `preservation:` ref alone, like `checkpoint:` and input
+refs. The continuation schema is unchanged, and there is no CLI, dashboard or MCP
+equivalent: only the channel restore reports it.
+
 # 4. Open Questions
 
-- Should a successful preserve also write a checkpoint into a shared `checkpoint_dir`
-  when both mounts are configured?
-- Retention: how many preservations per task and for how long?
-- Should restore report a `wip` observation with a stable preservation reference?
+None.
 
 # 5. Constraints
 
@@ -210,7 +240,10 @@ unchanged.
 - `apps/api/src/argus_api/fleet/task_workspace_recovery.py`: preserve, list,
   verify, operator CLI restore; `test_task_workspace_recovery.py`.
 - `apps/api/src/argus_api/tasks/workspace_recovery.py`: path resolution, API
-  models, audit events (archive outside `db.write()`).
+  models, audit events (archive outside `db.write()`); prunes after a preserve.
+- `apps/api/src/argus_api/fleet/preservation_retention.py` +
+  `test_preservation_retention.py`: count and age retention, hourly loop wired in
+  `main.py`; keys in `settings/registry.py`; dashboard Settings card.
 - `apps/api/src/argus_api/fleet/termination_preserve.py` + `test_termination_preserve.py`:
   automatic preserve on termination, wired in `main.py`.
 - `apps/api/src/argus_api/tasks/routes.py`: admin preserve and manager list routes.
@@ -225,15 +258,17 @@ unchanged.
 - `integrations/nanoclaw/argus-workspace-recovery.ts` + test (pure TypeScript
   restore); `argus-workspace.ts` `PreservationProof` /
   `priorReconciledByPreservationProof`; `argus.ts` `workspacePreflight` calls
-  restore after checkpoint restore and before the fence.
+  restore after checkpoint restore and before the fence, then reports the wip
+  observation (3.11); `argus-checkpoint.ts` `preservationRef`.
 - [Task workspace](task-workspace.spec.md): cross-instance open item narrows to
   cross-node transfer (still out of scope).
 
 ## Verification boundary
 
-- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_workspace_recovery.py`;
+- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_workspace_recovery.py apps/api/tests/test_preservation_retention.py`;
   `integrations/nanoclaw/provision.sh check` for `argus-workspace-recovery.test.ts`
-  and the preservation-proof cases in `argus-workspace.test.ts`.
+  and the preservation-proof cases in `argus-workspace.test.ts`, plus the restore
+  observation cases in `argus-accounts.test.ts`.
 - Verified: disposable git fixtures, shared recovery directory on a temporary
   filesystem; API preserve/list with in-memory database.
 - Not verified (operator and out-of-CI limits, not open implementation items):

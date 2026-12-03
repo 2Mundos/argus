@@ -206,6 +206,18 @@ export function parseCheckpointRef(
   return m ? { id: m[1], sha256: m[2] } : null;
 }
 
+/** `preservation:<id>:<sha256 of manifest.json>`, the wip ref recorded after a channel restore. */
+export function preservationRef(id: string, manifestSha256: string): string {
+  return `preservation:${id}:${manifestSha256}`;
+}
+
+export function parsePreservationRef(
+  ref: string | null | undefined,
+): { id: string; sha256: string } | null {
+  const m = /^preservation:([0-9]{14}-[0-9a-f]{12}):([0-9a-f]{64})$/.exec(ref ?? "");
+  return m ? { id: m[1], sha256: m[2] } : null;
+}
+
 const SENSITIVE_DIRS = [".ssh", ".aws", ".gnupg", ".config/gh", ".docker", "secrets"];
 const SENSITIVE_FILES = [
   /^\.env/,

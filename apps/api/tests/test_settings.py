@@ -978,3 +978,33 @@ def test_review_policy_project_wins_and_the_report_is_admin_only(
         client.get("/api/projects/nope/review-report", headers=ADMIN).status_code == 404
     )
     assert client.get("/api/projects/demo/review-report").status_code in (401, 403)
+
+
+def test_workspace_recovery_retention_keys(client: TestClient) -> None:
+    body = client.get("/api/settings/registry", headers=ADMIN).json()
+    by_key = {d["key"]: d for d in body}
+    limits = {
+        "workspace_recovery.max_preservations": (3, 1, 50),
+        "workspace_recovery.retain_days": (7, 1, 365),
+    }
+    client.put(
+        "/api/projects/demo",
+        json={"name": "Demo", "description": "d"},
+        headers=ADMIN,
+    )
+    for key, (default, low, high) in limits.items():
+        assert by_key[key]["default"] == default
+        assert by_key[key]["scopes"] == ["global"]
+        for bad in (low - 1, high + 1, "3", 1.5):
+            res = client.put(f"/api/settings/{key}", json={"value": bad}, headers=ADMIN)
+            assert res.status_code == 422, (key, bad, res.text)
+        ok = client.put(f"/api/settings/{key}", json={"value": high}, headers=ADMIN)
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["value"] == high
+        project = client.put(
+            f"/api/projects/demo/settings/{key}", json={"value": low}, headers=ADMIN
+        )
+        assert project.status_code == 422, project.text
+        assert project.json()["detail"]["code"] == "scope_not_allowed"
+        reset = client.delete(f"/api/settings/{key}", headers=ADMIN)
+        assert reset.json()["value"] == default
