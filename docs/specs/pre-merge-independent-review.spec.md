@@ -1,7 +1,7 @@
 ---
 status: draft
 created: 2026-11-21
-updated: 2026-11-29
+updated: 2026-12-03
 ---
 
 # Pre-merge independent review workflow
@@ -137,8 +137,9 @@ not itself a `code_review` child), `deliverable.check_complete` does not require
 
 - The reviewer uses the author's own `execution.chains`; there is no separate review
   chain. Argus starts at the `execution.chains` chain for the parent's difficulty
-  (chain order), then continues through the other difficulties (sorted difficulty
-  names, then chain order), and takes the first alternative that differs from the
+  (chain order), then escalates through every level strictly above it, ascending
+  (trivial < simple < standard < hard; never a weaker level, so the route's difficulty
+  is never below the parent's), and takes the first alternative that differs from the
   author in both model and model vendor, is not excluded (an alternative or account
   that already ended a review without a verdict), has a usable account, and has an
   active compatible worker when workers are registered.

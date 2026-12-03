@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-26
-updated: 2026-11-29
+updated: 2026-12-03
 ---
 
 # Settings
@@ -160,8 +160,10 @@ different model**, with `different_provider` shown as "…from a different provi
   name the offending or missing keys and the expected keys.
 - **Reviewer route.** There is no review-specific chain: the reviewer is picked from
   `execution.chains` ([execution chains](execution-chains.spec.md) 3.1). Argus walks
-  the chain of the reviewed task's difficulty in order, then the other difficulties
-  (sorted difficulty names, then chain order), and skips every alternative that may be
+  the chain of the reviewed task's difficulty in order, then every level strictly above it,
+  ascending (trivial < simple < standard < hard; a `standard` parent uses `standard`,
+  then `hard`, never `simple` or `trivial`; `ReviewRoute.difficulty` records the level
+  chosen and is never below the parent's). It skips every alternative that may be
   an author (for a paired alternative only its executor is compared, since the harness
   only coordinates; both selectors still need a usable account; a single alternative is
   compared by its harness): one whose model is an author's, or whose model vendor is an author's
@@ -176,7 +178,7 @@ different model**, with `different_provider` shown as "…from a different provi
   records `review.independent_selected {child_id, selected, fallbacks, skipped,
   chain_source, difficulty}` (`chain_source` is `execution.chains`) on the reviewed task, and the child's route view shows
   the same. If no eligible alternative remains, the gate blocks with
-  `no_independent_reviewer`, the skipped list, and one actionable `review` decision
+  `no_independent_reviewer`, the skipped list (alternative id and reason, also in the decision payload), and one actionable `review` decision
   (`retry_reviewer`, `approve_without_review`, `cancel`); an author is never used
   and model IDs are never invented.
 - **Verdict.** The review task's result data is `{verdict: approve |

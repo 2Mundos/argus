@@ -32,6 +32,7 @@ from argus_core.decisions import (
     DecisionKind,
 )
 from argus_core.delivery import FailedReviewer
+from argus_core.difficulty import LEVELS
 from argus_core.execution_chains import (
     Alternative,
     Chain,
@@ -915,11 +916,12 @@ async def review_route(
 ) -> tuple[list[Alternative], routes.ReviewRoute] | None:
     """The reviewer's route, walked from `execution.chains` (settings.spec.md 3.5).
 
-    The walk starts at the parent's difficulty chain (chain order), then continues
-    through the other difficulties (sorted names, chain order). Each alternative
-    that is not an author model, not excluded, and has a usable account and (when
+    The walk starts at the parent's difficulty chain (chain order), then escalates
+    through every level strictly above it, ascending (trivial < simple < standard <
+    hard); it never uses a weaker level, so `ReviewRoute.difficulty` is never below
+    the parent's. Each alternative that is not an author model, not excluded, and has a usable account and (when
     workers are registered) a compatible worker joins the route; the first one is
-    selected. None when `execution.chains` configures no difficulty (the legacy
+    selected. None when `execution.chains` configures no difficulty at all (the legacy
     policy-chain picker applies).
     """
     from pydantic import TypeAdapter
@@ -927,14 +929,16 @@ async def review_route(
     setting = await routes.policy_setting(conn, parent["project"], routes.KEY)
     difficulty = parent["difficulty"]
     configured = setting.value["difficulties"]
-    candidates: list[tuple[str, Alternative]] = []
-    for d in [difficulty, *sorted(d for d in configured if d != difficulty)]:
-        if d in configured:
-            candidates.extend(
-                (d, alt) for alt in TypeAdapter(Chain).validate_python(configured[d])
-            )
-    if not candidates:
+    if not configured:
         return None
+    levels = [str(d) for d in LEVELS]
+    allowed = levels[levels.index(difficulty) :] if difficulty in levels else []
+    candidates: list[tuple[str, Alternative]] = [
+        (d, alt)
+        for d in allowed
+        if d in configured
+        for alt in TypeAdapter(Chain).validate_python(configured[d])
+    ]
 
     async with conn.execute(
         "SELECT capabilities, runtime_providers FROM agents WHERE state = 'active'"
@@ -1406,7 +1410,12 @@ async def _block(
 
 
 async def _open_blocked_decision(
-    tx: Tx, parent: aiosqlite.Row, reason: str, question: str, actor: str
+    tx: Tx,
+    parent: aiosqlite.Row,
+    reason: str,
+    question: str,
+    actor: str,
+    skipped: list[dict[str, Any]] | None = None,
 ) -> None:
     """Open at most one actionable `review` decision (retry_reviewer,
     approve_without_review, cancel) when the independent review gate blocks."""
@@ -1429,7 +1438,12 @@ async def _open_blocked_decision(
         options=list(REVIEW_FAILED_OPTIONS),
         audience=Audience.HUMAN,
         requested_by=actor,
-        payload={"gate": REVIEW_FAILED_GATE, "reason": reason, "failed": failed},
+        payload={
+            "gate": REVIEW_FAILED_GATE,
+            "reason": reason,
+            "failed": failed,
+            **({"skipped": skipped} if skipped else {}),
+        },
     )
 
 
@@ -1514,7 +1528,11 @@ async def clear_gate_block(tx: Tx, task_id: str) -> None:
 
 
 async def _manual_unless_escalating(
-    tx: Tx, parent: aiosqlite.Row, none_eligible: str, actor: str
+    tx: Tx,
+    parent: aiosqlite.Row,
+    none_eligible: str,
+    actor: str,
+    skipped: list[dict[str, Any]] | None = None,
 ) -> None:
     """A blocked spawn leaves the parent with one actionable review decision
     (retry_reviewer, approve_without_review, cancel), except where the caller
@@ -1530,6 +1548,7 @@ async def _manual_unless_escalating(
                 " independent review, or cancel?"
             ),
             actor,
+            skipped,
         )
 
 
@@ -1636,14 +1655,9 @@ async def spawn_reviewer(
         alternatives, review = route
         if not alternatives:
             # Never fall back to an author: the operator decides from the inbox.
-            await _block(
-                tx,
-                parent,
-                none_eligible,
-                actor,
-                skipped=[s.model_dump(exclude_none=True) for s in review.skipped],
-            )
-            await _manual_unless_escalating(tx, parent, none_eligible, actor)
+            skipped = [s.model_dump(exclude_none=True) for s in review.skipped]
+            await _block(tx, parent, none_eligible, actor, skipped=skipped)
+            await _manual_unless_escalating(tx, parent, none_eligible, actor, skipped)
             return None
     else:
         usable = await usable_providers(tx.conn, ts(tx.now))
