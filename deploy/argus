@@ -373,8 +373,17 @@ repoint_pools() {
 		say "argus: could not repoint the worker pools to $ARGUS_VERSION; their checkouts are kept" >&2
 }
 
-# Keep this version's checkout and any a pool row still references, once the
-# version is the one in use. Without the pool list, remove nothing.
+# Source paths every running container mounts, one per line.
+running_mount_sources() {
+	for id in $(docker ps -q); do
+		docker container inspect -f '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' "$id"
+	done
+}
+
+# Keep this version's checkout, any a pool row still references and any a
+# running container still mounts, once the version is the one in use. Without
+# the pool or mount list, remove nothing. Removal is best-effort: a leftover
+# that cannot be removed is reported and never fails the update.
 prune_checkouts() {
 	root=$(nc_root)
 	[ -d "$root" ] || return 0
@@ -382,6 +391,12 @@ prune_checkouts() {
 		say "argus: could not list the checkouts the pools use; keeping them all" >&2
 		return 0
 	fi
+	if ! mounted=$(running_mount_sources); then
+		say "argus: could not list the checkouts running containers mount; keeping them all" >&2
+		return 0
+	fi
+	used="$used
+$mounted"
 	for d in "$root"/v* "$root"/.v*; do
 		[ -e "$d" ] || continue
 		[ "$d" != "$root/$1" ] || continue
@@ -391,8 +406,13 @@ $used
 $d/"* | *"
 $d
 "*) continue ;; esac
-		rm -rf "$d"
+		run_step "remove the old checkout $d" rm -rf "$d"
+		[ "$STEP_OK" = 1 ] || [ ! -e "$d" ] || {
+			owner=$(stat -c %U "$d" 2>/dev/null || stat -f %Su "$d" 2>/dev/null || echo unknown)
+			say "argus: $d is owned by $owner; remove it as that owner (the update itself succeeded)" >&2
+		}
 	done
+	return 0
 }
 
 random_hex() { od -An -tx1 -N24 /dev/urandom | tr -d ' \n'; }

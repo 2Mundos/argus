@@ -149,7 +149,10 @@ Argus is down from step 5 until the new version is ready; that window is the
 cost of a lossless rollback.
 
 With workers, an update repoints the pools it keeps (`nanoclaw.install_dir`,
-`nanoclaw.agent_image`, `image`; never `env`) and never prunes a checkout a pool references.
+`nanoclaw.agent_image`, `image`; never `env`) and never prunes a checkout a pool references or a running container still mounts.
+Once the new version is ready, pruning leftover checkouts is best-effort: one that
+cannot be removed (for example, owned by root) is reported with its path and owner,
+and the update still succeeds.
 
 ## 3.5 Backups live in the volume
 

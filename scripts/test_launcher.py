@@ -77,6 +77,8 @@ def fmt(template, c):
         return c.get("label", "")
     if template.startswith("{{range .Config.Env}}"):
         return "".join(e + "\n" for e in c["env"])
+    if template.startswith("{{range .Mounts}}{{.Source}}"):
+        return "".join(m.split(":")[1] + "\n" for m in c["mounts"])
     if template.startswith("{{range .Mounts}}"):
         return "".join(m + "\n" for m in c["mounts"])
     raise SystemExit("fake docker: unknown template " + template)
@@ -280,6 +282,8 @@ elif cmd in ("stop", "rm"):
     if cmd == "rm":
         s["containers"].pop(rest[-1], None)
     save()
+elif cmd == "ps":
+    out("".join(n + "\n" for n, c in s["containers"].items() if c["running"]))
 elif cmd == "logs":
     out("fake log line\n")
 else:
@@ -1070,6 +1074,36 @@ def test_prune_removes_nothing_when_the_pools_cannot_be_listed(env: Env) -> None
     r = env.run("update", "-y")
     assert "keeping them all" in r.stderr
     assert (root / "v0.7.0" / "src").is_dir() and (root / "v0.8.0" / "src").is_dir()
+
+
+def test_update_reports_a_checkout_it_cannot_prune_and_still_succeeds(env: Env) -> None:
+    env.install("v0.7.0")
+    env.run("worker", "setup", "-y")
+    root = nc_root(env)
+    for d in ("v0.1.0/src", "v0.2.0/src", "v0.3.0/src", "v0.4.0/src", "v0.5.0/src"):
+        (root / d).mkdir(parents=True)
+    seed_pool(env, "direct", f"{root}/v0.4.0", "v0.4.0")
+    env.state["containers"]["worker-1"] = {
+        "image": "w",
+        "running": True,
+        "env": [],
+        "args": [],
+        "mounts": [f"bind:{root}/v0.5.0/src:/app"],
+    }
+    (root / "v0.1.0" / "src").chmod(0o555)
+    (root / "v0.1.0").chmod(0o555)
+    try:
+        r = env.run("update", "-y")
+    finally:
+        (root / "v0.1.0").chmod(0o755)
+        (root / "v0.1.0" / "src").chmod(0o755)
+    assert "is ready" in r.stdout
+    assert "stopped after an unexpected error" not in r.stderr
+    assert f"{root}/v0.1.0" in r.stderr and "owned by" in r.stderr
+    assert env.config()["ARGUS_VERSION"] == "v0.8.0"
+    left = sorted(p.name for p in root.iterdir())
+    assert "v0.2.0" not in left and "v0.3.0" not in left
+    assert {"v0.1.0", "v0.4.0", "v0.5.0", "v0.8.0"} <= set(left)
 
 
 def test_failed_update_with_workers_keeps_the_old_checkout_in_use(env: Env) -> None:
