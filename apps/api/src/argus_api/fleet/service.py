@@ -564,6 +564,26 @@ def _to_pool(row: aiosqlite.Row) -> Pool:
     return Pool.model_validate(data)
 
 
+async def pool_agent_images(conn: aiosqlite.Connection) -> set[str]:
+    """The agent images the NanoClaw pools declare now."""
+    images: set[str] = set()
+    async with conn.execute(
+        "SELECT config FROM pools WHERE runtime = 'nanoclaw'"
+    ) as cur:
+        for r in await cur.fetchall():
+            if image := (json.loads(r["config"]).get("nanoclaw") or {}).get(
+                "agent_image"
+            ):
+                images.add(image)
+    return images
+
+
+def is_stale(agent_image: str | None, declared: set[str]) -> bool:
+    """A host started on an agent image that no pool declares any more (a release
+    repointed the pool). Unknown (older rows) is not stale."""
+    return agent_image is not None and agent_image not in declared
+
+
 async def _to_instance(conn: aiosqlite.Connection, row: aiosqlite.Row) -> Instance:
     async with conn.execute(
         "SELECT a.id, a.name, a.state, a.capabilities, a.last_heartbeat_at,"
@@ -583,7 +603,13 @@ async def _to_instance(conn: aiosqlite.Connection, row: aiosqlite.Row) -> Instan
             for a in await cur.fetchall()
         ]
     return Instance.model_validate(
-        {**dict(row), "draining": bool(row["draining"]), "agents": agents}
+        {
+            **dict(row),
+            "draining": bool(row["draining"]),
+            "agents": agents,
+            "stale": row["state"] == "running"
+            and is_stale(row["agent_image"], await pool_agent_images(conn)),
+        }
     )
 
 

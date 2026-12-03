@@ -629,7 +629,22 @@ async def test_base_image_must_be_a_pool_agent_image(db, manager) -> None:
     with pytest.raises(ValidationFailedError) as err:
         await manager.prepare(A, req(t, base_ref="postgres:16"))
     assert err.value.code == "runtime_base_not_allowed"
-    assert (await task_row(db, t.id))["state"] == "claimed"
+    row = await task_row(db, t.id)
+    assert (row["state"], row["failures"]) == ("ready", 0)  # released, not failed
+    async with (
+        db.read() as conn,
+        conn.execute(
+            "SELECT checkpoint_state, outcome FROM task_attempts WHERE task_id = ?",
+            (t.id,),
+        ) as cur,
+    ):
+        attempt = await cur.fetchone()
+    assert (attempt["checkpoint_state"], attempt["outcome"]) == (
+        "nothing_to_save",
+        "released",
+    )
+    again = await claim(db, B)  # not fenced by the previous attempt's checkpoint
+    assert again is not None and again.id == t.id
 
 
 async def test_base_id_the_worker_reports_must_match_argus(db, manager) -> None:

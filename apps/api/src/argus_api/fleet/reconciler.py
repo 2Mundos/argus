@@ -181,6 +181,7 @@ async def _decide(
     ) as cur:
         may_start = {r["id"] for r in await cur.fetchall()}
 
+    declared = await fleet.pool_agent_images(tx.conn)
     known = set()
     for inst in instances:
         known.add(inst["id"])
@@ -227,6 +228,22 @@ async def _decide(
                     terminated.append(inst["id"])
                 if obs is not None:
                     actions.append(_Stop(obs.ref))  # remove the exited container
+            elif (
+                not inst["draining"]
+                and fleet.is_stale(inst["agent_image"], declared)
+                and not await _busy(tx.conn, inst["id"])
+            ):
+                # Its agent image is no pool's any more: offered no work (claim
+                # admission), so recycle it through the normal drain once idle.
+                await record(
+                    tx,
+                    "system",
+                    "instance",
+                    inst["id"],
+                    "instance.stale_image",
+                    {"agent_image": inst["agent_image"]},
+                )
+                await fleet.recycle(tx, inst["id"], "system")
             elif reason := await _why_terminate(tx.conn, inst, tx, settings):
                 await begin_terminating(tx, inst["id"], reason)
                 actions.append(_Stop(inst["provider_ref"]))
@@ -467,8 +484,13 @@ async def _act(
             )
         await tx.conn.execute(
             "UPDATE instances SET start_attempts = start_attempts + 1,"
-            " last_start_at = ?, image = ? WHERE id = ?",
-            (ts(tx.now), pool.image, action.instance_id),
+            " last_start_at = ?, image = ?, agent_image = ? WHERE id = ?",
+            (
+                ts(tx.now),
+                pool.image,
+                pool.nanoclaw.agent_image if pool.nanoclaw else None,
+                action.instance_id,
+            ),
         )
         identity = await settings_service.global_value(tx.conn, "git.identity")
     # Fail closed on a known-broken environment (worker launch 3): a worker

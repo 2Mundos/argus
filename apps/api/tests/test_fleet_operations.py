@@ -14,7 +14,7 @@ from argus_api.fleet.targets import TargetRegistry
 from argus_api.main import app
 from argus_api.tasks import service as tasks
 from argus_core.agents import AgentRegister, AgentRuntime
-from argus_core.fleet import PoolUpsert
+from argus_core.fleet import NanoclawOptions, PoolUpsert
 from argus_core.tasks import TaskCreate
 from fastapi.testclient import TestClient
 
@@ -163,6 +163,82 @@ async def test_recycle_only_running_instances(
         async with db.write() as tx:
             await fleet.recycle(tx, inst.id, "admin:test")
     assert err.value.code == "instance_not_running"
+
+
+# -- stale agent image ------------------------------------------------------------
+
+
+async def nanoclaw_pool(db: Database, agent_image: str) -> None:
+    async with db.write() as tx:
+        await fleet.upsert_pool(
+            tx,
+            "web",
+            PoolUpsert(
+                runtime="nanoclaw",
+                image="argus-nanoclaw-host:dev",
+                capabilities=["py"],
+                desired_replicas=1,
+                max_replicas=2,
+                nanoclaw=NanoclawOptions(
+                    install_dir="/opt/nanoclaw",
+                    instances_root="/srv/nc-i",
+                    agent_image=agent_image,
+                ),
+            ),
+            "admin:test",
+        )
+
+
+async def stale_host(db, registry, target):
+    await nanoclaw_pool(db, "nanoclaw-agent:1")
+    await tick(db, registry)
+    await tick(db, registry)
+    [inst] = await live(db)
+    agent_id = await register_from(db, target, inst.provider_ref)
+    await nanoclaw_pool(db, "nanoclaw-agent:2")  # a release repoints the pool
+    return inst, agent_id
+
+
+async def test_stale_host_gets_no_claim_and_is_recycled_once_idle(
+    db: Database, registry: TargetRegistry, target: FakeTarget
+) -> None:
+    inst, agent_id = await stale_host(db, registry, target)
+    assert inst.agent_image == "nanoclaw-agent:1" and not inst.stale
+    assert [i.stale for i in await live(db)] == [True]
+    async with db.write() as tx:
+        await tasks.create_task(tx, TaskCreate(project="demo", title="t"), "admin:test")
+        assert await tasks.claim(tx, agent_id, []) is None
+    await tick(db, registry)  # idle: drained, then stopped
+    await tick(db, registry)
+    await tick(db, registry)
+    async with db.read() as conn:
+        old = await fleet.get_instance(conn, inst.id)
+    assert (old.state, old.exit_reason) == ("terminated", "drained")
+    [fresh] = await live(db)
+    assert fresh.id != inst.id and not fresh.stale
+    assert fresh.agent_image == "nanoclaw-agent:2"
+
+
+async def test_stale_host_keeps_its_claimed_work(
+    db: Database, registry: TargetRegistry, target: FakeTarget
+) -> None:
+    inst, agent_id = await stale_host(db, registry, target)
+    async with db.write() as tx:  # claimed before the pool was repointed
+        await tx.conn.execute("UPDATE instances SET agent_image = 'nanoclaw-agent:2'")
+        await tasks.create_task(tx, TaskCreate(project="demo", title="t"), "admin:test")
+        task = await tasks.claim(tx, agent_id, [])
+        await tx.conn.execute("UPDATE instances SET agent_image = 'nanoclaw-agent:1'")
+    assert task is not None
+    for _ in range(3):
+        await tick(db, registry)
+    [still] = await live(db)
+    assert (still.id, still.state, still.draining) == (inst.id, "running", False)
+    async with db.write() as tx:
+        await tasks.complete(tx, agent_id, task.id, task.attempt, DONE)
+    for _ in range(3):  # idle now: recycled
+        await tick(db, registry)
+    [fresh] = await live(db)
+    assert fresh.id != inst.id
 
 
 # -- HTTP: redaction and PATCH ----------------------------------------------------

@@ -102,6 +102,7 @@ async def test_0057_marks_pending_steers_dispatched(tmp_path: Path) -> None:
         await tx.conn.execute("ALTER TABLE tasks ADD COLUMN paused_at TEXT")
         await tx.conn.execute("ALTER TABLE tasks ADD COLUMN pause_account_id TEXT")
         await tx.conn.execute("ALTER TABLE tasks ADD COLUMN pause_decision_id TEXT")
+        await tx.conn.execute("ALTER TABLE instances ADD COLUMN agent_image TEXT")
         await tx.conn.execute(
             "CREATE TABLE task_integrations (task_id TEXT, integration_id TEXT)"
         )
@@ -119,6 +120,7 @@ async def test_0057_marks_pending_steers_dispatched(tmp_path: Path) -> None:
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN paused_at")
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN pause_account_id")
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN pause_decision_id")
+        await tx.conn.execute("ALTER TABLE instances DROP COLUMN agent_image")
         await tx.conn.execute("DROP TABLE task_integrations")
         await tx.conn.execute(
             "UPDATE agents SET runtime = '{\"features\": [\"steer\"]}' WHERE id = 'a'"

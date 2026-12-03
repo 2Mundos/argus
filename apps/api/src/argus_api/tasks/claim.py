@@ -39,6 +39,24 @@ from argus_api.tasks.reasons import (
 from argus_api.tasks.transitions import _apply, _budget_block
 
 
+async def _on_stale_host(conn: aiosqlite.Connection, agent_id: str) -> bool:
+    """The agent's host runs an agent image no pool declares any more: any claim
+    would die in runtime preparation, so it is offered nothing."""
+    from argus_api.fleet import service as fleet
+
+    async with conn.execute(
+        "SELECT i.agent_image FROM agents a JOIN instances i ON i.id = a.instance_id"
+        " WHERE a.id = ?",
+        (agent_id,),
+    ) as cur:
+        row = await cur.fetchone()
+    return (
+        row is not None
+        and row["agent_image"] is not None
+        and fleet.is_stale(row["agent_image"], await fleet.pool_agent_images(conn))
+    )
+
+
 async def claim(
     tx: Tx,
     agent_id: str,
@@ -78,6 +96,8 @@ async def claim(
             f"agent {agent_id} is {state}; it may not claim new tasks",
             code=f"agent_{state}",
         )
+    if await _on_stale_host(tx.conn, agent_id):
+        return None
     await _check_engine_lease(tx, agent_id)
     if runtime_providers and await _record_runtime_providers(
         tx, agent_id, runtime_providers
