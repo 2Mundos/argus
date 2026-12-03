@@ -132,7 +132,9 @@ starts the gateway if it is missing (after an `uninstall --keep-data`, say).
 - `argus update` and `argus restore` with workers set up pull the worker images
   of the version they move to and copy its checkout **before** stopping Argus;
   a release without worker images stops the command there, with nothing
-  changed. After a successful update, other versions' checkouts are removed; a
+  changed. After a successful update, other versions' checkouts are removed
+  best-effort, except one a pool references or a running container still mounts;
+  one that cannot be removed is reported, not an upgrade failure; a
   rollback keeps the previous one, and starting the previous version points at
   it again. Running workers are replaced by the fleet's own drift handling when
   Argus restarts with the new images.
