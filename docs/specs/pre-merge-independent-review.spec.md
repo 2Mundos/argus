@@ -28,9 +28,11 @@ across head changes or replacement PRs.
 # 2. Non-Goals
 
 - No new external service. Review state lives in SQLite: the `tasks`, `events`,
-  `decisions`, `settings` and `model_executions` tables, plus the tables later review
-  specs added (finding verification, delivery dispatch). Migrations that shipped with
-  this workflow are listed in section 6; none is edited here.
+  `decisions`, `settings` and `model_executions` tables, plus
+  `task_delivery_dispatches` added by [task delivery
+  process](task-delivery-process.spec.md) (`0098_task_delivery_dispatch.sql`;
+  finding verification added no table, only `task_kinds` rows). Migrations that
+  shipped with this workflow are listed in section 6; none is edited here.
 - Policy tiers, steward repair and finding structure are not specified here: they
   belong to [review policy](review-policy.spec.md), [PR steward](pr-steward.spec.md)
   and [review finding verification](review-finding-verification.spec.md), which this
@@ -91,7 +93,8 @@ not itself a `code_review` child), `deliverable.check_complete` does not require
 - Operator or orchestrator acceptance (`tasks.review`) checks
   `check_accept_reviewed` when `review.independent` is active and not explicitly
   waived (`approve_without_review` or a manual-fallback gate decision): an
-  approval for PR A at head X is refused (`409 independent_review_stale` or
+  approval for PR A at head X is refused (`409 independent_review_pr_mismatch` for
+  replacement PR B, `409 independent_review_head_mismatch` for head Y, or
   `independent_review_required`) if the forge shows replacement PR B or head Y.
 - `_delivery_refs` and `delivery.task_reported_head` pick the newest PR artifact
   by `observed_at` and never copy an older PR's `head_sha` onto a replacement PR.
@@ -376,7 +379,7 @@ For Pedro; none is a defect found in this spec's code, and the code was left unc
   `merge_gate_status`, reviewer selection, spawn, voiding), `review_settle.py`,
   `merge_resume.py`, `deliverable.py`, `delivery.py`, `delivery_dispatch.py`,
   `pr_binding.py`, `pr_open.py`, `manage.py`, `readiness.py`, `views.py`, `routes.py`,
-  `worker.py`, `decisions/service.py`.
+  `worker.py`, and `apps/api/src/argus_api/decisions/service.py`.
 - Owned by sibling specs and only called from here: `review_policy.py`, `steward.py`,
   `review_report.py` and the verifier ([review policy](review-policy.spec.md),
   [PR steward](pr-steward.spec.md), [review finding
