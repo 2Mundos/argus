@@ -299,7 +299,12 @@ async def report_checkpoint(
 
 
 FENCE_REFUSALS = frozenset(
-    {"env_workspace_prior_unverified", "env_workspace_prior_unavailable"}
+    {
+        "env_workspace_prior_unverified",
+        "env_workspace_prior_unavailable",
+        # Refused at runtime preparation, before any workspace exists.
+        "runtime_base_not_allowed",
+    }
 )
 
 
@@ -318,7 +323,7 @@ async def record_refused_claim(tx: Tx, task_id: str, attempt: int, reason: str) 
         (
             ts(tx.now),
             ts(tx.now),
-            f"{reason}: refused by the workspace fence"[:200],
+            f"{reason}: refused before a workspace was created"[:200],
             task_id,
             attempt,
         ),

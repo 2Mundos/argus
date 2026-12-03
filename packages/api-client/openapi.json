@@ -13518,6 +13518,17 @@
       },
       "InspectedInstance": {
         "properties": {
+          "agent_image": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Image"
+          },
           "agents": {
             "items": {
               "$ref": "#/components/schemas/InstanceAgent"
@@ -13605,6 +13616,11 @@
           "runtime": {
             "$ref": "#/components/schemas/InstanceRuntime"
           },
+          "stale": {
+            "default": false,
+            "title": "Stale",
+            "type": "boolean"
+          },
           "start_attempts": {
             "title": "Start Attempts",
             "type": "integer"
@@ -13658,6 +13674,17 @@
       },
       "Instance": {
         "properties": {
+          "agent_image": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Image"
+          },
           "agents": {
             "items": {
               "$ref": "#/components/schemas/InstanceAgent"
@@ -13741,6 +13768,11 @@
               }
             ],
             "title": "Running At"
+          },
+          "stale": {
+            "default": false,
+            "title": "Stale",
+            "type": "boolean"
           },
           "start_attempts": {
             "title": "Start Attempts",

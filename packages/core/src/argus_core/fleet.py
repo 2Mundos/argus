@@ -442,6 +442,10 @@ class Instance(BaseModel):
     terminated_at: datetime | None
     image: str | None = None  # what it was started with
     image_digest: str | None = None  # as the target reported it once running
+    agent_image: str | None = None  # NanoClaw agent image it was started with
+    # Started with an agent image no pool declares any more: offered no work, and
+    # recycled once idle.
+    stale: bool = False
 
 
 class FactSource(StrEnum):

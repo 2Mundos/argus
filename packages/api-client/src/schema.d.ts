@@ -8988,6 +8988,8 @@ export interface components {
         };
         /** InspectedInstance */
         InspectedInstance: {
+            /** Agent Image */
+            agent_image?: string | null;
             /** Agents */
             agents: components["schemas"]["InstanceAgent"][];
             /**
@@ -9014,6 +9016,11 @@ export interface components {
             /** Running At */
             running_at: string | null;
             runtime: components["schemas"]["InstanceRuntime"];
+            /**
+             * Stale
+             * @default false
+             */
+            stale?: boolean;
             /** Start Attempts */
             start_attempts: number;
             state: components["schemas"]["InstanceState"];
@@ -9024,6 +9031,8 @@ export interface components {
         };
         /** Instance */
         Instance: {
+            /** Agent Image */
+            agent_image?: string | null;
             /** Agents */
             agents: components["schemas"]["InstanceAgent"][];
             /**
@@ -9049,6 +9058,11 @@ export interface components {
             provider_ref: string;
             /** Running At */
             running_at: string | null;
+            /**
+             * Stale
+             * @default false
+             */
+            stale?: boolean;
             /** Start Attempts */
             start_attempts: number;
             state: components["schemas"]["InstanceState"];

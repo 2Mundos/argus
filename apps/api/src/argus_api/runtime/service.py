@@ -45,10 +45,13 @@ from argus_api.config import Settings
 from argus_api.db import Database, Tx, ts
 from argus_api.errors import ConflictError, NotFoundError, ValidationFailedError
 from argus_api.events import record
+from argus_api.fleet.service import pool_agent_images
 from argus_api.ops import LoopStats
 from argus_api.runtime.docker import KEY_LABEL, Docker, DockerError
 from argus_api.runtime.gate import spec_of
+from argus_api.tasks import finalization
 from argus_api.tasks import service as tasks
+from argus_api.tasks.manage import RELEASE_REASON_MAX
 
 log = logging.getLogger(__name__)
 
@@ -212,11 +215,26 @@ class RuntimeManager:
         except RuntimeSpecError as e:
             return await self._hold_invalid(agent_id, req, project, declared, e)
         if req.base_ref not in bases:
-            raise ValidationFailedError(
+            message = (
                 f"{req.base_ref} is not the agent image of any NanoClaw pool; "
-                "a project image is only derived from a pool's agent image",
-                code="runtime_base_not_allowed",
+                "a project image is only derived from a pool's agent image"
             )
+            # A host still on an image no pool declares (a release repointed the
+            # pool) is the fleet's fault, not the task's: hand the claim back
+            # without a failure, and close its checkpoint step (no workspace was
+            # created) so the next attempt is not fenced. The error stays visible.
+            async with self.db.write() as tx:
+                await tasks.release(
+                    tx,
+                    req.task_id,
+                    f"agent:{agent_id}",
+                    f"runtime_base_not_allowed: {message}"[:RELEASE_REASON_MAX],
+                    attempt=req.attempt,
+                )
+                await finalization.record_refused_claim(
+                    tx, req.task_id, req.attempt, "runtime_base_not_allowed"
+                )
+            raise ValidationFailedError(message, code="runtime_base_not_allowed")
         failure, unverified = None, False
         try:
             daemon = await self.docker.daemon()
@@ -742,15 +760,9 @@ async def _claimed(
 async def _agent_images(conn: aiosqlite.Connection, settings: Settings) -> set[str]:
     """The agent images Argus itself knows: pools' `nanoclaw.agent_image` and the
     node setting. A worker cannot ask for a build on an arbitrary local image."""
-    images = {settings.nanoclaw_agent_image} if settings.nanoclaw_agent_image else set()
-    async with conn.execute(
-        "SELECT config FROM pools WHERE runtime = 'nanoclaw'"
-    ) as cur:
-        for r in await cur.fetchall():
-            if image := (json.loads(r["config"]).get("nanoclaw") or {}).get(
-                "agent_image"
-            ):
-                images.add(image)
+    images = await pool_agent_images(conn)
+    if settings.nanoclaw_agent_image:
+        images.add(settings.nanoclaw_agent_image)
     return images
 
 

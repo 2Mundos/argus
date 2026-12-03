@@ -467,6 +467,14 @@ startup lock file guarantees there is only one. As built:
   with `requeue` of an instance that is already draining still releases them.
   Either way a task still held when the draining instance ends is released, not
   failed (3.4).
+- **Stale agent image.** A NanoClaw instance records the `agent_image` it was
+  started with. When no pool declares that image any more (a release repointed
+  the pool) the instance is `stale` (shown by `inspect_pool` and Fleet): its
+  agents are offered no claim, and the reconciler recycles it as above once none
+  of its agents holds a claimed task. Claimed or paused work is never killed or
+  requeued. A claim that still reaches runtime preparation from such a host
+  (`runtime_base_not_allowed`) is released without a failure and its checkpoint
+  step is recorded `nothing_to_save`, so the next attempt is not fenced.
 - **Scaling API**: `POST /api/pools/{name}/scale`. Up to `max_replicas`,
   orchestrators and admins scale directly; above it an admin raises the cap
   along with it, while an orchestrator's request opens a `policy` decision for a
