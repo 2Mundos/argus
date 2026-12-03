@@ -273,7 +273,7 @@ async def test_human_tier_reviews_then_opens_one_decision_and_never_resumes_the_
     db, fleet
 ) -> None:
     from argus_api.decisions import store as decisions_store
-    from argus_api.tasks import merge_resume
+    from argus_api.tasks import delivery_dispatch, merge_resume
 
     parent = await _setup(db, fleet, "enforce")
     forge = _read(HEAD_1, "db/migrations/1.sql")
@@ -307,7 +307,7 @@ async def test_human_tier_reviews_then_opens_one_decision_and_never_resumes_the_
     }
     async with db.write() as tx:
         row = await tasks.task_row(tx.conn, parent.id)
-        assert not await merge_resume.resume_merge(
+        assert not await delivery_dispatch.dispatch_merge(
             tx, row, forge, PR_450_URL, HEAD_1, "system"
         )
     assert await parent_events(db, parent.id, merge_resume.RESUMED_EVENT) == []

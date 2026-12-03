@@ -148,6 +148,8 @@ def run(args):
     if ep == "python":
         script, rest = cmd[1], cmd[2:]
         v = volume(vol)
+        if "FROM pools" in script:
+            return pools(v, script, rest)
         if "argus.db.restore" in script:
             v["db"] = v["backup_content"][rest[0]]
             return save()
@@ -159,6 +161,34 @@ def run(args):
             return
         return backup(v, rest)
     raise SystemExit("fake docker: unexpected run " + repr(args))
+
+def pools(v, script, rest):
+    """The launcher's pool script, run for real on a sqlite copy of the pool rows."""
+    import sqlite3, subprocess, tempfile
+    if s.get("pools_fail"):
+        sys.exit(1)
+    path = os.path.join(tempfile.mkdtemp(), "argus.db")
+    if v["db"] or "pools" in v:
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE pools (name TEXT, image TEXT, config TEXT, updated_at TEXT)")
+        db.executemany("INSERT INTO pools VALUES (:name, :image, :config, :updated_at)", v.get("pools", []))
+        db.commit()
+        db.close()
+    r = subprocess.run([sys.executable, "-c", script.replace("/data/argus.db", path), *rest],
+                       capture_output=True, text=True)
+    sys.stderr.write(r.stderr)
+    if r.returncode:
+        sys.exit(r.returncode)
+    out(r.stdout)
+    if os.path.exists(path):
+        db = sqlite3.connect(path)
+        db.row_factory = sqlite3.Row
+        try:
+            v["pools"] = [dict(x) for x in db.execute("SELECT * FROM pools ORDER BY name")]
+        except sqlite3.OperationalError:
+            v["db_created_empty"] = True
+        db.close()
+        save()
 
 def backup(v, rest):
     name = rest[0]
@@ -237,7 +267,10 @@ elif cmd == "exec":
         out("0 0\n" if s["gateway"] == "empty" else "1 1\n")
     elif tool[0] == "python":
         vol = c["mounts"][0].split(":")[1]
-        backup(volume(vol), tool[3:])
+        if "FROM pools" in tool[2]:
+            pools(volume(vol), tool[2], tool[3:])
+        else:
+            backup(volume(vol), tool[3:])
     else:
         out("")
 elif cmd in ("stop", "rm"):
@@ -966,6 +999,79 @@ def test_update_with_workers_prepares_first_and_prunes_after(env: Env) -> None:
     assert arg_env(env.run_args())["ARGUS_NANOCLAW_INSTALL_DIR"] == f"{root}/v0.8.0/src"
 
 
+def seed_pool(
+    env: Env, name: str, install_dir: str, version: str, **cfg: object
+) -> None:
+    """A pool row as the API stores it, pinned to `version`."""
+    config = {
+        "env": {"GIT_TOKEN": "real-secret"},
+        "nanoclaw": {
+            "install_dir": install_dir,
+            "agent_image": f"{AGENT}:{version}",
+            "instances_root": "/x/i",
+        },
+        **cfg,
+    }
+    env.state["volumes"]["argus-data"].setdefault("pools", []).append(
+        {
+            "name": name,
+            "image": f"{HOST}:{version}",
+            "config": json.dumps(config),
+            "updated_at": "2026-01-01T00:00:00.000000Z",
+        }
+    )
+
+
+def pool_rows(env: Env) -> dict[str, dict]:
+    rows = env.state["volumes"]["argus-data"]["pools"]
+    return {r["name"]: {**r, "config": json.loads(r["config"])} for r in rows}
+
+
+def test_update_repoints_the_pools_it_keeps(env: Env) -> None:
+    env.install("v0.7.0")
+    env.run("worker", "setup", "-y")
+    root = nc_root(env)
+    seed_pool(env, "nc", f"{root}/v0.7.0/src", "v0.7.0")
+    seed_pool(env, "elsewhere", "/opt/mine/src", "v0.7.0")
+    env.run("update", "-y")
+    rows = pool_rows(env)
+    nc = rows["nc"]
+    assert nc["image"] == f"{HOST}:v0.8.0"
+    assert nc["config"]["nanoclaw"]["install_dir"] == f"{root}/v0.8.0/src"
+    assert nc["config"]["nanoclaw"]["agent_image"] == f"{AGENT}:v0.8.0"
+    assert nc["config"]["nanoclaw"]["instances_root"] == "/x/i"  # the rest is kept
+    assert nc["config"]["env"] == {"GIT_TOKEN": "real-secret"}  # never redacted
+    assert nc["updated_at"] > "2026-01-01"  # the pool's version moves
+    assert rows["elsewhere"]["config"]["nanoclaw"]["install_dir"] == "/opt/mine/src"
+    assert rows["elsewhere"]["image"] == f"{HOST}:v0.7.0"
+    # Restarting at the same version leaves already-current pools untouched.
+    updated_at = nc["updated_at"]
+    env.run("up")
+    assert pool_rows(env)["nc"]["updated_at"] == updated_at
+
+
+def test_prune_keeps_a_checkout_a_pool_still_references(env: Env) -> None:
+    env.install("v0.7.0")
+    env.run("worker", "setup", "-y")
+    root = nc_root(env)
+    for d in ("v0.4.0", "v0.5.0/build", "v0.6.0/src"):
+        (root / d).mkdir(parents=True)
+    seed_pool(env, "direct", f"{root}/v0.4.0", "v0.4.0")
+    seed_pool(env, "custom", f"{root}/v0.5.0/build", "v0.5.0")
+    env.run("update", "-y")
+    assert sorted(p.name for p in root.iterdir()) == ["i", "v0.4.0", "v0.5.0", "v0.8.0"]
+
+
+def test_prune_removes_nothing_when_the_pools_cannot_be_listed(env: Env) -> None:
+    env.install("v0.7.0")
+    env.run("worker", "setup", "-y")
+    root = nc_root(env)
+    env.state["pools_fail"] = True
+    r = env.run("update", "-y")
+    assert "keeping them all" in r.stderr
+    assert (root / "v0.7.0" / "src").is_dir() and (root / "v0.8.0" / "src").is_dir()
+
+
 def test_failed_update_with_workers_keeps_the_old_checkout_in_use(env: Env) -> None:
     env.install("v0.7.0")
     env.run("worker", "setup", "-y")
@@ -1317,7 +1423,9 @@ def test_owned_argus_tree_is_removed_on_release(isolated_tmpdir: Path) -> None:
 
 def test_first_install_with_workers_uses_one_complete_version(env: Env) -> None:
     """install.sh and `up --workers` both follow the latest release; its three images share its version."""
-    env.run("up", "--workers")
+    r = env.run("up", "--workers")
+    assert r.stderr == ""
+    assert not env.state["volumes"]["argus-data"].get("db_created_empty")
     pulled = {c[1] for c in env.state["calls"] if c[0] == "pull"}
     assert {f"{IMAGE}:v0.8.0", f"{HOST}:v0.8.0", f"{AGENT}:v0.8.0"} <= pulled
     assert not any(p.endswith((":v0.7.0", ":latest")) for p in pulled)

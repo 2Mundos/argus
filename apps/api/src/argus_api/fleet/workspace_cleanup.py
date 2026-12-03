@@ -42,6 +42,7 @@ from argus_api.events import record
 from argus_api.fleet import runtimes, service
 from argus_api.fleet import workspace_archive as wa
 from argus_api.fleet.targets import Target, TargetError, TargetRegistry
+from argus_api.ops import LoopStats
 
 log = logging.getLogger(__name__)
 
@@ -547,17 +548,26 @@ class WorkspaceCleaner:
         self._claim()
         return await self._run(trigger, actor, dry_run)
 
-    async def loop(self) -> None:
+    def _record(self, stats: LoopStats | None, started: float, ok: bool) -> None:
+        if stats:
+            stats.record(time.monotonic() - started, ok=ok)
+
+    async def loop(self, stats: LoopStats | None = None) -> None:
         await asyncio.sleep(
             min(FIRST_LOOP_DELAY_S, self.settings.workspace_cleanup_interval_s)
         )
         while True:
+            started = time.monotonic()
             try:
-                await self.run("loop", ACTOR, self.settings.workspace_cleanup_dry_run)
+                result = await self.run(
+                    "loop", ACTOR, self.settings.workspace_cleanup_dry_run
+                )
+                self._record(stats, started, result.status == "finished")
             except CleanupRunningError:
                 pass
             except Exception:
                 log.exception("workspace cleanup run failed")
+                self._record(stats, started, False)
             await asyncio.sleep(self.settings.workspace_cleanup_interval_s)
 
     def notify_terminated(self, instance_id: str) -> None:
@@ -568,21 +578,25 @@ class WorkspaceCleaner:
             log.debug("workspace cleanup requested for %s", instance_id)
             self._terminated.set()
 
-    async def follow_terminations(self) -> None:
+    async def follow_terminations(self, stats: LoopStats | None = None) -> None:
         """One `terminated` run per batch of notifications. A notification
-        during any run, or a run already in progress, gets one follow-up."""
+        during any run, or a run already in progress, gets one follow-up.
+        `stats` counts batches only; an idle wait is not a pass."""
         while True:
             await self._terminated.wait()
             await self._idle.wait()
             self._terminated.clear()
+            started = time.monotonic()
             try:
-                await self.run(
+                result = await self.run(
                     "terminated", ACTOR, self.settings.workspace_cleanup_dry_run
                 )
+                self._record(stats, started, result.status == "finished")
             except CleanupRunningError:
                 self._terminated.set()  # claimed meanwhile: run after it
             except Exception:
                 log.exception("workspace cleanup run failed")
+                self._record(stats, started, False)
 
     def _claim(self) -> None:
         if self.busy:

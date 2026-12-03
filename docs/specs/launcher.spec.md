@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-03
-updated: 2026-11-24
+updated: 2026-12-03
 ---
 
 # Launcher
@@ -147,6 +147,9 @@ preset admin token applies. The file is never waited for.
 
 Argus is down from step 5 until the new version is ready; that window is the
 cost of a lossless rollback.
+
+With workers, an update repoints the pools it keeps (`nanoclaw.install_dir`,
+`nanoclaw.agent_image`, `image`; never `env`) and never prunes a checkout a pool references.
 
 ## 3.5 Backups live in the volume
 

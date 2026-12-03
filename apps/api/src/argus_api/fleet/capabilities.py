@@ -111,6 +111,21 @@ def path_check(
     )
 
 
+def install_dir_check(install_dir: str, shares_filesystem: bool) -> Check:
+    """The NanoClaw checkout a pool runs from: present and built (`dist`).
+    A missing one is a named problem here, not an exit 78 after the start."""
+    check = path_check(
+        "nanoclaw_install_dir", install_dir, shares_filesystem, is_dir=True
+    )
+    if check.ok and not (Path(install_dir) / "dist").is_dir():
+        return Check(
+            name=check.name,
+            ok=False,
+            detail=f"{install_dir} has no dist (the checkout is not built or was pruned)",
+        )
+    return check
+
+
 def session_quota_check(pool: Pool) -> Check | None:
     """Evidence that a NanoClaw pool with cpus/memory will give sessions a quota.
 
@@ -439,7 +454,7 @@ async def judge_pool(
             nc = pool.nanoclaw
             fs = info.shares_filesystem
             checks += [
-                path_check("nanoclaw_install_dir", nc.install_dir, fs, is_dir=True),
+                install_dir_check(nc.install_dir, fs),
                 path_check(
                     "nanoclaw_instances_root", nc.instances_root, fs, is_dir=True
                 ),
