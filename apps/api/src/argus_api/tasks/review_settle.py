@@ -19,6 +19,7 @@ from argus_core.tasks import Review
 
 from argus_api.db import Database
 from argus_api.decisions import store as decisions
+from argus_api.ops import LoopStats
 from argus_api.tasks import delivery, merge_resume, pr_open, review_policy, steward
 from argus_api.tasks import independent_review as indep
 from argus_api.tasks import service as tasks
@@ -183,12 +184,22 @@ async def sweep(
     return settled
 
 
-async def run(db: Database, checker: delivery.PrChecker, interval_s: float) -> None:
+async def run(
+    db: Database,
+    checker: delivery.PrChecker,
+    interval_s: float,
+    stats: LoopStats | None = None,
+) -> None:
     next_at: dict[str, float] = {}
     while True:
         await asyncio.sleep(interval_s)
+        started = time.monotonic()
         try:
             for task_id in await sweep(db, checker, next_at):
                 log.info("review-settle: accepted task %s", task_id)
+            if stats:
+                stats.record(time.monotonic() - started)
         except Exception:
             log.exception("review-settle pass failed; trying again next interval")
+            if stats:
+                stats.record(time.monotonic() - started, ok=False)

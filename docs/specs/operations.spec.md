@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-11-06
+updated: 2026-12-03
 ---
 
 # Operations Spec
@@ -110,8 +110,16 @@ its last pass finished, how long it took, and how many passes failed. These feed
 restart they start empty and readiness waits (up to the stale window) for the
 first pass.
 
-The disk-guard loop keeps the same record but outside the readiness set; its
-authenticated reading is in 3.5 (Visibility).
+Only these two are in the readiness `loops` map. Every other background loop the
+lifespan starts (`quota`, `routines`, `runtime`, `merge_supersede`,
+`delivery_dispatch`, `review_settle`, `workspace_cleanup`,
+`workspace_cleanup_terminations`, `onecli_cleanup`, `disk_guard`) records the same
+`LoopStats` on each pass, success or failure, in a separate `supervised` map. That map
+appears on authenticated `GET /api/system` (`supervised`) and `GET /api/metrics`
+(the `loop` label), never on `/readyz`. A loop whose setting is off is not started
+and is absent. `quota` and `workspace_cleanup_terminations` are event-driven: they
+pass only when there is work, so their status stays `ok` while idle. The disk-guard
+loop's own reading is in 3.5 (Visibility).
 
 ## 3.4 System widgets
 

@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,7 @@ from argus_core.tasks import TaskState
 
 from argus_api.db import Database, Tx, ts
 from argus_api.events import record
+from argus_api.ops import LoopStats
 from argus_api.settings import service as settings_svc
 from argus_api.tasks import continuation as cont
 from argus_api.tasks.finalization import WORKER_ENDS
@@ -522,11 +524,18 @@ async def record_failed_try(db: Database, task_id: str, reason: str) -> None:
             )
 
 
-async def run(db: Database, checker: Any, interval_s: float) -> None:
+async def run(
+    db: Database, checker: Any, interval_s: float, stats: LoopStats | None = None
+) -> None:
     """Background loop: reconcile pending dispatches (crash-safe, restart-safe)."""
     while True:
         await asyncio.sleep(interval_s)
+        started = time.monotonic()
         try:
             await sweep(db, checker)
+            if stats:
+                stats.record(time.monotonic() - started)
         except Exception:
             log.exception("delivery handoff pass failed; trying again next interval")
+            if stats:
+                stats.record(time.monotonic() - started, ok=False)

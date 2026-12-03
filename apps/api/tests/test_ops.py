@@ -1,6 +1,8 @@
 import asyncio
-from collections.abc import Generator
+import importlib
+from collections.abc import Callable, Coroutine, Generator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from api_support import FakeClock
@@ -424,3 +426,150 @@ def test_readyz_does_not_block_on_a_held_writer(client: TestClient) -> None:
             assert client.get("/readyz").status_code == 200
     finally:
         portal.call(finish, holder)
+
+
+# -- supervised loops (operations 3.5): visible on /system and /metrics, never /readyz --
+
+ALWAYS_ON = {"quota", "routines", "runtime", "merge_supersede", "delivery_dispatch"}
+ALWAYS_ON |= {"review_settle"}
+
+
+def _supervised(client: TestClient) -> dict[str, dict]:
+    res = client.get("/api/system", headers=ADMIN)
+    assert res.status_code == 200
+    return res.json()["supervised"]
+
+
+def test_default_start_supervises_loops_without_touching_readiness(
+    client: TestClient,
+) -> None:
+    supervised = _supervised(client)
+    assert set(supervised) == ALWAYS_ON  # optional loops are off by default
+    ready = client.get("/readyz")
+    assert ready.status_code == 200
+    assert set(ready.json()["checks"]) == {
+        "database",
+        "reaper",
+        "reconciler",
+        "disk",
+        "secrets",
+    }
+    assert set(client.app.state.loops) == {"reaper", "reconciler"}
+    families = {
+        f.name: f
+        for f in text_string_to_metric_families(
+            client.get("/api/metrics", headers=ADMIN).text
+        )
+    }
+    seen = {s.labels["loop"] for s in families["argus_loop_errors"].samples}
+    assert ALWAYS_ON | {"reaper", "reconciler"} <= seen
+
+
+def test_optional_loops_appear_only_when_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("ARGUS_PROJECT_RUNTIME", "off")
+    monkeypatch.setenv("ARGUS_MERGE_SUPERSEDE_INTERVAL_S", "0")
+    with TestClient(app) as c:
+        assert set(_supervised(c)) == {"quota", "routines"}
+        assert c.get("/readyz").status_code == 200
+    monkeypatch.setenv("ARGUS_WORKSPACE_CLEANUP_ENABLED", "true")
+    monkeypatch.setenv("ARGUS_ONECLI_CLEANUP_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("ARGUS_DISK_GUARD_ENABLED", "true")
+    with TestClient(app) as c:
+        started = set(_supervised(c))
+        assert {
+            "workspace_cleanup",
+            "workspace_cleanup_terminations",
+            "onecli_cleanup",
+            "disk_guard",
+        } <= started
+        body = c.get("/readyz")
+        assert body.status_code == 200
+        assert not started & set(body.json()["checks"])
+        # An event-driven loop that never ran is not a stall.
+        assert _supervised(c)["workspace_cleanup_terminations"]["status"] == "ok"
+
+
+def test_event_driven_loop_never_goes_stale() -> None:
+    s = ops.LoopStats("x", 10, event_driven=True)
+    s.started_at -= 10_000
+    assert s.status() == "ok"
+    s.record(0.1)
+    s.last_success_mono = (s.last_success_mono or 0) - 10_000
+    assert s.status() == "ok"
+
+
+async def _run_for_passes(
+    monkeypatch: pytest.MonkeyPatch,
+    target: object,
+    name: str,
+    coro_factory: Callable[[], Coroutine[Any, Any, None]],
+    *,
+    fail: bool,
+) -> None:
+    """Run the loop until `target.name` has been called three times, so two passes
+    have been recorded; a failing pass must not end the loop."""
+    calls = 0
+    third = asyncio.Event()
+
+    async def fake(*_a: object, **_k: object) -> list[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            third.set()
+        if fail:
+            raise RuntimeError("pass failed")
+        return []
+
+    monkeypatch.setattr(target, name, fake)
+    task = asyncio.create_task(coro_factory())
+    await third.wait()
+    assert not task.done()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_routine_loop_records_success_then_failure(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from argus_api.routines import runs
+
+    for fail in (False, True):
+        stats = ops.LoopStats("routines", 0)
+        await _run_for_passes(
+            monkeypatch,
+            runs,
+            "tick",
+            lambda stats=stats: runs.run(db, tmp_path / "policy.json", 0, stats),
+            fail=fail,
+        )
+        assert stats.passes_total >= 2
+        assert stats.errors_total == (stats.passes_total if fail else 0)
+        assert (stats.last_success_unix is None) == fail
+
+
+@pytest.mark.parametrize(
+    "module", ["merge_supersede", "delivery_dispatch", "review_settle"]
+)
+async def test_sweep_loops_record_success_then_failure(
+    db: Database, monkeypatch: pytest.MonkeyPatch, module: str
+) -> None:
+    mod = importlib.import_module(
+        f"argus_api.{'decisions' if module == 'merge_supersede' else 'tasks'}.{module}"
+    )
+    for fail in (False, True):
+        stats = ops.LoopStats(module, 0)
+        await _run_for_passes(
+            monkeypatch,
+            mod,
+            "sweep",
+            lambda stats=stats: mod.run(db, object(), 0, stats),
+            fail=fail,
+        )
+        assert stats.passes_total >= 2
+        assert stats.errors_total == (stats.passes_total if fail else 0)
+        assert (stats.last_success_unix is None) == fail

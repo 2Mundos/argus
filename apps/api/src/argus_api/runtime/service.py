@@ -11,6 +11,7 @@ import contextlib
 import json
 import logging
 import re
+import time
 from datetime import timedelta
 
 import aiosqlite
@@ -44,6 +45,7 @@ from argus_api.config import Settings
 from argus_api.db import Database, Tx, ts
 from argus_api.errors import ConflictError, NotFoundError, ValidationFailedError
 from argus_api.events import record
+from argus_api.ops import LoopStats
 from argus_api.runtime.docker import KEY_LABEL, Docker, DockerError
 from argus_api.runtime.gate import spec_of
 from argus_api.tasks import service as tasks
@@ -427,7 +429,9 @@ class RuntimeManager:
 
     # the builder -------------------------------------------------------------------
 
-    async def run(self, interval_s: float = 2.0) -> None:
+    async def run(
+        self, interval_s: float = 2.0, stats: LoopStats | None = None
+    ) -> None:
         try:
             removed = await self.docker.remove_owned_containers()
             if removed:
@@ -436,13 +440,18 @@ class RuntimeManager:
             # Expected when Docker is not mounted (it is optional): one line, no trace.
             log.warning("could not clean orphaned runtime probe containers: %s", e)
         while True:
+            started = time.monotonic()
             try:
                 async with self.db.write() as tx:
                     await reap_interrupted(tx)
                 while await self.work_once():
                     pass
+                if stats:
+                    stats.record(time.monotonic() - started)
             except Exception:
                 log.exception("runtime builder pass failed; continuing")
+                if stats:
+                    stats.record(time.monotonic() - started, ok=False)
             self._wake.clear()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), interval_s)
