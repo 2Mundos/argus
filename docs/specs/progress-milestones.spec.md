@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-11-29
+updated: 2026-12-03
 ---
 
 # Progress milestones
@@ -139,7 +139,6 @@ Any other kind, or `data` that does not match its kind, is `422 validation_faile
   owner and repository compare case-insensitively here and in the emitter's
   `ARGUS_REPOSITORY_URL` filter: the claim's URL is Argus's lowercase one, while the
   forge prints the owner's own casing (`2Mundos`).
-  This covers the [single-layer experiment](single-layer-experiment.spec.md) 3.3.
 
 ## 3.4 Dashboard
 
