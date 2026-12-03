@@ -162,6 +162,11 @@ jobs:
           docker exec argus-ci sh -n /app/bin/argus
           docker exec argus-ci sh -c 'ls /app/releases/*.ref.md >/dev/null'
           docker exec argus-ci age-keygen >/dev/null 2>&1
+          # CliDocker shells out to docker + buildx as nobody; a regression here
+          # surfaces as "docker is not available" / "mkdir /nonexistent".
+          docker exec argus-ci docker --version
+          docker exec argus-ci docker buildx version
+          docker exec argus-ci sh -c 'test -w "$HOME" && test -w "$DOCKER_CONFIG"'
           echo "image smoke ok"
 
   # Companion images the control plane expects on a Docker host: NanoClaw host

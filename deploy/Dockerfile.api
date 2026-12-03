@@ -39,7 +39,27 @@ FROM scratch AS age-arm64
 ADD --checksum=sha256:6b8dc4333c53a5a57c9e5834e3a48f92605d7154014cd07269ff3327db5d37f4 \
     https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-linux-arm64.tar.gz /age.tar.gz
 
+# Docker CLI + buildx: CliDocker (runtime/docker.py) shells out to `docker` for
+# derived project runtime builds, so the image must carry both.
+FROM scratch AS docker-amd64
+ADD --checksum=sha256:ea90cfd12e1eeb12aa1c971741adb8bd4ed88e2a574eaac13f5029a1dbc6300d \
+    https://download.docker.com/linux/static/stable/x86_64/docker-28.5.2.tgz /docker.tgz
+
+FROM scratch AS docker-arm64
+ADD --checksum=sha256:9e4f82996ab790724094475ebed33a736434bfe5d45231b676fef22ffb80044d \
+    https://download.docker.com/linux/static/stable/aarch64/docker-28.5.2.tgz /docker.tgz
+
+FROM scratch AS buildx-amd64
+ADD --checksum=sha256:903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4 \
+    https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64 /buildx
+
+FROM scratch AS buildx-arm64
+ADD --checksum=sha256:05c88e0f9152825e609a1cdb391faf14d5f94d23d071eaecb87bae69d98da8b8 \
+    https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-arm64 /buildx
+
 ARG TARGETARCH
+FROM docker-${TARGETARCH} AS docker
+FROM buildx-${TARGETARCH} AS buildx
 FROM sops-${TARGETARCH} AS sops
 FROM age-${TARGETARCH} AS age
 
@@ -50,6 +70,8 @@ COPY --from=litestream/litestream:0.5.17 /usr/local/bin/litestream /usr/local/bi
 # binary matching the build platform comes from the stage selected below.
 COPY --from=sops --chmod=755 /sops /usr/local/bin/sops
 COPY --from=age /age.tar.gz /tmp/age.tar.gz
+COPY --from=docker /docker.tgz /tmp/docker.tgz
+COPY --from=buildx --chmod=755 /buildx /usr/local/lib/docker/cli-plugins/docker-buildx
 COPY deploy/litestream.yml /etc/litestream.yml
 COPY deploy/entrypoint.sh /usr/local/bin/argus-entrypoint
 COPY --from=build /app /app
@@ -66,11 +88,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends openssh-client 
     && rm -rf /var/lib/apt/lists/* \
     && tar -xzf /tmp/age.tar.gz -C /usr/local/bin --strip-components=1 age/age-keygen \
     && rm /tmp/age.tar.gz \
-    && mkdir /data && chown nobody:nogroup /data
+    && tar -xzf /tmp/docker.tgz -C /usr/local/bin --strip-components=1 docker/docker \
+    && rm /tmp/docker.tgz \
+    && mkdir /data /var/lib/argus /var/lib/argus/.docker \
+    && chown nobody:nogroup /data /var/lib/argus /var/lib/argus/.docker
 # Set by the release workflow (docs/specs/releases.spec.md); last, so it never
 # invalidates the layers above.
 ARG ARGUS_VERSION=0.0.0+dev
-ENV PATH="/app/.venv/bin:$PATH" ARGUS_DATA_DIR=/data ARGUS_DASHBOARD_DIR=/app/dashboard \
+# The API runs as nobody (HOME=/nonexistent): the docker CLI needs a writable HOME
+# and config dir, or builds fail with `mkdir /nonexistent: permission denied`.
+ENV PATH="/app/.venv/bin:$PATH" HOME=/var/lib/argus DOCKER_CONFIG=/var/lib/argus/.docker \
+    ARGUS_DATA_DIR=/data ARGUS_DASHBOARD_DIR=/app/dashboard \
     ARGUS_VERSION=$ARGUS_VERSION
 VOLUME /data
 USER nobody
