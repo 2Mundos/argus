@@ -227,6 +227,9 @@ class NanoclawOptions(BaseModel):
     # Node-local task workspace preservation store (task-workspace-recovery.spec.md):
     # shared across instances; ARGUS_WORKSPACE_RECOVERY_DIR. Absent: disabled.
     workspace_recovery_dir: str | None = Field(default=None, pattern=r"^/")
+    # The instance stays alive across tasks and claims the next one on the same agent;
+    # off: one task per container (the agent leaves after a clean attempt).
+    keep_alive: bool = True
     # Explicit project -> HTTPS repository allowlist; values are not secrets.
     repositories: dict[str, str] = {}
     user: str | None = None  # "uid:gid" to run the host container as

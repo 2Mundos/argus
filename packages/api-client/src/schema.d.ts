@@ -10084,6 +10084,11 @@ export interface components {
             /** Instances Root */
             instances_root: string;
             /**
+             * Keep Alive
+             * @default true
+             */
+            keep_alive?: boolean;
+            /**
              * Onecli Url
              * @default http://host.docker.internal:10254
              */
@@ -10126,6 +10131,11 @@ export interface components {
             install_dir: string;
             /** Instances Root */
             instances_root: string;
+            /**
+             * Keep Alive
+             * @default true
+             */
+            keep_alive: boolean;
             /**
              * Onecli Url
              * @default http://host.docker.internal:10254

@@ -31,6 +31,9 @@
  *   ARGUS_EXIT_ON_DRAIN       "false" to keep the host running once Argus has
  *                             drained this agent (default: exit, so the
  *                             instance ends; only when ARGUS_INSTANCE_ID is set)
+ *   ARGUS_KEEP_ALIVE          "false" for one task per container: leave after a clean
+ *                             attempt (pool `nanoclaw.keep_alive` off). Otherwise the
+ *                             instance stays alive and claims the next task.
  *   ARGUS_AGENT_ROLE          "orchestrator" forces the chat loop (also taken
  *                             from POST /agents/register). Workers claim tasks;
  *                             the internal orchestrator long-polls /agents/me/chat.
@@ -602,7 +605,10 @@ export interface ArgusConfig {
   closeSession?: (thread: string | null) => Promise<void>;
   /** Called once, after Argus drained this agent, its work is done, and it left. */
   onDrained?: () => void;
-  /** This host runs exactly one agent for one task (an Argus instance): leave after a clean attempt. */
+  /**
+   * One-task mode (pool `nanoclaw.keep_alive` off): leave after a clean attempt. Unset, the
+   * instance stays registered and claims the next task on the same agent identity.
+   */
   oneTask?: boolean;
   /** Reported on heartbeat as `runtime.worker_version`, e.g. "nanoclaw/1.2.3". */
   workerVersion?: string;
@@ -5556,6 +5562,11 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
             await inputsAfterAttempt(task);
             await checkpointAfterAttempt(task);
           }
+          if (!cfg.oneTask) {
+            // Keep-alive: the attempt's session is closed; the next task gets a new one, and
+            // the heartbeat never treats the idle agent as still carrying a task.
+            sessionCarriesTask = false;
+          }
           if (cfg.oneTask && !attemptCrashed && !recycleOnLease) {
             // The only task of this instance ended cleanly: leave instead of going silent.
             draining = true;
@@ -6990,7 +7001,7 @@ export function fromEnv(): ChannelAdapter | null {
     },
     // Under an Argus instance, a drained agent means this host should go: ask
     // NanoClaw to shut down through its own SIGTERM handling.
-    oneTask: Boolean(process.env.ARGUS_INSTANCE_ID),
+    oneTask: Boolean(process.env.ARGUS_INSTANCE_ID) && process.env.ARGUS_KEEP_ALIVE === "false",
     onDrained:
       process.env.ARGUS_INSTANCE_ID && process.env.ARGUS_EXIT_ON_DRAIN !== "false"
         ? () => void process.kill(process.pid, "SIGTERM")

@@ -16682,6 +16682,11 @@
             "title": "Instances Root",
             "type": "string"
           },
+          "keep_alive": {
+            "default": true,
+            "title": "Keep Alive",
+            "type": "boolean"
+          },
           "onecli_url": {
             "default": "http://host.docker.internal:10254",
             "title": "Onecli Url",
@@ -16790,6 +16795,11 @@
             "title": "Instances Root",
             "type": "string"
           },
+          "keep_alive": {
+            "default": true,
+            "title": "Keep Alive",
+            "type": "boolean"
+          },
           "onecli_url": {
             "default": "http://host.docker.internal:10254",
             "title": "Onecli Url",
@@ -16836,6 +16846,7 @@
           "agent_image_archive",
           "checkpoint_dir",
           "workspace_recovery_dir",
+          "keep_alive",
           "repositories",
           "user",
           "group_add"

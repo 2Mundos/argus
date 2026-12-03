@@ -1078,6 +1078,35 @@ describe("Argus channel", () => {
     expect(onDrained).toHaveBeenCalledTimes(1);
   });
 
+  it("a keep-alive instance claims the next task on the same agent in a new session", async () => {
+    const fake = fakeArgus({ tasks: [task(), task({ id: "t2", title: "Second" })] });
+    const onDrained = vi.fn();
+    const closed: (string | null)[] = [];
+    const h = harness(fake, {
+      onDrained,
+      closeSession: async (t) => void closed.push(t),
+    });
+    live.push(h.adapter);
+    await h.adapter.setup(h.setup);
+    await until(() => h.inbound.length === 1);
+    const first = h.thread();
+    await h.adapter.deliver("local", first, { kind: "chat", content: "COMPLETE: done" });
+    await until(() => h.inbound.length === 2);
+    const second = h.thread();
+    expect(second).not.toBe(first);
+    expect(closed).toContain(first);
+    await h.adapter.deliver("local", second, { kind: "chat", content: "COMPLETE: done" });
+    await until(() => fake.calls.some((c) => c.path === "/tasks/t2/complete"));
+    expect(fake.calls.filter((c) => c.path === "/agents/register")).toHaveLength(1);
+    expect(fake.calls.some((c) => c.path === "/agents/me/leave")).toBe(false);
+    expect(onDrained).not.toHaveBeenCalled();
+    expect(h.adapter.isConnected()).toBe(true);
+    // Idle: it keeps heartbeating.
+    const beats = () => fake.calls.filter((c) => c.path === "/agents/me/heartbeat").length;
+    const before = beats();
+    await until(() => beats() > before + 1, 3000);
+  });
+
   it("a released claim stops the run: nothing is reported and it claims again", async () => {
     const fake = fakeArgus({
       tasks: [task()],

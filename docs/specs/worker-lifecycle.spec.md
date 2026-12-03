@@ -361,10 +361,17 @@ Large outputs are never stored in `result`; it holds artifact references (3.12).
   agent that leaves holding a task, and an instance of a pool that is not
   draining ending for any other reason (crash, vanished container, a lost
   sibling, no registration).
-- A one-task instance agent (the NanoClaw runtime runs one agent per instance)
-  whose attempt ends cleanly leaves with `POST /agents/me/leave` (`gone`, reason
-  `left`), so it is never reported `lost`; a crashed session stays silent and
-  still expires as `lost`.
+- A NanoClaw instance (one agent per instance) is kept alive by default
+  (pool `nanoclaw.keep_alive`, env `ARGUS_KEEP_ALIVE`): after an attempt it
+  closes that attempt's session, resets its per-attempt state, keeps
+  heartbeating while idle and claims the next ready task on the same instance
+  and agent id. Every attempt still gets its own session and workspace. A
+  crashed session ends only that attempt; a dead host still expires as `lost`.
+  Operator recycle and scale-down still drain: the agent leaves
+  (`POST /agents/me/leave`, reason `left`) and the host exits. With
+  `keep_alive: false` (one task per container) the agent instead leaves after a
+  clean attempt, so it is never reported `lost`; a crashed session stays silent
+  and still expires as `lost`.
 - Defaults: heartbeat every 30 s, `lost` after 90 s of silence, reaper pass
   every 10 s.
 
