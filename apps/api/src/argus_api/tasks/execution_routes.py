@@ -736,6 +736,7 @@ async def report(
         return ExecutionReportResult()
     if body.reason is None:
         raise ValidationFailedError("advance requires a classified reason")
+    why = f"{body.reason}: {body.detail}" if body.detail else body.reason
     failed = selection.harness if body.failed_role == "harness" else selection.executor
     if failed is None:
         raise ValidationFailedError("single layer has no executor failure")
@@ -748,7 +749,6 @@ async def report(
                 "advance requires complete runtime stop acknowledgement",
                 code="stop_required",
             )
-        why = f"{body.reason}: {body.detail}" if body.detail else body.reason
         for resolved in {
             s.lease_id: s
             for s in (selection.harness, selection.executor)

@@ -31926,6 +31926,18 @@
             "title": "Attempt",
             "type": "integer"
           },
+          "detail": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
           "failed_role": {
             "default": "harness",
             "enum": [

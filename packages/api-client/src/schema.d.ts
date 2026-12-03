@@ -15231,6 +15231,8 @@ export interface components {
             action: "applied" | "advance";
             /** Attempt */
             attempt: number;
+            /** Detail */
+            detail?: string | null;
             /**
              * Failed Role
              * @default harness
