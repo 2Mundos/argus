@@ -18,7 +18,9 @@ POOL = {"image": "worker:1", "max_replicas": 2, "capabilities": ["python"]}
 FIRST = {"expected_desired_replicas": 0}  # launch precondition for a fresh pool
 
 
-async def _builder_idle(self: RuntimeManager, interval_s: float = 2.0) -> None:
+async def _builder_idle(
+    self: RuntimeManager, interval_s: float = 2.0, stats: object = None
+) -> None:
     """Stands in for `RuntimeManager.run`: no builder pass runs during the test."""
 
 

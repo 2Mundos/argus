@@ -40,9 +40,14 @@ class LoopStats:
     last_duration_s: float | None = None
     errors_total: int = 0
     passes_total: int = 0
+    # Passes happen only when there is work (probe queue, terminations): idle is
+    # not a stall, so `status()` fails these only after a failed latest pass.
+    event_driven: bool = False
+    last_ok: bool | None = None
 
     def record(self, duration_s: float, ok: bool = True) -> None:
         self.passes_total += 1
+        self.last_ok = ok
         if ok:
             self.last_success_unix = time.time()
             self.last_success_mono = time.monotonic()
@@ -55,6 +60,9 @@ class LoopStats:
         return max(3 * self.interval_s, MIN_STALE_WINDOW_S)
 
     def status(self) -> CheckStatus:
+        if self.event_driven:
+            # Idle is fine; the latest pass failing is not, until one succeeds.
+            return "failing" if self.last_ok is False else "ok"
         # Before the first pass, allow one stale window from loop start.
         reference = (
             self.last_success_mono

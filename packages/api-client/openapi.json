@@ -25225,6 +25225,13 @@
           "readiness": {
             "$ref": "#/components/schemas/ReadinessOut"
           },
+          "supervised": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/LoopOut"
+            },
+            "title": "Supervised",
+            "type": "object"
+          },
           "tasks": {
             "additionalProperties": {
               "type": "integer"
@@ -25256,7 +25263,8 @@
           "disk_free_bytes",
           "disk_guard",
           "disk_guard_loop",
-          "loops"
+          "loops",
+          "supervised"
         ],
         "title": "SystemSummary",
         "type": "object"

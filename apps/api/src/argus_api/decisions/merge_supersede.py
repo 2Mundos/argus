@@ -42,6 +42,7 @@ from argus_api.decisions import service as decisions
 from argus_api.decisions import store
 from argus_api.errors import ConflictError
 from argus_api.events import record
+from argus_api.ops import LoopStats
 from argus_api.tasks import continuation as cont
 from argus_api.tasks import delivery
 from argus_api.tasks import service as tasks
@@ -404,13 +405,23 @@ async def sweep(
     return outcomes
 
 
-async def run(db: Database, checker: delivery.PrChecker, interval_s: float) -> None:
+async def run(
+    db: Database,
+    checker: delivery.PrChecker,
+    interval_s: float,
+    stats: LoopStats | None = None,
+) -> None:
     backoff = Backoff()
     while True:
         await asyncio.sleep(interval_s)
+        started = time.monotonic()
         try:
             for outcome in await sweep(db, checker, backoff):
                 if outcome.resumed:
                     log.info("merge-supersede: resumed task %s", outcome.task_id)
+            if stats:
+                stats.record(time.monotonic() - started)
         except Exception:
             log.exception("merge-supersede pass failed; trying again next interval")
+            if stats:
+                stats.record(time.monotonic() - started, ok=False)
