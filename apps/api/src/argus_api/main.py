@@ -44,7 +44,7 @@ from argus_api.engines.local import LocalModel
 from argus_api.engines.routes import router as engines_router
 from argus_api.errors import DomainError
 from argus_api.eventlog.routes import router as events_router
-from argus_api.fleet import reconciler
+from argus_api.fleet import preservation_retention, reconciler
 from argus_api.fleet.onecli_cleanup import OneCliCleaner
 from argus_api.fleet.reconciler import FleetSettings
 from argus_api.fleet.routes import router as fleet_router
@@ -216,6 +216,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 settings.workspace_cleanup_interval_s,
                 event_driven=True,
             )
+        supervised["workspace_retention"] = LoopStats(
+            "workspace_retention", preservation_retention.INTERVAL_S
+        )
         if settings.onecli_cleanup_url:
             supervised["onecli_cleanup"] = LoopStats(
                 "onecli_cleanup", settings.onecli_cleanup_interval_s
@@ -355,6 +358,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 ]
                 if settings.workspace_cleanup_enabled
                 else []
+            ),
+            asyncio.create_task(
+                preservation_retention.run(db, supervised["workspace_retention"])
             ),
             *(
                 [asyncio.create_task(app.state.disk_guard.run())]

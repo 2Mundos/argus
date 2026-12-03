@@ -431,7 +431,7 @@ def test_readyz_does_not_block_on_a_held_writer(client: TestClient) -> None:
 # -- supervised loops (operations 3.5): visible on /system and /metrics, never /readyz --
 
 ALWAYS_ON = {"quota", "routines", "runtime", "merge_supersede", "delivery_dispatch"}
-ALWAYS_ON |= {"review_settle"}
+ALWAYS_ON |= {"review_settle", "workspace_retention"}
 
 
 def _supervised(client: TestClient) -> dict[str, dict]:
@@ -476,7 +476,7 @@ def test_optional_loops_appear_only_when_started(
     monkeypatch.setenv("ARGUS_PROJECT_RUNTIME", "off")
     monkeypatch.setenv("ARGUS_MERGE_SUPERSEDE_INTERVAL_S", "0")
     with TestClient(app) as c:
-        assert set(_supervised(c)) == {"quota", "routines"}
+        assert set(_supervised(c)) == {"quota", "routines", "workspace_retention"}
         assert c.get("/readyz").status_code == 200
     monkeypatch.setenv("ARGUS_WORKSPACE_CLEANUP_ENABLED", "true")
     monkeypatch.setenv("ARGUS_ONECLI_CLEANUP_URL", "http://127.0.0.1:9")

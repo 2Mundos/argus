@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import uuid
 from dataclasses import asdict, dataclass
@@ -23,7 +24,9 @@ from argus_api.fleet.workspace_archive import ArchiveError, Git, Scan, scan
 from argus_api.fleet.workspace_restore import restore as restore_archive
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+PRESERVATION_ID = re.compile(r"^[0-9]{14}-[0-9a-f]{12}$")
 PRESERVATION_FORMAT = 1
+DEFAULT_MAX_PRESERVATIONS = 3
 DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 TASK_WORKSPACES = "task-workspaces"
 MANIFEST_DIGEST = "manifest.sha256"
@@ -213,6 +216,58 @@ def list_preservations(recovery_root: Path, task_id: str) -> list[dict[str, Any]
     return out
 
 
+def _task_store(recovery_root: Path, task_id: str) -> Path | None:
+    """`<recovery_root>/<task id>` when it is a real directory under an absolute
+    root; None otherwise (relative root, bad id, symlink or missing: nothing to do)."""
+    if not os.path.isabs(recovery_root) or not UUID.match(task_id):
+        return None
+    base = Path(os.path.abspath(recovery_root)) / task_id
+    if base.is_symlink() or not base.is_dir():
+        return None
+    return base
+
+
+def _remove(base: Path, name: str) -> bool:
+    child = base / name
+    if child.is_symlink() or not child.is_dir():
+        return False
+    shutil.rmtree(child, ignore_errors=True)
+    return not child.exists()
+
+
+def prune_preservations(
+    recovery_root: Path, task_id: str, keep: int = DEFAULT_MAX_PRESERVATIONS
+) -> list[str]:
+    """Keep the `keep` newest verified preservations of a task; delete older verified
+    ones and return their ids. Unverified directories are neither counted nor removed."""
+    base = _task_store(recovery_root, task_id)
+    if base is None:
+        return []
+    verified = [
+        r["preservation_id"] for r in list_preservations(recovery_root, task_id)
+    ]
+    return [
+        name
+        for name in verified[max(keep, 1) :]
+        if PRESERVATION_ID.match(name) and _remove(base, name)
+    ]
+
+
+def delete_task_preservations(recovery_root: Path, task_id: str) -> list[str]:
+    """Delete the whole `<recovery_root>/<task id>` tree (verified or not) and return
+    the ids of the preservation directories that were in it."""
+    base = _task_store(recovery_root, task_id)
+    if base is None:
+        return []
+    ids = sorted(
+        c.name
+        for c in base.iterdir()
+        if c.is_dir() and not c.is_symlink() and PRESERVATION_ID.match(c.name)
+    )
+    shutil.rmtree(base, ignore_errors=True)
+    return ids
+
+
 def read_manifest(archive_dir: Path) -> dict[str, Any]:
     return verify_preservation(archive_dir)
 
@@ -287,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
             path = preserve_task_workspace(
                 Path(rest[0]), rest[1], Path(rest[2]), prov, git
             )
+            prune_preservations(Path(rest[2]), rest[1])
             print(path)
             return 0
         if cmd == "restore" and len(rest) == 2:

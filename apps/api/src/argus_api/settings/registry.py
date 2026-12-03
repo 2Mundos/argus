@@ -357,6 +357,20 @@ REGISTRY: dict[str, SettingDefinition] = {
         scopes=["global"],
         description="Seconds a task may keep the same block reason or progress before the inbox flags it stuck.",
     ),
+    "workspace_recovery.max_preservations": SettingDefinition(
+        key="workspace_recovery.max_preservations",
+        schema={"type": "integer", "minimum": 1, "maximum": 50},
+        default=3,
+        scopes=["global"],
+        description="Verified workspace preservations kept per task (newest first).",
+    ),
+    "workspace_recovery.retain_days": SettingDefinition(
+        key="workspace_recovery.retain_days",
+        schema={"type": "integer", "minimum": 1, "maximum": 365},
+        default=7,
+        scopes=["global"],
+        description="Days after a task is terminal before all its workspace preservations are deleted.",
+    ),
     "orchestrator.max_concurrent_turns": SettingDefinition(
         key="orchestrator.max_concurrent_turns",
         schema={"type": "integer", "minimum": 1, "maximum": 4},

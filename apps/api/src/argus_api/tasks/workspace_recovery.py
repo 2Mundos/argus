@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 from datetime import UTC, datetime
@@ -16,6 +17,7 @@ from pydantic import BaseModel, Field
 from argus_api import events
 from argus_api.db import Database
 from argus_api.errors import NotFoundError, ValidationFailedError
+from argus_api.fleet.preservation_retention import prune_task
 from argus_api.fleet.task_workspace_recovery import (
     Provenance,
     list_preservations,
@@ -25,6 +27,8 @@ from argus_api.fleet.task_workspace_recovery import (
 )
 from argus_api.fleet.workspace_archive import ArchiveError, Git, iter_artifacts
 from argus_api.tasks.pr_binding import task_branch
+
+log = logging.getLogger(__name__)
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 # A pool name becomes a directory component (`argus-<pool>-<prefix>`): the same
@@ -300,6 +304,11 @@ async def preserve(
             "task.workspace_preserved",
             event,
         )
+    # Retention is housekeeping: a failure never undoes or fails the preserve.
+    try:
+        await prune_task(db, task_id, recovery_root)
+    except Exception:
+        log.exception("preservation prune of task %s failed", task_id)
     return WorkspacePreserveResult(
         task_id=task_id,
         preservation_id=preservation_id,

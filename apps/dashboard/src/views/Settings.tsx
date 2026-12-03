@@ -165,6 +165,31 @@ export function Settings({
               <h3>Task defaults</h3>
               <TaskDefaultsEditor key={scope} project={project} />
             </div>
+            {project === null && (
+              <div className="card">
+                <h3>Workspace preservations</h3>
+                <p className="muted small">
+                  Global only. Verified preservations kept per task (newest first), and days after a
+                  task is terminal before all of its preservations are deleted.
+                </p>
+                <IntegerSetting
+                  label="Preservations kept per task"
+                  settingKey="workspace_recovery.max_preservations"
+                  min={1}
+                  max={50}
+                  setting={byKey.get("workspace_recovery.max_preservations")}
+                  onChanged={() => reload()}
+                />
+                <IntegerSetting
+                  label="Days kept after a task is terminal"
+                  settingKey="workspace_recovery.retain_days"
+                  min={1}
+                  max={365}
+                  setting={byKey.get("workspace_recovery.retain_days")}
+                  onChanged={() => reload()}
+                />
+              </div>
+            )}
             <div className="card">
               <ModelsSection project={project} setting={models} onChanged={() => reload()} />
             </div>
@@ -623,6 +648,76 @@ function IndependentReviewSection(props: {
       )}
       {done && <p className="small">{done}</p>}
     </section>
+  );
+}
+
+/** A global-only integer setting: number input, Save and Reset to default. */
+function IntegerSetting(props: {
+  label: string;
+  settingKey: string;
+  min: number;
+  max: number;
+  setting?: SettingValue;
+  onChanged: () => void;
+}) {
+  const { label, settingKey, min, max, setting, onChanged } = props;
+  const current = typeof setting?.value === "number" ? setting.value : undefined;
+  const [draft, setDraft] = useState<string>();
+  const action = useAction();
+  const [failure, setFailure] = useState<string>();
+  const text = draft ?? (current === undefined ? "" : String(current));
+  const value = Number(text);
+  const valid = text.trim() !== "" && Number.isInteger(value) && value >= min && value <= max;
+
+  async function write(change: () => Promise<unknown>, key: string) {
+    await action.run(async () => {
+      setFailure(undefined);
+      try {
+        await change();
+        setDraft(undefined);
+        onChanged();
+      } catch (e) {
+        setFailure(e instanceof Error ? e.message : String(e));
+      }
+    }, key);
+  }
+
+  return (
+    <div className="toolbar model-actions">
+      <label>
+        {label}
+        <input
+          type="number"
+          min={min}
+          max={max}
+          step={1}
+          value={text}
+          onChange={(e) => setDraft(e.target.value)}
+        />
+      </label>
+      <span className="muted small">({setting ? sourceLabel(setting.source) : "…"})</span>
+      <ActionButton
+        type="button"
+        disabled={action.busy || !valid || value === current}
+        pending={action.is("save")}
+        action={() => write(() => putSetting(settingKey, value, null), "save")}
+      >
+        Save
+      </ActionButton>
+      <ActionButton
+        type="button"
+        disabled={action.busy || setting?.source !== "global"}
+        pending={action.is("reset")}
+        action={() => write(() => resetSetting(settingKey, null), "reset")}
+      >
+        Reset to default
+      </ActionButton>
+      {failure && (
+        <p className="error" role="alert">
+          {failure}
+        </p>
+      )}
+    </div>
   );
 }
 

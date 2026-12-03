@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import uuid
@@ -415,3 +416,25 @@ def test_api_admin_preserve_then_manager_list(
     import shutil
 
     shutil.rmtree(short, ignore_errors=True)
+
+
+def test_preserve_never_writes_a_checkpoint(
+    layout: tuple[Path, Path, Path], tmp_path: Path
+) -> None:
+    """Spec 3.9: preserve and checkpoints stay independent."""
+    from argus_api.fleet.task_workspace_recovery import main
+
+    group, _ws, recovery = layout
+    checkpoints = tmp_path / "checkpoints"
+    (checkpoints / TASK_ID).mkdir(parents=True)
+    (checkpoints / TASK_ID / "keep").write_text("x")
+    before = sorted(p.relative_to(checkpoints) for p in checkpoints.rglob("*"))
+    stat = (checkpoints / TASK_ID / "keep").stat().st_mtime_ns
+
+    preserve_task_workspace(group, TASK_ID, recovery, _provenance(), Git())
+    prov = tmp_path / "prov.json"
+    prov.write_text(json.dumps(_provenance(attempt=2).to_json()))
+    assert main(["preserve", str(group), TASK_ID, str(recovery), str(prov)]) == 0
+
+    assert sorted(p.relative_to(checkpoints) for p in checkpoints.rglob("*")) == before
+    assert (checkpoints / TASK_ID / "keep").stat().st_mtime_ns == stat
