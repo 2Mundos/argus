@@ -95,6 +95,10 @@ CASES = {
             "kubectl config view --raw",
             "kubectl --kubeconfig /workspace/agent/task-integrations/T/1-u/kubeconfig config view --flatten",
             "bash -c 'kubectl config view --raw=true'",
+            "timeout 30 kubectl config view --raw",
+            "timeout 5 kubectl config view --raw",
+            "timeout -s 5 30 kubectl config view --raw",
+            "timeout -k 60 30 bash -c 'cat /workspace/agent/task-integrations/T/1-u/kubeconfig'",
         ],
         "allow": [
             "kubectl --kubeconfig /workspace/agent/task-integrations/T/1-u/kubeconfig get pods",
@@ -102,6 +106,9 @@ CASES = {
             "export KUBECONFIG=/workspace/agent/task-integrations/T/1-u/kubeconfig",
             "kubectl config view",
             "cat ./kubeconfig.example",
+            "timeout 30 kubectl --kubeconfig /workspace/agent/task-integrations/T/1-u/kubeconfig get pods",
+            "timeout -s 5 30 kubectl --kubeconfig /workspace/agent/task-integrations/T/1-u/kubeconfig get pods",
+            "timeout -k 60 30 kubectl --kubeconfig /workspace/agent/task-integrations/T/1-u/kubeconfig get pods",
         ],
     },
     "commit_identity_env": {

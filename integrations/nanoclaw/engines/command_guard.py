@@ -36,6 +36,9 @@ SHELLS = {"bash", "sh", "dash", "zsh"}
 WRAPPERS = {"sudo", "doas", "env", "command", "nohup", "time", "nice", "exec"}
 WRAPPER_ARG_FLAGS = {"-u", "-g", "-C", "-h", "-p", "-n"}  # option that takes a value
 DANGEROUS_DIRS = {"/", "~", "$HOME", "${HOME}", "/root", "/home"}
+# `timeout` value options (they take a duration) and its mandatory DURATION positional.
+TIMEOUT_VALUE_FLAGS = {"-s", "-k", "--signal", "--kill-after"}
+
 BLOCK_DEVICE = r"/dev/(?:sd|hd|vd|xvd|nvme|mmcblk|loop|md|dm-)"
 
 # id -> reason. The first matching rule wins.
@@ -110,6 +113,11 @@ def _segments(command: str) -> list[list[str]]:
 
 def _unwrap(tokens: list[str]) -> list[str]:
     """Drop sudo/env/VAR=x style prefixes and their options."""
+    """Drop sudo/env/VAR=x style prefixes and their options, plus `timeout` itself
+    (and its options and DURATION) so a wrapped command is checked as itself.
+    """
+    if tokens and posixpath.basename(tokens[0]) == "timeout":
+        return _unwrap_timeout(tokens)
     while tokens:
         head = posixpath.basename(tokens[0])
         if head not in WRAPPERS and not re.match(r"^\w+=", tokens[0]):
@@ -120,6 +128,26 @@ def _unwrap(tokens: list[str]) -> list[str]:
             tokens = tokens[1:]
             if flag in WRAPPER_ARG_FLAGS and tokens:
                 tokens = tokens[1:]
+    return tokens
+
+
+def _unwrap_timeout(tokens: list[str]) -> list[str]:
+    """Drop `timeout [opts] DURATION command` so the wrapped command is checked as
+    itself. `timeout` is not a generic wrapper (its options take values and its
+    duration is a positional), so it is unwrapped on its own rather than through
+    the generic wrapper loop.
+    """
+    if not tokens or posixpath.basename(tokens[0]) != "timeout":
+        return tokens
+    tokens = tokens[1:]
+    # Consume the value options and their durations (each flag takes a value).
+    while tokens and tokens[0] in TIMEOUT_VALUE_FLAGS:
+        tokens = tokens[1:]
+        if tokens:
+            tokens = tokens[1:]
+    # The DURATION is the mandatory positional that follows the options.
+    if tokens and not tokens[0].startswith("-"):
+        tokens = tokens[1:]
     return tokens
 
 
