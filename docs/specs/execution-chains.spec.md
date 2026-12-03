@@ -428,7 +428,7 @@ last recorded selection versus current eligibility, pins/locks and resets.
 ## 3.7 Independent reviewer routes
 
 The independent reviewer has no chain of its own: it walks `execution.chains`, from the
-reviewed task's difficulty and then the other difficulties, to the first alternative
+reviewed task's difficulty and then only the levels strictly above it (never a weaker one), to the first alternative
 whose model differs from the author's ([settings](settings.spec.md) 3.5). When an independent `code_review` child is
 created, Argus drops the author alternatives and stores the remaining ordered list
 in `tasks.execution_route` (migration `0086_task_execution_route.sql`) with source

@@ -952,7 +952,7 @@ async def test_review_chain_precedence_and_cross_difficulty_fallback(
     ]
 
     # 2. When the parent's own chain has no alternative of another model, the other
-    #    difficulties follow (sorted names, then chain order).
+    #    levels above it follow, ascending (never a weaker level).
     custom_alt = direct("custom-rev", selector("custom", "custom", "claude"))
     async with db.write() as tx:
         await settings_svc.put_setting(
@@ -984,43 +984,18 @@ async def test_review_chain_precedence_and_cross_difficulty_fallback(
         await record_execution(
             tx, std_parent.id, 0, "claude-opus-5-5", "anthropic", "cloud"
         )
-    # Sorted difficulty order in execution.chains: "hard" before "trivial" -> picks codex!
+    # Escalation goes up only: "hard" is chosen, "trivial" is never a candidate.
     child_cross = await spawn(db, std_parent.id, mode="different_model")
     _, cross_route = await state(db, child_cross)
     assert cross_route.review.selected == "codex"
     assert cross_route.review.difficulty == "hard"
 
-    # 3. Disable codex account -> deterministic search skips unavailable "hard"
-    #    and picks "trivial" (custom-rev) instead of falling back to anthropic!
+    # 3. Disable codex account: "hard" is unavailable and the weaker "trivial" level
+    #    (custom-rev) is NEVER used, nor the author's model. The gate blocks with an
+    #    actionable decision whose skipped list names each alternative and reason.
     async with db.write() as tx:
         await accounts.update_account(
             tx, "codex", AccountUpdate(enabled=False), "admin:test"
-        )
-    std_parent2 = await make_task(db, difficulty="standard")
-    async with db.write() as tx:
-        await tx.conn.execute(
-            "UPDATE tasks SET state = 'in_review', result = ? WHERE id = ?",
-            (
-                TaskResult(
-                    summary="pr", data={"pr": PR_450_URL, "head_sha": HEAD_1}
-                ).model_dump_json(),
-                std_parent2.id,
-            ),
-        )
-        await record_execution(
-            tx, std_parent2.id, 0, "claude-opus-5-5", "anthropic", "cloud"
-        )
-    child_next = await spawn(db, std_parent2.id, mode="different_model")
-    _, next_route = await state(db, child_next)
-    assert next_route.review.selected == "custom-rev"
-    assert next_route.review.difficulty == "trivial"
-
-    # 4. Disable custom too -> NO eligible different model/provider with usable
-    #    account exists. Must NEVER invent a model ID or fall back to author's
-    #    anthropic model/provider; records actionable blocked decision instead.
-    async with db.write() as tx:
-        await accounts.update_account(
-            tx, "custom", AccountUpdate(enabled=False), "admin:test"
         )
     blocked_std = await make_task(db, difficulty="standard")
     async with db.write() as tx:
@@ -1043,6 +1018,66 @@ async def test_review_chain_precedence_and_cross_difficulty_fallback(
     [decision] = await open_decisions(db, blocked_std.id)
     assert decision.options == ["retry_reviewer", "approve_without_review", "cancel"]
     assert decision.payload["reason"] == indep.NO_INDEPENDENT_REVIEWER
+    assert {s["id"]: s["reason"] for s in decision.payload["skipped"]} == {
+        "opus": "author",
+        "codex": "unavailable",
+    }
+
+    # 4. A standard alternative in the parent's own chain never escalates.
+    async with db.write() as tx:
+        await settings_svc.put_setting(
+            tx,
+            Path(),
+            "global",
+            routes.KEY,
+            {
+                "version": 1,
+                "difficulties": {
+                    "standard": [OPUS_ALT, custom_alt],
+                    "hard": [CODEX_ALT],
+                },
+            },
+            "admin:test",
+        )
+        await accounts.update_account(
+            tx, "codex", AccountUpdate(enabled=True), "admin:test"
+        )
+    own_parent = await make_task(db, difficulty="standard")
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE tasks SET state = 'in_review', result = ? WHERE id = ?",
+            (
+                TaskResult(
+                    summary="pr", data={"pr": PR_450_URL, "head_sha": HEAD_1}
+                ).model_dump_json(),
+                own_parent.id,
+            ),
+        )
+        await record_execution(
+            tx, own_parent.id, 0, "claude-opus-5-5", "anthropic", "cloud"
+        )
+    child_own_std = await spawn(db, own_parent.id, mode="different_model")
+    _, own_std_route = await state(db, child_own_std)
+    assert own_std_route.review.selected == "custom-rev"
+    assert own_std_route.review.difficulty == "standard"
+
+    # 5. Back to the escalation-only chains for the retry below.
+    async with db.write() as tx:
+        await settings_svc.put_setting(
+            tx,
+            Path(),
+            "global",
+            routes.KEY,
+            {
+                "version": 1,
+                "difficulties": {
+                    "standard": [OPUS_ALT],
+                    "trivial": [custom_alt],
+                    "hard": [CODEX_ALT],
+                },
+            },
+            "admin:test",
+        )
 
     # Re-enable codex and answer retry_reviewer -> resolves PR/head from parent and spawns!
     async with db.write() as tx:

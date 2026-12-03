@@ -1031,17 +1031,72 @@ async def test_unconfigured_review_level_uses_policy_picker_when_no_chains_exist
     assert await parent_events(db, parent.id, "review.independent_selected") == []
 
 
-async def test_unconfigured_review_level_falls_back_to_other_difficulty_chain(
-    db, fleet
-):
-    await review_policy(db, [CODEX_ALT], difficulty="simple")
+async def chains(db, difficulties):
+    async with db.write() as tx:
+        await settings.put_setting(
+            tx,
+            Path(),
+            "global",
+            routes.KEY,
+            {"version": 1, "difficulties": difficulties},
+            "admin:test",
+        )
+
+
+async def standard_parent(db, fleet):
     parent = await reviewed_parent(db, fleet, ("claude-opus-5-5", "anthropic", "cloud"))
-    policy = {"harness": {"claude": ["claude-opus-5-5", "claude-sonnet-5-5"]}}
-    child_id = await spawn(db, parent.id, policy=policy)
-    row, route = await state(db, child_id)
-    assert row["execution_route"] is not None
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE tasks SET difficulty = 'standard' WHERE id = ?", (parent.id,)
+        )
+    return parent
+
+
+async def test_review_never_degrades_to_a_weaker_difficulty_chain(db, fleet):
+    # The own chain is all author/unavailable; simple and trivial have eligible
+    # reviewers that must not be used. Nothing is selected and the decision lists why.
+    await chains(
+        db,
+        {
+            "standard": [OPUS_ALT, CODEX_ALT],
+            "simple": [DEEPSEEK_ALT],
+            "trivial": [DEEPSEEK_ALT],
+        },
+    )
+    parent = await standard_parent(db, fleet)
+    async with db.write() as tx:
+        await accounts.update_account(
+            tx, "codex", AccountUpdate(enabled=False), "admin:test"
+        )
+    assert await spawn(db, parent.id) is None
+    [blocked] = await parent_events(db, parent.id, "review.independent_blocked")
+    assert {s["id"]: s["reason"] for s in blocked["skipped"]} == {
+        "opus": "author",
+        "codex": "unavailable",
+    }
+    [decision] = await open_decisions(db, parent.id)
+    assert decision.payload["reason"] == "no_independent_reviewer"
+    assert decision.payload["skipped"] == blocked["skipped"]
+
+
+async def test_review_escalates_upward_and_records_the_chosen_difficulty(db, fleet):
+    await chains(
+        db, {"standard": [OPUS_ALT], "hard": [CODEX_ALT], "simple": [DEEPSEEK_ALT]}
+    )
+    parent = await standard_parent(db, fleet)
+    child_id = await spawn(db, parent.id)
+    _, route = await state(db, child_id)
     assert route.review.selected == "codex"
-    assert route.review.difficulty == "simple"
+    assert route.review.difficulty == "hard"
+
+
+async def test_review_with_an_own_alternative_does_not_escalate(db, fleet):
+    await chains(db, {"standard": [OPUS_ALT, CODEX_ALT], "hard": [DEEPSEEK_ALT]})
+    parent = await standard_parent(db, fleet)
+    child_id = await spawn(db, parent.id)
+    _, route = await state(db, child_id)
+    assert route.review.selected == "codex"
+    assert route.review.difficulty == "standard"
 
 
 async def test_review_chain_falls_back_past_unusable_account(db, fleet):
