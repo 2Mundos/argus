@@ -969,6 +969,7 @@ def test_lost_tuple_ownership_before_advance_fails_fenced_and_preserves_other_le
             "stopped": True,
             "reason": "provider_unavailable",
             "failed_role": "executor",
+            "detail": "OneCLI GET /agents failed: 401 error",
         },
         headers=worker_a,
     )
@@ -980,6 +981,7 @@ def test_lost_tuple_ownership_before_advance_fails_fenced_and_preserves_other_le
     assert after["failures"] == 1
     assert "execution tuple no longer owned" in (after["error"] or "")
     assert "provider_unavailable" in (after["error"] or "")
+    assert "OneCLI GET /agents failed: 401 error" in (after["error"] or "")
     assert FAKE_GOOGLE_ACCESS not in (after["error"] or "")
     assert SECRET not in (after["error"] or "")
 

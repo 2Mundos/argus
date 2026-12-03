@@ -414,6 +414,8 @@ class ExecutionReport(ClosedModel):
         | None
     ) = None
     until: datetime | None = None  # provider-reported reset time, when known
+    # The underlying error the channel saw (redacted, bounded): shown, never routed on.
+    detail: str | None = Field(default=None, max_length=300)
 
 
 class ExecutionReportResult(ClosedModel):

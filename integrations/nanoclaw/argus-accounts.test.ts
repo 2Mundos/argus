@@ -19,7 +19,13 @@ import { onecliPathMatches } from "../gateway-providers/onecli-path-match.js";
 import { log } from "../log.js";
 import { OUTBOUND_SCHEMA } from "../mailbox/sqlite/schema.js";
 import type { ChannelSetup } from "./adapter.js";
-import { accountsFromEnv, closeSessionFromEnv, createArgusAdapter, renderTask } from "./argus.js";
+import {
+  accountsFromEnv,
+  closeSessionFromEnv,
+  createArgusAdapter,
+  leaseFailureDetail,
+  renderTask,
+} from "./argus.js";
 import {
   type AccountLease,
   applyLease,
@@ -5566,6 +5572,29 @@ describe("complete execution contract consumption", () => {
     await until(() => w.calls.filter((c) => c.path === "/tasks/claim").length >= 2);
   });
 
+  it("advances with the underlying OneCLI error instead of only provider_unavailable", async () => {
+    const engine = lease("route", "fixture-key");
+    const w = world({ leases: [], tasks: [explicit(engine, "single")] });
+    const baseFetch = w.fetchImpl;
+    w.fetchImpl = (async (
+      input: Parameters<typeof fetch>[0],
+      init?: Parameters<typeof fetch>[1],
+    ) => {
+      if (String(input).endsWith("/api/agents") && (init?.method ?? "GET") === "GET") {
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+    const h = harness(w, true, { recycleRuntime: async () => {} }, { capabilities, selectModels });
+    live.push(h.adapter);
+    await h.adapter.setup(h.setup);
+    await until(() => w.calls.some((c) => c.path === "/tasks/t1/execution"));
+    const adv = w.calls.find((c) => c.path === "/tasks/t1/execution");
+    expect(adv?.body).toMatchObject({ action: "advance", reason: "provider_unavailable" });
+    expect(adv?.body.detail).toContain("OneCLI GET /agents failed: 401");
+    expect(JSON.stringify(w.calls)).not.toContain("fixture-key");
+  });
+
   it("valid fake Google executor credential starts and records applied without release", async () => {
     const engine = lease("route", "fixture-key");
     const validGoogle: AccountLease = {
@@ -5601,5 +5630,21 @@ describe("complete execution contract consumption", () => {
       generation: 7,
       action: "applied",
     });
+  });
+});
+
+describe("leaseFailureDetail", () => {
+  it("bounds the lease error and redacts credential-shaped values", () => {
+    const detail = leaseFailureDetail(
+      new Error(
+        "OneCLI GET /agents failed: 401 Bearer abcdefgh12345678 " +
+          "token=sk-ant-oat01-SECRETVALUE1234 ya29.FAKE_ACCESS_TOKEN_0000 " +
+          "https://user:hunter2@host.example/x " +
+          "x".repeat(400),
+      ),
+    );
+    expect(detail).toContain("OneCLI GET /agents failed: 401");
+    expect(detail).not.toMatch(/abcdefgh12345678|SECRETVALUE1234|FAKE_ACCESS_TOKEN|hunter2/);
+    expect(detail.length).toBeLessThanOrEqual(300);
   });
 });

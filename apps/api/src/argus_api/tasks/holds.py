@@ -55,28 +55,39 @@ async def pause_for_quota(
     *,
     wait: bool,
     reason: str = "quota_exhausted",
+    detail: str | None = None,
 ) -> Task:
     """A provider quota ended the attempt (not the task's fault): back to `ready`
     (or, with `wait`, `blocked` as `awaiting_quota` because no account is left)
     with `failures` and `attempt` untouched, so `max_attempts` is not consumed.
     Fenced like `fail`, which it replaces for this case. `reason` `auth_expired`
-    is the same pause for an expired login (failure classes 3.6)."""
+    is the same pause for an expired login (failure classes 3.6). `detail` is the
+    underlying error the channel saw (already redacted), shown to the operator."""
     row = await _owned(tx, task_id, attempt, agent_id, allow_expired=True)
     outcome = "waiting for quota" if wait else "requeued"
+    cause = (
+        "provider login expired"
+        if reason == "auth_expired"
+        else "provider quota reached"
+    )
+    if detail:
+        cause += f" ({detail[:300]})"
     await _apply(
         tx,
         row,
         Action.BLOCK if wait else Action.REQUEUE,
         f"agent:{agent_id}",
         set_={
-            "progress_message": f"attempt {attempt} paused:"
-            f" {'provider login expired' if reason == 'auth_expired' else 'provider quota reached'};"
-            f" {outcome}",
+            "progress_message": f"attempt {attempt} paused: {cause}; {outcome}",
             "progress_percent": None,
             "progress_at": ts(tx.now),
             **({"block_reason": AWAITING_QUOTA} if wait else {}),
         },
-        data={"reason": reason, "error": note[:500]},
+        data={
+            "reason": reason,
+            "error": note[:500],
+            **({"detail": detail[:300]} if detail else {}),
+        },
     )
     return await get_task(tx.conn, task_id)
 
