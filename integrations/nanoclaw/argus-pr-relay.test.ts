@@ -186,7 +186,6 @@ function world(opts: { leases: AccountLease[]; task: object }) {
   return { calls, fetchImpl, state };
 }
 
-
 const live: Array<{ teardown: () => Promise<void> }> = [];
 afterEach(async () => {
   for (const a of live.splice(0)) await a.teardown();
