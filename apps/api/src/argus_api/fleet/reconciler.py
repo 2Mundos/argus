@@ -209,9 +209,15 @@ async def _decide(
                 actions.append(_Start(inst["id"]))
         elif state == "running":
             if obs is None or obs.status == "exited":
-                why = (
-                    "container vanished" if obs is None else f"exited ({obs.exit_code})"
-                )
+                if obs is None:
+                    why = "container vanished"
+                elif obs.exit_code == 0:
+                    # A clean shutdown (SIGTERM handled, e.g. an operator restart)
+                    # is not a crash: a reason outside `exited%` keeps it out of
+                    # the start breaker's crash query.
+                    why = "stopped cleanly (0)"
+                else:
+                    why = f"exited ({obs.exit_code})"
                 children = descendants.get(inst["id"][:8], [])
                 if children:  # the host is gone but its agents are not
                     await begin_terminating(tx, inst["id"], why)

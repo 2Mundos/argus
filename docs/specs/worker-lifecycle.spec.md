@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-11-30
+updated: 2026-12-03
 ---
 
 # Worker Lifecycle and Task Coordination Spec
@@ -468,6 +468,10 @@ startup lock file guarantees there is only one. As built:
 - **Crash loops**: three instances that exit within a minute of starting, inside
   10 minutes, hold new starts for 10 s, 20 s, 40 s, … (up to 5 min), and the
   pool is `failing` with the last exit reason. A single crash is replaced at once.
+  Only non-zero exits count: a container that stops cleanly (exit 0, for example
+  an operator restart that SIGTERMs it) is recorded as `stopped cleanly (0)`, and
+  a draining instance (`draining = 1`) never counts, so neither puts the pool on
+  start backoff.
 - **Descendants**: a runtime may own containers Argus did not start (NanoClaw's
   agents). `runtimes.descendant_label/descendant_owner` identify them; they are
   stopped with their instance, an instance stays `terminating` until none remain,
