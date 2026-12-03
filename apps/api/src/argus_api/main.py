@@ -63,6 +63,7 @@ from argus_api.ops_routes import router as ops_router
 from argus_api.orchestrator_builtin import loop as builtin_loop
 from argus_api.routines import runs as routine_runs
 from argus_api.routines.routes import router as routines_router
+from argus_api.runtime import service as runtime_service
 from argus_api.runtime.docker import CliDocker
 from argus_api.runtime.routes import router as runtime_router
 from argus_api.runtime.service import RuntimeManager
@@ -194,7 +195,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             "routines": LoopStats("routines", routine_runs.SCHEDULER_INTERVAL_S),
         }
         if settings.project_runtime:
-            supervised["runtime"] = LoopStats("runtime", 2.0)
+            # A build may run up to this long between records (runtime/service.py).
+            supervised["runtime"] = LoopStats(
+                "runtime",
+                settings.runtime_build_timeout_s + runtime_service.WORK_SLACK_S,
+            )
         if settings.merge_supersede_interval_s > 0:
             for name in ("merge_supersede", "delivery_dispatch", "review_settle"):
                 supervised[name] = LoopStats(name, settings.merge_supersede_interval_s)

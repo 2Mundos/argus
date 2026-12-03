@@ -440,14 +440,20 @@ class RuntimeManager:
             # Expected when Docker is not mounted (it is optional): one line, no trace.
             log.warning("could not clean orphaned runtime probe containers: %s", e)
         while True:
+            # One unit is a reap or one build, so a long build or a queue that keeps
+            # refilling still beats the stale window between records.
             started = time.monotonic()
             try:
                 async with self.db.write() as tx:
                     await reap_interrupted(tx)
-                while await self.work_once():
-                    pass
                 if stats:
                     stats.record(time.monotonic() - started)
+                while True:
+                    started = time.monotonic()
+                    if not await self.work_once():
+                        break
+                    if stats:
+                        stats.record(time.monotonic() - started)
             except Exception:
                 log.exception("runtime builder pass failed; continuing")
                 if stats:

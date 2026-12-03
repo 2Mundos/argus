@@ -455,6 +455,9 @@ def test_default_start_supervises_loops_without_touching_readiness(
         "secrets",
     }
     assert set(client.app.state.loops) == {"reaper", "reconciler"}
+    # A build may run up to the build timeout between records (runtime loop).
+    runtime = client.app.state.supervised["runtime"]
+    assert runtime.stale_after_s >= client.app.state.settings.runtime_build_timeout_s
     families = {
         f.name: f
         for f in text_string_to_metric_families(
@@ -499,6 +502,12 @@ def test_event_driven_loop_never_goes_stale() -> None:
     assert s.status() == "ok"
     s.record(0.1)
     s.last_success_mono = (s.last_success_mono or 0) - 10_000
+    assert s.status() == "ok"
+    # Idle does not hide a failed latest pass; the next good pass clears it.
+    s.record(0.1, ok=False)
+    s.started_at -= 10_000
+    assert s.status() == "failing"
+    s.record(0.1)
     assert s.status() == "ok"
 
 

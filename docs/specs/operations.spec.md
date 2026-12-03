@@ -118,7 +118,9 @@ lifespan starts (`quota`, `routines`, `runtime`, `merge_supersede`,
 appears on authenticated `GET /api/system` (`supervised`) and `GET /api/metrics`
 (the `loop` label), never on `/readyz`. A loop whose setting is off is not started
 and is absent. `quota` and `workspace_cleanup_terminations` are event-driven: they
-pass only when there is work, so their status stays `ok` while idle. The disk-guard
+pass only when there is work, so idle is `ok`; a failed latest pass shows `failing` until
+a pass succeeds. `runtime` counts the reap and each build as a pass, with a stale window
+of three build timeouts. The disk-guard
 loop's own reading is in 3.5 (Visibility).
 
 ## 3.4 System widgets

@@ -559,8 +559,10 @@ class WorkspaceCleaner:
         while True:
             started = time.monotonic()
             try:
-                await self.run("loop", ACTOR, self.settings.workspace_cleanup_dry_run)
-                self._record(stats, started, True)
+                result = await self.run(
+                    "loop", ACTOR, self.settings.workspace_cleanup_dry_run
+                )
+                self._record(stats, started, result.status == "finished")
             except CleanupRunningError:
                 pass
             except Exception:
@@ -586,10 +588,10 @@ class WorkspaceCleaner:
             self._terminated.clear()
             started = time.monotonic()
             try:
-                await self.run(
+                result = await self.run(
                     "terminated", ACTOR, self.settings.workspace_cleanup_dry_run
                 )
-                self._record(stats, started, True)
+                self._record(stats, started, result.status == "finished")
             except CleanupRunningError:
                 self._terminated.set()  # claimed meanwhile: run after it
             except Exception:
