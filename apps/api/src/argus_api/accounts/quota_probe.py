@@ -254,7 +254,14 @@ class QuotaProber:
                 account_id = await self._queue.get()
                 self._queued.discard(account_id)
                 started = time.monotonic()
-                outcome = await self.probe(account_id)
+                try:
+                    outcome = await self.probe(account_id)
+                except Exception:
+                    log.exception("quota probe pass for %s failed", account_id)
+                    if stats:
+                        stats.record(time.monotonic() - started, False)
+                    await self._sleep(PROBE_GAP_S)
+                    continue
                 if stats:
                     stats.record(time.monotonic() - started, outcome.status != "failed")
                 if outcome.status != "rate_limited":
@@ -273,8 +280,13 @@ class QuotaProber:
                 try:
                     while True:
                         event = await sub.next_matching(_run_ended)
-                        for account_id in await self._stale_accounts(event):
-                            self.request(account_id)
+                        try:
+                            for account_id in await self._stale_accounts(event):
+                                self.request(account_id)
+                        except Exception:
+                            log.exception(
+                                "quota event watcher failed handling %s", event.kind
+                            )
                 except OverflowedError:
                     continue  # missed some: later runs will queue their own
 

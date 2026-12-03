@@ -113,13 +113,17 @@ first pass.
 Only these two are in the readiness `loops` map. Every other background loop the
 lifespan starts (`quota`, `routines`, `runtime`, `merge_supersede`,
 `delivery_dispatch`, `review_settle`, `workspace_cleanup`,
-`workspace_cleanup_terminations`, `onecli_cleanup`, `disk_guard`) records the same
+`workspace_cleanup_terminations`, `workspace_retention`, `onecli_cleanup`,
+`disk_guard`) records the same
 `LoopStats` on each pass, success or failure, in a separate `supervised` map. That map
 appears on authenticated `GET /api/system` (`supervised`) and `GET /api/metrics`
 (the `loop` label), never on `/readyz`. A loop whose setting is off is not started
 and is absent. `quota` and `workspace_cleanup_terminations` are event-driven: they
 pass only when there is work, so idle is `ok`; a failed latest pass shows `failing` until
-a pass succeeds. `runtime` counts the reap and each build as a pass, with a stale window
+a pass succeeds. Any background loop task (readiness or supervised, periodic or
+event-driven) that exits unexpectedly — by raising or returning — is marked `failing`
+immediately rather than waiting for a stale window (clean cancellation on shutdown
+does not count as a failure). `runtime` counts the reap and each build as a pass, with a stale window
 of three build timeouts. The disk-guard
 loop's own reading is in 3.5 (Visibility).
 

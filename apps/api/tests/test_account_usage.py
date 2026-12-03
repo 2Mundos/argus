@@ -21,7 +21,7 @@ from argus_api.config import Settings
 from argus_api.db import Database, ts
 from argus_api.db.migrate import load_migrations
 from argus_api.errors import ValidationFailedError
-from argus_api.events import Event
+from argus_api.events import Event, record
 from argus_api.main import app
 from argus_api.secrets import MemorySecretStore
 from argus_api.tasks import service as tasks
@@ -880,6 +880,90 @@ async def test_run_loop_sweeps_after_a_delay_probes_one_at_a_time_with_a_gap(
     for account_id in (a, b):
         s = (await usage_of(db, clock, account_id)).quota_status
         assert (s.state, s.last_probe.status) == ("known", "updated")
+
+
+async def test_run_loop_survives_store_and_watcher_errors(
+    db: Database,
+    store: MemorySecretStore,
+    tmp_path: Path,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from argus_api.ops import LoopStats
+
+    a = await add(db, store, "a", "openai", chatgpt_login(), "subscription")
+    b = await add(db, store, "b", "openai", chatgpt_login(), "subscription")
+    fake = Clocks(clock)
+    started = asyncio.Event()
+    first_failed = asyncio.Event()
+    done = asyncio.Event()
+    calls = 0
+
+    async def sleep(seconds: float) -> None:
+        if seconds == quota_probe.STARTUP_DELAY_S:
+            started.set()
+            await asyncio.Event().wait()  # disable periodic sweep
+
+    p = QuotaProber(
+        db,
+        store,
+        Settings(data_dir=tmp_path, codex_bin=str(fake_codex(tmp_path))),
+        clock=lambda: fake.mono,
+        now=clock,
+        sleep=sleep,
+    )
+    orig_probe = p.probe
+
+    async def flaky_probe(account_id: str) -> quota_probe.Outcome:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            first_failed.set()
+            raise RuntimeError("transient db error in _store")
+        out = await orig_probe(account_id)
+        done.set()
+        return out
+
+    watcher_calls = 0
+    watcher_recovered = asyncio.Event()
+
+    async def flaky_stale(_event: object) -> list[str]:
+        nonlocal watcher_calls
+        watcher_calls += 1
+        if watcher_calls == 1:
+            raise RuntimeError("transient watcher read error")
+        watcher_recovered.set()
+        return [b]
+
+    monkeypatch.setattr(p, "probe", flaky_probe)
+    monkeypatch.setattr(p, "_stale_accounts", flaky_stale)
+    stats = LoopStats("quota", quota_probe.SWEEP_INTERVAL_S, event_driven=True)
+    task = asyncio.create_task(p.run(stats))
+    try:
+        await started.wait()
+        p.request(a)
+        await first_failed.wait()
+        # Both run() and _watch() are live; emit two events so _watch() fails then recovers.
+        for i in range(2):
+            async with db.write() as tx:
+                await record(
+                    tx,
+                    "agent:w1",
+                    "task",
+                    f"t-{i}",
+                    "task.complete",
+                    {"from": "claimed"},
+                )
+        await watcher_recovered.wait()
+        await done.wait()
+        assert not task.done()
+        assert stats.errors_total == 1
+        assert stats.passes_total >= 2
+        assert stats.status() == "ok"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
 
 async def test_migration_0039_applies_to_a_database_at_0038(

@@ -1,6 +1,7 @@
 """Health, readiness and metrics (docs/specs/operations.spec.md)."""
 
 import asyncio
+import logging
 import os
 import shutil
 import time
@@ -15,6 +16,8 @@ from argus_core.fleet import PoolStatus
 from argus_core.tasks import TaskState
 
 from argus_api.db import Database, utcnow
+
+log = logging.getLogger(__name__)
 
 # Baked into release images (docs/specs/releases.spec.md 3.5).
 VERSION = os.environ.get("ARGUS_VERSION", "0.0.0+dev")
@@ -44,6 +47,7 @@ class LoopStats:
     # not a stall, so `status()` fails these only after a failed latest pass.
     event_driven: bool = False
     last_ok: bool | None = None
+    dead: bool = False
 
     def record(self, duration_s: float, ok: bool = True) -> None:
         self.passes_total += 1
@@ -55,11 +59,18 @@ class LoopStats:
         else:
             self.errors_total += 1
 
+    def mark_dead(self) -> None:
+        self.dead = True
+        self.last_ok = False
+        self.errors_total += 1
+
     @property
     def stale_after_s(self) -> float:
         return max(3 * self.interval_s, MIN_STALE_WINDOW_S)
 
     def status(self) -> CheckStatus:
+        if self.dead:
+            return "failing"
         if self.event_driven:
             # Idle is fine; the latest pass failing is not, until one succeeds.
             return "failing" if self.last_ok is False else "ok"
@@ -70,6 +81,23 @@ class LoopStats:
             else self.started_at
         )
         return "ok" if time.monotonic() - reference <= self.stale_after_s else "failing"
+
+
+def supervise_task(task: asyncio.Task[Any], stats: LoopStats) -> asyncio.Task[Any]:
+    """Mark `stats` failing if a background loop task exits unexpectedly."""
+
+    def _on_done(done: asyncio.Task[Any]) -> None:
+        if done.cancelled():
+            return
+        exc = done.exception()
+        if exc is not None:
+            log.error("background loop %s exited", stats.name, exc_info=exc)
+        else:
+            log.error("background loop %s exited unexpectedly", stats.name)
+        stats.mark_dead()
+
+    task.add_done_callback(_on_done)
+    return task
 
 
 @dataclass

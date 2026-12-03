@@ -564,7 +564,7 @@ class WorkspaceCleaner:
                 )
                 self._record(stats, started, result.status == "finished")
             except CleanupRunningError:
-                pass
+                self._record(stats, started, True)
             except Exception:
                 log.exception("workspace cleanup run failed")
                 self._record(stats, started, False)

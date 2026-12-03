@@ -127,6 +127,14 @@ class TerminationPreserver:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    async def shutdown(self) -> None:
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
     async def _run(self, instance_id: str) -> None:
         try:
             await preserve_terminated(self.db, instance_id)
