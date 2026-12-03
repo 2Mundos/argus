@@ -751,31 +751,40 @@ def outgoing_shas_for_refspec(
     if err:
         return [], err
 
+    # Commits already on the remote default branch were not authored by this
+    # push; resolve its tip freshly from the remote and never scan them.
+    default_tip, err = _remote_default_tip(cwd, remote, **ctx)
+    if err:
+        return [], err
+    if default_tip:
+        err = _ensure_commit(cwd, remote, default_tip, ctx)
+        if err:
+            return [], err
+
     if remote_tip:
         err = _ensure_commit(cwd, remote, remote_tip, ctx)
         if err:
             return [], err
-        base = remote_tip
-    else:
-        default_tip, err = _remote_default_tip(cwd, remote, **ctx)
+        bases = [remote_tip]
+    elif default_tip:
+        mb, err = _merge_base(cwd, default_tip, local_sha, **ctx)
         if err:
             return [], err
-        if default_tip:
-            err = _ensure_commit(cwd, remote, default_tip, ctx)
-            if err:
-                return [], err
-            mb, err = _merge_base(cwd, default_tip, local_sha, **ctx)
-            if err:
-                return [], err
-            base = mb
-        else:
-            # First push of this branch to an empty remote: only local branch commits apply.
-            rev = _git(cwd, "rev-list", "--reverse", local_sha, **ctx)
-            if rev.returncode != 0:
-                return [], _git_fail(rev, "rev-list")
-            return [s for s in rev.stdout.split() if s], None
+        bases = [mb]
+    else:
+        # First push of this branch to an empty remote: only local branch commits apply.
+        bases = []
 
-    rev = _git(cwd, "rev-list", "--reverse", f"{base}..{local_sha}", **ctx)
+    if default_tip:
+        bases.append(default_tip)
+    rev = _git(
+        cwd,
+        "rev-list",
+        "--reverse",
+        local_sha,
+        *[f"^{b}" for b in bases if b],
+        **ctx,
+    )
     if rev.returncode != 0:
         return [], _git_fail(rev, "rev-list")
     return [s for s in rev.stdout.split() if s], None
