@@ -624,6 +624,23 @@ describe("argus-gitea-api command matrix", () => {
     });
   });
 
+  it("reads version-2 agentic-review metadata authoritatively", () => {
+    const sha = "a462ae8be0dd6f981e74765442d023b96960862d";
+    const v2 = (count, prose) =>
+      `🤖 **Agentic Code Review**\n\nReviewed full PR snapshot through \`${sha}\`\n\n## Findings\n\n${prose}\n\n<!-- agentic-review-metadata: {"finding_count":${count},"head_sha":"${sha}","version":2} -->`;
+    assert.deepEqual(parseReviewComment(v2(0, "No actionable findings.")), {
+      head_sha: sha,
+      finding_count: 0,
+    });
+    assert.equal(parseReviewComment(v2(3, "No new findings.")).finding_count, 3);
+    const bad = `Agentic review\nNo open findings\n<!-- agentic-review-metadata: {"finding_count":0, -->`;
+    assert.equal(parseReviewComment(bad).finding_count, 0); // from prose only
+    const badNoProse = `Agentic review\n<!-- agentic-review-metadata: {"finding_count":0,"head_sha": -->`;
+    assert.deepEqual(parseReviewComment(badNoProse), { head_sha: null, finding_count: null });
+    const wrongType = `Agentic review\n<!-- agentic-review-metadata: {"finding_count":"0","head_sha":"${sha}"} -->`;
+    assert.equal(parseReviewComment(wrongType).finding_count, null);
+  });
+
   it("reads Actions jobs, binary-safe job logs and artifacts with limits and sha256", async () => {
     const log = fixtureBytes("job-log.bin");
     const zip = fixtureBytes("artifact.bin");

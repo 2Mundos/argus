@@ -418,8 +418,34 @@ export function isAgenticReviewComment(body) {
   return typeof body === "string" && AGENTIC_REVIEW.test(body);
 }
 
-/** Tolerant parse of an agentic-review comment: reviewed head SHA and declared finding count. */
+const REVIEW_METADATA = /<!--\s*agentic-review-metadata:\s*([\s\S]*?)-->/i;
+
+/** Authoritative machine-readable block; null when absent, unparsable or missing a valid count and head. */
+function parseReviewMetadata(body) {
+  const match = typeof body === "string" ? REVIEW_METADATA.exec(body) : null;
+  if (!match) return null;
+  let data;
+  try {
+    data = JSON.parse(match[1].trim());
+  } catch {
+    return null;
+  }
+  if (
+    !data ||
+    typeof data !== "object" ||
+    !Number.isInteger(data.finding_count) ||
+    data.finding_count < 0 ||
+    typeof data.head_sha !== "string" ||
+    !/^[0-9a-f]{7,64}$/i.test(data.head_sha)
+  )
+    return null;
+  return { head_sha: data.head_sha.toLowerCase(), finding_count: data.finding_count };
+}
+
+/** Parse an agentic-review comment: metadata block first, else tolerant prose for head SHA and finding count. */
 export function parseReviewComment(body) {
+  const metadata = parseReviewMetadata(body);
+  if (metadata) return metadata;
   const text = typeof body === "string" ? body.replace(/[*_`]/g, "") : "";
   const head =
     /\b(?:head(?:[\s_-]*(?:sha|commit))?|reviewed[\s_-]*(?:head|commit|sha)|commit(?:[\s_-]*sha)?|sha)\b[^0-9a-f\n]{0,24}\b([0-9a-f]{7,64})\b/i.exec(
