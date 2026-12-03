@@ -97,6 +97,15 @@ vi.mock("./EventList", () => ({
 vi.mock("./TaskEditForm", () => ({ TaskEditForm: () => null }));
 vi.mock("./TaskTerminal", () => ({ TaskTerminal: () => null }));
 vi.mock("./TaskCost", () => ({ TaskCostTile: () => null }));
+vi.mock("./TaskWorkspacePreservations", () => ({
+  TaskWorkspacePreservations: ({
+    taskId,
+    defaultAttempt,
+  }: {
+    taskId: string;
+    defaultAttempt: number;
+  }) => <div data-testid="preservations">{`${taskId}:${defaultAttempt}`}</div>,
+}));
 vi.mock("../delivery", () => ({ TaskDelivery: () => null }));
 vi.mock("../failover", () => ({ TaskFailover: () => null }));
 
@@ -412,6 +421,18 @@ describe("TaskDetail workspace", () => {
     });
     expect(screen.getByText(/owner went silent/)).toBeTruthy();
     expect(screen.queryByText(/on host-a/)).toBeNull();
+  });
+
+  it("keeps the checkpoint row beside the preservations section", async () => {
+    await show({
+      owner_agent_id: "agent-7",
+      owner_status: "live",
+      owner_node_id: null,
+      checkpoint: "available",
+    });
+    expect(screen.getByText("Workspace")).toBeTruthy();
+    expect(screen.getByText(/work can be restored/)).toBeTruthy();
+    expect(screen.getByTestId("preservations").textContent).toBe("t1:2");
   });
 
   it("explains a null workspace instead of hiding the row", async () => {

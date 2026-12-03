@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-18
-updated: 2026-11-29
+updated: 2026-12-03
 ---
 
 # MCP operations
@@ -439,6 +439,18 @@ read-only; none changes task lifecycle, leases or review.
   artifacts (at most 100, not the `policy_snapshot` ones) come as `{name, attempt,
   role, size, sha256}`. It never returns file bytes, and strings pass the
   standard redaction. An unknown task is `404`.
+- **`list_workspace_preservations(task_id)`** (manager scope; REST `GET
+  /api/tasks/{id}/workspace-preservations`) and **`preserve_task_workspace(task_id,
+  attempt, source_instance_id?)`** (admin scope only; REST `POST` on the same
+  path). They are not `get_task_recovery`: they list and create the node-local
+  task-workspace preservations of [task workspace
+  recovery](task-workspace-recovery.spec.md). List returns the verified
+  preservations newest first: `preservation_id`, `verified`, `attempt`,
+  `agent_id`, `source_instance_id`, `preserved_at`, `has_wip`, `branch`. Preserve
+  returns `task_id`, `preservation_id`, `attempt`, `source_instance_id` and
+  `has_wip`. Neither returns file bytes. Errors are the REST ones: `403` without
+  the scope, `404` for an unknown task, `422` when the task has no nanoclaw pool
+  or its pool has no `workspace_recovery_dir`. There is no restore or verify tool.
 - **`patch_routine_template(project, routines, set, append_to_spec?, dry_run?,
   expected_version?)`** (admin scope only; REST `PATCH
   /api/projects/{project}/routines`). `routines` is a list of slugs or `"all"`

@@ -29,6 +29,7 @@ import { TaskPrerequisites } from "./TaskPrerequisites";
 import { TaskReviews } from "./TaskReviews";
 import { TaskSteers, useSteersSource } from "./TaskSteers";
 import { TaskTerminal } from "./TaskTerminal";
+import { TaskWorkspacePreservations } from "./TaskWorkspacePreservations";
 
 /** Size of the History page; a full page may hide older events. */
 const HISTORY_LIMIT = 50;
@@ -702,6 +703,7 @@ export function TaskDetail({
               )}
             </dl>
             <TaskCostTile taskId={taskId} />
+            <TaskWorkspacePreservations taskId={taskId} defaultAttempt={task.attempt} />
             {!!modelTrace?.executions.length && (
               <section className="task-models" aria-label="Models">
                 <header className="task-section-label">Models</header>
