@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-11-30
+updated: 2026-12-03
 ---
 
 # Task deliverable
@@ -295,11 +295,27 @@ the task as its PR artifact, given `repository` (`https://host/owner/repo`),
   provenance `orchestrator`), and the event `task.pr_reconciled` with the actor,
   reason, repository, number, URL, head, PR state, task state and contract
   revision.
-- **Identity.** A PR is bound once, to one head. Repeating the same repository,
+- **Identity.** A PR is bound to one head at a time. Repeating the same repository,
   number and head returns the task and writes nothing (no forge read); another
-  head for a bound PR is `409 pr_already_bound`. A later push is the
-  continuation's business (observations and reconciliation entries,
-  [continuation](task-continuation.spec.md) 3.3), not a rebind.
+  head for a bound PR is `409 pr_already_bound`.
+- **Advancing the head.** A verified advance names the head the caller saw bound
+  as `expected_head_sha`: the forge must show the new `head_sha` (`409
+  pr_stale_head`), the base must be unchanged (`409 pr_base_changed`), and the
+  bound head must still be `expected_head_sha` (`409 pr_stale_binding`, also when
+  nothing is bound). It is compare-and-set, re-checked in the write; each advance
+  adds a `task.pr_reconciled` event with `previous_head_sha`, so the history is
+  kept. Only an orchestrator or admin may do it.
+- **Follow-up of an earlier task.** A task that updates a PR an earlier task
+  delivered (the PR predates it) is bound with `follow_up_of`, the earlier task's
+  id. Argus requires that task to be another task of the same project that holds
+  this PR as its own artifact and was created no later than the PR (`422
+  follow_up_original`), records `follow_up_of` and the PR's base in the event, and
+  never changes the relationship afterwards. The delivery read and the completion
+  gate share one resolver (`delivery.follow_up_bound`): a PR that predates the
+  task counts only for such a binding, while the forge still shows the bound head
+  and base and the original still holds the PR. A merge before the task, prose, a
+  worker's report and an unrelated binding are still refused, and review, CI and
+  the closure gate are unchanged.
 - **Evidence only.** The binding changes no state, attempt, failure count,
   decision or checklist item, and waives no gate. It supplies the PR artifact the
   completion gate (3.4) looks for; `pr_green` and `pr_merged` still pass the
@@ -308,7 +324,7 @@ the task as its PR artifact, given `repository` (`https://host/owner/repo`),
 - **Read back.** The gate and the delivery read treat a PR bound here as the
   task's even when the forge shows it on another task's branch (a sibling's
   branch), as long as the forge head is still the bound head; a moved head, a PR
-  that predates the task, or an unbound PR on another branch is still refused. A
+  that predates the task (except a declared follow-up), or an unbound PR on another branch is still refused. A
   squash-merged PR (`closed`, `merged=true`) reads as merged.
 
 What that means per state:

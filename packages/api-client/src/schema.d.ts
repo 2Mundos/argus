@@ -6964,8 +6964,12 @@ export interface components {
         DeliveryReconciliation: {
             /** Attempt */
             attempt: number;
+            /** Expected Head Sha */
+            expected_head_sha?: string | null;
             /** Failure Event Id */
             failure_event_id: number;
+            /** Follow Up Of */
+            follow_up_of?: string | null;
             /** Head Sha */
             head_sha: string;
             /** Number */
@@ -10761,6 +10765,10 @@ export interface components {
          *     show; anything else is refused.
          */
         PrBinding: {
+            /** Expected Head Sha */
+            expected_head_sha?: string | null;
+            /** Follow Up Of */
+            follow_up_of?: string | null;
             /** Head Sha */
             head_sha: string;
             /** Number */
