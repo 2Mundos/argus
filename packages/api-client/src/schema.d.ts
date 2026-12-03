@@ -9016,13 +9016,13 @@ export interface components {
             /** Running At */
             running_at: string | null;
             runtime: components["schemas"]["InstanceRuntime"];
-            /** Start Attempts */
-            start_attempts: number;
             /**
              * Stale
              * @default false
              */
             stale?: boolean;
+            /** Start Attempts */
+            start_attempts: number;
             state: components["schemas"]["InstanceState"];
             /** Terminated At */
             terminated_at: string | null;
@@ -9058,13 +9058,13 @@ export interface components {
             provider_ref: string;
             /** Running At */
             running_at: string | null;
-            /** Start Attempts */
-            start_attempts: number;
             /**
              * Stale
              * @default false
              */
             stale?: boolean;
+            /** Start Attempts */
+            start_attempts: number;
             state: components["schemas"]["InstanceState"];
             /** Terminated At */
             terminated_at: string | null;
