@@ -168,21 +168,27 @@ def pools(v, script, rest):
     if s.get("pools_fail"):
         sys.exit(1)
     path = os.path.join(tempfile.mkdtemp(), "argus.db")
-    db = sqlite3.connect(path)
-    db.execute("CREATE TABLE pools (name TEXT, image TEXT, config TEXT, updated_at TEXT)")
-    db.executemany("INSERT INTO pools VALUES (:name, :image, :config, :updated_at)", v.get("pools", []))
-    db.commit()
-    db.close()
+    if v["db"] or "pools" in v:
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE pools (name TEXT, image TEXT, config TEXT, updated_at TEXT)")
+        db.executemany("INSERT INTO pools VALUES (:name, :image, :config, :updated_at)", v.get("pools", []))
+        db.commit()
+        db.close()
     r = subprocess.run([sys.executable, "-c", script.replace("/data/argus.db", path), *rest],
                        capture_output=True, text=True)
     sys.stderr.write(r.stderr)
     if r.returncode:
         sys.exit(r.returncode)
     out(r.stdout)
-    db = sqlite3.connect(path)
-    db.row_factory = sqlite3.Row
-    v["pools"] = [dict(x) for x in db.execute("SELECT * FROM pools ORDER BY name")]
-    save()
+    if os.path.exists(path):
+        db = sqlite3.connect(path)
+        db.row_factory = sqlite3.Row
+        try:
+            v["pools"] = [dict(x) for x in db.execute("SELECT * FROM pools ORDER BY name")]
+        except sqlite3.OperationalError:
+            v["db_created_empty"] = True
+        db.close()
+        save()
 
 def backup(v, rest):
     name = rest[0]
@@ -1038,17 +1044,22 @@ def test_update_repoints_the_pools_it_keeps(env: Env) -> None:
     assert nc["updated_at"] > "2026-01-01"  # the pool's version moves
     assert rows["elsewhere"]["config"]["nanoclaw"]["install_dir"] == "/opt/mine/src"
     assert rows["elsewhere"]["image"] == f"{HOST}:v0.7.0"
+    # Restarting at the same version leaves already-current pools untouched.
+    updated_at = nc["updated_at"]
+    env.run("up")
+    assert pool_rows(env)["nc"]["updated_at"] == updated_at
 
 
 def test_prune_keeps_a_checkout_a_pool_still_references(env: Env) -> None:
     env.install("v0.7.0")
     env.run("worker", "setup", "-y")
     root = nc_root(env)
-    for d in ("v0.5.0/build", "v0.6.0/src"):
+    for d in ("v0.4.0", "v0.5.0/build", "v0.6.0/src"):
         (root / d).mkdir(parents=True)
+    seed_pool(env, "direct", f"{root}/v0.4.0", "v0.4.0")
     seed_pool(env, "custom", f"{root}/v0.5.0/build", "v0.5.0")
     env.run("update", "-y")
-    assert sorted(p.name for p in root.iterdir()) == ["i", "v0.5.0", "v0.8.0"]
+    assert sorted(p.name for p in root.iterdir()) == ["i", "v0.4.0", "v0.5.0", "v0.8.0"]
 
 
 def test_prune_removes_nothing_when_the_pools_cannot_be_listed(env: Env) -> None:
@@ -1412,7 +1423,9 @@ def test_owned_argus_tree_is_removed_on_release(isolated_tmpdir: Path) -> None:
 
 def test_first_install_with_workers_uses_one_complete_version(env: Env) -> None:
     """install.sh and `up --workers` both follow the latest release; its three images share its version."""
-    env.run("up", "--workers")
+    r = env.run("up", "--workers")
+    assert r.stderr == ""
+    assert not env.state["volumes"]["argus-data"].get("db_created_empty")
     pulled = {c[1] for c in env.state["calls"] if c[0] == "pull"}
     assert {f"{IMAGE}:v0.8.0", f"{HOST}:v0.8.0", f"{AGENT}:v0.8.0"} <= pulled
     assert not any(p.endswith((":v0.7.0", ":latest")) for p in pulled)

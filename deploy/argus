@@ -68,12 +68,18 @@ for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
 # HOST AGENT` moves every such pool to one release: install dir, host image and
 # agent image. `env` and every other field stay as stored.
 PY_POOLS='
-import datetime, json, sqlite3, sys
+import datetime, json, os, sqlite3, sys
+if not os.path.exists("/data/argus.db"):
+    sys.exit(0)
 mode, root = sys.argv[1], sys.argv[2]
 db = sqlite3.connect("/data/argus.db", timeout=30)
-rows = db.execute("SELECT name, config FROM pools").fetchall()
+if not db.execute(
+    "SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?", ("table", "pools")
+).fetchone():
+    sys.exit(0)
+rows = db.execute("SELECT name, image, config FROM pools").fetchall()
 if mode == "dirs":
-    for _, cfg in rows:
+    for _, _, cfg in rows:
         d = (json.loads(cfg).get("nanoclaw") or {}).get("install_dir")
         if d:
             print(d)
@@ -81,11 +87,13 @@ else:
     src, host, agent = sys.argv[3:6]
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     with db:
-        for name, cfg in rows:
+        for name, image, cfg in rows:
             cfg = json.loads(cfg)
             nc = cfg.get("nanoclaw") or {}
             d = nc.get("install_dir") or ""
             if not (d.startswith(root + "/") and d.endswith("/src")):
+                continue
+            if image == host and d == src and nc.get("agent_image") == agent:
                 continue
             nc.update(install_dir=src, agent_image=agent)
             db.execute(
@@ -380,7 +388,9 @@ prune_checkouts() {
 		case "
 $used
 " in *"
-$d/"*) continue ;; esac
+$d/"* | *"
+$d
+"*) continue ;; esac
 		rm -rf "$d"
 	done
 }
