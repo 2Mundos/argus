@@ -1,5 +1,5 @@
 ---
-status: partial
+status: implemented
 created: 2026-11-28
 updated: 2026-12-03
 ---
@@ -199,11 +199,6 @@ unchanged.
 - Retention: how many preservations per task and for how long?
 - Should restore report a `wip` observation with a stable preservation reference?
 
-## Open items
-
-- **Dashboard and MCP tools** for preserve/list beyond the admin REST routes and
-  `get_task_recovery` metadata.
-
 # 5. Constraints
 
 - Single node ([single-node](single-node.spec.md)): local filesystem only.
@@ -219,6 +214,12 @@ unchanged.
 - `apps/api/src/argus_api/fleet/termination_preserve.py` + `test_termination_preserve.py`:
   automatic preserve on termination, wired in `main.py`.
 - `apps/api/src/argus_api/tasks/routes.py`: admin preserve and manager list routes.
+- `apps/api/src/argus_api/mcp_server.py`: `list_workspace_preservations` (manager)
+  and `preserve_task_workspace` (admin) wrap those routes, metadata only
+  ([MCP operations](mcp-operations.spec.md)); tests in `test_mcp_orchestrator_reads.py`.
+- `apps/dashboard/src/views/TaskWorkspacePreservations.tsx`, shown on the task
+  detail page: the list (hidden on 403, muted when unconfigured, reloaded on
+  events about the task) and an admin preserve action (hidden after a 403).
 - `packages/core/src/argus_core/fleet.py`: optional `workspace_recovery_dir`;
   `apps/api/src/argus_api/fleet/runtimes.py`: mount and env.
 - `integrations/nanoclaw/argus-workspace-recovery.ts` + test (pure TypeScript
@@ -235,5 +236,6 @@ unchanged.
   and the preservation-proof cases in `argus-workspace.test.ts`.
 - Verified: disposable git fixtures, shared recovery directory on a temporary
   filesystem; API preserve/list with in-memory database.
-- Not verified: production pool mounts, multi-node, or a full worker image claim loop.
+- Not verified (operator and out-of-CI limits, not open implementation items):
+  production pool mounts, multi-node, or a full worker image claim loop.
   Node / pnpm suites cannot run in every API-only checkout.

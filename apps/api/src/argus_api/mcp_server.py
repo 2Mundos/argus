@@ -541,6 +541,33 @@ async def get_task_recovery(ctx: Context, task_id: str) -> dict:
 
 
 @tool(MANAGERS)
+async def list_workspace_preservations(ctx: Context, task_id: str) -> list[dict]:
+    """A task's verified workspace preservations on the node's recovery store, newest
+    first: preservation_id, verified, attempt, agent_id, source_instance_id,
+    preserved_at, has_wip, branch. Metadata only, no file bytes. 422 when the task's
+    pool has no recovery directory or the task has no nanoclaw pool."""
+    return await _call(ctx, "GET", f"/tasks/{task_id}/workspace-preservations")
+
+
+@tool(ADMINS)
+async def preserve_task_workspace(
+    ctx: Context,
+    task_id: str,
+    attempt: int,
+    source_instance_id: str | None = None,
+) -> dict:
+    """Preserve one attempt's task workspace from its instance directory into the
+    pool's recovery store (admin). Returns task_id, preservation_id, attempt,
+    source_instance_id and has_wip; no file bytes. The source is not changed."""
+    body: dict[str, Any] = {"attempt": attempt}
+    if source_instance_id is not None:
+        body["source_instance_id"] = source_instance_id
+    return await _call(
+        ctx, "POST", f"/tasks/{task_id}/workspace-preservations", json=body
+    )
+
+
+@tool(MANAGERS)
 async def get_task_graph(
     ctx: Context, project: str, include_done: bool = False
 ) -> dict:

@@ -102,7 +102,7 @@ Every spec in this directory with its status, kept in sync by
 | [Task models](task-models.spec.md) | `implemented` |
 | [Task resumability preflight](task-resumability-preflight.spec.md) | `implemented` |
 | [Task steering](task-steering.spec.md) | `implemented` |
-| [Task workspace recovery: node-local preservation across NanoClaw instances](task-workspace-recovery.spec.md) | `partial` |
+| [Task workspace recovery: node-local preservation across NanoClaw instances](task-workspace-recovery.spec.md) | `implemented` |
 | [Task workspace: a stable per-task git workspace, checked before the model](task-workspace.spec.md) | `partial` |
 | [Test hygiene checks](test-hygiene.spec.md) | `implemented` |
 | [Desktop Tray](tray.spec.md) | `implemented` |

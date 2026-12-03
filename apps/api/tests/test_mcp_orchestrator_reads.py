@@ -3,15 +3,22 @@
 
 import hashlib
 import json
+import shutil
 import sqlite3
+import uuid
 from collections.abc import Generator
 from pathlib import Path
 
 import pytest
+from argus_api.fleet import service as fleet
 from argus_api.main import app
+from argus_api.tasks.pr_binding import task_branch
+from argus_core.fleet import NanoclawOptions, PoolUpsert
 from fastapi.testclient import TestClient
 from test_list_reads import ask, create, ok, register
 from test_mcp import tool
+from test_task_workspace_recovery import REPO as WS_REPO
+from test_task_workspace_recovery import git
 
 ADMIN_TOKEN = "test-admin-token-" + "m" * 32  # test_mcp's, so `tool` works too
 ROUTINE = {
@@ -230,6 +237,153 @@ def test_recovery_of_a_task_without_attempts(client: TestClient) -> None:
         client.get(f"/api/tasks/{task['id']}/recovery", headers=register(client))
     ).status_code == 403
     assert tool(client, ADMIN_TOKEN, "get_task_recovery", task_id=task["id"]) == out
+
+
+# -- list_workspace_preservations / preserve_task_workspace -----------------------
+
+
+def test_workspace_preservation_tools_match_rest(client: TestClient) -> None:
+    short = Path("/tmp") / f"wm{uuid.uuid4().hex[:8]}"
+    short.mkdir(mode=0o700)
+    instances, recovery = short / "i", short / "r"
+    recovery.mkdir(mode=0o700)
+    instance = "11111111-2222-4333-8444-555555555555"
+    task_id = create(client)["id"]
+    client.put("/api/projects/alpha", json={"name": "alpha", "repository_url": WS_REPO})
+    ws = (
+        (instances / instance / "groups" / f"argus-nc-{instance.replace('-', '')[:8]}")
+        / "task-workspaces"
+        / task_id
+    )
+    ws.mkdir(parents=True)
+    git(ws, "init", "-q", "-b", task_branch(task_id))
+    git(ws, "remote", "add", "origin", WS_REPO)
+    (ws / "work.txt").write_text("wip\n")
+    git(ws, "add", "work.txt")
+    git(ws, "commit", "-q", "-m", "wip")
+
+    async def setup() -> None:
+        async with client.app.state.db.write() as tx:
+            await fleet.upsert_pool(
+                tx,
+                "nc",
+                PoolUpsert(
+                    runtime="nanoclaw",
+                    image="h:1",
+                    max_replicas=1,
+                    nanoclaw=NanoclawOptions(
+                        install_dir="/opt/nc",
+                        instances_root=str(instances),
+                        agent_image="a:1",
+                        workspace_recovery_dir=str(recovery),
+                    ),
+                ),
+                "admin:test",
+            )
+            now = tx.now.isoformat()
+            await tx.conn.execute(
+                "INSERT INTO instances (id, pool, provider_ref, state, created_at)"
+                " VALUES (?, 'nc', 'ref-1', 'running', ?)",
+                (instance, now),
+            )
+            await tx.conn.execute(
+                "INSERT INTO agents (id, name, role, instance_id, capabilities, state,"
+                " last_heartbeat_at, created_at) VALUES ('agent-wsr', 'agent-wsr',"
+                " 'worker', ?, '[]', 'active', ?, ?)",
+                (instance, now, now),
+            )
+            await tx.conn.execute(
+                "INSERT INTO task_attempts (task_id, attempt, agent_id, claimed_at,"
+                " definition) VALUES (?, 1, 'agent-wsr', ?, '{}')",
+                (task_id, now),
+            )
+
+    client.portal.call(setup)
+    orch_headers = register(client, "orchestrator")
+    worker_headers = register(client)
+    orchestrator = orch_headers["Authorization"].split()[1]
+    worker = worker_headers["Authorization"].split()[1]
+    args = {"task_id": task_id, "attempt": 1, "source_instance_id": instance}
+
+    # Preserve is admin-only: a manager (orchestrator) token is refused.
+    assert (
+        "requires scope"
+        in tool(client, orchestrator, "preserve_task_workspace", **args)["error"]
+    )
+    assert (
+        client.post(
+            f"/api/tasks/{task_id}/workspace-preservations",
+            json={"attempt": 1},
+            headers=orch_headers,
+        ).status_code
+        == 403
+    )
+    made = tool(client, ADMIN_TOKEN, "preserve_task_workspace", **args)
+    assert made["task_id"] == task_id and made["has_wip"] is True
+    assert set(made) == {
+        "task_id",
+        "preservation_id",
+        "attempt",
+        "source_instance_id",
+        "has_wip",
+    }
+
+    rest = ok(client.get(f"/api/tasks/{task_id}/workspace-preservations"))
+    assert [r["preservation_id"] for r in rest] == [made["preservation_id"]]
+    assert (
+        tool(client, ADMIN_TOKEN, "list_workspace_preservations", task_id=task_id)
+        == rest
+    )
+    assert (
+        tool(client, orchestrator, "list_workspace_preservations", task_id=task_id)
+        == rest
+    )
+    assert (
+        "requires scope"
+        in tool(client, worker, "list_workspace_preservations", task_id=task_id)[
+            "error"
+        ]
+    )
+    assert (
+        client.get(
+            f"/api/tasks/{task_id}/workspace-preservations",
+            headers=worker_headers,
+        ).status_code
+        == 403
+    )
+    assert "wip.patch" not in json.dumps(rest)  # metadata only
+
+    # Same 404 / 422 as REST.
+    assert "404" in str(
+        tool(client, ADMIN_TOKEN, "list_workspace_preservations", task_id="nope")
+    )
+    pool = PoolUpsert(
+        runtime="nanoclaw",
+        image="h:1",
+        max_replicas=1,
+        nanoclaw=NanoclawOptions(
+            install_dir="/opt/nc", instances_root=str(instances), agent_image="a:1"
+        ),
+    )
+
+    async def unconfigure() -> None:
+        async with client.app.state.db.write() as tx:
+            await fleet.upsert_pool(tx, "nc", pool, "admin:test")
+
+    client.portal.call(unconfigure)
+    path = f"/api/tasks/{task_id}/workspace-preservations"
+    assert client.get(path).status_code == 422
+    assert "422" in str(
+        tool(client, ADMIN_TOKEN, "list_workspace_preservations", task_id=task_id)
+    )
+    gone = {"task_id": "nope", "attempt": 1}
+    rest_status = client.post(
+        "/api/tasks/nope/workspace-preservations", json={"attempt": 1}
+    ).status_code
+    assert str(rest_status) in str(
+        tool(client, ADMIN_TOKEN, "preserve_task_workspace", **gone)
+    )
+    shutil.rmtree(short, ignore_errors=True)
 
 
 # -- patch_routine_template --------------------------------------------------------

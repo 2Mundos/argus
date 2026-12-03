@@ -53,7 +53,7 @@ OFFERED = frozenset(
         "list_artifacts", "list_decisions", "list_engines", "list_pools",
         "list_routines", "list_task_drafts", "list_task_inputs",
         "list_task_steers", "list_tasks", "list_worker_templates",
-        "list_workspace_cleanup", "preview_decision", "publish_task_drafts",
+        "list_workspace_cleanup", "list_workspace_preservations", "preview_decision", "publish_task_drafts",
         "read_artifact", "read_chat_attachment", "reconcile_task_delivery",
         "reconcile_task_pr", "recycle_instance", "refresh_account_quota",
         "release_task", "retry_task", "route_task", "run_local", "run_routine",
