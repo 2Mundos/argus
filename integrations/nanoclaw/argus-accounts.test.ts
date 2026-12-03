@@ -4496,6 +4496,49 @@ describe("a Claude rate limit that only the structured field or the log shows", 
     expect(w.calls.some((c) => c.path.endsWith("/fail"))).toBe(false);
   });
 
+  describe("a model FAIL directive after a harness-observed quota (spec 3.5)", () => {
+    const directive = { kind: "chat", content: { text: "FAIL: stopped, the limit was hit" } };
+
+    it("the runner's limit line in the log tail wins: exhausted, never a bare worker_fail", async () => {
+      const w = world({ leases: [A, B], tasks: [task()] });
+      const h = harness(
+        w,
+        true,
+        {},
+        { agentLogTail: async () => `Rate limit [five_hour] (resets ${resets})\n` },
+      );
+      live.push(h.adapter);
+      await h.adapter.setup(h.setup);
+      await until(() => h.inbound.length === 1);
+      await h.adapter.deliver("local", h.thread(), directive as any);
+      const report = w.calls.find((c) => c.path === "/accounts/a-a/exhausted")!;
+      expect(report.body).toMatchObject({ until: resets, attempt: 1 });
+      expect(w.calls.some((c) => c.path === "/tasks/t1/fail" && !(c.body as any).reason)).toBe(
+        false,
+      );
+    });
+
+    it("only quota words in the model's own FAIL, with no harness evidence, stay a plain fail", async () => {
+      const w = world({ leases: [A, B], tasks: [task()] });
+      const h = harness(
+        w,
+        true,
+        {},
+        { agentLogTail: async () => "all fine\nthe model said: You've hit your limit\n" },
+      );
+      live.push(h.adapter);
+      await h.adapter.setup(h.setup);
+      await until(() => h.inbound.length === 1);
+      await h.adapter.deliver("local", h.thread(), {
+        kind: "chat",
+        content: { text: "FAIL: You've hit your limit · resets 2am (UTC)" },
+      } as any);
+      expect(w.calls.some((c) => c.path === "/accounts/a-a/exhausted")).toBe(false);
+      const fail = w.calls.find((c) => c.path === "/tasks/t1/fail")!;
+      expect(fail.body).not.toHaveProperty("reason");
+    });
+  });
+
   describe("Claude Code's session-limit line (incident of 2026-10-20)", () => {
     const LINE = "You've hit your session limit · resets 2am (UTC)";
     const NEXT_2AM = "2026-10-21T02:00:00.000Z";
