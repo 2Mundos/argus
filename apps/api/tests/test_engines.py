@@ -1068,3 +1068,64 @@ def test_dsh_is_opt_in_and_a_version_never_authenticates_it() -> None:
         executor_chains={"standard": ("dsh", "opencode")},
     )
     assert decision_on.executor == "dsh"
+
+
+# -- readiness from current evidence (engines spec 3) -----------------------------------
+
+IMG = "argus-nanoclaw-agent:new"
+
+
+def _by_id(ledger: dict, **kw) -> dict:
+    return {e.id: e for e in catalog.build(ledger, None, None, **kw).engines}
+
+
+def _run(image: str | None = IMG) -> catalog.RunEvidence:
+    return catalog.RunEvidence("ex1", 2, image, datetime(2026, 12, 1, tzinfo=UTC))
+
+
+def test_successful_run_on_current_image_proves_installed_and_validated() -> None:
+    runs = {("antigravity", catalog.EngineLayer.EXECUTOR): _run()}
+    agy = _by_id({}, current_image=IMG, runs=runs)["antigravity"]
+    executor = next(x for x in agy.layers if x.layer is catalog.EngineLayer.EXECUTOR)
+    for fact in (executor.readiness.installed, executor.readiness.validated):
+        assert fact.ok is True
+        assert fact.evidence == "execution ex1 attempt 2"
+        assert fact.image == IMG
+    # The harness layer was not run: installed is shared, validated is not.
+    harness = next(x for x in agy.layers if x.layer is catalog.EngineLayer.HARNESS)
+    assert harness.readiness.installed.ok is True
+    assert harness.readiness.validated.ok is None
+
+
+def test_ledger_recorded_against_another_image_is_not_evidence() -> None:
+    ledger = full_ledger("claude")
+    ledger["claude"]["image"] = "argus-nanoclaw-agent:old"
+    claude = _by_id(ledger, current_image=IMG)["claude"]
+    assert claude.readiness.installed.ok is None
+    assert claude.readiness.validated.ok is None
+    assert IMG in claude.readiness.validated.detail
+    assert "old" in claude.readiness.validated.detail
+    # The same entry still stands for the image it was recorded against.
+    kept = _by_id(ledger, current_image="argus-nanoclaw-agent:old")["claude"]
+    assert kept.readiness.validated.ok is True
+    assert kept.readiness.validated.image == "argus-nanoclaw-agent:old"
+    assert kept.readiness.validated.evidence == f"smoke {NOW}"
+
+
+def test_no_evidence_is_not_checked_and_differs_from_a_failure() -> None:
+    ledger = {"codex": {"installed": {"ok": False, "detail": "missing", "at": NOW}}}
+    by_id = _by_id(ledger, current_image=IMG)
+    unknown = by_id["muse"].readiness.validated
+    assert (unknown.ok, unknown.detail) == (None, "not checked")
+    assert unknown.evidence is None and unknown.image is None
+    failed = by_id["codex"].readiness.installed
+    assert failed.ok is False
+    assert failed.ok != unknown.ok
+
+
+def test_run_without_reported_image_still_counts_and_says_so() -> None:
+    runs = {("muse", catalog.EngineLayer.HARNESS): _run(None)}
+    muse = _by_id({}, current_image=IMG, runs=runs)["muse"]
+    assert muse.readiness.validated.ok is True
+    assert muse.readiness.validated.image is None
+    assert "image" in muse.readiness.validated.detail

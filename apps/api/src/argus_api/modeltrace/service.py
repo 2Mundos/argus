@@ -50,6 +50,7 @@ _EXECUTION_COLS = [
     "delegation_id",
     "run_key",
     "resumed_from",
+    "image",
     "error_code",
     "started_at",
     "ended_at",
