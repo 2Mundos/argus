@@ -12,9 +12,9 @@ import type { EngineCatalog } from "../api";
 import { Accounts } from "./Accounts";
 
 const readiness = {
-  installed: { ok: true, detail: "", at: null },
-  authenticated: { ok: false, detail: "", at: null },
-  validated: { ok: null, detail: "", at: null },
+  installed: { ok: true, detail: "", at: null, evidence: null, image: null },
+  authenticated: { ok: false, detail: "", at: null, evidence: null, image: null },
+  validated: { ok: null, detail: "", at: null, evidence: null, image: null },
 };
 
 const catalog: EngineCatalog = {
@@ -72,9 +72,9 @@ const catalog: EngineCatalog = {
       auth_methods: [],
       version: null,
       readiness: {
-        installed: { ok: true, detail: "", at: null },
-        authenticated: { ok: true, detail: "", at: null },
-        validated: { ok: true, detail: "", at: null },
+        installed: { ok: true, detail: "", at: null, evidence: null, image: null },
+        authenticated: { ok: true, detail: "", at: null, evidence: null, image: null },
+        validated: { ok: true, detail: "", at: null, evidence: null, image: null },
       },
       usable: true,
       layers: [],

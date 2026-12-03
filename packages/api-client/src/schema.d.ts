@@ -8166,6 +8166,8 @@ export interface components {
             executor?: ("claude" | "codex" | "opencode" | "agent" | "copilot" | "agy" | "dsh" | "muse") | null;
             /** Id */
             id: string;
+            /** Image */
+            image?: string | null;
             /** Key */
             key: string;
             /**
@@ -15205,6 +15207,10 @@ export interface components {
              * @default not checked
              */
             detail: string;
+            /** Evidence */
+            evidence: string | null;
+            /** Image */
+            image: string | null;
             /** Ok */
             ok: boolean | null;
         };
@@ -15313,6 +15319,8 @@ export interface components {
             evidence_reason?: ("engine_output_has_no_model" | "executor_not_verified" | "engine_not_verified" | "run_not_started") | null;
             /** Executor */
             executor?: ("claude" | "codex" | "opencode" | "agent" | "copilot" | "agy" | "dsh" | "muse") | null;
+            /** Image */
+            image?: string | null;
             /** Key */
             key: string;
             /**

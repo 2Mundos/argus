@@ -1,4 +1,5 @@
 import contextlib
+from datetime import datetime
 from typing import Any, Literal
 
 from argus_core.accounts import AccountState
@@ -6,6 +7,7 @@ from argus_core.criteria_safe import criteria_is_effective
 from argus_core.engines import (
     AccountsSummary,
     EngineCatalog,
+    EngineLayer,
     LocalAttempt,
     LocalRunRequest,
     LocalRunResult,
@@ -79,6 +81,39 @@ async def _account_summaries(
     return out
 
 
+async def _run_evidence(
+    db: DbDep, current_image: str | None
+) -> dict[tuple[str, EngineLayer], catalog_mod.RunEvidence]:
+    """The latest successful execution per (engine, layer). A run that reported another
+    image is no evidence for the current one; one that reported none still counts."""
+    sql = (
+        "SELECT id, attempt, image, layer, engine, executor,"
+        " COALESCE(ended_at, recorded_at) AS at FROM model_executions"
+        " WHERE state = 'succeeded'"
+    )
+    args: tuple[str, ...] = ()
+    if current_image:
+        sql += " AND (image IS NULL OR image = ?)"
+        args = (current_image,)
+    out: dict[tuple[str, EngineLayer], catalog_mod.RunEvidence] = {}
+    async with db.read() as conn, conn.execute(sql + " ORDER BY at DESC", args) as cur:
+        async for row in cur:
+            eid = catalog_mod.engine_of(row["engine"], row["executor"])
+            layer = (
+                EngineLayer.HARNESS
+                if row["layer"] == "harness"
+                else EngineLayer.EXECUTOR
+            )
+            if eid and (eid, layer) not in out:
+                out[eid, layer] = catalog_mod.RunEvidence(
+                    row["id"],
+                    row["attempt"],
+                    row["image"],
+                    datetime.fromisoformat(row["at"]),
+                )
+    return out
+
+
 async def _catalog(
     request: Request, settings: Any, db: DbDep, secrets: SecretStore
 ) -> EngineCatalog:
@@ -98,6 +133,8 @@ async def _catalog(
         local_validated_event=event_validated,
         accounts=await _account_summaries(db, secrets),
         dsh_enabled=settings.dsh_enabled,
+        current_image=settings.nanoclaw_agent_image,
+        runs=await _run_evidence(db, settings.nanoclaw_agent_image),
     )
 
 

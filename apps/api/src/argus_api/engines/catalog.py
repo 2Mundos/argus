@@ -2,7 +2,9 @@
 from the ledger and the local server, never assumed (engines spec 3)."""
 
 import json
+from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from argus_core.accounts import LOCAL_PROVIDER
 from argus_core.engines import (
@@ -154,6 +156,72 @@ def read_ledger(path: Path | None) -> dict:
     return data.get("engines", {}) if isinstance(data, dict) else {}
 
 
+class RunEvidence(NamedTuple):
+    """A recorded successful execution: proof the binary ran and did the work."""
+
+    execution_id: str
+    attempt: int
+    image: str | None  # None: the producer did not report it
+    at: datetime | None
+
+
+# The execution record names the executor CLI; the catalogue names the engine.
+_EXECUTOR_ENGINE = {"agy": "antigravity", "agent": "cursor-agent"}
+_STALE_KEYS = ("installed", "validated", "layers", "tools", "version")
+
+
+def engine_of(engine: str | None, executor: str | None) -> str | None:
+    name = engine or executor
+    return _EXECUTOR_ENGINE.get(name, name) if name else None
+
+
+def _fresh(rec: dict, current_image: str | None) -> dict:
+    """Facts recorded against another image say nothing about the one serving now:
+    they become an absence that names both images, never a verdict."""
+    recorded = rec.get("image")
+    if not current_image or not recorded or recorded == current_image:
+        return rec
+    stale = {
+        "ok": None,
+        "detail": f"recorded against {recorded}, now serving {current_image}",
+    }
+    out = {k: v for k, v in rec.items() if k not in _STALE_KEYS}
+    out["installed"] = out["validated"] = stale
+    return out
+
+
+def _stamp(r: Readiness, rec: dict) -> Readiness:
+    """Name the smoke a ledger fact came from and the image it was recorded against."""
+    update = {}
+    for name in _FACTS:
+        fact = getattr(r, name)
+        if fact.ok is not None and fact.evidence is None:
+            at = f" {fact.at.isoformat()}" if fact.at else ""
+            update[name] = fact.model_copy(
+                update={"evidence": f"smoke{at}", "image": rec.get("image")}
+            )
+    return r.model_copy(update=update)
+
+
+def _with_runs(
+    r: Readiness, own: RunEvidence | None, other: RunEvidence | None
+) -> Readiness:
+    """A successful run on the current image proves `installed` (either layer: the
+    image is shared) and `validated` (this layer only). It outranks the ledger."""
+    update = {}
+    for name, run in (("installed", own or other), ("validated", own)):
+        if run is not None:
+            update[name] = Fact(
+                ok=True,
+                detail="ran successfully"
+                + ("" if run.image else "; the run did not report its image"),
+                at=run.at,
+                evidence=f"execution {run.execution_id} attempt {run.attempt}",
+                image=run.image,
+            )
+    return r.model_copy(update=update)
+
+
 def _readiness(record: dict) -> Readiness:
     facts: dict[str, Fact] = {}
     for name in _FACTS:
@@ -226,21 +294,31 @@ def build(
     local_validated_event: Fact | None = None,
     accounts: dict[str, AccountsSummary] | None = None,
     dsh_enabled: bool = False,
+    current_image: str | None = None,
+    runs: dict[tuple[str, EngineLayer], RunEvidence] | None = None,
 ) -> EngineCatalog:
     """`accounts` maps an account provider to its registry counts; None means the
-    registry was not consulted and the ledger alone decides."""
+    registry was not consulted and the ledger alone decides. `current_image` is the
+    image now serving the pool: ledger facts recorded against another one are
+    dropped. `runs` holds the latest successful execution per (engine, layer) on
+    that image; it makes the engine installed and validated without a ledger entry."""
+    runs = runs or {}
     entries: list[EngineEntry] = []
     for eid, label, layer_ids, axes, auth, notes in (
         *_DECLARED,
         *((_DSH,) if dsh_enabled else ()),
     ):
-        rec = ledger.get(eid, {})
+        rec = _fresh(ledger.get(eid, {}), current_image)
         summary: AccountsSummary | None = None
         if accounts is not None and axes.account_provider:
             summary = accounts.get(axes.account_provider, AccountsSummary(leasable=0))
         layers: list[LayerState] = []
         for layer in layer_ids:
-            r = _layer_readiness(rec, layer, layer is layer_ids[0])
+            r = _stamp(_layer_readiness(rec, layer, layer is layer_ids[0]), rec)
+            other = next((x for x in layer_ids if x is not layer), None)
+            r = _with_runs(
+                r, runs.get((eid, layer)), runs.get((eid, other)) if other else None
+            )
             if summary is not None:
                 r = _with_registry(r, summary)
             layers.append(

@@ -11017,6 +11017,18 @@
             "title": "Id",
             "type": "string"
           },
+          "image": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image"
+          },
           "key": {
             "title": "Key",
             "type": "string"
@@ -31871,6 +31883,28 @@
             "title": "Detail",
             "type": "string"
           },
+          "evidence": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence"
+          },
+          "image": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image"
+          },
           "ok": {
             "anyOf": [
               {
@@ -31886,7 +31920,9 @@
         "required": [
           "ok",
           "detail",
-          "at"
+          "at",
+          "evidence",
+          "image"
         ],
         "title": "Fact",
         "type": "object"
@@ -32223,6 +32259,18 @@
               }
             ],
             "title": "Executor"
+          },
+          "image": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image"
           },
           "key": {
             "title": "Key",

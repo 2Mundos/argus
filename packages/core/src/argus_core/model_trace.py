@@ -113,6 +113,9 @@ class ExecutionReport(BaseModel):
         default=None, max_length=200
     )  # account usage correlation
     resumed_from: str | None = None  # `key` of the execution this one resumes
+    image: str | None = Field(
+        default=None, max_length=300
+    )  # the worker image the run happened in; null: not reported
     error_code: str | None = None
     started_at: AwareDatetime | None = None  # null: the model never started
     ended_at: AwareDatetime | None = None

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-11-27
+updated: 2026-12-03
 ---
 
 # Engines, executors and the local model
@@ -159,6 +159,23 @@ In scope:
   `layers.<harness|executor>` on the row; the flat `installed`/`authenticated`
   are shared by both layers and the flat `validated` applies to the primary layer
   only, so executor validation of Claude or Codex needs `layers.executor.validated`.
+- **Readiness comes from current evidence, not a frozen file.** For each cloud
+  engine layer the catalogue takes, in order: (1) a recorded **successful
+  execution** (`model_executions`, `state = succeeded`; harness rows count for the
+  harness layer, delegate rows for the executor layer, `agy` is `antigravity` and
+  `agent` is `cursor-agent`) makes `installed` true (from either layer, the image is
+  shared) and `validated` true (that layer only) with no ledger entry; (2) otherwise
+  the ledger fact, but only when its row's `image` equals the image now serving the
+  pool (`ARGUS_NANOCLAW_AGENT_IMAGE`); a row recorded against another image has its
+  `installed`, `validated`, `tools`, per-layer facts and `version` dropped, and the
+  facts read `ok: null` with a detail naming both images; (3) otherwise `ok: null`,
+  `not checked`. `ok: null` is an absence of evidence and differs from `ok: false`,
+  a recorded negative. A run counts for the current image when it reports that image
+  (`image` on the execution report) or reports none (then the fact says so and
+  carries no image); a run that reports another image is no evidence. `authenticated`
+  stays the account registry's and the ledger's. Every non-null fact names its
+  `evidence` (`execution <id> attempt <n>` or `smoke <timestamp>`) and the `image`
+  it applies to (null when the run did not report one).
 - **Local validation from real runs.** `POST /api/engines/local/run` (and MCP
   `run_local`) records `engine.local_run` with `validation_identity` and whether
   criteria were effective. Only `accepted` with effective criteria can satisfy

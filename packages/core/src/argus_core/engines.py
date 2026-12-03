@@ -34,6 +34,10 @@ class Fact(BaseModel):
     ok: bool | None = None
     detail: str = "not checked"
     at: datetime | None = None
+    # Where the fact came from (`execution <id> attempt <n>`, `smoke <timestamp>`) and
+    # the image it applies to; both None on an absence (ok None, "not checked").
+    evidence: str | None = None
+    image: str | None = None
 
 
 class Readiness(BaseModel):

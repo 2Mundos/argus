@@ -711,3 +711,27 @@ def test_selection_report_rejects_mislabeled_kinds() -> None:
             reason_code="error",
             to_model="m",
         )
+
+
+def test_recorded_run_makes_the_engine_ready_without_a_ledger(client, agent) -> None:
+    task_id, attempt = claimed(client, agent)
+    run = delegate(
+        executor="agy",
+        provider="google",
+        state="succeeded",
+        started_at="2026-12-01T10:00:00Z",
+        image="img:new",
+    )
+    assert post(client, agent, task_id, attempt, [run]).status_code == 200
+
+    def agy() -> dict:
+        engines = client.get("/api/engines").json()["engines"]
+        return next(e for e in engines if e["id"] == "antigravity")
+
+    # No image configured: the run counts, with the image it reported.
+    fact = next(x for x in agy()["layers"] if x["layer"] == "executor")["readiness"][
+        "validated"
+    ]
+    assert fact["ok"] is True and fact["image"] == "img:new"
+    assert fact["evidence"].startswith("execution ") and "attempt" in fact["evidence"]
+    assert agy()["readiness"]["installed"]["ok"] is True
