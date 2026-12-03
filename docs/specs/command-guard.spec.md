@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-11-24
+updated: 2026-12-03
 ---
 
 # Command guard
@@ -210,8 +210,7 @@ None.
   per-attempt limit, stale attempt, rule validation, redaction and bounds, task state
   unchanged) and the transcript detection and posting
   (`integrations/nanoclaw/argus-command-blocked.test.ts`) on synthetic transcripts; the claim-time presence
-  check against a stubbed session image (`argus-guard.test.ts`,
-  `argus-single-layer.test.ts`); the pool-start check against a fake target
+  check against a stubbed session image (`argus-guard.test.ts`); the pool-start check against a fake target
   (`apps/api/tests/test_launch.py`: missing, malformed, registered with the
   shipped settings, unverifiable, guard off).
 - Verified live (2026-11-24) inside the project agent image
