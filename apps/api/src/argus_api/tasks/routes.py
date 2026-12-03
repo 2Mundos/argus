@@ -603,9 +603,7 @@ async def get_task(
 ) -> views.TaskRead:
     async with db.snapshot() as snap:
         await require_task_readable(snap.conn, caller, task_id)
-        return await views.read_task(
-            snap.conn, task_id, snap.now, request.app.state.pr_checker
-        )
+        return await views.read_task(snap.conn, task_id, snap.now)
 
 
 @router.get("/{task_id}/reviews")
@@ -625,15 +623,13 @@ async def get_review_rounds(
 async def get_process(
     task_id: str, request: Request, db: DbDep, caller: CallerDep
 ) -> DeliveryProcess:
-    """Refresh and return the task's delivery process: effective policy with source
-    and revision per field, every step with its skip, wait or block reason, and the
-    typed next action. Unread evidence fails closed."""
+    """The task's stored delivery process: effective policy with source and revision
+    per field, every step with its skip, wait or block reason, and the typed next
+    action. Transitions and forge events refresh it; only a task never refreshed is
+    read and refreshed here. Unread evidence fails closed."""
     async with db.read() as conn:
         await require_task_readable(conn, caller, task_id)
-        task = await service.get_task(conn, task_id)
-        forge = await task_process.read_forge(conn, request.app.state.pr_checker, task)
-    async with db.write() as tx:
-        return await task_process.refresh(tx, task_id, forge)
+    return await task_process.current(db, request.app.state.pr_checker, task_id)
 
 
 @router.get("/{task_id}/delivery")

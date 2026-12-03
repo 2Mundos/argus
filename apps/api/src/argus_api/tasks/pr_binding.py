@@ -318,7 +318,12 @@ async def bind(
                 "previous_head_sha": previous.get("head_sha") if previous else None,
             },
         )
-        return await service.get_task(tx.conn, task_id)
+    # The forge read behind the bind is a forge event: store it on the projection.
+    from argus_api.tasks import delivery_process
+
+    await delivery_process.refresh_task(db, checker, task_id)
+    async with db.read() as conn:
+        return await service.get_task(conn, task_id)
 
 
 async def _repository(

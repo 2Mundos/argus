@@ -253,6 +253,10 @@ async def _apply(
         await routine_findings.after_succeeded_run(
             tx, row["created_by"].removeprefix("routine:"), row["id"]
         )
+    # Imported here: the projection reads the task service, which imports us.
+    from argus_api.tasks import delivery_process
+
+    await delivery_process.refresh_stored(tx, row["id"])
     return new
 
 

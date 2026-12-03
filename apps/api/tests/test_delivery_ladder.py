@@ -106,8 +106,11 @@ class Ladder(Handoff):
         )
 
     def steps(self) -> dict[str, str]:
-        """The persisted process, refreshed through the API."""
+        """The persisted process, after a forge event refreshed it."""
         self.checker._cache.clear()
+        asyncio.run(
+            delivery_process.refresh_task(self.db, self.checker, self.parent_id)
+        )
         res = self.client.get(f"/api/tasks/{self.parent_id}/process")
         assert res.status_code == 200, res.text
         return {s["kind"]: s["status"] for s in res.json()["steps"]}
@@ -396,7 +399,6 @@ def test_crash_between_dispatch_and_ack_repeats_no_review_or_merge(
     flow.bind()
     assert flow.complete(1, "ready").status_code == 200
     assert flow.reviewers() == 1  # the run end already spawned the reviewer
-    flow.enqueue_handoff()
     flow.reconcile()
     assert flow.reviewers() == 1
     assert flow.dispatches() == [("review_handoff", "done")]
@@ -449,7 +451,7 @@ def test_repeated_dispatch_failure_ends_in_one_blocker_and_no_effect(
     flow.start()
     flow.bind()
     assert flow.complete(1, "ready").status_code == 200
-    flow.enqueue_handoff()  # the forge is down for every reconcile
+    # The run end enqueued the handoff; the forge is down for every reconcile.
 
     async def down(*_: Any, **__: Any) -> None:
         raise RuntimeError("forge down")

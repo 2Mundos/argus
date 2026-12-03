@@ -34,7 +34,7 @@ from argus_core.settings import (
 )
 from argus_core.tasks import Deliverable, Task
 
-from argus_api.db import Tx
+from argus_api.db import Database, Tx
 from argus_api.events import record
 from argus_api.settings import service as settings_svc
 from argus_api.tasks import deliverable, delivery, readiness
@@ -46,6 +46,14 @@ log = logging.getLogger(__name__)
 REVISED_EVENT = "task.delivery_process_revised"
 _ACTOR = "system:delivery_process"
 _SHA = 40
+_LADDERED = frozenset(
+    {
+        Deliverable.BRANCH,
+        Deliverable.PR_OPEN,
+        Deliverable.PR_GREEN,
+        Deliverable.PR_MERGED,
+    }
+)
 # Fixed by the process itself, not by a setting (task delivery spec 3.2).
 _CI_LAYERS: dict[str, Any] = {"default": True}
 
@@ -231,8 +239,56 @@ async def read_forge(
         return None
 
 
+async def stored_delivery(conn: aiosqlite.Connection, task_id: str) -> Delivery | None:
+    """The forge read behind the stored projection, as the last refresh saw it. None
+    when the task was never refreshed from a forge read (or the document no longer
+    validates): consumers then know nothing about the PR, never `merged`."""
+    async with conn.execute(
+        "SELECT delivery_forge FROM tasks WHERE id = ?", (task_id,)
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None or not row[0]:
+        return None
+    try:
+        return Delivery.model_validate_json(row[0])
+    except ValueError:
+        return None
+
+
+async def refresh_stored(tx: Tx, task_id: str) -> DeliveryProcess | None:
+    """Rebuild the projection at a task transition. No forge read happens inside a
+    write, so the forge facts are the last stored read; their `observed_at` shows how
+    old they are. A task with no delivery ladder and no projection has nothing to
+    refresh."""
+    task = await get_task(tx.conn, task_id)
+    if task.delivery_process is None and task.deliverable not in _LADDERED:
+        return None
+    return await refresh(tx, task_id, await stored_delivery(tx.conn, task_id))
+
+
+async def refresh_task(
+    db: Database, checker: delivery.PrChecker, task_id: str
+) -> DeliveryProcess:
+    """A forge event: read the forge, then refresh in its own write."""
+    async with db.read() as conn:
+        task = await get_task(conn, task_id)
+        forge = await read_forge(conn, checker, task)
+    async with db.write() as tx:
+        return await refresh(tx, task_id, forge)
+
+
+async def current(
+    db: Database, checker: delivery.PrChecker, task_id: str
+) -> DeliveryProcess:
+    """The stored projection; a task never refreshed is read and refreshed once."""
+    async with db.read() as conn:
+        stored = (await get_task(conn, task_id)).delivery_process
+    return stored if stored is not None else await refresh_task(db, checker, task_id)
+
+
 async def refresh(tx: Tx, task_id: str, forge: Delivery | None) -> DeliveryProcess:
-    """Rebuild, store, and audit a changed effective policy revision."""
+    """Rebuild, store, and audit a changed effective policy revision. A forge read is
+    kept beside the projection for the consumers; an unread (`None`) keeps the last."""
     task = await get_task(tx.conn, task_id)
     process = build_process(
         task_id=task.id,
@@ -263,7 +319,12 @@ async def refresh(tx: Tx, task_id: str, forge: Delivery | None) -> DeliveryProce
         )
     # Not `updated_at`: a projection refresh is not an edit of the task.
     await tx.conn.execute(
-        "UPDATE tasks SET delivery_process = ? WHERE id = ?",
-        (process.model_dump_json(), task.id),
+        "UPDATE tasks SET delivery_process = ?,"
+        " delivery_forge = COALESCE(?, delivery_forge) WHERE id = ?",
+        (
+            process.model_dump_json(),
+            forge.model_dump_json() if forge is not None else None,
+            task.id,
+        ),
     )
     return process

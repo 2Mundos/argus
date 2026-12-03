@@ -280,3 +280,14 @@ def add_forge(
     )
     assert res.status_code == 201, res.text
     return res.json()
+
+
+def refresh_delivery(client: TestClient, task_id: str) -> None:
+    """A forge event for the task: read the forge and refresh the stored projection."""
+    import asyncio
+
+    from argus_api.tasks import delivery_process
+
+    state = client.app.state
+    state.pr_checker._cache.clear()
+    asyncio.run(delivery_process.refresh_task(state.db, state.pr_checker, task_id))

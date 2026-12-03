@@ -26,9 +26,9 @@ event for a changed policy revision.
 
 # 2. Non-Goals
 
-- Driving anything from the projection. The finalization gates, the merge gate and
-  `argus-task` keep their own checks; this projection reports, it does not decide a
-  transition (see Open items).
+- Driving finalization from the projection. The completion gate and `argus-task` keep
+  their own checks (see Open items); the merge gate and the task view read the stored
+  forge facts, but the projection still decides no transition.
 - Spawning reviewers or completing a worker attempt.
 - New progress kinds. `next_action.progress_kind` uses only the existing
   `ProgressKind` values.
@@ -43,6 +43,11 @@ Migration `0097_task_delivery_process.sql` adds `tasks.delivery_process`, a JSON
 document matching `DeliveryProcess`, or `NULL` when never refreshed. A stored document
 that no longer validates reads as `NULL`. A refresh does not bump `updated_at`: it is
 not an edit of the task.
+
+Migration `0100_task_delivery_forge.sql` adds `tasks.delivery_forge`, the last forge
+read (`Delivery`) behind the stored projection, or `NULL` when never refreshed. A
+refresh that read the forge writes both columns; one that did not (a transition) keeps
+the stored forge read. A stored value that no longer validates reads as `NULL`.
 
 ## 3.2 Precedence
 
@@ -181,8 +186,14 @@ approval becomes `pending` and the checks and forge review `unknown`, all with
 
 ## 3.7 Reads
 
-`GET /api/tasks/{id}/process` reads the forge, then refreshes, stores and returns the
-projection. Task reads include the stored `delivery_process`. MCP `get_task_process`
+The projection is refreshed on every task state transition (reusing the stored forge
+read, no forge call) and on the forge events Argus ingests: a PR bound to the task, a
+review settling, reconciliation and the claim (forge read outside the write
+transaction). `GET /api/tasks/{id}/process` and task reads return the stored
+projection; only a task never refreshed is read from the forge and refreshed on first
+read. A never-refreshed task has no stored forge facts, so it never reads as `merged`.
+The merge gate (`decide_merge`, `pr_gate`), merge resume and the task view read the
+stored forge facts, not the forge. Task reads include the stored `delivery_process`. MCP `get_task_process`
 calls the route. The claim refreshes the projection (forge read outside the write
 transaction) and returns it as `delivery_process`.
 
@@ -269,9 +280,8 @@ approval finds the attempt already earned and does nothing.
 
 ## Open items
 
-- Refresh on task transitions and forge events, not only on read.
-- Consumers: finalization, the merge gate, the inbox and `argus-task` reading the
-  projection instead of re-deriving it.
+- Consumers still reading the forge: the finalization completion gate and `argus-task`
+  should read the stored projection instead of re-deriving it.
 
 # 4. Open Questions
 
@@ -290,6 +300,9 @@ None.
 - `apps/api/src/argus_api/settings/service.py`
 - `apps/api/src/argus_api/mcp_server.py`
 - `apps/api/src/argus_api/db/migrations/0097_task_delivery_process.sql`
+- `apps/api/src/argus_api/db/migrations/0100_task_delivery_forge.sql`,
+  `tasks/transitions.py`, `tasks/views.py`, `tasks/merge_resume.py`,
+  `tasks/review_settle.py`, `tasks/pr_binding.py`
 - `apps/api/src/argus_api/db/migrations/0098_task_delivery_dispatch.sql`, `tasks/delivery_dispatch.py`, `argus_core/delivery_dispatch.py`
 - `apps/dashboard/src/views/TaskDetail.tsx`, `apps/dashboard/src/deliveryProcess.ts`
 - `integrations/nanoclaw/argus-task.mjs`, `argus-delivery-process.ts`, `argus.ts`
@@ -297,7 +310,8 @@ None.
   `apps/api/tests/test_task_delivery_process.py`, `apps/api/tests/test_task_delivery.py`,
   `packages/core/tests/test_delivery_handoff.py`, `apps/api/tests/test_delivery_handoff.py`,
   `packages/core/tests/test_delivery_dispatch.py`, `apps/api/tests/test_delivery_dispatch.py`,
-  `apps/api/tests/test_delivery_ladder.py`
+  `apps/api/tests/test_delivery_ladder.py`,
+  `apps/api/tests/test_delivery_projection_refresh.py`
 
 ## Verification boundary
 
