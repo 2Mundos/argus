@@ -151,7 +151,7 @@ pnpm run build && ~/path/to/argus/integrations/nanoclaw/install.sh . >/dev/null 
 pnpm exec vitest run src/channels/
 ```
 
-`provision.sh check` runs only the suites named on the `pnpm exec vitest run` line in `provision.sh`; that includes the two preflight suites (`argus-repo-preflight.test.ts`, `argus-onecli-preflight-lease.test.ts`). `integrations/nanoclaw/tests/test_nanoclaw_vitest_list.py` (in `make test`) enforces: every `*.test.ts` that `install.sh` copies into `src/channels` or `src/gateway-providers` is on that line or in the test's `EXEMPT` dict (each with a reason: image-gated, e2e, or untriaged); stale exemptions fail too. Add new installed suites to the line, not to `EXEMPT`.
+`provision.sh check` runs only the suites named on the `pnpm exec vitest run` line in `provision.sh`; that includes the two preflight suites (`argus-repo-preflight.test.ts`, `argus-onecli-preflight-lease.test.ts`). `integrations/nanoclaw/tests/test_nanoclaw_vitest_list.py` (in `make test`) enforces: every `*.test.ts` that `install.sh` copies into `src/channels` or `src/gateway-providers` is on that line or in the test's `EXEMPT` dict (each with a reason: image-gated, e2e, or untriaged); stale exemptions fail too. Add new installed suites to the line, not to `EXEMPT`. After the suite, `install-upgrade.test.mjs` runs `install.sh` over a copy of that checkout seeded with the retired single-layer module's sources and build output, asserts they are removed and the current files installed, and builds the copy.
 
 Rebuild the agent image (`provision.sh`, `ARGUS_NANOCLAW_ENGINES=1` on an engines
 node) only when the image's own inputs change (`container/Dockerfile`, CLI tools,
