@@ -13,7 +13,7 @@
  */
 import { log } from "../log.js";
 import { createFencedReader } from "./argus-fenced-relay.js";
-import { pullRequestsOf } from "./argus-single-layer.js";
+import { pullRequestsOf } from "./argus-pr-urls.js";
 
 /** Where the delegate appends milestones; keep in step with engines/milestones.mjs. */
 export const MILESTONE_RELAY_FILE = "argus-milestones.jsonl";

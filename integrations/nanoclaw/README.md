@@ -151,7 +151,7 @@ pnpm run build && ~/path/to/argus/integrations/nanoclaw/install.sh . >/dev/null 
 pnpm exec vitest run src/channels/
 ```
 
-`provision.sh check` runs only the suites named on the `pnpm exec vitest run` line in `provision.sh`; that includes the two preflight suites (`argus-repo-preflight.test.ts`, `argus-onecli-preflight-lease.test.ts`). `integrations/nanoclaw/tests/test_nanoclaw_vitest_list.py` (in `make test`) enforces: every `*.test.ts` that `install.sh` copies into `src/channels` or `src/gateway-providers` is on that line or in the test's `EXEMPT` dict (each with a reason: image-gated, e2e, or untriaged); stale exemptions fail too. Add new installed suites to the line, not to `EXEMPT`.
+`provision.sh check` runs only the suites named on the `pnpm exec vitest run` line in `provision.sh`; that includes the two preflight suites (`argus-repo-preflight.test.ts`, `argus-onecli-preflight-lease.test.ts`). `integrations/nanoclaw/tests/test_nanoclaw_vitest_list.py` (in `make test`) enforces: every `*.test.ts` that `install.sh` copies into `src/channels` or `src/gateway-providers` is on that line or in the test's `EXEMPT` dict (each with a reason: image-gated, e2e, or untriaged); stale exemptions fail too. Add new installed suites to the line, not to `EXEMPT`. After the suite, `install-upgrade.test.mjs` runs `install.sh` over a copy of that checkout seeded with the retired single-layer module's sources and build output, asserts they are removed and the current files installed, and builds the copy.
 
 Rebuild the agent image (`provision.sh`, `ARGUS_NANOCLAW_ENGINES=1` on an engines
 node) only when the image's own inputs change (`container/Dockerfile`, CLI tools,
@@ -439,16 +439,13 @@ and the SQLite mailbox; otherwise the attempt falls back to a fresh session. It
 is proven only against a fake API (`scripts/quota-resume-spike.sh`). A real
 two-account run is in the spec's verification boundary.
 
-## Single-layer experiment (off by default)
+## Single-layer routes
 
-With `ARGUS_SINGLE_LAYER=claude` and `ARGUS_SINGLE_LAYER_ASSIGNMENT=<file>` (from
-`scripts/single_layer_ab.py assign`), a claim the file assigns to `single_layer`
-runs the Claude harness on the implementation-tier model with no `argus-delegate`
-hop ([spec](../../docs/specs/single-layer-experiment.spec.md)). Any other flag
-value is refused with a logged reason, and an ineligible claim runs the default
-path with a recorded fallback. The flag is read at host start. No experiment
-result exists. The operator procedure is the
-[runbook](../../docs/runbooks/2026-11-04.single-layer-experiment.ref.md).
+The P7 single-layer A/B arm (`ARGUS_SINGLE_LAYER`) was removed; the host no longer
+reads that flag. Single-layer routes are per-difficulty
+[execution chains](../../docs/specs/execution-chains.spec.md); the old experiment is
+recorded in the superseded
+[spec](../../docs/specs/single-layer-experiment.spec.md).
 
 ## Task inputs
 

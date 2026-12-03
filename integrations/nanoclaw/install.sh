@@ -36,15 +36,17 @@ cp "$here/argus-fenced-relay.ts" "$target/src/channels/argus-fenced-relay.ts"
 cp "$here/argus-fenced-relay.test.ts" "$target/src/channels/argus-fenced-relay.test.ts"
 cp "$here/argus-milestone-relay.ts" "$target/src/channels/argus-milestone-relay.ts"
 cp "$here/argus-milestone-relay.test.ts" "$target/src/channels/argus-milestone-relay.test.ts"
+cp "$here/argus-pr-urls.ts" "$target/src/channels/argus-pr-urls.ts"
+cp "$here/argus-pr-urls.test.ts" "$target/src/channels/argus-pr-urls.test.ts"
+rm -f "$target/src/channels"/argus-single-layer{,.test}.ts
+rm -f "$target/dist/channels"/argus-single-layer{,.test}.{js,js.map,d.ts,d.ts.map}
+cp "$here/argus-pr-relay.test.ts" "$target/src/channels/argus-pr-relay.test.ts"
 cp "$here/argus-provisional-usage-relay.ts" "$target/src/channels/argus-provisional-usage-relay.ts"
 cp "$here/argus-provisional-usage-relay.test.ts" "$target/src/channels/argus-provisional-usage-relay.test.ts"
 cp "$here/argus-changes-relay.ts" "$target/src/channels/argus-changes-relay.ts"
 # argus-task attach bridge (task-helpers spec 3.10): the host side of the worker's artifact upload.
 cp "$here/argus-attach-relay.ts" "$target/src/channels/argus-attach-relay.ts"
 cp "$here/argus-command-blocked.ts" "$target/src/channels/argus-command-blocked.ts"
-# Single-layer coding run experiment (single-layer-experiment spec): off by default.
-cp "$here/argus-single-layer.ts" "$target/src/channels/argus-single-layer.ts"
-cp "$here/argus-single-layer.test.ts" "$target/src/channels/argus-single-layer.test.ts"
 cp "$here/argus-changes-relay.test.ts" "$target/src/channels/argus-changes-relay.test.ts"
 cp "$here/argus-command-blocked.test.ts" "$target/src/channels/argus-command-blocked.test.ts"
 cp "$here/argus-workspace.ts" "$target/src/channels/argus-workspace.ts"
