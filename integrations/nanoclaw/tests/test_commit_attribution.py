@@ -814,3 +814,98 @@ def test_push_refuses_an_unfetchable_remote_tip_naming_sha_and_fetch(
     assert ghost in err
     assert "git fetch origin" in err
     assert "fatal:" not in err
+
+
+TRAILER = "Co-authored-by: Copilot Autofix <bot@example.com>"
+
+
+def _merged_main_worker(tmp_path: Path) -> tuple[Path, Path]:
+    """A worker on `feature` (pushed) that merged a main commit carrying a trailer."""
+    bare = tmp_path / "remote.git"
+    subprocess.run(
+        [REAL, "init", "--bare", "-b", "main", str(bare)],
+        check=True,
+        capture_output=True,
+    )
+    other = tmp_path / "other"
+    subprocess.run(
+        [REAL, "clone", str(bare), str(other)], check=True, capture_output=True
+    )
+    _git_ok(other, "config", "user.email", "a@e.com")
+    _git_ok(other, "config", "user.name", "A")
+    _git_ok(other, "checkout", "-b", "main")
+    (other / "f").write_text("1\n")
+    _git_ok(other, "add", "f")
+    _git_ok(other, "commit", "-m", "base")
+    _git_ok(other, "push", "origin", "main")
+    worker = tmp_path / "worker"
+    subprocess.run(
+        [REAL, "clone", str(bare), str(worker)], check=True, capture_output=True
+    )
+    _git_ok(worker, "config", "user.email", "w@e.com")
+    _git_ok(worker, "config", "user.name", "W")
+    _git_ok(worker, "checkout", "-b", "feature")
+    (worker / "g").write_text("g\n")
+    _git_ok(worker, "add", "g")
+    _git_ok(worker, "commit", "-m", "work")
+    _git_ok(worker, "push", "origin", "feature")
+    (other / "f").write_text("2\n")
+    _git_ok(other, "commit", "-am", f"squash\n\n{TRAILER}")
+    _git_ok(other, "push", "origin", "main")
+    _git_ok(worker, "fetch", "origin")
+    _git_ok(worker, "merge", "--no-edit", "origin/main")
+    return worker, other
+
+
+def _local_trailer_commit(worker: Path) -> None:
+    (worker / "h").write_text("h\n")
+    _git_ok(worker, "add", "h")
+    _git_ok(worker, "commit", "--no-verify", "-m", f"bad\n\n{TRAILER}")
+
+
+def test_push_allows_merged_default_branch_commit_with_trailer(
+    tmp_path: Path,
+) -> None:
+    if not REAL:
+        pytest.skip("git not installed")
+    worker, _ = _merged_main_worker(tmp_path)
+    err = attribution.check_push(str(worker), ["git", "push", "origin", "feature"])
+    assert err is None
+
+
+def test_push_refuses_new_local_trailer_commit_on_top_of_merge(
+    tmp_path: Path,
+) -> None:
+    if not REAL:
+        pytest.skip("git not installed")
+    worker, _ = _merged_main_worker(tmp_path)
+    _local_trailer_commit(worker)
+    err = attribution.check_push(str(worker), ["git", "push", "origin", "feature"])
+    assert err and err.startswith("Argus")
+
+
+def test_push_refuses_branch_only_trailer_commit_pushed_elsewhere(
+    tmp_path: Path,
+) -> None:
+    if not REAL:
+        pytest.skip("git not installed")
+    worker, _ = _merged_main_worker(tmp_path)
+    _local_trailer_commit(worker)
+    _git_ok(worker, "push", "origin", "feature")
+    err = attribution.check_push(
+        str(worker), ["git", "push", "origin", "feature:other"]
+    )
+    assert err and err.startswith("Argus")
+
+
+def test_push_fails_closed_when_default_tip_unresolvable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not REAL:
+        pytest.skip("git not installed")
+    worker, _ = _merged_main_worker(tmp_path)
+    monkeypatch.setattr(
+        attribution, "_remote_default_tip", lambda *a, **k: (None, "Argus: no tip")
+    )
+    err = attribution.check_push(str(worker), ["git", "push", "origin", "feature"])
+    assert err and err.startswith("Argus")
