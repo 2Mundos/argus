@@ -161,6 +161,7 @@ import {
   taskMayMerge,
 } from "./argus-merge-auth.js";
 import { createMilestoneRelay, MILESTONE_RELAY_FILE } from "./argus-milestone-relay.js";
+import { pullRequestsOf } from "./argus-pr-urls.js";
 import {
   createProvisionalUsageRelay,
   PROVISIONAL_RELAY_FILE,
@@ -186,7 +187,6 @@ import {
   sessionRepositoryProbe,
   unavailableInjectionEvidence,
 } from "./argus-repo-preflight.js";
-import { pullRequestsOf } from "./argus-pr-urls.js";
 import {
   type ApiErrorFact,
   boundHead,
@@ -1674,59 +1674,59 @@ export function renderTask(
     "",
     ...(direct
       ? [
-            "No delegated executor for this difficulty: do the coding and model work yourself on this harness.",
-            "Do not call argus-delegate. Direct Git, gates, QA, and other shell commands in the checkout are fine.",
-            ...(opts.localHarness ? ["", ...localHarnessRules(null, { direct: true }), ""] : []),
-            ...(opts.customHarness ? ["", ...customHarnessRules(null, { direct: true }), ""] : []),
-            "",
-            ...howToRespond,
-          ]
-        : [
-            "Delegated implementation (mandatory): run all coding/model work through /usr/local/bin/argus-delegate EXECUTOR.",
-            "EXECUTOR is the leased CLI role (claude | codex | opencode | agent | copilot | agy | muse). When Cursor is the selected coding executor, use EXECUTOR agent. For GitHub Copilot use EXECUTOR copilot (the model is always explicit). For Google Antigravity use EXECUTOR agy. For Muse use EXECUTOR muse.",
-            ...(pinned
-              ? pinBlocked
-                ? [
-                    `This task pins EXECUTOR ${pinned.executor} (model ${pinned.model}), which cannot run on the local harness (local_harness_engine_only). Do not switch executor and do not delegate; report the task blocked.`,
-                  ]
-                : [
-                    `This task pins EXECUTOR ${pinned.executor} (model ${pinned.model}): use it for all delegated work; argus-delegate applies the model. Do not switch executor; if it is unavailable (auth_missing or not_installed), report the task blocked.`,
-                  ]
-              : preferredExecutor
-                ? [
-                    `Preferred EXECUTOR for this task: ${preferredExecutor} (the CLI of the best-priority account Argus leased to this worker).`,
-                    ...(trivial
-                      ? [
-                          "This task is trivial: use EXECUTOR agent (Cursor, model from the trivial policy); it is the leased executor.",
-                        ]
-                      : []),
-                  ]
-                : []),
-            ...(opts.localHarness ? ["", ...localHarnessRules(effective), ""] : []),
-            ...(opts.customHarness ? ["", ...customHarnessRules(effective), ""] : []),
-            "Do not invoke agent, cursor-agent, claude, codex, opencode, copilot, agy, or muse directly for implementation — that bypasses",
-            "prepareExecutorEnv (writable private Cursor config), model policy, timeouts, and the JSON delegate report.",
-            "Direct Git, gates, QA, and other non-delegated shell commands in the checkout are fine when they are not a",
-            "substitute for argus-delegate.",
-            "",
-            "Example (normal implementation, not --read-only):",
-            `  /usr/local/bin/argus-delegate ${effective ?? "EXECUTOR"} \\`,
-            "    --cwd <task-checkout> --prompt-file <prompt.txt> --out <task-checkout>/.argus-delegate --timeout <seconds>",
-            "Use the model and retry policy from argus-model-policy.json (or --model / --model-attempt when retrying).",
-            "",
-            "The delegate wrapper may materialize gateway stubs and cli-config metadata in a private writable directory;",
-            "that is authorized and is not a copy of real credentials. Do not chmod or remount read-only seed files, and",
-            "do not read auth.json or other secret material.",
-            "",
-            "Model policy: argus-model-policy.json pins this task policy for argus-delegate. Attach the delegate JSON",
-            "report (last stdout line) as a task artifact. After a failed verification/context limit, retry with",
-            "--model-attempt N --fallback-reason REASON; --model pins an override.",
-            "",
-            "If delegation fails, resume this same task (same Task id above) with the error and artifact context; do not",
-            "treat another task's block or missing Postgres as proof this task cannot proceed.",
-            "",
-            ...howToRespond,
-          ]),
+          "No delegated executor for this difficulty: do the coding and model work yourself on this harness.",
+          "Do not call argus-delegate. Direct Git, gates, QA, and other shell commands in the checkout are fine.",
+          ...(opts.localHarness ? ["", ...localHarnessRules(null, { direct: true }), ""] : []),
+          ...(opts.customHarness ? ["", ...customHarnessRules(null, { direct: true }), ""] : []),
+          "",
+          ...howToRespond,
+        ]
+      : [
+          "Delegated implementation (mandatory): run all coding/model work through /usr/local/bin/argus-delegate EXECUTOR.",
+          "EXECUTOR is the leased CLI role (claude | codex | opencode | agent | copilot | agy | muse). When Cursor is the selected coding executor, use EXECUTOR agent. For GitHub Copilot use EXECUTOR copilot (the model is always explicit). For Google Antigravity use EXECUTOR agy. For Muse use EXECUTOR muse.",
+          ...(pinned
+            ? pinBlocked
+              ? [
+                  `This task pins EXECUTOR ${pinned.executor} (model ${pinned.model}), which cannot run on the local harness (local_harness_engine_only). Do not switch executor and do not delegate; report the task blocked.`,
+                ]
+              : [
+                  `This task pins EXECUTOR ${pinned.executor} (model ${pinned.model}): use it for all delegated work; argus-delegate applies the model. Do not switch executor; if it is unavailable (auth_missing or not_installed), report the task blocked.`,
+                ]
+            : preferredExecutor
+              ? [
+                  `Preferred EXECUTOR for this task: ${preferredExecutor} (the CLI of the best-priority account Argus leased to this worker).`,
+                  ...(trivial
+                    ? [
+                        "This task is trivial: use EXECUTOR agent (Cursor, model from the trivial policy); it is the leased executor.",
+                      ]
+                    : []),
+                ]
+              : []),
+          ...(opts.localHarness ? ["", ...localHarnessRules(effective), ""] : []),
+          ...(opts.customHarness ? ["", ...customHarnessRules(effective), ""] : []),
+          "Do not invoke agent, cursor-agent, claude, codex, opencode, copilot, agy, or muse directly for implementation — that bypasses",
+          "prepareExecutorEnv (writable private Cursor config), model policy, timeouts, and the JSON delegate report.",
+          "Direct Git, gates, QA, and other non-delegated shell commands in the checkout are fine when they are not a",
+          "substitute for argus-delegate.",
+          "",
+          "Example (normal implementation, not --read-only):",
+          `  /usr/local/bin/argus-delegate ${effective ?? "EXECUTOR"} \\`,
+          "    --cwd <task-checkout> --prompt-file <prompt.txt> --out <task-checkout>/.argus-delegate --timeout <seconds>",
+          "Use the model and retry policy from argus-model-policy.json (or --model / --model-attempt when retrying).",
+          "",
+          "The delegate wrapper may materialize gateway stubs and cli-config metadata in a private writable directory;",
+          "that is authorized and is not a copy of real credentials. Do not chmod or remount read-only seed files, and",
+          "do not read auth.json or other secret material.",
+          "",
+          "Model policy: argus-model-policy.json pins this task policy for argus-delegate. Attach the delegate JSON",
+          "report (last stdout line) as a task artifact. After a failed verification/context limit, retry with",
+          "--model-attempt N --fallback-reason REASON; --model pins an override.",
+          "",
+          "If delegation fails, resume this same task (same Task id above) with the error and artifact context; do not",
+          "treat another task's block or missing Postgres as proof this task cannot proceed.",
+          "",
+          ...howToRespond,
+        ]),
   ];
   return lines.join("\n");
 }
