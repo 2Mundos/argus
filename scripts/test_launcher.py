@@ -1084,7 +1084,10 @@ def test_update_reports_a_checkout_it_cannot_prune_and_still_succeeds(env: Env) 
         (root / d).mkdir(parents=True)
     seed_pool(env, "direct", f"{root}/v0.4.0", "v0.4.0")
     env.state["containers"]["worker-1"] = {
-        "image": "w", "running": True, "env": [], "args": [],
+        "image": "w",
+        "running": True,
+        "env": [],
+        "args": [],
         "mounts": [f"bind:{root}/v0.5.0/src:/app"],
     }
     (root / "v0.1.0" / "src").chmod(0o555)
