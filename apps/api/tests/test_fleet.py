@@ -727,6 +727,25 @@ async def test_exits_after_a_drain_are_not_crashes(
         assert (await fleet.get_pool(conn, "web")).status == "ok"
 
 
+async def test_operator_recycle_is_not_a_crash(
+    db: Database, registry: TargetRegistry, target: FakeTarget, clock: FakeClock
+) -> None:
+    """Both replicas stopped cleanly (exit 0, SIGTERM handled), twice inside the window."""
+    await make_pool(db, desired=2)
+    await tick(db, registry)
+    for _ in range(2):
+        for inst in await instances(db):
+            clock.advance(2)
+            target.exit(inst.provider_ref, code=0)
+        await tick(db, registry)  # confirmed stopped; replaced at once
+        await tick(db, registry)
+    assert len(target.started) == 6
+    async with db.read() as conn:
+        pool = await fleet.get_pool(conn, "web")
+    assert pool.status == "ok"
+    assert pool.last_error is None
+
+
 def _sandboxed_pool(**nanoclaw: object) -> PoolUpsert:
     from argus_core.fleet import DockerOptions, NanoclawOptions
 
