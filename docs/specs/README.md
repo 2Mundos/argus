@@ -75,7 +75,7 @@ Every spec in this directory with its status, kept in sync by
 | [Review policy: review tiers by changed path, observed before enforced](review-policy.spec.md) | `implemented` |
 | [Routines](routines.spec.md) | `implemented` |
 | [Security hardening (2026-10-20 review, medium/low)](security-hardening.spec.md) | `implemented` |
-| [Session continuity: one attempt stays one session](session-continuity.spec.md) | `partial` |
+| [Session continuity: one attempt stays one session](session-continuity.spec.md) | `implemented` |
 | [Settings](settings.spec.md) | `implemented` |
 | [Single-layer experiment: the Claude harness codes without the delegate hop](single-layer-experiment.spec.md) | `superseded` |
 | [Lightweight Single-Node Spec](single-node.spec.md) | `implemented` |

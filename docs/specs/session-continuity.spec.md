@@ -1,7 +1,7 @@
 ---
-status: partial
+status: implemented
 created: 2026-11-30
-updated: 2026-11-30
+updated: 2026-12-03
 ---
 
 # Session continuity: one attempt stays one session
@@ -355,17 +355,11 @@ not an open product choice.
 - **Living specs:** On implementation, rewrite the matching sections of the
   specs listed in section 1 so they match this contract.
 
-## Open items
-
-- Living-spec polish still outstanding: stall visibility and task continuation
-  (execution chains, account selection, failure classes, quota resume, task
-  steering, and worker lifecycle §3.9 updated).
-- Real-provider Claude resume verification (opt-in; same bar as quota resume).
-
 ## Verification boundary
 
-Partly built (`apps/api/tests/test_session_continuity.py` covers ask/quota pause,
-resume steers, reaper skips, release→blocked). Remaining coverage:
+Built and covered in CI by `apps/api/tests/test_session_continuity.py` (ask/quota
+pause, resume steers, reaper skips, release→blocked) and the chain cases in
+`apps/api/tests/test_execution_routes_api.py`. The contract:
 
 - `ask` and `quota` pauses on `steer`-capable workers keep `attempt`, assignee,
   and session thread, keep leases renewed while valid, skip `flag_quiet`,
@@ -399,5 +393,8 @@ resume steers, reaper skips, release→blocked). Remaining coverage:
   model, and refuses a concurrent second executor process or a mid-attempt
   executor/model switch.
 
-Real provider resume stays out of CI. It is an operator run on a disposable
-node, the same bar as [quota resume](quota-resume.spec.md).
+Real provider resume stays out of CI. It is an operator procedure on a disposable
+node with real Claude accounts and `ARGUS_QUOTA_RESUME=1`, the same bar as
+[quota resume](quota-resume.spec.md) Verification boundary level 3 (not done). It
+is a verification limit, not open implementation work; the flag stays opt-in until
+it passes.

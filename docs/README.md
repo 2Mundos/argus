@@ -179,9 +179,10 @@ why you are here.
   id; the next claim on the same node and engine sends one framed message or falls
   back to a fresh session; resume (opt-in, `ARGUS_QUOTA_RESUME=1`) seeds the new
   session's runner continuation; real two-account run not done
-- [Session continuity](specs/session-continuity.spec.md) — partial: `ask` and `quota`
+- [Session continuity](specs/session-continuity.spec.md) — `ask` and `quota`
   pauses hold the claimed attempt and session in place; a new attempt starts only
-  when the process ends or is replaced; dashboard and living-spec rewrites remain
+  when the process ends or is replaced; resume stays opt-in
+  (`ARGUS_QUOTA_RESUME`) and real-provider verification is not done
 - [Single-layer experiment](specs/single-layer-experiment.spec.md) — superseded P7 A/B;
   its host arm and assignment tool are removed, replaced by single-layer routes in
   [execution chains](specs/execution-chains.spec.md); no result exists

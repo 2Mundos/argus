@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-24
-updated: 2026-10-30
+updated: 2026-12-03
 ---
 
 # Stall visibility
@@ -32,6 +32,9 @@ visible and explainable:
   ([worker lifecycle](worker-lifecycle.spec.md) 3.8). Only silence ends an attempt
   (3.6), never how long it has run.
 - No change to lease TTL, heartbeat interval, attempt timeout, or `lost` rules.
+- No new rule for paused claims here: a claim paused in place
+  ([session continuity](session-continuity.spec.md) 3.2) is skipped as 3.2 and 3.6
+  say, and the pause contract stays in that spec.
 - Final `failed` tasks stay out of the inbox; Fleet owns failure totals.
 - No new service, broker, or table beyond nullable columns on `tasks`.
 - The stall cause (3.7) is descriptive: it never moves the quiet or stall
@@ -65,13 +68,19 @@ A quiet container that is still running is never failed this way.
   progress post, or a live-log post clears `quiet_at`.
 - Columns `tasks.activity_at` and `tasks.quiet_at` (nullable). Migration `0045`.
 - Reaper stage (isolated savepoint, every pass): for each `claimed` task with
-  `quiet_at IS NULL`, last signal =
+  `quiet_at IS NULL` and `pause_reason IS NULL`, last signal =
   `max(activity_at, progress_at, last live-log at, claim time)`. When that is
   older than `ARGUS_QUIET_CLAIM_S` (default 1200), set `quiet_at = tx.now` and
   emit `task.quiet` with `{attempt, agent_id, last_signal_at,
   last_signal_source}`. The stage never expires or requeues.
 - Clearing: a newer signal clears `quiet_at` only; the next silence can flag
   again.
+- Paused claims: a claim with `pause_reason IS NOT NULL` (an `ask` or `quota`
+  pause in place, [session continuity](session-continuity.spec.md) 3.2) is never
+  flagged quiet. Clearing the pause sets `activity_at = tx.now` and clears
+  `quiet_at`, so paused time never counts as silence. `pause_reason` and
+  `paused_disk_at` are independent: either one skips the quiet flag, and clearing
+  one leaves the other.
 
 ## 3.3 Explained expiry and loss
 
@@ -117,13 +126,19 @@ nothing for hours, while heartbeats kept the lease alive.
 - Reaper stage `expire_stalled`, after `expire_timeouts`: a `claimed` task with
   `quiet_at` set whose last signal (3.2) is older than `ARGUS_STALL_FAIL_S` is
   expired with reason `stalled`, like a timeout: `failures` +1, requeued until
-  `max_attempts`. `task.expire` carries `last_signal_at` and `last_signal_source`.
+  `max_attempts`. A claim with `pause_reason IS NOT NULL` is skipped (3.2), as is
+  one with `paused_disk_at` set. `task.expire` carries `last_signal_at` and `last_signal_source`.
   The worker learns of it on its next heartbeat and stops the session, as for any
   expiry. Requiring `quiet_at` means the inbox warned first.
 - `ARGUS_STALL_FAIL_S` defaults to 3600 and must exceed `ARGUS_QUIET_CLAIM_S`
-  to ever fire; `0` disables. Any progress post, live-log line or `activity_at`
+  to ever fire; `0` disables. An unpaused claim still expires as `stalled` under
+  this threshold, unchanged by session continuity. Any progress post, live-log line or `activity_at`
   (delegate log relay, session heartbeat file) resets the clock, so a long
   executor run that prints is never stalled.
+- Wall-clock timeout: `expire_timeouts` also skips claims with `pause_reason IS NOT
+  NULL`, and clearing the pause advances `timeout_at` by `tx.now - paused_at`
+  ([session continuity](session-continuity.spec.md) 3.2). Only `pause_reason`
+  shifts `timeout_at`; `paused_disk_at` does not.
 - Fleet `classify_failure` keeps `stalled` as a first-class reason, with its time
   held, so the effect shows in Fleet.
 
