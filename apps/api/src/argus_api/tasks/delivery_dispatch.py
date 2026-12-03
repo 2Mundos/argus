@@ -8,9 +8,11 @@ docs/specs/task-delivery-process.spec.md open items.
 from __future__ import annotations
 
 import asyncio
+import enum
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +34,7 @@ from argus_core.tasks import TaskState
 
 from argus_api.db import Database, Tx, ts
 from argus_api.events import record
+from argus_api.ops import LoopStats
 from argus_api.settings import service as settings_svc
 from argus_api.tasks import continuation as cont
 from argus_api.tasks.finalization import WORKER_ENDS
@@ -310,12 +313,7 @@ async def _merge_dispatch(
     forge: Any,
     actor: str,
 ) -> bool:
-    from datetime import timedelta
-
-    from argus_core.delivery import PrState
-
     from argus_api.tasks import independent_review as indep
-    from argus_api.tasks import merge_resume, readiness
 
     if row["state"] != TaskState.IN_REVIEW.value:
         return False
@@ -324,19 +322,87 @@ async def _merge_dispatch(
         return False
     if approved_pr and not indep._same_pr(approved_pr, identity.pr):
         return False
+    outcome = await settle_after_approval(
+        tx, row, forge, approved_pr, approved_head, actor
+    )
+    return outcome.handled  # a waiting outcome is not acknowledged: it is read again
+
+
+class Settlement(enum.Enum):
+    """What `settle_after_approval` did for an approved parent."""
+
+    SETTLED = "settled"  # accepted: the forge shows it delivered
+    STEWARDED = "stewarded"  # a closed or broken PR got a repair or a decision
+    REQUEUED = "requeued"  # the authorized worker merge was dispatched
+    WAITING = "waiting"  # nothing to do yet; read again
+
+    @property
+    def handled(self) -> bool:
+        return self is not Settlement.WAITING
+
+
+async def settle_after_approval(
+    tx: Tx,
+    parent: aiosqlite.Row,
+    forge: Any,
+    reviewed_pr: str | None,
+    reviewed_head: str | None,
+    actor: str,
+) -> Settlement:
+    """The entry point for an approved parent, whoever observed the approval: the
+    settle sweep, or an operator-issued approval reconciled by `reconcile_task`.
+    Accept it when the forge shows it delivered (a forge-observed merge); else hand a
+    broken PR to the steward, or a ready one to `dispatch_merge`. The result says which
+    happened; only SETTLED means the parent succeeded."""
+    from argus_api.tasks import independent_review as indep
+    from argus_api.tasks import service as tasks_svc
+    from argus_api.tasks import steward
+
+    settled = await indep.settle_or_wait(
+        tx, parent, forge, reviewed_head, actor, reviewed_pr=reviewed_pr
+    )
+    if settled:
+        return Settlement.SETTLED
+    # A closed or broken approved PR gets a repair or a decision (PR steward
+    # spec 3.1); a ready one gets its merge dispatched once (pre-merge
+    # independent review spec 3.6).
+    row = await tasks_svc.task_row(tx.conn, parent["id"])
+    if await steward.step(tx, row, forge, reviewed_pr, reviewed_head, actor):
+        return Settlement.STEWARDED
+    if await dispatch_merge(
+        tx,
+        await tasks_svc.task_row(tx.conn, parent["id"]),
+        forge,
+        reviewed_pr,
+        reviewed_head,
+        actor,
+    ):
+        return Settlement.REQUEUED
+    return Settlement.WAITING
+
+
+async def dispatch_merge(
+    tx: Tx,
+    parent: aiosqlite.Row,
+    forge: Any,
+    reviewed_pr: str | None,
+    reviewed_head: str | None,
+    actor: str,
+) -> bool:
+    """The one place that decides the merge after an approval: requeue an approved,
+    green, open PR for the authorized worker merge. Runs in the caller's write
+    transaction with a forge read taken just before it; the read is stored as the
+    delivery projection and the gates read that projection. True when the parent was
+    requeued; a stale wakeup or a second caller does nothing."""
+    from argus_api.tasks import delivery_process, merge_resume
+
     seen = forge.delivery if forge is not None else None
     if seen is None or seen.head is None:
         return False
-    if seen.pr_state is not PrState.OPEN or seen.stale:
-        return False
-    if tx.now - seen.checked_at > timedelta(seconds=indep.FORGE_FRESH_S):
-        return False
-    forge_policy = readiness.forge_review_policy(
-        await settings_svc.forge_agentic_review_required(tx.conn, row["project"])
+    await delivery_process.refresh(tx, parent["id"], seen)
+    return await merge_resume.resume_merge(
+        tx, parent, reviewed_pr, reviewed_head, actor
     )
-    if not readiness.pr_gate(seen, forge_policy).ready:
-        return False
-    return await merge_resume.resume_merge(tx, row, approved_pr, approved_head, actor)
 
 
 async def _done(tx: Tx, key: str, data: dict[str, Any]) -> None:
@@ -520,11 +586,18 @@ async def record_failed_try(db: Database, task_id: str, reason: str) -> None:
             )
 
 
-async def run(db: Database, checker: Any, interval_s: float) -> None:
+async def run(
+    db: Database, checker: Any, interval_s: float, stats: LoopStats | None = None
+) -> None:
     """Background loop: reconcile pending dispatches (crash-safe, restart-safe)."""
     while True:
         await asyncio.sleep(interval_s)
+        started = time.monotonic()
         try:
             await sweep(db, checker)
+            if stats:
+                stats.record(time.monotonic() - started)
         except Exception:
             log.exception("delivery handoff pass failed; trying again next interval")
+            if stats:
+                stats.record(time.monotonic() - started, ok=False)

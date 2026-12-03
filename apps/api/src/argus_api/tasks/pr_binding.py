@@ -239,9 +239,11 @@ async def bind(
     async with db.read() as conn:
         row = await service.task_row(conn, task_id)
         ref = delivery.PrRef(*await _repository(conn, row, body), body.number)
-        if await _bound(conn, task_id, ref, body.head_sha):
+        previous = await _bound(conn, row, ref, body)
+        if previous is _REPLAY:
             return await service.get_task(conn, task_id)
         seen = await checker.snapshot(conn, ref)
+        await _original(conn, row, ref, body, seen)
     if seen.pr_state is PrState.UNKNOWN or seen.head_sha is None:
         raise ConflictError(
             f"the forge could not confirm pull request {ref.url}",
@@ -254,10 +256,22 @@ async def bind(
             code="pr_stale_head",
             details=[f"forge head: {seen.head_sha}"],
         )
+    if body.follow_up_of and seen.base_ref is None:
+        raise ConflictError(
+            f"the forge shows no base branch for {ref.url}", code="pr_unverified"
+        )
     async with db.write() as tx:
         row = await service.task_row(tx.conn, task_id)
-        if await _bound(tx.conn, task_id, ref, body.head_sha):
+        previous = await _bound(tx.conn, row, ref, body)
+        if previous is _REPLAY:
             return await service.get_task(tx.conn, task_id)
+        await _original(tx.conn, row, ref, body, seen)
+        if previous and previous.get("base_ref") not in (None, seen.base_ref):
+            raise ConflictError(
+                f"pull request {ref.url} changed base from {previous['base_ref']}"
+                f" to {seen.base_ref}",
+                code="pr_base_changed",
+            )
         have = cont.load(row)
         pr = ContinuationArtifact(
             kind=ArtifactKind.PR,
@@ -267,7 +281,11 @@ async def bind(
             state=ArtifactState(seen.pr_state.value),
             provenance=ContinuationProvenance.ORCHESTRATOR,
             observed_at=tx.now,
-            note="bound by reconciliation after a forge read",
+            note=(
+                f"follow-up of task {body.follow_up_of}, bound after a forge read"
+                if body.follow_up_of
+                else "bound by reconciliation after a forge read"
+            ),
         )
         after = await cont.store(
             tx,
@@ -295,6 +313,9 @@ async def bind(
                 "pr_state": seen.pr_state.value,
                 "task_state": row["state"],
                 "revision": after.revision,
+                "base_ref": seen.base_ref,
+                "follow_up_of": body.follow_up_of,
+                "previous_head_sha": previous.get("head_sha") if previous else None,
             },
         )
     # The forge read behind the bind is a forge event: store it on the projection.
@@ -327,28 +348,79 @@ async def _repository(
     return proven
 
 
+_REPLAY: dict = {}
+
+
 async def _bound(
-    conn: aiosqlite.Connection, task_id: str, ref: delivery.PrRef, head: str
-) -> bool:
-    """True when this PR is already bound to this head; a PR bound to another head is
-    refused rather than rebound."""
+    conn: aiosqlite.Connection, row: aiosqlite.Row, ref: delivery.PrRef, body: PrBinding
+) -> dict | None:
+    """What binding this PR already has: `_REPLAY` when it is this very request, None
+    when none, else the newest binding's event data (a compare-and-set advance). A
+    PR bound to another head moves only when the caller names that head as
+    `expected_head_sha` (409 `pr_stale_binding` when it is not, or nothing is bound);
+    without it the PR is `pr_already_bound`. The follow-up relationship never changes
+    once bound."""
     async with conn.execute(
         "SELECT data FROM events WHERE subject_type = 'task' AND subject_id = ?"
-        " AND kind = ?",
-        (task_id, EVENT),
+        " AND kind = ? ORDER BY id DESC",
+        (row["id"], EVENT),
     ) as cur:
-        for (raw,) in await cur.fetchall():
-            data = json.loads(raw)
-            if data.get("url") != ref.url:
-                continue
-            if data.get("head_sha") == head:
-                return True
+        events = [json.loads(raw) for (raw,) in await cur.fetchall()]
+    latest = next((d for d in events if d.get("url") == ref.url), None)
+    if latest is None:
+        if body.expected_head_sha:
             raise ConflictError(
-                f"pull request {ref.url} is bound to head {data.get('head_sha')}",
-                code="pr_already_bound",
-                details=[f"bound head: {data.get('head_sha')}"],
+                f"pull request {ref.url} is not bound to this task",
+                code="pr_stale_binding",
             )
-    return False
+        return None
+    same_head = latest.get("head_sha") == body.head_sha
+    if (latest.get("follow_up_of") or None) != body.follow_up_of:
+        raise ConflictError(
+            f"pull request {ref.url} is bound with another follow-up relationship",
+            code="pr_already_bound",
+            details=[f"bound follow_up_of: {latest.get('follow_up_of')}"],
+        )
+    if same_head:
+        return _REPLAY
+    if body.expected_head_sha is None:
+        raise ConflictError(
+            f"pull request {ref.url} is bound to head {latest.get('head_sha')}",
+            code="pr_already_bound",
+            details=[f"bound head: {latest.get('head_sha')}"],
+        )
+    if body.expected_head_sha != latest.get("head_sha"):
+        raise ConflictError(
+            f"pull request {ref.url} is bound to head {latest.get('head_sha')},"
+            f" not {body.expected_head_sha}",
+            code="pr_stale_binding",
+            details=[f"bound head: {latest.get('head_sha')}"],
+        )
+    return latest
+
+
+async def _original(
+    conn: aiosqlite.Connection,
+    row: aiosqlite.Row,
+    ref: delivery.PrRef,
+    body: PrBinding,
+    seen: delivery.ForgeSnapshot,
+) -> None:
+    """A declared follow-up must name another task of the same project that itself
+    delivered this PR, created no later than the PR (422 `follow_up_original`); nothing else makes an older PR this
+    task's."""
+    original = body.follow_up_of
+    if original is None:
+        return
+    if original == row["id"] or not await delivery.original_holds_pr(
+        conn, row["project"], original, ref, seen.created_at
+    ):
+        raise ValidationFailedError(
+            f"task {original} is not an earlier task of {row['project']} that"
+            f" delivered {ref.url}",
+            code="follow_up_original",
+            details=[f"follow_up_of: {original}"],
+        )
 
 
 async def reconcile_delivery(

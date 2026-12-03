@@ -19,10 +19,11 @@ from argus_core.tasks import Review
 
 from argus_api.db import Database
 from argus_api.decisions import store as decisions
+from argus_api.ops import LoopStats
 from argus_api.tasks import (
     delivery,
+    delivery_dispatch,
     delivery_process,
-    merge_resume,
     pr_open,
     review_policy,
     steward,
@@ -141,32 +142,12 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
         ):
             return False  # a newer approval arrived; the next pass reads again
         # The forge read just taken is a forge event: store it, and the merge gate
-        # below reads the stored projection.
+        # reads the stored projection.
         await delivery_process.refresh(tx, task_id, forge.delivery)
-        settled = await indep.settle_or_wait(
-            tx, row, forge, reviewed, ACTOR, reviewed_pr=reviewed_pr
+        outcome = await delivery_dispatch.settle_after_approval(
+            tx, row, forge, reviewed_pr, reviewed, ACTOR
         )
-        if not settled:
-            # A closed or broken approved PR gets a repair or a decision (PR steward
-            # spec 3.1); a ready one hands the merge to the worker path once
-            # (pre-merge independent review spec 3.6).
-            if await steward.step(
-                tx,
-                await tasks.task_row(tx.conn, task_id),
-                forge,
-                reviewed_pr,
-                reviewed,
-                ACTOR,
-            ):
-                return False
-            await merge_resume.resume_merge(
-                tx,
-                await tasks.task_row(tx.conn, task_id),
-                reviewed_pr,
-                reviewed,
-                ACTOR,
-            )
-        return settled
+        return outcome is delivery_dispatch.Settlement.SETTLED
 
 
 async def sweep(
@@ -192,12 +173,22 @@ async def sweep(
     return settled
 
 
-async def run(db: Database, checker: delivery.PrChecker, interval_s: float) -> None:
+async def run(
+    db: Database,
+    checker: delivery.PrChecker,
+    interval_s: float,
+    stats: LoopStats | None = None,
+) -> None:
     next_at: dict[str, float] = {}
     while True:
         await asyncio.sleep(interval_s)
+        started = time.monotonic()
         try:
             for task_id in await sweep(db, checker, next_at):
                 log.info("review-settle: accepted task %s", task_id)
+            if stats:
+                stats.record(time.monotonic() - started)
         except Exception:
             log.exception("review-settle pass failed; trying again next interval")
+            if stats:
+                stats.record(time.monotonic() - started, ok=False)

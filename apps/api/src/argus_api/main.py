@@ -18,7 +18,7 @@ from starlette.responses import Response
 from starlette.types import Scope
 
 from argus_api import mcp_server, reaper
-from argus_api.accounts import local_health, pricing
+from argus_api.accounts import local_health, pricing, quota_probe
 from argus_api.accounts import service as accounts
 from argus_api.accounts.claude_login import ClaudeLoginManager
 from argus_api.accounts.codex_login import CodexLoginManager
@@ -49,6 +49,7 @@ from argus_api.fleet.onecli_cleanup import OneCliCleaner
 from argus_api.fleet.reconciler import FleetSettings
 from argus_api.fleet.routes import router as fleet_router
 from argus_api.fleet.targets import InProcessTarget, TargetRegistry
+from argus_api.fleet.termination_preserve import TerminationPreserver
 from argus_api.fleet.workspace_cleanup import WorkspaceCleaner
 from argus_api.integrations import forge_move
 from argus_api.integrations.routes import router as integrations_router
@@ -63,6 +64,7 @@ from argus_api.ops_routes import router as ops_router
 from argus_api.orchestrator_builtin import loop as builtin_loop
 from argus_api.routines import runs as routine_runs
 from argus_api.routines.routes import router as routines_router
+from argus_api.runtime import service as runtime_service
 from argus_api.runtime.docker import CliDocker
 from argus_api.runtime.routes import router as runtime_router
 from argus_api.runtime.service import RuntimeManager
@@ -161,6 +163,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         app.state.inprocess = InProcessTarget(builtin_loop.make_runner(app))
         app.state.targets = TargetRegistry(inprocess=app.state.inprocess)
         app.state.workspace_cleanup = WorkspaceCleaner(db, app.state.targets, settings)
+        app.state.termination_preserve = TerminationPreserver(
+            db, app.state.workspace_cleanup.notify_terminated
+        )
         app.state.fleet = FleetSettings(
             argus_url=settings.public_url,
             model_policy_path=settings.model_policy_path,
@@ -185,11 +190,44 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             "reaper": LoopStats("reaper", reaper.REAP_INTERVAL_S),
             "reconciler": LoopStats("reconciler", settings.reconcile_interval_s),
         }
+        # Every other started loop reports here: authenticated /system and /metrics
+        # only, never /readyz (operations 3.5). Loops whose setting is off are absent.
+        supervised: dict[str, LoopStats] = {
+            "quota": LoopStats(
+                "quota", quota_probe.SWEEP_INTERVAL_S, event_driven=True
+            ),
+            "routines": LoopStats("routines", routine_runs.SCHEDULER_INTERVAL_S),
+        }
+        if settings.project_runtime:
+            # A build may run up to this long between records (runtime/service.py).
+            supervised["runtime"] = LoopStats(
+                "runtime",
+                settings.runtime_build_timeout_s + runtime_service.WORK_SLACK_S,
+            )
+        if settings.merge_supersede_interval_s > 0:
+            for name in ("merge_supersede", "delivery_dispatch", "review_settle"):
+                supervised[name] = LoopStats(name, settings.merge_supersede_interval_s)
+        if settings.workspace_cleanup_enabled:
+            supervised["workspace_cleanup"] = LoopStats(
+                "workspace_cleanup", settings.workspace_cleanup_interval_s
+            )
+            supervised["workspace_cleanup_terminations"] = LoopStats(
+                "workspace_cleanup_terminations",
+                settings.workspace_cleanup_interval_s,
+                event_driven=True,
+            )
+        if settings.onecli_cleanup_url:
+            supervised["onecli_cleanup"] = LoopStats(
+                "onecli_cleanup", settings.onecli_cleanup_interval_s
+            )
+        app.state.supervised = supervised
         # Disk guard keeps its own LoopStats but must not join readiness `loops`
         # (operations 3.5: /readyz checks stay database/reaper/reconciler/disk/secrets).
         # `app.state.disk_guard_loop` exposes it to authenticated /system only.
         disk_guard_stats = LoopStats("disk_guard", settings.disk_guard_interval_s)
         app.state.disk_guard_loop = disk_guard_stats
+        if settings.disk_guard_enabled:
+            supervised["disk_guard"] = disk_guard_stats
         app.state.disk_guard = DiskGuard(
             settings,
             db,
@@ -235,10 +273,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                     stall_fail_s=settings.stall_fail_s,
                 )
             ),
-            asyncio.create_task(app.state.quota.run()),
-            asyncio.create_task(routine_runs.run(db, settings.model_policy_path)),
+            asyncio.create_task(app.state.quota.run(supervised["quota"])),
+            asyncio.create_task(
+                routine_runs.run(
+                    db, settings.model_policy_path, stats=supervised["routines"]
+                )
+            ),
             *(
-                [asyncio.create_task(app.state.runtime.run())]
+                [
+                    asyncio.create_task(
+                        app.state.runtime.run(stats=supervised["runtime"])
+                    )
+                ]
                 if settings.project_runtime
                 else []
             ),
@@ -249,7 +295,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                     app.state.fleet,
                     settings.reconcile_interval_s,
                     app.state.loops["reconciler"],
-                    app.state.workspace_cleanup.notify_terminated,
+                    app.state.termination_preserve.notify_terminated,
                 )
             ),
             *(
@@ -259,6 +305,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                             db,
                             app.state.pr_checker,
                             settings.merge_supersede_interval_s,
+                            supervised["merge_supersede"],
                         )
                     )
                 ]
@@ -272,6 +319,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                             db,
                             app.state.pr_checker,
                             settings.merge_supersede_interval_s,
+                            supervised["delivery_dispatch"],
                         )
                     )
                 ]
@@ -285,6 +333,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                             db,
                             app.state.pr_checker,
                             settings.merge_supersede_interval_s,
+                            supervised["review_settle"],
                         )
                     )
                 ]
@@ -293,9 +342,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             ),
             *(
                 [
-                    asyncio.create_task(app.state.workspace_cleanup.loop()),
                     asyncio.create_task(
-                        app.state.workspace_cleanup.follow_terminations()
+                        app.state.workspace_cleanup.loop(
+                            supervised["workspace_cleanup"]
+                        )
+                    ),
+                    asyncio.create_task(
+                        app.state.workspace_cleanup.follow_terminations(
+                            supervised["workspace_cleanup_terminations"]
+                        )
                     ),
                 ]
                 if settings.workspace_cleanup_enabled
@@ -315,7 +370,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                             settings.onecli_cleanup_api_key,
                             dry_run=settings.onecli_cleanup_dry_run,
                             interval_s=settings.onecli_cleanup_interval_s,
-                        ).loop()
+                        ).loop(supervised["onecli_cleanup"])
                     )
                 ]
                 if settings.onecli_cleanup_url

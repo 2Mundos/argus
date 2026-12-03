@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-21
-updated: 2026-11-26
+updated: 2026-12-03
 ---
 
 # Model observability
@@ -82,9 +82,9 @@ accounts and cannot change model, provider or executor. An account-only switch
 therefore can never be labelled a model switch.
 
 - `reason_code`: `priority | availability | compatibility | context | quota |
-  error | policy`, plus a short `explanation` (sanitised, max 300 chars). In the
-  single-layer experiment, the harness selection's explanation carries the arm
-  marker ([single-layer experiment](single-layer-experiment.spec.md) 3.5).
+  error | policy`, plus a short `explanation` (sanitised, max 300 chars). The
+  harness selection carries no experiment arm marker: the
+  [single-layer experiment](single-layer-experiment.spec.md) was superseded and removed.
 - `alternatives` (max 10): considered options by identifier, with the code for
   why each was not chosen.
 - `policy_revision` (the model-policy snapshot hash) and `execution_key`

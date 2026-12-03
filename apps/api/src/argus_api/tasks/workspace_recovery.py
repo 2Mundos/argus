@@ -19,10 +19,11 @@ from argus_api.errors import NotFoundError, ValidationFailedError
 from argus_api.fleet.task_workspace_recovery import (
     Provenance,
     list_preservations,
+    manifest_sha256,
     preserve_task_workspace,
     read_manifest,
 )
-from argus_api.fleet.workspace_archive import ArchiveError, Git
+from argus_api.fleet.workspace_archive import ArchiveError, Git, iter_artifacts
 from argus_api.tasks.pr_binding import task_branch
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -74,9 +75,18 @@ _ATTEMPT_SQL = (
 
 
 async def _attempt_row(
-    conn: aiosqlite.Connection, task_id: str, attempt: int
+    conn: aiosqlite.Connection,
+    task_id: str,
+    attempt: int,
+    instance_id: str | None = None,
 ) -> aiosqlite.Row:
-    async with conn.execute(_ATTEMPT_SQL, (task_id, attempt)) as cur:
+    """The attempt row; `instance_id` (platform-started preserve) pins the row to the
+    terminated instance, since a retry restarts attempt numbers at 1."""
+    sql, args = _ATTEMPT_SQL, [task_id, attempt]
+    if instance_id:
+        sql += " AND a.instance_id = ?"
+        args.append(instance_id)
+    async with conn.execute(sql + " ORDER BY ta.id DESC", args) as cur:
         row = await cur.fetchone()
     if row is None:
         raise NotFoundError(f"attempt not found: {task_id} #{attempt}")
@@ -178,8 +188,12 @@ async def preserve(
     actor: str,
     *,
     max_bytes: int,
+    trigger: str | None = None,
 ) -> WorkspacePreserveResult:
-    """Archive outside the write transaction; record the audit event in a short write."""
+    """Archive outside the write transaction; record the audit event in a short write.
+
+    `trigger` marks a preserve the platform started (instance termination): its event
+    then also names the artifact paths and hashes."""
     if not UUID.match(task_id):
         raise ValidationFailedError("task id must be a canonical lowercase UUID")
 
@@ -195,7 +209,9 @@ async def preserve(
         if not task["repository_url"]:
             raise ValidationFailedError("task has no repository")
 
-        row = await _attempt_row(conn, task_id, body.attempt)
+        row = await _attempt_row(
+            conn, task_id, body.attempt, body.source_instance_id if trigger else None
+        )
         instance_id = body.source_instance_id or row["instance_id"]
         if not instance_id:
             raise ValidationFailedError("source instance unknown")
@@ -207,8 +223,8 @@ async def preserve(
         instances_root = nc["instances_root"]
         # resolve_paths returns real directories or raises; `preserve_task_workspace`
         # re-derives the task workspace under the scanned base.
-        group_dir, _workspace = resolve_paths(
-            instances_root, row["pool_name"], instance_id, task_id
+        group_dir, _workspace = await asyncio.to_thread(
+            resolve_paths, instances_root, row["pool_name"], instance_id, task_id
         )
 
         owner_node: str | None = None
@@ -240,7 +256,7 @@ async def preserve(
         preserved_by=actor,
     )
 
-    def _run() -> tuple[Path, bool]:
+    def _run() -> tuple[Path, dict]:
         archive = preserve_task_workspace(
             group_dir,
             task_id,
@@ -249,13 +265,30 @@ async def preserve(
             Git(),
             max_bytes=max_bytes,
         )
-        manifest = read_manifest(archive)
-        return archive, bool(manifest.get("has_wip", False))
+        return archive, read_manifest(archive)
 
     try:
-        archive_dir, has_wip = await asyncio.to_thread(_run)
+        archive_dir, manifest = await asyncio.to_thread(_run)
     except ArchiveError as exc:
         raise ValidationFailedError(str(exc)) from exc
+    has_wip = bool(manifest.get("has_wip", False))
+    event: dict = {
+        "attempt": body.attempt,
+        "preservation_id": archive_dir.name,
+        "source_instance_id": instance_id,
+        "has_wip": has_wip,
+    }
+    if trigger:
+        event["trigger"] = trigger
+        event["manifest_sha256"] = await asyncio.to_thread(manifest_sha256, archive_dir)
+        event["artifacts"] = [
+            {
+                "path": str(archive_dir / a["name"]),
+                "bytes": a["bytes"],
+                "sha256": a["sha256"],
+            }
+            for _repo, a in iter_artifacts(manifest)
+        ]
 
     preservation_id = archive_dir.name
     async with db.write() as tx:
@@ -265,12 +298,7 @@ async def preserve(
             "task",
             task_id,
             "task.workspace_preserved",
-            {
-                "attempt": body.attempt,
-                "preservation_id": preservation_id,
-                "source_instance_id": instance_id,
-                "has_wip": has_wip,
-            },
+            event,
         )
     return WorkspacePreserveResult(
         task_id=task_id,

@@ -182,10 +182,9 @@ why you are here.
 - [Session continuity](specs/session-continuity.spec.md) — partial: `ask` and `quota`
   pauses hold the claimed attempt and session in place; a new attempt starts only
   when the process ends or is replaced; dashboard and living-spec rewrites remain
-- [Single-layer experiment](specs/single-layer-experiment.spec.md) — P7 A/B, off by
-  default (`ARGUS_SINGLE_LAYER=claude`): an assigned claim runs the Claude harness on
-  the implementation tier with no `argus-delegate` hop; seeded stratified assignment,
-  arm marker, intention-to-treat analysis; no result yet
+- [Single-layer experiment](specs/single-layer-experiment.spec.md) — superseded P7 A/B;
+  its host arm and assignment tool are removed, replaced by single-layer routes in
+  [execution chains](specs/execution-chains.spec.md); no result exists
 - [Account usage](specs/account-usage.spec.md) — tokens spent and quota left per
   provider account: reported usage, Codex quota probe, Cursor pools, charts
 - [Cost view](specs/cost-view.spec.md) — the Cost tab: tokens and estimated cost
@@ -279,7 +278,8 @@ why you are here.
   before a code task succeeds
 - [Pre-merge independent review workflow](specs/pre-merge-independent-review.spec.md) —
   non-circular pre-merge independent review gate bound to exact PR identity and full
-  head SHA, cross-difficulty chain fallback, and idempotent settlement
+  head SHA, reviewer selection and voiding, merge authorization, settle and merge
+  continuation as built, reviewer fixes, and dashboard review rounds
 - [PR steward](specs/pr-steward.spec.md) — an approved PR that fails CI,
   conflicts or closes gets a bounded repair attempt or a decision, and every
   automated push leaves an undo note on the PR
@@ -375,8 +375,7 @@ why you are here.
   `--memory 64m` probe, `OOMKilled`/`ExitCode` via the channel's reader, `docker kill`
   negative control; not yet run
 - [Single-layer experiment](runbooks/2026-11-04.single-layer-experiment.ref.md) —
-  operator-run P7 A/B: budget cap, 20 tasks, first-claim checks, stop conditions,
-  rollback by flag off and restart; not yet run
+  historical P7 A/B procedure; never run, and the arm it drives has been removed
 - [OneCLI policy bridge failure](runbooks/2026-11-11.onecli-policy-bridge.ref.md) —
   tasks blocked `env_repository_unreachable` with `rearm_exhausted`: detect P2028 on the host,
   restart `onecli`, unblock the tasks

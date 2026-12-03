@@ -8776,10 +8776,35 @@
             "title": "Attempt",
             "type": "integer"
           },
+          "expected_head_sha": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Head Sha"
+          },
           "failure_event_id": {
             "minimum": 1.0,
             "title": "Failure Event Id",
             "type": "integer"
+          },
+          "follow_up_of": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Follow Up Of"
           },
           "head_sha": {
             "pattern": "^[0-9a-f]{40}$",
@@ -18451,6 +18476,31 @@
         "additionalProperties": false,
         "description": "Bind a pull request the worker opened but never reported to its task (task\ndeliverable spec 3.7). The head is the exact one the caller expects the forge to\nshow; anything else is refused.",
         "properties": {
+          "expected_head_sha": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Head Sha"
+          },
+          "follow_up_of": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Follow Up Of"
+          },
           "head_sha": {
             "pattern": "^[0-9a-f]{40}$",
             "title": "Head Sha",
@@ -25225,6 +25275,13 @@
           "readiness": {
             "$ref": "#/components/schemas/ReadinessOut"
           },
+          "supervised": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/LoopOut"
+            },
+            "title": "Supervised",
+            "type": "object"
+          },
           "tasks": {
             "additionalProperties": {
               "type": "integer"
@@ -25256,7 +25313,8 @@
           "disk_free_bytes",
           "disk_guard",
           "disk_guard_loop",
-          "loops"
+          "loops",
+          "supervised"
         ],
         "title": "SystemSummary",
         "type": "object"

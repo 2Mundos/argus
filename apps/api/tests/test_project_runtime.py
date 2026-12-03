@@ -4,6 +4,7 @@ The Docker daemon is a fake; the real build and probes are in
 test_runtime_docker.py (opt-in)."""
 
 import asyncio
+import contextlib
 import hashlib
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from api_support import FakeClock, insert_agent
 from argus_api.config import Settings
 from argus_api.db import Database, ts
 from argus_api.errors import ConflictError, ValidationFailedError
+from argus_api.ops import LoopStats
 from argus_api.runtime import service
 from argus_api.runtime.docker import (
     KEY_LABEL,
@@ -775,3 +777,30 @@ async def test_gate_leaves_building_tasks_ready_for_others(db, manager, docker) 
     t = await create(db, "radar")
     assert await claim(db, A) is None  # this host's build is preparing: not handed out
     assert (await task_row(db, t.id))["state"] == "ready"  # and not blocked either
+
+
+async def test_runtime_loop_records_each_build_not_one_long_pass(
+    manager: RuntimeManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long build or a queue that keeps refilling must not leave the stale window
+    unrecorded: the reap and every build each count as a pass, a failure too."""
+    stats = LoopStats("runtime", 2.0)
+    outcomes: list[object] = [True, True, RuntimeError("boom")]
+    done = asyncio.Event()
+
+    async def work_once() -> bool:
+        out = outcomes.pop(0)
+        if isinstance(out, Exception):
+            done.set()  # the failure is recorded before the loop next suspends
+            raise out
+        return bool(out)
+
+    monkeypatch.setattr(manager, "work_once", work_once)
+    task = asyncio.create_task(manager.run(interval_s=3600, stats=stats))
+    await done.wait()
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    # reap + two builds ok, then the failing build.
+    assert (stats.passes_total, stats.errors_total) == (4, 1)
+    assert stats.last_ok is False

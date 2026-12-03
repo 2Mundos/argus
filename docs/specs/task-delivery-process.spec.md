@@ -271,10 +271,14 @@ one assistance decision (late and out-of-order events never act on a stale head)
 An error counts a try; after `MAX_TRIES` (3) the row closes `failed` and one assistance
 decision opens, with no model retry. Argus never merges from this path.
 
-## Open items
+`delivery_dispatch.dispatch_merge` is the only place that decides the merge after an
+approval (authorization, `pr_merged` gate, one attempt per approval, refusal reasons and
+audit events); `settle_after_approval` is the entry that settles an approved parent
+from a forge read. `review_settle` and the dispatch row both call them, and
+`merge_resume` only records the resume and blocker events. A second caller for the same
+approval finds the attempt already earned and does nothing.
 
-- Merge dispatch after approval is planned and executed by `delivery_dispatch`, but the
-  approval path still settles through `review_settle` and `merge_resume`; unify them.
+## Open items
 
 - Consumers still reading the forge: the finalization completion gate and `argus-task`
   should read the stored projection instead of re-deriving it.

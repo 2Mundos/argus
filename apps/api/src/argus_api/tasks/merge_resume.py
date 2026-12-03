@@ -1,11 +1,13 @@
-"""Resume the authorized worker merge after an exact-head independent approval
+"""Facts of the authorized worker merge after an exact-head independent approval
 (pre-merge independent review spec 3.6).
 
-An approved `pr_merged` parent waits `awaiting_forge`. When the forge shows its PR open
-and green on exactly the approved head and the task's own merge grants allow it, the
-parent is requeued once per approval for a worker attempt: that worker holds the
-per-attempt merge authorization scoped to the approved PR and head and runs
-`argus-task merge`, the only forge writer. Argus never merges itself.
+An approved `pr_merged` parent waits `awaiting_forge`. This module records the merge
+resume and blocker events and answers whether an approval already earned its one worker
+attempt. `resume_merge` decides the merge on the stored delivery projection (which
+`delivery_dispatch.dispatch_merge` refreshes from the forge read just taken): it
+requeues the parent once per approval for a worker attempt that holds the per-attempt
+merge authorization scoped to the approved PR and head and runs `argus-task merge`,
+the only forge writer. Argus never merges itself.
 """
 
 import json
@@ -63,7 +65,7 @@ async def resumed_for_approval(
     return False
 
 
-async def _block(tx: Tx, parent_id: str, reason: str, actor: str, **extra: Any) -> None:
+async def block(tx: Tx, parent_id: str, reason: str, actor: str, **extra: Any) -> None:
     _, last = await _newest_id(tx.conn, parent_id, BLOCKED_EVENT)
     if last.get("reason") != reason or last.get("head_sha") != extra.get("head_sha"):
         await record(
@@ -120,7 +122,7 @@ async def resume_merge(
         tx.conn, parent, pr=seen.pr, head_sha=head.sha
     )
     if not allowed:
-        await _block(tx, task_id, why or "independent_review_required", actor)
+        await block(tx, task_id, why or "independent_review_required", actor)
         return False
     task = await tasks_svc.get_task(tx.conn, task_id)
     decision = readiness.decide_merge(
@@ -130,7 +132,7 @@ async def resume_merge(
         independent_review_approved=True,
     )
     if not decision.may_merge:
-        await _block(
+        await block(
             tx,
             task_id,
             "merge_not_authorized"

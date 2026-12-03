@@ -3,6 +3,7 @@
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -11,6 +12,7 @@ import httpx2 as httpx
 from argus_api.db import Database
 from argus_api.events import record
 from argus_api.fleet.runtimes import agent_name
+from argus_api.ops import LoopStats
 
 log = logging.getLogger(__name__)
 
@@ -122,14 +124,19 @@ class OneCliCleaner:
         log.info("onecli cleanup run recorded (onecli.cleanup event)")
         return data
 
-    async def loop(self) -> None:
+    async def loop(self, stats: LoopStats | None = None) -> None:
         while True:
+            started = time.monotonic()
             try:
                 await self.run_once()
+                if stats:
+                    stats.record(time.monotonic() - started)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # a listing error ends the run, never the loop
                 log.warning("onecli cleanup run failed: %s", type(exc).__name__)
+                if stats:
+                    stats.record(time.monotonic() - started, ok=False)
             await asyncio.sleep(self.interval_s)
 
 

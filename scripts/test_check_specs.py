@@ -1,5 +1,8 @@
+import datetime as dt
+import types
 from pathlib import Path
 
+import check_specs
 import pytest
 from check_specs import main
 
@@ -96,3 +99,33 @@ def test_drafts_are_checked_and_indexed_on_their_own(
 
 def test_repository_specs_pass() -> None:
     assert main([]) == 0
+
+
+@pytest.mark.parametrize(
+    ("updated", "error"), [("2026-12-03", ""), ("2026-12-04", "is in the future")]
+)
+def test_future_check_uses_the_utc_date(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    updated: str,
+    error: str,
+) -> None:
+    # 2026-12-03 03:00 UTC is still 2026-12-02 22:00 in New York.
+    instant = dt.datetime(2026, 12, 3, 3, tzinfo=dt.UTC)
+    local = instant.astimezone(dt.timezone(dt.timedelta(hours=-5)))
+
+    class Date(dt.date):
+        @classmethod
+        def today(cls) -> "Date":
+            return cls(*local.timetuple()[:3])
+
+    class DateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> "DateTime":
+            return cls.fromtimestamp(instant.timestamp(), tz or local.tzinfo)
+
+    clock = types.SimpleNamespace(date=Date, datetime=DateTime, UTC=dt.UTC)
+    monkeypatch.setattr(check_specs, "dt", clock)
+    out = run(tmp_path, spec(created="2026-10-01", updated=updated), capsys)
+    assert (error in out) if error else out == ""

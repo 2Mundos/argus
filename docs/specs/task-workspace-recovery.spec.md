@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-28
-updated: 2026-11-29
+updated: 2026-12-03
 ---
 
 # Task workspace recovery: node-local preservation across NanoClaw instances
@@ -178,6 +178,20 @@ reconciles it.
 The REST API mirrors preserve (admin) and list (manager). Verify is available to
 managers via the shared verify path on the store.
 
+## 3.8 Automatic preserve on termination
+
+After the reconciler commits an instance as terminated (drain, recycle or crash
+reconciliation), `fleet/termination_preserve.py` runs before workspace cleanup is
+notified. For each task whose attempts ran on the instance, when the pool has
+`workspace_recovery_dir` and the task workspace scans with unpublished work, it calls
+the operator preserve path (3.4) with actor `system:instance-terminated`; no second
+archive code exists. The `task.workspace_preserved` event then also carries
+`trigger: "instance_terminated"`, `manifest_sha256` and each artifact's path, bytes
+and SHA-256. A task already preserved from that instance, one without unpublished
+work, and a missing workspace are skipped, so a repeated termination records no
+second entry or event. The source is only read; operator routes and refusals are
+unchanged.
+
 # 4. Open Questions
 
 - Should a successful preserve also write a checkpoint into a shared `checkpoint_dir`
@@ -189,8 +203,6 @@ managers via the shared verify path on the store.
 
 - **Dashboard and MCP tools** for preserve/list beyond the admin REST routes and
   `get_task_recovery` metadata.
-- **Automatic preserve** when an instance is terminated with unpublished task
-  workspace work (ties to workspace cleanup, not started).
 
 # 5. Constraints
 
@@ -204,6 +216,8 @@ managers via the shared verify path on the store.
   verify, operator CLI restore; `test_task_workspace_recovery.py`.
 - `apps/api/src/argus_api/tasks/workspace_recovery.py`: path resolution, API
   models, audit events (archive outside `db.write()`).
+- `apps/api/src/argus_api/fleet/termination_preserve.py` + `test_termination_preserve.py`:
+  automatic preserve on termination, wired in `main.py`.
 - `apps/api/src/argus_api/tasks/routes.py`: admin preserve and manager list routes.
 - `packages/core/src/argus_core/fleet.py`: optional `workspace_recovery_dir`;
   `apps/api/src/argus_api/fleet/runtimes.py`: mount and env.

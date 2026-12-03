@@ -640,6 +640,9 @@ def test_binding_a_failed_task_records_evidence_and_keeps_it_failed(
         "pr_state": "open",
         "task_state": "failed",
         "revision": task["continuation"]["revision"],
+        "base_ref": "main",
+        "follow_up_of": None,
+        "previous_head_sha": None,
     }
     assert (
         client.get("/api/decisions", params={"subject_id": task_id}).json()["items"]
@@ -773,6 +776,129 @@ def test_binding_needs_a_manager(client: TestClient) -> None:
         headers=worker(client),
     )
     assert res.status_code == 403
+
+
+# -- a follow-up task updating an existing pull request (3.7) --------------------------
+
+OLD = SOON  # created after the original task, before any follow-up
+ADVANCED = "d" * 40
+
+
+def delivered_original(client: TestClient) -> str:
+    """An earlier task that owns PR #12, which then predates any task made after it."""
+    original = failed_for_missing_pr(client)
+    watched_forge(client, open_pr(created_at=OLD))
+    assert bind(client, original).status_code == 200
+    return original
+
+
+def follow_up_task(client: TestClient) -> str:
+    """A task created after the PR, as the forge's clock sees it."""
+    task_id = create(client, "pr_green").json()["id"]
+    db: Database = client.app.state.db  # ty: ignore[unresolved-attribute]
+
+    async def later() -> None:
+        async with db.write() as tx:
+            await tx.conn.execute(
+                "UPDATE tasks SET created_at = ? WHERE id = ?",
+                ("2099-01-01T00:00:00+00:00", task_id),
+            )
+
+    assert client.portal is not None
+    client.portal.call(later)
+    return task_id
+
+
+def delivery_of(client: TestClient, task_id: str) -> dict | None:
+    client.app.state.pr_checker._cache.clear()  # ty: ignore[unresolved-attribute]
+    return client.get(f"/api/tasks/{task_id}/delivery").json()
+
+
+def test_a_declared_follow_up_makes_the_older_pr_its_delivery(
+    client: TestClient,
+) -> None:
+    original = delivered_original(client)
+    task_id = follow_up_task(client)
+    watched_forge(client, open_pr(created_at=OLD), statuses=CI_OK)
+    # Bound without a declared follow-up, the PR still predates the task.
+    assert bind(client, task_id).status_code == 200
+    assert delivery_of(client, task_id) is None
+    # Another task's binding is a different PR identity: the declaration is refused.
+    unrelated = follow_up_task(client)
+    res = bind(client, unrelated, follow_up_of=task_id)
+    assert (res.status_code, code(res)) == (422, "follow_up_original")
+
+    other = follow_up_task(client)
+    res = bind(client, other, follow_up_of=original)
+    assert res.status_code == 200, res.text
+    seen = delivery_of(client, other)
+    assert seen is not None and seen["pr"] == URL
+    [event] = bindings(client, other)
+    assert event["data"]["follow_up_of"] == original
+    assert event["data"]["base_ref"] == "main"
+    # The unrelated binding and the original stay as they were.
+    assert delivery_of(client, task_id) is None
+    assert delivery_of(client, unrelated) is None
+
+
+def test_a_follow_up_head_advance_is_compare_and_set(client: TestClient) -> None:
+    original = delivered_original(client)
+    task_id = follow_up_task(client)
+    watched_forge(client, open_pr(created_at=OLD))
+    assert bind(client, task_id, follow_up_of=original).status_code == 200
+    advanced = open_pr(created_at=OLD, head={"sha": ADVANCED, "ref": "feat"})
+    watched_forge(client, advanced)
+    move = {"head_sha": ADVANCED, "follow_up_of": original}
+    # No expected head, or a stale one, or an unauthorized caller, moves nothing.
+    res = bind(client, task_id, **move)
+    assert (res.status_code, code(res)) == (409, "pr_already_bound")
+    res = bind(client, task_id, **move, expected_head_sha=OTHER)
+    assert (res.status_code, code(res)) == (409, "pr_stale_binding")
+    res = client.post(
+        f"/api/tasks/{task_id}/reconcile-pr",
+        json={
+            "repository": REPOSITORY,
+            "number": 12,
+            "reason": "r",
+            **move,
+            "expected_head_sha": HEAD,
+        },
+        headers=worker(client),
+    )
+    assert res.status_code == 403
+    # The relationship cannot change while advancing.
+    res = bind(client, task_id, head_sha=ADVANCED, expected_head_sha=HEAD)
+    assert (res.status_code, code(res)) == (409, "pr_already_bound")
+    assert len(bindings(client, task_id)) == 1
+    # The forge must show the new head.
+    watched_forge(client, open_pr(created_at=OLD))
+    res = bind(client, task_id, **move, expected_head_sha=HEAD)
+    assert (res.status_code, code(res)) == (409, "pr_stale_head")
+
+    watched_forge(client, advanced)
+    res = bind(client, task_id, **move, expected_head_sha=HEAD)
+    assert res.status_code == 200, res.text
+    by_head = {e["data"]["head_sha"]: e for e in bindings(client, task_id)}
+    first, second = by_head[HEAD], by_head[ADVANCED]
+    assert second["data"]["previous_head_sha"] == HEAD
+    assert second["data"]["head_sha"] == ADVANCED
+    assert first["data"]["head_sha"] == HEAD, "the history is kept"
+    assert delivery_of(client, task_id)["head"]["sha"] == ADVANCED  # ty: ignore[not-subscriptable]
+    # A replay changes nothing; a head moved on the forge since is not delivered.
+    assert bind(client, task_id, **move, expected_head_sha=HEAD).status_code == 200
+    assert len(bindings(client, task_id)) == 2
+    watched_forge(client, open_pr(created_at=OLD, head={"sha": OTHER, "ref": "feat"}))
+    assert delivery_of(client, task_id) is None
+
+
+def test_a_follow_up_never_waives_a_merge_before_the_task(client: TestClient) -> None:
+    original = delivered_original(client)
+    task_id = follow_up_task(client)
+    watched_forge(client, open_pr(created_at=OLD))
+    assert bind(client, task_id, follow_up_of=original).status_code == 200
+    merged = open_pr(state="closed", merged=True, created_at=OLD, merged_at=OLD)
+    watched_forge(client, merged)
+    assert delivery_of(client, task_id) is None
 
 
 # -- a failed task whose bound PR merged goes to review (3.8) -------------------------

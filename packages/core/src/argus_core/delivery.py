@@ -50,6 +50,12 @@ class PrBinding(BaseModel):
     number: int = Field(ge=1, le=999_999_999)
     head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     reason: str = Field(min_length=1, max_length=1000)
+    # Declared follow-up: this task updates the PR the named earlier task delivered,
+    # so a PR older than this task is its deliverable (task deliverable spec 3.7).
+    follow_up_of: str | None = Field(default=None, min_length=1, max_length=64)
+    # Compare-and-set advance: the head the caller saw bound; the binding moves to
+    # `head_sha` only while that is still the bound head.
+    expected_head_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
 
 
 class DeliveryReconciliation(PrBinding):
