@@ -36,6 +36,12 @@ SHELLS = {"bash", "sh", "dash", "zsh"}
 WRAPPERS = {"sudo", "doas", "env", "command", "nohup", "time", "nice", "exec"}
 WRAPPER_ARG_FLAGS = {"-u", "-g", "-C", "-h", "-p", "-n"}  # option that takes a value
 DANGEROUS_DIRS = {"/", "~", "$HOME", "${HOME}", "/root", "/home"}
+<<<<<<< HEAD
+=======
+# `timeout` value options (they take a duration) and its mandatory DURATION positional.
+TIMEOUT_VALUE_FLAGS = {"-s", "-k", "--signal", "--kill-after"}
+
+>>>>>>> 29a25eea (Fix command guard wrapping of timeout commands)
 BLOCK_DEVICE = r"/dev/(?:sd|hd|vd|xvd|nvme|mmcblk|loop|md|dm-)"
 
 # id -> reason. The first matching rule wins.
@@ -109,7 +115,15 @@ def _segments(command: str) -> list[list[str]]:
 
 
 def _unwrap(tokens: list[str]) -> list[str]:
+<<<<<<< HEAD
     """Drop sudo/env/VAR=x style prefixes and their options."""
+=======
+    """Drop sudo/env/VAR=x style prefixes and their options, plus `timeout` itself
+    (and its options and DURATION) so a wrapped command is checked as itself.
+    """
+    if tokens and posixpath.basename(tokens[0]) == "timeout":
+        return _unwrap_timeout(tokens)
+>>>>>>> 29a25eea (Fix command guard wrapping of timeout commands)
     while tokens:
         head = posixpath.basename(tokens[0])
         if head not in WRAPPERS and not re.match(r"^\w+=", tokens[0]):
@@ -123,6 +137,29 @@ def _unwrap(tokens: list[str]) -> list[str]:
     return tokens
 
 
+<<<<<<< HEAD
+=======
+def _unwrap_timeout(tokens: list[str]) -> list[str]:
+    """Drop `timeout [opts] DURATION command` so the wrapped command is checked as
+    itself. `timeout` is not a generic wrapper (its options take values and its
+    duration is a positional), so it is unwrapped on its own rather than through
+    the generic wrapper loop.
+    """
+    if not tokens or posixpath.basename(tokens[0]) != "timeout":
+        return tokens
+    tokens = tokens[1:]
+    # Consume the value options and their durations (each flag takes a value).
+    while tokens and tokens[0] in TIMEOUT_VALUE_FLAGS:
+        tokens = tokens[1:]
+        if tokens:
+            tokens = tokens[1:]
+    # The DURATION is the mandatory positional that follows the options.
+    if tokens and not tokens[0].startswith("-"):
+        tokens = tokens[1:]
+    return tokens
+
+
+>>>>>>> 29a25eea (Fix command guard wrapping of timeout commands)
 def _dangerous_target(target: str) -> bool:
     if target.endswith("/*"):
         target = target[:-2] or "/"
