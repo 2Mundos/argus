@@ -133,10 +133,10 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
             or forge is None
         ):
             return False  # a newer approval arrived; the next pass reads again
-        settled = await delivery_dispatch.settle_after_approval(
+        outcome = await delivery_dispatch.settle_after_approval(
             tx, row, forge, reviewed_pr, reviewed, ACTOR
         )
-        return settled
+        return outcome is delivery_dispatch.Settlement.SETTLED
 
 
 async def sweep(

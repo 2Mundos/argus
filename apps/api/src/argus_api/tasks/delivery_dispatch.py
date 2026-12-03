@@ -8,6 +8,7 @@ docs/specs/task-delivery-process.spec.md open items.
 from __future__ import annotations
 
 import asyncio
+import enum
 import json
 import logging
 import re
@@ -320,7 +321,23 @@ async def _merge_dispatch(
         return False
     if approved_pr and not indep._same_pr(approved_pr, identity.pr):
         return False
-    return await dispatch_merge(tx, row, forge, approved_pr, approved_head, actor)
+    outcome = await settle_after_approval(
+        tx, row, forge, approved_pr, approved_head, actor
+    )
+    return outcome.handled  # a waiting outcome is not acknowledged: it is read again
+
+
+class Settlement(enum.Enum):
+    """What `settle_after_approval` did for an approved parent."""
+
+    SETTLED = "settled"  # accepted: the forge shows it delivered
+    STEWARDED = "stewarded"  # a closed or broken PR got a repair or a decision
+    REQUEUED = "requeued"  # the authorized worker merge was dispatched
+    WAITING = "waiting"  # nothing to do yet; read again
+
+    @property
+    def handled(self) -> bool:
+        return self is not Settlement.WAITING
 
 
 async def settle_after_approval(
@@ -330,11 +347,12 @@ async def settle_after_approval(
     reviewed_pr: str | None,
     reviewed_head: str | None,
     actor: str,
-) -> bool:
+) -> Settlement:
     """The entry point for an approved parent, whoever observed the approval: the
     settle sweep, or an operator-issued approval reconciled by `reconcile_task`.
     Accept it when the forge shows it delivered (a forge-observed merge); else hand a
-    broken PR to the steward, or a ready one to `dispatch_merge`. True when settled."""
+    broken PR to the steward, or a ready one to `dispatch_merge`. The result says which
+    happened; only SETTLED means the parent succeeded."""
     from argus_api.tasks import independent_review as indep
     from argus_api.tasks import service as tasks_svc
     from argus_api.tasks import steward
@@ -342,21 +360,24 @@ async def settle_after_approval(
     settled = await indep.settle_or_wait(
         tx, parent, forge, reviewed_head, actor, reviewed_pr=reviewed_pr
     )
-    if not settled:
-        # A closed or broken approved PR gets a repair or a decision (PR steward
-        # spec 3.1); a ready one gets its merge dispatched once (pre-merge
-        # independent review spec 3.6).
-        row = await tasks_svc.task_row(tx.conn, parent["id"])
-        if not await steward.step(tx, row, forge, reviewed_pr, reviewed_head, actor):
-            await dispatch_merge(
-                tx,
-                await tasks_svc.task_row(tx.conn, parent["id"]),
-                forge,
-                reviewed_pr,
-                reviewed_head,
-                actor,
-            )
-    return settled
+    if settled:
+        return Settlement.SETTLED
+    # A closed or broken approved PR gets a repair or a decision (PR steward
+    # spec 3.1); a ready one gets its merge dispatched once (pre-merge
+    # independent review spec 3.6).
+    row = await tasks_svc.task_row(tx.conn, parent["id"])
+    if await steward.step(tx, row, forge, reviewed_pr, reviewed_head, actor):
+        return Settlement.STEWARDED
+    if await dispatch_merge(
+        tx,
+        await tasks_svc.task_row(tx.conn, parent["id"]),
+        forge,
+        reviewed_pr,
+        reviewed_head,
+        actor,
+    ):
+        return Settlement.REQUEUED
+    return Settlement.WAITING
 
 
 async def dispatch_merge(

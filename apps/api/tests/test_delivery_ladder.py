@@ -19,6 +19,7 @@ from argus_api.tasks import (
     delivery_handoff,
     delivery_process,
     merge_resume,
+    steward,
 )
 from argus_api.tasks import service as tasks_svc
 from argus_core.delivery_dispatch import DispatchAction, HandoffPlan
@@ -520,3 +521,107 @@ def test_approval_and_forge_observed_merge_settle_through_one_entry_point(
     assert entered == [True]
     assert flow.task()["state"] == ("succeeded" if forge_merged else "ready")
     assert len(flow.events(merge_resume.RESUMED_EVENT)) == (0 if forge_merged else 1)
+
+
+def _approved_and_enqueued(api_client: TestClient) -> Ladder:  # noqa: F811 - fixture
+    flow = Ladder(api_client)
+    flow.start()
+    flow.hand_off()
+    flow.approve()
+    flow.enqueue_merge()
+    return flow
+
+
+def _dispatched(flow: Ladder) -> list[dict[str, Any]]:
+    return flow.events(delivery_dispatch.DISPATCHED_EVENT)
+
+
+def test_dispatcher_first_requeue_is_acknowledged_through_settlement(
+    api_client: TestClient,  # noqa: F811 - fixture
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered: list[delivery_dispatch.Settlement] = []
+    real = delivery_dispatch.settle_after_approval
+
+    async def spy(*args: Any, **kwargs: Any) -> delivery_dispatch.Settlement:
+        entered.append(await real(*args, **kwargs))
+        return entered[-1]
+
+    monkeypatch.setattr(delivery_dispatch, "settle_after_approval", spy)
+    flow = _approved_and_enqueued(api_client)
+    assert [o.get("done") for o in flow.reconcile()] == ["merge_dispatch"]
+    assert entered == [delivery_dispatch.Settlement.REQUEUED]
+    assert flow.dispatches() == [("merge_dispatch", "done")]
+    assert flow.task()["state"] == "ready"
+    assert len(flow.events(merge_resume.RESUMED_EVENT)) == 1
+    assert len(_dispatched(flow)) == 1
+
+
+def test_dispatcher_first_already_merged_pr_is_settled_not_left_waiting(
+    api_client: TestClient,  # noqa: F811 - fixture
+) -> None:
+    flow = _approved_and_enqueued(api_client)
+    flow.forge_merge()  # merged on the forge before the dispatcher ran
+    assert [o.get("done") for o in flow.reconcile()] == ["merge_dispatch"]
+    assert flow.task()["state"] == "succeeded"
+    assert flow.dispatches() == [("merge_dispatch", "done")]
+    assert flow.events(merge_resume.RESUMED_EVENT) == []
+    assert flow.settle() is False  # nothing left for the sweep to accept again
+    assert flow.reconcile() == []
+    assert len(_dispatched(flow)) == 1
+
+
+@pytest.mark.parametrize("change", ["pr_closed", "ci_failed"])
+def test_dispatcher_first_closed_or_broken_pr_reaches_the_steward(
+    api_client: TestClient,  # noqa: F811 - fixture
+    change: str,
+) -> None:
+    flow = _approved_and_enqueued(api_client)
+    if change == "pr_closed":
+        flow.forge.set_pr(
+            PR_450_NUM, head_sha=HEAD_1, state="closed", head_ref=flow.ref
+        )
+    else:
+        flow.forge.set_ci(HEAD_1, "failure")
+    flow.checker._cache.clear()
+    assert [o.get("done") for o in flow.reconcile()] == ["merge_dispatch"]
+    stewarded = flow.events(steward.STOPPED_EVENT) + flow.events(
+        steward.REQUESTED_EVENT
+    )
+    assert len(stewarded) == 1
+    assert flow.events(merge_resume.RESUMED_EVENT) == []
+    assert flow.task()["state"] != "succeeded"
+    assert flow.dispatches() == [("merge_dispatch", "done")]
+    # The sweep then reads the same approval: no second repair, decision or dispatch.
+    assert flow.settle() is False
+    assert flow.reconcile() == []
+    assert (
+        len(flow.events(steward.STOPPED_EVENT) + flow.events(steward.REQUESTED_EVENT))
+        == 1
+    )
+    assert flow.open_decisions() <= 1
+    assert len(_dispatched(flow)) == 1
+
+
+def test_dispatcher_first_unready_pr_is_not_acknowledged(
+    api_client: TestClient,  # noqa: F811 - fixture
+) -> None:
+    flow = _approved_and_enqueued(api_client)
+    flow.forge.set_ci(HEAD_1, "pending")
+    flow.checker._cache.clear()
+    assert flow.reconcile()[0].get("done") is None
+    assert flow.dispatches() == [("merge_dispatch", "pending")]
+    assert _dispatched(flow) == []
+    assert flow.events(merge_resume.RESUMED_EVENT) == []
+
+
+def test_dispatcher_refuses_a_moved_head_without_settling(
+    api_client: TestClient,  # noqa: F811 - fixture
+) -> None:
+    flow = _approved_and_enqueued(api_client)
+    flow.forge.set_pr(PR_450_NUM, head_sha=HEAD_2, head_ref=flow.ref)
+    flow.forge.set_ci(HEAD_2, "success")
+    flow.checker._cache.clear()
+    assert flow.reconcile()[0].get("done") is None
+    assert flow.events(merge_resume.RESUMED_EVENT) == []
+    assert flow.task()["state"] != "succeeded"
