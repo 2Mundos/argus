@@ -49,6 +49,7 @@ from argus_api.fleet.onecli_cleanup import OneCliCleaner
 from argus_api.fleet.reconciler import FleetSettings
 from argus_api.fleet.routes import router as fleet_router
 from argus_api.fleet.targets import InProcessTarget, TargetRegistry
+from argus_api.fleet.termination_preserve import TerminationPreserver
 from argus_api.fleet.workspace_cleanup import WorkspaceCleaner
 from argus_api.integrations import forge_move
 from argus_api.integrations.routes import router as integrations_router
@@ -162,6 +163,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         app.state.inprocess = InProcessTarget(builtin_loop.make_runner(app))
         app.state.targets = TargetRegistry(inprocess=app.state.inprocess)
         app.state.workspace_cleanup = WorkspaceCleaner(db, app.state.targets, settings)
+        app.state.termination_preserve = TerminationPreserver(
+            db, app.state.workspace_cleanup.notify_terminated
+        )
         app.state.fleet = FleetSettings(
             argus_url=settings.public_url,
             model_policy_path=settings.model_policy_path,
@@ -291,7 +295,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                     app.state.fleet,
                     settings.reconcile_interval_s,
                     app.state.loops["reconciler"],
-                    app.state.workspace_cleanup.notify_terminated,
+                    app.state.termination_preserve.notify_terminated,
                 )
             ),
             *(
