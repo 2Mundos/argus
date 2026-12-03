@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-10-24
-updated: 2026-11-30
+updated: 2026-12-03
 ---
 
 # Failure classes
@@ -698,6 +698,12 @@ and whether the model's or the work's own output can forge it.
 | `argus.ts` stall causes (`argus-stall-causes.test.ts`) | Channel's own stall detection logic | Channel-side, not from model output | No | No — channel-internal |
 | `argus-oom` OOM classification | Container runtime `docker inspect` structured data: `OOMKilled`, `ExitCode 137`, `Name` | Structured field (3.2.1) | Yes (137 required) | No — only container runtime data |
 
+A model `FAIL:` reply is not classified, but the channel checks the harness's own evidence first: a
+provider limit line in the agent log tail (`classifyLogTail`) takes the account-exhausted or
+execution-advance path instead of a bare `/fail` that defaults to `worker_fail`. Without that
+evidence the FAIL is posted as the work's own word (`worker_gave_up`; the probe is
+`test_blocker_classes.py`).
+
 # 4. Open Questions
 
 ## Open items
@@ -721,10 +727,6 @@ and whether the model's or the work's own output can forge it.
   is not served either. The organization rule and publish reads are not per-agent and need
   an org key. The public reference lists no request-log or audit read. The task did not
   scrape the database or try guessed endpoints.
-
-- `worker_fail` text that mentions a quota is still `worker_gave_up` and spends a failure
-  (3.5: text is never classified from a worker's own words). The probe is in
-  `test_blocker_classes.py`; a worker that hits a quota should report `provider_failure`.
 
 ## Questions
 

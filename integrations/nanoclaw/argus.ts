@@ -58,6 +58,7 @@ import {
   type CustomLeaseSettings,
   classifyFailure,
   classifyGenericFailureTail,
+  classifyLogTail,
   classifyProviderFailure,
   executorFirst,
   type FailureKind,
@@ -190,6 +191,7 @@ import {
 import {
   type ApiErrorFact,
   boundHead,
+  boundTail,
   describeApiError,
   inlineExcerpt,
   isOomKill,
@@ -3565,9 +3567,10 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
     task: { id: string; attempt: number },
     noticeText: string,
     providerFailure?: unknown,
+    harnessQuota?: FailureKind,
   ): Promise<void> {
     await reportHarness(task, "failed");
-    const textual = classifyFailure(noticeText, account?.provider);
+    const textual = harnessQuota ?? classifyFailure(noticeText, account?.provider);
     let f: FailureKind =
       textual.kind === "failed"
         ? (classifyProviderFailure(providerFailure, account?.provider) ?? textual)
@@ -3676,6 +3679,26 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       account = null;
     }
     finishTask();
+  }
+
+  /**
+   * A quota the harness itself recorded for this run (the provider's limit line in the
+   * agent log tail, spec 3.5), read when the model sends its own FAIL: that evidence wins
+   * over the model's words, which are never classified. Null when there is none.
+   */
+  async function harnessQuotaEvidence(): Promise<FailureKind | null> {
+    if (!cfg.agentLogTail) return null;
+    try {
+      const read = await cfg.agentLogTail();
+      const tail = sessionTail(typeof read === "string" ? { logTail: read } : read);
+      return classifyLogTail(
+        boundTail(tail.text, STDERR_TAIL_INLINE_BYTES).text,
+        account?.provider,
+      );
+    } catch (err) {
+      log.warn("Could not read the agent log tail", { err });
+      return null;
+    }
   }
 
   async function holdRuntime(task: ArgusTask, error: string): Promise<void> {
@@ -6092,12 +6115,17 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
           });
           finishTask();
         } else if (d.kind === "fail") {
-          await reportHarness(task, "failed");
-          await client.call("POST", `/tasks/${task.id}/fail`, {
-            attempt: task.attempt,
-            error: d.text || "failed",
-          });
-          finishTask();
+          const quota = await harnessQuotaEvidence();
+          if (quota) {
+            await handleFailure(task, d.text || "failed", undefined, quota);
+          } else {
+            await reportHarness(task, "failed");
+            await client.call("POST", `/tasks/${task.id}/fail`, {
+              attempt: task.attempt,
+              error: d.text || "failed",
+            });
+            finishTask();
+          }
         } else if (d.kind === "ask" || d.kind === "assist") {
           await reportHarness(task, "succeeded");
           const { data: asked } = await client.call("POST", `/tasks/${task.id}/ask`, {
