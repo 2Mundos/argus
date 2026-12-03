@@ -4,6 +4,7 @@ and 3.4). A run is an ordinary task created with the task create path."""
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -16,6 +17,7 @@ from pydantic import ValidationError
 from argus_api.db import Database, Tx, ts
 from argus_api.errors import DomainError, NotFoundError, ValidationFailedError
 from argus_api.events import record
+from argus_api.ops import LoopStats
 from argus_api.routines.schedule import next_slots, parse_schedule, parse_timezone
 from argus_api.settings import service as settings
 from argus_api.tasks import service as tasks
@@ -30,16 +32,26 @@ TITLE_MAX = 200
 Trigger = Literal["schedule", "manual"]
 
 
-async def run(db: Database, path: Path, interval: float = SCHEDULER_INTERVAL_S) -> None:
+async def run(
+    db: Database,
+    path: Path,
+    interval: float = SCHEDULER_INTERVAL_S,
+    stats: LoopStats | None = None,
+) -> None:
     """The scheduler loop. `path` is the model policy file the settings reader takes."""
     while True:
+        started = time.monotonic()
         try:
             async with db.write() as tx:
                 created = await tick(tx, path)
             if created:
                 log.info("routines: created %d run tasks", len(created))
+            if stats:
+                stats.record(time.monotonic() - started)
         except Exception:
             log.exception("routine scheduler pass failed")
+            if stats:
+                stats.record(time.monotonic() - started, ok=False)
         await asyncio.sleep(interval)
 
 

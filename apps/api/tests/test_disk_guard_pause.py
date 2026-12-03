@@ -138,6 +138,9 @@ async def make_world(
             **settings,
         ),
     )
+    (tmp_path / "dist").mkdir(
+        exist_ok=True
+    )  # the shared filesystem has a built checkout
     async with db.write() as tx:
         await fleet.upsert_pool(
             tx,
@@ -148,7 +151,9 @@ async def make_world(
                 desired_replicas=sessions,
                 max_replicas=sessions,
                 nanoclaw=NanoclawOptions(
-                    install_dir="/opt/nc", instances_root="/srv/i", agent_image="a:1"
+                    install_dir=str(tmp_path),
+                    instances_root="/srv/i",
+                    agent_image="a:1",
                 ),
             ),
             "admin:test",

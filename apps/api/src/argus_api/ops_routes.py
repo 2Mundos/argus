@@ -53,7 +53,7 @@ async def metrics(
     snap = await ops.snapshot(db, settings.db_path, settings.data_dir)
     text = ops.render_metrics(
         snap,
-        _loops(request),
+        {**_loops(request), **request.app.state.supervised},
         uptime_s=time.monotonic() - request.app.state.started_at,
         secrets_ok=request.app.state.secrets_ok,
     )
@@ -153,6 +153,8 @@ class SystemSummary(BaseModel):
     disk_guard: DiskGuardOut
     disk_guard_loop: DiskGuardLoopOut
     loops: dict[str, LoopOut]
+    # Started loops that stay off /readyz (operations 3.5), same shape as `loops`.
+    supervised: dict[str, LoopOut]
 
 
 def disk_guard_loop_out(
@@ -180,6 +182,21 @@ def disk_guard_loop_out(
         errors_total=stats.errors_total,
         passes_total=stats.passes_total,
     )
+
+
+def _loops_out(loops: dict[str, ops.LoopStats], now: float) -> dict[str, LoopOut]:
+    return {
+        name: LoopOut(
+            status=st.status(),
+            last_success_age_s=(
+                now - st.last_success_mono if st.last_success_mono else None
+            ),
+            last_duration_s=st.last_duration_s,
+            errors_total=st.errors_total,
+            passes_total=st.passes_total,
+        )
+        for name, st in loops.items()
+    }
 
 
 def _disk_guard_out(request: Request) -> DiskGuardOut:
@@ -233,18 +250,8 @@ async def system(
         disk_guard_loop=disk_guard_loop_out(
             request.app.state.disk_guard_loop, settings.disk_guard_enabled, now
         ),
-        loops={
-            name: LoopOut(
-                status=st.status(),
-                last_success_age_s=(
-                    now - st.last_success_mono if st.last_success_mono else None
-                ),
-                last_duration_s=st.last_duration_s,
-                errors_total=st.errors_total,
-                passes_total=st.passes_total,
-            )
-            for name, st in _loops(request).items()
-        },
+        loops=_loops_out(_loops(request), now),
+        supervised=_loops_out(request.app.state.supervised, now),
     )
 
 

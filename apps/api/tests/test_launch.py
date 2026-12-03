@@ -18,7 +18,9 @@ POOL = {"image": "worker:1", "max_replicas": 2, "capabilities": ["python"]}
 FIRST = {"expected_desired_replicas": 0}  # launch precondition for a fresh pool
 
 
-async def _builder_idle(self: RuntimeManager, interval_s: float = 2.0) -> None:
+async def _builder_idle(
+    self: RuntimeManager, interval_s: float = 2.0, stats: object = None
+) -> None:
     """Stands in for `RuntimeManager.run`: no builder pass runs during the test."""
 
 
@@ -144,6 +146,7 @@ def test_nanoclaw_session_quota_check_is_ok_when_pool_requests_cpus_or_memory(
     with tempfile.TemporaryDirectory(prefix="a") as d:
         root = Path(d)
         (root / "i").mkdir()
+        (root / "dist").mkdir()
         sock = root / "s.sock"
         sock.write_text("")
         nc = {
@@ -227,6 +230,7 @@ def test_nanoclaw_local_paths_are_checked(
         client.app.state.settings, nanoclaw_allow_docker_socket=True
     )
     target.shares_filesystem = True
+    (tmp_path / "dist").mkdir()
     nc = {  # instances_root is length-limited: keep these short
         "install_dir": str(tmp_path),
         "instances_root": "/nonexistent-argus-test",
@@ -241,6 +245,94 @@ def test_nanoclaw_local_paths_are_checked(
         client.post("/api/pools/nc/launch", json=FIRST, headers=ADMIN).status_code
         == 409
     )
+
+
+@pytest.mark.parametrize("built", [False, True])
+def test_a_pool_without_its_checkout_is_named_and_never_started(
+    client: TestClient,
+    target: FakeTarget,
+    passes: Callable[[int], None],
+    built: bool,
+) -> None:
+
+    with tempfile.TemporaryDirectory(prefix="a") as d:  # instances_root is short
+        _check_missing_checkout(client, target, passes, Path(d), built)
+
+
+def _check_missing_checkout(
+    client: TestClient,
+    target: FakeTarget,
+    passes: Callable[[int], None],
+    tmp_path: Path,
+    built: bool,
+) -> None:
+    from dataclasses import replace
+
+    client.app.state.settings = replace(
+        client.app.state.settings, nanoclaw_allow_docker_socket=True
+    )
+    target.shares_filesystem = True
+    install = tmp_path / "v0.27.0" / "src"
+    if built:  # a checkout directory without dist is as unusable as a missing one
+        install.mkdir(parents=True)
+    root = tmp_path / "i"
+    root.mkdir()
+    nc = {
+        "install_dir": str(install),
+        "instances_root": str(root),
+        "agent_image": "nc-agent:1",
+        "docker_socket": str(tmp_path),
+    }
+    make_pool(client, "nc", runtime="nanoclaw", nanoclaw=nc)
+    [pool] = client.get("/api/fleet/capabilities", headers=ADMIN).json()["pools"]
+    check = next(c for c in pool["checks"] if c["name"] == "nanoclaw_install_dir")
+    assert check["ok"] is False and str(install) in check["detail"]
+    assert not pool["launchable"]
+    res = client.post("/api/pools/nc/launch", json=FIRST, headers=ADMIN)
+    assert res.status_code == 409
+    assert any(str(install) in d for d in res.json()["detail"]["details"])
+    # A pool already asking for instances is refused at the start, too.
+    client.patch(
+        "/api/pools/nc",
+        json={
+            "expected_version": client.get("/api/pools/nc", headers=ADMIN).json()[
+                "version"
+            ],
+            "desired_replicas": 1,
+        },
+        headers=ADMIN,
+    )
+    passes(3)
+    assert target.started == []
+    got = client.get("/api/pools/nc", headers=ADMIN).json()
+    assert got["status"] == "failing" and str(install) in got["last_error"]
+
+
+def test_pool_env_never_persists_the_redaction_sentinel(client: TestClient) -> None:
+    make_pool(client, "web", env={"TOKEN": "real"})
+    shown = client.get("/api/pools/web", headers=ADMIN).json()
+    assert shown["env"] == {"TOKEN": "***"}
+    version = shown["version"]
+    # A redacted read sent back, by patch and by put, is refused.
+    res = client.patch(
+        "/api/pools/web",
+        json={"expected_version": version, "env": shown["env"]},
+        headers=ADMIN,
+    )
+    assert res.status_code == 422, res.text
+    res = client.put(
+        "/api/pools/web", json={**POOL, "env": shown["env"]}, headers=ADMIN
+    )
+    assert res.status_code == 422, res.text
+    again = client.get("/api/pools/web", headers=ADMIN).json()
+    assert again["version"] == version
+    # The stored value is still the real one: an unrelated patch keeps it.
+    res = client.patch(
+        "/api/pools/web",
+        json={"expected_version": version, "env": {"OTHER": "x"}},
+        headers=ADMIN,
+    )
+    assert res.status_code == 200 and set(res.json()["env"]) == {"TOKEN", "OTHER"}
 
 
 def test_remote_daemon_paths_are_unverified_not_ok(client: TestClient) -> None:

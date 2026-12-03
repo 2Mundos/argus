@@ -13129,6 +13129,10 @@ export interface components {
             /** Pools */
             pools: components["schemas"]["PoolOut"][];
             readiness: components["schemas"]["ReadinessOut"];
+            /** Supervised */
+            supervised: {
+                [key: string]: components["schemas"]["LoopOut"];
+            };
             /** Tasks */
             tasks: {
                 [key: string]: number;

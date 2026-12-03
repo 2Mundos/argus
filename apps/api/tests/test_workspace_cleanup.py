@@ -28,6 +28,7 @@ from argus_api.fleet.targets import TargetRegistry
 from argus_api.fleet.workspace_restore import main as restore_main
 from argus_api.fleet.workspace_restore import restore
 from argus_api.main import app
+from argus_api.ops import LoopStats
 from argus_api.tasks import service as tasks
 from argus_core.fleet import NanoclawOptions, PoolUpsert
 from argus_core.tasks import TaskCreate
@@ -2145,3 +2146,44 @@ async def test_summary_splits_archive_and_blocked_bytes(env: Env) -> None:
     blocked = (await env.entry(A))["bytes_estimated"]
     assert blocked and out.blocked_bytes == blocked
     assert path.exists()
+
+
+# -- LoopStats supervision (operations 3.3) --------------------------------------
+
+
+@pytest.mark.parametrize("name", ["loop", "terminated"])
+@pytest.mark.parametrize(
+    ("status", "ok"),
+    [("finished", True), ("failed", False), ("timed_out", False)],
+)
+async def test_loops_classify_the_returned_run_status(
+    env: Env, monkeypatch: pytest.MonkeyPatch, name: str, status: str, ok: bool
+) -> None:
+    """`run` returns failed and timed_out runs instead of raising: both loops
+    must record those as failed passes."""
+    cleaner = env.cleaner(workspace_cleanup_interval_s=0)
+    stats = LoopStats(name, 0, event_driven=name == "terminated")
+    enough = asyncio.Event()
+    seen = 0
+
+    async def fake_run(*_a: object, **_k: object) -> SimpleNamespace:
+        nonlocal seen
+        seen += 1
+        if seen == (1 if name == "terminated" else 2):
+            enough.set()
+        return SimpleNamespace(status=status)
+
+    monkeypatch.setattr(cleaner, "run", fake_run)
+    start = cleaner.loop if name == "loop" else cleaner.follow_terminations
+    task = asyncio.create_task(start(stats))
+    if name == "terminated":
+        cleaner.notify_terminated("i1")
+    await enough.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stats.passes_total >= 1
+    assert stats.errors_total == (0 if ok else stats.passes_total)
+    assert (stats.last_success_unix is not None) == ok
+    if name == "terminated":
+        assert stats.status() == ("ok" if ok else "failing")

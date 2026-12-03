@@ -79,6 +79,13 @@ async def upsert_pool(
         system = existing.system
         # System pools: only image (and nanoclaw agent image via patch) may change
         # through the normal upsert path used by patch; desired is set by enable.
+    if REDACTED in body.env.values():
+        # A redacted read round-tripped would overwrite the real value.
+        raise ValidationFailedError(
+            "env holds the redaction sentinel; send the real values, or omit"
+            " the keys to keep them",
+            code="redacted_env",
+        )
     config = json.dumps({f: getattr(body, f) for f in _CONFIG_FIELDS}, default=_dump)
     now = ts(tx.now)
     await tx.conn.execute(
