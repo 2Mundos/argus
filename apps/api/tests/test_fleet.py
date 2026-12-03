@@ -1094,3 +1094,42 @@ def test_container_spec_carries_the_pools_extra_networks() -> None:
         _pool_from_upsert("sbx", upsert), "i-1", ["argus_boot_x"], "http://argus"
     )
     assert (spec.network, spec.extra_networks) == ("onecli", ["bridge"])
+
+
+def test_container_spec_keep_alive_env_defaults_on_and_is_selectable() -> None:
+    from argus_api.fleet.runtimes import container_spec
+
+    def env_for(**nc: object) -> str:
+        spec = container_spec(
+            _pool_from_upsert("sbx", _sandboxed_pool(**nc)), "i-1", ["t"], "http://a"
+        )
+        return spec.env["ARGUS_KEEP_ALIVE"]
+
+    assert env_for() == "true"
+    assert env_for(keep_alive=False) == "false"
+
+
+async def test_idle_persistent_instance_is_neither_a_crash_nor_replaced(
+    db: Database, registry: TargetRegistry, target: FakeTarget, clock: FakeClock
+) -> None:
+    await make_pool(db, desired=1)
+    await tick(db, registry)
+    [inst] = await instances(db)
+    agent = await register_from(db, target, inst.provider_ref)
+    async with db.write() as tx:  # it served a task, then sits idle
+        await tasks.create_task(tx, TaskCreate(project="demo", title="t"), "admin:test")
+        task = await tasks.claim(tx, agent, [])
+        assert task is not None
+        await tasks.complete(tx, agent, task.id, task.attempt, DONE)
+    for _ in range(3):
+        clock.advance(120)
+        await tick(db, registry)
+    [still] = await instances(db)
+    assert still.id == inst.id and still.state == "running"
+    assert len(target.started) == 1 and target.stopped == []
+    async with db.read() as conn:
+        assert (await agents.get_agent(conn, agent)).state == "active"
+    await scale(db, 0)  # scale-down still drains it
+    await tick(db, registry)
+    async with db.read() as conn:
+        assert (await agents.get_agent(conn, agent)).state == "draining"

@@ -152,6 +152,7 @@ def container_spec(
             "CONTAINER_IMAGE": nc.agent_image,
             "NANOCLAW_GATEWAY_PROVIDER": "onecli",
             "ONECLI_URL": nc.onecli_url,
+            "ARGUS_KEEP_ALIVE": "true" if nc.keep_alive else "false",
             "ARGUS_REPOSITORIES_JSON": json.dumps(nc.repositories, sort_keys=True),
             "NO_PROXY": "host.docker.internal,127.0.0.1,localhost",
             **session_quota_env(pool),
