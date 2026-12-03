@@ -306,12 +306,19 @@ async function run(
   return { w, inbound, root, say, posts, logs, recycleRuntime, route };
 }
 
+const readdirOrEmpty = (dir: string) => {
+  try {
+    return readdirSync(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+};
+
 const kubeconfigs = (root: string) =>
-  existsSync(root)
-    ? readdirSync(root).flatMap((d) =>
-        readdirSync(path.join(root, d)).map((f) => path.join(root, d, f)),
-      )
-    : [];
+  readdirOrEmpty(root).flatMap((d) =>
+    readdirOrEmpty(path.join(root, d)).map((f) => path.join(root, d, f)),
+  );
 
 describe("task integrations through the channel", () => {
   it("installs before the prompt, never quotes the token, and removes it on completion", async () => {
