@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-17
-updated: 2026-11-30
+updated: 2026-12-03
 ---
 
 # Execution chains
@@ -295,6 +295,12 @@ generation after tuple ownership was already lost externally, the API releases
 only any still-active lease of that exact tuple, increments generation, and
 fails the attempt with transient reason `execution_lease_missing` rather than
 leaving the task claimed.
+
+The advance may carry `detail`: the underlying error the channel saw (for example
+`OneCLI GET /agents failed: 401 error`), redacted and at most 300 characters.
+It never selects a route. The server puts it in the requeue/pause progress
+message, in the `error`/`detail` of the route event and in the `/fail` error
+text, so an operator sees the cause behind a generic `provider_unavailable`.
 
 ## 3.5 Fallback and exhaustion
 

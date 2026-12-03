@@ -748,6 +748,7 @@ async def report(
                 "advance requires complete runtime stop acknowledgement",
                 code="stop_required",
             )
+        why = f"{body.reason}: {body.detail}" if body.detail else body.reason
         for resolved in {
             s.lease_id: s
             for s in (selection.harness, selection.executor)
@@ -767,7 +768,7 @@ async def report(
             agent_id,
             task_id,
             body.attempt,
-            f"execution tuple no longer owned before advance ({body.reason})",
+            f"execution tuple no longer owned before advance ({why})",
             "execution_lease_missing",
         )
         return ExecutionReportResult()
@@ -903,6 +904,7 @@ async def report(
             reason=failure_class
             if body.reason == "auth_expired"
             else "quota_exhausted",
+            detail=body.detail,
         )
         if ready_candidates:
             await record(
@@ -968,10 +970,16 @@ async def report(
             reason="auth_expired"
             if body.reason == "auth_expired"
             else "quota_exhausted",
+            detail=body.detail,
         )
     else:
         await tasks.fail(
-            tx, agent_id, task_id, body.attempt, body.reason, "worker_fail"
+            tx,
+            agent_id,
+            task_id,
+            body.attempt,
+            why,
+            "worker_fail",
         )
     after = await tasks.task_row(tx.conn, task_id)
     if exhausted and after["state"] == "ready":
@@ -1000,6 +1008,7 @@ async def report(
             "old_account_id": failed.account_id,
             "reason": body.reason,
             "failure_class": body.reason,
+            "detail": body.detail,
         },
     )
     return ExecutionReportResult()

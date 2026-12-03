@@ -87,6 +87,27 @@ async def test_quota_and_expired_login_spend_no_attempt(db: Database) -> None:
     )
 
 
+async def test_quota_pause_shows_the_underlying_error(db: Database) -> None:
+    """A lease failure advances as `provider_unavailable`; the operator still sees why."""
+    task = await create(db, max_attempts=1)
+    c = await claim(db)
+    assert c is not None
+    async with db.write() as tx:
+        after = await service.pause_for_quota(
+            tx,
+            A,
+            task.id,
+            c.attempt,
+            "provider_unavailable",
+            wait=False,
+            detail="OneCLI GET /agents failed: 401 error",
+        )
+    assert after.state == S.READY
+    assert after.progress_message == (
+        "attempt 1 paused: provider quota reached (OneCLI GET /agents failed: 401 error); requeued"
+    )
+
+
 async def test_a_worker_fail_with_quota_words_is_still_the_workers_word(
     db: Database,
 ) -> None:

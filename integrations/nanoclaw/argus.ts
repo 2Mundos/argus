@@ -707,6 +707,22 @@ type ExecutionFailureReason =
   | "provider_protocol"
   | "provider_transport";
 
+/** Bound on the lease error text sent to Argus (the server keeps at most 300 characters). */
+const LEASE_FAILURE_DETAIL_MAX = 300;
+
+/**
+ * The underlying error of a failed lease, for the operator: credential-shaped
+ * values redacted and the text bounded. Argus shows it instead of only the reason.
+ */
+export function leaseFailureDetail(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const redacted = redactSessionTail(raw).replace(
+    /\b(?:ya29\.|1\/\/)[A-Za-z0-9._~+/-]{8,}/g,
+    "[redacted]",
+  );
+  return safeText(redacted, LEASE_FAILURE_DETAIL_MAX);
+}
+
 /** Only a structured failure from the selected provider can advance a route. */
 export function executionFailureReason(
   value: unknown,
@@ -2315,9 +2331,12 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
   // Why `ensureAccount` returned false: `quota` when no account is usable, else a
   // lease/apply error that is not a provider limit (both leave the attempt unspent).
   let admissionFailure: "quota" | "account_unavailable" = "quota";
+  // The underlying error behind the last `admissionFailure`, redacted for the operator.
+  let admissionDetail: string | null = null;
   let executionAdmissionFailure: {
     reason: ExecutionFailureReason;
     failedRole: "harness" | "executor";
+    detail: string;
   } | null = null;
   let completedAttempt: string | null = null; // "<task>:<attempt>" once Argus accepted the result
   let refusedNoWork = false; // the fence refused the claim and this attempt holds no unpublished work
@@ -3450,6 +3469,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
     task: ArgusTask,
     reason: ExecutionFailureReason,
     failedRole: "harness" | "executor" = "harness",
+    detail?: string,
   ): Promise<void> {
     const clearLocal = () => {
       account = null;
@@ -3487,6 +3507,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       stopped,
       reason,
       failed_role: effectiveRole,
+      ...(detail ? { detail } : {}),
     });
     // Session continuity 3.2: probe pause-in-place before tearing down the session.
     // The server returns paused without requiring a stop when no next account or
@@ -4582,12 +4603,14 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       if (!(await ensureRuntime(task))) return;
       if (!(await ensureAccount(task))) {
         const stale = switchFailure !== null;
+        const why = admissionDetail ? `: ${admissionDetail}` : "";
         if (task.execution && !stale) {
           const failure = executionAdmissionFailure ?? {
             reason: "provider_unavailable" as const,
             failedRole: "harness" as const,
+            detail: admissionDetail ?? "no lease detail recorded",
           };
-          await advanceExecution(task, failure.reason, failure.failedRole);
+          await advanceExecution(task, failure.reason, failure.failedRole, failure.detail);
           return;
         }
         await client
@@ -4596,8 +4619,8 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
             error: stale
               ? `the previous worker runtime could not be stopped: ${safeText(switchFailure ?? "", 300)}`
               : admissionFailure === "quota"
-                ? "no usable provider account for claimed task"
-                : "could not lease or apply a provider account for the claimed task",
+                ? `no usable provider account for claimed task${why}`
+                : `could not lease or apply a provider account for the claimed task${why}`,
             reason: stale ? "runtime_switch_failed" : admissionFailure,
           })
           .catch(() => undefined);
@@ -5283,6 +5306,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
   /** Lease and apply an account for the currently claimed task. */
   async function ensureAccount(task: ArgusTask): Promise<boolean> {
     executionAdmissionFailure = null;
+    admissionDetail = null;
     const acc = cfg.accounts;
     if (task.execution) {
       const route = task.execution;
@@ -5329,6 +5353,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       } catch {
         log.warn("Could not reconcile a stale repository credential assignment");
         admissionFailure = "account_unavailable";
+        admissionDetail = "could not reconcile a stale repository credential assignment";
         await sleep(5000);
         return false;
       }
@@ -5401,20 +5426,24 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
         // recycleRuntime failed: runTask must fail fast with runtime_switch_failed.
         return false;
       }
+      const detail = leaseFailureDetail(err);
+      admissionDetail = detail;
       if (task.execution) {
         executionAdmissionFailure =
           err instanceof LeaseApplyError
-            ? { reason: err.reason, failedRole: err.role }
-            : { reason: "provider_unavailable", failedRole: "harness" };
+            ? { reason: err.reason, failedRole: err.role, detail }
+            : { reason: "provider_unavailable", failedRole: "harness", detail };
       }
       if (err instanceof ArgusError && err.code === "no_account") {
         log.warn("No Argus account is usable for this claimed task", {
-          message: safeText(err.message, 300),
+          task: task.id,
+          message: detail,
         });
       } else {
         admissionFailure = "account_unavailable";
         log.warn("Could not lease/apply an account (will retry)", {
-          err: safeText(err instanceof Error ? err.message : String(err), 300),
+          task: task.id,
+          err: detail,
         });
       }
       // A runtime that did not stop blocks the task now (runtime_switch_failed);
