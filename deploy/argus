@@ -63,6 +63,37 @@ for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
     print(f)
 '
 
+# Pools that run from a launcher checkout (under ARGUS_DATA_HOME/nanoclaw/<v>/src).
+# `dirs ROOT` prints the install dirs the pool rows reference. `repoint ROOT SRC
+# HOST AGENT` moves every such pool to one release: install dir, host image and
+# agent image. `env` and every other field stay as stored.
+PY_POOLS='
+import datetime, json, sqlite3, sys
+mode, root = sys.argv[1], sys.argv[2]
+db = sqlite3.connect("/data/argus.db", timeout=30)
+rows = db.execute("SELECT name, config FROM pools").fetchall()
+if mode == "dirs":
+    for _, cfg in rows:
+        d = (json.loads(cfg).get("nanoclaw") or {}).get("install_dir")
+        if d:
+            print(d)
+else:
+    src, host, agent = sys.argv[3:6]
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    with db:
+        for name, cfg in rows:
+            cfg = json.loads(cfg)
+            nc = cfg.get("nanoclaw") or {}
+            d = nc.get("install_dir") or ""
+            if not (d.startswith(root + "/") and d.endswith("/src")):
+                continue
+            nc.update(install_dir=src, agent_image=agent)
+            db.execute(
+                "UPDATE pools SET image = ?, config = ?, updated_at = ? WHERE name = ?",
+                (host, json.dumps(cfg), now, name),
+            )
+'
+
 say() { printf '%s\n' "$*"; }
 have_tty() { (: <"$TTY") 2>/dev/null; }
 self_path() { case $0 in */*) printf '%s' "$0" ;; *) command -v "$0" ;; esac; }
@@ -324,13 +355,33 @@ prepare_workers() {
 	fi
 }
 
-# Keep only this version's checkout, once it is the one in use.
+# Move the pools that run from a launcher checkout to the current version's
+# release, in the stopped database of IMAGE. A failure only warns: the prune
+# below keeps whatever a pool still references.
+repoint_pools() {
+	[ "$ARGUS_WORKERS" = 1 ] || return 0
+	with_volume "$1" python -c "$PY_POOLS" repoint "$(nc_root)" "$(nc_src "$ARGUS_VERSION")" \
+		"$(worker_image host)" "$(worker_image agent)" ||
+		say "argus: could not repoint the worker pools to $ARGUS_VERSION; their checkouts are kept" >&2
+}
+
+# Keep this version's checkout and any a pool row still references, once the
+# version is the one in use. Without the pool list, remove nothing.
 prune_checkouts() {
 	root=$(nc_root)
 	[ -d "$root" ] || return 0
+	if ! used=$(docker exec "$ARGUS_CONTAINER" python -c "$PY_POOLS" dirs "$root"); then
+		say "argus: could not list the checkouts the pools use; keeping them all" >&2
+		return 0
+	fi
 	for d in "$root"/v* "$root"/.v*; do
 		[ -e "$d" ] || continue
-		[ "$d" = "$root/$1" ] || rm -rf "$d"
+		[ "$d" != "$root/$1" ] || continue
+		case "
+$used
+" in *"
+$d/"*) continue ;; esac
+		rm -rf "$d"
 	done
 }
 
@@ -450,6 +501,7 @@ gateway_down() {
 # (Re)start Argus from the config and wait for it.
 restart_argus() {
 	stop_and_remove
+	repoint_pools "$(image)"
 	start_container
 	if ! wait_ready; then
 		print_failure
@@ -805,6 +857,7 @@ cmd_apply_update() {
 	say "Backed up the database: $backup"
 	ARGUS_VERSION=$target
 	save_config
+	repoint_pools "$old_image"
 	start_container
 	if wait_ready; then
 		rm -f "$self.prev"
@@ -860,6 +913,7 @@ cmd_restore() {
 	restore_offline "$cur_image" "$name"
 	ARGUS_VERSION=$version
 	save_config
+	repoint_pools "$cur_image"
 	start_container
 	if ! wait_ready; then
 		print_failure

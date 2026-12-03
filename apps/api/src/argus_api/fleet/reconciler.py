@@ -479,6 +479,15 @@ async def _act(
             conn, project_runtime=settings.project_runtime
         )
     _, blocking = await capabilities.environment_checks(pool, env, target)
+    if pool.runtime == "nanoclaw" and pool.nanoclaw and not pool.system:
+        # A missing checkout would only surface as host instances exiting 78.
+        try:
+            shares = (await target.probe()).shares_filesystem
+        except TargetError:
+            shares = False
+        gone = capabilities.install_dir_check(pool.nanoclaw.install_dir, shares)
+        if gone.ok is False:
+            blocking.append(gone)
     if blocking:
         reason = "; ".join(c.detail for c in blocking)
         async with db.write() as tx:
