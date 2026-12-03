@@ -64,7 +64,8 @@ not itself a `code_review` child), `deliverable.check_complete` does not require
   separate session.
 - After independent review approves that exact PR and head, the authorized merge
   path merges the PR at that exact head SHA, and the forge confirms the merged
-  state via `review_settle` (3.6) or the review decision accept gate.
+  state via `delivery_dispatch.settle_after_approval` (3.6) or the review decision
+  accept gate.
 - When `review.independent.mode` is `off`, `pr_merged` completion is unchanged.
 - With `review.before_pr` on ([settings](settings.spec.md) 3.14) the reviewer reviews
   the pushed branch before any PR exists. The approval opens the PR at the approved
@@ -221,13 +222,17 @@ not itself a `code_review` child), `deliverable.check_complete` does not require
 
 ## 3.6 Worker merge continuation
 
-Argus never merges. After an approval, `review_settle` (the sweep started in `main.py`
-on `merge_supersede_interval_s`, one write transaction, forge read just before it)
-first lets `settle_or_wait` accept a PR the forge shows merged, then
-`steward.step` handles a broken approved PR (below), then `merge_resume.resume_merge`
-requeues an approved `pr_merged` parent
-(`in_review`, `awaiting_forge`) for one worker attempt through the `reject` transition
-and records `review.merge_resumed {pr, head_sha}`. All of these must hold, re-read
+Argus never merges. After an approval, `delivery_dispatch.settle_after_approval` is
+the one entry that settles an approved parent, whoever observed the approval: the
+`review_settle` sweep, or a dispatch row run by `delivery_dispatch`
+([task delivery process](task-delivery-process.spec.md) 3.10). Both are started in
+`main.py` on `merge_supersede_interval_s`, and each runs in one write transaction with a
+forge read just before it. It first lets `settle_or_wait` accept a PR the forge shows
+merged, then `steward.step` handles a broken approved PR (below), then
+`delivery_dispatch.dispatch_merge`, the only place that decides the merge, requeues an
+approved `pr_merged` parent (`in_review`, `awaiting_forge`) for one worker attempt
+through the `reject` transition and records `review.merge_resumed {pr, head_sha}`.
+`merge_resume` only records the resume and blocker events. All of these must hold, re-read
 inside the transaction:
 
 - the newest review gate event is `review.independent_passed` or
@@ -247,11 +252,6 @@ When only the grant is missing, the parent keeps waiting and records
 `review.merge_resume_blocked {reason}` once (`merge_not_authorized` or
 `repository_write_missing`); it never bypasses a gate. A moved head or replaced PR is
 voided and reviewed again by `settle_or_wait`, not resumed.
-
-`delivery_dispatch` ([task delivery process](task-delivery-process.spec.md) 3.10) runs
-from the same interval and also plans the merge dispatch after an approval, but the
-approval path as built still settles and resumes through `review_settle` and
-`merge_resume`; see Open Questions.
 
 Worker contract: the continuation claim carries `independent_review_approved_pr` and
 `independent_review_approved_head`, so the per-attempt authorization is scoped to them,
@@ -353,12 +353,7 @@ artifacts. A `code_review` task's own page still opens by URL and links back to 
 
 # 4. Open Questions
 
-For Pedro; none is a defect found in this spec's code, and the code was left unchanged.
-
-- Two paths carry a post-approval merge. `review_settle.settle_task` calls
-  `merge_resume.resume_merge` and `steward.step`, while `delivery_dispatch` plans the
-  same merge dispatch. [Task delivery process](task-delivery-process.spec.md) lists the
-  unification as its open item; this spec describes main as it is and does not decide it.
+None.
 
 # 5. Constraints
 
@@ -377,7 +372,8 @@ For Pedro; none is a defect found in this spec's code, and the code was left unc
   `apps/api/src/argus_api/db/migrations/`.
 - `apps/api/src/argus_api/tasks/independent_review.py` (`reviewed_approval_of`,
   `merge_gate_status`, reviewer selection, spawn, voiding), `review_settle.py`,
-  `merge_resume.py`, `deliverable.py`, `delivery.py`, `delivery_dispatch.py`,
+  `merge_resume.py` (resume and blocker events), `deliverable.py`, `delivery.py`,
+  `delivery_dispatch.py` (`settle_after_approval`, `dispatch_merge`),
   `pr_binding.py`, `pr_open.py`, `manage.py`, `readiness.py`, `views.py`, `routes.py`,
   `worker.py`, and `apps/api/src/argus_api/decisions/service.py`.
 - Owned by sibling specs and only called from here: `review_policy.py`, `steward.py`,
@@ -398,7 +394,7 @@ For Pedro; none is a defect found in this spec's code, and the code was left unc
 ## Verification boundary
 
 - Commands:
-  - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_review_fix.py apps/api/tests/test_pre_merge_independent_review.py apps/api/tests/test_review_settle.py apps/api/tests/test_merge_resume.py apps/api/tests/test_review_executor_ran.py apps/api/tests/test_review_policy.py apps/api/tests/test_review_finding_verification.py apps/api/tests/test_review_rounds_api.py apps/api/tests/test_delivery_dispatch.py apps/api/tests/test_execution_routes.py apps/api/tests/test_settings.py apps/api/tests/test_task_deliverable.py apps/api/tests/test_task_readiness.py`
+  - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_review_fix.py apps/api/tests/test_pre_merge_independent_review.py apps/api/tests/test_review_settle.py apps/api/tests/test_merge_resume.py apps/api/tests/test_review_executor_ran.py apps/api/tests/test_review_policy.py apps/api/tests/test_review_finding_verification.py apps/api/tests/test_review_rounds_api.py apps/api/tests/test_delivery_dispatch.py apps/api/tests/test_delivery_ladder.py apps/api/tests/test_execution_routes.py apps/api/tests/test_settings.py apps/api/tests/test_task_deliverable.py apps/api/tests/test_task_readiness.py`
   - `node --test integrations/nanoclaw/argus-task-merge.test.mjs integrations/nanoclaw/argus-merge-auth-env.test.mjs`
   - `uv run ruff check` / `ruff format --check` / `uv run ty check`
   - `python3 scripts/check_specs.py && python3 scripts/validate_docs.py && python3 scripts/validate_language.py && python3 scripts/check_paths.py`
