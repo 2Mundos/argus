@@ -153,7 +153,7 @@ def main(argv: list[str] | None = None, docs_dir: Path = DOCS) -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     ap.add_argument("--write-index", action="store_true", help="regenerate indexes")
     args = ap.parse_args(argv)
-    today = dt.date.today()
+    today = dt.datetime.now(dt.UTC).date()  # dates are stamped in UTC, not local time
     errors: list[str] = []
     for kind in KINDS:
         directory = docs_dir / kind.folder
