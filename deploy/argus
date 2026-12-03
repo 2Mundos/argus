@@ -22,6 +22,7 @@ ONECLI_DB_IMAGE=postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5
 GW=argus-onecli
 GW_DB=argus-onecli-db
 GW_NET=argus-onecli-control
+GW_API=http://127.0.0.1:10254
 
 # Backup and restore run in an Argus container as its user, so files keep the
 # volume's ownership. Backups are named argus-<UTC timestamp>-<version>.db and
@@ -376,11 +377,55 @@ gateway_up() {
 	fi
 }
 
+# The token workers use against the gateway's agents endpoint: the operator's
+# API key from $ARGUS_HOME/onecli-api-key, else ONECLI_API_KEY in $ARGUS_EXTRA_ENV.
+# Empty means the gateway runs without login.
+gateway_token() {
+	if [ -s "$ARGUS_HOME/onecli-api-key" ]; then
+		tr -d ' \r\n' <"$ARGUS_HOME/onecli-api-key"
+	elif [ -s "$ARGUS_EXTRA_ENV" ]; then
+		sed -n 's/^ONECLI_API_KEY=//p' "$ARGUS_EXTRA_ENV" | tail -n 1
+	fi
+}
+
+# GET /api/agents with the workers' token; prints the HTTP status (000: no answer).
+gateway_agents_status() {
+	tok=$(gateway_token)
+	set -- -s -o /dev/null -w '%{http_code}'
+	[ -z "$tok" ] || set -- "$@" -H "Authorization: Bearer $tok"
+	curl "$@" "$GW_API/api/agents" 2>/dev/null || true
+}
+
+# Refuse to wire workers to a gateway they cannot authenticate against: every
+# lease would fail with a 401 and tasks would wait for an account forever.
+gateway_verify() {
+	start=$(date +%s)
+	code=$(gateway_agents_status)
+	while [ "$code" = 000 ] || [ -z "$code" ]; do
+		[ $(($(date +%s) - start)) -lt "$READY_TIMEOUT" ] ||
+			die "the gateway did not answer at $GW_API; see \`docker logs $GW\`"
+		sleep "$POLL"
+		code=$(gateway_agents_status)
+	done
+	case $code in 2??) return 0 ;; esac
+	counts=$(docker exec "$GW_DB" psql -U onecli -d onecli -tA -F ' ' -c \
+		'select (select count(*) from users), (select count(*) from api_keys)' 2>/dev/null || true)
+	if [ "$counts" = "0 0" ]; then
+		die "the gateway has no users and no API keys, so workers could not lease accounts (HTTP $code).
+Open $GW_API in a browser, create the first user, copy its API key into
+$ARGUS_HOME/onecli-api-key, then run \`argus worker setup\` again."
+	fi
+	die "the gateway rejected the workers' token (HTTP $code from $GW_API/api/agents).
+Put a valid OneCLI API key in $ARGUS_HOME/onecli-api-key and run \`argus worker setup\` again."
+}
+
 # Everything `worker setup` needs for a version: images, checkout, gateway.
 worker_steps() {
 	prepare_workers "$1"
 	say "Starting the gateway..."
 	gateway_up
+	say "Checking the gateway accepts the workers' token..."
+	gateway_verify
 }
 
 explain_workers() {
