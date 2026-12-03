@@ -14,7 +14,12 @@ from typing import Any
 
 import pytest
 from argus_api import main as _main  # noqa: F401 - loads packages in order
-from argus_api.tasks import delivery_dispatch, delivery_handoff, merge_resume
+from argus_api.tasks import (
+    delivery_dispatch,
+    delivery_handoff,
+    delivery_process,
+    merge_resume,
+)
 from argus_api.tasks import service as tasks_svc
 from argus_core.delivery_dispatch import DispatchAction, HandoffPlan
 from fastapi.testclient import TestClient
@@ -142,6 +147,23 @@ class Ladder(Handoff):
                 )
                 assert await delivery_dispatch._enqueue(
                     tx, row, row["attempt"], plan, "ladder-harness"
+                )
+
+        asyncio.run(go())
+
+    def enqueue_merge(self) -> None:
+        """The outbox row for the merge dispatch, as an approval enqueues it."""
+
+        async def go() -> None:
+            self.checker._cache.clear()
+            async with self.db.read() as conn:
+                task = await tasks_svc.get_task(conn, self.parent_id)
+                seen = await delivery_process.read_forge(conn, self.checker, task)
+            async with self.db.write() as tx:
+                process = await delivery_process.refresh(tx, self.parent_id, seen)
+                row = await tasks_svc.task_row(tx.conn, self.parent_id)
+                assert await delivery_dispatch.plan_and_enqueue_approval(
+                    tx, row, process, approved_pr=PR_450_URL, approved_head=HEAD_1
                 )
 
         asyncio.run(go())
@@ -440,3 +462,61 @@ def test_repeated_dispatch_failure_ends_in_one_blocker_and_no_effect(
     assert flow.settle() is False
     assert flow.events(merge_resume.RESUMED_EVENT) == []
     assert flow.forge.prs[PR_450_NUM]["merged"] is False
+
+
+def test_approval_reaches_the_merge_decision_once_through_the_dispatcher(
+    api_client: TestClient,  # noqa: F811 - fixture
+) -> None:
+    flow = Ladder(api_client)
+    flow.start()
+    flow.hand_off()
+    flow.approve()
+    flow.enqueue_merge()
+    # The dispatcher and the settle sweep both run for the same approval.
+    assert [o.get("done") for o in flow.reconcile()] == ["merge_dispatch"]
+    assert flow.settle() is False
+    assert flow.reconcile() == []
+    assert flow.task()["state"] == "ready"
+    assert len(flow.events(merge_resume.RESUMED_EVENT)) == 1
+    assert flow.dispatches() == [("merge_dispatch", "done")]
+    assert flow.events(merge_resume.BLOCKED_EVENT) == []
+
+
+def test_sweep_first_then_dispatcher_does_not_decide_the_merge_twice(
+    api_client: TestClient,  # noqa: F811 - fixture
+) -> None:
+    flow = Ladder(api_client)
+    flow.start()
+    flow.hand_off()
+    flow.approve()
+    flow.enqueue_merge()
+    assert flow.settle() is False
+    assert flow.task()["state"] == "ready"
+    assert flow.reconcile()[0].get("skipped") == "task_not_in_review"
+    assert len(flow.events(merge_resume.RESUMED_EVENT)) == 1
+
+
+@pytest.mark.parametrize("forge_merged", [False, True])
+def test_approval_and_forge_observed_merge_settle_through_one_entry_point(
+    api_client: TestClient,  # noqa: F811 - fixture
+    monkeypatch: pytest.MonkeyPatch,
+    forge_merged: bool,
+) -> None:
+    entered: list[bool] = []
+    real = delivery_dispatch.settle_after_approval
+
+    async def spy(*args: Any, **kwargs: Any) -> bool:
+        entered.append(True)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(delivery_dispatch, "settle_after_approval", spy)
+    flow = Ladder(api_client)
+    flow.start()
+    flow.hand_off()
+    flow.approve()
+    if forge_merged:
+        flow.forge_merge()  # the forge shows the approved head merged
+    assert flow.settle() is forge_merged
+    assert entered == [True]
+    assert flow.task()["state"] == ("succeeded" if forge_merged else "ready")
+    assert len(flow.events(merge_resume.RESUMED_EVENT)) == (0 if forge_merged else 1)
