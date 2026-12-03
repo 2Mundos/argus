@@ -9,6 +9,7 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
+from api_support import refresh_delivery
 from argus_api.main import app
 from argus_api.tasks import readiness
 from argus_core.settings import SettingValue
@@ -133,6 +134,7 @@ def test_review_off_versus_required_with_a_bound_pr_without_approvals(
         full_forge(open_pr(), statuses=[{"context": "ci", "status": "success"}]),
     )
     task_id = review_task(client, f"see {URL}")
+    refresh_delivery(client, task_id)
     off = client.get(f"/api/tasks/{task_id}").json()
     assert off["forge_review"] == "off"
     assert off["pr_gate"]["head_sha"] == HEAD
@@ -153,6 +155,7 @@ def test_failing_ci_is_a_gate_reason(client: TestClient) -> None:
         full_forge(open_pr(), statuses=[{"context": "ci", "status": "failure"}]),
     )
     task_id = review_task(client, f"see {URL}")
+    refresh_delivery(client, task_id)
     gate = client.get(f"/api/tasks/{task_id}").json()["pr_gate"]
     assert gate["reasons"] == ["ci_failed"]
 

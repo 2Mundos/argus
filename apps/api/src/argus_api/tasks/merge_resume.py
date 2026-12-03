@@ -74,14 +74,14 @@ async def _block(tx: Tx, parent_id: str, reason: str, actor: str, **extra: Any) 
 async def resume_merge(
     tx: Tx,
     parent: aiosqlite.Row,
-    forge: deliverable.ForgeRead | None,
     reviewed_pr: str | None,
     reviewed_head: str | None,
     actor: str,
 ) -> bool:
     """Requeue an approved, green, open PR for the authorized worker merge. Runs in the
-    caller's write transaction with a forge read taken just before it; true when the
-    parent was requeued. Every gate is re-read here, so a stale wakeup does nothing."""
+    caller's write transaction on the stored delivery projection (refreshed from the
+    forge read taken just before it); true when the parent was requeued. Every gate is re-read here, so a stale wakeup does nothing."""
+    from argus_api.tasks import delivery_process
     from argus_api.tasks import service as tasks_svc
 
     task_id = parent["id"]
@@ -94,7 +94,7 @@ async def resume_merge(
         or await decisions.open_ids(tx.conn, "task", task_id, (DecisionKind.REVIEW,))
     ):
         return False
-    seen = forge.delivery if forge is not None else None
+    seen = await delivery_process.stored_delivery(tx.conn, task_id)
     head = seen.head if seen is not None else None
     if seen is None or head is None:
         return False

@@ -19,7 +19,14 @@ from argus_core.tasks import Review
 
 from argus_api.db import Database
 from argus_api.decisions import store as decisions
-from argus_api.tasks import delivery, merge_resume, pr_open, review_policy, steward
+from argus_api.tasks import (
+    delivery,
+    delivery_process,
+    merge_resume,
+    pr_open,
+    review_policy,
+    steward,
+)
 from argus_api.tasks import independent_review as indep
 from argus_api.tasks import service as tasks
 from argus_api.tasks.deliverable import ForgeRead
@@ -133,6 +140,9 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
             or forge is None
         ):
             return False  # a newer approval arrived; the next pass reads again
+        # The forge read just taken is a forge event: store it, and the merge gate
+        # below reads the stored projection.
+        await delivery_process.refresh(tx, task_id, forge.delivery)
         settled = await indep.settle_or_wait(
             tx, row, forge, reviewed, ACTOR, reviewed_pr=reviewed_pr
         )
@@ -152,7 +162,6 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
             await merge_resume.resume_merge(
                 tx,
                 await tasks.task_row(tx.conn, task_id),
-                forge,
                 reviewed_pr,
                 reviewed,
                 ACTOR,

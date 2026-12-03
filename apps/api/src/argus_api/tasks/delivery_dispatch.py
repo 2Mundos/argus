@@ -336,9 +336,7 @@ async def _merge_dispatch(
     )
     if not readiness.pr_gate(seen, forge_policy).ready:
         return False
-    return await merge_resume.resume_merge(
-        tx, row, forge, approved_pr, approved_head, actor
-    )
+    return await merge_resume.resume_merge(tx, row, approved_pr, approved_head, actor)
 
 
 async def _done(tx: Tx, key: str, data: dict[str, Any]) -> None:

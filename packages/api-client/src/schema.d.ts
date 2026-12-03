@@ -3669,9 +3669,10 @@ export interface paths {
         };
         /**
          * Get Process
-         * @description Refresh and return the task's delivery process: effective policy with source
-         *     and revision per field, every step with its skip, wait or block reason, and the
-         *     typed next action. Unread evidence fails closed.
+         * @description The task's stored delivery process: effective policy with source and revision
+         *     per field, every step with its skip, wait or block reason, and the typed next
+         *     action. Transitions and forge events refresh it; only a task never refreshed is
+         *     read and refreshed here. Unread evidence fails closed.
          */
         get: operations["get_process_api_tasks__task_id__process_get"];
         put?: never;

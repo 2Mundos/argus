@@ -14,9 +14,12 @@ from typing import Any
 
 import pytest
 from argus_api import main as _main  # noqa: F401 - loads packages in order
-from argus_api.tasks import delivery_dispatch, delivery_handoff, merge_resume
-from argus_api.tasks import service as tasks_svc
-from argus_core.delivery_dispatch import DispatchAction, HandoffPlan
+from argus_api.tasks import (
+    delivery_dispatch,
+    delivery_handoff,
+    delivery_process,
+    merge_resume,
+)
 from fastapi.testclient import TestClient
 from test_delivery_handoff import Handoff
 from test_execution_routes import fleet as _fleet_fixture
@@ -100,8 +103,11 @@ class Ladder(Handoff):
         )
 
     def steps(self) -> dict[str, str]:
-        """The persisted process, refreshed through the API."""
+        """The persisted process, after a forge event refreshed it."""
         self.checker._cache.clear()
+        asyncio.run(
+            delivery_process.refresh_task(self.db, self.checker, self.parent_id)
+        )
         res = self.client.get(f"/api/tasks/{self.parent_id}/process")
         assert res.status_code == 200, res.text
         return {s["kind"]: s["status"] for s in res.json()["steps"]}
@@ -127,24 +133,6 @@ class Ladder(Handoff):
                 return [(r[0], r[1]) for r in await cur.fetchall()]
 
         return asyncio.run(rows())
-
-    def enqueue_handoff(self) -> None:
-        """The outbox row for the review handoff, as a run end enqueues it."""
-
-        async def go() -> None:
-            async with self.db.write() as tx:
-                row = await tasks_svc.task_row(tx.conn, self.parent_id)
-                plan = HandoffPlan(
-                    action=DispatchAction.REVIEW_HANDOFF,
-                    reason="independent_review_after_worker_run",
-                    pr=PR_450_URL,
-                    head_sha=HEAD_1,
-                )
-                assert await delivery_dispatch._enqueue(
-                    tx, row, row["attempt"], plan, "ladder-harness"
-                )
-
-        asyncio.run(go())
 
     def reopen_dispatches(self) -> None:
         """A crash after the effect but before its ack: the row is pending again."""
@@ -373,7 +361,6 @@ def test_crash_between_dispatch_and_ack_repeats_no_review_or_merge(
     flow.bind()
     assert flow.complete(1, "ready").status_code == 200
     assert flow.reviewers() == 1  # the run end already spawned the reviewer
-    flow.enqueue_handoff()
     flow.reconcile()
     assert flow.reviewers() == 1
     assert flow.dispatches() == [("review_handoff", "done")]
@@ -426,7 +413,7 @@ def test_repeated_dispatch_failure_ends_in_one_blocker_and_no_effect(
     flow.start()
     flow.bind()
     assert flow.complete(1, "ready").status_code == 200
-    flow.enqueue_handoff()  # the forge is down for every reconcile
+    # The run end enqueued the handoff; the forge is down for every reconcile.
 
     async def down(*_: Any, **__: Any) -> None:
         raise RuntimeError("forge down")

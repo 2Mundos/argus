@@ -308,7 +308,7 @@ async def test_human_tier_reviews_then_opens_one_decision_and_never_resumes_the_
     async with db.write() as tx:
         row = await tasks.task_row(tx.conn, parent.id)
         assert not await merge_resume.resume_merge(
-            tx, row, forge, PR_450_URL, HEAD_1, "system"
+            tx, row, PR_450_URL, HEAD_1, "system"
         )
     assert await parent_events(db, parent.id, merge_resume.RESUMED_EVENT) == []
 

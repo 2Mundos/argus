@@ -26,7 +26,7 @@ from typing import Any
 
 import httpx2 as httpx
 import pytest
-from api_support import FakeClock, add_forge
+from api_support import FakeClock, add_forge, refresh_delivery
 from argus_api import main as _main  # noqa: F401 - loads packages in order
 from argus_api.accounts import service as accounts
 from argus_api.db import Database
@@ -559,6 +559,7 @@ def test_pre_merge_e2e_open_ci_review_changes_re_review_authorized_merge_settle(
 
     # Approved for exact HEAD_2, still OPEN -> awaiting_forge, and merge is now allowed
     # ONLY for (PR #450, HEAD_2).
+    refresh_delivery(api_client, parent_id)
     awaiting = api_client.get(f"/api/tasks/{parent_id}").json()
     assert awaiting["state"] == "in_review"
     assert awaiting["block_reason"] == "awaiting_forge"
@@ -1757,6 +1758,8 @@ def test_review_before_pr_opens_the_pr_once_after_approval(
     assert passed[-1]["head_sha"] == HEAD_1
 
     # The merge gate is unchanged: the approved PR at its exact head may merge...
+    refresh_delivery(api_client, parent_id)
+    detail = api_client.get(f"/api/tasks/{parent_id}").json()
     assert detail["merge"]["may_merge"] is True
     # ...and a retry opens nothing more.
     assert _open_reviewed(api_client, parent_id) is False
@@ -1770,7 +1773,7 @@ def test_review_before_pr_opens_the_pr_once_after_approval(
     # A push past the approved head is not approved.
     forge.set_pr(900, head_sha=HEAD_2, head_ref=branch)
     forge.set_ci(HEAD_2, "success")
-    checker._cache.clear()
+    refresh_delivery(api_client, parent_id)
     assert (
         api_client.get(f"/api/tasks/{parent_id}").json()["merge"]["may_merge"] is False
     )

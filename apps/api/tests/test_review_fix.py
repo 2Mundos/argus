@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from api_support import refresh_delivery
 from argus_api import main as _main  # noqa: F401 - loads packages in order
 from argus_api.tasks import independent_review as indep
 from argus_api.tasks import review_settle
@@ -156,6 +157,7 @@ def _approval(client: TestClient, parent_id: str) -> tuple[str | None, str | Non
 
 
 def _may_merge(client: TestClient, parent_id: str) -> bool:
+    refresh_delivery(client, parent_id)
     return client.get(f"/api/tasks/{parent_id}").json()["merge"]["may_merge"]
 
 
@@ -302,6 +304,7 @@ def test_fix_then_fresh_different_model_approval_then_authorized_merge(
         model=DEEPSEEK,
     )
     assert _approval(api_client, parent_id) == (PR_450_URL, HEAD_2)
+    refresh_delivery(api_client, parent_id)
     awaiting = api_client.get(f"/api/tasks/{parent_id}").json()
     assert awaiting["block_reason"] == "awaiting_forge"
     assert awaiting["merge"]["may_merge"] is True

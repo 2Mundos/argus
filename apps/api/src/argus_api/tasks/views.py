@@ -28,8 +28,7 @@ from argus_api.paging import (
     excerpt,
 )
 from argus_api.settings import service as settings_svc
-from argus_api.tasks import delivery, readiness, service
-from argus_api.tasks.delivery import PrChecker
+from argus_api.tasks import readiness, service
 from argus_api.tasks.finalization import Finalization, WorkspaceFacts, newest
 from argus_api.tasks.independent_review import CODE_REVIEW_KIND
 from argus_api.tasks.readiness import ForgeReview, MergeDecision, PrGate
@@ -146,13 +145,14 @@ async def read_task(
     conn: aiosqlite.Connection,
     task_id: str,
     now: datetime,
-    checker: PrChecker | None = None,
 ) -> TaskRead:
-    """`checker` reads the bound PR for `pr_gate`; without one the gate is null."""
+    """`pr_gate` and the merge inputs come from the stored delivery projection, never
+    a forge read; a task not yet refreshed has no gate."""
+    from argus_api.tasks import delivery_process
     from argus_api.tasks import independent_review as indep
 
     task = await service.get_task(conn, task_id)
-    seen = await delivery.delivery_of(conn, checker, task) if checker else None
+    seen = await delivery_process.stored_delivery(conn, task_id)
     review_setting = await settings_svc.get_review(
         conn, indep.model_policy_path, task.project
     )
