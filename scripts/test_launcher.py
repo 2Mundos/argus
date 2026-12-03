@@ -233,6 +233,8 @@ elif cmd == "exec":
             out(s["token"] + "\n")
         else:
             sys.exit(1)
+    elif tool[0] == "psql":
+        out("0 0\n" if s["gateway"] == "empty" else "1 1\n")
     elif tool[0] == "python":
         vol = c["mounts"][0].split(":")[1]
         backup(volume(vol), tool[3:])
@@ -272,6 +274,11 @@ if "raw.githubusercontent.com" in url:
         sys.stdout.write(s.get("tray_source", '"--url"\n'))
         sys.exit(0)
     sys.exit(22)
+if url.endswith("/api/agents"):
+    # The gateway's agents endpoint: open to a bearer token once a user exists.
+    has_token = any(a.startswith("Authorization: Bearer ") for a in sys.argv)
+    print("200" if s["gateway"] == "open" or (s["gateway"] == "seeded" and has_token) else "401", end="")
+    sys.exit(0)
 if url.endswith("/readyz"):
     running = s["containers"].get("argus", {}).get("running", False)
     sys.exit(0 if running and s["ready"] else 22)
@@ -446,6 +453,7 @@ class Env:
             "engine": "Ubuntu 24.04",
             "socket_gid": "998",
             "no_keygen": [],
+            "gateway": "open",  # open (no login) | seeded (needs a key) | empty (no users)
             "pull_fails": False,
             "missing_images": [],
             "networks": [],
@@ -904,6 +912,35 @@ def test_worker_setup_prepares_images_checkout_gateway_and_argus(
     assert e["ARGUS_NANOCLAW_ONECLI_URL"] == "http://onecli:10254"
     assert e["ARGUS_NANOCLAW_GROUP_ADD"] == "998"
     assert password not in " ".join(args)  # gateway secrets never reach Argus
+
+
+def test_worker_setup_refuses_an_empty_gateway(env: Env) -> None:
+    env.install("v0.7.0")
+    env.state["gateway"] = "empty"
+    r = env.run("worker", "setup", "-y", ok=False)
+    assert "no users and no API keys" in r.stderr
+    assert "http://127.0.0.1:10254" in r.stderr and "argus worker setup" in r.stderr
+    assert env.config()["ARGUS_WORKERS"] == "0"
+    assert "ARGUS_NANOCLAW_ONECLI_URL" not in arg_env(env.run_args())
+
+
+def test_worker_setup_refuses_a_token_the_gateway_rejects(env: Env) -> None:
+    env.install("v0.7.0")
+    env.state["gateway"] = "seeded"
+    r = env.run("worker", "setup", "-y", ok=False)  # but no key given
+    assert "rejected the workers' token" in r.stderr
+    assert env.config()["ARGUS_WORKERS"] == "0"
+
+
+def test_worker_setup_on_a_seeded_gateway_is_idempotent(env: Env) -> None:
+    env.install("v0.7.0")
+    env.state["gateway"] = "seeded"
+    (env.home / "onecli-api-key").write_text("oc_test\n")
+    env.run("worker", "setup", "-y")
+    first = (env.config(), env.run_args(), sorted(env.state["containers"]))
+    env.run("worker", "setup", "-y")
+    assert (env.config(), env.run_args(), sorted(env.state["containers"])) == first
+    assert env.state["networks"] == ["argus-onecli-control"]
 
 
 def test_worker_setup_without_worker_images_changes_nothing(env: Env) -> None:

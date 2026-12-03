@@ -36,7 +36,7 @@ The commands:
 | `argus tray [--background\|--stop] [--url BASE_URL]` | Manually start or gracefully stop the desktop tray ([desktop tray](tray.spec.md)); normally started automatically by `up`, requires `uv` on the host. With `--url`, monitor a remote Argus instead of the local install. |
 | `argus token` · `argus logs [-f]` · `argus down` | Print the admin token · container logs · stop and remove the container (never the volume). |
 | `argus unlock` | Removes a stale lock left by a command that died (3.7). |
-| `argus worker setup\|status\|remove` | Workers on this machine: published worker images, the OneCLI gateway, Docker access ([local workers](local-workers.spec.md)). The first `up` offers `setup`; these add or remove workers later. Mutating subcommands take the lock (3.7). |
+| `argus worker setup\|status\|remove` | Workers on this machine: published worker images, the OneCLI gateway, Docker access ([local workers](local-workers.spec.md)). The first `up` offers `setup`; these add or remove workers later. Mutating subcommands take the lock (3.7). | `worker setup` first checks the gateway: it calls `GET /api/agents` on 127.0.0.1:10254 with the token from `$ARGUS_HOME/onecli-api-key` (or `ONECLI_API_KEY` in the extra env) and starts no workers when that fails; a gateway with no users and no API keys gets the sign-up URL and the step to run, and a non-zero exit.
 | `argus uninstall [--keep-data] [-y]` | Removes the containers, images, volumes, files and launcher this install created, after listing them and asking (3.9). |
 
 # 2. Non-Goals
