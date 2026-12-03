@@ -160,3 +160,43 @@ async def test_missing_workspace_is_skipped(
     db, _group, recovery, _ = fleet_db
     assert await preserve_terminated(db, INSTANCE) == []
     assert list_preservations(recovery, TASK_ID) == []
+
+
+async def test_retried_attempt_resolves_the_terminated_instances_row(
+    fleet_db: tuple[Database, Path, Path, Path],
+) -> None:
+    db, group, recovery, _ = fleet_db
+    _wip_workspace(group)
+    async with db.write() as tx:
+        now = tx.now.isoformat()
+        await tx.conn.execute(
+            "INSERT INTO pools (name, target, runtime, image, capabilities,"
+            " max_replicas, config, created_at, updated_at)"
+            " VALUES ('plain_nc', 'docker', 'plain', 'h:1', '[]', 1, '{}', ?, ?)",
+            (now, now),
+        )
+        await tx.conn.execute(
+            "INSERT INTO instances (id, pool, provider_ref, state, created_at)"
+            " VALUES ('aaaaaaaa-1111-4111-8111-111111111111', 'plain_nc', 'r2',"
+            " 'running', ?)",
+            (now,),
+        )
+        await tx.conn.execute(
+            "INSERT INTO agents (id, name, role, instance_id, capabilities, state,"
+            " last_heartbeat_at, created_at) VALUES ('ag0', 'ag0', 'worker',"
+            " 'aaaaaaaa-1111-4111-8111-111111111111', '[]', 'active', ?, ?)",
+            (now, now),
+        )
+        # Pre-retry attempt 1 on another instance (older row), retry restarts at 1.
+        await tx.conn.execute(
+            "UPDATE task_attempts SET id = id + 100 WHERE task_id = ?", (TASK_ID,)
+        )
+        await tx.conn.execute(
+            "INSERT INTO task_attempts (id, task_id, attempt, agent_id, claimed_at,"
+            " definition) VALUES (1, ?, 1, 'ag0', ?, '{}')",
+            (TASK_ID, now),
+        )
+
+    [pid] = await preserve_terminated(db, INSTANCE)
+    [entry] = list_preservations(recovery, TASK_ID)
+    assert entry["preservation_id"] == pid

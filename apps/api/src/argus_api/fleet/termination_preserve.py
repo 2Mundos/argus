@@ -45,16 +45,20 @@ async def _targets(
         if inst is None:
             return [], {}
         async with conn.execute(
-            "SELECT config FROM pools WHERE name = ?", (inst["pool"],)
+            "SELECT config FROM pools WHERE name = ? AND runtime = 'nanoclaw'",
+            (inst["pool"],),
         ) as cur:
             pool = await cur.fetchone()
         nc = (json.loads(pool["config"]).get("nanoclaw") if pool else None) or {}
         if not nc.get("workspace_recovery_dir"):
             return [], {}
         async with conn.execute(
-            "SELECT ta.task_id, max(ta.attempt) AS attempt FROM task_attempts ta"
+            "SELECT ta.task_id, ta.attempt FROM task_attempts ta"
             " JOIN agents a ON a.id = ta.agent_id WHERE a.instance_id = ?"
-            " GROUP BY ta.task_id ORDER BY ta.task_id",
+            " AND ta.id = (SELECT max(t2.id) FROM task_attempts t2"
+            " JOIN agents a2 ON a2.id = t2.agent_id"
+            " WHERE t2.task_id = ta.task_id AND a2.instance_id = a.instance_id)"
+            " ORDER BY ta.task_id",
             (instance_id,),
         ) as cur:
             rows = [(r["task_id"], r["attempt"]) async for r in cur]

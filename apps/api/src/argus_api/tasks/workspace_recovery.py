@@ -75,9 +75,18 @@ _ATTEMPT_SQL = (
 
 
 async def _attempt_row(
-    conn: aiosqlite.Connection, task_id: str, attempt: int
+    conn: aiosqlite.Connection,
+    task_id: str,
+    attempt: int,
+    instance_id: str | None = None,
 ) -> aiosqlite.Row:
-    async with conn.execute(_ATTEMPT_SQL, (task_id, attempt)) as cur:
+    """The attempt row; `instance_id` (platform-started preserve) pins the row to the
+    terminated instance, since a retry restarts attempt numbers at 1."""
+    sql, args = _ATTEMPT_SQL, [task_id, attempt]
+    if instance_id:
+        sql += " AND a.instance_id = ?"
+        args.append(instance_id)
+    async with conn.execute(sql + " ORDER BY ta.id DESC", args) as cur:
         row = await cur.fetchone()
     if row is None:
         raise NotFoundError(f"attempt not found: {task_id} #{attempt}")
@@ -200,7 +209,9 @@ async def preserve(
         if not task["repository_url"]:
             raise ValidationFailedError("task has no repository")
 
-        row = await _attempt_row(conn, task_id, body.attempt)
+        row = await _attempt_row(
+            conn, task_id, body.attempt, body.source_instance_id if trigger else None
+        )
         instance_id = body.source_instance_id or row["instance_id"]
         if not instance_id:
             raise ValidationFailedError("source instance unknown")
@@ -212,8 +223,8 @@ async def preserve(
         instances_root = nc["instances_root"]
         # resolve_paths returns real directories or raises; `preserve_task_workspace`
         # re-derives the task workspace under the scanned base.
-        group_dir, _workspace = resolve_paths(
-            instances_root, row["pool_name"], instance_id, task_id
+        group_dir, _workspace = await asyncio.to_thread(
+            resolve_paths, instances_root, row["pool_name"], instance_id, task_id
         )
 
         owner_node: str | None = None
@@ -269,7 +280,7 @@ async def preserve(
     }
     if trigger:
         event["trigger"] = trigger
-        event["manifest_sha256"] = manifest_sha256(archive_dir)
+        event["manifest_sha256"] = await asyncio.to_thread(manifest_sha256, archive_dir)
         event["artifacts"] = [
             {
                 "path": str(archive_dir / a["name"]),
