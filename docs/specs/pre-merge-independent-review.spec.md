@@ -1,5 +1,5 @@
 ---
-status: draft
+status: implemented
 created: 2026-11-21
 updated: 2026-12-03
 ---
@@ -27,9 +27,16 @@ across head changes or replacement PRs.
 
 # 2. Non-Goals
 
-- No new external service or database table; all state stays in existing SQLite
-  tables (`tasks`, `events`, `decisions`, `settings`, `model_executions`). The only
-  migration updates the `code_review` kind's input and result schemas (3.7).
+- No new external service. Review state lives in SQLite: the `tasks`, `events`,
+  `decisions`, `settings` and `model_executions` tables, plus the tables later review
+  specs added (finding verification, delivery dispatch). Migrations that shipped with
+  this workflow are listed in section 6; none is edited here.
+- Policy tiers, steward repair and finding structure are not specified here: they
+  belong to [review policy](review-policy.spec.md), [PR steward](pr-steward.spec.md)
+  and [review finding verification](review-finding-verification.spec.md), which this
+  spec only points to. This spec owns the pre-merge gate, exact PR and head binding,
+  reviewer selection and voiding, merge authorization fields, settle and merge
+  continuation as built on main, reviewer fixes, and the dashboard rounds.
 - No change to tasks when `review.independent.mode` is `off` or for non-code
   tasks.
 - No bypass or weakening of existing merge grants (`delivery.auto_merge`,
@@ -55,7 +62,7 @@ not itself a `code_review` child), `deliverable.check_complete` does not require
   separate session.
 - After independent review approves that exact PR and head, the authorized merge
   path merges the PR at that exact head SHA, and the forge confirms the merged
-  state via `review_settle` or the review decision accept gate.
+  state via `review_settle` (3.6) or the review decision accept gate.
 - When `review.independent.mode` is `off`, `pr_merged` completion is unchanged.
 - With `review.before_pr` on ([settings](settings.spec.md) 3.14) the reviewer reviews
   the pushed branch before any PR exists. The approval opens the PR at the approved
@@ -68,7 +75,7 @@ not itself a `code_review` child), `deliverable.check_complete` does not require
   alongside `child_id` and `verdict`.
 - `reviewed_approval_of` reads the newest review gate lifecycle event on the
   parent (`passed`, `void`, `changes_requested`, `requested`, `waived`,
-  `child_failed`, and `review.policy_skipped`) and returns `(pr, head_sha)` only when
+  `child_failed`, `review.independent_fix_pushed` and `review.policy_skipped`) and returns `(pr, head_sha)` only when
   that newest event is `review.independent_passed` or `review.policy_skipped`: an
   enforced policy `skip` ([review policy](review-policy.spec.md) 3.4) is the approval
   of exactly that PR and head, with no reviewing child. A void, new round, or `request_changes` invalidates
@@ -211,8 +218,11 @@ not itself a `code_review` child), `deliverable.check_complete` does not require
 
 ## 3.6 Worker merge continuation
 
-Argus never merges. After an approval, `review_settle` (the existing sweep, one write
-transaction, forge read just before it) requeues an approved `pr_merged` parent
+Argus never merges. After an approval, `review_settle` (the sweep started in `main.py`
+on `merge_supersede_interval_s`, one write transaction, forge read just before it)
+first lets `settle_or_wait` accept a PR the forge shows merged, then
+`steward.step` handles a broken approved PR (below), then `merge_resume.resume_merge`
+requeues an approved `pr_merged` parent
 (`in_review`, `awaiting_forge`) for one worker attempt through the `reject` transition
 and records `review.merge_resumed {pr, head_sha}`. All of these must hold, re-read
 inside the transaction:
@@ -234,6 +244,11 @@ When only the grant is missing, the parent keeps waiting and records
 `review.merge_resume_blocked {reason}` once (`merge_not_authorized` or
 `repository_write_missing`); it never bypasses a gate. A moved head or replaced PR is
 voided and reviewed again by `settle_or_wait`, not resumed.
+
+`delivery_dispatch` ([task delivery process](task-delivery-process.spec.md) 3.10) runs
+from the same interval and also plans the merge dispatch after an approval, but the
+approval path as built still settles and resumes through `review_settle` and
+`merge_resume`; see Open Questions.
 
 Worker contract: the continuation claim carries `independent_review_approved_pr` and
 `independent_review_approved_head`, so the per-attempt authorization is scoped to them,
@@ -335,25 +350,43 @@ artifacts. A `code_review` task's own page still opens by URL and links back to 
 
 # 4. Open Questions
 
-None.
+For Pedro; none is a defect found in this spec's code, and the code was left unchanged.
+
+- Two paths carry a post-approval merge. `review_settle.settle_task` calls
+  `merge_resume.resume_merge` and `steward.step`, while `delivery_dispatch` plans the
+  same merge dispatch. [Task delivery process](task-delivery-process.spec.md) lists the
+  unification as its open item; this spec describes main as it is and does not decide it.
 
 # 5. Constraints
 
-- Single-node SQLite only; no new migration, table, or external service.
+- Single-node SQLite only; no external service. A schema change is a new migration
+  (never an edit of one that shipped).
 - Forge reads stay outside `Database.write()` transactions; all writes use
   `tx.now`.
 - English only across specs, code, comments, and tests.
 
 # 6. Implementation Consequences
 
-- `apps/api/src/argus_api/db/migrations/0088_code_review_fix.sql`: `code_review` schemas.
-- `packages/core/src/argus_core/tasks.py`, `delivery.py`: additive fields on
-  `ClaimedTask` and `IndependentReviewSummary`.
-- `apps/api/src/argus_api/tasks/merge_resume.py`, `independent_review.py`, `deliverable.py`,
-  `delivery.py`, `worker.py`, `pr_binding.py`, `review_settle.py`, `manage.py`,
-  `readiness.py`, `views.py`, `routes.py`, `decisions/service.py`.
+- Migrations that shipped with or after this workflow: `0088_code_review_fix.sql`
+  (`code_review` schemas, 3.7), `0089_remove_review_chains.sql` (no separate review
+  chain, 3.4), `0091_review_finding_verification.sql`, `0094_code_review_branch.sql`
+  (pre-PR branch review) and `0098_task_delivery_dispatch.sql`, all under
+  `apps/api/src/argus_api/db/migrations/`.
+- `apps/api/src/argus_api/tasks/independent_review.py` (`reviewed_approval_of`,
+  `merge_gate_status`, reviewer selection, spawn, voiding), `review_settle.py`,
+  `merge_resume.py`, `deliverable.py`, `delivery.py`, `delivery_dispatch.py`,
+  `pr_binding.py`, `pr_open.py`, `manage.py`, `readiness.py`, `views.py`, `routes.py`,
+  `worker.py`, `decisions/service.py`.
+- Owned by sibling specs and only called from here: `review_policy.py`, `steward.py`,
+  `review_report.py` and the verifier ([review policy](review-policy.spec.md),
+  [PR steward](pr-steward.spec.md), [review finding
+  verification](review-finding-verification.spec.md)). `review_rounds.py` backs 3.8.
+- `packages/core/src/argus_core/tasks.py`, `delivery.py`: `ClaimedTask.independent_review_*`
+  and `IndependentReviewSummary`.
 - `integrations/nanoclaw/argus-merge-auth.ts`, `gitea-api.mjs`, `argus-task.mjs`,
   `argus.ts`, `patch-merge-auth-env.py`, `install.sh`.
+- Dashboard: `apps/dashboard/src/views/Tasks.tsx` (`hide_review_children`, review
+  badge), `TaskReviews.tsx` (rounds), `api.ts`.
 - Regenerated `packages/api-client/openapi.json` and
   `packages/api-client/src/schema.d.ts`.
 - Living spec updates in `docs/specs/settings.spec.md` (3.5) and
@@ -362,7 +395,7 @@ None.
 ## Verification boundary
 
 - Commands:
-  - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_review_fix.py apps/api/tests/test_pre_merge_independent_review.py apps/api/tests/test_review_settle.py apps/api/tests/test_execution_routes.py apps/api/tests/test_settings.py apps/api/tests/test_task_deliverable.py apps/api/tests/test_task_readiness.py`
+  - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_review_fix.py apps/api/tests/test_pre_merge_independent_review.py apps/api/tests/test_review_settle.py apps/api/tests/test_merge_resume.py apps/api/tests/test_review_executor_ran.py apps/api/tests/test_review_policy.py apps/api/tests/test_review_finding_verification.py apps/api/tests/test_review_rounds_api.py apps/api/tests/test_delivery_dispatch.py apps/api/tests/test_execution_routes.py apps/api/tests/test_settings.py apps/api/tests/test_task_deliverable.py apps/api/tests/test_task_readiness.py`
   - `node --test integrations/nanoclaw/argus-task-merge.test.mjs integrations/nanoclaw/argus-merge-auth-env.test.mjs`
   - `uv run ruff check` / `ruff format --check` / `uv run ty check`
   - `python3 scripts/check_specs.py && python3 scripts/validate_docs.py && python3 scripts/validate_language.py && python3 scripts/check_paths.py`
