@@ -2,8 +2,38 @@
 // 3.8). `argus-task.mjs` ships standalone in worker images and the dashboard has its own copy;
 // all three read fixtures/delivery-process/ in their tests, so the lines cannot drift apart.
 
+import { rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import process_ from "node:process";
+
 /** Env var carrying the claim's projection to `argus-task` for the attempt. */
 export const PROCESS_ENV = "ARGUS_DELIVERY_PROCESS";
+/** The stored projection as Argus has it now, in the bridge dir; the helper prefers it to the env. */
+export const PROCESS_FILE = "argus-task-process.json";
+
+/** Replace the bridge copy of the stored projection (atomic; the helper only reads it). */
+export async function writeProcessFile(
+  dir: string,
+  task: { id: string; attempt: number },
+  process: Record<string, unknown>,
+): Promise<void> {
+  const file = path.join(dir, PROCESS_FILE);
+  const temp = `${file}.${process_.pid}.tmp`;
+  await rm(temp, { force: true });
+  await writeFile(
+    temp,
+    `${JSON.stringify({ task_id: task.id, attempt: task.attempt, process })}\n`,
+    {
+      flag: "wx",
+      mode: 0o644,
+    },
+  );
+  await rename(temp, file);
+}
+
+export async function clearProcessFile(dir: string): Promise<void> {
+  await rm(path.join(dir, PROCESS_FILE), { force: true });
+}
 
 interface Step {
   kind: string;

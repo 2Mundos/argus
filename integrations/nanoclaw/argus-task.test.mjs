@@ -20,6 +20,7 @@ import {
   EXIT,
   main,
   PROCESS_ENV,
+  PROCESS_FILE,
   pollDelay,
   processLines,
   waitCap,
@@ -2150,6 +2151,40 @@ describe("delivery process", () => {
     const body = r.out;
     assert.equal(body.next_action.action, "wait_ci");
     assert.deepEqual(body.lines, fixture.lines);
+  });
+
+  describe("the stored projection the channel keeps current", () => {
+    const stored = (over = {}) => ({
+      ...fixture.process,
+      refreshed_at: "2026-11-30T17:00:00Z",
+      next_action: { ...fixture.process.next_action, action: "merge", reason: "ci passed" },
+      ...over,
+    });
+    const bridge = (record) => {
+      const dir = mkdtempSync(join(scratch, "bridge-"));
+      writeFileSync(join(dir, PROCESS_FILE), `${JSON.stringify(record)}\n`);
+      return { ...env, ARGUS_TASK_LOG_FILE: join(dir, "task.log") };
+    };
+
+    it("process and --help print it, not the stale claim copy", async () => {
+      const withFile = bridge({ task_id: "t1", attempt: 1, process: stored() });
+      const r = await run(["process"], { env: withFile });
+      assert.equal(r.out.next_action.action, "merge");
+      assert.deepEqual(r.out.lines, processLines(stored()));
+      const out = [];
+      await main(["--help"], withFile, { stdout: { write: (s) => out.push(s) } });
+      assert.ok(out.join("").includes("refreshed 2026-11-30T17:00:00Z"));
+    });
+
+    it("ignores a copy that belongs to another task", async () => {
+      const claim = { ...fixture.process, task_id: "t1" };
+      const withFile = {
+        ...bridge({ task_id: "t2", attempt: 1, process: stored({ task_id: "t2" }) }),
+        [PROCESS_ENV]: JSON.stringify(claim),
+      };
+      const r = await run(["process"], { env: withFile });
+      assert.equal(r.out.next_action.action, "wait_ci");
+    });
   });
 
   it("says the process is unread when the claim carried none", async () => {

@@ -1915,6 +1915,7 @@ async def test_merged_before_completion_gives_the_gate_its_head(db, fleet, monke
     """Observed: a PR merged while its worker waited had its head read by the forge,
     but the gate compared the worker's `2Mundos` against the forge's `2mundos` and
     dropped it, so no_review_head fired. Both spellings must name the same PR."""
+    from argus_api.tasks import delivery_process
     from argus_api.tasks import independent_review as review
     from argus_core.tasks import TaskResult
 
@@ -1927,6 +1928,8 @@ async def test_merged_before_completion_gives_the_gate_its_head(db, fleet, monke
         )
     checker = await forge_checker(monkeypatch, merged_pr())
     result = TaskResult(summary="opened the PR")
+    # The gate reads the stored facts: the forge event stores them first.
+    await delivery_process.refresh_task(db, checker, parent.id)
     forge = await review.completion_forge_read(db, checker, parent.id, result, None)
     async with db.read() as conn:
         row = await tasks.task_row(conn, parent.id)

@@ -267,14 +267,26 @@ async def refresh_stored(tx: Tx, task_id: str) -> DeliveryProcess | None:
 
 
 async def refresh_task(
-    db: Database, checker: delivery.PrChecker, task_id: str
+    db: Database,
+    checker: delivery.PrChecker,
+    task_id: str,
+    *,
+    clear_unread: bool = False,
 ) -> DeliveryProcess:
-    """A forge event: read the forge, then refresh in its own write."""
+    """A forge event: read the forge, then refresh in its own write. With
+    `clear_unread` a read that shows no PR of the task (or failed) drops the stored
+    forge facts instead of keeping the last, so a gate never rests on a PR the forge
+    no longer confirms."""
     async with db.read() as conn:
         task = await get_task(conn, task_id)
         forge = await read_forge(conn, checker, task)
     async with db.write() as tx:
-        return await refresh(tx, task_id, forge)
+        process = await refresh(tx, task_id, forge)
+        if clear_unread and forge is None:
+            await tx.conn.execute(
+                "UPDATE tasks SET delivery_forge = NULL WHERE id = ?", (task_id,)
+            )
+        return process
 
 
 async def current(

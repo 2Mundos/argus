@@ -31,7 +31,7 @@ from argus_core.decisions import (
     Decision,
     DecisionKind,
 )
-from argus_core.delivery import FailedReviewer
+from argus_core.delivery import Delivery, FailedReviewer
 from argus_core.difficulty import LEVELS
 from argus_core.execution_chains import (
     Alternative,
@@ -677,8 +677,9 @@ async def completion_forge_read(
     policy_path: Path | None = None,
 ) -> deliverable.ForgeRead | None:
     """The forge's word on the PR a completion names, read before and outside the
-    write (like find_pr). For a parent task whose gate is on, reads the live PR so
-    the gate sees the live head SHA rather than an older attempt's stored SHA. For
+    write (like find_pr). The PR facts are the stored delivery projection's, the ones
+    the task view reports (`completion_refresh` stores a first read before this); only
+    the changed paths at the stored head are read from the forge. For
     an approving `code_review` child, reads the parent's PR when the parent settles
     on that approval alone (`settles_alone`); for a fixing one, always. None otherwise."""
     from argus_api.settings import service as settings_svc
@@ -701,7 +702,7 @@ async def completion_forge_read(
                 conn,
                 checker,
                 task,
-                deliverable.ForgeRead(await delivery.delivery_of(conn, checker, task)),
+                deliverable.ForgeRead(await _stored(conn, parent["id"])),
             )
         setting = await settings_svc.get_review(
             conn, policy_path or model_policy_path, row["project"]
@@ -715,8 +716,14 @@ async def completion_forge_read(
             conn,
             checker,
             task,
-            deliverable.ForgeRead(await delivery.delivery_of(conn, checker, task)),
+            deliverable.ForgeRead(await _stored(conn, task_id)),
         )
+
+
+async def _stored(conn: aiosqlite.Connection, task_id: str) -> Delivery | None:
+    from argus_api.tasks import delivery_process
+
+    return await delivery_process.stored_delivery(conn, task_id)
 
 
 async def authors(
