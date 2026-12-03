@@ -3284,30 +3284,35 @@ describe("task-scoped repository auth", () => {
 
   // Workspace recovery spec 3.11: a channel restore tells Argus which preservation it used.
   describe("preservation restore observation", () => {
-    const restoreWorld = async (attempt: number, failObservation = false) => {
+    const restoreWorld = async (opts: { archive?: boolean; failObservation?: boolean } = {}) => {
+      const { archive = true, failObservation = false } = opts;
+      const attempt = 2;
       const recovery = mkdtempSync(path.join(os.tmpdir(), "argus-recovery-"));
       groupDirs.push(recovery);
       const id = "20261129120000-0123456789ab";
       const dir = path.join(recovery, REPO_ID, id);
-      mkdirSync(dir, { recursive: true });
+      if (archive) mkdirSync(dir, { recursive: true });
       const body = JSON.stringify({
         kind: "task_workspace_preservation",
         branch: `argus/task-${REPO_ID.slice(0, 8)}`,
-        repository_url: "https://git.example.test/org/repo",
+        repository_url: "https://git.example.test/org/repo.git",
         provenance: { task_id: REPO_ID, attempt: 1 },
         repos: [{ artifacts: [] }],
       });
-      writeFileSync(path.join(dir, "manifest.json"), body);
       const sha = createHash("sha256").update(body, "utf8").digest("hex");
-      writeFileSync(path.join(dir, "manifest.sha256"), `${sha}\n`);
-      const w = repoWorld({ ...repoTask(), attempt });
-      if (failObservation) {
-        const inner = w.fetchImpl;
-        w.fetchImpl = (async (url: string, init: RequestInit) =>
-          new URL(url).pathname.endsWith("/observations")
-            ? new Response("{}", { status: 500 })
-            : inner(url, init)) as unknown as typeof fetch;
+      if (archive) {
+        writeFileSync(path.join(dir, "manifest.json"), body);
+        writeFileSync(path.join(dir, "manifest.sha256"), `${sha}\n`);
       }
+      const w = repoWorld({ ...repoTask(), attempt, prior_workspaces: [] });
+      // Every wip observation the channel sends, answered or refused.
+      const posted: Array<{ attempt: number; wip: { summary: string; ref: string } }> = [];
+      const inner = w.fetchImpl;
+      w.fetchImpl = (async (url: string, init: RequestInit) => {
+        const wip = new URL(url).pathname.endsWith(`/tasks/${REPO_ID}/observations`);
+        if (wip) posted.push(JSON.parse(String(init.body)));
+        return wip && failObservation ? new Response("{}", { status: 500 }) : inner(url, init);
+      }) as unknown as typeof fetch;
       const prev = process.env.ARGUS_WORKSPACE_RECOVERY_DIR;
       process.env.ARGUS_WORKSPACE_RECOVERY_DIR = recovery;
       const h = harness(
@@ -3319,21 +3324,21 @@ describe("task-scoped repository auth", () => {
       live.push(h.adapter);
       try {
         await h.adapter.setup(h.setup);
-        await until(() => h.inbound.length > 0);
+        // A restored bundle carries no origin remote, so the claim ends at the workspace
+        // check right after the observation: wait for the observation, not the session.
+        if (archive) await until(() => posted.length > 0);
+        else await until(() => h.inbound.length > 0);
       } finally {
         if (prev === undefined) delete process.env.ARGUS_WORKSPACE_RECOVERY_DIR;
         else process.env.ARGUS_WORKSPACE_RECOVERY_DIR = prev;
       }
-      const posted = w.calls.filter(
-        (c) => c.path === `/tasks/${REPO_ID}/observations` && (c.body as any)?.wip?.ref,
-      );
       return { h, posted, id, sha };
     };
 
     it("records a wip observation naming the preservation after a restore", async () => {
-      const { posted, id, sha } = await restoreWorld(2);
+      const { posted, id, sha } = await restoreWorld();
       expect(posted).toHaveLength(1);
-      expect(posted[0].body).toEqual({
+      expect(posted[0]).toEqual({
         attempt: 2,
         wip: {
           summary: `Workspace restored from preservation ${id}.`,
@@ -3343,12 +3348,12 @@ describe("task-scoped repository auth", () => {
     });
 
     it("posts nothing when no preservation is restored", async () => {
-      const { posted } = await restoreWorld(1);
+      const { posted } = await restoreWorld({ archive: false });
       expect(posted).toHaveLength(0);
     });
 
     it("keeps the restore when the observation cannot be posted", async () => {
-      const { h, posted } = await restoreWorld(2, true);
+      const { h, posted } = await restoreWorld({ failObservation: true });
       expect(posted).toHaveLength(1);
       expect(existsSync(path.join(h.groupDir, "task-workspaces", REPO_ID, ".git"))).toBe(true);
     });
