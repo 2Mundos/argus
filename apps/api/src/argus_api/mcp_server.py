@@ -919,6 +919,8 @@ async def reconcile_task_pr(
     number: int,
     head_sha: str,
     reason: str,
+    follow_up_of: str | None = None,
+    expected_head_sha: str | None = None,
 ) -> dict:
     """Bind a PR the worker opened but never reported (e.g. a task failed
     deliverable_missing while its PR existed). repository is the project's
@@ -927,7 +929,10 @@ async def reconcile_task_pr(
     moved head (pr_stale_head) or an unreadable PR (pr_unverified). Evidence only:
     the task's state is unchanged and no gate is waived. A failed task whose PR merged
     goes on with reconcile_task_delivery; otherwise retry_task. Replays are no-ops;
-    another head for a bound PR is pr_already_bound."""
+    another head for a bound PR is pr_already_bound unless expected_head_sha names the
+    bound head (compare-and-set advance; else pr_stale_binding). follow_up_of (an
+    earlier task of the project that delivered this PR) declares this task a follow-up
+    that updates that PR, so a PR older than the task is its deliverable."""
     return await _call(
         ctx,
         "POST",
@@ -937,6 +942,8 @@ async def reconcile_task_pr(
             "number": number,
             "head_sha": head_sha,
             "reason": reason,
+            "follow_up_of": follow_up_of,
+            "expected_head_sha": expected_head_sha,
         },
     )
 

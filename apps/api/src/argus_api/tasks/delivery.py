@@ -258,20 +258,88 @@ def orchestrator_bound(task: Task, ref: PrRef, snap: ForgeSnapshot) -> bool:
     )
 
 
+async def follow_up_bound(
+    conn: aiosqlite.Connection, task: Task, ref: PrRef, snap: ForgeSnapshot
+) -> bool:
+    """True when the orchestrator declared this task a follow-up of an earlier task's
+    PR and the declaration still holds: the newest binding event for this PR names an
+    original task of the same project that itself carries this PR, and the forge still
+    shows the bound head and base. Anything else (prose, a worker's artifact, an
+    unrelated binding, a moved head) is not a follow-up."""
+    if not orchestrator_bound(task, ref, snap) or snap.base_ref is None:
+        return False
+    async with conn.execute(
+        "SELECT data FROM events WHERE subject_type = 'task' AND subject_id = ?"
+        " AND kind = 'task.pr_reconciled' ORDER BY id DESC",
+        (task.id,),
+    ) as cur:
+        events = [json.loads(raw) for (raw,) in await cur.fetchall()]
+    latest = next((d for d in events if d.get("url") == ref.url), None)
+    if (
+        latest is None
+        or not latest.get("follow_up_of")
+        or latest["follow_up_of"] == task.id
+        or latest.get("head_sha") != snap.head_sha
+        or latest.get("base_ref") != snap.base_ref
+    ):
+        return False
+    return await original_holds_pr(
+        conn, task.project, latest["follow_up_of"], ref, snap.created_at
+    )
+
+
+async def original_holds_pr(
+    conn: aiosqlite.Connection,
+    project: str,
+    original_id: str,
+    ref: PrRef,
+    pr_created_at: datetime | None,
+) -> bool:
+    """True when `original_id` is a task of `project` whose own PR artifact is `ref`
+    and which the PR does not predate: the PR is the original's own delivery, not
+    another old PR the original was merely pointed at."""
+    async with conn.execute(
+        "SELECT project, continuation, created_at FROM tasks WHERE id = ?",
+        (original_id,),
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None or row[0] != project or not row[1] or pr_created_at is None:
+        return False
+    born = datetime.fromisoformat(row[2])
+    if born.tzinfo is None:
+        born = born.replace(tzinfo=UTC)
+    if pr_created_at < born:
+        return False
+    repos = await repositories(conn)
+    for a in json.loads(row[1]).get("artifacts", []):
+        if a.get("kind") != ArtifactKind.PR.value:
+            continue
+        found = _from_url(a.get("url") or "", set(repos.values()))
+        if found and found[0] == ref:
+            return True
+    return False
+
+
 def implausible(
-    snap: ForgeSnapshot, task: Task, branch: str | None, *, bound: bool = False
+    snap: ForgeSnapshot,
+    task: Task,
+    branch: str | None,
+    *,
+    bound: bool = False,
+    follow_up: bool = False,
 ) -> str | None:
     """Why this PR cannot be the task's deliverable, or None when it can.
 
     A PR that existed before its task cannot be what the task delivered, and a PR
     whose head is not the branch the task declared belongs to other work, unless the
-    orchestrator bound it at this head (`bound`). Both are decided from forge facts
+    orchestrator bound it at this head (`bound`). A verified follow-up (`follow_up`,
+    from `follow_up_bound`) may also predate the task; a merge before it never counts. Both are decided from forge facts
     (`created_at`, `merged_at`, `head.ref`) and the task's own record, never from
     text."""
     since = task.created_at
     if since.tzinfo is None:
         since = since.replace(tzinfo=UTC)
-    if snap.created_at is not None and snap.created_at < since:
+    if snap.created_at is not None and snap.created_at < since and not follow_up:
         return "predates_task"
     if snap.merged_at is not None and snap.merged_at < since:
         return "merged_before_task"
@@ -1535,7 +1603,12 @@ async def delivery_of(
         return None
     snap = await checker.snapshot(conn, ref)
     bound = orchestrator_bound(task, ref, snap)
-    if (why := implausible(snap, task, declared_branch(task), bound=bound)) is not None:
+    follow_up = bound and await follow_up_bound(conn, task, ref, snap)
+    if (
+        why := implausible(
+            snap, task, declared_branch(task), bound=bound, follow_up=follow_up
+        )
+    ) is not None:
         log.info("delivery rejected %s for task %s: %s", ref.url, task.id, why)
         return None
     merged = snap.pr_state is PrState.MERGED
