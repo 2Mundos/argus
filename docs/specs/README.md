@@ -87,7 +87,7 @@ Every spec in this directory with its status, kept in sync by
 | [Task cost and budget](task-cost.spec.md) | `implemented` |
 | [Task defaults](task-defaults.spec.md) | `implemented` |
 | [Task deliverable](task-deliverable.spec.md) | `implemented` |
-| [Task delivery process](task-delivery-process.spec.md) | `partial` |
+| [Task delivery process](task-delivery-process.spec.md) | `implemented` |
 | [Task delivery](task-delivery.spec.md) | `implemented` |
 | [Task dependencies](task-dependencies.spec.md) | `implemented` |
 | [Task difficulty, executor routing and the hard tier](task-difficulty.spec.md) | `implemented` |

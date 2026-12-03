@@ -8,7 +8,8 @@ delivery reconciliation only opens the normal review decision, so no gate is wai
 
 import json
 import re
-from datetime import datetime
+from datetime import UTC, datetime
+from pathlib import Path
 
 import aiosqlite
 from argus_core.continuation import (
@@ -19,8 +20,15 @@ from argus_core.continuation import (
     ContinuationProvenance,
     clean,
 )
-from argus_core.delivery import DeliveryReconciliation, PrBinding, PrState
-from argus_core.tasks import FORGE_DELIVERABLES, Deliverable, Task
+from argus_core.delivery import (
+    Delivery,
+    DeliveryReconciliation,
+    FactOrigin,
+    PrBinding,
+    PrState,
+    ShaFact,
+)
+from argus_core.tasks import FORGE_DELIVERABLES, Deliverable, Task, TaskResult
 
 from argus_api.db import Database
 from argus_api.errors import ConflictError, ValidationFailedError
@@ -160,6 +168,18 @@ async def reported_pr_rejection(
     return None if why is None else f"#{ref.number} {why}"
 
 
+async def _gate_due(conn: aiosqlite.Connection, row: aiosqlite.Row) -> bool:
+    """Whether the completion may not wait in review: auto-merge on a `pr_merged`
+    task, or acceptance off."""
+    from argus_api.settings import service as settings_svc
+
+    project = row["project"]
+    return not await settings_svc.acceptance_enabled(conn, project) or (
+        Deliverable(row["deliverable"]) is Deliverable.PR_MERGED
+        and await settings_svc.auto_merge_enabled(conn, project)
+    )
+
+
 async def read_gate(
     db: Database,
     checker: delivery.PrChecker,
@@ -172,8 +192,9 @@ async def read_gate(
     deliverable spec 3.4): a `pr_merged` task under `delivery.auto_merge`, or a
     green or merged one with `review.acceptance` off. Read here and outside the
     write. None when no such gate is due (the settings leave the review path, another
-    deliverable, a caller that is not the assignee)."""
-    from argus_api.settings import service as settings_svc
+    deliverable, a caller that is not the assignee). The facts are the stored delivery
+    projection's (`delivery_process.stored_delivery`); no forge read happens here."""
+    from argus_api.tasks import delivery_process
 
     async with db.read() as conn:
         row = await service.task_row(conn, task_id)
@@ -185,21 +206,84 @@ async def read_gate(
             or row["attempt"] != attempt
         ):
             return None
-        project = row["project"]
-        if not await settings_svc.acceptance_enabled(conn, project) or (
-            level is Deliverable.PR_MERGED
-            and await settings_svc.auto_merge_enabled(conn, project)
-        ):
-            if search is not None and search.match is not None:
-                return deliverable.ForgeGate(search.match.state, None)
-            seen = await delivery.delivery_of(
-                conn, checker, await service.get_task(conn, task_id)
-            )
+        if await _gate_due(conn, row):
+            # The stored facts, the same ones the task view and the process route
+            # report: `completion_refresh` stored a bind or a first read before this.
+            seen = await delivery_process.stored_delivery(conn, task_id)
         else:
             return None
     if seen is None:
         return deliverable.ForgeGate(PrState.UNKNOWN, None)
     return deliverable.ForgeGate(seen.pr_state, seen.checks_combined)
+
+
+async def completion_refresh(
+    db: Database,
+    checker: delivery.PrChecker,
+    task_id: str,
+    agent_id: str,
+    attempt: int,
+    search: deliverable.PrSearch | None,
+    result: TaskResult,
+    policy_path: Path | None = None,
+) -> None:
+    """Store the forge facts the completion gate is about to read, outside the write.
+    A PR `find_pr` matched is stored from that read; otherwise the task's PR (and a
+    reviewer's parent PR) is read and stored as a forge event. The gate then reads
+    only the stored facts, so it agrees with the task view and the process route
+    (task delivery process spec 3.7)."""
+    from argus_api.tasks import delivery_process
+
+    async with db.read() as conn:
+        row = await service.task_row(conn, task_id)
+    if (
+        row["state"] != "claimed"
+        or row["assignee_agent_id"] != agent_id
+        or row["attempt"] != attempt
+    ):
+        return  # the write refuses a caller that does not hold the task
+    if search is not None and search.match is not None:
+        match = search.match
+        now = datetime.now(UTC)
+        seen = Delivery(
+            pr=match.url,
+            pr_state=match.state,
+            merged_at=None,
+            checked_at=now,
+            flags=[],
+            accept_decision_id=None,
+            accept_blocked=None,
+            head=ShaFact(
+                sha=match.head_sha,
+                ref=task_branch(task_id),
+                source=FactOrigin.FORGE,
+                checked_at=now,
+            ),
+        )
+        async with db.write() as tx:
+            await delivery_process.refresh(tx, task_id, seen)
+        return
+    from argus_api.settings import service as settings_svc
+    from argus_api.tasks import independent_review as indep
+
+    ids: list[str] = []
+    async with db.read() as conn:
+        if row["kind"] == indep.CODE_REVIEW_KIND:
+            verdict = (result.data or {}).get("verdict")
+            if row["parent_id"] and verdict in ("approve", indep.FIX_VERDICT):
+                ids.append(row["parent_id"])  # the review gate reads the parent's PR
+        elif Deliverable(row["deliverable"]) in FORGE_DELIVERABLES and (
+            await _gate_due(conn, row)
+            or (
+                await settings_svc.get_review(
+                    conn, policy_path or indep.model_policy_path, row["project"]
+                )
+            ).mode
+            != "off"
+        ):
+            ids.append(task_id)
+    for i in ids:
+        await delivery_process.refresh_task(db, checker, i, clear_unread=True)
 
 
 def _pushed_heads(have: Continuation) -> set[str]:

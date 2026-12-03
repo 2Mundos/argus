@@ -108,7 +108,12 @@ import {
   removeCustomHarnessFile,
   writeCustomHarnessFile,
 } from "./argus-custom-harness.js";
-import { PROCESS_ENV, processLines } from "./argus-delivery-process.js";
+import {
+  clearProcessFile,
+  PROCESS_ENV,
+  processLines,
+  writeProcessFile,
+} from "./argus-delivery-process.js";
 import {
   forgeReviewLines,
   reviewBeforePrLines,
@@ -2791,6 +2796,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       if (lost) await abandonTask(lost.code);
       else await recheckIntegrations();
       await deliverSteers(Array.isArray(data.steers) ? data.steers : []);
+      if (current) await syncProcessFile(current);
       await relayWaiting();
     } catch (err) {
       if (err instanceof ArgusError && err.status === 401) {
@@ -3034,6 +3040,25 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
    * it spools the file and asks here; this host uploads it for the attempt it holds and writes
    * the receipt. Best effort: without it `attach` reports the missing capability.
    */
+  /**
+   * The stored delivery projection as Argus has it now, for `argus-task process` and
+   * `--help` (task delivery process spec 3.7): read from Argus, never re-derived here.
+   * A failed read keeps the last copy; the claim's env copy is the fallback.
+   */
+  async function syncProcessFile(task: { id: string; attempt: number }): Promise<void> {
+    try {
+      const logFile = await cfg.delegateLogFile?.();
+      if (!logFile) return;
+      const { data } = await client.call("GET", `/tasks/${task.id}/process`);
+      if (current?.id !== task.id || current.attempt !== task.attempt) return;
+      await writeProcessFile(path.dirname(logFile), task, data);
+    } catch (err) {
+      log.warn("Could not store the delivery process for argus-task", {
+        err: String(err).slice(0, 200),
+      });
+    }
+  }
+
   async function startAttachRelay(task: { id: string; attempt: number }): Promise<void> {
     try {
       const logFile = await cfg.delegateLogFile?.();
@@ -3195,6 +3220,10 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
     changesRelay = null;
     attachRelay?.stop();
     attachRelay = null;
+    void cfg
+      .delegateLogFile?.()
+      .then((file) => (file ? clearProcessFile(path.dirname(file)) : undefined))
+      .catch(() => undefined);
     if (attachTimer) clearInterval(attachTimer);
     attachTimer = null;
     if (changesTimer) clearInterval(changesTimer);
@@ -4753,6 +4782,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       if (!milestoneRelay) await startMilestoneRelay(task);
       if (!provisionalRelay) await startProvisionalUsageRelay(task);
       if (!attachRelay) await startAttachRelay(task);
+      await syncProcessFile(task);
       if (!blockedRelay) startCommandBlockedRelay(task);
       resends = 0;
       const best = executor ?? account;

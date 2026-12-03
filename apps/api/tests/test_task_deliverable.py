@@ -1692,6 +1692,50 @@ def test_a_bound_pr_the_forge_reports_closed_and_merged_is_merged(
     assert state(client, task_id) == "succeeded"
 
 
+def test_the_completion_gate_and_the_task_view_report_the_same_stored_facts(
+    client: TestClient,
+) -> None:
+    """The gate used to take its own live read that was never stored: the task view
+    kept reporting `open` after a completion accepted a merged PR. The completion now
+    stores its read (outside the write) and the gate rests on the stored facts."""
+    task_id, w, claimed, done = bound_sibling_pr(client, sibling())
+    before = client.get(f"/api/tasks/{task_id}").json()["pr_gate"]
+    assert before is not None and before["pr_state"] == "open"
+    forge(
+        client,
+        full_forge(
+            sibling(
+                state="closed",
+                merged=True,
+                created_at=SOON,
+                merged_at=SOON,
+                merge_commit_sha="d" * 40,
+            ),
+            statuses=CI_OK,
+        ),
+    )
+    client.app.state.pr_checker._cache.clear()  # ty: ignore[unresolved-attribute]
+    assert complete(client, w, claimed, checklist=done).status_code == 200
+    gate = client.get(f"/api/tasks/{task_id}").json()["pr_gate"]
+    assert gate["pr_state"] == "merged"  # what the gate accepted from
+
+
+def test_a_task_never_refreshed_is_not_completed_as_merged_from_a_live_only_read(
+    client: TestClient,
+) -> None:
+    """A PR the forge no longer confirms for the task clears the stored facts, so a
+    completion neither reads it live nor rests on a stale stored `merged`."""
+    task_id, w, claimed, done = bound_sibling_pr(client, sibling())
+    forge(
+        client, full_forge(open_pr(head={"sha": OTHER, "ref": SIBLING}), statuses=CI_OK)
+    )
+    client.app.state.pr_checker._cache.clear()  # ty: ignore[unresolved-attribute]
+    res = complete(client, w, claimed, checklist=done)
+    assert (res.status_code, code(res)) == (422, "deliverable_missing")
+    assert state(client, task_id) == "claimed"
+    assert client.get(f"/api/tasks/{task_id}").json()["pr_gate"] is None
+
+
 @pytest.mark.parametrize("moved", [False, True])
 def test_a_sibling_pr_that_was_never_bound_or_moved_stays_refused(
     client: TestClient, moved: bool

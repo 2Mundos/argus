@@ -1960,6 +1960,8 @@ the error JSON on stderr says retryable), 2 usage.
 // their own copies; all three tests read fixtures/delivery-process/ so they cannot drift apart.
 /** Env var carrying the claim's projection to `argus-task` for the attempt. */
 export const PROCESS_ENV = "ARGUS_DELIVERY_PROCESS";
+/** The stored projection the channel keeps current in the bridge dir (heartbeat); preferred to the env. */
+export const PROCESS_FILE = "argus-task-process.json";
 
 const shortSha = (sha) => (sha ? String(sha).slice(0, 7) : "none");
 
@@ -1990,8 +1992,7 @@ export function processLines(process) {
   return lines;
 }
 
-/** The projection `argus-task` should print, from the attempt's env; null when unset or malformed. */
-export function processFromEnv(env) {
+function envProcess(env) {
   const raw = env?.[PROCESS_ENV];
   if (!raw) return null;
   try {
@@ -2000,6 +2001,20 @@ export function processFromEnv(env) {
   } catch {
     return null;
   }
+}
+
+/**
+ * The projection `argus-task` should print: the stored one the channel last read from Argus
+ * (bridge file), else the claim's env copy; null when neither. The file is ignored when it
+ * belongs to another task than the claim's, so a stale copy never outlives its task.
+ */
+export function processFromEnv(env) {
+  const claimed = envProcess(env);
+  const stored = readJson(join(bridgeDir(env ?? {}), PROCESS_FILE))?.process;
+  if (stored && typeof stored === "object" && Array.isArray(stored.steps)) {
+    if (!claimed || claimed.task_id === stored.task_id) return stored;
+  }
+  return claimed;
 }
 
 async function processCommand(_api, _o, ctx) {

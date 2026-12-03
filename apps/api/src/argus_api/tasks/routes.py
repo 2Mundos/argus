@@ -701,6 +701,18 @@ async def complete_task(
         agent_id,
         body.attempt,
     )
+    # The facts the gate reads are the stored projection's: store a bind or a first
+    # read here, outside the write, and the gate then reads them (no forge read).
+    await pr_binding.completion_refresh(
+        db,
+        request.app.state.pr_checker,
+        task_id,
+        agent_id,
+        body.attempt,
+        search,
+        body.result,
+        settings.model_policy_path,
+    )
     gate = await pr_binding.read_gate(
         db, request.app.state.pr_checker, task_id, agent_id, body.attempt, search
     )

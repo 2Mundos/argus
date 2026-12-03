@@ -1,5 +1,5 @@
 ---
-status: partial
+status: implemented
 created: 2026-11-29
 updated: 2026-12-03
 ---
@@ -27,8 +27,8 @@ event for a changed policy revision.
 # 2. Non-Goals
 
 - Driving finalization from the projection. The completion gate and `argus-task` keep
-  their own checks (see Open items); the merge gate and the task view read the stored
-  forge facts, but the projection still decides no transition.
+  their own checks; they, the merge gate and the task view read the stored forge facts,
+  but the projection still decides no transition.
 - Spawning reviewers or completing a worker attempt.
 - New progress kinds. `next_action.progress_kind` uses only the existing
   `ProgressKind` values.
@@ -192,8 +192,12 @@ review settling, reconciliation and the claim (forge read outside the write
 transaction). `GET /api/tasks/{id}/process` and task reads return the stored
 projection; only a task never refreshed is read from the forge and refreshed on first
 read. A never-refreshed task has no stored forge facts, so it never reads as `merged`.
-The merge gate (`decide_merge`, `pr_gate`), merge resume and the task view read the
-stored forge facts, not the forge. Task reads include the stored `delivery_process`. MCP `get_task_process`
+The merge gate (`decide_merge`, `pr_gate`), merge resume, the task view and the
+completion gate read the stored forge facts, not a snapshot of their own. A completion
+that needs the forge's word (`pr_binding.completion_refresh`) reads it outside the write
+(a PR `find_pr` bound is stored from that read), refreshes both columns, and
+`read_gate`, `check_complete` and `completion_forge_read` then read the stored document;
+a read that shows no PR of the task clears the stored forge facts. Task reads include the stored `delivery_process`. MCP `get_task_process`
 calls the route. The claim refreshes the projection (forge read outside the write
 transaction) and returns it as `delivery_process`.
 
@@ -208,8 +212,12 @@ every step as `required, <status>`, `(current)` or `skipped: <reason>`, then
 - The task prompt prints them after the deliverable line, from the claim.
 - `argus-task --help` prints them for the attempt, and `argus-task process` prints the
   projection and its next action as JSON, so a worker finds the next required action
-  from the help alone. The channel passes the claim's projection in
-  `ARGUS_DELIVERY_PROCESS`.
+  from the help alone. The projection is the stored one: the channel passes the claim's
+  copy in `ARGUS_DELIVERY_PROCESS` and rewrites the current stored document (read from
+  `GET /api/tasks/{id}/process`) to `argus-task-process.json` in the bridge directory on
+  every heartbeat; the helper prefers that file to the claim copy and never re-derives
+  the process from its own forge reads (`wait`, `merge` and `deliver` still call the
+  forge to act).
 - Task detail shows them in a Delivery process panel beside the next-action badge. A
   step or retry never adds a board card; iterations stay in the original task.
 - `COMPLETE` is the worker's handoff, never the end of delivery: with independent review
@@ -278,11 +286,6 @@ from a forge read. `review_settle` and the dispatch row both call them, and
 `merge_resume` only records the resume and blocker events. A second caller for the same
 approval finds the attempt already earned and does nothing.
 
-## Open items
-
-- Consumers still reading the forge: the finalization completion gate and `argus-task`
-  should read the stored projection instead of re-deriving it.
-
 # 4. Open Questions
 
 None.
@@ -302,7 +305,7 @@ None.
 - `apps/api/src/argus_api/db/migrations/0097_task_delivery_process.sql`
 - `apps/api/src/argus_api/db/migrations/0100_task_delivery_forge.sql`,
   `tasks/transitions.py`, `tasks/views.py`, `tasks/merge_resume.py`,
-  `tasks/review_settle.py`, `tasks/pr_binding.py`
+  `tasks/review_settle.py`, `tasks/pr_binding.py`, `tasks/independent_review.py`
 - `apps/api/src/argus_api/db/migrations/0098_task_delivery_dispatch.sql`, `tasks/delivery_dispatch.py`, `argus_core/delivery_dispatch.py`
 - `apps/dashboard/src/views/TaskDetail.tsx`, `apps/dashboard/src/deliveryProcess.ts`
 - `integrations/nanoclaw/argus-task.mjs`, `argus-delivery-process.ts`, `argus.ts`

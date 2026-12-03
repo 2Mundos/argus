@@ -33,6 +33,7 @@ import {
   utf8ByteLength,
 } from "./argus.js";
 import { defaultNodeId } from "./argus-checkpoint.js";
+import { clearProcessFile, PROCESS_FILE, writeProcessFile } from "./argus-delivery-process.js";
 
 type Call = { method: string; path: string; body: any };
 
@@ -286,6 +287,24 @@ describe("deliverableLines", () => {
     expect(deliverableLines({ ...granted, prompt_trust: "worker" }).join("\n")).toContain(
       "Do not merge it",
     );
+  });
+});
+
+describe("the process file for argus-task", () => {
+  it("is written whole, replaced on the next write, and cleared", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "argus-process-"));
+    const file = path.join(dir, PROCESS_FILE);
+    await writeProcessFile(dir, { id: "t1", attempt: 2 }, { refreshed_at: "a", steps: [] });
+    await writeProcessFile(dir, { id: "t1", attempt: 2 }, { refreshed_at: "b", steps: [] });
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({
+      task_id: "t1",
+      attempt: 2,
+      process: { refreshed_at: "b", steps: [] },
+    });
+    expect(fs.readdirSync(dir)).toEqual([PROCESS_FILE]);
+    await clearProcessFile(dir);
+    expect(fs.existsSync(file)).toBe(false);
+    fs.rmSync(dir, { recursive: true });
   });
 });
 
