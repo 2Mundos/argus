@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-11-30
+updated: 2026-12-03
 ---
 
 # Session resume: resume the same native conversation after an interruption
@@ -29,8 +29,9 @@ The scope is `task_attempts.native_session` (migration `0066`),
 
 # 2. Non-Goals
 
-- No resume after a stall or an `agent_ended` exit: the host that could name the
-  session is gone, and no cross-node or cross-engine resume. Those stay in P4 of
+- No resume after a `stalled`, `timeout`, `worker_fail`, `context_overflow` or
+  `env_oom` end ([session continuity](session-continuity.spec.md) 3.4), and no
+  cross-node or cross-engine resume. Those stay in P4 of
   [worker efficiency](../drafts/2026-10-24.worker-efficiency.draft.md).
 - No Codex, Cursor, Copilot, custom or local resume (3.6).
 - No mid-attempt account switch or credential swap inside a live session
@@ -46,7 +47,9 @@ The scope is `task_attempts.native_session` (migration `0066`),
 ## 3.1 What is recorded
 
 `task_attempts.native_session` is JSON `{session_id, engine, node, cause}` where
-`cause` is `quota` or `session_lost`; `native_session_used_by` is the attempt that
+`cause` is one of `ELIGIBLE_CAUSES` (`quota`, `session_lost`, `agent_ended`,
+`released`, `review_rejected`, `auth_expired`;
+[session continuity](session-continuity.spec.md) 3.4); `native_session_used_by` is the attempt that
 took it. Both are null for attempts that ended any other way.
 
 ## 3.2 A quota pause or a confirmed session exit records it
@@ -56,8 +59,10 @@ The channel reports `native_session` (`session_id`: 8-64 characters of
 itself classifies the report as a quota pause (in `fail_task` right after
 `pause_for_quota`, and in `exhausted` when no next account exists, `cause=quota`),
 and on `/fail` with reason `session_lost` (a confirmed container exit, `cause=
-session_lost`). A generic failure, a stall or an `agent_ended` exit keeps nothing,
-whatever the channel sent. The first write wins. The node is the caller's agent id,
+session_lost`). The channel's heartbeat-reported session is kept for the other
+eligible causes when the attempt ends that way (session continuity 3.4). A
+`worker_fail`, `context_overflow`, `env_oom`, `stalled` or `timeout` end keeps
+nothing, whatever the channel sent. The first write wins. The node is the caller's agent id,
 never a body field.
 
 ## 3.3 The claim offer
@@ -105,7 +110,7 @@ message uses the task-steering framing ([task steering](task-steering.spec.md)
 `renderSteer`), followed by the current task text, as one inbound message. The
 wording follows the offer's `cause`: "Your previous account hit a usage limit and
 the account was switched." for `quota`, and "Your previous session ended
-unexpectedly." for `session_lost`, each followed by "Continue from where you
+unexpectedly." for `session_lost`, and a matching sentence for each other eligible cause, each followed by "Continue from where you
 stopped.". A retry, a re-claim or a second call never sends again. The accepted
 cost: a crash between the take and the send loses the note, never duplicates it. A
 fallback also consumes the session.
@@ -114,7 +119,7 @@ fallback also consumes the session.
 
 | Engine | Decision |
 | --- | --- |
-| Claude (`anthropic`) | Records, offers, and resumes by seeding the runner's continuation (3.4) when `ARGUS_QUOTA_RESUME=1`, after a quota pause or a confirmed `session_lost` exit. |
+| Claude (`anthropic`) | Records, offers, and resumes by seeding the runner's continuation (3.4) when `ARGUS_QUOTA_RESUME=1`, after any eligible cause (3.1). |
 | Codex | Unsupported. Nothing shows a thread resumes under another ChatGPT account. |
 | Cursor, Copilot, custom, local | Unsupported. The channel sends no session. |
 
@@ -172,17 +177,12 @@ claude-agent-sdk 0.3.296, against a local fake Messages API
   resuming a conversation whose session died (OOM, crash, host restart) has not
   been run against a real provider or a disposable node. The opt-in gate (3.9) is
   unchanged.
-- **A mid-attempt account switch.** When the attempt keeps running and the
-  exhausted report names a replacement account, Argus keeps no native session:
-  3.2 records one only when no account is left. The channel recycles the runtime
-  and re-sends the task text with "Please continue this task." in a new session of
-  the same attempt, so the conversation is replayed from the task text, not
-  resumed. The task workspace stays on the same node, because the recycle only
-  stops session containers; across nodes this is unsupported (see [task
-  checkpoint](task-checkpoint.spec.md)). Proof: the API side by
-  `test_a_mid_attempt_switch_keeps_the_attempt_but_no_native_session` (fake API,
-  pytest); the channel re-send by `argus-accounts.test.ts` (vitest, needs a
-  NanoClaw checkout, not run for this spec update).
+- **A next account never recycles a live claim.** When the exhausted report names
+  a replacement account on an execution chain, Argus ends the attempt and the next
+  claim starts a new session, which may be offered a native session under 3.2
+  ([session continuity](session-continuity.spec.md) 3.5). The legacy mid-attempt
+  recycle and task-text re-send are gone. Across nodes a resume is unsupported
+  (see [task checkpoint](task-checkpoint.spec.md)).
 - **Codex with another account.** Unverified, so unsupported (3.6).
 
 ## 4.3 Risks

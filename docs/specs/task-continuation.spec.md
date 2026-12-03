@@ -1,15 +1,18 @@
 ---
 status: implemented
 created: 2026-10-23
-updated: 2026-11-27
+updated: 2026-12-03
 ---
 
 # Task continuation
 
 # 1. Purpose and Scope
 
-A task outlives its attempts: workers are released, expire, ask, fail or get
-recycled, and the next attempt starts from what Argus hands it. Today that is
+A task outlives its attempts: workers are released, expire or fail, and the next
+attempt starts from what Argus hands it. A `steer`-capable worker that asks or hits
+a provider quota pauses in place instead: the attempt and session stay
+([session continuity](session-continuity.spec.md) 3.2), and only the answer reaches
+the continuation. Today the continuation is
 the original spec plus an ever-growing `## Clarifications` narrative. The model
 must rebuild what is current by reading contradictory text, so it re-implements
 work that exists, re-asks settled questions, re-opens merged work and treats a
@@ -78,8 +81,9 @@ The attempt snapshot (`task_attempts.definition`, [task edit](task-edit.spec.md)
 | Producer | Writes | Provenance |
 | --- | --- | --- |
 | progress milestone `commit_created` / `pr_opened` | branch, commit, PR artifacts | `worker_reported` |
-| every claim-ending transition (fail, expire, release, quota, ask) | `interruption` | Argus |
-| answered `question` decision | effective decision | Argus |
+| every transition that ends the attempt (fail, expire, release, chain advance, `quota` or `ask` on a worker without `steer`) | `interruption` | Argus |
+| `ask` or `quota` pause in place on a `steer`-capable worker | nothing: the attempt stays claimed, so no interruption | Argus |
+| answered `question` decision | effective decision; the answer is delivered to a paused session as an internal steer, not as a new task prompt | Argus |
 | `POST /tasks/{id}/observations` (holder, attempt-fenced) | artifact state/head, environment, WIP | `runtime_observed` / `worker_reported` |
 | `PATCH /tasks/{id}/continuation` (orchestrator/admin, `expected_revision`) | phase, objective, artifacts, WIP, checklist items and evidence, environment, retire decisions, clear reconciliation | `orchestrator` |
 | `complete` with `result.checklist` | item status and evidence | `worker_reported` |
@@ -206,7 +210,7 @@ channel sends that as the note's optional `percent` (worker lifecycle 3.12).
 
 ### Reply fencing
 
-The agent session outlives a claim (a question, a release, an account rotation), so
+The agent session can outlive a claim (a release, an operator reassignment), so
 output of an earlier task can arrive while the next is claimed. The channel never
 attributes a reply to "whatever is claimed now" by default:
 
@@ -217,7 +221,7 @@ attributes a reply to "whatever is claimed now" by default:
 - Once the agent session was given a task and has not been recycled, the next claim
   sets `scopeRequired`: its task text tells the agent to scope every reply, and an
   unscoped reply is dropped (the agent is told to repeat it scoped, three times at most).
-  A session recycle (account rotation, abandoned claim) clears the requirement.
+  A session stop (abandoned claim, new attempt on a fresh session) clears the requirement.
 - A completion whose checklist ids are not the claim's is not sent; the agent is
   told the valid ids. The server rejects the same case (3.5).
 
