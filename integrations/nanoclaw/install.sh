@@ -38,6 +38,7 @@ cp "$here/argus-milestone-relay.ts" "$target/src/channels/argus-milestone-relay.
 cp "$here/argus-milestone-relay.test.ts" "$target/src/channels/argus-milestone-relay.test.ts"
 cp "$here/argus-pr-urls.ts" "$target/src/channels/argus-pr-urls.ts"
 cp "$here/argus-pr-urls.test.ts" "$target/src/channels/argus-pr-urls.test.ts"
+cp "$here/argus-pr-relay.test.ts" "$target/src/channels/argus-pr-relay.test.ts"
 cp "$here/argus-provisional-usage-relay.ts" "$target/src/channels/argus-provisional-usage-relay.ts"
 cp "$here/argus-provisional-usage-relay.test.ts" "$target/src/channels/argus-provisional-usage-relay.test.ts"
 cp "$here/argus-changes-relay.ts" "$target/src/channels/argus-changes-relay.ts"
