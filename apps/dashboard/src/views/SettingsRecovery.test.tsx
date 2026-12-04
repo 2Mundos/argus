@@ -39,6 +39,7 @@ afterEach(() => {
 const settings = [
   { key: "workspace_recovery.max_preservations", value: 3, source: "default" },
   { key: "workspace_recovery.retain_days", value: 9, source: "global" },
+  { key: "task_workspace.retain_days", value: 7, source: "default" },
 ];
 
 describe("Settings workspace preservations", () => {
@@ -71,10 +72,32 @@ describe("Settings workspace preservations", () => {
     );
   });
 
+  it("edits the live-workspace TTL in its own card", async () => {
+    m.fetchSettings.mockResolvedValue({ scope: "global", settings });
+    m.putSetting.mockResolvedValue({});
+    render(<Settings scope="global" showHeader={false} />);
+
+    fireEvent.click(await screen.findByRole("tab", { name: "Tasks" }));
+    screen.getByRole("heading", { name: "Task workspaces" });
+    const ttl = (await screen.findByLabelText(
+      "Days a finished task's workspace is kept",
+    )) as HTMLInputElement;
+    expect(ttl.value).toBe("7");
+    fireEvent.change(ttl, { target: { value: "366" } });
+    const saves = screen.getAllByRole("button", { name: "Save" }) as HTMLButtonElement[];
+    expect(saves[2]?.disabled).toBe(true);
+    fireEvent.change(ttl, { target: { value: "14" } });
+    fireEvent.click(saves[2] as HTMLButtonElement);
+    await waitFor(() =>
+      expect(m.putSetting).toHaveBeenCalledWith("task_workspace.retain_days", 14, null),
+    );
+  });
+
   it("is absent at project scope", async () => {
     m.fetchSettings.mockResolvedValue({ scope: "demo", settings: [] });
     render(<Settings scope="demo" showHeader={false} />);
     await screen.findByText("Task defaults");
     expect(screen.queryByLabelText("Preservations kept per task")).toBeNull();
+    expect(screen.queryByLabelText("Days a finished task's workspace is kept")).toBeNull();
   });
 });

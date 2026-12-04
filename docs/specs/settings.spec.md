@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-26
-updated: 2026-12-03
+updated: 2026-12-04
 ---
 
 # Settings
@@ -496,6 +496,14 @@ Keys `workspace_recovery.max_preservations` (integer 1-50, default 3) and
 a project override is a `scope_not_allowed` 422. They bound the preservations kept
 by [task workspace recovery](task-workspace-recovery.spec.md) 3.10. A change applies
 to the next prune or hourly sweep.
+
+## 3.16 Task workspace retention
+
+Key `task_workspace.retain_days` (integer 1-365, default 7), scope `global` only: a
+project override is a `scope_not_allowed` 422. It is the number of days after a task is
+terminal before its live workspace is removed by [task workspace](task-workspace.spec.md)
+3.8. It is separate from the preservation keys in 3.15. A change applies to the next
+hourly sweep.
 
 # 4. Open Questions
 

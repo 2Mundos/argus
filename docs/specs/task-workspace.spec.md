@@ -1,7 +1,7 @@
 ---
-status: partial
+status: implemented
 created: 2026-10-27
-updated: 2026-11-30
+updated: 2026-12-04
 ---
 
 # Task workspace: a stable per-task git workspace, checked before the model
@@ -27,15 +27,17 @@ its call in `runTask`) and the new block reasons in Argus.
 - No fetch, clone or push on the host, and no credential on the host side. The
   host only runs `git init` and `git remote add`. The worker fetches and pushes
   inside the session container, through the OneCLI gateway.
-- No repair. An existing workspace is never reset, cleaned, re-pointed or
-  deleted. Whatever it holds is the task's work in progress.
+- No repair. An existing workspace is never reset, cleaned, re-pointed, and is
+  deleted only by the TTL in 3.8 or by instance cleanup. Whatever it holds is the task's work in progress.
 - No canonical host checkout is mounted, and PR operations do not move to the
   orchestrator.
 - No resume of an interrupted attempt (P4); see
   [task checkpoint](task-checkpoint.spec.md).
 - No executor credential probe. `env_executor_auth` stays reserved (failure
   classes 3.3).
-- No retention, no byte quota and no cleanup of workspaces.
+- No byte quota (3.9). Retention of a finished task's live workspace is the TTL in
+  3.8; [workspace cleanup](workspace-cleanup.spec.md) still removes the workspaces of a
+  terminated instance. Nothing else deletes a workspace.
 - No schema change; the API change is the claim's `prior_workspaces` and the new
   block reasons (3.7).
 
@@ -110,7 +112,8 @@ its call in `runTask`) and the new block reasons in Argus.
 - [Workspace cleanup](workspace-cleanup.spec.md) works on `instances_root`.
   Task workspaces live inside an instance directory, so they are in scope for
   that cleanup once the instance is `terminated`, under its WIP rules (3.5
-  there). Nothing else removes them.
+  there). The only other removal is the TTL of a finished task (3.8); the count cap
+  never evicts.
 
 ## 3.4 Validation and failure reasons
 
@@ -298,32 +301,74 @@ missing, differs, or cannot be read (unreachable forge, credentialed URL, bad in
 proves nothing and the rows still block as `env_workspace_prior_unverified`; a `saved`
 row still gives `env_workspace_prior_unavailable`.
 
+## 3.8 TTL of a finished task's live workspace
+
+Decided by Pedro Moraes on 2026-12-03. The global admin setting
+`task_workspace.retain_days` (integer 1-365, default 7;
+[settings](settings.spec.md) 3.16) is the number of days a workspace may outlive its
+task's terminal state (`succeeded`, `failed`, `cancelled`). The loop
+`task_workspace_retention` (`fleet/task_workspace_retention.py`, hourly, actor
+`system:task-workspace-retention`) reads it at the start of each pass and walks every
+nanoclaw pool's `instances_root` for
+`<instance id>/groups/<folder>/task-workspaces/<task uuid>`. A symlink on that path is
+skipped, and only that one directory is ever deleted.
+
+- The clock is the time the task has been terminal: `tasks.updated_at` older than
+  `now - retain_days`, the rule `archive_matching` and `workspace_recovery.retain_days`
+  use. There is no new column. A task that is not terminal, including one that left
+  a terminal state for a retry, is left alone until it is terminal for that long again.
+  A directory whose id is not a task of this install is left alone.
+- Clean and fully published: the workspace is deleted and `task.workspace_expired` is
+  recorded with reason `clean`.
+- Unpublished work (the definition of termination preserve: local commits on no
+  remote, staged, unstaged or untracked files): the existing preserve path runs
+  first. Only after it succeeds and the preservation reads back verified is the live
+  workspace deleted, with reason `preserved` and the preservation id. The preserve's own
+  prune of the recovery store still applies; this loop deletes no preservation.
+- Preserve unavailable (no `workspace_recovery_dir`, no attempt of the task on that
+  instance) or failed: the workspace stays and `task.workspace_expiry_deferred` is
+  recorded once per reason with `unpublished_no_preserve`. Unpublished work is never
+  destroyed.
+- A workspace that cannot be read or proven clean stays and is reported as
+  `unreadable`.
+- `ARGUS_TASK_WORKSPACE_MAX` is a creation cap only; nothing is evicted to make room
+  under it (3.3).
+
+## 3.9 Byte quota, executor probe and P4
+
+- There is no byte quota per workspace or per group: the count cap is enough. Disk
+  pressure on terminated instances stays with [workspace
+  cleanup](workspace-cleanup.spec.md) 3.7.
+- `env_executor_auth` stays reserved and stays with [failure
+  classes](failure-classes.spec.md). This spec adds no check.
+- P4, resume across nodes, stays with [task checkpoint](task-checkpoint.spec.md).
+
+## 3.10 Cross-instance recovery
+
+Operator import of a saved checkpoint or preservation into this node's store ([task
+workspace recovery](task-workspace-recovery.spec.md)) satisfies `saved` rows when a
+fencing proof is present. The publish and admin attestation paths are unchanged.
+Unproven rows and `failed` still follow 3.7.
+
+## 3.11 No archive or publish fallback
+
+A refused workspace waits for an operator. There is no host-side push (no grant for
+new refs) and no archive at the recorded path. The operator uses the existing paths:
+checkpoint restore, preserve and restore, admin attest (API and MCP; the dashboard
+stays read-only), and `resolveStaleCheckpoint` plus attest with resolution evidence.
+There is no new operator command and no automatic push or archive.
+
 # 4. Open Questions
 
-- Retention: when should a finished task's workspace go, given that cleanup
-  only acts on terminated instances?
-- Byte quota: is a count cap enough, or does a large repository need a size
-  limit per workspace or per group?
-- Executor probe: `env_executor_auth` still needs a check that can run before the
-  session container exists.
-- P4: answered for one node by [task checkpoint](task-checkpoint.spec.md); the
-  cross-node case stays open there.
-
-## Open items
-
-- **Cross-instance recovery.** Operator import of a saved checkpoint into this
-  node's store ([task workspace recovery](task-workspace-recovery.spec.md)) satisfies
-  `saved` rows when a fencing proof is present; publish and admin attestation paths
-  are unchanged. Unproven rows and `failed` still follow 3.7.
-- **No archive or publish fallback.** A refused workspace waits for an operator:
-  there is no push (no grant for new refs) and no archive at the recorded path.
+None. The executor probe and P4 remain with failure classes and task checkpoint (3.9).
 
 # 5. Constraints
 
 - Single node ([single-node](single-node.spec.md)): local filesystem only, no new
   service, no schema change.
 - No network call and no credential in the host step.
-- Never delete or rewrite existing workspace content.
+- Never delete or rewrite existing workspace content, except the TTL (3.8), which
+  deletes only after the work is published or verified preserved.
 - English only, no secrets in the repository or in `.git/config`.
 
 # 6. Implementation Consequences
@@ -340,8 +385,12 @@ row still gives `env_workspace_prior_unavailable`.
   `ENV_BLOCK_REASONS`. The dashboard inbox has a label for each.
 - [Failure classes](failure-classes.spec.md) 3.3 lists the workspace check.
 
+- `apps/api/src/argus_api/fleet/task_workspace_retention.py`: the TTL loop, wired in
+  `main.py` as `task_workspace_retention`; setting `task_workspace.retain_days` in the
+  settings registry and the dashboard Settings Tasks tab ("Task workspaces" card).
+
 ## Verification boundary
 
-- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_project_repository.py`; `make test` also runs `integrations/nanoclaw/argus-workspace.test.ts` (real git, no network) and `argus-task-signals.test.ts`.
+- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_project_repository.py`; `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_workspace_retention.py apps/api/tests/test_settings.py`; `make test` also runs `integrations/nanoclaw/argus-workspace.test.ts` (real git, no network) and `argus-task-signals.test.ts`.
 - Verified: unit and fixture level; the workspace preparation runs against real git on a local temporary repository.
 - Not verified: remote forges and real clones over the network, a full worker image on a disposable node, real harness CLIs, and production.

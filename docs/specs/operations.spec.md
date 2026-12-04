@@ -113,7 +113,8 @@ first pass.
 Only these two are in the readiness `loops` map. Every other background loop the
 lifespan starts (`quota`, `routines`, `runtime`, `merge_supersede`,
 `delivery_dispatch`, `review_settle`, `workspace_cleanup`,
-`workspace_cleanup_terminations`, `workspace_retention`, `onecli_cleanup`,
+`workspace_cleanup_terminations`, `workspace_retention`,
+`task_workspace_retention`, `onecli_cleanup`,
 `disk_guard`) records the same
 `LoopStats` on each pass, success or failure, in a separate `supervised` map. That map
 appears on authenticated `GET /api/system` (`supervised`) and `GET /api/metrics`
