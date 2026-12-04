@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import importlib
 from collections.abc import Callable, Coroutine, Generator
 from pathlib import Path
@@ -509,6 +510,49 @@ def test_event_driven_loop_never_goes_stale() -> None:
     assert s.status() == "failing"
     s.record(0.1)
     assert s.status() == "ok"
+
+
+@pytest.mark.parametrize("event_driven", [False, True])
+@pytest.mark.parametrize("raise_err", [True, False])
+async def test_supervise_task_marks_unexpected_exit_failing(
+    event_driven: bool, raise_err: bool
+) -> None:
+    stats = ops.LoopStats("x", 3600, event_driven=event_driven)
+
+    async def worker() -> None:
+        if raise_err:
+            raise RuntimeError("boom")
+
+    task = ops.supervise_task(asyncio.create_task(worker()), stats)
+    with contextlib.suppress(RuntimeError):
+        await task
+    assert stats.status() == "failing"
+    assert stats.errors_total == 1
+    assert ops_routes.disk_guard_loop_out(stats, True, 0.0).state == "failed"
+
+
+async def test_supervise_task_ignores_clean_cancellation() -> None:
+    stats = ops.LoopStats("x", 10, event_driven=True)
+    started = asyncio.Event()
+
+    async def idle() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    task = ops.supervise_task(asyncio.create_task(idle()), stats)
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stats.status() == "ok"
+    assert stats.errors_total == 0
+
+
+def test_loops_out_preserves_zero_monotonic_timestamp() -> None:
+    s = ops.LoopStats("x", 10)
+    s.last_success_mono = 0.0
+    out = ops_routes._loops_out({"x": s}, now=5.0)
+    assert out["x"].last_success_age_s == 5.0
 
 
 async def _run_for_passes(

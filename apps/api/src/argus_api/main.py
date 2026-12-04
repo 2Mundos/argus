@@ -4,8 +4,9 @@ import hashlib
 import logging
 import os
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Coroutine
 from contextlib import asynccontextmanager
+from typing import Any
 
 from argus_core.tasks import InvalidTransitionError
 from fastapi import APIRouter, FastAPI, Request
@@ -58,7 +59,7 @@ from argus_api.knowledge.routes import router as knowledge_router
 from argus_api.model_policy import router as models_router
 from argus_api.modeltrace.routes import router as model_trace_router
 from argus_api.onboarding import router as onboarding_router
-from argus_api.ops import LoopStats, ReadinessCache
+from argus_api.ops import LoopStats, ReadinessCache, supervise_task
 from argus_api.ops_routes import probes as probes_router
 from argus_api.ops_routes import router as ops_router
 from argus_api.orchestrator_builtin import loop as builtin_loop
@@ -266,32 +267,40 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 settings.model_policy_path,
             )
 
+        def start_loop(
+            coro: Coroutine[Any, Any, None], stats: LoopStats
+        ) -> asyncio.Task[None]:
+            return supervise_task(asyncio.create_task(coro), stats)
+
         loops = [
-            asyncio.create_task(
+            start_loop(
                 reaper.run(
                     db,
                     stats=app.state.loops["reaper"],
                     local_probe=local_probe,
                     quiet_claim_s=settings.quiet_claim_s,
                     stall_fail_s=settings.stall_fail_s,
-                )
+                ),
+                app.state.loops["reaper"],
             ),
-            asyncio.create_task(app.state.quota.run(supervised["quota"])),
-            asyncio.create_task(
+            start_loop(app.state.quota.run(supervised["quota"]), supervised["quota"]),
+            start_loop(
                 routine_runs.run(
                     db, settings.model_policy_path, stats=supervised["routines"]
-                )
+                ),
+                supervised["routines"],
             ),
             *(
                 [
-                    asyncio.create_task(
-                        app.state.runtime.run(stats=supervised["runtime"])
+                    start_loop(
+                        app.state.runtime.run(stats=supervised["runtime"]),
+                        supervised["runtime"],
                     )
                 ]
                 if settings.project_runtime
                 else []
             ),
-            asyncio.create_task(
+            start_loop(
                 reconciler.run(
                     db,
                     app.state.targets,
@@ -299,17 +308,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                     settings.reconcile_interval_s,
                     app.state.loops["reconciler"],
                     app.state.termination_preserve.notify_terminated,
-                )
+                ),
+                app.state.loops["reconciler"],
             ),
             *(
                 [
-                    asyncio.create_task(
+                    start_loop(
                         merge_supersede.run(
                             db,
                             app.state.pr_checker,
                             settings.merge_supersede_interval_s,
                             supervised["merge_supersede"],
-                        )
+                        ),
+                        supervised["merge_supersede"],
                     )
                 ]
                 if settings.merge_supersede_interval_s > 0
@@ -317,13 +328,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             ),
             *(
                 [
-                    asyncio.create_task(
+                    start_loop(
                         delivery_dispatch.run(
                             db,
                             app.state.pr_checker,
                             settings.merge_supersede_interval_s,
                             supervised["delivery_dispatch"],
-                        )
+                        ),
+                        supervised["delivery_dispatch"],
                     )
                 ]
                 if settings.merge_supersede_interval_s > 0
@@ -331,13 +343,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             ),
             *(
                 [
-                    asyncio.create_task(
+                    start_loop(
                         review_settle.run(
                             db,
                             app.state.pr_checker,
                             settings.merge_supersede_interval_s,
                             supervised["review_settle"],
-                        )
+                        ),
+                        supervised["review_settle"],
                     )
                 ]
                 if settings.merge_supersede_interval_s > 0
@@ -345,38 +358,42 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             ),
             *(
                 [
-                    asyncio.create_task(
+                    start_loop(
                         app.state.workspace_cleanup.loop(
                             supervised["workspace_cleanup"]
-                        )
+                        ),
+                        supervised["workspace_cleanup"],
                     ),
-                    asyncio.create_task(
+                    start_loop(
                         app.state.workspace_cleanup.follow_terminations(
                             supervised["workspace_cleanup_terminations"]
-                        )
+                        ),
+                        supervised["workspace_cleanup_terminations"],
                     ),
                 ]
                 if settings.workspace_cleanup_enabled
                 else []
             ),
-            asyncio.create_task(
-                preservation_retention.run(db, supervised["workspace_retention"])
+            start_loop(
+                preservation_retention.run(db, supervised["workspace_retention"]),
+                supervised["workspace_retention"],
             ),
             *(
-                [asyncio.create_task(app.state.disk_guard.run())]
+                [start_loop(app.state.disk_guard.run(), disk_guard_stats)]
                 if settings.disk_guard_enabled
                 else []
             ),
             *(
                 [
-                    asyncio.create_task(
+                    start_loop(
                         OneCliCleaner(
                             db,
                             settings.onecli_cleanup_url,
                             settings.onecli_cleanup_api_key,
                             dry_run=settings.onecli_cleanup_dry_run,
                             interval_s=settings.onecli_cleanup_interval_s,
-                        ).loop(supervised["onecli_cleanup"])
+                        ).loop(supervised["onecli_cleanup"]),
+                        supervised["onecli_cleanup"],
                     )
                 ]
                 if settings.onecli_cleanup_url
@@ -401,6 +418,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             for loop in loops:
                 with contextlib.suppress(asyncio.CancelledError):
                     await loop
+            await app.state.termination_preserve.shutdown()
             await db.close()
 
 

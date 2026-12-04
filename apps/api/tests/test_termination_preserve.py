@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import shutil
@@ -200,3 +201,31 @@ async def test_retried_attempt_resolves_the_terminated_instances_row(
     [pid] = await preserve_terminated(db, INSTANCE)
     [entry] = list_preservations(recovery, TASK_ID)
     assert entry["preservation_id"] == pid
+
+
+async def test_termination_preserver_shutdown_cancels_and_drains(
+    fleet_db: tuple[Database, Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from argus_api.fleet import termination_preserve as tp
+
+    db, *_ = fleet_db
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def slow_preserve(_db: Database, _instance_id: str) -> list[str]:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return []
+
+    monkeypatch.setattr(tp, "preserve_terminated", slow_preserve)
+    preserver = tp.TerminationPreserver(db, lambda _iid: None)
+    preserver.notify_terminated(INSTANCE)
+    await entered.wait()
+    await preserver.shutdown()
+    assert cancelled.is_set()
+    assert not preserver._tasks

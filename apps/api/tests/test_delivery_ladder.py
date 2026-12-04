@@ -9,7 +9,6 @@ scoped merge authorization and flips the PR on the fake forge.
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 import pytest
@@ -105,12 +104,14 @@ class Ladder(Handoff):
             headers=self.headers,
         )
 
+    def _call(self, fn: Any, *args: Any) -> Any:
+        assert self.client.portal is not None
+        return self.client.portal.call(fn, *args)
+
     def steps(self) -> dict[str, str]:
         """The persisted process, after a forge event refreshed it."""
         self.checker._cache.clear()
-        asyncio.run(
-            delivery_process.refresh_task(self.db, self.checker, self.parent_id)
-        )
+        self._call(delivery_process.refresh_task, self.db, self.checker, self.parent_id)
         res = self.client.get(f"/api/tasks/{self.parent_id}/process")
         assert res.status_code == 200, res.text
         return {s["kind"]: s["status"] for s in res.json()["steps"]}
@@ -135,7 +136,7 @@ class Ladder(Handoff):
             ):
                 return [(r[0], r[1]) for r in await cur.fetchall()]
 
-        return asyncio.run(rows())
+        return self._call(rows)
 
     def enqueue_handoff(self) -> None:
         """The outbox row for the review handoff, as a run end enqueues it."""
@@ -153,7 +154,7 @@ class Ladder(Handoff):
                     tx, row, row["attempt"], plan, "ladder-harness"
                 )
 
-        asyncio.run(go())
+        self._call(go)
 
     def enqueue_merge(self) -> None:
         """The outbox row for the merge dispatch, as an approval enqueues it."""
@@ -170,7 +171,7 @@ class Ladder(Handoff):
                     tx, row, process, approved_pr=PR_450_URL, approved_head=HEAD_1
                 )
 
-        asyncio.run(go())
+        self._call(go)
 
     def reopen_dispatches(self) -> None:
         """A crash after the effect but before its ack: the row is pending again."""
@@ -183,7 +184,7 @@ class Ladder(Handoff):
                     (self.parent_id,),
                 )
 
-        asyncio.run(go())
+        self._call(go)
 
     def open_decisions(self) -> int:
         async def count() -> int:
@@ -197,7 +198,7 @@ class Ladder(Handoff):
             ):
                 return (await cur.fetchone())[0]
 
-        return asyncio.run(count())
+        return self._call(count)
 
     def forge_merge(self) -> None:
         self.forge.set_pr(PR_450_NUM, head_sha=HEAD_1, merged=True, head_ref=self.ref)
@@ -458,7 +459,7 @@ def test_repeated_dispatch_failure_ends_in_one_blocker_and_no_effect(
 
     monkeypatch.setattr(delivery_dispatch, "reconcile_task", down)
     for _ in range(delivery_dispatch.MAX_TRIES + 3):
-        asyncio.run(delivery_dispatch.sweep(flow.db, flow.checker))
+        flow._call(delivery_dispatch.sweep, flow.db, flow.checker)
     assert flow.dispatches() == [("review_handoff", "failed")]
     assert flow.open_decisions() == 1  # one blocker, not one per sweep
     assert flow.reviewers() == 1

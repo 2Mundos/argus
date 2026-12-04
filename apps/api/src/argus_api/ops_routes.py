@@ -166,6 +166,8 @@ def disk_guard_loop_out(
     state: Literal["healthy", "stale", "never_run", "failed", "disabled"]
     if not enabled:
         state = "disabled"
+    elif stats.dead:
+        state = "failed"
     elif stats.passes_total == 0:
         state = "never_run"
     elif stats.errors_total and stale:
@@ -189,7 +191,7 @@ def _loops_out(loops: dict[str, ops.LoopStats], now: float) -> dict[str, LoopOut
         name: LoopOut(
             status=st.status(),
             last_success_age_s=(
-                now - st.last_success_mono if st.last_success_mono else None
+                now - st.last_success_mono if st.last_success_mono is not None else None
             ),
             last_duration_s=st.last_duration_s,
             errors_total=st.errors_total,

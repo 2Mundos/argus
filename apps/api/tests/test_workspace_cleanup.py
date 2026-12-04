@@ -2187,3 +2187,29 @@ async def test_loops_classify_the_returned_run_status(
     assert (stats.last_success_unix is not None) == ok
     if name == "terminated":
         assert stats.status() == ("ok" if ok else "failing")
+
+
+async def test_loop_records_liveness_when_cleanup_already_running(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cleaner = env.cleaner(workspace_cleanup_interval_s=0)
+    stats = LoopStats("workspace_cleanup", 0)
+    enough = asyncio.Event()
+    seen = 0
+
+    async def busy(*_a: object, **_k: object) -> None:
+        nonlocal seen
+        seen += 1
+        if seen == 2:
+            enough.set()
+        raise wc.CleanupRunningError("already running")
+
+    monkeypatch.setattr(cleaner, "run", busy)
+    task = asyncio.create_task(cleaner.loop(stats))
+    await enough.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stats.passes_total >= 1
+    assert stats.errors_total == 0
+    assert stats.last_success_mono is not None
