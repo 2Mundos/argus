@@ -986,6 +986,7 @@ def test_workspace_recovery_retention_keys(client: TestClient) -> None:
     limits = {
         "workspace_recovery.max_preservations": (3, 1, 50),
         "workspace_recovery.retain_days": (7, 1, 365),
+        "task_workspace.retain_days": (7, 1, 365),
     }
     client.put(
         "/api/projects/demo",

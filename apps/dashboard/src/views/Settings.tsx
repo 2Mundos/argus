@@ -190,6 +190,24 @@ export function Settings({
                 />
               </div>
             )}
+            {project === null && (
+              <div className="card">
+                <h3>Task workspaces</h3>
+                <p className="muted small">
+                  Global only. Days after a task is terminal before its live workspace on the worker
+                  is removed. Unpublished work is preserved first; a workspace that cannot be
+                  preserved is left in place.
+                </p>
+                <IntegerSetting
+                  label="Days a finished task's workspace is kept"
+                  settingKey="task_workspace.retain_days"
+                  min={1}
+                  max={365}
+                  setting={byKey.get("task_workspace.retain_days")}
+                  onChanged={() => reload()}
+                />
+              </div>
+            )}
             <div className="card">
               <ModelsSection project={project} setting={models} onChanged={() => reload()} />
             </div>
