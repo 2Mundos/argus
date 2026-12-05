@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-26
-updated: 2026-11-26
+updated: 2026-12-05
 ---
 
 # Routines
@@ -44,7 +44,8 @@ default `UTC`), `template` (json), `findings` (`off` | `approval` | `auto`),
 
 `template` holds the task fields a creator may set today: `kind`, `title`, `spec`,
 `acceptance`, `input`, `required_capabilities`, `priority`, `review`,
-`deliverable`, `max_attempts`, `timeout_s`, `budget_usd`, difficulty and model
+`deliverable`, `allow_noop` (an evidenced no-op may complete a PR deliverable,
+[task deliverable](task-deliverable.spec.md) 3.4.1), `max_attempts`, `timeout_s`, `budget_usd`, difficulty and model
 pins, `integrations` (project integration ids, at most 8; see below), plus the
 finding intake's `dedup_window` and `max_findings` (3.3), which stay out of the
 run task. A field the template leaves out takes the

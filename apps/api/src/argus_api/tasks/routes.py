@@ -725,6 +725,14 @@ async def complete_task(
         search,
         settings.model_policy_path,
     )
+    noop_forge = await pr_binding.noop_forge_read(
+        db,
+        request.app.state.pr_checker,
+        task_id,
+        agent_id,
+        body.attempt,
+        body.result,
+    )
     async with db.write() as tx:
         done = await service.complete(
             tx,
@@ -736,6 +744,7 @@ async def complete_task(
             pr_search=search,
             pr_gate=gate,
             forge=forge,
+            noop_forge=noop_forge,
         )
         if body.native_session is not None:
             await quota_resume.record_session(

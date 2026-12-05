@@ -137,6 +137,7 @@ def test_template_keeps_only_given_fields_and_validates_pins(
         "acceptance": ["one task per new error"],
         "required_capabilities": ["logs"],
         "difficulty": "standard",
+        "allow_noop": True,
         "harness_model": {"engine": "codex", "model": "gpt-5"},
     }
     res = put(client, ADMIN, template=template)

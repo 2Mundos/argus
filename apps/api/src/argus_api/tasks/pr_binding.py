@@ -120,6 +120,44 @@ async def find_pr(
     )
 
 
+async def noop_forge_read(
+    db: Database,
+    checker: delivery.PrChecker,
+    task_id: str,
+    agent_id: str,
+    attempt: int,
+    result: TaskResult,
+) -> deliverable.NoopForge | None:
+    """The forge's word on the task branch for a no-op completion (task deliverable
+    spec 3.4.1), read before the write; None when the completion claims no no-op or
+    the caller is not the assignee. Unreadable is `readable=False`, never absent."""
+    async with db.read() as conn:
+        row = await service.task_row(conn, task_id)
+        if (
+            not deliverable.claims_noop(row, result)
+            or row["state"] != "claimed"
+            or row["assignee_agent_id"] != agent_id
+            or row["attempt"] != attempt
+        ):
+            return None
+        branch = task_branch(task_id)
+        repo = (await delivery.repositories(conn)).get(row["project"])
+        if repo is None:
+            return deliverable.NoopForge(branch, readable=False)
+        readable, head = await checker.branch_read(conn, repo, branch)
+        if not readable:
+            return deliverable.NoopForge(branch, readable=False)
+        if head is None:
+            return deliverable.NoopForge(branch, readable=True)
+        base = await checker.default_branch(conn, repo)
+        base_read, base_head = (
+            await checker.branch_read(conn, repo, base) if base else (False, None)
+        )
+        if not base_read or base_head is None:
+            return deliverable.NoopForge(branch, readable=False)
+        return deliverable.NoopForge(branch, True, head, base_head)
+
+
 async def reported_pr_rejection(
     db: Database,
     checker: delivery.PrChecker,

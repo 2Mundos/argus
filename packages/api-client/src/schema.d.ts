@@ -5719,6 +5719,11 @@ export interface components {
             acceptance: string[];
             /** Account Providers */
             account_providers?: string[] | null;
+            /**
+             * Allow Noop
+             * @default false
+             */
+            allow_noop?: boolean;
             /** Archived At */
             archived_at: string | null;
             /** Assignee Agent Id */
@@ -5756,6 +5761,8 @@ export interface components {
             created_by: string;
             /** @default response */
             deliverable?: components["schemas"]["Deliverable"];
+            /** Delivery Outcome */
+            delivery_outcome?: "noop" | null;
             delivery_process?: components["schemas"]["DeliveryProcess"] | null;
             /** Depends On */
             depends_on: string[];
@@ -13194,6 +13201,11 @@ export interface components {
             acceptance: string[];
             /** Account Providers */
             account_providers?: string[] | null;
+            /**
+             * Allow Noop
+             * @default false
+             */
+            allow_noop?: boolean;
             /** Archived At */
             archived_at: string | null;
             /** Assignee Agent Id */
@@ -13221,6 +13233,8 @@ export interface components {
             created_by: string;
             /** @default response */
             deliverable?: components["schemas"]["Deliverable"];
+            /** Delivery Outcome */
+            delivery_outcome?: "noop" | null;
             delivery_process?: components["schemas"]["DeliveryProcess"] | null;
             /** Depends On */
             depends_on: string[];
@@ -13523,6 +13537,11 @@ export interface components {
             acceptance?: string[];
             /** Account Providers */
             account_providers?: string[] | null;
+            /**
+             * Allow Noop
+             * @default false
+             */
+            allow_noop?: boolean;
             /** Budget Usd */
             budget_usd?: number | null;
             deliverable?: components["schemas"]["Deliverable"] | null;
@@ -13675,6 +13694,11 @@ export interface components {
             account_providers?: string[] | null;
             /** Age S */
             age_s: number;
+            /**
+             * Allow Noop
+             * @default false
+             */
+            allow_noop?: boolean;
             /** Archived At */
             archived_at: string | null;
             /** Artifact Ids */
@@ -13706,6 +13730,8 @@ export interface components {
             decision_ids: string[];
             /** @default response */
             deliverable?: components["schemas"]["Deliverable"];
+            /** Delivery Outcome */
+            delivery_outcome?: "noop" | null;
             delivery_process?: components["schemas"]["DeliveryProcess"] | null;
             /** Depends On */
             depends_on: string[];
@@ -13875,6 +13901,11 @@ export interface components {
             acceptance?: string[];
             /** Account Providers */
             account_providers?: string[] | null;
+            /**
+             * Allow Noop
+             * @default false
+             */
+            allow_noop?: boolean;
             /** Budget Usd */
             budget_usd?: number | null;
             deliverable?: components["schemas"]["Deliverable"] | null;
@@ -14121,6 +14152,11 @@ export interface components {
             acceptance: string[];
             /** Account Providers */
             account_providers?: string[] | null;
+            /**
+             * Allow Noop
+             * @default false
+             */
+            allow_noop?: boolean;
             /** Archived At */
             archived_at: string | null;
             /** Assignee Agent Id */
@@ -14148,6 +14184,8 @@ export interface components {
             created_by: string;
             /** @default response */
             deliverable?: components["schemas"]["Deliverable"];
+            /** Delivery Outcome */
+            delivery_outcome?: "noop" | null;
             delivery_process?: components["schemas"]["DeliveryProcess"] | null;
             /** Depends On */
             depends_on: string[];

@@ -102,6 +102,9 @@ async def test_0057_marks_pending_steers_dispatched(tmp_path: Path) -> None:
         await tx.conn.execute("ALTER TABLE tasks ADD COLUMN paused_at TEXT")
         await tx.conn.execute("ALTER TABLE tasks ADD COLUMN pause_account_id TEXT")
         await tx.conn.execute("ALTER TABLE tasks ADD COLUMN pause_decision_id TEXT")
+        await tx.conn.execute(
+            "ALTER TABLE tasks ADD COLUMN allow_noop INTEGER NOT NULL DEFAULT 0"
+        )
         await tx.conn.execute("ALTER TABLE instances ADD COLUMN agent_image TEXT")
         await tx.conn.execute(
             "CREATE TABLE task_integrations (task_id TEXT, integration_id TEXT)"
@@ -120,6 +123,7 @@ async def test_0057_marks_pending_steers_dispatched(tmp_path: Path) -> None:
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN paused_at")
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN pause_account_id")
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN pause_decision_id")
+        await tx.conn.execute("ALTER TABLE tasks DROP COLUMN allow_noop")
         await tx.conn.execute("ALTER TABLE instances DROP COLUMN agent_image")
         await tx.conn.execute("DROP TABLE task_integrations")
         await tx.conn.execute(
@@ -282,6 +286,9 @@ async def test_0060_upgrade_keeps_data_and_reopen_is_a_no_op(tmp_path: Path) -> 
         await tx.conn.execute("ALTER TABLE tasks ADD COLUMN paused_at TEXT")
         await tx.conn.execute("ALTER TABLE tasks ADD COLUMN pause_account_id TEXT")
         await tx.conn.execute("ALTER TABLE tasks ADD COLUMN pause_decision_id TEXT")
+        await tx.conn.execute(
+            "ALTER TABLE tasks ADD COLUMN allow_noop INTEGER NOT NULL DEFAULT 0"
+        )
     [account_id] = await _accounts(db, "claude-1")
     await _fill(db, [account_id], 3)
     async with db.write() as tx:
@@ -289,6 +296,7 @@ async def test_0060_upgrade_keeps_data_and_reopen_is_a_no_op(tmp_path: Path) -> 
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN paused_at")
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN pause_account_id")
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN pause_decision_id")
+        await tx.conn.execute("ALTER TABLE tasks DROP COLUMN allow_noop")
     await db.close()
     assert await _user_version(path) == 59
 

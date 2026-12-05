@@ -419,6 +419,9 @@ async def test_0065_upgrade_keeps_data_and_is_idempotent(tmp_path: Path) -> None
         await tx.conn.execute("ALTER TABLE tasks ADD COLUMN budget_usd REAL")
         await tx.conn.execute("ALTER TABLE tasks ADD COLUMN review_disposition TEXT")
         await tx.conn.execute(
+            "ALTER TABLE tasks ADD COLUMN allow_noop INTEGER NOT NULL DEFAULT 0"
+        )
+        await tx.conn.execute(
             "CREATE TABLE task_integrations (task_id TEXT, integration_id TEXT)"
         )
         old = await tasks.create_task(
@@ -427,6 +430,7 @@ async def test_0065_upgrade_keeps_data_and_is_idempotent(tmp_path: Path) -> None
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN deliverable")
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN budget_usd")
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN review_disposition")
+        await tx.conn.execute("ALTER TABLE tasks DROP COLUMN allow_noop")
         await tx.conn.execute("DROP TABLE task_integrations")
     await db.close()
 

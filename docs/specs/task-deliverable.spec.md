@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-12-03
+updated: 2026-12-05
 ---
 
 # Task deliverable
@@ -231,6 +231,28 @@ passes only merged; a worker that reports its PR gets the full read. The task's
 A completion with an open PR artifact for either goes to `in_review` (a review
 decision for the orchestrator is opened even when `review` is `none`) with
 `deliverable_pending` in the event, and never to `succeeded`.
+
+### 3.4.1 Evidenced no-op
+
+A `pr_open`, `pr_green` or `pr_merged` task whose correct result is "nothing to
+change" (a routine audit that finds the repository clean) can complete without a PR
+only when it opts in: `allow_noop` (task field, default false; a routine template
+may set it, [routines](routines.spec.md) 3.1). Without it nothing changes.
+
+The completion carries `result.data = {"outcome": "noop", "reason": "...",
+"evidence": ["...", ...]}`: a non-empty `reason` and 1 to 20 non-empty `evidence`
+strings (the command and what it showed). A plain summary is not enough: an invalid
+marker is `422 deliverable_missing` naming what is missing. A no-op must not hide
+work, so it is `422 noop_refused` when the task holds a PR (reported or found by the
+binding search), a reported branch artifact or recorded WIP, when the forge shows
+the task branch (`argus/task-<first 8 characters of the task id>`) at a head other
+than its base's, or when that cannot be read (fail closed). `complete_task` reads the
+branch and the default branch before the write, only for such a completion.
+
+An accepted no-op skips the PR and forge checks above, ends the task `succeeded`
+(open checklist items still send it to review, as any completion) with
+`delivery_outcome: noop` on the task, and records `task.noop_completed` with the
+reason and evidence. It binds no PR, so delivery work and merge are never reached.
 
 ## 3.5 Closure gate
 

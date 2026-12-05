@@ -5004,6 +5004,11 @@
             ],
             "title": "Account Providers"
           },
+          "allow_noop": {
+            "default": false,
+            "title": "Allow Noop",
+            "type": "boolean"
+          },
           "archived_at": {
             "anyOf": [
               {
@@ -5096,6 +5101,18 @@
           "deliverable": {
             "$ref": "#/components/schemas/Deliverable",
             "default": "response"
+          },
+          "delivery_outcome": {
+            "anyOf": [
+              {
+                "const": "noop",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Outcome"
           },
           "delivery_process": {
             "anyOf": [
@@ -25468,6 +25485,11 @@
             ],
             "title": "Account Providers"
           },
+          "allow_noop": {
+            "default": false,
+            "title": "Allow Noop",
+            "type": "boolean"
+          },
           "archived_at": {
             "anyOf": [
               {
@@ -25550,6 +25572,18 @@
           "deliverable": {
             "$ref": "#/components/schemas/Deliverable",
             "default": "response"
+          },
+          "delivery_outcome": {
+            "anyOf": [
+              {
+                "const": "noop",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Outcome"
           },
           "delivery_process": {
             "anyOf": [
@@ -26597,6 +26631,11 @@
             ],
             "title": "Account Providers"
           },
+          "allow_noop": {
+            "default": false,
+            "title": "Allow Noop",
+            "type": "boolean"
+          },
           "budget_usd": {
             "anyOf": [
               {
@@ -27060,6 +27099,11 @@
             "title": "Age S",
             "type": "integer"
           },
+          "allow_noop": {
+            "default": false,
+            "title": "Allow Noop",
+            "type": "boolean"
+          },
           "archived_at": {
             "anyOf": [
               {
@@ -27156,6 +27200,18 @@
           "deliverable": {
             "$ref": "#/components/schemas/Deliverable",
             "default": "response"
+          },
+          "delivery_outcome": {
+            "anyOf": [
+              {
+                "const": "noop",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Outcome"
           },
           "delivery_process": {
             "anyOf": [
@@ -27782,6 +27838,11 @@
               }
             ],
             "title": "Account Providers"
+          },
+          "allow_noop": {
+            "default": false,
+            "title": "Allow Noop",
+            "type": "boolean"
           },
           "budget_usd": {
             "anyOf": [
@@ -28550,6 +28611,11 @@
             ],
             "title": "Account Providers"
           },
+          "allow_noop": {
+            "default": false,
+            "title": "Allow Noop",
+            "type": "boolean"
+          },
           "archived_at": {
             "anyOf": [
               {
@@ -28632,6 +28698,18 @@
           "deliverable": {
             "$ref": "#/components/schemas/Deliverable",
             "default": "response"
+          },
+          "delivery_outcome": {
+            "anyOf": [
+              {
+                "const": "noop",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Outcome"
           },
           "delivery_process": {
             "anyOf": [

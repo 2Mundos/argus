@@ -1006,22 +1006,33 @@ class PrChecker:
             log.info("forge %s %s unavailable for %s/%s/%s", method, path, *repo)
             return None
 
-    async def branch_head(
+    async def branch_read(
         self, conn: aiosqlite.Connection, repo: tuple[str, str, str], branch: str
-    ) -> str | None:
-        """The full head SHA of `branch` on the forge, or None when unread."""
+    ) -> tuple[bool, str | None]:
+        """(readable, head SHA) of `branch`: readable is False when the forge did not
+        answer; the SHA is None for a branch the forge says does not exist."""
         got = await self._send(
             conn, repo, "GET", f"/branches/{quote(branch, safe='/')}"
         )
-        if got is None or got[0] != 200 or not isinstance(got[1], dict):
-            return None
+        if got is None:
+            return False, None
+        if got[0] == 404:
+            return True, None
+        if got[0] != 200 or not isinstance(got[1], dict):
+            return False, None
         commit = got[1].get("commit")
         sha = (
             commit.get("sha") or commit.get("id") if isinstance(commit, dict) else None
         )
-        return (
-            sha.lower() if isinstance(sha, str) and _FULL_SHA.fullmatch(sha) else None
-        )
+        if isinstance(sha, str) and _FULL_SHA.fullmatch(sha):
+            return True, sha.lower()
+        return False, None
+
+    async def branch_head(
+        self, conn: aiosqlite.Connection, repo: tuple[str, str, str], branch: str
+    ) -> str | None:
+        """The full head SHA of `branch` on the forge, or None when unread."""
+        return (await self.branch_read(conn, repo, branch))[1]
 
     async def default_branch(
         self, conn: aiosqlite.Connection, repo: tuple[str, str, str]
