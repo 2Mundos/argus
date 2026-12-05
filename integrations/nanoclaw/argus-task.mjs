@@ -2097,6 +2097,9 @@ Global options: --repository URL (default ARGUS_REPOSITORY_URL, else the task's 
 Delivery path, no raw git push: commit, then \`argus-task deliver\`, then, when the task carries a merge grant (pr_merged
 with merge=yes), \`argus-task merge --pr N\` (exit 10: run it again); otherwise \`argus-task wait merge --pr N\`, which only observes
 and never merges.
+Nothing to change: when the task allows a no-op (allow_noop) and the correct result is no change, open no empty PR and push
+no branch; send COMPLETE with data {"outcome":"noop","reason":"...","evidence":["<command and what it showed>"]}. Both
+reason and evidence are required, and it is refused when a PR, pushed branch or WIP exists.
 \`wait\` returns after at most the cap with exit 10: that is not a failure, run the same command again.
 There is no completion subcommand: finish by sending COMPLETE: with the send_message tool to
 the argus destination (plain text, then the JSON object). On a task run the runner delivers only

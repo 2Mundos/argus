@@ -25,6 +25,7 @@ TEMPLATE_FIELDS = INTAKE_FIELDS | frozenset(
         "review",
         "difficulty",
         "deliverable",
+        "allow_noop",
         "max_attempts",
         "timeout_s",
         "harness_model",

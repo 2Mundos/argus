@@ -535,6 +535,9 @@ class TaskCreate(BaseModel):
     # What the task must leave behind (task deliverable spec); checked at creation,
     # completion and, for a PR that must be green or merged, at accept.
     deliverable: Deliverable | None = None
+    # Opt-in: a PR-deliverable task may complete with no PR when the result carries
+    # an evidenced no-op marker (task deliverable spec 3.4.1). Not defaulted.
+    allow_noop: bool = False
     parent_id: str | None = None
     depends_on: list[str] = Field(default=[], max_length=MAX_DEPENDENCIES)
     # Required; a subtask may omit it to inherit its parent's project.
@@ -682,6 +685,9 @@ class Task(BaseModel):
     difficulty: Difficulty = Difficulty.STANDARD
     difficulty_source: DifficultySource = DifficultySource.INFERRED
     deliverable: Deliverable = Deliverable.RESPONSE
+    allow_noop: bool = False
+    # `noop` when the task completed a PR deliverable with an evidenced no-op.
+    delivery_outcome: Literal["noop"] | None = None
     account_providers: list[str] | None = None
     harness_model: HarnessModel | None = None
     executor_model: ExecutorModel | None = None

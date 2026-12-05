@@ -569,6 +569,16 @@ async def _integration_rows(db: Database, task_id: str) -> list[str]:
         return [r[0] for r in await cur.fetchall()]
 
 
+async def test_routine_run_carries_the_templates_allow_noop(db: Database) -> None:
+    await _project(db)
+    on = await _routine(db, template={"allow_noop": True})
+    off = await _routine(db, slug="plain", template={})
+    for routine, want in ((on, True), (off, False)):
+        result = await _run_now(db, routine.id)
+        assert result.task_id is not None
+        assert (await _task(db, result.task_id)).allow_noop is want
+
+
 async def test_routine_run_carries_the_templates_integrations(db: Database) -> None:
     await _project(db)
     await _integration(db, "k-two")

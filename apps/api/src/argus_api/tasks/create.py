@@ -217,9 +217,9 @@ async def _create_task(
         " prompt_trust, lease_ttl_s, max_attempts, project, timeout_s, created_by,"
         " created_at, updated_at, difficulty, difficulty_source, account_providers,"
         " harness_model, executor_model, harness_account, origin_conversation_id,"
-        " deliverable, budget_usd)"
+        " deliverable, budget_usd, allow_noop)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
-        " ?, ?, ?, ?, ?, ?)",
+        " ?, ?, ?, ?, ?, ?, ?)",
         (
             task_id,
             body.parent_id,
@@ -250,6 +250,7 @@ async def _create_task(
             origin_conversation_id,
             body.deliverable,
             body.budget_usd,
+            int(body.allow_noop),
         ),
     )
     await tx.conn.executemany(

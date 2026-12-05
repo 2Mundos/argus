@@ -115,6 +115,7 @@ async def _to_task(conn: aiosqlite.Connection, row: aiosqlite.Row) -> Task:
         if data[f] is not None:
             data[f] = json.loads(data[f])
     data["requires_approval"] = bool(data["requires_approval"])
+    data["allow_noop"] = bool(data["allow_noop"])
     data["delivery_process"] = _process(data.get("delivery_process"))
     data["continuation"] = effective(cont.load(row), data["acceptance"])
     data["version"] = row["updated_at"]

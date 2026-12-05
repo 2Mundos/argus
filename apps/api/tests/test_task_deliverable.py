@@ -1875,3 +1875,157 @@ def test_a_response_without_a_patch_keeps_its_projection(
         k: f"deliverable_response_needs_no_{k}"
         for k in ("branch", "pr_open", "ci", "merge")
     }
+
+
+# -- evidenced no-op completion (task deliverable spec 3.4.1) --------------------------
+
+NOOP = {
+    "outcome": "noop",
+    "reason": "the open audit issues are stale; the gates pass on master",
+    "evidence": ["make lint: exit 0", "uv run pip-audit: no known vulnerabilities"],
+}
+
+
+def noop_forge(client: TestClient, task_id: str, branch_sha: str | None = None) -> None:
+    """Serve a repository whose task branch is absent (404) or at `branch_sha`."""
+    task_branch = pr_binding.task_branch(task_id)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith(f"/branches/{task_branch}"):
+            if branch_sha is None:
+                return httpx.Response(404, json={})
+            return httpx.Response(200, json={"commit": {"id": branch_sha}})
+        if path.endswith("/branches/main"):
+            return httpx.Response(200, json={"commit": {"id": BASE}})
+        if path.endswith("/pulls"):
+            return httpx.Response(200, json=[])
+        if path.endswith(f"/{REPO}"):
+            return httpx.Response(200, json={"default_branch": "main"})
+        return httpx.Response(404, json={})
+
+    client.app.state.pr_checker._cache.clear()  # ty: ignore[unresolved-attribute]
+    forge(client, handler)
+
+
+def noop_task(client: TestClient, level: str = "pr_merged", **extra):
+    w = worker(client)
+    task_id = create(client, level, allow_noop=True, review="none", **extra).json()[
+        "id"
+    ]
+    return w, task_id, claim(client, w)
+
+
+@pytest.mark.parametrize("level", ["pr_open", "pr_green", "pr_merged"])
+def test_an_opted_in_task_completes_as_an_evidenced_noop(
+    client: TestClient, level: str
+) -> None:
+    w, task_id, claimed = noop_task(client, level)
+    noop_forge(client, task_id)
+    res = complete(client, w, claimed, data=NOOP)
+    assert res.status_code == 200, res.text
+    assert res.json()["state"] == "succeeded"
+    assert res.json()["delivery_outcome"] == "noop"
+    assert client.get(f"/api/tasks/{task_id}").json()["delivery_outcome"] == "noop"
+    [event] = events(client, task_id, "task.noop_completed")
+    assert event["data"]["reason"] == NOOP["reason"]
+    assert event["data"]["evidence"] == NOOP["evidence"]
+    # No PR, so no delivery work: nothing can merge.
+    assert not events(client, task_id, "task.delivery_dispatched")
+
+
+def test_a_task_that_did_not_opt_in_is_refused_a_noop(client: TestClient) -> None:
+    w = worker(client)
+    task_id = create(client, "pr_merged").json()["id"]
+    claimed = claim(client, w)
+    noop_forge(client, task_id)
+    res = complete(client, w, claimed, data=NOOP)
+    assert (res.status_code, code(res)) == (422, "deliverable_missing")
+    assert "does not allow a no-op" in res.json()["detail"]["details"][0]
+    assert state(client, task_id) == "claimed"
+    assert client.get(f"/api/tasks/{task_id}").json()["allow_noop"] is False
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"outcome": "noop", "evidence": ["ran the gates"]},
+        {"outcome": "noop", "reason": "  ", "evidence": ["ran the gates"]},
+        {"outcome": "noop", "reason": "stale"},
+        {"outcome": "noop", "reason": "stale", "evidence": []},
+        {"outcome": "noop", "reason": "stale", "evidence": [""]},
+        {"outcome": "noop", "reason": "stale", "evidence": "ran the gates"},
+    ],
+)
+def test_a_noop_needs_a_reason_and_evidence(client: TestClient, data: dict) -> None:
+    w, task_id, claimed = noop_task(client)
+    noop_forge(client, task_id)
+    res = complete(client, w, claimed, data=data, summary="nothing to change")
+    assert (res.status_code, code(res)) == (422, "deliverable_missing")
+    assert "a no-op needs result.data." in res.json()["detail"]["details"][0]
+    assert state(client, task_id) == "claimed"
+
+
+def test_a_plain_summary_is_not_a_noop(client: TestClient) -> None:
+    w, task_id, claimed = noop_task(client)
+    noop_forge(client, task_id)
+    res = complete(client, w, claimed, summary="nothing to change")
+    assert (res.status_code, code(res)) == (422, "deliverable_missing")
+
+
+def test_a_noop_is_refused_with_a_bound_pr(client: TestClient) -> None:
+    w, task_id, claimed = noop_task(client)
+    pr_opened(client, w, claimed)
+    noop_forge(client, task_id)
+    res = complete(client, w, claimed, data=NOOP)
+    assert (res.status_code, code(res)) == (422, "noop_refused")
+    assert state(client, task_id) == "claimed"
+
+
+def test_a_noop_is_refused_with_a_pushed_task_branch(client: TestClient) -> None:
+    w, task_id, claimed = noop_task(client)
+    noop_forge(client, task_id, branch_sha=HEAD)  # ahead of the base head
+    res = complete(client, w, claimed, data=NOOP)
+    assert (res.status_code, code(res)) == (422, "noop_refused")
+    assert "differs from its base" in res.json()["detail"]["details"][0]
+    # A branch the worker recorded is refused without reading the forge.
+    noop_forge(client, task_id)
+    branch(client, w, claimed)
+    res = complete(client, w, claimed, data=NOOP)
+    assert (res.status_code, code(res)) == (422, "noop_refused")
+    assert state(client, task_id) == "claimed"
+
+
+def test_a_noop_is_refused_with_recorded_wip(client: TestClient) -> None:
+    w, task_id, claimed = noop_task(client)
+    noop_forge(client, task_id)
+    res = client.post(
+        f"/api/tasks/{task_id}/observations",
+        json={
+            "attempt": claimed["attempt"],
+            "wip": {"summary": "half a fix", "ref": "ab33ee0"},
+        },
+        headers=w,
+    )
+    assert res.status_code == 200, res.text
+    refused = complete(client, w, claimed, data=NOOP)
+    assert (refused.status_code, code(refused)) == (422, "noop_refused")
+
+
+def test_a_noop_fails_closed_when_the_forge_is_unreadable(client: TestClient) -> None:
+    w, task_id, claimed = noop_task(client)
+    forge(client, lambda request: httpx.Response(500, json={}))
+    res = complete(client, w, claimed, data=NOOP)
+    assert (res.status_code, code(res)) == (422, "noop_refused")
+    assert "could not confirm" in res.json()["detail"]["details"][0]
+    assert state(client, task_id) == "claimed"
+
+
+def test_the_noop_marker_means_nothing_to_other_levels(client: TestClient) -> None:
+    w = worker(client)
+    task_id = create(client, "response", allow_noop=True).json()["id"]
+    claimed = claim(client, w)
+    res = complete(client, w, claimed, data=NOOP)
+    assert res.status_code == 200, res.text
+    assert res.json()["delivery_outcome"] is None
+    assert not events(client, task_id, "task.noop_completed")

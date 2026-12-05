@@ -56,6 +56,7 @@ async def complete(
     pr_search: deliverable.PrSearch | None = None,
     pr_gate: deliverable.ForgeGate | None = None,
     forge: deliverable.ForgeRead | None = None,
+    noop_forge: deliverable.NoopForge | None = None,
 ) -> Task:
     """Complete with the result envelope; `data` must match the kind's result
     schema and every listed artifact must belong to this task (3.11).
@@ -109,7 +110,9 @@ async def complete(
         acceptance,
         pre_merge_review=pre_merge_review,
         held_pr=pre_merge_review and await indep.holds_pr(tx.conn, row),
+        noop_forge=noop_forge,
     )
+    noop = deliverable.claims_noop(row, result)
     # A `response` that uploaded a patch is held for the owner until a PR carries it.
     unpublished = (
         await deliverable.publishable_artifact(tx.conn, task_id, attempt)
@@ -208,7 +211,8 @@ async def complete(
         row,
         Action.COMPLETE,
         actor,
-        set_={"result": result.model_dump_json(exclude_none=True)},
+        set_={"result": result.model_dump_json(exclude_none=True)}
+        | ({"delivery_outcome": deliverable.NOOP_OUTCOME} if noop else {}),
         data=(
             ({"acceptance_open": open_items} if open_items else {})
             | ({"deliverable_pending": row["deliverable"]} if awaits_forge else {})
@@ -229,6 +233,19 @@ async def complete(
         if (open_items or awaits_forge) and Review(row["review"]) is Review.NONE
         else None,
     )
+    if noop:
+        await record(
+            tx,
+            actor,
+            "task",
+            task_id,
+            "task.noop_completed",
+            {
+                "deliverable": row["deliverable"],
+                "reason": (result.data or {})["reason"],
+                "evidence": (result.data or {})["evidence"],
+            },
+        )
     await _handoff_after_complete(tx, task_id)
     return await get_task(tx.conn, task_id)
 

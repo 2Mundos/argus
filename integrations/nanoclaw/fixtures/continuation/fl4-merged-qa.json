@@ -1,6 +1,7 @@
 {
   "acceptance": ["browser QA desktop/mobile pt-BR/en-US/es-ES done"],
   "account_providers": null,
+  "allow_noop": false,
   "archived_at": null,
   "assignee_agent_id": "agent-a",
   "attempt": 3,
@@ -84,6 +85,7 @@
   "created_at": "<volatile>",
   "created_by": "admin:test",
   "deliverable": "response",
+  "delivery_outcome": null,
   "delivery_process": null,
   "depends_on": [],
   "difficulty": "standard",

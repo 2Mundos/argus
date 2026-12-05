@@ -42,6 +42,8 @@ REPOSITORY_WRITE = "repository:write"
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$", re.IGNORECASE)
 # Also what an explicit binding (pr_binding.bind) records, so each sees the other's.
 BOUND_EVENT = "task.pr_reconciled"
+NOOP_OUTCOME = "noop"
+NOOP_MAX_EVIDENCE = 20
 PR_DELIVERABLES = frozenset(
     {Deliverable.PR_OPEN, Deliverable.PR_GREEN, Deliverable.PR_MERGED}
 )
@@ -57,6 +59,19 @@ class ForgeRead:
     # The PR's changed paths at the delivery's head, read only while `review.policy`
     # is on (review policy spec 3.2); None when not read.
     files: ChangedFiles | None = None
+
+
+@dataclass(frozen=True)
+class NoopForge:
+    """What the forge showed of the task's branch before a no-op completion (3.4.1).
+    `readable` is False when the repository or either branch could not be read, so
+    nothing proves the branch is not ahead; `branch_head` is None when the branch is
+    absent and `base_head` is the base branch's head."""
+
+    branch: str
+    readable: bool
+    branch_head: str | None = None
+    base_head: str | None = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +175,7 @@ async def check_complete(
     acceptance: bool = True,
     pre_merge_review: bool = False,
     held_pr: bool = False,
+    noop_forge: NoopForge | None = None,
 ) -> bool:
     """Refuse a completion without the evidence Argus holds (3.4). True when the
     deliverable also depends on the forge, so the task must wait for review. With
@@ -169,6 +185,10 @@ async def check_complete(
     `pr_merged` completion does not demand a merge before review: an open PR with
     green checks passes into `in_review` so independent review runs first."""
     level = Deliverable(row["deliverable"])
+    if claims_noop(row, result):
+        # An evidenced no-op ends the task with no PR (3.4.1); never waits for the forge.
+        _check_noop(result, have, search, noop_forge)
+        return False
     if held_pr and level in PR_DELIVERABLES and not has_pr(have):
         # `review.before_pr` (settings 3.14): the branch is pushed and the PR waits for
         # independent review of the head the worker reports; Argus opens it.
@@ -183,6 +203,12 @@ async def check_complete(
             ],
         )
     advice = await _missing(conn, row, agent_id, result, have, level, search)
+    if advice and level in PR_DELIVERABLES and noop_claimed(result):
+        advice += (
+            f". {_noop_problem(result)}"
+            if row["allow_noop"]
+            else ". this task does not allow a no-op completion (allow_noop is off)"
+        )
     if advice is None and level in FORGE_DELIVERABLES and (gate or not acceptance):
         advice = _forge_advice(level, gate, pre_merge_review=pre_merge_review)
         if advice is None:
@@ -194,6 +220,74 @@ async def check_complete(
             details=[advice],
         )
     return level in FORGE_DELIVERABLES
+
+
+def noop_claimed(result: TaskResult) -> bool:
+    """The completion names itself a no-op in `result.data.outcome`."""
+    return (result.data or {}).get("outcome") == NOOP_OUTCOME
+
+
+def _noop_problem(result: TaskResult) -> str | None:
+    """Why the no-op marker is not valid, or None: a non-empty `reason` string and a
+    list of at least one non-empty string in `evidence`."""
+    data = result.data or {}
+    reason = data.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return "a no-op needs result.data.reason: a non-empty string"
+    evidence = data.get("evidence")
+    if (
+        not isinstance(evidence, list)
+        or not 1 <= len(evidence) <= NOOP_MAX_EVIDENCE
+        or not all(isinstance(e, str) and e.strip() for e in evidence)
+    ):
+        return (
+            "a no-op needs result.data.evidence: a list of 1 to"
+            f" {NOOP_MAX_EVIDENCE} non-empty strings (the command and what it showed)"
+        )
+    return None
+
+
+def claims_noop(row: aiosqlite.Row, result: TaskResult) -> bool:
+    """A PR-deliverable task that opted in completes with a valid no-op marker."""
+    return bool(
+        row["allow_noop"]
+        and Deliverable(row["deliverable"]) in PR_DELIVERABLES
+        and noop_claimed(result)
+        and _noop_problem(result) is None
+    )
+
+
+def _noop_refusal(why: str) -> ValidationFailedError:
+    return ValidationFailedError(
+        f"no-op completion refused: {why}", code="noop_refused", details=[why]
+    )
+
+
+def _check_noop(
+    result: TaskResult,
+    have: Continuation,
+    search: PrSearch | None,
+    forge: NoopForge | None,
+) -> None:
+    """A no-op must not hide real work: refuse it when the task holds a PR, a pushed
+    branch, recorded WIP, or the forge cannot show the task branch is not ahead."""
+    if has_pr(have) or (search is not None and search.match is not None):
+        raise _noop_refusal(
+            "the task has a pull request; report it and complete as a normal delivery"
+        )
+    if _has_artifact(have, ArtifactKind.BRANCH):
+        raise _noop_refusal("the task pushed a branch; open a pull request for it")
+    if have.wip is not None:
+        raise _noop_refusal("the task recorded work in progress; deliver it instead")
+    if forge is None or not forge.readable:
+        raise _noop_refusal(
+            "the forge could not confirm the task branch is absent; complete again"
+        )
+    if forge.branch_head is not None and forge.branch_head != forge.base_head:
+        raise _noop_refusal(
+            f"branch {forge.branch} exists and differs from its base; open a pull"
+            " request for it"
+        )
 
 
 def _forge_advice(
