@@ -380,7 +380,34 @@ async function checkMerge(api, o) {
   };
 }
 
-async function checkReview(api, o, since) {
+/**
+ * An agentic review already posted for the PR's current head ends a `wait review` at once: it
+ * predates the wait's cursor in the normal case (wait ci returned after the bot commented).
+ * A review for another head, or one without a parsable finding count, does not count.
+ */
+async function existingHeadReview(api, o) {
+  const review = await api.reviewFindings(o.number);
+  if (!review?.matches_head || typeof review.finding_count !== "number") return null;
+  const count = review.finding_count;
+  return {
+    done: true,
+    status: "agentic review already posted for the current head",
+    kind: "agentic_review",
+    comment_id: review.comment_id ?? null,
+    head_sha: review.head_sha,
+    finding_count: count,
+    next:
+      count > 0
+        ? `fix the ${count} finding(s) in the review, push, then run wait ci again`
+        : "the review has no findings: continue (argus-task pr-ready, then merge)",
+  };
+}
+
+async function checkReview(api, o, since, { headReview = false } = {}) {
+  if (headReview) {
+    const existing = await existingHeadReview(api, o);
+    if (existing) return existing;
+  }
   const sinceMs = Date.parse(since);
   const comments = (await api.listComments(o.number, { since, all: true, limit: 50 })).items;
   const reviews = (await api.listReviews(o.number, { all: true, limit: 50 })).items;
@@ -515,7 +542,7 @@ async function wait(api, o, ctx) {
             ? await checkCi(api, o, watch)
             : on === "merge"
               ? await checkMerge(api, o)
-              : await checkReview(api, o, cursor);
+              : await checkReview(api, o, cursor, { headReview: o.since === undefined });
         // A check that finished after the budget is late: report pending, never success.
         if (check.done && ctx.now() >= deadline)
           check = { done: false, status: "wait budget spent" };
@@ -2048,7 +2075,7 @@ const COMMANDS = {
   },
   wait: {
     summary:
-      "wait ci|review|merge --pr N: block until CI on the head SHA finishes or its first check fails (--all: wait for every check), a new review/comment lands, or the PR is merged or closed; exits 10 at the cap, 11 on a steer. First checks are 3 s apart, settling on --interval (default 30 s)",
+      "wait ci|review|merge --pr N: block until CI on the head SHA finishes or its first check fails (--all: wait for every check), a new review/comment lands (a review already posted for the current head ends a review wait at once), or the PR is merged or closed; exits 10 at the cap, 11 on a steer. First checks are 3 s apart, settling on --interval (default 30 s)",
     options: { sha: "string", since: "string", interval: "int", max: "int", all: "bool" },
     positional: "on",
     run: wait,
