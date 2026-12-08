@@ -691,6 +691,12 @@ both.
   admin-only). Admins see managers, anyone and admin-only. A test calls every
   listed tool for each scope and fails if REST refuses one on scope. Calling an
   unlisted tool still follows REST's rules. Hiding a tool is not access control.
+- **Compact schemas and token budget.** At tool registration, MCP strips
+  Pydantic's auto-generated JSON Schema `title` annotations and redundant
+  `default: null` entries while preserving all property and `$defs` names (REST
+  OpenAPI is unchanged). A unit test in `apps/api/tests/test_mcp.py` enforces
+  per-role first-turn token ceilings via `scripts/tool_tokens.py` (34,500
+  orchestrator, 11,000 worker).
 - The server `instructions` name the inbox journey and the fleet journey. They
   also give the fallback when a tool is missing: say which tool is missing and
   stop; do not script REST around it. The same text goes to

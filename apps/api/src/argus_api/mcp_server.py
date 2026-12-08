@@ -122,10 +122,31 @@ ANYONE = frozenset(Scope)
 audiences: dict[str, frozenset[Scope]] = {}
 
 
+def _compact_schema(obj: Any, *, preserve_keys: bool = False) -> Any:
+    """Drop Pydantic JSON Schema metadata (`title`, redundant `default: null`)
+    without touching user-defined property or definition names."""
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if not preserve_keys and (k == "title" or (k == "default" and v is None)):
+                continue
+            out[k] = _compact_schema(
+                v, preserve_keys=(not preserve_keys and k in ("properties", "$defs"))
+            )
+        return out
+    if isinstance(obj, list):
+        return [_compact_schema(v) for v in obj]
+    return obj
+
+
 def tool[F: FunctionType](audience: frozenset[Scope]) -> Callable[[F], F]:
     def register(fn: F) -> F:
         audiences[fn.__name__] = audience
-        return server.tool()(fn)
+        registered = server.tool()(fn)
+        t = server._tool_manager.get_tool(fn.__name__)
+        if t is not None:
+            t.parameters = _compact_schema(t.parameters)
+        return registered
 
     return register
 
@@ -700,19 +721,14 @@ async def report_task_models(
     selections: list[dict] | None = None,
     execution_generation: int | None = None,
 ) -> dict:
-    """Report which models ran for your task attempt, in two separate layers:
-    `harness` (your agent runtime) and `delegate` (a CLI implementer). Each execution
-    has a unique `key`, `layer`, `state` (selected|running|succeeded|failed|cancelled)
-    and optional runtime/engine/executor/provider/requested_model/configured_model/
-    observed_model + `evidence` (reported_by_runtime|cli_output|provider_response;
-    never claim an observed model from config), policy_revision, account_id,
-    delegation_id, run_key, resumed_from, error_code, started_at (omit if the model
-    never started), ended_at. Each selection has `key`, `layer`, `kind` (initial|
-    account_switch|model_switch|provider_switch|executor_switch|retry_no_fallback),
-    `reason_code` (priority|availability|compatibility|context|quota|error|policy),
-    a short `explanation`, from_*/to_* model/provider/executor/account_id,
-    alternatives, execution_key, outcome. Re-sending a key completes it; it never
-    overwrites. Never include credentials or prompts."""
+    """Report which models ran for your attempt across `harness` (agent runtime) and
+    `delegate` (CLI implementer) layers. Each execution needs a unique `key`, `layer`,
+    `state` (selected|running|succeeded|failed|cancelled), optional model/account/timing
+    fields (omit `started_at` if never started) and `evidence`
+    (reported_by_runtime|cli_output|provider_response; never claim `observed_model`
+    from config). Each selection records `key`, `layer`, `kind`, `reason_code`,
+    `explanation` and from/to fields. Re-sending a key completes it without
+    overwriting. Never include credentials or prompts."""
     return await _call(
         ctx,
         "POST",
@@ -802,15 +818,11 @@ async def ask_question(
     category: Literal["decision", "assistance"] = "decision",
     resource: str | None = None,
 ) -> dict:
-    """Ask for a real choice of scope, cost or permission that you cannot make yourself.
-    Your attempt stays claimed and the session stays open until someone answers; the
-    answer is injected as a steer, recorded as an effective decision and in the
-    spec's "Clarifications" history. Never ask whether to run a gate, accept a
-    partial result or verify merged work: resolve facts within your authorization.
-    A missing tool, credential or service is `category="assistance"` with the
-    `resource` name: it goes to the orchestrator (never a human) and is not a
-    decision about the goal. 409 already_answered: the question has an effective
-    answer (in the message). 409 already_paused: the claim is already paused."""
+    """Ask for a scope, cost or permission decision you cannot make yourself. Your
+    claim stays paused until answered; the answer arrives as a steer and is recorded
+    in clarifications. Never ask whether to run a gate, accept a partial result or
+    verify merged work. For a missing tool, credential or service, set
+    `category="assistance"` and name `resource` (routed to the orchestrator)."""
     return await _call(
         ctx,
         "POST",
@@ -949,17 +961,12 @@ async def reconcile_task_pr(
     follow_up_of: str | None = None,
     expected_head_sha: str | None = None,
 ) -> dict:
-    """Bind a PR the worker opened but never reported (e.g. a task failed
-    deliverable_missing while its PR existed). repository is the project's
-    https://host/owner/repo; head_sha the exact 40-char lowercase head you expect.
-    Argus reads the forge and refuses another repository (pr_wrong_repository), a
-    moved head (pr_stale_head) or an unreadable PR (pr_unverified). Evidence only:
-    the task's state is unchanged and no gate is waived. A failed task whose PR merged
-    goes on with reconcile_task_delivery; otherwise retry_task. Replays are no-ops;
-    another head for a bound PR is pr_already_bound unless expected_head_sha names the
-    bound head (compare-and-set advance; else pr_stale_binding). follow_up_of (an
-    earlier task of the project that delivered this PR) declares this task a follow-up
-    that updates that PR, so a PR older than the task is its deliverable."""
+    """Bind a PR a worker opened without reporting. `repository` is the project's
+    `https://host/owner/repo`; `head_sha` is the exact 40-char lowercase head SHA.
+    Verified against the forge; records evidence only without changing task state
+    (follow with `reconcile_task_delivery` if merged, else `retry_task`). Pass
+    `expected_head_sha` to advance an already-bound PR; pass `follow_up_of` (an
+    earlier task id) when this task updates an earlier task's PR. Replays are no-ops."""
     return await _call(
         ctx,
         "POST",
@@ -986,14 +993,10 @@ async def reconcile_task_delivery(
     failure_event_id: int,
     reason: str,
 ) -> dict:
-    """Take a task that failed deliverable_missing to in_review once its PR merged.
-    Bind the PR with reconcile_task_pr first. attempt is the task's attempt and
-    failure_event_id the id of the event that failed it (both from get_task and its
-    events). Argus checks the failure (stale_failure,
-    failure_not_deliverable_missing, task_not_failed), the binding (pr_not_bound,
-    pr_ambiguous) and the forge (pr_not_merged, pr_stale_head, pr_branch_mismatch,
-    pr_unverified). The review decision still decides: this never accepts, retries or
-    changes the checklist. Replays are no-ops."""
+    """Move a task that failed `deliverable_missing` to `in_review` once its PR merged.
+    Bind the PR with `reconcile_task_pr` first, and pass the failed `attempt` and
+    `failure_event_id`. Verified against the forge; opens/keeps the review decision
+    without accepting or changing the checklist. Replays are no-ops."""
     return await _call(
         ctx,
         "POST",
@@ -1033,46 +1036,18 @@ async def create_task(
     budget_usd: float | None = None,
     idempotency_key: str | None = None,
 ) -> dict:
-    """Create a task. Workers may only create subtasks of a task they hold (set
-    parent_id; the project is inherited). Orchestrators create any task and must name
-    a real project (not `global`, which holds only knowledge and settings).
-    When the project has a repository configured on the pool, the worker gets a
-    checkout before the model runs without you setting any capability (project code
-    availability spec). Set `repository:write` only when the task may push, publish
-    commits, or open or update PRs. Omitted deliverable, priority, difficulty,
-    required_capabilities and budget_usd take the project's task defaults
-    (get_settings {project}, task_default_*), then the global ones.
-    `deliverable` is what the task must leave behind: response (built-in: a
-    summary), knowledge (a page written), artifact (a file listed in the result),
-    subtasks (at least one child), branch (pushed), pr_open, pr_green (open with
-    passing checks) or pr_merged. The branch and pr_* values need
-    `required_capabilities` with repository:write and a project that has a repository
-    at create time (422 deliverable_capability or deliverable_repository); completing
-    without the evidence is refused (422 deliverable_missing), and a pr_green or
-    pr_merged task is accepted only once the forge shows it (409 deliverable_unmet or
-    deliverable_unverified). `knowledge` pins pages the claiming agent should read. `difficulty`:
-    "trivial" (a copy change, a typo) or "simple" take the cheap Cursor executor
-    (composer-2.5), trivial first on the node's local model with the cloud as the
-    fallback; "standard" (the default) the Claude or Codex executor; "hard"
-    (architecture, data migration, security, several services) the strong model (Opus).
-    Omitted with no default, Argus infers one conservatively from the title and spec.
-    `difficulty_source` is "declared" by default; send "inferred" when the level is
-    your suggestion (editable later). A failed attempt for context overflow or a
-    failed verification raises it one level. `complexity` is the deprecated name
-    (trivial | standard | hard) and is used only when `difficulty` is absent.
-    `account_providers` (e.g. ["local"]) restricts the task to those engine account
-    providers; leave it out for no restriction. `harness_model` ({engine: claude |
-    codex, model}) and `executor_model` ({executor: claude | codex | agent, model})
-    pin the engine/executor and its model for every attempt, with no fallback chain;
-    the task then only runs on that provider's accounts. Leave them out to follow
-    the model policy. `harness_account` (an account id or name, e.g. "strata-local"
-    or a custom OpenRouter account) pins the engine lease to that one account: the
-    task waits as awaiting_quota while it cannot serve and never runs on another.
-    Local and custom accounts bring their own model, so pair them with no
-    harness_model; a local (Strata) harness delegates only to the Cursor agent.
-    `budget_usd` (at most 10000) caps the estimated spend. Pass `idempotency_key` when you may retry: the
-    same key and arguments return the task the first call created instead of a
-    duplicate."""
+    """Create a task. Workers may only create subtasks of a task they hold (pass
+    `parent_id`; project is inherited). Orchestrators must name a real project (not
+    `global`). Workers get a read-only repo checkout automatically when configured;
+    add `repository:write` to `required_capabilities` only when the task may push or
+    open/update PRs (required for `branch` and `pr_*` deliverables). Omitted
+    deliverable, priority, difficulty, required_capabilities and budget_usd inherit
+    project then global defaults. Leave `difficulty` omitted to infer conservatively
+    (`complexity` is a deprecated alias); set `difficulty_source="inferred"` for a
+    suggestion. Leave `account_providers`, `harness_model`, `executor_model` and
+    `harness_account` omitted to follow the model policy (pinning disables fallback;
+    local/custom `harness_account` pins take no `harness_model`). Pass
+    `idempotency_key` so retries return the original task."""
     body: dict[str, Any] = {
         "title": title,
         "project": project,
@@ -1143,15 +1118,12 @@ async def attach_artifact(
     share_with_workers: bool = False,
     expected_sha256: str | None = None,
 ) -> dict:
-    """Attach evidence to any task without a lease: pass text as `content` or binary
-    (screenshot, ZIP) as `content_base64`. Returns the artifact (id, name, media_type,
-    size, sha256, source "attachment"), never its bytes. Immutable; names: letters,
-    digits, . _ - Only orchestrators and admins can read attachments, unless
-    `share_with_workers` is true: then any worker leased on the task can list,
-    verify and read it as a task input. `expected_sha256` (64 lowercase hex): a
-    different hash of the decoded bytes is 422 integrity_mismatch and attaches
-    nothing. For small text only: upload anything you would have to transcribe
-    with scripts/attach_artifact.py instead."""
+    """Attach evidence to any task without a lease: pass exactly one of `content`
+    (small text) or `content_base64` (binary). Returns metadata (`id`, `sha256`,
+    `size`, `source="attachment"`). Manager-only unless `share_with_workers=true`
+    (then leased workers can read it as a task input). Optional `expected_sha256`
+    verifies decoded bytes before storing. For large files, use
+    `scripts/attach_artifact.py` instead."""
     if (content is None) == (content_base64 is None):
         raise ToolError("pass exactly one of content or content_base64")
     data = _attachment_bytes(content, content_base64)
@@ -1465,24 +1437,15 @@ async def get_inbox(
     limit: int = 25,
     cursor: str | None = None,
 ) -> dict:
-    """What waits on you, oldest first (order=impact: most blocked tasks first). view=summary
-    (default) adds each row's `question` cut to 300 chars; blocked, in-review and awaiting-approval
-    tasks with their open decision (id, kind, audience) and current artifact ids,
-    pending tasks stuck on a failed or cancelled dependency (`failed_dependencies`:
-    retry it or set_task_dependencies), plus open pool and knowledge decisions. Each row
-    has `blocks` (the tasks it holds up) and `impact`; `groups` count open decisions,
-    oldest age and stalled tasks per project/task. blocking_only=true keeps rows that
-    block a task. `stuck` {kind, reason, since, age_s, threshold_s} marks a task that kept the
-    same block reason or progress for inbox.stuck_after_s (default 6h). Totals by state and
-    decision kind cover every match. view=detail
-    adds each task and decision in full. view=actionable adds `actionable` per row
-    (at most 25 rows, 64 KB): the question and spec excerpt (cut text names its
-    full read), authority (`caller_may_attempt` is not a grant; the real call is
-    re-checked), each option's effect, direct/transitive impact, checklist, WIP,
-    transfer and delivery evidence with `source` (worker_claim is unverified) and
-    `status`, and a `next` hint Argus never executes. forge=true adds up to 5 live
-    PR reads, after `snapshot_at` and outside it (`external`); a stored state they
-    contradict is `conflict`."""
+    """Items waiting on you, oldest first (`order="impact"` puts rows blocking the
+    most tasks first; `blocking_only=true` keeps rows with `impact >= 1`). Includes
+    blocked, in-review, awaiting-approval, quiet, and dependency-stuck tasks plus
+    open pool/knowledge decisions, with `blocks`, `impact`, `groups`, `stuck`, and
+    totals. `view="summary"` (default) truncates questions to 300 chars; `"detail"`
+    embeds full task/decision objects; `"actionable"` adds bounded question/spec
+    excerpts, advisory `authority`, option `effects`, checklist/WIP/delivery evidence
+    (`worker_claim` is unverified) and an unexecuted `next` hint (`forge=true` adds
+    up to 5 live PR reads)."""
     return await _call(
         ctx,
         "GET",
@@ -1513,15 +1476,12 @@ async def list_tasks(
     cursor: str | None = None,
     q: str | None = None,
 ) -> dict:
-    """List tasks, newest first, in pages (limit ≤ 100). Summary rows carry state
-    and ids (decisions, artifacts, dependencies), not the spec or result.
-    `assignee` (an agent id) narrows to the tasks that agent holds now.
-    Optional `q` is literal case-insensitive substring search over title and spec
-    (at most 8 whitespace-separated terms ≤ 64 chars); matching rows carry
-    `matches` snippets. Text match is not duplicate detection. view=compact is the
-    cheapest scan: rows carry only id, title, state, attempt, max_attempts,
-    block_reason, progress_message, created_at, updated_at (no ids, models or
-    `matches`); use it for large pages, then get_tasks for the ones you need."""
+    """List tasks, newest first, paged (`limit <= 100`). `view="summary"` (default)
+    returns state and related ids without spec/result; `view="compact"` is cheapest
+    for large scans (id, title, state, attempt, progress, timestamps only);
+    `view="detail"` includes truncated spec/result. `assignee` filters to tasks held
+    by an agent id; `q` runs case-insensitive literal substring search over title
+    and spec (up to 8 terms) and returns `matches` snippets."""
     return await _call(
         ctx,
         "GET",
@@ -1543,23 +1503,13 @@ async def list_tasks(
 async def edit_task(
     ctx: Context, task_id: str, expected_version: str, changes: TaskChanges
 ) -> dict:
-    """Edit a task's definition: title, spec, acceptance, priority,
-    required_capabilities, knowledge (pinned page ids), depends_on,
-    account_providers, difficulty (trivial | simple | standard | hard; not clearable),
-    deliverable (not clearable; the creation rules re-run), harness_model ({engine,
-    model}), executor_model ({executor, model}) and
-    harness_account (an account id or name) and budget_usd. `changes` is a partial
-    patch: a field you leave out is kept, null clears spec, acceptance,
-    required_capabilities, knowledge, depends_on, account_providers (no restriction),
-    a model pin (back to the policy), the harness account pin (any account) or the
-    budget. Pass the task's `version` as expected_version (409 stale_version carries
-    the current one). The task's `editable_fields` says what its state allows: ready,
-    pending and awaiting_approval tasks take everything; in_review takes priority,
-    deliverable and budget_usd; blocked priority, budget_usd and the route
-    (account_providers, harness_model, executor_model, harness_account: state and open
-    decision kept, nothing leased or retried); claimed priority and budget_usd
-    (raising a spent budget continues a budget_exhausted task); finished ones nothing
-    (409 task_not_editable). Returns the task with its new `version`. Nothing is written when any field is refused."""
+    """Partially patch a task's definition: omitted fields are kept, `null` clears
+    nullable fields (pins revert to policy; `difficulty` and `deliverable` are not
+    clearable). Pass the task's current `version` as `expected_version`. The task's
+    `editable_fields` reports what its state permits (e.g. blocked tasks allow
+    priority, budget and route pins without releasing or retrying; raising a spent
+    budget continues a `budget_exhausted` task). Atomic: returns the updated task
+    with its new `version`."""
     return await _call(
         ctx,
         "PATCH",
@@ -2025,15 +1975,11 @@ async def answer_decision(
     request_id: str | None = None,
     promote: Literal["pr"] | None = None,
 ) -> dict:
-    """Answer an open decision addressed to you: one of its options as `choice`
-    (e.g. approve/reject, accept/reject), and/or a text answer or notes. A review
-    accept is 409 acceptance_unmet while criteria lack evidence; the owner-authorized
-    `accept_with_deviation` succeeds anyway and needs text naming the deviation and
-    who authorized it (unmet items stay verification_missing). Pass a
-    fresh `request_id` so a retry returns the stored answer (`replayed`), not 409.
-    `promote="pr"` with `approve` (admin only; the decision payload lists it) makes a
-    routine finding task a pr_merged deliverable with repository:write; it completes
-    only after the owner merges the PR."""
+    """Answer an open decision addressed to you (`choice` from its options and/or
+    `text` notes). Pass a fresh `request_id` so retries replay safely. Review
+    `accept_with_deviation` requires owner-authorized text naming the deviation.
+    `promote="pr"` with `approve` (admin only) promotes a routine finding into a
+    `pr_merged` task with `repository:write`."""
     return await _call(
         ctx,
         "POST",
@@ -2410,16 +2356,11 @@ async def route_task(
     output_tokens: int = 512,
     difficulty: Literal["trivial", "simple", "standard", "hard"] | None = None,
 ) -> dict:
-    """Decide where a task should run: the local model, or codex/claude, and which code
-    executor and model do the work. `difficulty` (the task's, when it has one) replaces
-    `simple` (trivial and simple mean simple) and picks the executor chain: trivial and
-    simple Cursor with composer-2.5, standard Claude or Codex, hard the strong model;
-    an executor that is not usable is skipped, in chain order, with the reason.
-    The local model is chosen only if the task is simple, low risk, has deterministic acceptance criteria,
-    is not sensitive and, unless it is routed to the NanoClaw harness with the Cursor
-    executor (a `difficulty`, whose executor is `agent`), is not multi-file, and `input_chars` (everything the model would see:
-    instructions, tool schemas, history, inputs) provably fits. Unknown size never goes
-    local. Needs the orchestrator or admin scope. The decision and its reason are recorded."""
+    """Recommend and record where a task should run (local model vs cloud
+    engine/executor chain). `difficulty` replaces `simple` and selects the configured
+    chain, skipping unusable executors with reasons. Local execution requires simple,
+    low-risk, deterministic, non-sensitive work whose `input_chars` provably fits the
+    local context window."""
     return await _call(
         ctx,
         "POST",
