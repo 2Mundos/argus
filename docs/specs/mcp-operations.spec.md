@@ -694,9 +694,11 @@ both.
 - **Compact schemas and token budget.** At tool registration, MCP strips
   Pydantic's auto-generated JSON Schema `title` annotations and redundant
   `default: null` entries while preserving all property and `$defs` names (REST
-  OpenAPI is unchanged). A unit test in `apps/api/tests/test_mcp.py` enforces
-  per-role first-turn token ceilings via `scripts/tool_tokens.py` (34,500
-  orchestrator, 11,000 worker).
+  OpenAPI is unchanged). Tool registrations are organized by domain under
+  `apps/api/src/argus_api/mcp_tools/` (`_core`, `worker`, `tasks`, `inbox`,
+  `fleet`, `platform`) and re-exported by `mcp_server.py`. A unit test in
+  `apps/api/tests/test_mcp.py` enforces per-role first-turn token ceilings via
+  `scripts/tool_tokens.py` (31,000 orchestrator, 11,000 worker).
 - The server `instructions` name the inbox journey and the fleet journey. They
   also give the fallback when a tool is missing: say which tool is missing and
   stop; do not script REST around it. The same text goes to
