@@ -1035,7 +1035,9 @@ describe("wait review: review already on the head", () => {
       routes: {
         "GET /pulls/7": pr(),
         "GET /issues/7/comments": () =>
-          landed ? [{ id: 8, body: "please rename", user: { login: "h" }, created_at: iso(12) }] : [],
+          landed
+            ? [{ id: 8, body: "please rename", user: { login: "h" }, created_at: iso(12) }]
+            : [],
         [`GET /commits/${HEAD}/status`]: { state: "success" },
         [`GET /commits/${HEAD}/statuses`]: [],
         "GET /pulls/7/reviews": [],
