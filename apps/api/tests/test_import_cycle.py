@@ -18,6 +18,8 @@ import pytest
         "argus_api.orchestrator",
         "argus_api.fleet.service",
         "argus_api.accounts.service",
+        "argus_api.mcp_server",
+        "argus_api.mcp_tools._core",
     ],
 )
 def test_module_imports_first_in_fresh_interpreter(module: str) -> None:

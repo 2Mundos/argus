@@ -130,7 +130,7 @@ def test_first_turn_tool_token_budget() -> None:
         "orchestrator", tools_for(Scope.ORCHESTRATOR), orchestrator_prompt()
     )
     worker = build_report("worker", tools_for(Scope.WORKER), worker_prompt())
-    assert orch["total"] <= 34_500, orch["total"]
+    assert orch["total"] <= 31_000, orch["total"]
     assert worker["total"] <= 11_000, worker["total"]
 
 
@@ -840,7 +840,9 @@ def test_attach_artifact_oversize_is_rejected_before_staging(
         decoded.append(True)
         return base64.b64decode(*args, **kwargs)
 
-    monkeypatch.setattr(mcp_server, "b64decode", b64decode)
+    from argus_api.mcp_tools import _core as mcp_core
+
+    monkeypatch.setattr(mcp_core, "b64decode", b64decode)
     res = tool(
         small, ADMIN_TOKEN, "attach_artifact", task_id=task_id, name="big", **arguments
     )
