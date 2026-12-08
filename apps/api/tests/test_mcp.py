@@ -87,6 +87,53 @@ def test_tools_are_listed_with_descriptions(client: TestClient) -> None:
     assert "task_id" in worker_tools["complete_task"]["inputSchema"]["properties"]
 
 
+def test_tool_schemas_are_compact_and_preserve_property_names(
+    client: TestClient,
+) -> None:
+    """MCP tool schemas omit Pydantic `title` and redundant `default: null` noise
+    without dropping real property names like `title`."""
+
+    def check(obj: object, *, preserve_keys: bool = False) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if not preserve_keys:
+                    assert k != "title", obj
+                    assert not (k == "default" and v is None), obj
+                check(
+                    v,
+                    preserve_keys=(not preserve_keys and k in ("properties", "$defs")),
+                )
+        elif isinstance(obj, list):
+            for v in obj:
+                check(v)
+
+    by_name: dict[str, dict] = {}
+    for token in (register(client), register(client, "orchestrator"), ADMIN_TOKEN):
+        for t in rpc(client, token, "tools/list")["tools"]:
+            by_name[t["name"]] = t["inputSchema"]
+    for schema in by_name.values():
+        check(schema)
+    assert "title" in by_name["create_task"]["properties"]
+    assert "title" in by_name["edit_task"]["$defs"]["TaskChanges"]["properties"]
+    assert (
+        "title" in by_name["create_task_draft"]["$defs"]["TaskDraftBody"]["properties"]
+    )
+
+
+def test_first_turn_tool_token_budget() -> None:
+    """Guard against silent first-turn context regressions (model-facing-evals 3)."""
+    from tool_tokens import build_report
+
+    from evals.source import orchestrator_prompt, tools_for, worker_prompt
+
+    orch = build_report(
+        "orchestrator", tools_for(Scope.ORCHESTRATOR), orchestrator_prompt()
+    )
+    worker = build_report("worker", tools_for(Scope.WORKER), worker_prompt())
+    assert orch["total"] <= 34_500, orch["total"]
+    assert worker["total"] <= 11_000, worker["total"]
+
+
 def listed(client: TestClient, token: str) -> set[str]:
     return {t["name"] for t in rpc(client, token, "tools/list")["tools"]}
 

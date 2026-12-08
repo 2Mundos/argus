@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-11-01
+updated: 2026-12-08
 ---
 
 # Model-Facing Evals
@@ -67,9 +67,11 @@ how to run, cost). Shared code lives in `evals/*.py`.
   calls, failures, final text, cost) and `summary.json` to
   `evals/<name>/runs/LABEL/`, which `.gitignore` excludes. A short summary with
   total cost is printed.
-- **CI.** `make check` runs ruff, `ty` and the unit tests of the graders, the
+- **CI.** `make check` runs ruff, `ty`, the unit tests of the graders, the
   stub world, the runner and the case files (every tool a case names must exist
-  and be listed to the role). It never calls a model.
+  and be listed to the role), and the per-role first-turn token ceilings in
+  `apps/api/tests/test_mcp.py` (measured by `scripts/tool_tokens.py`, 34,500
+  orchestrator and 11,000 worker). It never calls a model.
 - **Rules for agents.** A change to tool descriptions, schemas, tool results,
   the persona or worker instructions runs the evals that cover that text. A fix
   for a model-behaviour bug adds a failing case first. Fixtures hold no user
