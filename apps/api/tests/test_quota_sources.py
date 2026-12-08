@@ -4,7 +4,9 @@ accounts with no readable source (docs/specs/account-usage.spec.md 3.3).
 The provider bodies are sanitized stand-ins in the documented shapes, served
 through an in-process transport. None is a capture of a live response."""
 
+import asyncio
 import base64
+import contextlib
 import json
 import logging
 from collections.abc import Generator
@@ -22,6 +24,7 @@ from argus_api.config import Settings
 from argus_api.db import Database
 from argus_api.events import record
 from argus_api.main import app
+from argus_api.ops import LoopStats
 from argus_api.secrets import MemorySecretStore
 from argus_api.tasks.engine import _restriction_met, engine_capacity
 from argus_core.accounts import AccountCreate
@@ -1126,3 +1129,65 @@ async def test_a_sweep_leaves_a_rejected_login_alone_for_the_backoff(
     assert dead not in await p.sweep()
     clock.advance(quota_probe.REJECTED_BACKOFF.total_seconds())
     assert dead in await p.sweep()
+
+
+async def _run_loop_pass(prober_, account_id, stats) -> None:
+    task = asyncio.create_task(prober_.run(stats))
+    try:
+        prober_.request(account_id)
+        for _ in range(200):
+            if stats.passes_total:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+def _loop_stats() -> LoopStats:
+    return LoopStats(name="quota", interval_s=60, event_driven=True)
+
+
+async def test_scope_gap_pass_is_an_ok_loop_pass_and_keeps_the_stored_outcome(
+    db, store, tmp_path, provider, clock
+) -> None:
+    c = await add(db, store, "cl", "anthropic", {"oauth_token": TOKEN}, "subscription")
+    provider.status = 403
+    p = prober(db, store, tmp_path, provider, clock)
+    stats = _loop_stats()
+    await _run_loop_pass(p, c, stats)
+    assert stats.passes_total == 1
+    assert stats.errors_total == 0
+    assert stats.status() == "ok"
+    async with db.read() as conn:
+        row = await quota_probe._account(conn, c)
+        status = await quota_probe.usage.quota_status(
+            conn, row, await quota_probe.usage.list_quota(conn, c), clock.now
+        )
+    assert status.state == "unknown"
+    assert status.reason == "oauth_scope_missing"
+    assert status.last_probe.status == "failed"
+    assert status.last_probe.code == "oauth_scope_missing"
+
+
+async def test_other_failed_codes_and_exceptions_still_fail_the_loop(
+    db, store, tmp_path, provider, clock, monkeypatch
+) -> None:
+    c = await add(db, store, "cl", "anthropic", {"oauth_token": TOKEN}, "subscription")
+    provider.status = 500
+    stats = _loop_stats()
+    await _run_loop_pass(prober(db, store, tmp_path, provider, clock), c, stats)
+    assert stats.errors_total == 1
+    assert stats.status() == "failing"
+
+    p = prober(db, store, tmp_path, provider, clock)
+
+    async def boom(account_id):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(p, "probe", boom)
+    stats = _loop_stats()
+    await _run_loop_pass(p, c, stats)
+    assert stats.errors_total == 1
+    assert stats.status() == "failing"
