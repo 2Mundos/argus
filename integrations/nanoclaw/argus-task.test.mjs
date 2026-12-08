@@ -969,6 +969,85 @@ describe("wait review", () => {
   });
 });
 
+describe("wait review: review already on the head", () => {
+  const review = (head, count, at) => ({
+    id: 5,
+    body: `Agentic review for head ${head}: ${count} findings`,
+    user: { login: "bot" },
+    created_at: at,
+  });
+
+  it("returns at once for a head review posted before the wait started", async () => {
+    const r = await run(["wait", "review", "--pr", "7"], {
+      routes: {
+        "GET /pulls/7": pr(),
+        "GET /issues/7/comments": [review(HEAD, 1, iso(-30))],
+        [`GET /commits/${HEAD}/status`]: { state: "success" },
+        [`GET /commits/${HEAD}/statuses`]: [],
+        "GET /pulls/7/reviews": [],
+      },
+    });
+    assert.equal(r.code, EXIT.ok, r.err);
+    assert.equal(r.out.head_sha, HEAD);
+    assert.equal(r.out.finding_count, 1);
+    assert.match(r.out.next, /fix/);
+    assert.equal(r.elapsed, 0);
+  });
+
+  it("ignores a review for an older head and stays pending at the cap", async () => {
+    const r = await run(["wait", "review", "--pr", "7", "--max", "30"], {
+      routes: {
+        "GET /pulls/7": pr(),
+        "GET /issues/7/comments": [review(NEW, 1, iso(-30))],
+        [`GET /commits/${HEAD}/status`]: { state: "success" },
+        [`GET /commits/${HEAD}/statuses`]: [],
+        "GET /pulls/7/reviews": [],
+      },
+    });
+    assert.equal(r.code, EXIT.pending);
+  });
+
+  it("is done once a head review lands during the wait", async () => {
+    let landed = false;
+    const r = await run(["wait", "review", "--pr", "7", "--max", "120"], {
+      onSleep: (s) => {
+        if (s >= 10) landed = true;
+      },
+      routes: {
+        "GET /pulls/7": pr(),
+        "GET /issues/7/comments": () => (landed ? [review(HEAD, 0, iso(10))] : []),
+        [`GET /commits/${HEAD}/status`]: { state: "success" },
+        [`GET /commits/${HEAD}/statuses`]: [],
+        "GET /pulls/7/reviews": [],
+      },
+    });
+    assert.equal(r.code, EXIT.ok, r.err);
+    assert.equal(r.out.finding_count, 0);
+    assert.ok(r.elapsed >= 10);
+  });
+
+  it("still ends on a human comment newer than the cursor", async () => {
+    let landed = false;
+    const r = await run(["wait", "review", "--pr", "7", "--max", "120"], {
+      onSleep: (s) => {
+        if (s >= 10) landed = true;
+      },
+      routes: {
+        "GET /pulls/7": pr(),
+        "GET /issues/7/comments": () =>
+          landed
+            ? [{ id: 8, body: "please rename", user: { login: "h" }, created_at: iso(12) }]
+            : [],
+        [`GET /commits/${HEAD}/status`]: { state: "success" },
+        [`GET /commits/${HEAD}/statuses`]: [],
+        "GET /pulls/7/reviews": [],
+      },
+    });
+    assert.equal(r.code, EXIT.ok, r.err);
+    assert.equal(r.out.items[0].kind, "comment");
+  });
+});
+
 describe("pr-ready", () => {
   const routes = (overrides = {}) => ({
     "GET /pulls/7": pr({ mergeable: true }),
