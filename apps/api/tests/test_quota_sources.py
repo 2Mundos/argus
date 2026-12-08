@@ -1132,13 +1132,18 @@ async def test_a_sweep_leaves_a_rejected_login_alone_for_the_backoff(
 
 
 async def _run_loop_pass(prober_, account_id, stats) -> None:
+    done = asyncio.Event()
+    record = stats.record
+
+    def record_and_signal(*args) -> None:
+        record(*args)
+        done.set()
+
+    stats.record = record_and_signal
     task = asyncio.create_task(prober_.run(stats))
     try:
         prober_.request(account_id)
-        for _ in range(200):
-            if stats.passes_total:
-                break
-            await asyncio.sleep(0.01)
+        await asyncio.wait_for(done.wait(), timeout=10)
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
