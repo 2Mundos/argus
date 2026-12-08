@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-11-29
+updated: 2026-12-08
 ---
 
 # Task finalization
@@ -113,6 +113,10 @@ The channel sends `running` before it saves and the outcome after.
   and lease are deliberately not checked, but no `tasks` column is written.
 - The claim must have ended (409 `claim_open`): a follow-up cannot start while the
   attempt still runs.
+  The channel runs the checkpoint step when `runTask` returns, so it must not return
+  while the server still holds the claim paused in place (`ask` or `quota`); otherwise
+  the report is refused `claim_open` and the attempt can later end by `lease_expired`
+  with no checkpoint step.
 - `running` is accepted once, and a repeat is a no-op. A terminal state is accepted
   only after `running`, and only once; the same terminal state again is a no-op, a
   different one is 409 `checkpoint_closed`. Reports never move backwards.

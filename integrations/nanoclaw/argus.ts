@@ -6262,6 +6262,18 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
         } else if (err instanceof ArgusError && err.code === "acceptance_unmet") {
           resends += 1;
           await injectTask(task.id, task.attempt, acceptanceUnmetNudge(err.message, currentClaim));
+        } else if (
+          err instanceof ArgusError &&
+          err.status === 409 &&
+          err.code === "already_paused" &&
+          (d.kind === "ask" || d.kind === "assist")
+        ) {
+          // A repeated question while the claim is paused in place: Argus still holds the
+          // claim, so stay in the attempt exactly like `paused: true` (session continuity 3.2).
+          log.info("Argus already holds this task paused on a question; staying in the attempt", {
+            task: task.id,
+            attempt: task.attempt,
+          });
         } else if (err instanceof ArgusError && err.status === 409) {
           log.warn("Argus says this task is no longer ours; dropping the reply", {
             task: task.id,

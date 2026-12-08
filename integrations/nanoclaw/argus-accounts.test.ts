@@ -344,6 +344,8 @@ function world(opts: {
   idleClaimMs?: number;
   /** `POST .../execution` advance with `stopped=false` returns a pause-in-place. */
   executionPaused?: boolean;
+  /** Answer an Argus call before the defaults (a scripted refusal, a steer on a heartbeat). */
+  respond?: (path: string, body: any) => Response | undefined;
 }) {
   const calls: Call[] = [];
   const leases = [...opts.leases];
@@ -412,6 +414,8 @@ function world(opts: {
     }
     const path = u.pathname.replace(/^\/api/, "");
     calls.push({ who: "argus", method, path, body, search: u.search });
+    const scripted = opts.respond?.(path, body);
+    if (scripted) return scripted;
     if (path === "/agents/register") {
       return json(201, {
         token: "t",
@@ -3281,6 +3285,104 @@ describe("task-scoped repository auth", () => {
       }
     });
   }
+
+  // Session continuity 3.2: a repeated ASK answered 409 already_paused keeps the paused attempt.
+  it("stays in a paused attempt when a repeated ASK gets 409 already_paused", async () => {
+    let asks = 0;
+    let completes = 0;
+    let steer: object[] = [];
+    const error = (status: number, code: string, message: string) =>
+      new Response(JSON.stringify({ detail: { code, message } }), { status });
+    const w = world({
+      leases: [
+        lease("engine", "dummy-engine-key"),
+        lease("repo", "dummy-gitea-token", {
+          provider: "gitea",
+          role: "repository",
+          credential: { username: "service-user", token: "dummy-gitea-token" },
+        }),
+      ],
+      tasks: [repoTask(), { ...repoTask(), id: "t2" }],
+      respond: (path, body) => {
+        if (path === `/tasks/${REPO_ID}/complete` && ++completes === 1)
+          return error(422, "deliverable_missing", "PR not merged");
+        if (path === `/tasks/${REPO_ID}/ask`) {
+          asks += 1;
+          return asks === 1
+            ? new Response(JSON.stringify({ paused: true, pause_reason: "ask" }), { status: 200 })
+            : error(409, "already_paused", "the task is already paused on a question");
+        }
+        if (path === "/agents/me/heartbeat" && steer.length) {
+          const acked = (body?.steer_acks ?? []) as string[];
+          const pending = steer.filter((x: any) => !acked.includes(x.id));
+          steer = pending;
+          return new Response(
+            JSON.stringify({
+              state: "active",
+              renewed: [{ task_id: REPO_ID, attempt: 1 }],
+              rejected: [],
+              steers: pending,
+            }),
+            { status: 200 },
+          );
+        }
+        return undefined;
+      },
+    });
+    const closed: (string | null)[] = [];
+    const store = mkdtempSync(path.join(os.tmpdir(), "argus-ckpt-store-"));
+    groupDirs.push(store);
+    const h = harness(
+      w,
+      true,
+      { repositories: { global: "https://git.example.test/org/repo" } },
+      { checkpointRoot: store, heartbeatMs: 50, closeSession: async (t) => void closed.push(t) },
+    );
+    live.push(h.adapter);
+    await h.adapter.setup(h.setup);
+    await until(() => h.inbound.length === 1);
+    const thread = h.thread();
+    const say = (text: string) =>
+      h.adapter.deliver("local", thread, { kind: "chat", content: { text } });
+    await say("COMPLETE: done");
+    await until(() => h.inbound.some((m) => /COMPLETE was rejected/.test(m.content?.text ?? "")));
+    await say("ASK: I can't merge the PR");
+    await until(() => asks === 1);
+    await say("ASK: the PR is not mergeable yet, and my last message was unclear");
+    await until(() => asks === 2);
+    await heartbeats(w, 3);
+    const claims = () => w.calls.filter((c) => c.path === "/tasks/claim").length;
+    expect(claims()).toBe(1);
+    expect(closed).not.toContain(thread);
+    expect(w.calls.some((c) => c.path === `/tasks/${REPO_ID}/attempts/1/checkpoint`)).toBe(false);
+    const beats = w.calls.filter((c) => c.path === "/agents/me/heartbeat").slice(-2);
+    for (const b of beats)
+      expect(b.body.leases.map((l: any) => [l.task_id, l.attempt])).toEqual([[REPO_ID, 1]]);
+
+    // The question is answered: the steer reaches the session and is acknowledged.
+    steer = [
+      {
+        id: "s1",
+        task_id: REPO_ID,
+        attempt: 1,
+        message: "Merge it yourself.",
+        actor: "admin:op",
+        created_at: "2026-12-08T13:44:52Z",
+      },
+    ];
+    await until(() => h.inbound.some((m) => m.id === "argus-steer-s1"), 3000);
+    expect(h.inbound.find((m) => m.id === "argus-steer-s1").content.text).toContain(
+      "Merge it yourself.",
+    );
+    await until(() => w.calls.some((c) => c.body?.steer_acks?.includes("s1")), 3000);
+    expect(claims()).toBe(1);
+
+    // The attempt ends normally: the checkpoint step runs after the claim ended.
+    await say("COMPLETE: merged");
+    await until(() => claims() >= 2);
+    await until(() => w.calls.some((c) => c.path === `/tasks/${REPO_ID}/attempts/1/checkpoint`));
+    expect(closed).toContain(thread);
+  });
 
   // Workspace recovery spec 3.11: a channel restore tells Argus which preservation it used.
   describe("preservation restore observation", () => {
