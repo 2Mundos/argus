@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-21
-updated: 2026-12-03
+updated: 2026-12-08
 ---
 
 # Pre-merge independent review workflow
@@ -370,8 +370,10 @@ None.
   chain, 3.4), `0091_review_finding_verification.sql`, `0094_code_review_branch.sql`
   (pre-PR branch review) and `0098_task_delivery_dispatch.sql`, all under
   `apps/api/src/argus_api/db/migrations/`.
-- `apps/api/src/argus_api/tasks/independent_review.py` (`reviewed_approval_of`,
-  `merge_gate_status`, reviewer selection, spawn, voiding), `review_settle.py`,
+- `apps/api/src/argus_api/tasks/independent_review/` (`_shared`, `routing`,
+  `settlement`, `lifecycle`, `verification`, `outcomes`, re-exported by
+  `__init__.py`: `reviewed_approval_of`, `merge_gate_status`, reviewer
+  selection, spawn, voiding), `review_settle.py`,
   `merge_resume.py` (resume and blocker events), `deliverable.py`, `delivery.py`,
   `delivery_dispatch.py` (`settle_after_approval`, `dispatch_merge`),
   `pr_binding.py`, `pr_open.py`, `manage.py`, `readiness.py`, `views.py`, `routes.py`,

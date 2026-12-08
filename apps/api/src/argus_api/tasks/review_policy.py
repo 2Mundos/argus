@@ -13,7 +13,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 from argus_core.settings import TIER_ORDER, ReviewPolicySetting, ReviewTier
@@ -21,7 +21,10 @@ from pydantic import BaseModel, Field
 
 from argus_api.db import Tx
 from argus_api.events import record
-from argus_api.tasks import deliverable, delivery
+from argus_api.tasks import deliverable
+
+if TYPE_CHECKING:
+    from argus_api.tasks import delivery
 
 EVALUATED_EVENT = "review.policy_evaluated"
 SKIPPED_EVENT = "review.policy_skipped"
@@ -120,6 +123,7 @@ async def with_files(
     """`read` plus the PR's changed paths at its head, when the project's policy and
     independent review are on. Called with a read connection, outside any write."""
     from argus_api.settings import service as settings_svc
+    from argus_api.tasks import delivery
     from argus_api.tasks import independent_review as indep
 
     seen = read.delivery if read is not None else None
