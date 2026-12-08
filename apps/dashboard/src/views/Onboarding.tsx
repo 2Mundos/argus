@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ActionButton } from "../ActionButton";
 import { COPILOT_PROVIDER } from "../accountProviders";
 import { api, call, type OnboardingStatus, type TemplateCatalog } from "../api";
@@ -72,8 +72,16 @@ export function OnboardingWizard({
   const [budget, setBudget] = useState("5");
   const [enabling, setEnabling] = useState(false);
 
+  // The starting step is chosen once per opening, when its status first arrives. A later
+  // status refresh must not undo a step the person picked since.
+  const startChosen = useRef(false);
   useEffect(() => {
-    if (!open || !status) return;
+    if (!open) {
+      startChosen.current = false;
+      return;
+    }
+    if (!status || startChosen.current) return;
+    startChosen.current = true;
     setStep(initialStep ?? firstIncompleteStep(status));
   }, [open, status, initialStep]);
 

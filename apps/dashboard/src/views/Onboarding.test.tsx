@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OnboardingStatus, TemplateCatalog } from "../api";
 import {
@@ -29,6 +29,7 @@ const mock = vi.hoisted(() => ({
   } as OnboardingStatus,
   catalog: undefined as unknown as TemplateCatalog,
   reads: [] as string[],
+  refresh: [] as (() => Promise<unknown>)[],
   posts: [] as Record<string, unknown>[],
   put: vi.fn(async () => ({ key: "onboarding.dismissed", value: true, source: "global" })),
 }));
@@ -64,7 +65,11 @@ vi.mock("../live", async () => {
       useEffect(() => {
         load().then(setData);
       }, []);
-      return { data, error: undefined, reload: () => load().then(setData) };
+      const reload = () => load().then(setData);
+      useEffect(() => {
+        mock.refresh.push(reload);
+      }, []);
+      return { data, error: undefined, reload };
     },
   };
 });
@@ -97,6 +102,7 @@ afterEach(() => {
   cleanup();
   mock.put.mockClear();
   mock.posts = [];
+  mock.refresh = [];
 });
 
 beforeEach(() => {
@@ -247,6 +253,28 @@ describe("OnboardingWizard", () => {
     expect(screen.getByText(NO_BUILTIN_ACCOUNT)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /step 1/ }));
     expect(await screen.findByRole("button", { name: "Add local model" })).toBeTruthy();
+  });
+
+  it("keeps the step the person picked when the onboarding status is refreshed", async () => {
+    mock.status = {
+      account: false,
+      worker: false,
+      orchestrator: false,
+      dismissed: false,
+      orchestrator_runtime: null,
+    };
+    mock.catalog = orchestratorCatalog(false, [["no docker socket"]]);
+    render(<OnboardingWizard open initialStep={3} onClose={() => {}} />);
+    await screen.findByText("no docker socket");
+    fireEvent.click(screen.getByRole("button", { name: /step 1/ }));
+    await screen.findByRole("button", { name: "Add local model" });
+    const reads = mock.reads.length;
+    await act(async () => {
+      await Promise.all(mock.refresh.map((reload) => reload()));
+    });
+    expect(mock.reads.length).toBeGreaterThan(reads);
+    expect(screen.getByRole("button", { name: "Add local model" })).toBeTruthy();
+    expect(screen.queryByText("no docker socket")).toBeNull();
   });
 
   it("offers Copilot as executor-only: it imports as a subscription and never completes step 1", async () => {

@@ -404,7 +404,8 @@ describe("restore verifies content, not git's auto-abbreviated object names", ()
   });
 
   it("still restores a format 1 checkpoint recorded with shorter, differently sized ids", async () => {
-    const w = await wholeTree(true);
+    // asLegacy writes 8-hex ids; the fresh restore repository abbreviates to 7. No bulk objects needed.
+    const w = await wholeTree();
     expect(await ckpt(w)).toMatchObject({ ok: true });
     asLegacy(w, 8);
     expect(
