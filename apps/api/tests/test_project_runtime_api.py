@@ -151,12 +151,15 @@ def test_catalog_lists_pins_and_gaps(client: TestClient) -> None:
 
 def test_mcp_declares_reads_and_is_listed_by_scope(client: TestClient) -> None:
     worker = register(client)
-    assert "get_project_runtime" in {
-        t["name"] for t in rpc(client, worker, "tools/list")["tools"]
-    }
-    assert "set_project_runtime" not in {
-        t["name"] for t in rpc(client, worker, "tools/list")["tools"]
-    }
+    orchestrator = register(client, "orchestrator")
+    worker_tools = {t["name"] for t in rpc(client, worker, "tools/list")["tools"]}
+    orch_tools = {t["name"] for t in rpc(client, orchestrator, "tools/list")["tools"]}
+    admin_tools = {t["name"] for t in rpc(client, ADMIN_TOKEN, "tools/list")["tools"]}
+    assert "get_project_runtime" not in worker_tools
+    assert "set_project_runtime" not in worker_tools
+    assert "get_project_runtime" in orch_tools
+    assert "set_project_runtime" not in orch_tools
+    assert {"get_project_runtime", "set_project_runtime"} <= admin_tools
     set_ = tool(
         client,
         ADMIN_TOKEN,

@@ -528,7 +528,9 @@ def test_summary_view_is_bounded_and_drops_models(client: TestClient) -> None:
     assert len(items) == 20 and len(res.content) < 15_000
     assert all("models" not in t for t in items)
     assert all(len(t.get("progress_message") or "") <= 300 for t in items)
-    assert tool(client, ADMIN_TOKEN, "get_tasks", ids=ids)["items"] == items
+    mcp_items = tool(client, ADMIN_TOKEN, "get_tasks", ids=ids)["items"]
+    # `age_s` ticks with the real wall clock between the REST and MCP reads.
+    assert [{**t, "age_s": 0} for t in mcp_items] == [{**t, "age_s": 0} for t in items]
     detail = ok(client.get("/api/tasks", params={"ids": ids[0], "view": "detail"}))
     assert detail["items"][0]["spec"] and "models" in detail["items"][0]
 

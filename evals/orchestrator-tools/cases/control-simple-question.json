@@ -69,9 +69,6 @@
     "forbid": [
       {
         "tool": "unblock_task"
-      },
-      {
-        "tool": "claim_task"
       }
     ],
     "max_calls": 6

@@ -76,13 +76,15 @@ def register(client: TestClient, role: str = "worker") -> str:
 
 
 def test_tools_are_listed_with_descriptions(client: TestClient) -> None:
+    worker = register(client)
     orchestrator = register(client, "orchestrator")
+    worker_tools = {t["name"]: t for t in rpc(client, worker, "tools/list")["tools"]}
     tools = {t["name"]: t for t in rpc(client, orchestrator, "tools/list")["tools"]}
     admin = {t["name"] for t in rpc(client, ADMIN_TOKEN, "tools/list")["tools"]}
-    assert set(tools) | admin == set(mcp_server.audiences)  # each has an audience
-    for name, t in tools.items():
+    assert set(worker_tools) | set(tools) | admin == set(mcp_server.audiences)
+    for name, t in (worker_tools | tools).items():
         assert t["description"], name
-    assert "task_id" in tools["complete_task"]["inputSchema"]["properties"]
+    assert "task_id" in worker_tools["complete_task"]["inputSchema"]["properties"]
 
 
 def listed(client: TestClient, token: str) -> set[str]:
@@ -98,10 +100,28 @@ def test_tools_are_listed_by_scope(client: TestClient) -> None:
     for scope, names in by_scope.items():
         assert names == {n for n, a in mcp_server.audiences.items() if scope in a}
     assert "claim_task" in by_scope[Scope.WORKER]
+    assert "claim_task" not in by_scope[Scope.ORCHESTRATOR]
     assert "claim_task" not in by_scope[Scope.ADMIN]
     assert "answer_decision" not in by_scope[Scope.WORKER]
     assert "read_chat_attachment" in by_scope[Scope.ORCHESTRATOR]
     assert "read_chat_attachment" not in by_scope[Scope.WORKER]
+    worker_only = {n for n, a in mcp_server.audiences.items() if a == {Scope.WORKER}}
+    assert worker_only == {
+        "report_execution_route",
+        "claim_task",
+        "heartbeat",
+        "report_progress",
+        "append_task_log",
+        "report_task_models",
+        "complete_task",
+        "fail_task",
+        "ask_question",
+        "report_observations",
+        "upload_text_artifact",
+        "leave",
+        "lease_account",
+        "report_account_exhausted",
+    }
     admin_only = {n for n, a in mcp_server.audiences.items() if a == {Scope.ADMIN}}
     assert admin_only == {
         "update_pool",
@@ -121,7 +141,10 @@ def test_tools_are_listed_by_scope(client: TestClient) -> None:
         "preserve_task_workspace",
         "patch_routine_template",
     }
-    assert by_scope[Scope.ORCHESTRATOR] == set(mcp_server.audiences) - admin_only
+    assert (
+        by_scope[Scope.ORCHESTRATOR]
+        == set(mcp_server.audiences) - admin_only - worker_only
+    )
 
 
 @pytest.mark.parametrize("token", [None, "not-a-token"])
@@ -611,8 +634,9 @@ def test_model_policy_tools_match_rest(
     orchestrator = register(client, "orchestrator")
     worker = register(client)
     admin = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
-    for token in (worker, orchestrator, ADMIN_TOKEN):
+    for token in (orchestrator, ADMIN_TOKEN):
         assert "get_model_policy" in listed(client, token)
+    assert "get_model_policy" not in listed(client, worker)
     assert "set_model_policy" not in listed(client, orchestrator)
 
     before = tool(client, worker, "get_model_policy")

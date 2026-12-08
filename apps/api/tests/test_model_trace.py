@@ -590,7 +590,7 @@ def test_mcp_tools(client, agent) -> None:
         attempt=1,
         executions=[delegate("d9")],
     )
-    assert mcp_server.audiences["get_task_models"] == mcp_server.audiences["get_task"]
+    assert mcp_server.audiences["get_task_models"] == mcp_server.MANAGERS
 
 
 async def test_usage_correlation_is_unknown_until_reported(db: Database) -> None:

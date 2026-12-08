@@ -282,8 +282,7 @@ def test_mcp_tools_share_the_rest_rules(client: TestClient) -> None:
     names = {"list_routines", "get_routine"} | managed
     assert names <= listed(client, orch)
     assert names <= listed(client, ADMIN_TOKEN)
-    assert {"list_routines", "get_routine"} <= listed(client, worker)
-    assert not managed & listed(client, worker)
+    assert not names & listed(client, worker)
 
     auto = tool(
         client,

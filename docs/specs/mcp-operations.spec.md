@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-18
-updated: 2026-12-03
+updated: 2026-12-08
 ---
 
 # MCP operations
@@ -567,7 +567,7 @@ returns its existing `409 decision_not_open`, and a new preview shows `answered`
 projection of forge PR/head/base/mergeability, exact-head checks/statuses,
 optional required gates, review evidence, and (separately) Argus checklist and
 authorization ([task delivery](task-delivery.spec.md) 3.3–3.5). It is listed to
-anyone who can read the task. Inbox rows do **not** embed it: after `get_inbox`
+managers (REST stays task-read scoped). Inbox rows do **not** embed it: after `get_inbox`
 selects a `review` (or `in_review`) row, the orchestrator calls
 `get_task_delivery` for that task. Green checks do not authorize merge; merge is
 not acceptance. Partial forge failures and stale head are disclosed on the
@@ -627,7 +627,7 @@ both.
   version in `details`; a result that breaks a pool rule is `422 invalid_pool`.
   `update_pool` is listed to admins only.
 - **Model policy:** `GET/PUT/DELETE /api/models` ([model selection](model-selection.spec.md))
-  → MCP `get_model_policy` (anyone), `set_model_policy(harness, implementation)` and
+  → MCP `get_model_policy` (managers; REST stays readable by any valid token), `set_model_policy(harness, implementation)` and
   `reset_model_policy` (admin only). They are thin calls to the same routes, so
   validation (422 naming the chain), the audit event and the env-wins rule are
   identical. Availability of a model at the provider is not checked.
@@ -678,11 +678,17 @@ both.
   error. The SDK passes the middleware a serialized result, and tests pin that.
   If an SDK upgrade breaks the hook, the fallback is a second mount at
   `/mcp/ops`.
-- Each tool declares its audience: agents (worker and orchestrator tokens),
-  managers (orchestrator and admin), or anyone. Workers see the task-working
-  and knowledge tools. Orchestrators see everything. Admins see everything
-  except the tools that need an agent identity (`claim_task`, `heartbeat`, …).
-  Admin-only tools (`update_pool`, `set_model_policy`, `reset_model_policy`) appear only for admins. A test calls every
+- Each tool declares its audience: workers (worker tokens only), managers
+  (orchestrator and admin), admins (admin only), or anyone. Task-working and
+  lease-reporting tools (`claim_task`, `heartbeat`, `complete_task`, `fail_task`,
+  `ask_question`, `report_progress`, `append_task_log`, `report_task_models`,
+  `report_execution_route`, `report_observations`, `upload_text_artifact`,
+  `lease_account`, `report_account_exhausted`, `leave`) are worker-only and are
+  not listed to orchestrators or admins. Workers see those worker-only tools plus
+  the task, artifact, knowledge, subtask, repository and local-engine tools they
+  use; manager diagnostics and routine/cost/delivery/policy reads are listed to
+  managers only. Orchestrators see managers and anyone (never worker-only or
+  admin-only). Admins see managers, anyone and admin-only. A test calls every
   listed tool for each scope and fails if REST refuses one on scope. Calling an
   unlisted tool still follows REST's rules. Hiding a tool is not access control.
 - The server `instructions` name the inbox journey and the fleet journey. They

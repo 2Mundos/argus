@@ -115,7 +115,7 @@ _app: FastAPI | None = None
 
 # Who a tool is listed to (MCP operations 3.4). Listing is not access control:
 # every call is still decided by the REST endpoint it forwards to.
-AGENTS = frozenset({Scope.WORKER, Scope.ORCHESTRATOR})
+WORKERS = frozenset({Scope.WORKER})
 MANAGERS = frozenset({Scope.ORCHESTRATOR, Scope.ADMIN})
 ADMINS = frozenset({Scope.ADMIN})
 ANYONE = frozenset(Scope)
@@ -363,7 +363,7 @@ ArtifactRole = Literal[
 # -- working on tasks ---------------------------------------------------------------
 
 
-@tool(AGENTS)
+@tool(WORKERS)
 async def report_execution_route(
     ctx: Context,
     task_id: str,
@@ -400,7 +400,7 @@ async def report_execution_route(
     )
 
 
-@tool(AGENTS)
+@tool(WORKERS)
 async def claim_task(
     ctx: Context,
     capabilities: list[str] | None = None,
@@ -428,7 +428,7 @@ async def claim_task(
     return {"task": task}
 
 
-@tool(AGENTS)
+@tool(WORKERS)
 async def heartbeat(
     ctx: Context,
     leases: list[Lease] | None = None,
@@ -457,7 +457,7 @@ async def get_task(ctx: Context, task_id: str) -> dict:
     return await _call(ctx, "GET", f"/tasks/{task_id}")
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def get_task_log(
     ctx: Context,
     task_id: str,
@@ -477,7 +477,7 @@ async def get_task_log(
     )
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def get_task_cost(ctx: Context, task_id: str) -> dict:
     """What a task has spent: {pricing, totals, partial, provisional, known_cost_usd,
     by_attempt, budget_usd, budget_state}. Costs are estimates at API rates; `partial`
@@ -487,7 +487,7 @@ async def get_task_cost(ctx: Context, task_id: str) -> dict:
     return await _call(ctx, "GET", f"/tasks/{task_id}/cost")
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def get_task_changes(
     ctx: Context, task_id: str, attempt: int | None = None
 ) -> dict:
@@ -635,14 +635,14 @@ async def read_artifact(
     )
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def verify_artifact(ctx: Context, artifact_id: str) -> dict:
     """Re-hash an artifact's stored bytes against its recorded size and SHA-256.
     `ok` means the bytes are intact, not that the content is acceptable."""
     return await _call(ctx, "POST", f"/artifacts/{artifact_id}/verify")
 
 
-@tool(AGENTS)
+@tool(WORKERS)
 async def report_progress(
     ctx: Context,
     task_id: str,
@@ -672,7 +672,7 @@ async def report_progress(
     )
 
 
-@tool(AGENTS)
+@tool(WORKERS)
 async def append_task_log(
     ctx: Context,
     task_id: str,
@@ -691,7 +691,7 @@ async def append_task_log(
     )
 
 
-@tool(AGENTS)
+@tool(WORKERS)
 async def report_task_models(
     ctx: Context,
     task_id: str,
@@ -726,7 +726,7 @@ async def report_task_models(
     )
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def get_task_models(ctx: Context, task_id: str) -> dict:
     """Which models ran for a task, per layer (harness vs delegate): every execution
     across attempts with requested/configured/observed model and evidence, plus the
@@ -734,13 +734,13 @@ async def get_task_models(ctx: Context, task_id: str) -> dict:
     return await _call(ctx, "GET", f"/tasks/{task_id}/models")
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def get_agent_models(ctx: Context, agent_id: str) -> dict:
     """A worker's latest model per layer and its recent runs, with evidence."""
     return await _call(ctx, "GET", f"/agents/{agent_id}/models")
 
 
-@tool(AGENTS)
+@tool(WORKERS)
 async def complete_task(
     ctx: Context,
     task_id: str,
@@ -782,7 +782,7 @@ async def complete_task(
     )
 
 
-@tool(AGENTS)
+@tool(WORKERS)
 async def fail_task(ctx: Context, task_id: str, attempt: int, error: str) -> dict:
     """Give up on the task, explaining why. It is retried (by you or another agent)
     until it runs out of attempts."""
@@ -791,7 +791,7 @@ async def fail_task(ctx: Context, task_id: str, attempt: int, error: str) -> dic
     )
 
 
-@tool(AGENTS)
+@tool(WORKERS)
 async def ask_question(
     ctx: Context,
     task_id: str,
@@ -826,7 +826,7 @@ async def ask_question(
     )
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def get_task_continuation(ctx: Context, task_id: str) -> dict:
     """The continuation contract of a task: phase (implement | resume | reconcile | qa |
     close_evidence), known branch/PR/commit artifacts with provenance and observation
@@ -848,7 +848,7 @@ async def get_task_route(ctx: Context, task_id: str) -> dict:
     return await _call(ctx, "GET", f"/tasks/{task_id}/route")
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def task_resumability_preflight(
     ctx: Context,
     task_id: str,
@@ -873,14 +873,14 @@ async def task_resumability_preflight(
     )
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def get_task_process(ctx: Context, task_id: str) -> dict:
     """Refresh and read the task's delivery process: effective policy (source and
     revision per field), steps with skip, wait or block reasons, and next_action."""
     return await _call(ctx, "GET", f"/tasks/{task_id}/process")
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def get_task_delivery(ctx: Context, task_id: str) -> dict | None:
     """Bounded read-only delivery projection for a task's PR (inbox review evidence).
     Top-level: pr, pr_state (open|merged|closed|unknown; unknown means unread, not open),
@@ -909,7 +909,7 @@ async def get_task_prerequisites(
     )
 
 
-@tool(AGENTS)
+@tool(WORKERS)
 async def report_observations(
     ctx: Context, task_id: str, attempt: int, observations: ObservationRequest
 ) -> dict:
@@ -1107,7 +1107,7 @@ async def create_task(
     return await _call(ctx, "POST", "/tasks", json=body, headers=headers)
 
 
-@tool(AGENTS)
+@tool(WORKERS)
 async def upload_text_artifact(
     ctx: Context,
     task_id: str,
@@ -1205,7 +1205,7 @@ def _attachment_bytes(content: str | None, content_base64: str | None) -> bytes:
     return data
 
 
-@tool(AGENTS)
+@tool(WORKERS)
 async def leave(ctx: Context) -> dict:
     """End your identity cleanly (when drained or shutting down). Any task you still
     hold is released for someone else."""
@@ -1396,7 +1396,7 @@ async def test_local_account(
     )
 
 
-@tool(AGENTS)
+@tool(WORKERS)
 async def lease_account(
     ctx: Context,
     runtime_providers: list[str],
@@ -1420,7 +1420,7 @@ async def lease_account(
     )
 
 
-@tool(AGENTS)
+@tool(WORKERS)
 async def report_account_exhausted(
     ctx: Context,
     account_id: str,
@@ -2215,7 +2215,7 @@ async def run_workspace_cleanup(
 # -- settings ---------------------------------------------------------------------------
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def get_settings(ctx: Context, project: str | None = None) -> dict:
     """Typed settings: global values, or effective values for a project (override, else
     global, else default). Each entry has `key`, `value`, `source` (project | global |
@@ -2247,14 +2247,14 @@ async def reset_setting(ctx: Context, key: str, project: str | None = None) -> d
 # -- routines ---------------------------------------------------------------------------
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def list_routines(ctx: Context, project: str) -> list[dict]:
     """A project's routines: schedule, timezone, template, findings mode, `enabled`,
     `next_run_at` and `next_slots` (the next three slots, UTC, enabled or not)."""
     return await _call(ctx, "GET", f"/projects/{project}/routines")
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def get_routine(
     ctx: Context, routine_id: str, project: str | None = None
 ) -> dict:
@@ -2353,7 +2353,7 @@ async def run_routine(ctx: Context, routine_id: str) -> dict:
 # -- preferred models -------------------------------------------------------------------
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def get_model_policy(ctx: Context) -> dict:
     """The effective model policy: `harness` and `implementation` maps (engine -> ordered
     model chain), `revision`, `source` (env | file | defaults), and `env_overrides` (true
@@ -2507,7 +2507,7 @@ async def set_project_repository(
     )
 
 
-@tool(ANYONE)
+@tool(MANAGERS)
 async def get_project_runtime(ctx: Context, project: str) -> dict:
     """A project's declared runtime (approved components, test services), the gaps
     it records, and every derived image: state (preparing, building, verifying,
