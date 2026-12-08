@@ -227,6 +227,11 @@ account lease and must preserve the document structure and JSON value types.
   account is never disabled. A sweep re-probes a `credential_rejected` account at most
   every 6 hours; "Refresh quota" always probes. `oauth_scope_missing` never
   blocks. `engine_pool` counts a blocked account as neither usable nor exhausted.
+  A quota probe pass whose outcome is `failed` / `oauth_scope_missing` counts as
+  an ok pass of the supervised `quota` loop: it does not increment `errors_total`,
+  and an event-driven loop whose latest pass is that outcome is `ok`. The account's
+  stored probe outcome is unchanged. Exceptions and every other failed code still
+  count as errors.
 - **Codex.** The probe runs `ARGUS_CODEX_BIN app-server` (or the client a Codex
   sign-in downloaded, [login clients](login-clients.spec.md) 3.4) in a throwaway
   `CODEX_HOME` holding only that account's `auth.json`, calls the read-only

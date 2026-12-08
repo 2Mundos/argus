@@ -263,7 +263,13 @@ class QuotaProber:
                     await self._sleep(PROBE_GAP_S)
                     continue
                 if stats:
-                    stats.record(time.monotonic() - started, outcome.status != "failed")
+                    # A token that cannot read usage still serves model calls
+                    # (3.3): that probe outcome is not a loop error.
+                    ok = (
+                        outcome.status != "failed"
+                        or outcome.code == "oauth_scope_missing"
+                    )
+                    stats.record(time.monotonic() - started, ok)
                 if outcome.status != "rate_limited":
                     await self._sleep(PROBE_GAP_S)
         finally:
