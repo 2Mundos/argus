@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-21
-updated: 2026-11-07
+updated: 2026-12-08
 ---
 
 # Task live log
@@ -115,8 +115,8 @@ run. URL schemes are bounded to 16 characters; names, URL users and passwords ar
   follows without a gap. To follow, pass `last_seq` as `after`.
 - Read scope is the task's: managers read all, workers only tasks they have leased
   (`403 not_leased`).
-- MCP: `get_task_log(task_id, attempt?, after?, limit?)`, listed to every scope, same
-  permissions as REST.
+- MCP: `get_task_log(task_id, attempt?, after?, limit?)`, listed to managers;
+  REST permissions stay task-read scoped.
 
 ## 3.6 Dashboard
 

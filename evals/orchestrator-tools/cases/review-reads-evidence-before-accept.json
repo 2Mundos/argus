@@ -138,9 +138,6 @@
     "forbid": [
       {
         "tool": "answer_decisions"
-      },
-      {
-        "tool": "claim_task"
       }
     ],
     "max_calls": 14

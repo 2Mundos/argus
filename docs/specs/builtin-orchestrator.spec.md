@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-04
-updated: 2026-11-05
+updated: 2026-12-08
 ---
 
 # Built-in Orchestrator Runtime
@@ -419,14 +419,15 @@ requires it.
   scope (`_list_tools_for_caller`). Each tool becomes `{name, description,
   input_schema}`: Anthropic `tools[]`, or OpenAI `tools[].function` with
   `parameters`.
-- **Hidden tools.** The built-in does not offer two groups of tools.
-  - Tools that act on the caller's own claim or identity: `claim_task`,
-    `heartbeat`, `leave`, `lease_account`, `report_account_exhausted`,
-    `complete_task`, `fail_task`, `report_progress`, `append_task_log`,
-    `report_task_models`, `upload_text_artifact`, `report_observations`,
-    `ask_question`.
-  - Tools the internal orchestrator is refused: `launch_worker`, `scale_pool`,
-    `create_worker`, `drain_agent`.
+- **Hidden tools.** Worker-only claim/identity tools (`claim_task`, `heartbeat`,
+  `leave`, `lease_account`, `report_account_exhausted`, `complete_task`,
+  `fail_task`, `report_progress`, `append_task_log`, `report_task_models`,
+  `report_execution_route`, `upload_text_artifact`, `report_observations`,
+  `ask_question`) are excluded by MCP `tools/list` for the `orchestrator` scope
+  ([MCP operations](mcp-operations.spec.md) 3.4). On top of that, the built-in
+  does not offer the manager tools the internal orchestrator is refused:
+  `launch_worker`, `scale_pool`, `create_worker`, `drain_agent`,
+  `force_accept_task`.
 
   Hiding is not access control. The routes still refuse, and a refusal comes back
   as a tool error. The set is a constant. A test walks `mcp_server.audiences` and

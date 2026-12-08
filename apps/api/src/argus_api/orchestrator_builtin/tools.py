@@ -14,25 +14,12 @@ from argus_api.orchestrator_builtin.client import ArgusClient
 from argus_api.orchestrator_builtin.models import ToolSpec
 from argus_api.orchestrator_builtin.transcript import ToolCall
 
-# Tools that act on the caller's own claim or identity, and tools the internal
-# orchestrator is refused. A test fails when a tool listed to the orchestrator
-# scope is in neither this set nor offered, so every new tool gets classified.
+# Manager tools the internal orchestrator is refused (worker-only tools are
+# already excluded by MCP `tools/list` for the orchestrator scope). A test fails
+# when a tool listed to the orchestrator scope is in neither this set nor offered,
+# so every new tool gets classified.
 HIDDEN = frozenset(
     {
-        "claim_task",
-        "report_execution_route",
-        "heartbeat",
-        "leave",
-        "lease_account",
-        "report_account_exhausted",
-        "complete_task",
-        "fail_task",
-        "report_progress",
-        "append_task_log",
-        "report_task_models",
-        "upload_text_artifact",
-        "report_observations",
-        "ask_question",
         "launch_worker",
         "scale_pool",
         "create_worker",
