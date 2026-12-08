@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-30
-updated: 2026-12-03
+updated: 2026-12-08
 ---
 
 # Session continuity: one attempt stays one session
@@ -180,7 +180,12 @@ waking a paused attempt.
 stays held in place. On `paused: true`, the NanoClaw channel stays inside
 `runTask` (does not call `finishTask()`, does not close the session container,
 does not record a final harness outcome, and keeps heartbeating to receive the
-resume steer).
+resume steer). A repeated `ASK`/`ASSIST` while the claim is paused answers
+`409 already_paused`; the channel treats it exactly like `paused: true` and stays
+inside `runTask`. The channel ends a paused attempt locally only when Argus ended the
+claim (heartbeat lease rejection, release, expiry) or the session is confirmed gone;
+any other `409` code that means the claim is lost (`stale_attempt`, `not_assignee`,
+`not_claimed`) still ends it, and `already_answered` still gets its nudge.
 
 ## 3.3 What ends the attempt
 
