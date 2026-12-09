@@ -894,7 +894,7 @@ async def test_fresh_oauth_material_resolves_as_bearer(
     grant = await resolver.resolve("lease-1", now=NOW)
     assert grant.credential.kind == "bearer"
     assert grant.scope.auth_mode == "oauth"
-    assert "www.googleapis.com" in grant.hosts
+    assert grant.hosts == hosts_for(GOOGLE_OAUTH)
 
 
 @pytest.mark.parametrize(
