@@ -37508,7 +37508,7 @@
     },
     "/api/fleet/workers": {
       "post": {
-        "description": "Create a pool from a template and request its first workers, in one\nconfirmed call. The pool is rebuilt server-side from the template; refusals\nhappen before anything is written. Success means *requested*.",
+        "description": "Create a pool from a template and request its first workers, in one\nconfirmed call. The pool is rebuilt server-side from the template; refusals\nhappen before anything is written. Success means *requested*. The\n`native-worker` template is refused with `409 worker_launch_host_only`: the\nhost launcher (`argus worker setup --native`) runs native workers.",
         "operationId": "create_worker_api_fleet_workers_post",
         "requestBody": {
           "content": {
@@ -39106,7 +39106,7 @@
     },
     "/api/pools/{name}": {
       "delete": {
-        "description": "Delete a pool definition (admin only). `confirm_name` must equal the\ncurrent name; `409 system_pool` for the internal orchestrator;\n`409 pool_in_use` while any instance is not terminated. Terminated instance\nrows for the pool are removed with it.",
+        "description": "Delete a pool definition (admin only). `confirm_name` must equal the\ncurrent name; `409 system_pool` for the internal orchestrator;\n`409 pool_in_use` while any instance is not terminated. Terminated instance\nrows for the pool are removed with it. For a `worker` pool this removes only\nthe definition: `argus worker remove` stops the host process.",
         "operationId": "delete_pool_api_pools__name__delete",
         "parameters": [
           {
@@ -39269,7 +39269,7 @@
         ]
       },
       "put": {
-        "description": "Create or replace a pool definition, including its replica cap (admin only).\nThe reconciler converges instances to it within seconds. This replaces `env`\nwhole; PATCH changes single variables without resending the others.\n`422 inprocess_system_only` for the in-process target: only enabling the\nbuilt-in orchestrator writes one.",
+        "description": "Create or replace a pool definition, including its replica cap (admin only).\nThe reconciler converges instances to it within seconds. A `worker` pool\n(registered by the host launcher) needs `desired_replicas` 0, else\n`409 worker_launch_host_only`. This replaces `env`\nwhole; PATCH changes single variables without resending the others.\n`422 inprocess_system_only` for the in-process target: only enabling the\nbuilt-in orchestrator writes one.",
         "operationId": "upsert_pool_api_pools__name__put",
         "parameters": [
           {
@@ -39377,7 +39377,7 @@
     },
     "/api/pools/{name}/launch": {
       "post": {
-        "description": "Request one more worker from the pool. Refused (nothing changes) when the\nnode cannot start it now. Success means *requested*: the reconciler starts\nthe instance next pass; follow it in `/instances`.",
+        "description": "Request one more worker from the pool. Refused (nothing changes) when the\nnode cannot start it now. Success means *requested*: the reconciler starts\nthe instance next pass; follow it in `/instances`. A `worker` runtime pool\nis `409 worker_launch_host_only`: only the host launcher starts it.",
         "operationId": "launch_worker_api_pools__name__launch_post",
         "parameters": [
           {
@@ -39436,7 +39436,7 @@
     },
     "/api/pools/{name}/scale": {
       "post": {
-        "description": "Set desired replicas. Orchestrators may scale up to `max_replicas`; asking\nfor more opens a decision for a human (`decision_id`) instead of failing.",
+        "description": "Set desired replicas. Orchestrators may scale up to `max_replicas`; asking\nfor more opens a decision for a human (`decision_id`) instead of failing.\nScaling a `worker` pool above 0 is `409 worker_launch_host_only`.",
         "operationId": "scale_pool_api_pools__name__scale_post",
         "parameters": [
           {

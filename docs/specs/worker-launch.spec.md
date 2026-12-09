@@ -293,19 +293,28 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
   network after `containers.run` (or before starting a container left in the
   `created` state), tolerates an already attached network, and removes a container
   it could not connect. Argus never creates or edits a network.
-- **Native worker template (`native-worker`, runtime `worker`).** Listed beside
-  the others and ready on same-host Docker when `ARGUS_WORKER_WORKSPACES_ROOT`,
-  `ARGUS_WORKER_AGENT_IMAGE` (present on the node), and the Credential Proxy
-  (`ARGUS_CREDENTIAL_PROXY_BIND`; otherwise `credential_proxy_disabled`) are set.
-  The pool it builds carries `WorkerOptions` and `WORKER_CAPABILITIES`; its
-  image is `ARGUS_WORKER_HOST_IMAGE` and must differ from the agent image. A
-  `worker` object on a pool of another runtime is refused, and remote Docker
-  hosts fail `same_host` preflight (native workers are same-host only). Creating,
-  patching, and validating start nothing; REST and MCP launch start `worker`
-  pools through the shared launch and reconciler path when the Credential Proxy
-  is enabled, and fail closed with `credential_proxy_disabled` when unset.
-  NanoClaw-only policy (`enforce_nanoclaw_*`, route bind, session quota) does not
-  apply to it.
+- **Native worker pools are launched by the host launcher only**
+  ([native worker](native-worker.spec.md) 3.7, decision 2). The `native-worker`
+  template (runtime `worker`) stays listed beside the others, never ready, with
+  one `host_launcher` check whose detail names `argus worker setup --native`.
+  Every launch or scale-up of a `worker` pool is refused with `409
+  worker_launch_host_only`, message "worker pools are launched only by the host
+  launcher: run `argus worker setup --native` on the machine running Argus":
+  `POST /api/fleet/workers` for `native-worker`, `POST /api/pools/{name}/launch`,
+  `POST /api/pools/{name}/scale` above 0, and `PUT` or `PATCH
+  /api/pools/{name}` with `desired_replicas` above 0, plus the MCP tools over
+  them. A refusal changes nothing and mints no bootstrap token. The launcher's
+  registration (`PUT` with `desired_replicas: 0`) and `PATCH` of other fields
+  still work. The capability report marks a `worker` pool not launchable with
+  that `host_launcher` blocker; the reconciler treats its desired count as 0, so
+  it reserves, starts and counts nothing for it and winds down any leftover
+  instance. Status (`GET /api/pools`, `GET /api/pools/{name}`, `inspect`) and
+  `DELETE` work as for any pool; deleting removes only the definition, and
+  `argus worker remove` on the host stops the process. A `worker` object on a
+  pool of another runtime is refused. Removed: the API launch path with its
+  `credential_proxy_disabled` and `same_host` gating, the
+  `ARGUS_WORKER_WORKSPACES_ROOT`, `ARGUS_WORKER_AGENT_IMAGE` and
+  `ARGUS_WORKER_HOST_IMAGE` settings, and the MCP `update_pool` `worker` option.
 - Pools record the `template` they came from (a field in the pool's config JSON,
   no migration). The pool editor preserves every field it does not show,
   including `docker.runtime`, `docker.network`, `docker.extra_networks`, and `nanoclaw`.

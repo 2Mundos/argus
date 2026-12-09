@@ -156,11 +156,20 @@ upstream NanoClaw checkout:
   `"worker"` on final retirement.
 - Decouple execution capability prefixes (`worker:*` / runtime-neutral) from
   `nanoclaw:*` while supporting both during Phases 3–5.
-- Entry points: REST (`GET /api/fleet/templates`, `POST /api/fleet/workers`,
-  `PUT /api/pools/{name}`, `PATCH /api/pools/{name}`), MCP (`list_worker_templates`,
-  `create_worker`, `update_pool`), dashboard (`PoolEditor`, `Onboarding`), and
-  launcher (`argus worker setup`, `status`, `remove`, `migrate`) all call the
-  same service functions.
+- Entry points: launch is host-launcher-only (3.7, decision 2). The launcher
+  (`argus worker setup --native`, `status`, `remove`, `migrate`) starts and
+  stops the host process and registers the pool with `PUT /api/pools/{name}` at
+  `desired_replicas: 0`. REST (`GET /api/pools`, `GET /api/pools/{name}`,
+  `PATCH /api/pools/{name}`, `DELETE /api/pools/{name}`,
+  `GET /api/fleet/templates`), MCP (`list_pools`, `list_worker_templates`,
+  `update_pool`, `delete_pool`) and the dashboard (Pools, `GuidedWorker`,
+  `Onboarding`) show status and offer removal. Every launch or scale-up of a
+  `worker` pool (`POST /api/fleet/workers`, `POST /api/pools/{name}/launch`,
+  `POST /api/pools/{name}/scale`, `PUT`/`PATCH` with `desired_replicas > 0`, and
+  the MCP tools over them) is refused with `409 worker_launch_host_only`, whose
+  message names `argus worker setup --native`
+  ([worker launch](worker-launch.spec.md)). All of them call the same service
+  functions.
 
 ## 3.4 Engine Support Matrix
 
@@ -172,7 +181,7 @@ Every existing engine has an explicit decision in the native worker:
 | **Codex** (`openai`) | Harness & Executor | **Supported.** Direct Codex CLI (`codex exec --json`), `bwrap` sandbox profile (`argus-codex-worker.seccomp.json` / `.apparmor`), hook trust, Credential Proxy (`openai_base_url` in `~/.codex/config.toml`, since the CLI ignores `OPENAI_BASE_URL`; or CONNECT). |
 | **Custom** (OpenRouter / OpenAI-compat) | Harness (bridge) & Executor (`opencode`, `codex`, `dsh`) | **Supported.** Reuses `anthropic-openai-bridge.mjs` and Credential Proxy. |
 | **Local** (Ollama / llama.cpp / vLLM) | Harness (bridge) & Executor | **Supported.** Local forwarder + bridge; no secret injection needed. |
-| **Cursor** (`agent`) | Executor | **Supported.** Host-side API-key exchange + non-secret sentinel `auth.json` + Credential Proxy scoped to `api2.cursor.sh` (`/agent.v1.*`, `/aiserver.v1.*`). |
+| **Cursor** (`agent`) | Executor | **Supported.** Host-side API-key exchange + non-secret sentinel `auth.json` + Credential Proxy scoped to `api2.cursor.sh` (`/agent.v1.*`, `/aiserver.v1.*`). `api_key` accounts stay off native workers until Mode B lands (3.7, decision 4). |
 | **Agy** (`google`) | Harness & Executor | **Supported.** Native Python `agy.py` session adapter + `argus-delegate agy` + Credential Proxy path-scoped injection. |
 | **Muse** (`muse`) | Harness & Executor | **Supported.** Native Python `muse.py` session adapter + `argus-delegate muse` + Credential Proxy scoped injection. |
 | **`dsh`** (opt-in) | Executor (`custom`/`local`) | **Supported** (opt-in behind `ARGUS_DSH_ENABLED=true`) via `argus-delegate dsh`. |
@@ -230,10 +239,8 @@ functional until Phase 6:
    upsert/patch, the `native-worker` template, `runtime: "worker"` in
    `execution.chains` with `worker:*` capability ids beside `nanoclaw:*`,
    migration 0104 (widens the `pools.runtime` check; NanoClaw rows copied
-   unchanged), capability checks (`worker_workspaces_root`, `worker_agent_image`,
-   `credential_proxy`, `worker_launch`), and the MCP `update_pool` `worker`
-   option. Launching a worker pool is refused ("native worker launch is not
-   available in this build") and the reconciler starts nothing for it.
+   unchanged). Launching a worker pool from the API is refused and the
+   reconciler starts nothing for it (3.7, decision 2).
    `review.chains` was removed by migration 0089; the reviewer walks
    `execution.chains`, so 3.3 needs no second setting.
    Step 3b is done in `apps/worker/` (see its README): the host supervisor skeleton
@@ -264,14 +271,17 @@ functional until Phase 6:
    `on_heartbeat`, `on_lease_changed`, `before_terminal` wired by
    `NativeAttemptHooks` in `hooks.py`); the after-attempt checkpoint step also
    runs when the claim is already gone.
-   Step 3e is done across the control-plane, dashboard, and launcher surfaces:
-   API/MCP (`fleet/{capabilities,runtimes,reconciler,service,templates}.py`,
-   `main.py`) launch `RuntimeKind.WORKER` pools on same-host Docker via the
-   shared service and reconciler path when the Credential Proxy is enabled and
-   refuse with `credential_proxy_disabled` (or `same_host` on remote Docker
-   hosts) otherwise; Dashboard (`pools.ts`, `catalogFixture.ts`,
-   `views/PoolEditor.tsx`, `views/GuidedWorker.tsx`, `views/Onboarding.tsx`)
-   creates and edits `worker` pools with `WorkerOptions`; and `deploy/argus`
+   Step 3e is done across the control-plane, dashboard, and launcher surfaces.
+   Launch is host-launcher-only (3.7, decision 2): the API, MCP and dashboard
+   never start a `RuntimeKind.WORKER` pool and refuse every launch or scale-up
+   with `409 worker_launch_host_only`; the reconciler starts and counts nothing
+   for one; the capability report carries a `host_launcher` blocker; the
+   `native-worker` template stays listed, never ready, as launcher guidance; and
+   the dashboard shows worker pools read-only with status and Remove. The
+   earlier API launch path (`credential_proxy_disabled` / `same_host` gating,
+   `ARGUS_WORKER_WORKSPACES_ROOT`, `ARGUS_WORKER_AGENT_IMAGE`,
+   `ARGUS_WORKER_HOST_IMAGE`, the MCP `update_pool` `worker` option and the
+   dashboard worker editor) is removed. `deploy/argus`
    adds `argus worker setup --native`, `status`, and `remove`, opening
    the Credential Proxy on the API container's own address, advertised as
    `bridge_ip():10256` (Linux Engine only), without OneCLI or PostgreSQL and supervising `argus-worker` from
@@ -306,6 +316,9 @@ functional until Phase 6:
    sample size), 100% pass on
    `security/acceptance.py` and `make integrations-acceptance`, zero orphan
    containers, and zero spurious `heartbeat timeout` exits.
+   *Phase 4 scope (2026-12-09):* dogfooding starts with Claude and Codex in
+   Mode A once tasks A and B have merged; Mode B is finished in parallel. The
+   Phase 5 gate above (50+ tasks, at least five per kept engine) is unchanged.
 6. **Phase 5 (Default Flip & Deprecation Release):** Make `argus-worker` +
    Credential Proxy + `builtin` orchestrator the default for one release cycle,
    publish multi-arch `argus-worker-agent` images in
@@ -328,17 +341,26 @@ functional until Phase 6:
    `argus worker remove --purge` retains cleanup of leftover `argus-onecli*`
    containers and volumes from older installs.
 
+## 3.7 Phase 4 decisions (2026-12-09)
+
+1. **Packaging.** Phase 4 installs `argus-worker` with `uv tool install` from
+   the repository and builds the agent image locally. Long term it ships as a
+   bundled `uv` virtualenv (Phase 5), not a single-file binary.
+2. **Host-launcher-only launch.** Worker pools are launched only by the host
+   launcher (`argus worker setup --native`); the API, MCP and dashboard show
+   their status and offer removal (3.3, Entry points). `argus worker remove`
+   stops the host process; deleting the pool only removes its definition.
+3. **Dogfooding order.** Phase 4 dogfooding starts with Claude and Codex in
+   Mode A once tasks A and B have merged; Mode B proceeds in parallel (3.6,
+   item 5).
+4. **Cursor.** Cursor `api_key` accounts stay off native workers until Mode B
+   lands ([credential proxy](credential-proxy.spec.md) §3.4 Open items).
+5. **Container lifetime.** One container per attempt by default; `keep_alive`
+   only decides whether the worker claims another task. Revisit after measuring
+   during dogfooding.
+
 # 4. Open Questions
 
-- **Launcher packaging (open, deferred from 3e):** `deploy/argus worker setup
-  --native` currently resolves `argus-worker` from `PATH` and fails clearly
-  when missing; whether `deploy/argus` later installs a bundled `uv`/Python
-  virtualenv or ships a single-file binary per architecture remains open.
-- **API reconciler vs host-supervised `argus-worker` (3e gap):** `deploy/argus`
-  provisions the `native` pool with `desired_replicas: 0` because
-  `reconciler.py` starts a `TargetKind.DOCKER` container on `pool.image`
-  whenever `desired_replicas > 0`, whereas `argus-worker` currently runs as a
-  host process under the launcher rather than a published host container.
 - **Docker Desktop proxy address (open):** the advertised address is also
   written into task containers, where `127.0.0.1` is the container itself, so
   loopback only suits host processes. `host.docker.internal:10256` may serve
@@ -351,20 +373,9 @@ functional until Phase 6:
 - Should the worker pool get its own policy settings (`ARGUS_WORKER_*`
   allowlists) before the launcher exists, or is the Credential Proxy readiness
   check enough for 3a? 3a adds none.
-- 3b starts one container per attempt and removes it afterwards, while
-  `keep_alive` here only decides whether the worker claims another task. Should 3d
-  keep the container (and its warm engine session) across tasks, as 3.3 says the
-  instance does, or is a fresh container per attempt the better isolation default?
 - When Phase 6 runs `NNNN_retire_nanoclaw.sql`, should retired `nanoclaw` pool
   rows remain visible read-only in the Pools archive view or be soft-archived
   with a one-click "recreate as native worker" action?
-- **Cursor `api_key` host exchange (Phase 3c):** Because `apps/worker` never
-  holds raw provider secrets, exchanging a Cursor `api_key` via
-  `POST https://api2.cursor.sh/auth/exchange_user_api_key` belongs in
-  `apps/api`'s Credential Proxy (`resolver.py` currently raises
-  `proxy_credential_unavailable` per [credential proxy](credential-proxy.spec.md)
-  §3.4 Open items). Decide whether `resolver.py` performs the exchange before
-  Phase 4 or `cursor` `api_key` accounts stay deferred on native workers.
 
 # 5. Constraints
 

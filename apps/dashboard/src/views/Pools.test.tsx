@@ -125,4 +125,21 @@ describe("Pools delete", () => {
     expect(mock.deletes).toHaveLength(0);
     expect(screen.getByRole("button", { name: "Delete pool" })).toHaveProperty("disabled", false);
   });
+
+  it("shows a native worker pool read-only, with status and a Remove that names the host command", async () => {
+    mock.list = [pool({ name: "native", runtime: "worker", template: "native-worker" })];
+    render(<Pools />);
+    expect(await screen.findByText(/Launched by the host launcher/)).toBeTruthy();
+    expect(screen.getByText("ok")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "+" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "−" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    expect(screen.getByText(/argus worker remove/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Confirm pool name"), { target: { value: "native" } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete pool" }));
+    await waitFor(() => expect(mock.deletes).toEqual([{ name: "native", confirm: "native" }]));
+  });
 });

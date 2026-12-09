@@ -191,12 +191,12 @@ async def update_pool(
     docker: dict | None = None,
     kubernetes: dict | None = None,
     nanoclaw: dict | None = None,
-    worker: dict | None = None,
 ) -> dict:
     """Change some of a pool's options, keeping the rest (admin only). Pass the
     pool's `version` as expected_version; 409 stale_version means it changed: read
     it again. `env` merges (null removes a key). Name, target, runtime are fixed;
-    `nanoclaw` and `worker` options belong to the pool's runtime."""
+    `nanoclaw` options belong to the nanoclaw runtime. A `worker` pool stays at
+    desired_replicas 0 (409 worker_launch_host_only)."""
     changes = {
         "image": image,
         "capabilities": capabilities,
@@ -209,7 +209,6 @@ async def update_pool(
         "docker": docker,
         "kubernetes": kubernetes,
         "nanoclaw": nanoclaw,
-        "worker": worker,
     }
     body = {k: v for k, v in changes.items() if v is not None}
     return await _call(
@@ -224,7 +223,8 @@ async def update_pool(
 async def delete_pool(ctx: Context, name: str, confirm_name: str) -> dict:
     """Delete a worker pool (admin only). `confirm_name` must equal the pool's
     current name. Refuses system pools and any still-live instance; scale to
-    zero and wait for termination first. Removes terminated instance rows."""
+    zero and wait for termination first. Removes terminated instance rows. For a
+    `worker` pool, `argus worker remove` on the host stops the process."""
     await _call(ctx, "DELETE", f"/pools/{name}", params={"confirm_name": confirm_name})
     return {"deleted": True, "name": name}
 

@@ -50,10 +50,14 @@ at the same version as Argus.
   `127.0.0.1` and the bridge address only, refuses Docker Desktop (no single
   address works for the host worker and task containers; see the native worker
   spec), omits all `argus-onecli*`/PostgreSQL resources and
-  `onecli.env`, creates the `native` pool with `WorkerOptions`, and supervises
-  `argus-worker` resolved from `PATH` (default `argus worker setup` keeps
-  NanoClaw + OneCLI unchanged; packaging `argus-worker` onto the host remains
-  open per [native worker](native-worker.spec.md) §4).
+  `onecli.env`, registers the `native` pool with `WorkerOptions` at
+  `desired_replicas: 0`, and supervises `argus-worker` resolved from `PATH`
+  (default `argus worker setup` keeps NanoClaw + OneCLI unchanged). This is the
+  only way a native worker starts: the API, MCP and dashboard refuse to launch
+  one (`409 worker_launch_host_only`) and only show status and remove the pool;
+  `argus worker remove` stops the host process. Phase 4 installs `argus-worker`
+  with `uv tool install` from the repository; Phase 5 ships it as a bundled `uv`
+  virtualenv ([native worker](native-worker.spec.md) 3.7, decisions 1 and 2).
 - No change to how the fleet starts, leases or isolates workers. The launcher
   produces the same settings `provision.sh` documents.
 

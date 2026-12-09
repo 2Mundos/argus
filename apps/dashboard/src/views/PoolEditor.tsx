@@ -200,16 +200,11 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
     setForm((f) => ({ ...f, [key]: value }));
   const id = (name: string) => `${uid}-${name}`;
   const nanoclaw = base?.runtime === "nanoclaw";
-  const isWorker = base
-    ? base.runtime === "worker"
-    : form.target === "docker" && form.runtime === "worker";
-  const twoRoleImages = nanoclaw || isWorker;
-  const runtime = nanoclaw ? "nanoclaw" : isWorker ? "worker" : "plain";
+  const runtime = base?.runtime === "nanoclaw" ? "nanoclaw" : "plain";
   // Prefer the live catalog; if a reload failed, keep using the last successful one for
   // host/agent cross-role checks so a catalog outage cannot skip that guard.
   const roleCatalog = catalog.status === "ready" ? catalog.catalog : lastKnownCatalog;
-  const rolesUnverified =
-    twoRoleImages && catalog.status !== "loading" && roleCatalog === undefined;
+  const rolesUnverified = nanoclaw && catalog.status !== "loading" && roleCatalog === undefined;
 
   function choices(role: ImageRole) {
     if (catalog.status === "loading") return { kind: "loading" } as const;
@@ -326,17 +321,16 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
         )}
         {!base && (
           <p className="hint">
-            This form creates a plain or native worker pool. NanoClaw pools are created with New
-            worker, which builds their options from the vetted template.
+            This form creates a plain worker pool. NanoClaw pools are created with New worker, which
+            builds their options from the vetted template.
           </p>
         )}
         {base && (
           <p className="hint">
             {base.target}/{base.runtime}
             {nanoclaw && ` · ${mode}`}
-            {base.template && ` · template ${base.template}`}. Runtime, target
-            {nanoclaw ? " and the NanoClaw install, socket and gateway options" : ""} cannot be
-            changed here{nanoclaw ? "; they are kept as stored" : ""}.
+            {base.template && ` · template ${base.template}`}. Runtime, target and the NanoClaw
+            install, socket and gateway options cannot be changed here; they are kept as stored.
           </p>
         )}
         <Field id={id("name")} label="Name" error={errors.name}>
@@ -351,20 +345,6 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
             />
           )}
         </Field>
-        {!base && form.target === "docker" && (
-          <Field id={id("runtime")} label="Runtime">
-            {() => (
-              <select
-                id={id("runtime")}
-                value={form.runtime}
-                onChange={(e) => set("runtime", e.target.value as PoolForm["runtime"])}
-              >
-                <option value="plain">plain (container speaks the Argus API)</option>
-                <option value="worker">worker (native worker with Credential Proxy)</option>
-              </select>
-            )}
-          </Field>
-        )}
 
         <fieldset>
           <legend>Images</legend>
@@ -384,9 +364,7 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
             help={
               nanoclaw
                 ? "The Docker image of the runtime host Argus starts for each instance (pool image): the NanoClaw host image. Not the agent image."
-                : isWorker
-                  ? "The Docker image of the runtime host (pool image), distinct from the worker agent image."
-                  : "The Docker image Argus starts for each instance (pool image). It must speak the Argus worker API."
+                : "The Docker image Argus starts for each instance (pool image). It must speak the Argus worker API."
             }
             value={form.image}
             stored={base?.image ?? ""}
@@ -395,21 +373,19 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
             onRetry={reloadCatalog}
             error={errors.image}
           />
-          {twoRoleImages && (
+          {nanoclaw && (
             <ImageField
               key={`agentImage-${rebaseKey}`}
               id={id("agentImage")}
-              label={nanoclaw ? "NanoClaw agent image" : "Worker agent image"}
+              label="NanoClaw agent image"
               role="agent"
               help={
-                nanoclaw
-                  ? base?.docker.runtime
-                    ? "The image of the agent containers the host starts (nanoclaw.agent_image). Sandboxed pools load it from the image archive into the instance's own daemon. Not the host image."
-                    : "The image of the agent containers the host starts (nanoclaw.agent_image). It must already be on the host's Docker daemon. Not the host image."
-                  : "The image of the ephemeral task containers the worker starts (worker.agent_image). Not the host image."
+                base?.docker.runtime
+                  ? "The image of the agent containers the host starts (nanoclaw.agent_image). Sandboxed pools load it from the image archive into the instance's own daemon. Not the host image."
+                  : "The image of the agent containers the host starts (nanoclaw.agent_image). It must already be on the host's Docker daemon. Not the host image."
               }
               value={form.agentImage}
-              stored={base?.nanoclaw?.agent_image ?? base?.worker?.agent_image ?? ""}
+              stored={base?.nanoclaw?.agent_image ?? ""}
               onChange={(v) => set("agentImage", v)}
               choices={choices("agent")}
               onRetry={reloadCatalog}
@@ -425,94 +401,6 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
             Allow mutable (tag-only) images that are missing locally
           </label>
         </fieldset>
-
-        {isWorker && (
-          <fieldset>
-            <legend>Native worker options</legend>
-            <Field
-              id={id("wsroot")}
-              label="Workspaces root"
-              help="Absolute path on the Docker host where per-instance task workspaces live (no 56-character limit)."
-              error={errors.workspacesRoot}
-            >
-              {(d) => (
-                <input
-                  id={id("wsroot")}
-                  value={form.workspacesRoot}
-                  placeholder="/var/lib/argus/workspaces"
-                  spellCheck={false}
-                  autoCapitalize="off"
-                  aria-describedby={d}
-                  aria-invalid={errors.workspacesRoot ? true : undefined}
-                  onChange={(e) => set("workspacesRoot", e.target.value)}
-                />
-              )}
-            </Field>
-            <div className="row">
-              <Field
-                id={id("ckpt")}
-                label="Checkpoint directory (optional)"
-                error={errors.checkpointDir}
-              >
-                {(d) => (
-                  <input
-                    id={id("ckpt")}
-                    value={form.checkpointDir}
-                    placeholder="/var/lib/argus/checkpoints"
-                    spellCheck={false}
-                    autoCapitalize="off"
-                    aria-describedby={d}
-                    aria-invalid={errors.checkpointDir ? true : undefined}
-                    onChange={(e) => set("checkpointDir", e.target.value)}
-                  />
-                )}
-              </Field>
-              <Field
-                id={id("rec")}
-                label="Workspace recovery directory (optional)"
-                error={errors.workspaceRecoveryDir}
-              >
-                {(d) => (
-                  <input
-                    id={id("rec")}
-                    value={form.workspaceRecoveryDir}
-                    placeholder="/var/lib/argus/recovery"
-                    spellCheck={false}
-                    autoCapitalize="off"
-                    aria-describedby={d}
-                    aria-invalid={errors.workspaceRecoveryDir ? true : undefined}
-                    onChange={(e) => set("workspaceRecoveryDir", e.target.value)}
-                  />
-                )}
-              </Field>
-            </div>
-            <Field
-              id={id("repos")}
-              label="Repositories (project=https://owner/repo per line)"
-              error={errors.repositories}
-            >
-              {(d) => (
-                <textarea
-                  id={id("repos")}
-                  rows={2}
-                  value={form.repositories}
-                  spellCheck={false}
-                  aria-describedby={d}
-                  aria-invalid={errors.repositories ? true : undefined}
-                  onChange={(e) => set("repositories", e.target.value)}
-                />
-              )}
-            </Field>
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={form.keepAlive}
-                onChange={(e) => set("keepAlive", e.target.checked)}
-              />
-              Keep worker alive across tasks
-            </label>
-          </fieldset>
-        )}
 
         <fieldset>
           <legend>Capacity</legend>
@@ -541,7 +429,7 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
                 />
               )}
             </Field>
-            {!twoRoleImages && (
+            {!nanoclaw && (
               <Field id={id("per")} label="Agents per instance" error={errors.agentsPerInstance}>
                 {(d) => (
                   <input
@@ -623,14 +511,7 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
                 <select
                   id={id("target")}
                   value={form.target}
-                  onChange={(e) => {
-                    const next = e.target.value as PoolForm["target"];
-                    setForm((f) => ({
-                      ...f,
-                      target: next,
-                      runtime: next === "kubernetes" ? "plain" : f.runtime,
-                    }));
-                  }}
+                  onChange={(e) => set("target", e.target.value as PoolForm["target"])}
                 >
                   <option value="docker">docker</option>
                   <option value="kubernetes">kubernetes (one Pod per instance)</option>

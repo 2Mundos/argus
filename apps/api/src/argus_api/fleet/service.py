@@ -25,6 +25,7 @@ from argus_core.fleet import (
     PoolInspection,
     PoolPatch,
     PoolUpsert,
+    RuntimeKind,
 )
 
 from argus_api.accounts import service as accounts
@@ -34,6 +35,10 @@ from argus_api.decisions import store as decisions
 from argus_api.errors import ConflictError, NotFoundError, ValidationFailedError
 from argus_api.events import record
 from argus_api.fleet import policy
+from argus_api.fleet.runtimes import (
+    WORKER_LAUNCH_HOST_ONLY,
+    WORKER_LAUNCH_HOST_ONLY_MESSAGE,
+)
 
 _CONFIG_FIELDS = (
     "env",
@@ -46,6 +51,16 @@ _CONFIG_FIELDS = (
     "worker",
     "template",
 )
+
+
+def require_not_worker_launch(runtime: str, desired_replicas: int = 1) -> None:
+    """Refuse asking the API for `worker` runtime instances (native worker 3.6,
+    decision 2): the host launcher runs `argus-worker` itself and registers its
+    pool with `desired_replicas` 0, which is the only value accepted here."""
+    if runtime == RuntimeKind.WORKER and desired_replicas > 0:
+        raise ConflictError(
+            WORKER_LAUNCH_HOST_ONLY_MESSAGE, code=WORKER_LAUNCH_HOST_ONLY
+        )
 
 
 async def get_pool(conn: aiosqlite.Connection, name: str) -> Pool:
@@ -83,6 +98,7 @@ async def upsert_pool(
         system = existing.system
         # System pools: only image (and nanoclaw agent image via patch) may change
         # through the normal upsert path used by patch; desired is set by enable.
+    require_not_worker_launch(body.runtime, body.desired_replicas)
     if REDACTED in body.env.values():
         # A redacted read round-tripped would overwrite the real value.
         raise ValidationFailedError(
@@ -274,6 +290,7 @@ async def scale(
     `policy` decision for a human instead of failing (3.5, 3.10)."""
     pool = await get_pool(tx.conn, name)
     require_not_system(pool, action="scale")
+    require_not_worker_launch(pool.runtime, desired)
     if desired > pool.max_replicas and scope is not Scope.ADMIN:
         decision_id = await decisions.open_decision(
             tx,
@@ -319,6 +336,7 @@ async def launch(tx: Tx, name: str, expected_desired: int | None, actor: str) ->
     so a repeated submit adds one worker."""
     pool = await get_pool(tx.conn, name)
     require_not_system(pool, action="launch")
+    require_not_worker_launch(pool.runtime)
     if expected_desired is not None and pool.desired_replicas != expected_desired:
         raise ConflictError(
             f"pool {name!r} now wants {pool.desired_replicas} replicas, not"

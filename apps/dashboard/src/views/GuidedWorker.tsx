@@ -36,6 +36,8 @@ export function GuidedWorkerForm(props: {
   const images = offeredImages(catalog, state);
   const gate = verdict(catalog, state, action.busy);
   const set = (change: Partial<GuidedState>) => setState((s) => ({ ...s, ...change }));
+  // Native workers are host processes only the launcher starts (native-worker spec 3.6).
+  const hostOnly = template?.runtime === "worker";
 
   // The catalog is re-read on "Re-check"; keep the choice if it still exists.
   useEffect(() => {
@@ -91,7 +93,8 @@ export function GuidedWorkerForm(props: {
       </fieldset>
 
       {!template && <p className="small muted">Choose a worker type to continue.</p>}
-      {template?.warning && (
+      {hostOnly && <HostLauncherGuidance />}
+      {template && !hostOnly && template.warning && (
         <div className="warning" role="alert">
           <strong>{template.warning}</strong>
           <label className="check">
@@ -104,7 +107,7 @@ export function GuidedWorkerForm(props: {
           </label>
         </div>
       )}
-      {template && readiness && !readiness.ready && (
+      {template && !hostOnly && readiness && !readiness.ready && (
         <p className="blocked" role="status">
           <strong>Not ready:</strong> {blockingReason(readiness)}
         </p>
@@ -116,7 +119,7 @@ export function GuidedWorkerForm(props: {
           ))}
         </ul>
       )}
-      {template && readiness && (
+      {template && !hostOnly && readiness && (
         <details className="setup">
           <summary>Setup details</summary>
           {readiness.missing.length > 0 && (
@@ -133,7 +136,7 @@ export function GuidedWorkerForm(props: {
         </details>
       )}
 
-      {template && (
+      {template && !hostOnly && (
         <fieldset>
           <legend>2. Details</legend>
           <div className="row">
@@ -188,7 +191,7 @@ export function GuidedWorkerForm(props: {
         </fieldset>
       )}
 
-      <details>
+      <details hidden={hostOnly}>
         <summary>Advanced</summary>
         <label>
           Capabilities (comma-separated)
@@ -235,24 +238,45 @@ export function GuidedWorkerForm(props: {
       </details>
 
       {error && <p className="error">{error}</p>}
-      {template && !gate.ready && gate.reason && <p className="small muted">{gate.reason}</p>}
+      {template && !hostOnly && !gate.ready && gate.reason && (
+        <p className="small muted">{gate.reason}</p>
+      )}
       <div className="actions">
         {props.onCancel && (
           <button type="button" onClick={props.onCancel}>
             Cancel
           </button>
         )}
-        <ActionButton
-          type="submit"
-          className="primary"
-          disabled={!gate.ready}
-          pending={action.busy}
-          pendingLabel="Creating…"
-        >
-          {`Create ${state.quantity} ${noun}`}
-        </ActionButton>
+        {!hostOnly && (
+          <ActionButton
+            type="submit"
+            className="primary"
+            disabled={!gate.ready}
+            pending={action.busy}
+            pendingLabel="Creating…"
+          >
+            {`Create ${state.quantity} ${noun}`}
+          </ActionButton>
+        )}
       </div>
     </form>
+  );
+}
+
+/** What replaces the form for a native worker: the dashboard never launches one. */
+function HostLauncherGuidance() {
+  return (
+    <div className="hint" role="note">
+      <p>
+        Native workers run as host processes that only the host launcher starts. On the machine
+        running Argus, run <code>argus worker setup --native</code>; the pool then appears in Pools
+        with its status, and <code>argus worker remove</code> stops it.
+      </p>
+      <p className="small">
+        Keep ARGUS_PUBLIC_URL set to the address workers use to reach this Argus (README, Run with
+        Docker).
+      </p>
+    </div>
   );
 }
 

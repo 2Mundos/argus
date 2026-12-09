@@ -43,7 +43,11 @@ export function Pools() {
         <PoolCard
           key={pool.name}
           pool={pool}
-          onEdit={pool.runtime === "builtin" ? undefined : () => setEditing(pool)}
+          onEdit={
+            pool.runtime === "builtin" || pool.runtime === "worker"
+              ? undefined
+              : () => setEditing(pool)
+          }
           onDelete={pool.system ? undefined : () => setDeleting(pool)}
         />
       ))}
@@ -74,7 +78,8 @@ function PoolCard({
   onDelete,
 }: {
   pool: Pool;
-  /** Absent for the built-in orchestrator: it has no image or node to edit. */
+  /** Absent for the built-in orchestrator (no image or node to edit) and for native
+   * worker pools (the host launcher owns them). */
   onEdit?: () => void;
   onDelete?: () => void;
 }) {
@@ -128,7 +133,14 @@ function PoolCard({
             ? "Built-in (in Argus)"
             : `${pool.image} · ${pool.target}/${pool.runtime}`}
         </span>
-        {pool.system ? (
+        {pool.runtime === "worker" ? (
+          <span className="scale">
+            <strong>{pool.desired_replicas}</strong>
+            <span className="muted small">
+              Launched by the host launcher (<code>argus worker setup --native</code>)
+            </span>
+          </span>
+        ) : pool.system ? (
           <span className="scale">
             <strong>
               {pool.live_instances} / {pool.desired_replicas}
@@ -166,7 +178,7 @@ function PoolCard({
         )}
         {onDelete && (
           <button type="button" className="link danger" onClick={onDelete}>
-            Delete
+            {pool.runtime === "worker" ? "Remove" : "Delete"}
           </button>
         )}
       </header>
@@ -272,11 +284,18 @@ export function DeletePool({
     <div className="overlay">
       <form className="dialog" onSubmit={submit} aria-label={`Delete ${pool.name}`}>
         <h2>Delete {pool.name}?</h2>
-        <p className="small">
-          This removes the pool definition and its terminated instance history. It cannot be undone.
-          Scale to zero and wait until every instance is terminated first; delete never stops
-          containers itself.
-        </p>
+        {pool.runtime === "worker" ? (
+          <p className="small">
+            This removes the pool definition from Argus. It does not stop the host process: run{" "}
+            <code>argus worker remove</code> on the machine running it.
+          </p>
+        ) : (
+          <p className="small">
+            This removes the pool definition and its terminated instance history. It cannot be
+            undone. Scale to zero and wait until every instance is terminated first; delete never
+            stops containers itself.
+          </p>
+        )}
         <label>
           Type <strong>{pool.name}</strong> to confirm
           <input

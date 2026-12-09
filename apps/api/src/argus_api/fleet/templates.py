@@ -30,7 +30,6 @@ from argus_core.fleet import (
     TargetKind,
     TemplateCatalog,
     TemplateDefaults,
-    WorkerOptions,
     WorkerTemplate,
 )
 from pydantic import ValidationError
@@ -40,6 +39,10 @@ from argus_api.errors import ConflictError, ValidationFailedError
 from argus_api.fleet import capabilities
 from argus_api.fleet.names import suggest
 from argus_api.fleet.policy import ROUTE_BIND_ENV, ROUTE_TOPOLOGY_ENV
+from argus_api.fleet.runtimes import (
+    WORKER_LAUNCH_HOST_ONLY,
+    WORKER_LAUNCH_HOST_ONLY_MESSAGE,
+)
 from argus_api.fleet.targets import TargetError, TargetInfo, TargetRegistry
 
 LABEL = "argus.worker"  # value "plain": the image speaks the Argus API
@@ -140,18 +143,16 @@ NATIVE_WORKER = TemplateDef(
     id="native-worker",
     name="Native worker",
     description="Argus's own native worker, with Credential Proxy access and no"
-    " OneCLI or PostgreSQL.",
+    " OneCLI or PostgreSQL. Launched by the host launcher only.",
     runtime=RuntimeKind.WORKER,
     warning=None,
     notes=(
-        "One agent per instance, by design.",
-        "Needs the Credential Proxy (ARGUS_CREDENTIAL_PROXY_BIND); serves workers on"
-        " this host only.",
+        "Launched by the host launcher only: create_worker and launch_worker refuse"
+        " it (worker_launch_host_only); the pool shows its status and can be removed.",
     ),
     setup=(
-        "Set ARGUS_WORKER_WORKSPACES_ROOT, ARGUS_WORKER_AGENT_IMAGE and"
-        " ARGUS_CREDENTIAL_PROXY_BIND on the Argus process (or run"
-        " `argus worker setup --native`).",
+        "Run `argus worker setup --native` on the machine running Argus; keep"
+        " ARGUS_PUBLIC_URL set to the address workers use to reach Argus.",
     ),
 )
 # Worker-create templates only; the orchestrator pool is created by enabling it.
@@ -163,10 +164,6 @@ NANOCLAW_IDS = (NANOCLAW_SANDBOX.id, NANOCLAW_SOCKET.id, NANOCLAW_ORCHESTRATOR.i
 LAUNCHER_WORKERS = (
     "Run `argus worker setup` on the machine running Argus: it provides the"
     " prerequisites listed here"
-)
-LAUNCHER_NATIVE_WORKERS = (
-    "Run `argus worker setup --native` on the machine running Argus: it provides"
-    " the prerequisites listed here"
 )
 LAUNCHER_PUBLIC_URL = (
     "Run `argus worker setup` (NanoClaw workers) or `argus up --docker` (other"
@@ -518,65 +515,6 @@ async def _judge_nanoclaw(
         )
 
 
-def _worker_options(settings: Settings) -> WorkerOptions:
-    return WorkerOptions(
-        workspaces_root=settings.worker_workspaces_root or "",
-        agent_image=settings.worker_agent_image or "",
-    )
-
-
-async def _judge_native_worker(
-    settings: Settings, f: _Facts, targets: TargetRegistry, r: _Report
-) -> None:
-    info = f.info
-    assert info is not None
-    r.add(
-        "same_host",
-        f.host is None,
-        "runs on the API host"
-        if f.host is None
-        else "native workers serve the API host only; remote Docker hosts are not"
-        " supported",
-        "Select the local node (This machine); remote Docker hosts are served by"
-        " NanoClaw",
-    )
-    for env, value in (
-        ("ARGUS_WORKER_WORKSPACES_ROOT", settings.worker_workspaces_root),
-        ("ARGUS_WORKER_AGENT_IMAGE", settings.worker_agent_image),
-    ):
-        r.add(
-            env.lower(),
-            bool(value),
-            f"{env} is {'set' if value else 'not set'}",
-            f"Set {env} on the Argus process",
-        )
-    for check in capabilities.worker_runtime_checks(
-        settings.credential_proxy_bind is not None
-    ):
-        r.merge(check)
-    if settings.worker_workspaces_root:
-        r.merge(
-            capabilities.path_check(
-                "worker_workspaces_root",
-                settings.worker_workspaces_root,
-                info.shares_filesystem,
-                is_dir=True,
-            ),
-            "Create the workspaces root directory",
-        )
-    if settings.worker_agent_image:
-        r.merge(
-            await _image(
-                targets,
-                f.host,
-                settings.worker_agent_image,
-                "worker_agent_image",
-                "",
-            ),
-            f"Load the worker agent image {settings.worker_agent_image} on the node",
-        )
-
-
 async def _judge_worker(
     settings: Settings, f: _Facts, targets: TargetRegistry, r: _Report
 ) -> list[ImageChoice]:
@@ -666,8 +604,7 @@ async def _judge(
             await _judge_nanoclaw(settings, f, targets, r, sandboxed=sandboxed)
             host_image, agent_image = _nanoclaw_images(settings, r, sandboxed)
         elif tpl.id == NATIVE_WORKER.id:
-            await _judge_native_worker(settings, f, targets, r)
-            host_image, agent_image = _worker_images(settings, r)
+            r.add("host_launcher", False, WORKER_LAUNCH_HOST_ONLY_MESSAGE)
         else:
             images = await _judge_worker(settings, f, targets, r)
     if settings.launcher and r.missing:
@@ -675,8 +612,6 @@ async def _judge(
             r.missing.insert(0, LAUNCHER_WORKERS)
         elif tpl.id == NANOCLAW_SANDBOX.id:
             r.missing.insert(0, LAUNCHER_SANDBOX)
-        elif tpl.id == NATIVE_WORKER.id:
-            r.missing.insert(0, LAUNCHER_NATIVE_WORKERS)
     return Readiness(
         node=f.option.id,
         ready=not r.missing,
@@ -725,37 +660,6 @@ def _nanoclaw_images(
             else "not checked",
         ),
     )
-
-
-def _worker_images(
-    settings: Settings, r: _Report
-) -> tuple[RuntimeImage | None, RuntimeImage | None]:
-    """The configured host and agent images for the native worker template."""
-    by_name = {c.name: c for c in r.checks}
-    agent_check = by_name.get("worker_agent_image")
-    host = (
-        RuntimeImage(
-            image=settings.worker_host_image,
-            source="config",
-            setting="ARGUS_WORKER_HOST_IMAGE",
-            present=None,
-            detail="host worker image",
-        )
-        if settings.worker_host_image
-        else None
-    )
-    agent = (
-        RuntimeImage(
-            image=settings.worker_agent_image,
-            source="config",
-            setting="ARGUS_WORKER_AGENT_IMAGE",
-            present=None if agent_check is None else agent_check.ok,
-            detail=agent_check.detail if agent_check else "not checked",
-        )
-        if settings.worker_agent_image
-        else None
-    )
-    return host, agent
 
 
 async def catalog(
@@ -859,6 +763,10 @@ def build_pool(
             f"unknown template {req.template!r}; known: {[t.id for t in TEMPLATES]}",
             code="unknown_template",
         )
+    if tpl_def.runtime == RuntimeKind.WORKER:
+        raise ConflictError(
+            WORKER_LAUNCH_HOST_ONLY_MESSAGE, code=WORKER_LAUNCH_HOST_ONLY
+        )
     node = next((n for n in cat.nodes if n.id == req.node), None)
     if node is None:
         raise ValidationFailedError(
@@ -919,26 +827,6 @@ def build_pool(
                 runtime=settings.nanoclaw_docker_runtime if sandboxed else None,
             ),
             nanoclaw=_nanoclaw_options(settings, sandboxed),
-            target=TargetKind.DOCKER,
-            desired_replicas=desired,
-            max_replicas=cap,
-            env=env,
-            template=tpl.id,
-        )
-    if tpl.id == NATIVE_WORKER.id:
-        if req.image is not None:
-            raise ValidationFailedError(
-                "this template's image is fixed by the server", code="unknown_image"
-            )
-        return name, PoolUpsert(
-            runtime=RuntimeKind.WORKER,
-            image=settings.worker_host_image,
-            capabilities=adv.capabilities
-            if adv and adv.capabilities is not None
-            else list(tpl.defaults.capabilities),
-            agents_per_instance=1,
-            docker=DockerOptions(host=host, extra_hosts=extra_hosts),
-            worker=_worker_options(settings),
             target=TargetKind.DOCKER,
             desired_replicas=desired,
             max_replicas=cap,

@@ -125,11 +125,7 @@ const presence = (present: boolean | null | undefined): string =>
 export function imageChoices(
   catalog: TemplateCatalog,
   role: ImageRole,
-  where: {
-    runtime: "plain" | "nanoclaw" | "worker";
-    target: "docker" | "kubernetes";
-    dockerHost: string;
-  },
+  where: { runtime: "plain" | "nanoclaw"; target: "docker" | "kubernetes"; dockerHost: string },
 ): ImageChoices {
   if (where.target === "kubernetes") {
     return {
@@ -159,7 +155,7 @@ export function imageChoices(
     if (t.runtime !== where.runtime) continue;
     const r = t.readiness.find((x) => x.node === node);
     if (!r) continue;
-    if (where.runtime === "nanoclaw" || where.runtime === "worker") {
+    if (where.runtime === "nanoclaw") {
       const img = role === "host" ? r.host_image : r.agent_image;
       if (img) {
         add(img.image, `configured in ${img.setting}; ${presence(img.present)}`);
@@ -171,10 +167,7 @@ export function imageChoices(
     }
   }
   if (where.runtime === "plain" && role === "agent") {
-    return {
-      kind: "manual-only",
-      reason: "Only NanoClaw and native worker pools have an agent image.",
-    };
+    return { kind: "manual-only", reason: "Only NanoClaw pools have an agent image." };
   }
   if (seen.size === 0) {
     return {
@@ -182,9 +175,7 @@ export function imageChoices(
       reason:
         where.runtime === "nanoclaw"
           ? `No ${role} image is configured for NanoClaw on this node.`
-          : where.runtime === "worker"
-            ? `No ${role} image is configured for native workers on this node.`
-            : "No Argus worker image was found on this node.",
+          : "No Argus worker image was found on this node.",
     };
   }
   return { kind: "options", options: [...seen.values()] };
@@ -197,7 +188,7 @@ export function otherRoleImages(
 ): Set<string> {
   const out = new Set<string>();
   for (const t of catalog?.templates ?? []) {
-    if (t.runtime !== "nanoclaw" && t.runtime !== "worker") continue;
+    if (t.runtime !== "nanoclaw") continue;
     for (const r of t.readiness) {
       const img = role === "host" ? r.agent_image : r.host_image;
       if (img) out.add(img.image);
@@ -210,14 +201,8 @@ export function otherRoleImages(
 
 export interface PoolForm {
   name: string;
-  runtime: "plain" | "worker";
   image: string;
   agentImage: string;
-  workspacesRoot: string;
-  checkpointDir: string;
-  workspaceRecoveryDir: string;
-  keepAlive: boolean;
-  repositories: string;
   capabilities: string;
   desired: string;
   max: string;
@@ -236,14 +221,8 @@ export interface PoolForm {
 
 export const FORM_FIELDS = [
   "name",
-  "runtime",
   "image",
   "agentImage",
-  "workspacesRoot",
-  "checkpointDir",
-  "workspaceRecoveryDir",
-  "keepAlive",
-  "repositories",
   "capabilities",
   "desired",
   "max",
@@ -268,14 +247,8 @@ const num = (v: number | null | undefined) => (v == null ? "" : String(v));
 export function toForm(pool?: Pool): PoolForm {
   return {
     name: pool?.name ?? "",
-    runtime: pool?.runtime === "worker" ? "worker" : "plain",
     image: pool?.image ?? "",
-    agentImage: pool?.nanoclaw?.agent_image ?? pool?.worker?.agent_image ?? "",
-    workspacesRoot: pool?.worker?.workspaces_root ?? "",
-    checkpointDir: pool?.worker?.checkpoint_dir ?? "",
-    workspaceRecoveryDir: pool?.worker?.workspace_recovery_dir ?? "",
-    keepAlive: pool?.worker?.keep_alive ?? true,
-    repositories: envText(pool?.worker?.repositories ?? {}),
+    agentImage: pool?.nanoclaw?.agent_image ?? "",
     capabilities: pool?.capabilities.join(", ") ?? "",
     desired: String(pool?.desired_replicas ?? 0),
     max: String(pool?.max_replicas ?? 3),
@@ -292,62 +265,6 @@ export function toForm(pool?: Pool): PoolForm {
     k8sContext: pool?.kubernetes?.context ?? "",
     k8sNamespace: pool?.kubernetes?.namespace ?? "default",
   };
-}
-
-function absPathError(value: string, label: string, required: boolean): string | undefined {
-  const v = value.trim();
-  if (!v) return required ? `${label} is required.` : undefined;
-  if (!v.startsWith("/")) return `${label} must be an absolute path starting with /.`;
-  return undefined;
-}
-
-function isRepoUrl(raw: string): boolean {
-  try {
-    const u = new URL(raw);
-    const parts = u.pathname.split("/").filter(Boolean);
-    return (
-      u.protocol === "https:" &&
-      Boolean(u.hostname) &&
-      !u.username &&
-      !u.password &&
-      !u.search &&
-      !u.hash &&
-      parts.length === 2
-    );
-  } catch {
-    return false;
-  }
-}
-
-export function parseRepositories(text: string): {
-  repositories: Record<string, string>;
-  error?: string;
-} {
-  const repositories: Record<string, string> = {};
-  for (const [i, raw] of text.split("\n").entries()) {
-    const line = raw.trim();
-    if (!line) continue;
-    const at = line.indexOf("=");
-    if (at <= 0) {
-      return { repositories, error: `Line ${i + 1}: expected project=https://owner/repository.` };
-    }
-    const project = line.slice(0, at).trim();
-    const url = line.slice(at + 1).trim();
-    if (!project) {
-      return { repositories, error: `Line ${i + 1}: project name is required.` };
-    }
-    if (project in repositories) {
-      return { repositories, error: `Line ${i + 1}: ${project} is set twice.` };
-    }
-    if (!isRepoUrl(url)) {
-      return {
-        repositories,
-        error: `Line ${i + 1}: repository must be an HTTPS owner/repository URL.`,
-      };
-    }
-    repositories[project] = url;
-  }
-  return { repositories };
 }
 
 function wholeNumber(text: string, label: string, min: number, max?: number): number | string {
@@ -384,17 +301,10 @@ export function buildPool(
   const before = toForm(base);
   const changed = (f: keyof PoolForm) => !base || draft[f] !== before[f];
   const nanoclaw = base?.runtime === "nanoclaw";
-  const isWorker = base
-    ? base.runtime === "worker"
-    : draft.target === "docker" && draft.runtime === "worker";
-  const twoRoleImages = nanoclaw || isWorker;
-  const roleLabel = isWorker ? "worker" : "NanoClaw";
 
   const desired = wholeNumber(draft.desired, "Desired replicas", 0);
   const max = wholeNumber(draft.max, "Max replicas", 0, 1000);
-  const perInstance = twoRoleImages
-    ? 1
-    : wholeNumber(draft.agentsPerInstance, "Agents per instance", 1, 50);
+  const perInstance = wholeNumber(draft.agentsPerInstance, "Agents per instance", 1, 50);
   if (typeof desired === "string") errors.desired = desired;
   if (typeof max === "string") errors.max = max;
   if (typeof perInstance === "string") errors.agentsPerInstance = perInstance;
@@ -417,32 +327,19 @@ export function buildPool(
   if (changed("image") || !base) {
     const why = imageRefError(draft.image);
     if (why) errors.image = why;
-    else if (twoRoleImages && otherRoleImages(catalog, "host").has(draft.image.trim())) {
-      errors.image = `${draft.image.trim()} is the ${roleLabel} agent image. The host image is the Docker image of the runtime host; set the agent image in its own field.`;
+    else if (otherRoleImages(catalog, "host").has(draft.image.trim())) {
+      errors.image = `${draft.image.trim()} is the NanoClaw agent image. The host image is the Docker image of the runtime host; set the agent image in its own field.`;
     }
   } else if (!draft.image.trim()) errors.image = "Enter an image reference.";
-  if ((nanoclaw && changed("agentImage")) || (isWorker && (changed("agentImage") || !base))) {
+  if (nanoclaw && changed("agentImage")) {
     const why = imageRefError(draft.agentImage);
     if (why) errors.agentImage = why;
     else if (otherRoleImages(catalog, "agent").has(draft.agentImage.trim())) {
-      errors.agentImage = `${draft.agentImage.trim()} is the ${roleLabel} host image. The agent image is what the host starts for each agent; set the host image in its own field.`;
+      errors.agentImage = `${draft.agentImage.trim()} is the NanoClaw host image. The agent image is what the host starts for each agent; set the host image in its own field.`;
     }
   }
-  if (twoRoleImages && draft.image.trim() && draft.image.trim() === draft.agentImage.trim()) {
+  if (nanoclaw && draft.image.trim() && draft.image.trim() === draft.agentImage.trim()) {
     errors.agentImage = "The host image and the agent image are different images; these are equal.";
-  }
-
-  let parsedRepos: Record<string, string> = base?.worker?.repositories ?? {};
-  if (isWorker) {
-    const wsErr = absPathError(draft.workspacesRoot, "Workspaces root", true);
-    if (wsErr) errors.workspacesRoot = wsErr;
-    const ckErr = absPathError(draft.checkpointDir, "Checkpoint directory", false);
-    if (ckErr) errors.checkpointDir = ckErr;
-    const recErr = absPathError(draft.workspaceRecoveryDir, "Workspace recovery directory", false);
-    if (recErr) errors.workspaceRecoveryDir = recErr;
-    const repos = parseRepositories(draft.repositories);
-    if (repos.error) errors.repositories = repos.error;
-    parsedRepos = repos.repositories;
   }
 
   const parsed = parseEnv(draft.env, base?.env ?? {});
@@ -479,24 +376,12 @@ export function buildPool(
     memory_mb: memoryMb,
     allow_mutable_images: draft.allowMutableImages,
   };
-  const workerPayload = isWorker
-    ? {
-        ...(base?.worker ?? {}),
-        workspaces_root: draft.workspacesRoot.trim(),
-        agent_image: draft.agentImage.trim(),
-        checkpoint_dir: draft.checkpointDir.trim() || null,
-        workspace_recovery_dir: draft.workspaceRecoveryDir.trim() || null,
-        keep_alive: draft.keepAlive,
-        repositories: parsedRepos,
-      }
-    : undefined;
 
   if (!base) {
     return {
       errors,
       body: {
         ...common,
-        ...(isWorker && { runtime: "worker", worker: workerPayload }),
         target: draft.target,
         env: parsed.env,
         docker,
@@ -530,22 +415,6 @@ export function buildPool(
   if (nanoclaw && base.nanoclaw && changed("agentImage")) {
     body.nanoclaw = { ...base.nanoclaw, agent_image: draft.agentImage.trim() };
   }
-  if (
-    isWorker &&
-    base.worker &&
-    (
-      [
-        "agentImage",
-        "workspacesRoot",
-        "checkpointDir",
-        "workspaceRecoveryDir",
-        "keepAlive",
-        "repositories",
-      ] as const
-    ).some(changed)
-  ) {
-    body.worker = workerPayload;
-  }
   return { errors, body, unchanged: Object.keys(body).length === 0 };
 }
 
@@ -555,12 +424,6 @@ export function buildPool(
 const SERVER_FIELD: Record<string, keyof PoolForm> = {
   image: "image",
   "nanoclaw.agent_image": "agentImage",
-  "worker.agent_image": "agentImage",
-  "worker.workspaces_root": "workspacesRoot",
-  "worker.checkpoint_dir": "checkpointDir",
-  "worker.workspace_recovery_dir": "workspaceRecoveryDir",
-  "worker.keep_alive": "keepAlive",
-  "worker.repositories": "repositories",
   capabilities: "capabilities",
   desired_replicas: "desired",
   max_replicas: "max",
@@ -590,8 +453,7 @@ export function poolErrors(err: unknown): FieldErrors {
     const field =
       SERVER_FIELD[path] ??
       SERVER_FIELD[path.split(".").slice(0, 2).join(".")] ??
-      (path.startsWith("env.") ? "env" : undefined) ??
-      (path.startsWith("worker.repositories.") ? "repositories" : undefined);
+      (path.startsWith("env.") ? "env" : undefined);
     if (field && at >= 0) add(field, d.slice(at + 2));
   }
   if (Object.keys(out).length === 0) add("form", err.message);
