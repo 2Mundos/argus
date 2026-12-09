@@ -16,7 +16,12 @@ from urllib.parse import urlsplit
 
 from argus_core.accounts import AccountLease, ExhaustedReport
 from argus_core.agents import AgentRuntime, AgentState
-from argus_core.logging import register_redacted_secret, unregister_redacted_secret
+from argus_core.logging import (
+    log_context,
+    log_span,
+    register_redacted_secret,
+    unregister_redacted_secret,
+)
 from argus_core.tasks import ClaimedTask, TaskResult
 
 from argus_worker.api_client import (
@@ -139,6 +144,14 @@ class Worker:
             s.bootstrap_token, s.name, list(s.capabilities)
         )
         self.heartbeat_interval_s = reg.heartbeat_interval_s
+        agent_id = reg.agent.get("id")
+        with log_context(
+            agent_id=agent_id if isinstance(agent_id, str) else None,
+            instance_id=s.instance_id,
+        ):
+            await self._run_registered()
+
+    async def _run_registered(self) -> None:
         # Anything a crashed predecessor of this instance left behind goes first.
         await self.runner.reap_orphans()
         if on_startup := getattr(self.hooks, "on_startup", None):
@@ -232,12 +245,17 @@ class Worker:
 
     async def _heartbeat_loop(self) -> None:
         while not self.stop.is_set():
-            try:
-                await self.beat()
-            except ArgusError as err:
-                log.warning("heartbeat failed: %s", err)
-            except Exception:  # transport error: try again next beat
-                log.exception("heartbeat error")
+            cur = self.current
+            with log_context(
+                task_id=cur.task.id if cur else None,
+                attempt=cur.number if cur else None,
+            ):
+                try:
+                    await self.beat()
+                except ArgusError as err:
+                    log.warning("heartbeat failed: %s", err)
+                except Exception:  # transport error: try again next beat
+                    log.exception("heartbeat error")
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.stop.wait(), self.heartbeat_interval_s)
 
@@ -277,7 +295,10 @@ class Worker:
                 return await self._after_claim_error(err)
             if task is None:
                 continue
-            await self._run_attempt(task)
+            # Everything the attempt spawns (session pump, relays) inherits this.
+            with log_context(task_id=task.id, attempt=task.attempt):
+                log.info("task claimed")
+                await self._run_attempt(task)
             self.tasks_run += 1
             if not s.options.keep_alive:
                 return
@@ -343,9 +364,10 @@ class Worker:
     async def _run_attempt(self, task: ClaimedTask) -> None:
         leases: dict[Role, AccountLease] = {}
         try:
-            leases = await self._claim_leases(task)
-            if self.ca is not None:
-                await self.ca.refresh(self.client)
+            async with log_span(log, "leases"):
+                leases = await self._claim_leases(task)
+                if self.ca is not None:
+                    await self.ca.refresh(self.client)
         except ArgusError as err:
             await self._preflight_failed(task, err)
             for role in ("engine", "executor"):
@@ -357,7 +379,10 @@ class Worker:
         if hooks is None:
             await self._run_container(task, leases)
             return
-        refusal = await hooks.before_start(task)
+        async with log_span(log, "preflight") as span:
+            refusal = await hooks.before_start(task)
+            if refusal is not None:
+                span.set_outcome("refused")
         if refusal is not None:
             await self._block_refused(task, refusal)
             for role in leases:
@@ -368,7 +393,8 @@ class Worker:
         try:
             await self._run_container(task, leases)
         finally:
-            await hooks.after_attempt(task, completed=task.id in self._completed)
+            async with log_span(log, "checkpoint"):
+                await hooks.after_attempt(task, completed=task.id in self._completed)
             self._completed.discard(task.id)
 
     async def _block_refused(self, task: ClaimedTask, refusal: Refusal) -> None:
@@ -408,7 +434,8 @@ class Worker:
             host_gateway=needs_host_gateway(leases["engine"], leases.get("executor")),
         )
         try:
-            await self.runner.start(spec)
+            async with log_span(log, "container_start"):
+                await self.runner.start(spec)
         except (DockerError, ValueError) as err:
             await self._deliver_fail(task, f"container start failed: {err}")
             return
@@ -470,7 +497,12 @@ class Worker:
             while True:
                 if pending is None:
                     pending = asyncio.ensure_future(cur.session.next_directive())
-                kind, value = await self._race(cur, pending)
+                async with log_span(
+                    log, "session_turn", provider=leases["engine"].provider
+                ) as turn:
+                    kind, value = await self._race(cur, pending)
+                    if kind in ("lost", "stop"):
+                        turn.set_outcome("lost" if kind == "lost" else "cancelled")
                 if kind in ("lost", "stop"):
                     return
                 if kind == "exited":
@@ -528,12 +560,13 @@ class Worker:
                 unregister_redacted_secret(secret)
 
     async def _teardown(self, cur: Attempt) -> None:
-        with contextlib.suppress(Exception):
-            await cur.session.flush()
-        with contextlib.suppress(Exception):
-            await cur.session.stop()
-        with contextlib.suppress(Exception):
-            await self.runner.stop(cur.container, self.settings.stop_grace_s)
+        with log_span(log, "teardown"):
+            with contextlib.suppress(Exception):
+                await cur.session.flush()
+            with contextlib.suppress(Exception):
+                await cur.session.stop()
+            with contextlib.suppress(Exception):
+                await self.runner.stop(cur.container, self.settings.stop_grace_s)
         if cur.exited is not None:
             cur.exited.cancel()
         self.current = None if self.current is cur else self.current
@@ -701,6 +734,20 @@ class Worker:
         """One report with the NanoClaw delivery rules. A transient failure is
         retried; a rejected report nudges the session once and asks it again; a
         permanent rejection fails the task with `channel_error`."""
+        async with log_span(log, "report", kind=d.kind) as span:
+            try:
+                return await self._send_retrying(cur, d, make)
+            except ArgusError as err:
+                paused = err.status == 409 and err.code == "already_paused"
+                span.set_outcome(
+                    "ok" if paused else "lost" if err.claim_lost else "error"
+                )
+                raise
+            except (Nudged, GaveUp):
+                span.set_outcome("refused")
+                raise
+
+    async def _send_retrying(self, cur: Attempt, d: Directive, make: Any) -> Any:
         for _ in range(MAX_TRANSIENT_RETRIES):
             try:
                 return await make()
@@ -735,6 +782,12 @@ class Worker:
         reason: str = "worker_fail",
         *,
         oom_kill: bool = False,
+    ) -> None:
+        async with log_span(log, "report", kind="fail"):
+            await self._deliver_fail_retrying(task, error, reason, oom_kill)
+
+    async def _deliver_fail_retrying(
+        self, task: ClaimedTask, error: str, reason: str, oom_kill: bool
     ) -> None:
         for _ in range(MAX_TRANSIENT_RETRIES):
             try:

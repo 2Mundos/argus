@@ -52,7 +52,7 @@ Every spec in this directory with its status, kept in sync by
 | [Live work](live-work.spec.md) | `implemented` |
 | [Local Strata harness (NanoClaw failover)](local-harness.spec.md) | `implemented` |
 | [Local workers](local-workers.spec.md) | `implemented` |
-| [Structured Logging and Request Correlation Spec](logging.spec.md) | `partial` |
+| [Structured Logging and Request Correlation Spec](logging.spec.md) | `implemented` |
 | [Login clients](login-clients.spec.md) | `implemented` |
 | [MCP operations](mcp-operations.spec.md) | `implemented` |
 | [Model-Facing Evals](model-facing-evals.spec.md) | `implemented` |

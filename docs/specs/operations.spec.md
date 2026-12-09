@@ -28,6 +28,7 @@ and the dashboard's Home.
 
 - A metrics store, dashboards, alerting rules, or log aggregation. Argus exposes
   facts; storing and alerting on them is the operator's stack (single-node 2).
+  Process logs and request correlation are in [logging](logging.spec.md).
 - Distributed tracing or per-request latency histograms in v1.
 - Business-level SLOs. The metrics make queue age and failure rates visible; what
   counts as healthy for a fleet is the operator's call.

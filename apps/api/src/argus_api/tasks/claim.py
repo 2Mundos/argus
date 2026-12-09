@@ -1,8 +1,9 @@
 """Claiming: handing a queued task and its lease to a worker."""
 
 import json
+import logging
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import aiosqlite
@@ -38,6 +39,30 @@ from argus_api.tasks.reasons import (
     RUNTIME_PREPARING_NOTE,
 )
 from argus_api.tasks.transitions import _apply, _budget_block
+
+log = logging.getLogger(__name__)
+
+# One INFO summary per agent per minute for a claim that finds nothing; the rest are
+# DEBUG. Bounded so a long-lived process cannot grow it without limit.
+_MISS_INTERVAL = timedelta(seconds=60)
+_MISS_TABLE_MAX = 1024
+_last_miss_info: dict[tuple[str, str], datetime] = {}
+
+
+def _log_miss(tx: Tx, agent_id: str, reason: str, **counts: int) -> None:
+    """Report a 204 claim from facts already known: no extra query."""
+    key = (agent_id, reason)
+    last = _last_miss_info.get(key)
+    info = reason != "no_match" and (last is None or tx.now - last >= _MISS_INTERVAL)
+    if info:
+        if len(_last_miss_info) >= _MISS_TABLE_MAX and key not in _last_miss_info:
+            _last_miss_info.clear()
+        _last_miss_info[key] = tx.now
+    log.log(
+        logging.INFO if info else logging.DEBUG,
+        "claim found nothing",
+        extra={"fields": {"agent_id": agent_id, "reason": reason, **counts}},
+    )
 
 
 async def _on_stale_host(conn: aiosqlite.Connection, agent_id: str) -> bool:
@@ -98,6 +123,7 @@ async def claim(
             code=f"agent_{state}",
         )
     if await _on_stale_host(tx.conn, agent_id):
+        _log_miss(tx, agent_id, "stale_host")
         return None
     await _check_engine_lease(tx, agent_id)
     if runtime_providers and await _record_runtime_providers(
@@ -136,15 +162,23 @@ async def claim(
         " ORDER BY priority DESC, created_at, id",
         (ts(tx.now), json.dumps(capabilities)),
     ) as cur:
-        candidates = await cur.fetchall()
+        candidates = list(await cur.fetchall())
     gated = bool(runtime_providers) and await manages_accounts(tx.conn)
     row = None
     runtime_gates: dict[str, Any] = {}
+    skipped = {
+        "quota_wait": 0,
+        "budget_exhausted": 0,
+        "runtime_gate": 0,
+        "execution_chain": 0,
+        "no_account": 0,
+    }
     for candidate in candidates:
         from argus_api.tasks.execution_routes import EXHAUSTED, WAIT, resolve
 
         execution = await resolve(tx.conn, candidate)
         if quota_wait and (execution is None or execution.bypass):
+            skipped["quota_wait"] += 1
             continue
         # A spent budget starts no attempt: the task blocks instead (task cost 3.6).
         if (spent := await task_cost.exhausted_reason(tx.conn, candidate)) is not None:
@@ -156,6 +190,7 @@ async def claim(
                 set_=_budget_block(spent),
                 data={"reason": BUDGET_EXHAUSTED, "error": spent},
             )
+            skipped["budget_exhausted"] += 1
             continue
         project = candidate["project"]
         if project not in runtime_gates:
@@ -176,6 +211,7 @@ async def claim(
                     },
                     data={"reason": RUNTIME_FAILED, "error": blocked.reason},
                 )
+            skipped["runtime_gate"] += 1
             continue
         if execution is not None and not execution.bypass:
             if execution_admission is not None and await execution_admission(
@@ -197,8 +233,10 @@ async def claim(
                     set_={"block_reason": reason},
                     data={"reason": reason},
                 )
+            skipped["execution_chain"] += 1
             continue
         if quota_wait:
+            skipped["quota_wait"] += 1
             continue
         pinned = candidate["harness_account"]
         if (
@@ -233,7 +271,12 @@ async def claim(
                 set_={"block_reason": AWAITING_QUOTA},
                 data={"reason": AWAITING_QUOTA},
             )
+        skipped["no_account"] += 1
     if row is None:
+        if candidates:
+            _log_miss(tx, agent_id, "candidates_skipped", **skipped)
+        else:
+            _log_miss(tx, agent_id, "no_match")
         return None
     attempt = row["attempt"] + 1
     # The runtime-preparing note outlives its hold only if no wake cleared it: a
@@ -273,6 +316,9 @@ async def claim(
     await record_lease_grant(tx, row["id"], agent_id, attempt)
     task = await get_task(tx.conn, row["id"])
     await _snapshot_attempt(tx, task, agent_id)
+    fields = {"task_id": row["id"], "attempt": attempt, "agent_id": agent_id}
+    # Only once the claim has committed: the caller may still roll it back.
+    tx.after_commit.append(lambda: log.info("task claimed", extra={"fields": fields}))
     return task
 
 
