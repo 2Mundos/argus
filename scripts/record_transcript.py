@@ -28,6 +28,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -39,7 +40,9 @@ from argus_core.redact import redact as redact_credentials
 
 REPO = Path(__file__).resolve().parents[1]
 ROOT = REPO / "integrations/nanoclaw/fixtures/transcripts"
-DERIVE = REPO / "integrations/nanoclaw/transcripts-derive.ts"
+NANOCLAW = REPO / "integrations/nanoclaw"
+TOOLS = REPO / "packages/worker-tools"
+DERIVE = NANOCLAW / "transcripts-derive.ts"
 MAX_BYTES = 200 * 1024
 STRING_CAPS = (2000, 500, 120)
 STDERR_MAX_BYTES = 16 * 1024  # the server's stderr-tail artifact bound
@@ -137,19 +140,24 @@ def record(db: sqlite3.Connection, task_id: str, attempt: int) -> list[str]:
 def derive(engine: str, output: Path, stderr: Path | None = None) -> str:
     """expected.json text: what the channel's parsers and the server's session-tail
     classification derive from the recording (its output and, if any, stderr.txt)."""
+    # The deriver imports ./engines/* as installed; stage that layout from both trees.
+    skip = shutil.ignore_patterns("fixtures", "tests", "node_modules", "__pycache__")
     try:
-        out = subprocess.run(
-            [
-                "bun",
-                str(DERIVE),
-                engine,
-                str(output),
-                *([str(stderr)] if stderr else []),
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(NANOCLAW, tmp, ignore=skip, dirs_exist_ok=True)
+            shutil.copytree(TOOLS, tmp, ignore=skip, dirs_exist_ok=True)
+            out = subprocess.run(
+                [
+                    "bun",
+                    str(Path(tmp) / DERIVE.name),
+                    engine,
+                    str(output),
+                    *([str(stderr)] if stderr else []),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
     except FileNotFoundError:
         raise SystemExit("bun is not installed; it derives expected.json") from None
     except subprocess.CalledProcessError as e:
