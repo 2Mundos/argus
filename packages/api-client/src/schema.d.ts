@@ -2547,6 +2547,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/proxy/ca.pem": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Proxy Ca
+         * @description Return the public PEM certificate of the install's credential-proxy CA so
+         *     host-native workers can bind-mount it read-only into task containers.
+         */
+        get: operations["get_proxy_ca_api_proxy_ca_pem_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/routines/{routine_id}": {
         parameters: {
             query?: never;
@@ -5700,6 +5721,12 @@ export interface components {
              * @default []
              */
             capabilities?: string[];
+            /**
+             * Credential Delivery
+             * @default inline
+             * @enum {string}
+             */
+            credential_delivery?: "inline" | "proxy";
             /**
              * Runtime Providers
              * @default []
@@ -11545,12 +11572,17 @@ export interface components {
         /**
          * ProxyDelivery
          * @description How a proxy lease reaches its upstream: the opaque lease token to present
-         *     where the credential would go, and the proxy base URL for the lease's provider
-         *     (none when the provider has no direct base-URL route).
+         *     where the credential would go, the Mode A direct reverse-proxy base URL (none
+         *     when the provider uses Mode B CONNECT only), and the agent's Mode B CONNECT
+         *     proxy URL and password.
          */
         ProxyDelivery: {
             /** Base Url */
             base_url?: string | null;
+            /** Connect Password */
+            connect_password?: string | null;
+            /** Connect Url */
+            connect_url?: string | null;
             /** Token */
             token: string;
         };
@@ -20242,6 +20274,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_proxy_ca_api_proxy_ca_pem_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
         };

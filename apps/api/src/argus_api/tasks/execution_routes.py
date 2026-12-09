@@ -364,6 +364,7 @@ async def _reserve_selector(
     *,
     reuse: bool = False,
     exclude: Collection[str] = (),
+    proxy: bool = False,
 ) -> tuple[AccountLease, ResolvedSelector]:
     """Lease the pinned account, or the best usable one when `account_id` is None.
 
@@ -386,6 +387,7 @@ async def _reserve_selector(
                     served,
                     reuse,
                     rejected,
+                    proxy=proxy,
                 )
         except AccountRejected as exc:
             if account_id is not None:
@@ -406,6 +408,8 @@ async def _reserve_account(
     served: Mapping[str, tuple[str, ...] | None] | None,
     reuse: bool,
     rejected: set[str],
+    *,
+    proxy: bool = False,
 ) -> tuple[AccountLease, ResolvedSelector]:
     from argus_api.accounts import service as accounts
 
@@ -422,6 +426,7 @@ async def _reserve_account(
         reuse_held=reuse,
         local_served_models=served,
         fallback_to_engine=fallback,
+        proxy=proxy,
     )
     if lease is None:
         if fallback and selector.provider == "custom" and account_id is not None:
@@ -479,6 +484,7 @@ async def reserve(
     served: Mapping[str, tuple[str, ...] | None] | None,
     *,
     dsh_enabled: bool | None = None,
+    proxy: bool = False,
 ) -> tuple[ExecutionSelection, AccountLease, AccountLease | None] | None:
 
     if locked():
@@ -551,6 +557,7 @@ async def reserve(
                     store,
                     served,
                     exclude=engine_exclude,
+                    proxy=proxy,
                 )
                 executor_lease = None
                 executor = None
@@ -567,6 +574,7 @@ async def reserve(
                         served,
                         reuse=alternative.executor.provider != "custom",
                         exclude=executor_exclude,
+                        proxy=proxy,
                     )
                 selection = ExecutionSelection(
                     source=policy.source,
@@ -754,11 +762,30 @@ async def report(
             for s in (selection.harness, selection.executor)
             if s is not None
         }.values():
+            async with tx.conn.execute(
+                "SELECT proxy FROM account_leases"
+                " WHERE id=? AND account_id=? AND agent_id=? AND released_at IS NULL",
+                (resolved.lease_id, resolved.account_id, agent_id),
+            ) as cur:
+                held = await cur.fetchone()
             await tx.conn.execute(
                 "UPDATE account_leases SET released_at=?, release_reason='execution_lease_missing' "
                 "WHERE id=? AND account_id=? AND agent_id=? AND released_at IS NULL",
                 (ts(tx.now), resolved.lease_id, resolved.account_id, agent_id),
             )
+            if held is not None and held["proxy"]:
+                await record(
+                    tx,
+                    f"agent:{agent_id}",
+                    "account",
+                    resolved.account_id,
+                    "account.lease_released",
+                    {
+                        "lease_id": resolved.lease_id,
+                        "agent_id": agent_id,
+                        "reason": "execution_lease_missing",
+                    },
+                )
         await tx.conn.execute(
             "UPDATE task_execution_routes SET generation=generation+1, applied=0 WHERE task_id=?",
             (task_id,),
@@ -879,6 +906,12 @@ async def report(
     for resolved in {
         s.lease_id: s for s in (selection.harness, selection.executor) if s is not None
     }.values():
+        async with tx.conn.execute(
+            "SELECT proxy FROM account_leases"
+            " WHERE id=? AND account_id=? AND agent_id=? AND released_at IS NULL",
+            (resolved.lease_id, resolved.account_id, agent_id),
+        ) as cur:
+            held = await cur.fetchone()
         changed = await tx.conn.execute(
             "UPDATE account_leases SET released_at=?, release_reason='execution_route_advanced' "
             "WHERE id=? AND account_id=? AND agent_id=? AND released_at IS NULL",
@@ -887,6 +920,19 @@ async def report(
         if changed.rowcount != 1:
             raise ConflictError(
                 "execution lease no longer owned", code="execution_lease_missing"
+            )
+        if held is not None and held["proxy"]:
+            await record(
+                tx,
+                f"agent:{agent_id}",
+                "account",
+                resolved.account_id,
+                "account.lease_released",
+                {
+                    "lease_id": resolved.lease_id,
+                    "agent_id": agent_id,
+                    "reason": "execution_route_advanced",
+                },
             )
     if has_account_failover:
         cursor = selection.index

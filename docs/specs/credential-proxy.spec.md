@@ -104,12 +104,14 @@ Used whenever the CLI/bridge supports an explicit base URL:
   with the leased OpenAI API key or ChatGPT token; preserves streaming
   `/v1/responses` and `/v1/chat/completions`).
 - `/proxy/custom/<lease_id>/...` → forwards only to the leased `custom`
-  account's `base_url` origin, injecting the leased API key. The URL is
-  re-checked with `argus_core.custom_accounts.check_base_url` (http(s), no
-  embedded credentials, query or fragment). Private and LAN addresses stay
+  account's `base_url` origin and path prefix (any request path outside that
+  prefix is refused with `403 path_scope_denied`), injecting the leased API key.
+  The URL is re-checked with `argus_core.custom_accounts.check_base_url`
+  (http(s), no embedded credentials, query or fragment). Custom accounts are
+  Mode A only and never terminate TLS in Mode B. Private and LAN addresses stay
   allowed, since custom and local endpoints usually live there; the guard
-  against misuse is that a lease can reach only its own account's origin,
-  never a host named in the request.
+  against misuse is that a lease can reach only its own account's origin and
+  path prefix, never a host named in the request.
 - Local accounts (`local` provider) need no secret and continue using the local
   forwarder / validated endpoint directly.
 - `/proxy/forge/<lease_id>/<owner>/<repo>.git/...` → a plain-http Gitea named by
@@ -440,14 +442,6 @@ live check of each engine (below).
 
 ### Open items
 
-- **Containerized API bind vs advertise address (Phase 3e).** `ProxyServer`
-  binds to the host part of `ARGUS_CREDENTIAL_PROXY_BIND` and `delivered()`
-  returns that same address as `proxy.base_url`. When `apps/api` runs inside a
-  Docker bridge container started by `deploy/argus`, it cannot bind to the host
-  `bridge_ip()` directly unless `--network=host` is used or `apps/api` splits
-  bind host (`0.0.0.0:10256` mapped to host `bridge_ip:10256`) from advertised
-  URL.
-
 - **Live verification.** Every engine in §4 was verified offline only, against
   fake upstreams. The real answer, real OAuth refresh and the hosts a full model
   turn reaches need the operator step in the runbook
@@ -492,9 +486,18 @@ live check of each engine (below).
   injection forms (Basic on Git, `Bearer` on the GitHub API, `token` on the Gitea
   API) are exercised in tests with a stub resolver. Custom-account `base_url`
   hosts are not in the CA and are served by Mode A.
-- **Opaque tunnel reach.** A tunnelled `CONNECT` can reach any `host:port` the
-  API host can, including its loopback. No network policy is invented here; the
-  owner decides whether the tunnel needs one.
+- **Opaque tunnel reach.** Mode B `CONNECT` tunnels only port `443` (unless the
+  target matches an active lease's credential host) and refuses loopback,
+  link-local/metadata, private, multicast, and reserved IP targets with
+  `403 tunnel_target_denied`.
+- **Proxy delivery on claim & CA distribution.** `POST /api/tasks/claim` accepts
+  `credential_delivery: "proxy"` so reserved engine and executor leases (including
+  `execution.chains` tuples) carry opaque proxy tokens, `connect_url` /
+  `connect_password`, and empty `credential` dicts. `GET /api/proxy/ca.pem`
+  serves the public CA certificate to authenticated callers.
+  `ARGUS_CREDENTIAL_PROXY_ADVERTISE` optionally separates the advertised
+  `host:port` from `ARGUS_CREDENTIAL_PROXY_BIND` when the API runs in a
+  container.
 - **Unresolvable lease on CONNECT.** A lease that cannot resolve has unknown
   hosts, so a `CONNECT` to its host falls back to an opaque tunnel; inside an
   already terminated tunnel the request gets `401` with the resolver's code.

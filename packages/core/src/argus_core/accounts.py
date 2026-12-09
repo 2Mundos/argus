@@ -647,11 +647,14 @@ class LeaseRequest(BaseModel):
 
 class ProxyDelivery(BaseModel):
     """How a proxy lease reaches its upstream: the opaque lease token to present
-    where the credential would go, and the proxy base URL for the lease's provider
-    (none when the provider has no direct base-URL route)."""
+    where the credential would go, the Mode A direct reverse-proxy base URL (none
+    when the provider uses Mode B CONNECT only), and the agent's Mode B CONNECT
+    proxy URL and password."""
 
     token: str
     base_url: str | None = None
+    connect_url: str | None = None
+    connect_password: str | None = None
 
 
 class AccountLease(BaseModel):

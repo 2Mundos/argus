@@ -122,6 +122,10 @@ class Settings:
     # Credential proxy (credential-proxy.spec.md 3.4): unset means disabled and no
     # socket or key file is ever created. `host:port`, never a wildcard address.
     credential_proxy_bind: str | None = None
+    # Optional `host:port` advertised to workers/task containers when it differs
+    # from the listener bind address (e.g. containerized API listening on eth0
+    # while task containers connect via the Docker bridge or host.docker.internal).
+    credential_proxy_advertise: str | None = None
     credential_proxy_ca_dir: Path | None = None  # default: <data_dir>/proxy-ca
     onecli_cleanup_url: str | None = None
     onecli_cleanup_api_key: str | None = None
@@ -169,6 +173,11 @@ class Settings:
     @property
     def credential_proxy_ca_path(self) -> Path:
         return self.credential_proxy_ca_dir or self.data_dir / "proxy-ca"
+
+    @property
+    def credential_proxy_client_addr(self) -> str | None:
+        """`host:port` that workers and task containers use to reach the proxy."""
+        return self.credential_proxy_advertise or self.credential_proxy_bind
 
     @property
     def artifacts_dir(self) -> Path:
@@ -306,6 +315,7 @@ class Settings:
             quiet_claim_s=int(os.environ.get("ARGUS_QUIET_CLAIM_S", 1200)),
             stall_fail_s=int(os.environ.get("ARGUS_STALL_FAIL_S", 3600)),
             credential_proxy_bind=_proxy_bind("ARGUS_CREDENTIAL_PROXY_BIND"),
+            credential_proxy_advertise=_proxy_bind("ARGUS_CREDENTIAL_PROXY_ADVERTISE"),
             credential_proxy_ca_dir=Path(ca_dir)
             if (ca_dir := os.environ.get("ARGUS_CREDENTIAL_PROXY_CA_DIR"))
             else None,

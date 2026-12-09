@@ -8,10 +8,12 @@ only a process that runs the proxy ever writes it.
 """
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import os
 import re
+import secrets
 from pathlib import Path
 
 TOKEN_PREFIX = "argus-lease-"  # noqa: S105 - a public prefix, not a secret
@@ -33,20 +35,30 @@ def _mac(key: bytes, lease_id: str, purpose: bytes = b"") -> str:
 
 
 def load_or_create_key(ca_dir: Path) -> bytes:
-    """The install's token key, created (directory 0700, file 0600) when absent."""
+    """The install's token key, created atomically (directory 0700, file 0600)
+    when absent so concurrent callers never observe a partial or zero-byte file."""
     path = ca_dir / KEY_FILE
     ca_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     ca_dir.chmod(0o700)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        key = path.read_bytes()
-    else:
+    if not path.exists():
         key = os.urandom(KEY_BYTES)
-        with os.fdopen(fd, "wb") as f:
-            f.write(key)
-            f.flush()
-            os.fsync(f.fileno())
+        tmp = ca_dir / f".{KEY_FILE}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(key)
+                f.flush()
+                os.fsync(f.fileno())
+            with contextlib.suppress(FileExistsError):
+                os.link(tmp, path)
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        if (path.stat().st_mode & 0o777) != 0o600:
+            path.chmod(0o600)
+    key = path.read_bytes()
     if len(key) != KEY_BYTES:
         raise TokenKeyError(f"{path} must hold exactly {KEY_BYTES} bytes")
     return key

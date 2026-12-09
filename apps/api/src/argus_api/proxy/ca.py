@@ -18,8 +18,10 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import ssl
 import tempfile
+import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
@@ -99,18 +101,34 @@ async def forge_hosts(db: Database) -> frozenset[str]:
             except (TypeError, ValueError):
                 continue
             if isinstance(host, str) and host.strip():
-                hosts.add(host.strip().lower().rstrip("."))
+                candidate = host.strip().lower().rstrip(".")
+                try:
+                    _general_name(candidate)
+                except ValueError:
+                    log.warning("ignoring malformed forge host %r in proxy CA", host)
+                    continue
+                hosts.add(candidate)
     return frozenset(hosts)
 
 
-def _write_private(path: Path, data: bytes) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    tmp.replace(path)
+def _write_atomic(path: Path, data: bytes, mode: int, *, sync: bool = True) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            if sync:
+                os.fsync(f.fileno())
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _write_private(path: Path, data: bytes, *, sync: bool = True) -> None:
+    _write_atomic(path, data, 0o600, sync=sync)
 
 
 class ProxyCA:
@@ -123,6 +141,8 @@ class ProxyCA:
         self._now = now
         self._cert: x509.Certificate | None = None
         self._key: ec.EllipticCurvePrivateKey | None = None
+        self._dns_names: frozenset[str] = frozenset()
+        self._ip_addrs: frozenset[str] = frozenset()
 
     @property
     def cert_path(self) -> Path:
@@ -140,14 +160,24 @@ class ProxyCA:
 
     def permitted_hosts(self) -> frozenset[str]:
         """The names the loaded CA may sign for."""
-        return _constraints(self.certificate)
+        return self._dns_names | self._ip_addrs
 
     def covers(self, authority: str) -> bool:
         """Is this canonical authority's host a name the CA may sign for?"""
         host = bare_host(authority)
-        return any(
-            host == name or host.endswith("." + name) for name in self.permitted_hosts()
-        )
+        try:
+            ip = str(ipaddress.ip_address(host))
+        except ValueError:
+            return any(
+                host == name or host.endswith("." + name) for name in self._dns_names
+            )
+        return ip in self._ip_addrs
+
+    def _set_loaded(
+        self, cert: x509.Certificate, key: ec.EllipticCurvePrivateKey
+    ) -> None:
+        self._cert, self._key = cert, key
+        self._dns_names, self._ip_addrs = _split_constraints(cert)
 
     def ensure(self, extra_hosts: Iterable[str] = ()) -> bool:
         """Load the CA, creating or reissuing it when the desired host set differs
@@ -157,7 +187,7 @@ class ProxyCA:
         self.dir.chmod(0o700)
         existing = self._load()
         if existing is not None and _constraints(existing[0]) == desired:
-            self._cert, self._key = existing
+            self._set_loaded(*existing)
             return False
         self._issue(desired)
         if existing is None:
@@ -176,12 +206,23 @@ class ProxyCA:
         if not key_path.exists() or not cert_path.exists():
             return None
         try:
+            if (key_path.stat().st_mode & 0o777) != 0o600:
+                key_path.chmod(0o600)
+        except OSError:
+            pass
+        try:
             cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
             key = serialization.load_pem_private_key(key_path.read_bytes(), None)
             _constraints(cert)
         except (ValueError, TypeError, x509.ExtensionNotFound):
             return None
         if not isinstance(key, ec.EllipticCurvePrivateKey):
+            return None
+        if cert.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        ) != key.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        ):
             return None
         if cert.not_valid_after_utc <= self._now() + timedelta(days=30):
             return None
@@ -237,9 +278,10 @@ class ProxyCA:
                 serialization.NoEncryption(),
             ),
         )
-        self.cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-        self.cert_path.chmod(0o644)
-        self._cert, self._key = cert, key
+        _write_atomic(
+            self.cert_path, cert.public_bytes(serialization.Encoding.PEM), 0o644
+        )
+        self._set_loaded(cert, key)
 
     def sign_leaf(self, host: str, now: datetime) -> tuple[bytes, bytes, datetime]:
         """`(cert_pem, key_pem, not_after)` of a fresh leaf for `host`."""
@@ -255,6 +297,20 @@ class ProxyCA:
             .not_valid_before(now - CLOCK_SKEW)
             .not_valid_after(not_after)
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=False,
+                    crl_sign=False,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
             .add_extension(x509.SubjectAlternativeName([_san(host)]), False)
             .add_extension(
                 x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False
@@ -278,17 +334,23 @@ class ProxyCA:
         )
 
 
-def _constraints(cert: x509.Certificate) -> frozenset[str]:
+def _split_constraints(cert: x509.Certificate) -> tuple[frozenset[str], frozenset[str]]:
     value = cert.extensions.get_extension_for_class(x509.NameConstraints).value
-    names: set[str] = set()
+    dns_names: set[str] = set()
+    ip_addrs: set[str] = set()
     for subtree in value.permitted_subtrees or []:
         if isinstance(subtree, x509.DNSName):
-            names.add(subtree.value)
+            dns_names.add(subtree.value)
         elif isinstance(subtree, x509.IPAddress):
-            value = subtree.value
-            if isinstance(value, ipaddress.IPv4Network | ipaddress.IPv6Network):
-                names.add(str(value.network_address))
-    return frozenset(names)
+            net = subtree.value
+            if isinstance(net, ipaddress.IPv4Network | ipaddress.IPv6Network):
+                ip_addrs.add(str(net.network_address))
+    return frozenset(dns_names), frozenset(ip_addrs)
+
+
+def _constraints(cert: x509.Certificate) -> frozenset[str]:
+    dns_names, ip_addrs = _split_constraints(cert)
+    return dns_names | ip_addrs
 
 
 class LeafIssuer(Protocol):
@@ -310,24 +372,26 @@ class CryptographyLeafIssuer:
         self._ca = ca
         self._now = now
         self._cache: OrderedDict[str, tuple[datetime, ssl.SSLContext]] = OrderedDict()
+        self._lock = threading.Lock()
 
     def server_context(self, host: str) -> ssl.SSLContext:
-        now = self._now()
-        hit = self._cache.get(host)
-        if hit is not None and hit[0] - LEAF_RENEW_BEFORE > now:
-            self._cache.move_to_end(host)
-            return hit[1]
-        cert_pem, key_pem, not_after = self._ca.sign_leaf(host, now)
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ctx.set_alpn_protocols(["http/1.1"])  # never h2: the handler speaks 1.1
-        # `load_cert_chain` takes paths only; the key file lives for this call.
-        with tempfile.TemporaryDirectory(prefix="argus-leaf-") as tmp:
-            cert_file, key_file = Path(tmp, "leaf.pem"), Path(tmp, "leaf.key")
-            cert_file.write_bytes(cert_pem)
-            _write_private(key_file, key_pem)
-            ctx.load_cert_chain(cert_file, key_file)
-        self._cache[host] = (not_after, ctx)
-        while len(self._cache) > LEAF_CACHE_SIZE:
-            self._cache.popitem(last=False)
-        return ctx
+        with self._lock:
+            now = self._now()
+            hit = self._cache.get(host)
+            if hit is not None and hit[0] - LEAF_RENEW_BEFORE > now:
+                self._cache.move_to_end(host)
+                return hit[1]
+            cert_pem, key_pem, not_after = self._ca.sign_leaf(host, now)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.set_alpn_protocols(["http/1.1"])  # never h2: the handler speaks 1.1
+            # `load_cert_chain` takes paths only; the key file lives for this call.
+            with tempfile.TemporaryDirectory(prefix="argus-leaf-") as tmp:
+                cert_file, key_file = Path(tmp, "leaf.pem"), Path(tmp, "leaf.key")
+                cert_file.write_bytes(cert_pem)
+                _write_private(key_file, key_pem, sync=False)
+                ctx.load_cert_chain(cert_file, key_file)
+            self._cache[host] = (not_after, ctx)
+            while len(self._cache) > LEAF_CACHE_SIZE:
+                self._cache.popitem(last=False)
+            return ctx

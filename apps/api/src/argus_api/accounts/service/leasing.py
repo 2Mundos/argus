@@ -252,6 +252,7 @@ async def claim(
     disk_guard: DiskGuard | None = None,
     local_served_models: Mapping[str, tuple[str, ...] | None] | None = None,
     dsh_enabled: bool | None = None,
+    proxy: bool = False,
 ) -> tuple[Task | None, AccountLease | None]:
     """Claim a task and, when the agent holds no engine lease, reserve its account
     in the same transaction: a task is only claimed when an account leases for it
@@ -281,6 +282,7 @@ async def claim(
             store,
             local_served_models,
             dsh_enabled=dsh_enabled,
+            proxy=proxy,
         )
         return selected is not None
 
@@ -317,6 +319,7 @@ async def claim(
         attempt=task.attempt,
         runtime="worker",
         local_served_models=local_served_models,
+        proxy=proxy,
     )
     return task, leased
 
@@ -353,7 +356,7 @@ async def delivered(
     proxy base URL replace the credential (and a `custom` account's own `base_url`),
     so no raw secret leaves Argus. Any other lease is returned unchanged."""
     async with conn.execute(
-        "SELECT proxy FROM account_leases WHERE id = ?", (leased.lease_id,)
+        "SELECT proxy, agent_id FROM account_leases WHERE id = ?", (leased.lease_id,)
     ) as cur:
         row = await cur.fetchone()
     if row is None or not row["proxy"]:
@@ -370,10 +373,18 @@ async def delivered(
         route = f"{base}/custom/{leased.lease_id}{prefix}"
     if settings is not None and route is not None:
         settings = settings.model_copy(update={"base_url": route})
+    agent_id = row["agent_id"]
+    connect_password = minter.connect_password(agent_id)
+    connect_url = f"http://{agent_id}:{connect_password}@{proxy_base}"
     return leased.model_copy(
         update={
             "credential": {},
             "settings": settings,
-            "proxy": ProxyDelivery(token=minter.mint(leased.lease_id), base_url=route),
+            "proxy": ProxyDelivery(
+                token=minter.mint(leased.lease_id),
+                base_url=route,
+                connect_url=connect_url,
+                connect_password=connect_password,
+            ),
         }
     )

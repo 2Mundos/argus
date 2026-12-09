@@ -16,11 +16,16 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import ipaddress
 import logging
+import re
+import socket
 import ssl
 import time
 from collections.abc import Awaitable, Callable
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+
+from argus_core.custom_accounts import PROVIDER as CUSTOM_PROVIDER
 
 from argus_api.proxy.ca import LeafIssuer, ProxyCA
 from argus_api.proxy.resolver import (
@@ -53,8 +58,12 @@ log = logging.getLogger(__name__)
 PIECE = 64 * 1024
 IDLE_TIMEOUT_S = 300.0
 UPSTREAM_CONNECT_TIMEOUT_S = 30.0
+MAX_CHUNK_LINE = 8 * 1024
 PROXY_AUTH_REQUIRED = "proxy_auth_required"
+TUNNEL_TARGET_DENIED = "tunnel_target_denied"
 TLS_HANDSHAKE_FAILED = 495  # not an HTTP answer: the client did not trust the CA
+_HEX_SIZE = re.compile(rb"^[0-9a-fA-F]+$")
+_REASONS = {400: "Bad Request", 403: "Forbidden"}
 
 Opener = Callable[
     [str, int], Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]]
@@ -74,8 +83,45 @@ _HOP_BY_HOP = frozenset(
 )
 # Whatever the client sent for authentication is dropped, then the real one added.
 _CREDENTIAL_HEADERS = frozenset(
-    {"authorization", "x-api-key", "x-goog-api-key", "proxy-authorization"}
+    {
+        "authorization",
+        "x-api-key",
+        "api-key",
+        "x-goog-api-key",
+        "cookie",
+        "proxy-authorization",
+    }
 )
+
+
+class TunnelTargetDenied(Exception):
+    """Refused opaque CONNECT target (loopback, private, metadata, or non-443)."""
+
+
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_private
+        or ip.is_unspecified
+        or ip.is_multicast
+        or ip.is_reserved
+    )
+
+
+def _host_is_blocked_literal(host: str) -> bool:
+    lowered = host.rstrip(".").lower()
+    if lowered in {"localhost", "ip6-localhost", "ip6-loopback"} or lowered.endswith(
+        ".localhost"
+    ):
+        return True
+    try:
+        ip = ipaddress.ip_address(lowered)
+    except ValueError:
+        return False
+    return _is_blocked_ip(ip)
 
 
 def _client_ssl() -> ssl.SSLContext:
@@ -96,7 +142,25 @@ async def open_verified(
 async def open_plain(
     host: str, port: int
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    return await asyncio.open_connection(host, port)
+    """Resolve `host`, verify every address is public, and connect to the validated
+    IP directly to prevent SSRF / loopback pivoting and DNS rebinding."""
+    if _host_is_blocked_literal(host):
+        raise TunnelTargetDenied("blocked tunnel host")
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise OSError("no addresses for host")
+    validated: list[str] = []
+    for _family, _type, _proto, _canon, sockaddr in infos:
+        addr = str(sockaddr[0])
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError as exc:
+            raise TunnelTargetDenied("unparseable address") from exc
+        if _is_blocked_ip(ip):
+            raise TunnelTargetDenied("blocked tunnel address")
+        validated.append(addr)
+    return await asyncio.open_connection(validated[0], port)
 
 
 def authority_of(host: str, port: int) -> str:
@@ -110,7 +174,7 @@ def parse_connect_target(target: str) -> tuple[str, int] | None:
         port = parts.port
     except ValueError:
         return None
-    if not parts.hostname or port is None or "@" in target:
+    if not parts.hostname or port is None or not 1 <= port <= 65535 or "@" in target:
         return None
     return parts.hostname.rstrip(".").lower(), port
 
@@ -178,7 +242,7 @@ async def _copy(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter, count: int
 ) -> None:
     while count:
-        data = await reader.read(min(PIECE, count))
+        data = await asyncio.wait_for(reader.read(min(PIECE, count)), IDLE_TIMEOUT_S)
         if not data:
             raise ConnectionError("peer closed mid-body")
         writer.write(data)
@@ -186,25 +250,37 @@ async def _copy(
         count -= len(data)
 
 
+async def _read_line(reader: asyncio.StreamReader) -> bytes:
+    line = await asyncio.wait_for(reader.readuntil(b"\r\n"), IDLE_TIMEOUT_S)
+    if len(line) > MAX_CHUNK_LINE:
+        raise _BadMessage("chunk line too long")
+    return line
+
+
 async def _relay_chunked(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter
 ) -> None:
     """Forward chunked framing as it is, piece by piece, to the final chunk."""
     while True:
-        line = await reader.readuntil(b"\r\n")
-        try:
-            size = int(line.split(b";")[0].strip(), 16)
-        except ValueError:
-            raise _BadMessage("bad chunk size") from None
+        line = await _read_line(reader)
+        raw_size = line.split(b";", 1)[0].strip()
+        if not _HEX_SIZE.fullmatch(raw_size):
+            raise _BadMessage("bad chunk size")
+        size = int(raw_size, 16)
         writer.write(line)
         if size == 0:
             while True:  # trailers, up to the blank line
-                trailer = await reader.readuntil(b"\r\n")
+                trailer = await _read_line(reader)
                 writer.write(trailer)
                 if trailer == b"\r\n":
                     await writer.drain()
                     return
-        await _copy(reader, writer, size + 2)  # data and its CRLF
+        await _copy(reader, writer, size)
+        crlf = await _read_line(reader)
+        if crlf != b"\r\n":
+            raise _BadMessage("missing chunk CRLF")
+        writer.write(crlf)
+        await writer.drain()
 
 
 async def _relay_body(
@@ -222,7 +298,7 @@ async def _relay_body(
 async def _relay_to_eof(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter
 ) -> None:
-    while data := await reader.read(PIECE):
+    while data := await asyncio.wait_for(reader.read(PIECE), IDLE_TIMEOUT_S):
         writer.write(data)
         await writer.drain()
 
@@ -251,7 +327,7 @@ def _drop_hop_by_hop(
 async def _read_response_head(
     reader: asyncio.StreamReader,
 ) -> tuple[int, str, tuple[tuple[str, str], ...]]:
-    raw = await reader.readuntil(b"\r\n\r\n")
+    raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), IDLE_TIMEOUT_S)
     lines = raw[:-4].decode("latin-1").split("\r\n")
     try:
         version, code, *reason = lines[0].split(" ", 2)
@@ -330,6 +406,9 @@ class ConnectHandler:
             return await self._terminate(
                 agent_id, host, port, authority, reader, writer, done
             )
+        if port != 443 or _host_is_blocked_literal(host):
+            await respond(writer, 403, "Forbidden", TUNNEL_TARGET_DENIED)
+            return done(403, authority)
         return await self._tunnel(host, port, authority, reader, writer, done)
 
     @staticmethod
@@ -363,9 +442,12 @@ class ConnectHandler:
         return grants
 
     def _is_credential_host(self, authority: str, grants: list[LeaseGrant]) -> bool:
-        """A host is terminated only when an active lease targets it and the CA may
-        sign for it; a host the CA does not cover fails closed to a plain tunnel."""
-        return any(authority in g.hosts for g in grants) and self._ca.covers(authority)
+        """A host is terminated only when a non-custom active lease targets it and
+        the CA may sign for it; custom accounts are Mode A only (spec 3.3), and a
+        host the CA does not cover fails closed to a plain tunnel."""
+        return any(
+            g.provider != CUSTOM_PROVIDER and authority in g.hosts for g in grants
+        ) and self._ca.covers(authority)
 
     async def _tunnel(
         self,
@@ -381,6 +463,9 @@ class ConnectHandler:
             up_reader, up_writer = await asyncio.wait_for(
                 self._open_tunnel(host, port), UPSTREAM_CONNECT_TIMEOUT_S
             )
+        except TunnelTargetDenied:
+            await respond(writer, 403, "Forbidden", TUNNEL_TARGET_DENIED)
+            return done(403, authority)
         except (OSError, TimeoutError):
             await respond(writer, 502, "Bad Gateway", "upstream_unreachable")
             return done(502, authority)
@@ -406,17 +491,23 @@ class ConnectHandler:
         writer: asyncio.StreamWriter,
         done: Callable[..., Observation],
     ) -> Observation | None:
+        # Prepare the leaf TLS context BEFORE sending 200 Connection Established
+        # so the client's TLS ClientHello cannot arrive into StreamReader while
+        # `to_thread` yields.
+        ctx = await asyncio.to_thread(self._issuer.server_context, host)
         writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         await writer.drain()
         try:
-            await writer.start_tls(self._issuer.server_context(host))
+            await writer.start_tls(ctx)
         except (ssl.SSLError, OSError):
             log.warning("credential proxy TLS handshake failed for %s", authority)
             return done(TLS_HANDSHAKE_FAILED, authority)
         while True:
             try:
                 request = await asyncio.wait_for(read_request(reader), IDLE_TIMEOUT_S)
-            except (MalformedRequest, TimeoutError, ConnectionError):
+            except (TimeoutError, ConnectionError):
+                return None
+            except MalformedRequest:
                 if reader.at_eof():  # the ordinary end of a keep-alive connection
                     return None
                 await respond(writer, 400, "Bad Request", "bad_request")
@@ -465,7 +556,9 @@ class ConnectHandler:
             grants = await self._grants(agent_id)
         except ProxyAuthError as exc:
             return await refuse(401, "Unauthorized", exc.code)
-        candidates = [g for g in grants if authority in g.hosts]
+        candidates = [
+            g for g in grants if g.provider != CUSTOM_PROVIDER and authority in g.hosts
+        ]
         if not candidates:
             # Every lease that reached this host is gone: fail closed.
             return await refuse(401, "Unauthorized", LEASE_INACTIVE)
@@ -480,7 +573,9 @@ class ConnectHandler:
                 denial = decision
         if allow is None or grant is None:
             denial = denial or Deny(403, PATH_SCOPE_DENIED)
-            return await refuse(denial.status, "Forbidden", denial.code)
+            return await refuse(
+                denial.status, _REASONS.get(denial.status, "Forbidden"), denial.code
+            )
         try:
             chunked, length = _framing(request.headers)
         except _BadMessage:
@@ -503,16 +598,32 @@ class ConnectHandler:
             (header, value),
             ("Connection", "close"),
         ]
-        target = allow.path + (f"?{query}" if query else "")
+        encoded_path = quote(allow.path, safe="/:@!$&'()*+,;=-._~")
+        target = encoded_path + (f"?{query}" if query else "")
         keep_alive = False
         status = 502
+        headers_sent = False
+
+        async def _send_body() -> None:
+            try:
+                await _relay_body(reader, up_writer, chunked, length)
+            except BaseException:
+                # Unblock `_relay_response` if client body framing fails or disconnects.
+                with contextlib.suppress(Exception):
+                    up_writer.close()
+                raise
+
+        def _mark_sent() -> None:
+            nonlocal headers_sent
+            headers_sent = True
+
         try:
             up_writer.write(_head(f"{request.method} {target} HTTP/1.1", headers))
             await up_writer.drain()
-            body = asyncio.create_task(_relay_body(reader, up_writer, chunked, length))
+            body = asyncio.create_task(_send_body())
             try:
                 status, reusable = await self._relay_response(
-                    request, up_reader, writer, body
+                    request, up_reader, writer, body, _mark_sent
                 )
             finally:
                 if not body.done():
@@ -528,11 +639,12 @@ class ConnectHandler:
             )
         except (
             OSError,
+            TimeoutError,
             asyncio.IncompleteReadError,
             _BadMessage,
             asyncio.LimitOverrunError,
         ):
-            if status == 502:
+            if not headers_sent:
                 await respond(writer, 502, "Bad Gateway", "upstream_error")
         finally:
             up_writer.close()
@@ -545,6 +657,7 @@ class ConnectHandler:
         up_reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         body: asyncio.Task[None],
+        on_headers_sent: Callable[[], None],
     ) -> tuple[int, bool]:
         """Stream the upstream response to the client. Returns `(status, reusable)`:
         whether the client connection stays framed for another request."""
@@ -563,6 +676,7 @@ class ConnectHandler:
             forwarded.append(("Connection", "close"))
         writer.write(_head(f"HTTP/1.1 {status} {reason}", forwarded))
         await writer.drain()
+        on_headers_sent()
         if not bodiless:
             if to_eof:
                 await _relay_to_eof(up_reader, writer)
@@ -575,10 +689,10 @@ class ConnectHandler:
 async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     """Copy until EOF, then half-close the far side."""
     try:
-        while data := await reader.read(PIECE):
+        while data := await asyncio.wait_for(reader.read(PIECE), IDLE_TIMEOUT_S):
             writer.write(data)
             await writer.drain()
         if writer.can_write_eof():
             writer.write_eof()
-    except ConnectionError:
+    except (ConnectionError, TimeoutError):
         writer.close()

@@ -37,9 +37,13 @@ class CredentialProxy:
             self.server.stats,
         )
 
-    async def run(self, stats: LoopStats) -> None:
+    async def prepare(self) -> None:
+        """Ensure token key and CA exist on disk before serving HTTP requests."""
         self.tokens.ensure_key()
         self.ca.ensure(await forge_hosts(self.db))
+
+    async def run(self, stats: LoopStats) -> None:
+        await self.prepare()
         async with asyncio.TaskGroup() as group:
             group.create_task(self.resolver.watch())
             group.create_task(self.server.serve(stats))
