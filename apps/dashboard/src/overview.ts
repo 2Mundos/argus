@@ -279,7 +279,7 @@ export function attention(input: {
 export type Verdict = "ok" | "degraded" | "failing" | "unknown";
 
 /** The worst check wins; no data is "unknown", never "ok". */
-export function verdict(system: SystemSummary | undefined): Verdict {
+export function verdict(system: Pick<SystemSummary, "readiness"> | undefined): Verdict {
   if (!system) return "unknown";
   const statuses = Object.values(system.readiness.checks).map((c) => c.status);
   if (statuses.includes("failing")) return "failing";

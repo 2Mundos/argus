@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ArgusEvent } from "../api";
 import { WorkerPanelProvider } from "../WorkerPanel";
-import { LiveStatusBar } from "./LiveStatusBar";
+import { LiveStatusBar, type LiveStatusBarProps } from "./LiveStatusBar";
 
 type Listener = (event: ArgusEvent) => void;
 
@@ -81,12 +81,31 @@ async function stripMatching(re: RegExp) {
   return strip;
 }
 
-function renderBar() {
+function renderBar(props?: LiveStatusBarProps) {
   return render(
     <WorkerPanelProvider selectedId={null} openWorker={mock.openWorker}>
-      <LiveStatusBar />
+      <LiveStatusBar {...props} />
     </WorkerPanelProvider>,
   );
+}
+
+function systemFacts(
+  over: Partial<NonNullable<LiveStatusBarProps["system"]>> = {},
+): NonNullable<LiveStatusBarProps["system"]> {
+  return {
+    readiness: { status: "ready", checks: { database: { status: "ok" } } },
+    disk_guard: {
+      enabled: true,
+      claim_admission: "admitted",
+      warn_episode: false,
+      measurement: "measured",
+      free_bytes: 0,
+      roots: [],
+    },
+    decisions_open: 0,
+    oldest_ready_age_s: 0,
+    ...over,
+  };
 }
 
 afterEach(() => {
@@ -209,5 +228,71 @@ describe("LiveStatusBar", () => {
     mock.history = [];
     renderBar();
     expect(await screen.findByText("Waiting for events…")).toBeTruthy();
+  });
+
+  it("shows claimed, ready, oldest-ready and decision facts from its props", async () => {
+    mock.history = [event({ id: 20, kind: "task.created", data: { to: "pending" } })];
+    renderBar({
+      system: systemFacts({ decisions_open: 2, oldest_ready_age_s: 7200 }),
+      overview: { tasks: { claimed: 3, ready: 2 } },
+    });
+    const strip = await stripMatching(/3 claimed/);
+    expect(strip.textContent).toMatch(/2 ready/);
+    expect(strip.textContent).toMatch(/oldest ready 2h/);
+    expect(strip.textContent).toMatch(/2 decisions open/);
+    expect(strip.textContent).not.toMatch(/server failing/);
+    expect(strip.textContent).not.toMatch(/claims refused/);
+  });
+
+  it("names failing checks and refused claim admission", async () => {
+    mock.history = [event({ id: 21, kind: "task.created", data: { to: "pending" } })];
+    renderBar({
+      system: systemFacts({
+        readiness: {
+          status: "unready",
+          checks: {
+            database: { status: "ok" },
+            disk: { status: "failing", detail: "1 MiB free" },
+            reaper: { status: "degraded" },
+          },
+        },
+        disk_guard: {
+          enabled: true,
+          claim_admission: "refused",
+          warn_episode: true,
+          measurement: "measured",
+          free_bytes: 0,
+          roots: [],
+        },
+      }),
+      overview: { tasks: { claimed: 0, ready: 5 } },
+    });
+    const strip = await stripMatching(/server failing: disk, reaper/);
+    expect(strip.textContent).toMatch(/claims refused/);
+    expect(strip.textContent).toMatch(/5 ready/);
+    expect(strip.textContent).not.toMatch(/claimed/);
+  });
+
+  it("shows no trouble facts on a healthy quiet node", async () => {
+    mock.history = [event({ id: 22, kind: "task.created", data: { to: "pending" } })];
+    renderBar({
+      system: systemFacts(),
+      overview: { tasks: { claimed: 0, ready: 0 } },
+    });
+    const strip = await stripMatching(/task\.created/);
+    expect(strip.textContent).not.toMatch(/claimed/);
+    expect(strip.textContent).not.toMatch(/server/);
+    expect(strip.textContent).not.toMatch(/decisions open/);
+    expect(strip.textContent).not.toMatch(/oldest ready/);
+  });
+
+  it("floors the oldest ready age instead of showing 60m", async () => {
+    mock.history = [event({ id: 23, kind: "task.created", data: { to: "pending" } })];
+    renderBar({
+      system: systemFacts({ oldest_ready_age_s: 3599 }),
+      overview: { tasks: { claimed: 1, ready: 1 } },
+    });
+    const strip = await stripMatching(/oldest ready 59m/);
+    expect(strip.textContent).not.toMatch(/60m/);
   });
 });

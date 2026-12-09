@@ -698,6 +698,19 @@ nav a {
   white-space: nowrap;
   color: inherit;
 }
+.live-status-facts {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 720px) {
+  .live-status-facts {
+    display: none;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .live-status {
     transition: none;

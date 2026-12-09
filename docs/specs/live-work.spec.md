@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-19
-updated: 2026-11-07
+updated: 2026-12-09
 ---
 
 # Live work
@@ -106,6 +106,15 @@ The sources are:
   kind, short subject id, and a one-line description. Worker activity and
   general events both appear; transient `task.log` and `task.changes` are
   ignored (same filter as the Events tab).
+- The strip also carries compact facts from the shell's existing
+  `/api/system` and `/api/overview` loads (no new fetch or endpoint): the
+  failing or degraded readiness check names, `claims refused` while disk-guard
+  admission is refused, claimed and ready task counts, the oldest ready
+  task's age once it reaches 15 minutes, and open decisions when any are open.
+  A fact is absent while its source is loading or its value is unremarkable,
+  so a healthy quiet node shows none of them. Log-only signals (slow writes,
+  claim-miss reasons, proxy refusals) stay out: they are process-log facts
+  under [logging](logging.spec.md), not dashboard data.
 - On load it seeds from `GET /api/events`. While quiet it shows "Waiting for
   events…".
 - Clicking the bar expands it to half the viewport height, animating upward
