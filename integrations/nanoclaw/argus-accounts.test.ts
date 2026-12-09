@@ -20,8 +20,6 @@ import { onecliPathMatches } from "../gateway-providers/onecli-path-match.js";
 import { log } from "../log.js";
 import { OUTBOUND_SCHEMA } from "../mailbox/sqlite/schema.js";
 import type { ChannelSetup } from "./adapter.js";
-import { checkpointTaskWorkspace, defaultNodeId } from "./argus-checkpoint.js";
-import { prepareTaskWorkspace } from "./argus-workspace.js";
 import {
   accountsFromEnv,
   authRejectedReply,
@@ -63,10 +61,11 @@ import {
   sanitizeNotice,
   verifyRepositoryAssignment,
 } from "./argus-accounts.js";
+import { checkpointTaskWorkspace, defaultNodeId } from "./argus-checkpoint.js";
 import { seedClaudeContinuation } from "./argus-quota-resume.js";
 import { sessionRepositoryProbe } from "./argus-repo-preflight.js";
 import { until } from "./argus-test-until.js";
-import { fencePriorWorkspaces } from "./argus-workspace.js";
+import { fencePriorWorkspaces, prepareTaskWorkspace } from "./argus-workspace.js";
 
 // NanoClaw's own modules are replaced, so the real `recycleRuntime` runs against a
 // fake registry of containers, not NanoClaw's database or a real container runtime.
