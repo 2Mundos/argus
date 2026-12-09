@@ -32,7 +32,6 @@ from argus_api.db import Database
 from argus_api.events import Event, EventBus, OverflowedError
 from argus_api.proxy.scopes import ForgeTarget, ScopeSpec, hosts_for, is_fresh
 from argus_api.secrets import SecretStore, ref_name
-from argus_api.tasks.delivery import parse_repository
 
 log = logging.getLogger(__name__)
 
@@ -377,6 +376,8 @@ class LeaseResolver:
         caps = json.loads(row["required_capabilities"])
         if "repository:write" in caps and row["access"] != "read_write":
             raise ProxyAuthError(CREDENTIAL_UNAVAILABLE)
+        from argus_api.tasks.delivery import parse_repository
+
         parsed = parse_repository(row["repository_url"] or "")
         if parsed is None:
             raise ProxyAuthError(CREDENTIAL_UNAVAILABLE)
