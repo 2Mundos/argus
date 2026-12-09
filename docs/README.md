@@ -373,6 +373,8 @@ why you are here.
 
 - [NanoClaw worker template: setting up a node](runbooks/2026-10-16.nanoclaw-worker-setup.ref.md) —
   user-owned artifacts, the isolation runtime, environment
+- [Native worker, Phase 4](runbooks/2026-12-09.native-worker-phase4.ref.md) —
+  install, local image, routing Claude and Codex Mode A, smoke, reading the gate
 - [Workspace cleanup](runbooks/2026-10-24.workspace-cleanup.ref.md) — enabling it,
   dry run first, the archive root, restore and reason codes
 - [Task inputs smoke](runbooks/2026-10-30.task-inputs-smoke.ref.md) — operator-run

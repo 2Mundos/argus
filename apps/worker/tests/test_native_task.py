@@ -13,6 +13,7 @@ from pathlib import Path
 import httpx2 as httpx
 import pytest
 from argus_api.main import app
+from argus_api.secrets import MemorySecretStore
 from argus_core.tasks import TaskResult
 from argus_worker.api_client import ArgusClient
 from argus_worker.delivery import FORGE_TOKEN_VARS
@@ -207,6 +208,10 @@ async def test_end_to_end_native_hooks_through_real_api(
     monkeypatch.setenv("ARGUS_ADMIN_TOKEN", ADMIN_TOKEN)
     monkeypatch.setenv("ARGUS_CREDENTIAL_PROXY_BIND", f"127.0.0.1:{free_port()}")
     async with app.router.lifespan_context(app):
+        mem_store = MemorySecretStore()
+        app.state.secrets = mem_store
+        app.state.secrets_ok = True
+        app.state.credential_proxy.resolver._secrets = mem_store
         asgi = httpx.ASGITransport(app=app)
         admin = ArgusClient("http://argus.test", ADMIN_TOKEN, transport=asgi)
         boot = await admin._call("POST", "/agents/bootstrap-tokens", {})
@@ -216,6 +221,17 @@ async def test_end_to_end_native_hooks_through_real_api(
             {
                 "name": "Demo",
                 "repository_url": URL,
+            },
+        )
+        await admin._call(
+            "POST",
+            "/projects/demo/integrations",
+            {
+                "kind": "forge",
+                "name": "forge",
+                "access": "read_write",
+                "config": {"host": "git.example.test", "username": "bot"},
+                "secret": {"token": "forge-test-token-never-exposed"},
             },
         )
         await admin._call(

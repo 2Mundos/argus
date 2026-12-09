@@ -362,7 +362,7 @@ prepare_native_workers() {
 	v=$1
 	ref=$(native_agent_image "$v")
 	ensure_image "$ref" 2>/dev/null ||
-		die "no worker agent image $ref (releases before native workers have none); \`argus update\` to a newer release, or \`argus worker remove\` to run $v without workers"
+		die "no worker agent image $ref; build it locally from an Argus checkout with \`deploy/worker-agent/build.sh $ref\` (or \`argus worker remove\` to run $v without workers)"
 	mkdir -p "$(ws_root)"
 }
 
@@ -423,7 +423,7 @@ native_provision_pool_and_token() {
 native_worker_start() {
 	worker_bin=$(native_worker_bin)
 	[ -n "$worker_bin" ] ||
-		die "argus-worker was not found on PATH; install argus-worker on this host and rerun \`argus worker setup --native\`"
+		die "argus-worker was not found on PATH; install it from an Argus checkout with \`uv tool install ./apps/worker\` and rerun \`argus worker setup --native\`"
 	native_worker_stop
 	boot_tok=$(native_provision_pool_and_token)
 	wenv=$ARGUS_HOME/worker.env
@@ -458,7 +458,7 @@ explain_native_workers() {
 Native workers run coding agents in ephemeral Docker containers on this machine:
   - Runs argus-worker as a host process (no Docker socket inside any container).
   - Enables the Credential Proxy inside Argus (no OneCLI or PostgreSQL).
-  - Pulls the worker agent image $(native_agent_image).
+  - Uses the worker agent image $(native_agent_image) (build locally with \`deploy/worker-agent/build.sh $(native_agent_image)\` if not published).
 EOF
 }
 
@@ -1181,7 +1181,7 @@ native_worker_setup() {
 	native_proxy_require_engine
 	worker_bin=$(native_worker_bin)
 	[ -n "$worker_bin" ] ||
-		die "argus-worker was not found on PATH; install argus-worker on this host and rerun \`argus worker setup --native\`"
+		die "argus-worker was not found on PATH; install it from an Argus checkout with \`uv tool install ./apps/worker\` and rerun \`argus worker setup --native\`"
 	if [ "$assume_yes" != 1 ]; then
 		have_tty || die "no terminal to confirm on; rerun with -y"
 		explain_native_workers

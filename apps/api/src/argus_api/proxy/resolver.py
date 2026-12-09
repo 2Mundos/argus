@@ -22,7 +22,7 @@ from argus_core import (
     cursor_auth,
     google_auth,
 )
-from argus_core.accounts import REPOSITORY_PROVIDERS
+from argus_core.accounts import REPOSITORY_PROVIDERS, repository_provider
 from argus_core.custom_accounts import PROVIDER as CUSTOM_PROVIDER
 from argus_core.custom_accounts import CustomConfig
 from pydantic import ValidationError
@@ -30,7 +30,7 @@ from pydantic import ValidationError
 from argus_api.accounts.eligibility import LEASE_BLOCK_SQL
 from argus_api.db import Database
 from argus_api.events import Event, EventBus, OverflowedError
-from argus_api.proxy.scopes import ScopeSpec, hosts_for, is_fresh
+from argus_api.proxy.scopes import ForgeTarget, ScopeSpec, hosts_for, is_fresh
 from argus_api.secrets import SecretStore, ref_name
 
 log = logging.getLogger(__name__)
@@ -68,6 +68,14 @@ _TASK_KINDS = frozenset(
         "task.expire",
         "task.requeue",
         "task.cancel",
+    }
+)
+_INTEGRATION_KINDS = frozenset(
+    {
+        "integration.revoked",
+        "integration.rotated",
+        "integration.deleted",
+        "integration.updated",
     }
 )
 
@@ -220,7 +228,7 @@ class LeaseResolver:
         lease_id = event.data.get("lease_id")
         if isinstance(lease_id, str):
             self.evict(lease_id)
-        if event.kind in _ACCOUNT_KINDS:
+        if event.kind in _ACCOUNT_KINDS or event.kind in _INTEGRATION_KINDS:
             self.evict_where(account_id=event.subject_id)
         elif event.kind in _TASK_KINDS:
             self.evict_where(task_id=event.subject_id)
@@ -266,15 +274,20 @@ class LeaseResolver:
     async def active_lease_ids(self, agent_id: str) -> list[str]:
         """The ids of the agent's active proxy leases, read from the database every
         time so a released lease drops out at once, whatever the cache holds."""
-        async with (
-            self._db.read() as conn,
-            conn.execute(
+        async with self._db.read() as conn:
+            async with conn.execute(
                 "SELECT id FROM account_leases WHERE agent_id = ?"
                 " AND proxy = 1 AND released_at IS NULL ORDER BY leased_at, id",
                 (agent_id,),
-            ) as cur,
-        ):
-            return [row["id"] async for row in cur]
+            ) as cur:
+                ids = [row["id"] async for row in cur]
+            async with conn.execute(
+                "SELECT id FROM repository_leases WHERE agent_id = ?"
+                " AND released_at IS NULL ORDER BY leased_at, id",
+                (agent_id,),
+            ) as cur:
+                ids.extend([row["id"] async for row in cur])
+        return ids
 
     async def _load(self, lease_id: str) -> LeaseGrant:
         async with self._db.read() as conn:
@@ -287,7 +300,9 @@ class LeaseResolver:
                 (lease_id,),
             ) as cur:
                 row = await cur.fetchone()
-            if row is None or row["state"] == "disabled":
+            if row is None:
+                return await self._load_repository_lease(conn, lease_id)
+            if row["state"] == "disabled":
                 raise ProxyAuthError(LEASE_INACTIVE)
             async with conn.execute(
                 "SELECT id FROM tasks WHERE assignee_agent_id = ? AND state = 'claimed'",
@@ -296,8 +311,7 @@ class LeaseResolver:
                 claim = await cur.fetchone()
         provider = row["provider"]
         if provider in REPOSITORY_PROVIDERS:
-            # Forge accounts are never leased today; repository leases arrive with
-            # the CONNECT mode.
+            # Forge accounts moved to `integrations` (`repository_leases`).
             raise ProxyAuthError(CREDENTIAL_UNAVAILABLE)
         name = ref_name(row["secret_ref"])
         doc = self._secrets.get(name) if name else None
@@ -327,4 +341,81 @@ class LeaseResolver:
                 base_url=base_url,
             ),
             credential=credential,
+        )
+
+    async def _load_repository_lease(self, conn: Any, lease_id: str) -> LeaseGrant:
+        async with conn.execute(
+            "SELECT l.agent_id, l.task_id, l.attempt, l.integration_id,"
+            " i.project AS integration_project, i.kind, i.config, i.access,"
+            " i.secret_ref, i.secret_version, i.state AS integration_state,"
+            " i.validation, i.expires_at,"
+            " t.project AS task_project, t.state AS task_state,"
+            " t.assignee_agent_id, t.attempt AS task_attempt,"
+            " t.required_capabilities,"
+            " p.repository_url"
+            " FROM repository_leases l"
+            " JOIN integrations i ON i.id = l.integration_id"
+            " JOIN tasks t ON t.id = l.task_id"
+            " JOIN projects p ON p.slug = t.project"
+            " WHERE l.id = ? AND l.released_at IS NULL",
+            (lease_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if (
+            row is None
+            or row["integration_state"] != "active"
+            or row["kind"] != "forge"
+            or row["integration_project"] != row["task_project"]
+            or row["task_state"] != "claimed"
+            or row["assignee_agent_id"] != row["agent_id"]
+            or row["task_attempt"] != row["attempt"]
+        ):
+            raise ProxyAuthError(LEASE_INACTIVE)
+        if row["validation"] == "failed":
+            raise ProxyAuthError(CREDENTIAL_UNAVAILABLE)
+        caps = json.loads(row["required_capabilities"])
+        if "repository:write" in caps and row["access"] != "read_write":
+            raise ProxyAuthError(CREDENTIAL_UNAVAILABLE)
+        from argus_api.tasks.delivery import parse_repository
+
+        parsed = parse_repository(row["repository_url"] or "")
+        if parsed is None:
+            raise ProxyAuthError(CREDENTIAL_UNAVAILABLE)
+        host, owner, repo = parsed
+        try:
+            config = json.loads(row["config"]) if row["config"] else {}
+        except ValueError as exc:
+            raise ProxyAuthError(CREDENTIAL_UNAVAILABLE) from exc
+        if (
+            not isinstance(config, dict)
+            or str(config.get("host") or "").lower() != host
+        ):
+            raise ProxyAuthError(CREDENTIAL_UNAVAILABLE)
+        name = ref_name(row["secret_ref"]) if row["secret_ref"] else None
+        stored = self._secrets.get(name) if name else None
+        token = _text(stored.get("token")) if stored else None
+        if stored is None or token is None:
+            raise ProxyAuthError(CREDENTIAL_UNAVAILABLE)
+        if stored.get("version") not in (None, row["secret_version"]):
+            raise ProxyAuthError(CREDENTIAL_UNAVAILABLE)
+        username = _text(config.get("username"))
+        provider = repository_provider(host)
+        return LeaseGrant(
+            agent_id=row["agent_id"],
+            task_id=row["task_id"],
+            lease_id=lease_id,
+            account_id=row["integration_id"],
+            role="repository",
+            provider=provider,
+            scope=ScopeSpec(
+                role="repository",
+                provider=provider,
+                forge=ForgeTarget(provider, host, owner, repo),
+            ),
+            credential=UpstreamCredential(
+                "bearer",
+                token,
+                _expiry(row["expires_at"]),
+                username=username,
+            ),
         )

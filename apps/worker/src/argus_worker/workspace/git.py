@@ -6,7 +6,7 @@ fsmonitor, no inherited `GIT_*` redirection, no discovery above the workspaces r
 
 import asyncio
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 
 GIT_TIMEOUT_S = 30.0
 
@@ -24,7 +24,7 @@ class GitError(Exception):
 GitRunner = Callable[[list[str], str, str], Awaitable[str]]
 
 
-def git_env(ceiling: str) -> dict[str, str]:
+def git_env(ceiling: str, extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
         GIT_CEILING_DIRECTORIES=ceiling,
@@ -32,10 +32,18 @@ def git_env(ceiling: str) -> dict[str, str]:
         GIT_TERMINAL_PROMPT="0",
         LC_ALL="C",
     )
+    if extra_env:
+        env.update(extra_env)
     return env
 
 
-async def default_git(args: list[str], cwd: str, ceiling: str) -> str:
+async def default_git(
+    args: list[str],
+    cwd: str,
+    ceiling: str,
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> str:
     argv = [
         "git",
         "-c",
@@ -48,7 +56,7 @@ async def default_git(args: list[str], cwd: str, ceiling: str) -> str:
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=cwd,
-            env=git_env(ceiling),
+            env=git_env(ceiling, extra_env),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -69,3 +77,13 @@ async def default_git(args: list[str], cwd: str, ceiling: str) -> str:
             stderr=stderr,
         )
     return out.decode(errors="replace").strip()
+
+
+def git_with_env(extra_env: Mapping[str, str]) -> GitRunner:
+    """Return a `GitRunner` that applies `extra_env` (e.g. `HTTPS_PROXY`, `GIT_SSL_CAINFO`)."""
+    captured = dict(extra_env)
+
+    async def _run(args: list[str], cwd: str, ceiling: str) -> str:
+        return await default_git(args, cwd, ceiling, extra_env=captured)
+
+    return _run

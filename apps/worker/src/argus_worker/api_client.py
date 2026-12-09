@@ -13,7 +13,12 @@ from datetime import datetime
 from typing import Any, Literal
 
 import httpx2 as httpx
-from argus_core.accounts import AccountLease, ExhaustedReport, FallbackResult
+from argus_core.accounts import (
+    AccountLease,
+    ExhaustedReport,
+    FallbackResult,
+    ProxyDelivery,
+)
 from argus_core.agents import AgentRuntime, AgentState
 from argus_core.execution_chains import ExecutionReport, ExecutionReportResult
 from argus_core.logging import register_redacted_secret, unregister_redacted_secret
@@ -151,6 +156,24 @@ class AskResult(BaseModel):
 class NativeSession(BaseModel):
     session_id: str
     engine: str
+
+
+class ForgeProxyLease(BaseModel):
+    """Proxy-delivered repository lease from `POST /tasks/{id}/repository/credential`."""
+
+    kind: Literal["forge_proxy"] = "forge_proxy"
+    lease_id: str
+    integration_id: str
+    name: str
+    provider: Literal["gitea", "github"]
+    host: str
+    owner: str
+    repo: str
+    access: Literal["read_only", "read_write"]
+    secret_version: int
+    config_version: int
+    expires_at: datetime | None = None
+    proxy: ProxyDelivery
 
 
 class ArgusClient:
@@ -578,6 +601,17 @@ class ArgusClient:
         )
         return data if isinstance(data, dict) else {}
 
+    async def repository_proxy_lease(
+        self, task_id: str, attempt: int
+    ) -> ForgeProxyLease:
+        """POST /tasks/{id}/repository/credential with `credential_delivery="proxy"`."""
+        data = await self._call(
+            "POST",
+            f"/tasks/{task_id}/repository/credential",
+            {"attempt": attempt, "credential_delivery": "proxy"},
+        )
+        return ForgeProxyLease.model_validate(data)
+
     async def list_inputs(self, task_id: str) -> Any:
         return await self._call("GET", f"/tasks/{task_id}/inputs")
 
@@ -614,6 +648,7 @@ __all__ = [
     "ArgusClient",
     "ArgusError",
     "AskResult",
+    "ForgeProxyLease",
     "HeartbeatResult",
     "LeaseRef",
     "NativeSession",

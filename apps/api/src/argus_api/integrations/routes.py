@@ -12,14 +12,17 @@ from argus_core.tasks import Task
 from fastapi import APIRouter, Query, Request, Response, status
 
 from argus_api.auth import Identity
-from argus_api.deps import AdminDep, DbDep, SecretsDep, require
+from argus_api.deps import AdminDep, DbDep, SecretsDep, SettingsDep, require
+from argus_api.errors import ConflictError
 from argus_api.integrations import delivery, service
 from argus_api.integrations.delivery import (
     DeliveryRequest,
     ForgeCredential,
+    ForgeProxyLease,
     IntegrationState,
     KubernetesCredential,
     McpCredential,
+    RepositoryDeliveryRequest,
     TaskIntegrations,
 )
 from argus_api.integrations.service import (
@@ -235,17 +238,43 @@ async def deliver_task_integration(
 @router.post("/tasks/{task_id}/repository/credential", include_in_schema=False)
 async def deliver_repository_credential(
     task_id: str,
-    body: DeliveryRequest,
+    body: RepositoryDeliveryRequest,
     request: Request,
     response: Response,
     db: DbDep,
     caller: WorkerDep,
     secrets: SecretsDep,
-) -> ForgeCredential:
+    settings: SettingsDep,
+) -> ForgeCredential | ForgeProxyLease:
     """The project's forge credential, to the worker holding this exact attempt
-    (forge integrations spec 3.4). Replaces the `repository` account lease."""
+    (forge integrations spec 3.4). `credential_delivery="proxy"` returns a
+    claim-scoped proxy lease instead of the raw token."""
     assert caller.agent_id is not None
     response.headers["Cache-Control"] = "no-store"
+    if body.credential_delivery == "proxy":
+        proxy_base = settings.credential_proxy_client_addr
+        proxy_svc = getattr(request.app.state, "credential_proxy", None)
+        if (
+            settings.credential_proxy_bind is None
+            or proxy_base is None
+            or proxy_svc is None
+        ):
+            raise ConflictError(
+                "the credential proxy is disabled",
+                code="credential_proxy_disabled",
+            )
+        async with db.write() as tx:
+            return await delivery.repository_proxy_lease(
+                tx,
+                task_id,
+                body,
+                caller.agent_id,
+                caller.actor,
+                secrets,
+                minter=proxy_svc.tokens,
+                proxy_base=proxy_base,
+                store_available=request.app.state.secrets_ok,
+            )
     async with db.write() as tx:
         return await delivery.repository_credential(
             tx,

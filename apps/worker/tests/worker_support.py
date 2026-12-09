@@ -132,7 +132,14 @@ class FakeArgus:
         key = f"{request.method} {request.url.path.removeprefix('/api')}"
         if re.match(r"(POST|PUT) /tasks/(?!claim)[^/]+/", key):
             parts = key.split("/")
-            key = f"{parts[0]}/tasks/{{id}}/{parts[-1]}"
+            if (
+                len(parts) == 5
+                and parts[3] == "repository"
+                and parts[4] == "credential"
+            ):
+                key = f"{parts[0]}/tasks/{{id}}/repository/credential"
+            else:
+                key = f"{parts[0]}/tasks/{{id}}/{parts[-1]}"
         try:
             body = json.loads(request.content) if request.content else {}
         except ValueError:
@@ -182,6 +189,25 @@ class FakeArgus:
                 return httpx.Response(200, text=CA_PEM)
             case "POST /accounts/lease":
                 return lease_json(body["role"])
+            case "POST /tasks/{id}/repository/credential":
+                return {
+                    "kind": "forge_proxy",
+                    "lease_id": "lease-repository",
+                    "integration_id": "int-forge",
+                    "name": "forge",
+                    "provider": "gitea",
+                    "host": "git.example.test",
+                    "owner": "org",
+                    "repo": "repo",
+                    "access": "read_write",
+                    "secret_version": 1,
+                    "config_version": 1,
+                    "proxy": {
+                        "token": "pt-repository",
+                        "connect_url": "http://agent-1:pw@127.0.0.1:10256",
+                        "connect_password": "pw",
+                    },
+                }
             case "POST /tasks/{id}/ask":
                 return {"id": "d1", "paused": True, "pause_reason": "ask"}
             case _ if key.endswith("/exhausted"):

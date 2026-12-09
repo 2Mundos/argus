@@ -92,12 +92,6 @@ class RefreshOutcome:
     claim_lost: bool = False
 
 
-class _ExecutorWiringError(Exception):
-    def __init__(self, cause: WiringError) -> None:
-        super().__init__(str(cause))
-        self.cause = cause
-
-
 async def refresh_google_lease(
     reporter: Reporter,
     lease: AccountLease,
@@ -191,6 +185,15 @@ def build_prompt(task: ClaimedTask) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
+class _RoleRefusal(Exception):
+    def __init__(
+        self, err: Exception, failed_role: Literal["harness", "executor"]
+    ) -> None:
+        super().__init__(str(err))
+        self.err = err
+        self.failed_role: Literal["harness", "executor"] = failed_role
+
+
 class EngineSession:
     """A `Session` over one `Engine`. The extra wiring (an executor's env and files)
     comes from `more`, called per lease change."""
@@ -234,7 +237,7 @@ class EngineSession:
     async def start(self, task: ClaimedTask, env: dict[str, str]) -> None:
         try:
             await self._wire()
-        except (EngineError, WiringError, _ExecutorWiringError, DockerError) as err:
+        except (_RoleRefusal, EngineError, WiringError, DockerError) as err:
             self._out.put_nowait(self._refusal(err))
             return
         self._launch(build_prompt(task))
@@ -253,7 +256,7 @@ class EngineSession:
         ctx.leases["engine"] = lease
         try:
             await self._wire()
-        except (EngineError, WiringError, _ExecutorWiringError, DockerError) as err:
+        except (_RoleRefusal, EngineError, WiringError, DockerError) as err:
             self._out.put_nowait(self._refusal(err))
             return
         self._awaiting_lease = False
@@ -304,8 +307,8 @@ class EngineSession:
         if self.more is not None:
             try:
                 w.merge(self.more(ctx))
-            except WiringError as err:
-                raise _ExecutorWiringError(err) from err
+            except (EngineError, WiringError) as err:
+                raise _RoleRefusal(err, "executor") from err
         ctx.exec.allow(w.opaque)
         for f in w.files:
             await ctx.exec.write_file(f.path, f.content, f.mode)
@@ -451,15 +454,26 @@ class EngineSession:
 
     @staticmethod
     def _refusal(err: Exception) -> Directive:
-        if isinstance(err, _ExecutorWiringError):
+        failed_role: Literal["harness", "executor"] | None = None
+        if isinstance(err, _RoleRefusal):
+            failed_role = err.failed_role
+            err = err.err
+        if isinstance(err, EngineError):
+            if err.reason == ENVIRONMENT:
+                return Directive("block", err.text, reason=err.reason)
             return Directive(
                 "fail",
-                str(err.cause),
-                reason=err.cause.reason,
-                failed_role="executor",
+                err.text,
+                reason=err.reason,
+                failed_role=failed_role or "harness",
             )
-        if isinstance(err, EngineError):
-            return Directive("fail", err.text, reason=err.reason)
         if isinstance(err, WiringError):
-            return Directive("fail", str(err), reason=err.reason)
+            if err.reason == ENVIRONMENT:
+                return Directive("block", str(err), reason=err.reason)
+            return Directive(
+                "fail",
+                str(err),
+                reason=err.reason,
+                failed_role=failed_role or "harness",
+            )
         return Directive("fail", f"container exec failed: {err}", reason="session_lost")

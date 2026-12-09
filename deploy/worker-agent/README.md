@@ -3,8 +3,8 @@
 The standalone Argus worker agent image (`argus-worker-agent`), built from
 `node:22-trixie-slim` with no NanoClaw checkout, clone or patch
 ([native-worker.spec.md](../../docs/specs/native-worker.spec.md) §3.2, Phase 1).
-**No runtime uses it yet**: NanoClaw, project images and pools are unchanged; the
-native worker is Phase 3.
+The host-native `argus-worker` runs task containers from it (`argus worker setup --native`);
+NanoClaw, project images and pools are unchanged. In Phase 4 it is built locally, not published.
 
 Contents: the OS toolchain (git, ssh, rsync, python3, uv, make, ripgrep, jq, wget, patch,
 kubectl), the pinned coding CLIs (Claude Code, Codex, opencode, Cursor `agent`, Agy, Muse;
@@ -23,4 +23,5 @@ integrations/nanoclaw/engines/probe-worker-tools.sh argus-worker-agent:dev
 
 `build.sh` stages a flat context from `packages/worker-tools/` and the reused install scripts
 in `integrations/nanoclaw/` (pins: `integrations/nanoclaw/engines/engine-pins.sh`), then runs
-`docker build`. CI (`worker-agent` job in `.github/workflows/quality.yaml`) builds and probes it.
+`docker build`. The launcher expects the tag `<registry>/argus-worker-agent:<ARGUS_VERSION>`
+(see the [Phase 4 runbook](../../docs/runbooks/2026-12-09.native-worker-phase4.ref.md)). CI (`worker-agent` job in `.github/workflows/quality.yaml`) builds and probes it.

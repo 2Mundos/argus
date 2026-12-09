@@ -16,11 +16,12 @@ from typing import Any
 from argus_core.accounts import AccountKind, AccountLease
 from argus_core.tasks import ClaimedTask
 
-from argus_worker.api_client import ArgusClient, Role
+from argus_worker.api_client import ArgusClient, ArgusError, ForgeProxyLease, Role
 from argus_worker.delivery import (
     PROCESS_ENV,
     claimed_git_identity,
     clear_process_file_async,
+    parse_forge_repository,
     pool_git_identity,
     scope_command_guard,
     scope_forge_review,
@@ -82,7 +83,7 @@ from argus_worker.relays.usage import USAGE_RELAY_FILE, UsageRelay
 from argus_worker.runner import DockerCli, DockerError
 from argus_worker.sessions.engine import refresh_google_lease
 from argus_worker.sessions.failures import STRUCTURED_AGY_AUTH_REASON
-from argus_worker.workspace.git import GitRunner, default_git
+from argus_worker.workspace.git import GitRunner, default_git, git_with_env
 from argus_worker.workspace.inputs import (
     HeldInputs,
     InputsFailed,
@@ -91,6 +92,13 @@ from argus_worker.workspace.inputs import (
     is_canonical_task_id,
 )
 from argus_worker.workspace.lifecycle import PublishedHead, WorkspaceLifecycle
+from argus_worker.workspace.preflight import (
+    RepositoryPreflightInput,
+    git_probe_for_proxy,
+    proxy_assignment_check,
+    run_repository_preflight,
+)
+from argus_worker.workspace.repository import has_credentials, normalize_repository_url
 
 log = logging.getLogger("argus_worker.hooks")
 
@@ -141,6 +149,8 @@ class NativeAttemptHooks:
         pool_command_guard: str | None = None,
         git_proxy_url: str | None = None,
         git_ca_path: str | None = None,
+        host_git_ca_path: str | None = None,
+        probe_repository: bool = False,
         claude_projects_dir: Callable[[], Awaitable[Path | str | None]] | None = None,
         relay_interval_s: float = POLL_INTERVAL_S,
         clock: Clock | None = None,
@@ -148,6 +158,7 @@ class NativeAttemptHooks:
     ) -> None:
         self.client = client
         self.group_dir = group_dir
+        self._base_git = git
         self.workspace = WorkspaceLifecycle(
             client,
             group_dir=group_dir,
@@ -165,6 +176,8 @@ class NativeAttemptHooks:
         self.pool_command_guard = pool_command_guard
         self.git_proxy_url = git_proxy_url
         self.git_ca_path = git_ca_path
+        self.host_git_ca_path = host_git_ca_path
+        self.probe_repository = probe_repository
         self.claude_projects_dir = claude_projects_dir
         self.relay_interval_s = relay_interval_s
         self.clock: Clock = clock or wall_ms
@@ -173,6 +186,7 @@ class NativeAttemptHooks:
         self._held_inputs: HeldInputs | None = None
         self._installed: InstalledIntegrations | None = None
         self._leases: dict[Role, AccountLease] = {}
+        self._repo_lease: ForgeProxyLease | None = None
         self._active: tuple[str, int] | None = None
         self._claimed_at_ms: float = 0.0
         self._pr_relayed: set[str] = set()
@@ -190,17 +204,93 @@ class NativeAttemptHooks:
 
     # -- before_start -----------------------------------------------------------
 
+    async def _prepare_repository_lease(self, task: ClaimedTask) -> Refusal | None:
+        repository_url = task.project_repository
+        if not repository_url or has_credentials(repository_url):
+            return None
+        try:
+            normalized = normalize_repository_url(repository_url)
+        except ValueError as err:
+            return Refusal("env_workspace_remote_mismatch", str(err))
+        try:
+            repo_lease = await self.client.repository_proxy_lease(task.id, task.attempt)
+        except ArgusError as err:
+            return Refusal("env_repository_unavailable", f"{err.code}: {err.message}")
+        if repo_lease.provider != normalized.provider:
+            return Refusal(
+                "env_repository_unavailable",
+                f"the forge credential is for {repo_lease.provider}, not this repository",
+            )
+        self._repo_lease = repo_lease
+        proxy_url = self.git_proxy_url or repo_lease.proxy.connect_url
+        if self._base_git is default_git and (proxy_url or self.host_git_ca_path):
+            extra: dict[str, str] = {"GIT_TERMINAL_PROMPT": "0"}
+            if proxy_url:
+                extra |= {
+                    "HTTPS_PROXY": proxy_url,
+                    "https_proxy": proxy_url,
+                    "GIT_HTTP_PROXY_AUTHMETHOD": "basic",
+                }
+            if self.host_git_ca_path:
+                extra["GIT_SSL_CAINFO"] = self.host_git_ca_path
+            self.workspace.git = git_with_env(extra)
+        if self.probe_repository:
+            await asyncio.to_thread(os.makedirs, self.group_dir, exist_ok=True)
+
+            async def _verify() -> Any:
+                return proxy_assignment_check(repo_lease, normalized.clone_url)
+
+            result = await run_repository_preflight(
+                RepositoryPreflightInput(
+                    task_id=task.id,
+                    attempt=task.attempt,
+                    repository_url=normalized.clone_url,
+                    access=(
+                        "write"
+                        if "repository:write" in task.required_capabilities
+                        else "read"
+                    ),
+                    lease={
+                        "lease_id": repo_lease.lease_id,
+                        "role": "repository",
+                        "provider": repo_lease.provider,
+                    },
+                    verify_assignment=_verify,
+                    probe=git_probe_for_proxy(
+                        normalized.clone_url,
+                        git=self.workspace.git,
+                        cwd=self.group_dir,
+                    ),
+                )
+            )
+            if result.outcome != "ok":
+                return Refusal(
+                    result.reason or "env_repository_unavailable",
+                    result.error or result.outcome,
+                )
+        return None
+
     async def before_start(self, task: ClaimedTask) -> Refusal | None:
         self._held_inputs = None
         self._installed = None
+        self._repo_lease = None
+        self.workspace.git = self._base_git
         self._pr_relayed = set()
         self._executor_agy_retried = False
         self._executor_recovery_pending = False
         self._executor_terminal_failure = None
         key = f"{task.id}:{task.attempt}"
 
+        repo_refusal = await self._prepare_repository_lease(task)
+        if repo_refusal is not None:
+            self.workspace.git = self._base_git
+            self._repo_lease = None
+            return repo_refusal
+
         refusal = await self.workspace.before_start(task)
         if refusal is not None:
+            self.workspace.git = self._base_git
+            self._repo_lease = None
             return refusal
 
         wip_ref = (
@@ -309,13 +399,25 @@ class NativeAttemptHooks:
             env, self.pool_identity, claimed_git_identity(task.git_identity)
         )
         scope_command_guard(env, self.pool_command_guard, task.command_guard_enabled)
+        repo_connect = self._repo_lease.proxy.connect_url if self._repo_lease else None
         scope_git_proxy(
             env,
-            # Per attempt: the CONNECT URL the claim delivered, unless one is pinned.
-            proxy_url=self.git_proxy_url or _connect_url(leases),
+            # Per attempt: the CONNECT URL the claim or repository lease delivered, unless pinned.
+            proxy_url=self.git_proxy_url or repo_connect or _connect_url(leases),
             ca_path=self.git_ca_path,
             repository=task.project_repository,
         )
+        if (
+            task.project_repository
+            and parse_forge_repository(task.project_repository) is not None
+        ):
+            env["ARGUS_REPOSITORY_URL"] = task.project_repository
+            env["ARGUS_REPOSITORIES_JSON"] = json.dumps(
+                {task.project: task.project_repository}
+            )
+        else:
+            env.pop("ARGUS_REPOSITORY_URL", None)
+            env.pop("ARGUS_REPOSITORIES_JSON", None)
         if self._installed and self._installed.kubeconfig:
             env["KUBECONFIG"] = self._installed.kubeconfig
         else:
@@ -612,7 +714,11 @@ class NativeAttemptHooks:
         await self._cleanup_integrations(task)
         with contextlib.suppress(OSError):
             await clear_process_file_async(Path(self.group_dir))
-        await self.workspace.after_attempt(task, completed=completed)
+        try:
+            await self.workspace.after_attempt(task, completed=completed)
+        finally:
+            self.workspace.git = self._base_git
+            self._repo_lease = None
 
     async def _cleanup_integrations(self, task: ClaimedTask) -> None:
         self._installed = None

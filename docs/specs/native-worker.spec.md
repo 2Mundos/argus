@@ -324,6 +324,13 @@ functional until Phase 6:
    *Phase 4 scope (2026-12-09):* dogfooding starts with Claude and Codex in
    Mode A once tasks A and B have merged; Mode B is finished in parallel. The
    Phase 5 gate above (50+ tasks, at least five per kept engine) is unchanged.
+   *Progress:* Mode A for Claude and Codex API-key accounts is built end to end:
+   the proxy-delivered repository lease ([credential proxy](credential-proxy.spec.md)
+   §3.3), launcher messages for `uv tool install ./apps/worker` and the local image
+   build, and an in-process e2e test (`apps/worker/tests/test_mode_a_e2e.py`).
+   Operator steps and gate figures: the
+   [Phase 4 runbook](../runbooks/2026-12-09.native-worker-phase4.ref.md). The
+   50-task live run has not happened.
 6. **Phase 5 (Default Flip & Deprecation Release):** Make `argus-worker` +
    Credential Proxy + `builtin` orchestrator the default for one release cycle,
    publish multi-arch `argus-worker-agent` images in

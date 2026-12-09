@@ -30,6 +30,7 @@ _NON_SECRET_NAMES = frozenset(
         "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS",
     }
 )
+_PROXY_ENV_NAMES = frozenset({"HTTPS_PROXY", "https_proxy"})
 
 
 class SpecError(ValueError):
@@ -98,14 +99,19 @@ def check_env(
     env: Mapping[str, str],
     forbidden_values: Sequence[str] = (),
     opaque_values: Collection[str] = (),
+    *,
+    proxy_urls: Collection[str] = (),
 ) -> None:
     """Refuse an env that would hand a process a credential. A credential-shaped name
     is allowed only as the proxy token prefix, or (`opaque_values`, for an engine's
-    own variable such as `ANTHROPIC_API_KEY`) carrying a proxy token or a sentinel."""
+    own variable such as `ANTHROPIC_API_KEY`) carrying a proxy token or a sentinel.
+    `HTTPS_PROXY` / `https_proxy` may carry a listed `proxy_urls` CONNECT endpoint."""
     for name, value in env.items():
         if name in _FORBIDDEN_NAMES:
             raise SpecError(f"{name} never enters the container")
         if value and value in forbidden_values:
+            if name in _PROXY_ENV_NAMES and value in proxy_urls:
+                continue
             raise SpecError(f"{name} carries a secret the host holds")
         if (
             name in _NON_SECRET_NAMES

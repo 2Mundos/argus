@@ -940,7 +940,7 @@ async def test_missing_secret_is_unavailable(
     assert err.value.code == CREDENTIAL_UNAVAILABLE
 
 
-async def test_repository_lease_is_unavailable_for_now(
+async def test_legacy_repository_account_lease_stays_unavailable(
     db: Database, store: MemorySecretStore, resolver: LeaseResolver
 ) -> None:
     acct = await add_account(db, store, "forge", "github", {"token": "ghp_x"})
@@ -948,6 +948,94 @@ async def test_repository_lease_is_unavailable_for_now(
     with pytest.raises(ProxyAuthError) as err:
         await resolver.resolve("lease-1", now=NOW)
     assert err.value.code == CREDENTIAL_UNAVAILABLE
+
+
+async def test_repository_lease_resolves_from_forge_integration_and_ends_with_claim(
+    db: Database, store: MemorySecretStore, resolver: LeaseResolver, tmp_path: Path
+) -> None:
+    from argus_api.integrations import delivery as int_delivery
+    from argus_api.integrations import service as int_service
+    from argus_api.integrations.delivery import DeliveryRequest
+    from argus_api.proxy.tokens import TokenMinter
+    from argus_api.tasks import service as tasks
+    from argus_core.tasks import TaskCreate
+
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "INSERT INTO projects (slug, name, description, repository_url, created_at, updated_at)"
+            " VALUES ('forge-proj', 'Forge', '', 'https://github.com/Acme/Widget.git', ?, ?)",
+            (ts(NOW), ts(NOW)),
+        )
+    integ = await int_service.create(
+        db,
+        store,
+        "forge-proj",
+        int_service.IntegrationCreate(
+            kind="forge",
+            name="forge",
+            access="read_write",
+            config={"host": "github.com"},
+            secret=int_service.SecretIn(token="ghp_real_forge_secret"),
+        ),
+        "admin:test",
+    )
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE agents SET capabilities = '[\"repository:write\"]' WHERE id = ?",
+            (AGENT,),
+        )
+        await tasks.create_task(
+            tx,
+            TaskCreate(
+                project="forge-proj",
+                title="repo task",
+                required_capabilities=["repository:write"],
+            ),
+            "admin:test",
+        )
+        task = await tasks.claim(tx, AGENT, ["repository:write"])
+    assert task is not None
+    minter = TokenMinter(tmp_path / "proxy-ca")
+    async with db.write() as tx:
+        leased = await int_delivery.repository_proxy_lease(
+            tx,
+            task.id,
+            DeliveryRequest(attempt=task.attempt),
+            AGENT,
+            f"agent:{AGENT}",
+            store,
+            minter=minter,
+            proxy_base="127.0.0.1:10256",
+            store_available=True,
+        )
+    assert leased.kind == "forge_proxy"
+    assert leased.provider == "github"
+    assert "ghp_real_forge_secret" not in repr(leased)
+    assert await resolver.active_lease_ids(AGENT) == [leased.lease_id]
+    grant = await resolver.resolve(leased.lease_id, now=NOW)
+    assert grant.provider == "github"
+    assert grant.role == "repository"
+    assert grant.account_id == integ.id
+    assert grant.task_id == task.id
+    assert grant.credential.value == "ghp_real_forge_secret"
+    assert grant.scope.forge == ForgeTarget("github", "github.com", "acme", "widget")
+    assert isinstance(
+        decide(grant.scope, "github.com", "GET", "/Acme/Widget.git/info/refs"), Allow
+    )
+    assert decide(
+        grant.scope, "github.com", "GET", "/other/repo.git/info/refs"
+    ) == Deny(403, "repo_scope_denied")
+
+    # Ending the claim releases the repository lease and stops the proxy grant.
+    async with db.write() as tx:
+        await tasks.fail(
+            tx, AGENT, task.id, task.attempt, "boom", "runtime_switch_failed"
+        )
+    assert await resolver.active_lease_ids(AGENT) == []
+    resolver.evict(leased.lease_id)
+    with pytest.raises(ProxyAuthError) as err:
+        await resolver.resolve(leased.lease_id, now=NOW)
+    assert err.value.code == LEASE_INACTIVE
 
 
 async def test_custom_lease_scope_is_its_base_url(

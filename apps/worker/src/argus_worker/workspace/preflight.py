@@ -27,7 +27,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from .repository import normalize_repository_url, verified_canonical_repository_url
+from .git import GitError, GitRunner, default_git
+from .repository import (
+    normalize_repository_url,
+    same_repository_remote,
+    verified_canonical_repository_url,
+)
 
 PREFLIGHT_TIMEOUT_MS = 90_000
 PREFLIGHT_TEARDOWN_STEP_MS = 10_000
@@ -1087,3 +1092,95 @@ async def prepare_result_dir(
         os.chown(path, uid, uid if gid is None else gid)
 
     await asyncio.to_thread(run)
+
+
+def proxy_assignment_check(
+    lease: Any, repository_url: str
+) -> RepositoryAssignmentCheck:
+    """Confirm that a proxy-delivered repository lease matches `repository_url`."""
+    n = normalize_repository_url(repository_url)
+    get = (
+        lease.get
+        if isinstance(lease, Mapping)
+        else lambda k, d=None: getattr(lease, k, d)
+    )
+    lease_id = get("lease_id")
+    provider = get("provider")
+    host = str(get("host") or "").lower()
+    owner = str(get("owner") or "").lower()
+    repo = str(get("repo") or "").lower()
+    clone = f"https://{host}/{owner}/{repo}.git" if host and owner and repo else ""
+    matched = (
+        bool(lease_id)
+        and provider == n.provider
+        and bool(clone)
+        and same_repository_remote(clone, n.clone_url)
+    )
+    check = SecretCheck(
+        "assigned" if matched else "missing", "match" if matched else "mismatch"
+    )
+    return RepositoryAssignmentCheck(
+        agent="found" if lease_id else "missing",
+        secret_mode="selective",  # noqa: S106 - a mode name, not a password
+        rest=check,
+        git=check,
+    )
+
+
+_GIT_AUTH_DENIED = re.compile(
+    r"(?:401|403|Authentication failed|could not read Username|repo_scope_denied|denied)",
+    re.IGNORECASE,
+)
+
+
+def git_probe_for_proxy(
+    repository_url: str,
+    *,
+    git: GitRunner = default_git,
+    cwd: str = ".",
+) -> Callable[[], Awaitable[ProbeAnswer | None]]:
+    """Probe the forge repository through the proxy-configured `GitRunner`."""
+    n = normalize_repository_url(repository_url)
+
+    async def probe() -> ProbeAnswer | None:
+        try:
+            await git(["ls-remote", "--heads", n.clone_url], cwd, cwd)
+        except GitError as err:
+            text = err.stderr or str(err)
+            if _GIT_AUTH_DENIED.search(text):
+                raise RepositoryPreflightError(
+                    "forge_denied",
+                    text,
+                    ProbeEvidence(
+                        helper_error="forbidden",
+                        http_status=403,
+                        permissions="absent",
+                        push=False,
+                        visibility="unknown",
+                        authentication="unknown",
+                    ),
+                ) from err
+            raise RepositoryPreflightError(
+                "network_failure",
+                text,
+                ProbeEvidence(
+                    helper_error="network_error",
+                    http_status=None,
+                    permissions="unknown",
+                    push=None,
+                    visibility="unknown",
+                    authentication="unknown",
+                ),
+            ) from err
+        return ProbeAnswer(
+            ProbeEvidence(
+                helper_error=None,
+                http_status=200,
+                permissions="present",
+                push=None,
+                visibility="unknown",
+                authentication="proven",
+            )
+        )
+
+    return probe

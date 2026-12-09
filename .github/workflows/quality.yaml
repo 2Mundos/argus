@@ -28,6 +28,13 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.0.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - run: pnpm install --frozen-lockfile
       - run: uv sync --all-packages --group dev --frozen
       - name: Install sops and age (secret store tests)
         run: |
@@ -48,6 +55,12 @@ jobs:
       - run: uv run pytest -n auto
       - name: Credential isolation, local workload (each check also shown to fail when broken)
         run: make credential-isolation ARGS=--self-test
+      - name: Install argus-worker tool from checkout
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          UV_TOOL_DIR="$tmp/tools" UV_TOOL_BIN_DIR="$tmp/bin" uv tool install ./apps/worker
+          "$tmp/bin/argus-worker" --help
       - name: OpenAPI contract drift
         run: uv run python scripts/export_openapi.py --check
 

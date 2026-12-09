@@ -16,6 +16,14 @@ from argus_core.logging import (
 
 from argus_worker import __version__
 
+# Phase 4 serves Claude and Codex API-key accounts in Mode A as harnesses; a chain
+# entry with `"runtime": "worker"` is claimable only by a worker that says so.
+EXECUTION_CAPABILITIES = (
+    "execution-chains-v1",
+    "worker:harness:claude:anthropic",
+    "worker:harness:codex:openai",
+)
+
 DEFAULT_SECCOMP = "packages/worker-tools/security/argus-codex-worker.seccomp.json"
 DEFAULT_APPARMOR = "argus-codex-worker"
 DEFAULT_ENGINES_DIR = "packages/worker-tools/engines"
@@ -41,7 +49,7 @@ class WorkerSettings:
     node_id: str
     instance_id: str
     options: WorkerOptions
-    capabilities: tuple[str, ...] = WORKER_CAPABILITIES
+    capabilities: tuple[str, ...] = (*WORKER_CAPABILITIES, *EXECUTION_CAPABILITIES)
     version: str = __version__
     cpus: str = "2"
     memory: str = "4g"

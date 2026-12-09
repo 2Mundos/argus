@@ -408,6 +408,7 @@ async def test_agy_delegated_executor_first_401_refreshes_rearms_and_second_fail
     fake.on(
         CLAIM,
         task_json(
+            command_guard_enabled=False,
             engine_lease=lease_json(
                 "engine", provider="anthropic", connect_url=CONNECT
             ),
