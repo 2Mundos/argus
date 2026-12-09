@@ -1,0 +1,335 @@
+"""Account lease acquisition and task claiming."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+
+import aiosqlite
+from argus_core.accounts import (
+    LOCAL_PROVIDER,
+    AccountLease,
+    LeaseRole,
+)
+from argus_core.custom_accounts import (
+    PROVIDER as CUSTOM_PROVIDER,
+)
+from argus_core.tasks import Task
+
+from argus_api.accounts.service._store import NoAccountError, release
+from argus_api.accounts.service.selection import (
+    OrchestratorPreference,
+    _local_model_eligible,
+    _note_switch,
+    _only,
+    _prefer_local,
+    _ranked,
+    _Scope,
+    _scope,
+    _try_lease,
+    earliest_reset,
+)
+from argus_api.config import is_dsh_enabled
+from argus_api.db import Tx
+from argus_api.disk_guard import DiskGuard
+from argus_api.errors import (
+    ConflictError,
+    ValidationFailedError,
+)
+from argus_api.secrets import SecretStore, ref_name
+from argus_api.tasks import service as tasks
+
+
+async def lease(
+    tx: Tx,
+    agent_id: str,
+    runtime_providers: list[str],
+    store: SecretStore,
+    role: LeaseRole = "engine",
+    *,
+    reuse_held: bool = False,
+    task_id: str | None,
+    attempt: int | None,
+    prefer: OrchestratorPreference | None = None,
+    credential_kinds: Sequence[str] | None = None,
+    runtime: str = "worker",
+    local_served_models: Mapping[str, tuple[str, ...] | None] | None = None,
+    dsh_enabled: bool | None = None,
+) -> AccountLease:
+    """Lease the best usable account for `role`, ranked globally by priority (then
+    least leased, then name); the local model is a tier below every cloud account,
+    so it serves only when none of them can, unless the task is trivial, which tries
+    it first and takes the cloud in the same call when it cannot serve. `runtime_providers` is only what the
+    runtime can technically apply, never an order or allowlist. An agent holds one lease per
+    role (`engine`: its harness; `executor`: a delegated CLI; `repository`); a new
+    lease replaces the previous one of the same role. Raises NoAccountError.
+
+    Without `task_id` (the internal orchestrator's engine; the route checks who may)
+    no task narrows the providers. `prefer` (its `orchestrator.model`) is tried
+    first on its own provider; when that cannot serve, the plain ranking applies.
+    A lease on the preferred provider carries the preferred `model`.
+    `credential_kinds` narrows eligibility to those kinds, never the order
+    (builtin-orchestrator spec 3.4)."""
+    if not runtime_providers:
+        raise ValidationFailedError("runtime_providers must be non-empty")
+    pin = None
+    if task_id is None or attempt is None:
+        scope = _Scope(runtime_providers, None, None)
+        prefer_local = False
+    else:
+        from argus_api.tasks.execution_routes import current
+
+        if await current(tx.conn, task_id, attempt) is not None and role in {
+            "engine",
+            "executor",
+        }:
+            raise ConflictError(
+                "execution chain leases are delivered atomically with the claim",
+                code="execution_lease_owned",
+            )
+        await tasks.check_lease(tx, task_id, attempt, agent_id)
+        if role == "executor":
+            pin = await tasks.executor_pin(tx.conn, task_id)
+            if (
+                pin is not None
+                and pin.executor == "dsh"
+                and not is_dsh_enabled(dsh_enabled)
+            ):
+                raise ValidationFailedError(
+                    "dsh executor is disabled (set ARGUS_DSH_ENABLED=true on the API to enable)",
+                    code="dsh_disabled",
+                )
+        scope = await _scope(tx, task_id, role, runtime_providers, agent_id)
+        prefer_local = await _prefer_local(tx, task_id, role)
+    fallback_to_engine = (
+        role == "executor" and pin is not None and pin.executor == "dsh"
+    )
+    allowed = scope.providers
+    await release(tx, agent_id, "replaced", role)
+    result = None
+    if prefer is not None and allowed is not None and prefer.provider in allowed:
+        result = await _try_lease(
+            tx,
+            agent_id,
+            store,
+            role,
+            [prefer.provider],
+            kinds=credential_kinds,
+            runtime=runtime,
+            local_served_models=local_served_models,
+            prefer=prefer,
+            fallback_to_engine=fallback_to_engine,
+        )
+        if result is not None:
+            result = prefer.apply(result)
+    if result is None:
+        result = await _try_lease(
+            tx,
+            agent_id,
+            store,
+            role,
+            allowed,
+            reuse_held=reuse_held,
+            prefer_local=prefer_local,
+            only_account=scope.account,
+            kinds=credential_kinds,
+            runtime=runtime,
+            local_served_models=local_served_models,
+            prefer=prefer,
+            fallback_to_engine=fallback_to_engine,
+        )
+    if result is None:
+        reset = await earliest_reset(tx, role, allowed)
+        pinned = (
+            pin.provider
+            if pin is not None
+            else (
+                await tasks.executor_provider(tx.conn, task_id)
+                if role == "executor" and task_id is not None
+                else None
+            )
+        )
+        model_note = (
+            " (account must configure an executor or engine model)"
+            if fallback_to_engine and pinned == CUSTOM_PROVIDER
+            else ""
+        )
+        raise NoAccountError(
+            f"no usable {role} account"
+            + (
+                f": the task's pinned executor needs provider {pinned}{model_note}"
+                if pinned
+                else ""
+            )
+            + (f"; earliest reset at {reset.isoformat()}" if reset else ""),
+        )
+    if task_id is not None and attempt is not None:
+        await _note_switch(
+            tx,
+            agent_id,
+            task_id,
+            attempt,
+            scope,
+            {"id": result.account_id, "name": result.name, "provider": result.provider},
+        )
+    return result
+
+
+async def _held_engine_eligible(
+    tx: Tx,
+    agent_id: str,
+    store: SecretStore,
+    local_served_models: Mapping[str, tuple[str, ...] | None] | None,
+) -> bool:
+    async with tx.conn.execute(
+        "SELECT a.id, a.provider, a.secret_ref FROM account_leases l"
+        " JOIN accounts a ON a.id = l.account_id WHERE l.agent_id = ?"
+        " AND l.role = 'engine' AND l.released_at IS NULL LIMIT 1",
+        (agent_id,),
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None or row["provider"] != LOCAL_PROVIDER:
+        return row is not None
+    name = ref_name(row["secret_ref"])
+    credential = store.get(name) if name else None
+    return bool(
+        credential
+        and _local_model_eligible(
+            row,
+            credential,
+            runtime="worker",
+            local_served_models=local_served_models,
+        )
+    )
+
+
+async def _lease_available(
+    tx: Tx,
+    agent_id: str,
+    task: aiosqlite.Row,
+    runtime_providers: list[str],
+    store: SecretStore,
+    local_served_models: Mapping[str, tuple[str, ...] | None] | None = None,
+) -> bool:
+    """Would `lease` give this task an engine account now? The same narrowing,
+    ranking and credential test, without writing."""
+    scope = await _scope(tx, task["id"], "engine", runtime_providers, agent_id)
+    ranked = _only(
+        await _ranked(
+            tx,
+            agent_id,
+            "engine",
+            scope.providers,
+            prefer_local=await _prefer_local(tx, task["id"], "engine"),
+        ),
+        scope.account,
+    )
+    return any(
+        (name := ref_name(r["secret_ref"]))
+        and (credential := store.get(name))
+        and _local_model_eligible(
+            r, credential, runtime="worker", local_served_models=local_served_models
+        )
+        for r in ranked
+    )
+
+
+async def claim(
+    tx: Tx,
+    agent_id: str,
+    capabilities: list[str],
+    runtime_providers: list[str] | None,
+    store: SecretStore,
+    *,
+    default_timeout_s: int = 0,
+    disk_guard: DiskGuard | None = None,
+    local_served_models: Mapping[str, tuple[str, ...] | None] | None = None,
+    dsh_enabled: bool | None = None,
+) -> tuple[Task | None, AccountLease | None]:
+    """Claim a task and, when the agent holds no engine lease, reserve its account
+    in the same transaction: a task is only claimed when an account leases for it
+    now, so a claim never ends in a lease failure. An agent that already holds an
+    engine lease keeps it (the worker re-checks the fit)."""
+    manages_accounts = await tasks.manages_accounts(tx.conn)
+    held_eligible = await _held_engine_eligible(
+        tx, agent_id, store, local_served_models
+    )
+    reserve = bool(runtime_providers) and manages_accounts and not held_eligible
+    from argus_api.tasks import execution_routes
+
+    selected = None
+
+    async def admit_execution(tx: Tx, row: aiosqlite.Row) -> bool:
+        nonlocal selected
+        policy = await execution_routes.resolve(tx.conn, row)
+        if policy is None or policy.bypass:
+            return False
+        selected = await execution_routes.reserve(
+            tx,
+            row,
+            policy,
+            agent_id,
+            runtime_providers or [],
+            capabilities,
+            store,
+            local_served_models,
+            dsh_enabled=dsh_enabled,
+        )
+        return selected is not None
+
+    async def can_lease(tx: Tx, task: aiosqlite.Row) -> bool:
+        return await _lease_available(
+            tx, agent_id, task, runtime_providers or [], store, local_served_models
+        )
+
+    task = await tasks.claim(
+        tx,
+        agent_id,
+        capabilities,
+        default_timeout_s=default_timeout_s,
+        runtime_providers=runtime_providers,
+        can_lease=can_lease if reserve else None,
+        execution_admission=admit_execution,
+        disk_guard=disk_guard,
+    )
+    if task is None:
+        return task, None
+    if selected is not None:
+        selection, engine, _executor = selected
+        await execution_routes.snapshot(tx, task.id, task.attempt, selection)
+        return task, engine
+    if not reserve:
+        await _note_held(tx, agent_id, task, runtime_providers)
+        return task, None
+    leased = await lease(
+        tx,
+        agent_id,
+        runtime_providers or [],
+        store,
+        task_id=task.id,
+        attempt=task.attempt,
+        runtime="worker",
+        local_served_models=local_served_models,
+    )
+    return task, leased
+
+
+async def _note_held(
+    tx: Tx, agent_id: str, task: Task, runtime_providers: list[str] | None
+) -> None:
+    """The caller keeps the engine account it holds: when that account is a valid
+    fallback for a pin that cannot serve, record the model switch (the channel keeps
+    the account instead of leasing afresh)."""
+    if not runtime_providers or not await tasks.manages_accounts(tx.conn):
+        return
+    async with tx.conn.execute(
+        "SELECT a.id, a.name, a.provider FROM account_leases l JOIN accounts a"
+        " ON a.id = l.account_id WHERE l.agent_id = ? AND l.role = 'engine'"
+        " AND l.released_at IS NULL",
+        (agent_id,),
+    ) as cur:
+        held = await cur.fetchone()
+    if held is None:
+        return
+    scope = await _scope(tx, task.id, "engine", runtime_providers, agent_id)
+    if scope.choice is not None and scope.choice.fits(held["provider"], held["id"]):
+        await _note_switch(tx, agent_id, task.id, task.attempt, scope, held)

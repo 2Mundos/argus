@@ -18,6 +18,7 @@ import pytest
         "argus_api.orchestrator",
         "argus_api.fleet.service",
         "argus_api.accounts.service",
+        "argus_api.accounts.service._store",
         "argus_api.mcp_server",
         "argus_api.mcp_tools._core",
         "argus_api.tasks.independent_review",
