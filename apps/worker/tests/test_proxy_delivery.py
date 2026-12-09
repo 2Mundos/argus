@@ -54,7 +54,7 @@ async def test_no_lease_call_at_attempt_start_and_the_claim_asks_for_proxy() -> 
 
     assert fake.bodies(CLAIM)[0]["credential_delivery"] == "proxy"
     assert LEASE not in fake.seen()
-    assert set(session.ctx.leases) == {"engine", "executor"}  # type: ignore[union-attr]
+    assert set(session.ctx.leases) == {"engine", "executor"}  # type: ignore[union-attr] — ctx is set once the session runs
     assert session.started[0].engine_lease is None
     assert session.started[0].executor_lease is None
 
@@ -97,7 +97,7 @@ async def test_a_local_lease_is_used_as_delivered() -> None:
     await worker.run()
 
     assert FAIL not in fake.seen()
-    assert session.ctx.leases["engine"].provider == "local"  # type: ignore[union-attr]
+    assert session.ctx.leases["engine"].provider == "local"  # type: ignore[union-attr] — ctx is set once the session runs
     assert "run" in docker.verbs()
 
 
@@ -210,7 +210,7 @@ async def test_no_connect_password_or_token_in_logs_failures_or_progress(
 
 def test_host_side_git_gets_the_per_attempt_url_and_ca() -> None:
     hooks = NativeAttemptHooks(
-        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type] — deliberately no client
         group_dir="/g",
         git_ca_path=CA_CONTAINER_PATH,
     )
