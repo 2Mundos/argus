@@ -46,6 +46,8 @@ async def serve(settings: WorkerSettings, factory: SessionFactory) -> None:
         docker_run=docker_run_adapter(docker),
         transports=IntegrationTransports(transport=route, mcp=broker),
         runtime_providers=factory.runtime_providers,
+        git_proxy_url=settings.proxy_connect_url,
+        git_ca_path=settings.proxy_ca_file,
     )
     worker = Worker(settings, client, factory, runner, hooks=hooks)
     install_signals(worker, asyncio.get_running_loop())
