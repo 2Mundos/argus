@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import subprocess
+import tempfile
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -53,15 +54,19 @@ def isolated_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch) -> None
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
 
 
+def _identity_config() -> str:
+    """Identity through a config file: the worker git hooks reject GIT_AUTHOR_* vars."""
+    path = os.path.join(tempfile.gettempdir(), f"argus-test-gitconfig-{os.getuid()}")
+    with open(path, "w") as fh:
+        fh.write("[user]\n\tname = Argus Test\n\temail = test@example.invalid\n")
+    return path
+
+
 def git_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
-        GIT_CONFIG_GLOBAL="/dev/null",
+        GIT_CONFIG_GLOBAL=_identity_config(),
         GIT_CONFIG_SYSTEM="/dev/null",
-        GIT_AUTHOR_NAME="Argus Test",
-        GIT_AUTHOR_EMAIL="test@example.invalid",
-        GIT_COMMITTER_NAME="Argus Test",
-        GIT_COMMITTER_EMAIL="test@example.invalid",
         GIT_TERMINAL_PROMPT="0",
     )
     return env
@@ -69,7 +74,7 @@ def git_env() -> dict[str, str]:
 
 def git(cwd: str | Path, *args: str) -> str:
     return subprocess.run(
-        ["git", "-c", "core.hooksPath=/dev/null", *args],
+        ["git", *args],
         cwd=cwd,
         env=git_env(),
         capture_output=True,
