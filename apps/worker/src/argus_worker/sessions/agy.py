@@ -15,7 +15,11 @@ from argus_worker.sessions.base import SessionContext
 from argus_worker.sessions.claude import tail
 from argus_worker.sessions.engine import Command, Outcome, Run
 from argus_worker.sessions.exec import ExecResult
-from argus_worker.sessions.failures import agy_auth_rejected, json_objects
+from argus_worker.sessions.failures import (
+    agy_auth_rejected,
+    is_agy_auth_message,
+    json_objects,
+)
 from argus_worker.sessions.usage import parse_usage
 from argus_worker.sessions.wiring import Wiring
 
@@ -63,12 +67,14 @@ class AgyEngine:
         body = final.get("result") if final else None
         if isinstance(body, dict) and body.get("status") == "SUCCESS":
             text = body.get("response")
+            if isinstance(text, str) and is_agy_auth_message(text):
+                return Outcome("auth", text, usage=usage)
             return Outcome(
                 "complete", text if isinstance(text, str) else "", usage=usage
             )
         out = f"{result.stdout}\n{result.stderr}"
         text = tail(out)
-        if agy_auth_rejected(out):
+        if agy_auth_rejected(out) or "proxy_credential_expired" in out:
             return Outcome("auth", text, usage=usage)
         err_msg = body.get("error") if isinstance(body, dict) else None
         for candidate in (err_msg, result.stderr):

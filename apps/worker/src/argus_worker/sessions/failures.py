@@ -326,6 +326,21 @@ _AGY_RESULT_AUTH = (
         re.I,
     ),
 )
+_AGY_AUTH_MESSAGE = re.compile(
+    r"^⚠\uFE0F?\s*(?:\[[^\]]*\]\s*)?UNAUTHENTICATED\b"
+    r"[\s\S]*?(?:invalid authentication credentials|Expected OAuth 2 access token)"
+)
+STRUCTURED_AGY_AUTH_REASON = (
+    "Antigravity (agy) rejected the Google credential and the refreshed one"
+)
+
+
+def is_agy_auth_message(message: object) -> bool:
+    """Whether an `agy` final response text is actually its short 401 warning."""
+    if not isinstance(message, str):
+        return False
+    text = message.strip()
+    return len(text) <= 800 and bool(_AGY_AUTH_MESSAGE.search(text))
 
 
 def _agy_error_line(line: str) -> bool:
@@ -339,8 +354,9 @@ def _agy_error_line(line: str) -> bool:
 
 
 def agy_auth_rejected(text: str) -> bool:
-    """Did Antigravity reject its credential? Structured `AGY_ERROR` lines and
-    `result.error` lines only; free text never counts (`agyAuthRejected`)."""
+    """Did Antigravity reject its credential? Structured `AGY_ERROR` lines,
+    `result.error` lines, or a short `UNAUTHENTICATED` response notice only; free
+    text never counts (`agyAuthRejected`)."""
     for raw in text.split("\n"):
         line = raw.strip()
         if not line:
@@ -357,15 +373,20 @@ def agy_auth_rejected(text: str) -> bool:
             except ValueError:
                 continue
             result = ev.get("result") if isinstance(ev, dict) else None
-            msg = (
-                result.get("error")
-                if ev.get("event") == "result"
+            if (
+                isinstance(ev, dict)
+                and ev.get("event") == "result"
                 and isinstance(result, dict)
-                and result.get("status") == "ERROR"
-                else ""
-            )
-            if isinstance(msg, str) and any(p.search(msg) for p in _AGY_RESULT_AUTH):
-                return True
+            ):
+                if result.get("status") == "SUCCESS" and is_agy_auth_message(
+                    result.get("response")
+                ):
+                    return True
+                msg = result.get("error") if result.get("status") == "ERROR" else ""
+                if isinstance(msg, str) and any(
+                    p.search(msg) for p in _AGY_RESULT_AUTH
+                ):
+                    return True
     return False
 
 

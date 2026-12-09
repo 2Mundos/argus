@@ -12,6 +12,7 @@ import base64
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 from argus_core.accounts import AccountKind, AccountLease
 
@@ -152,7 +153,7 @@ def claude(lease: AccountLease, proxy: ProxySettings) -> Wiring:
     return w
 
 
-def codex_auth_json() -> str:
+def codex_auth_json(now: datetime | None = None) -> str:
     """A ChatGPT-login `auth.json` holding only sentinels."""
     claims = {
         "https://api.openai.com/auth": {
@@ -172,7 +173,7 @@ def codex_auth_json() -> str:
                 "refresh_token": REFRESH_SENTINEL,
                 "account_id": "argus-sentinel-account",
             },
-            "last_refresh": "2026-01-01T00:00:00+00:00",
+            "last_refresh": (now or datetime.now(UTC)).isoformat(),
         }
     )
 
@@ -203,6 +204,12 @@ def _toml(value: str) -> str:
 def cursor(lease: AccountLease, proxy: ProxySettings) -> Wiring:
     _need_connect(proxy, "a Cursor lease")
     _delivery(lease)
+    if lease.kind == AccountKind.API_KEY:
+        raise WiringError(
+            "proxy_credential_unavailable: Cursor api_key accounts stay off native "
+            "workers (host exchange is not implemented)",
+            reason="account_unavailable",
+        )
     auth = {"accessToken": CURSOR_SENTINEL_ACCESS, "refreshToken": REFRESH_SENTINEL}
     cfg = json.dumps({"version": 1, "network": {"useHttp1ForAgent": True}})
     return Wiring(

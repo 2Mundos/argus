@@ -239,6 +239,10 @@ class UsageRelay(PollingRelay):
     def pending(self) -> int:
         return len(self._pending)
 
+    def rearm_auth_rejected(self, account_id: str) -> None:
+        """Allow a subsequent `auth_rejected` record for `account_id` after a forced refresh."""
+        self._rejected.discard(account_id)
+
     def _idle(self) -> bool:
         return (
             not self._pending

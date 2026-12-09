@@ -63,6 +63,22 @@ a claim logs the reason, names `ARGUS_CREDENTIAL_PROXY_BIND` and
 `argus worker setup --native`, and backs off 60 seconds; the same answer at startup
 exits with status 2.
 
+## Mode B engines and Agy 401 recovery
+
+Cursor, Agy, Muse, Claude login leases without a proxy base URL and Codex ChatGPT-login
+leases run through the scoped CONNECT proxy: the container holds sentinels only
+(`sessions/wiring.py`) and the proxy swaps in the real credential on the allowed hosts
+and paths. A Cursor `api_key` lease still fails closed (`proxy_credential_unavailable`,
+reason `account_unavailable`) so execution-chain failover runs; there is no exchange.
+
+When an Agy turn ends with a provider auth rejection (the `UNAUTHENTICATED (code 401)`
+notice, `AGY_ERROR` or `proxy_credential_expired`), the worker calls
+`POST /api/accounts/{id}/credential/refresh` once with `force: true`, refuses any
+response that carries a raw `credential` or lacks proxy delivery, and retries the turn
+once. `409 credential_refresh_rejected` fails the attempt as `auth_expired`; a second
+401 fails it as `provider_protocol`; `503` backs off and retries within the refresh
+limits. The account is never marked `auth_rejected` on a first 401.
+
 ## Tests
 
 ```bash
@@ -70,4 +86,6 @@ uv run pytest apps/worker/tests
 ARGUS_DOCKER_TESTS=1 uv run pytest apps/worker/tests/test_runner.py   # real Docker
 ```
 
+`test_mode_b_e2e.py` runs each Mode B engine's real wiring through the in-process proxy and fake TLS
+upstreams; `test_agy_401_recovery.py` covers the Agy 401 path.
 `test_real_api.py` drives the real API app over ASGI as the system under test.

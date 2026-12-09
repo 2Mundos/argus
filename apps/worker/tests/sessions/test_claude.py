@@ -70,6 +70,17 @@ class FakeReporter:
     async def auth_rejected(self, account_id: str, body: dict) -> None:
         self.calls.append((account_id, body))
 
+    async def refresh_credential(
+        self,
+        account_id: str,
+        *,
+        task_id: str,
+        attempt: int,
+        role: str,
+        force: bool = False,
+    ) -> AccountLease:
+        raise AssertionError("refresh_credential unexpected in Claude test")
+
 
 def _task(**over) -> ClaimedTask:
     return ClaimedTask.model_validate(task_json(**over))

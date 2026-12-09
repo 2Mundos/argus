@@ -3386,6 +3386,17 @@ test("agy: agyAuthRejected and executorJsonFailure classify real agy 1.5.12 erro
   );
   assert.equal(errFail?.kind, "is_error");
   assert.equal(errFail?.detail, "model failed");
+  const silent401 = JSON.stringify({
+    event: "result",
+    result: {
+      status: "SUCCESS",
+      response:
+        "⚠ UNAUTHENTICATED: Expected OAuth 2 access token, login cookie or other valid authentication credential.",
+    },
+  });
+  assert.equal(agyAuthRejected(silent401), true);
+  assert.equal(executorJsonFailure("agy", silent401)?.kind, "auth_rejected");
+  assert.equal(agyAuthRejected("401 proxy_credential_expired"), true);
   assert.equal(
     executorJsonFailure(
       "agy",

@@ -95,12 +95,22 @@ export const AGY_SENTINEL_OAUTH_TOKEN = "ya29.ARGUS_ONECLI_SENTINEL_not_a_creden
  */
 export const MUSE_SENTINEL_API_KEY = "ARGUS-MUSE-SENTINEL-not-a-credential";
 
+const AGY_AUTH_MESSAGE_RE =
+  /^⚠\uFE0F?\s*(?:\[[^\]]*\]\s*)?UNAUTHENTICATED\b[\s\S]*?(?:invalid authentication credentials|Expected OAuth 2 access token)/;
+
+export function isAgyAuthRejected(message) {
+  if (typeof message !== "string") return false;
+  const text = message.trim();
+  return text.length <= 800 && AGY_AUTH_MESSAGE_RE.test(text);
+}
+
 /**
  * Did the Antigravity CLI (`agy 1.5.12`) reject its credential? Reads structured
- * `AGY_ERROR` stderr lines and `result.error` lines observed on HTTP 401/403;
- * free text never counts.
+ * `AGY_ERROR` stderr lines, `result.error` lines, and the short `UNAUTHENTICATED`
+ * response notice observed on HTTP 401/403; free text never counts.
  */
 export function agyAuthRejected(text) {
+  if (/\bproxy_credential_expired\b/.test(String(text ?? ""))) return true;
   for (const raw of String(text ?? "").split("\n")) {
     const line = raw.trim();
     if (!line) continue;
@@ -130,6 +140,9 @@ export function agyAuthRejected(text) {
     if (line.startsWith("{")) {
       try {
         const ev = JSON.parse(line);
+        if (ev?.event === "result" && ev?.result?.status === "SUCCESS") {
+          if (isAgyAuthRejected(ev.result.response)) return true;
+        }
         const msg =
           ev?.event === "result" && ev?.result?.status === "ERROR" ? ev?.result?.error : "";
         if (
@@ -1226,6 +1239,12 @@ export function executorJsonFailure(executor, stdoutText) {
       return {
         kind: "is_error",
         detail: String(res.error ?? res.finished_reason ?? "agy reported error"),
+      };
+    }
+    if (isAgyAuthRejected(res?.response)) {
+      return {
+        kind: "auth_rejected",
+        detail: "Google Antigravity rejected the credential",
       };
     }
     if (typeof res?.response === "string" && !res.response.trim()) {

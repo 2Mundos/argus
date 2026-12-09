@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from argus_core.accounts import AccountLease
+from argus_core.accounts import AccountKind, AccountLease
 from argus_core.tasks import ClaimedTask
 
 from argus_worker.api_client import ArgusClient, Role
@@ -79,6 +79,8 @@ from argus_worker.relays.stderr_tail import (
 from argus_worker.relays.task_signals import TaskSignalsRelay
 from argus_worker.relays.usage import USAGE_RELAY_FILE, UsageRelay
 from argus_worker.runner import DockerCli, DockerError
+from argus_worker.sessions.engine import refresh_google_lease
+from argus_worker.sessions.failures import STRUCTURED_AGY_AUTH_REASON
 from argus_worker.workspace.git import GitRunner, default_git
 from argus_worker.workspace.inputs import (
     HeldInputs,
@@ -141,6 +143,7 @@ class NativeAttemptHooks:
         claude_projects_dir: Callable[[], Awaitable[Path | str | None]] | None = None,
         relay_interval_s: float = POLL_INTERVAL_S,
         clock: Clock | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.client = client
         self.group_dir = group_dir
@@ -164,6 +167,7 @@ class NativeAttemptHooks:
         self.claude_projects_dir = claude_projects_dir
         self.relay_interval_s = relay_interval_s
         self.clock: Clock = clock or wall_ms
+        self._sleep = sleep
 
         self._held_inputs: HeldInputs | None = None
         self._installed: InstalledIntegrations | None = None
@@ -173,6 +177,9 @@ class NativeAttemptHooks:
         self._pr_relayed: set[str] = set()
         self._relays: list[PollingRelay] = []
         self._tail_uploaded: set[tuple[str, int]] = set()
+        self._executor_agy_retried = False
+        self._executor_recovery_pending = False
+        self._executor_terminal_failure: tuple[str, str, str] | None = None
 
     # -- startup ----------------------------------------------------------------
 
@@ -186,6 +193,9 @@ class NativeAttemptHooks:
         self._held_inputs = None
         self._installed = None
         self._pr_relayed = set()
+        self._executor_agy_retried = False
+        self._executor_recovery_pending = False
+        self._executor_terminal_failure = None
         key = f"{task.id}:{task.attempt}"
 
         refusal = await self.workspace.before_start(task)
@@ -363,6 +373,67 @@ class NativeAttemptHooks:
         with contextlib.suppress(OSError):
             attach.open()
 
+        usage_relay: UsageRelay | None = None
+
+        async def handle_auth_rejected(acct: str) -> None:
+            lease = self._leases.get("executor")
+            if (
+                lease is not None
+                and lease.account_id == acct
+                and lease.provider == "google"
+                and lease.kind == AccountKind.SUBSCRIPTION
+            ):
+                if self._executor_agy_retried:
+                    self._executor_terminal_failure = (
+                        STRUCTURED_AGY_AUTH_REASON,
+                        "provider_failure",
+                        "provider_protocol",
+                    )
+                    return
+                self._executor_agy_retried = True
+                outcome = await refresh_google_lease(
+                    self.client,
+                    lease,
+                    task_id=task.id,
+                    attempt=task.attempt,
+                    role="executor",
+                    sleep=self._sleep,
+                )
+                if outcome.status == "refreshed" and outcome.lease is not None:
+                    self._leases["executor"] = outcome.lease
+                    if usage_relay is not None:
+                        usage_relay.rearm_auth_rejected(acct)
+                    self._executor_recovery_pending = True
+                    return
+                if outcome.status == "rejected":
+                    self._executor_terminal_failure = (
+                        outcome.error,
+                        "provider_failure",
+                        "auth_expired",
+                    )
+                    return
+                if outcome.status == "gone" and outcome.claim_lost:
+                    return
+                self._executor_terminal_failure = (
+                    outcome.error or STRUCTURED_AGY_AUTH_REASON,
+                    "provider_failure",
+                    "provider_protocol",
+                )
+                return
+            await self.client.auth_rejected(
+                acct, {"task_id": task.id, "attempt": task.attempt, "role": "executor"}
+            )
+
+        usage_relay = UsageRelay(
+            root / USAGE_RELAY_FILE,
+            task.id,
+            task.attempt,
+            held,
+            lambda acct, body: self.client.usage(acct, dict(body)),
+            auth_rejected=handle_auth_rejected,
+            now=self.clock,
+        )
+
         relays: list[PollingRelay] = [
             ChangesRelay(
                 root / CHANGES_RELAY_FILE,
@@ -371,17 +442,7 @@ class NativeAttemptHooks:
                 lambda body: self.client.put_changes(task.id, dict(body)),
                 now=self.clock,
             ),
-            UsageRelay(
-                root / USAGE_RELAY_FILE,
-                task.id,
-                task.attempt,
-                held,
-                lambda acct, body: self.client.usage(acct, dict(body)),
-                auth_rejected=lambda acct: self.client.auth_rejected(
-                    acct, {"task_id": task.id, "attempt": task.attempt}
-                ),
-                now=self.clock,
-            ),
+            usage_relay,
             ProvisionalUsageRelay(
                 root / PROVISIONAL_RELAY_FILE,
                 task.id,
@@ -465,6 +526,16 @@ class NativeAttemptHooks:
         self._leases.update(leases)
 
     # -- before_terminal & after_attempt ----------------------------------------
+
+    def consume_executor_failure(self) -> tuple[str, str, str] | None:
+        failure = self._executor_terminal_failure
+        self._executor_terminal_failure = None
+        return failure
+
+    def consume_executor_recovery(self) -> bool:
+        pending = self._executor_recovery_pending
+        self._executor_recovery_pending = False
+        return pending
 
     async def before_terminal(
         self, task: ClaimedTask, container: str, kind: str, text: str | None

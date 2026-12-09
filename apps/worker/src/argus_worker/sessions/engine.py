@@ -10,19 +10,21 @@ the engine's own session id where the CLI has one. The session derives only
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal, Protocol
 
-from argus_core.accounts import AccountLease
+from argus_core.accounts import AccountKind, AccountLease
 from argus_core.quota import QuotaHit
 from argus_core.tasks import ClaimedTask, TaskResult
 
+from argus_worker.api_client import ArgusError, Role
 from argus_worker.delivery import delivery_contract_lines
 from argus_worker.runner import DockerError
-from argus_worker.sessions.base import Directive, SessionContext
+from argus_worker.sessions.base import Directive, Reporter, SessionContext
 from argus_worker.sessions.exec import ExecResult
+from argus_worker.sessions.failures import STRUCTURED_AGY_AUTH_REASON
 from argus_worker.sessions.usage import Usage
 from argus_worker.sessions.wiring import Wiring, WiringError
 
@@ -75,6 +77,78 @@ class Outcome:
     quota: QuotaHit | None = None
     session_id: str | None = None
     usage: Usage | None = None
+    reason: str | None = None
+
+
+GOOGLE_REFRESH_MAX_RETRIES = 3
+GOOGLE_REFRESH_BACKOFF_S = 5.0
+
+
+@dataclass(frozen=True)
+class RefreshOutcome:
+    status: Literal["refreshed", "rejected", "unavailable", "gone"]
+    lease: AccountLease | None = None
+    error: str = ""
+    claim_lost: bool = False
+
+
+class _ExecutorWiringError(Exception):
+    def __init__(self, cause: WiringError) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
+async def refresh_google_lease(
+    reporter: Reporter,
+    lease: AccountLease,
+    *,
+    task_id: str,
+    attempt: int,
+    role: Role,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    max_retries: int = GOOGLE_REFRESH_MAX_RETRIES,
+    backoff_s: float = GOOGLE_REFRESH_BACKOFF_S,
+) -> RefreshOutcome:
+    """Force one Google OAuth refresh and refuse any non-proxy response."""
+    for attempt_idx in range(max_retries + 1):
+        try:
+            refreshed = await reporter.refresh_credential(
+                lease.account_id,
+                task_id=task_id,
+                attempt=attempt,
+                role=role,
+                force=True,
+            )
+        except ArgusError as err:
+            if err.status == 409 and err.code == "credential_refresh_rejected":
+                return RefreshOutcome(
+                    "rejected",
+                    error=(
+                        "Google Antigravity credential refresh was rejected "
+                        "(credential_refresh_rejected)"
+                    ),
+                )
+            if (
+                err.claim_lost
+                or err.status in (403, 404)
+                or (err.status == 409 and err.code == "not_leased")
+            ):
+                return RefreshOutcome("gone", error=str(err), claim_lost=err.claim_lost)
+            if (
+                err.status == 503 or err.code == "credential_refresh_unavailable"
+            ) and attempt_idx < max_retries:
+                await sleep(backoff_s * (attempt_idx + 1))
+                continue
+            return RefreshOutcome("unavailable", error=STRUCTURED_AGY_AUTH_REASON)
+        if refreshed.provider != "local" and (
+            refreshed.credential or refreshed.proxy is None
+        ):
+            return RefreshOutcome(
+                "unavailable",
+                error="lease_not_proxied: refreshed lease carried a raw credential or lacked proxy delivery",
+            )
+        return RefreshOutcome("refreshed", lease=refreshed)
+    return RefreshOutcome("unavailable", error=STRUCTURED_AGY_AUTH_REASON)
 
 
 class Engine(Protocol):
@@ -131,6 +205,7 @@ class EngineSession:
         more: Callable[[SessionContext], Wiring] | None = None,
         resolve_engine: Callable[[AccountLease], tuple[Engine, str | None]]
         | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.engine = engine
         self.task = task
@@ -138,6 +213,7 @@ class EngineSession:
         self.effort = effort
         self.more = more
         self._resolve_engine = resolve_engine
+        self._sleep = sleep
         self.ctx: SessionContext | None = None
         self.env: dict[str, str] = {}
         self.session_id: str | None = None
@@ -147,6 +223,8 @@ class EngineSession:
         self._turn: asyncio.Task[None] | None = None
         self._awaiting_lease = False
         self._last_text = ""
+        self._last_prompt = ""
+        self._agy_auth_retried = False
 
     def attach(self, ctx: SessionContext) -> None:
         self.ctx = ctx
@@ -156,7 +234,7 @@ class EngineSession:
     async def start(self, task: ClaimedTask, env: dict[str, str]) -> None:
         try:
             await self._wire()
-        except (EngineError, WiringError, DockerError) as err:
+        except (EngineError, WiringError, _ExecutorWiringError, DockerError) as err:
             self._out.put_nowait(self._refusal(err))
             return
         self._launch(build_prompt(task))
@@ -175,7 +253,7 @@ class EngineSession:
         ctx.leases["engine"] = lease
         try:
             await self._wire()
-        except (EngineError, WiringError, DockerError) as err:
+        except (EngineError, WiringError, _ExecutorWiringError, DockerError) as err:
             self._out.put_nowait(self._refusal(err))
             return
         self._awaiting_lease = False
@@ -224,7 +302,10 @@ class EngineSession:
             )
         w = self.engine.wiring(lease, ctx)
         if self.more is not None:
-            w.merge(self.more(ctx))
+            try:
+                w.merge(self.more(ctx))
+            except WiringError as err:
+                raise _ExecutorWiringError(err) from err
         ctx.exec.allow(w.opaque)
         for f in w.files:
             await ctx.exec.write_file(f.path, f.content, f.mode)
@@ -242,6 +323,7 @@ class EngineSession:
         )
 
     def _launch(self, prompt: str) -> None:
+        self._last_prompt = prompt
         self._turn = asyncio.create_task(self._run(prompt))
 
     async def _run(self, prompt: str) -> None:
@@ -279,6 +361,14 @@ class EngineSession:
                 Directive("quota", o.quota.reason, until=o.quota.until, quota=o.quota)
             )
         elif o.kind == "auth":
+            lease = self._ctx().leases.get("engine")
+            if (
+                lease is not None
+                and lease.provider == "google"
+                and lease.kind == AccountKind.SUBSCRIPTION
+            ):
+                await self._recover_agy_auth(lease)
+                return
             await self._report_auth()
             self._out.put_nowait(Directive("fail", o.text, reason="provider_failure"))
         elif o.kind == "complete":
@@ -288,7 +378,58 @@ class EngineSession:
                 )
             )
         else:
-            self._out.put_nowait(Directive("fail", o.text, reason="worker_fail"))
+            self._out.put_nowait(
+                Directive("fail", o.text, reason=o.reason or "worker_fail")
+            )
+
+    async def _recover_agy_auth(self, lease: AccountLease) -> None:
+        """Retry an Agy OAuth turn once after a forced credential refresh; never
+        mark the account `auth_rejected` on a first 401."""
+        ctx = self._ctx()
+        if self._agy_auth_retried or ctx.reporter is None:
+            self._out.put_nowait(
+                Directive(
+                    "fail",
+                    STRUCTURED_AGY_AUTH_REASON,
+                    reason="provider_failure",
+                    execution_reason="provider_protocol",
+                )
+            )
+            return
+        self._agy_auth_retried = True
+        outcome = await refresh_google_lease(
+            ctx.reporter,
+            lease,
+            task_id=self.task.id,
+            attempt=self.task.attempt,
+            role="engine",
+            sleep=self._sleep,
+        )
+        if outcome.status == "refreshed" and outcome.lease is not None:
+            ctx.leases["engine"] = outcome.lease
+            self._launch(self._last_prompt or build_prompt(self.task))
+            return
+        if outcome.status == "rejected":
+            self._out.put_nowait(
+                Directive(
+                    "fail",
+                    outcome.error,
+                    reason="provider_failure",
+                    execution_reason="auth_expired",
+                )
+            )
+            return
+        if outcome.status == "gone" and outcome.claim_lost:
+            self._out.put_nowait(None)
+            return
+        self._out.put_nowait(
+            Directive(
+                "fail",
+                outcome.error or STRUCTURED_AGY_AUTH_REASON,
+                reason="provider_failure",
+                execution_reason="provider_protocol",
+            )
+        )
 
     async def _report_auth(self) -> None:
         ctx = self._ctx()
@@ -310,6 +451,13 @@ class EngineSession:
 
     @staticmethod
     def _refusal(err: Exception) -> Directive:
+        if isinstance(err, _ExecutorWiringError):
+            return Directive(
+                "fail",
+                str(err.cause),
+                reason=err.cause.reason,
+                failed_role="executor",
+            )
         if isinstance(err, EngineError):
             return Directive("fail", err.text, reason=err.reason)
         if isinstance(err, WiringError):

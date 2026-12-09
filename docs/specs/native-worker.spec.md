@@ -225,6 +225,11 @@ functional until Phase 6:
    token mint and revoke, `AccountLease` proxy fields) and 2c (per-install
    name-constrained CA, leaf issuer, CONNECT handler) are built; mounting the CA
    and the launcher change are not.
+   *Mode B progress (2026-12-09):* Cursor, Agy, Muse, Claude login and Codex
+   ChatGPT login are covered end to end offline through the worker wiring and the
+   real proxy (`apps/worker/tests/test_mode_b_e2e.py`); Agy `401` recovery (one forced
+   `credential/refresh`, one retry, then failover) and the fail-closed Cursor
+   `api_key` lease are tested. The live check stays an operator step.
    *Phase 2 progress (2026-12-09):* step 2d measured every kept engine CLI and
    Git/GitHub through the proxy against fake upstreams (offline only; the live
    check is an operator step) and added the credential isolation checks to CI
