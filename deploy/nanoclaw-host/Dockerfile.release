@@ -18,6 +18,8 @@ ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 ARGUS_NANOCLAW_STATE=/build ARGUS_NANOCLAW
 COPY integrations/nanoclaw /argus/integrations/nanoclaw
 # The Argus-owned tools install.sh and the tools layer read.
 COPY packages/worker-tools /argus/packages/worker-tools
+# provision.sh and install.sh call the engine scripts and the tools-layer build from here.
+COPY deploy/worker-agent/engines /argus/deploy/worker-agent/engines
 # install.sh also copies this shared fixture (read by argus-accounts.test.ts).
 COPY packages/core/tests/fixtures/quota-notices.json /argus/packages/core/tests/fixtures/
 # The same steps as `provision.sh check` on a host: pinned commit, Argus channel,

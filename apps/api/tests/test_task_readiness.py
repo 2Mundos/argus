@@ -1,7 +1,7 @@
 """The merge and review decisions on the task read (docs/specs/worker-lifecycle.spec.md 3.7).
 
 `decide_merge` and `forge_review_policy` run the cases shared with the TypeScript
-helpers (integrations/nanoclaw/fixtures/merge-decision/cases.json); the REST tests check
+helpers (packages/worker-tools/fixtures/merge-decision/cases.json); the REST tests check
 the read carries what the settings resolve and what the delivery snapshot shows."""
 
 import json
@@ -31,8 +31,8 @@ from test_task_delivery import (
 CASES = json.loads(
     (
         Path(__file__).resolve().parents[3]
-        / "integrations"
-        / "nanoclaw"
+        / "packages"
+        / "worker-tools"
         / "fixtures"
         / "merge-decision"
         / "cases.json"

@@ -166,7 +166,7 @@ run. URL schemes are bounded to 16 characters; names, URL users and passwords ar
   `reasoning`, `todo_list`, the prompt, or unknown events and unparsable lines. The
   Codex command, auth, usage accounting and attribution are unchanged. The event
   names and fields are pinned to codex-cli 0.162.1 by
-  `integrations/nanoclaw/fixtures/codex-0.162.1/PIN.md`: a captured unauthenticated
+  `packages/worker-tools/fixtures/codex-0.162.1/PIN.md`: a captured unauthenticated
   `exec --json` stream and the app-server schema extract. The one gap is the exec
   success path, which has no live capture and rests on the binary's names. Unknown or
   differently shaped events are ignored, not guessed.

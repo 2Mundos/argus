@@ -3,7 +3,7 @@
 Sources: `integrations/nanoclaw/overlays/claude-rate-limit.ts`,
 `overlays/codex-usage-limit.ts` and `transcripts-derive.ts`, plus the delegate
 auth-rejection tests in `packages/worker-tools/engines/argus-delegate.mjs`. The
-recorded fixtures under `integrations/nanoclaw/fixtures/transcripts/` are the shared
+recorded fixtures under `packages/worker-tools/fixtures/transcripts/` are the shared
 expected values. Quota text is classified by `argus_core.quota`.
 """
 

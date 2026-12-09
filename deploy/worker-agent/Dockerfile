@@ -23,7 +23,7 @@ RUN sh /tmp/install-kubectl.sh && rm -f /tmp/install-kubectl.sh && command -v ku
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh \
  && command -v uv && uv --version
 # Coding CLIs. claude, codex and opencode are pinned npm packages (versions from
-# integrations/nanoclaw/engines/engine-pins.sh, passed by build.sh); the rest are checksummed
+# deploy/worker-agent/engines/engine-pins.sh, passed by build.sh); the rest are checksummed
 # downloads. No Copilot CLI (deferred, spec 3.4). dsh only with --build-arg ARGUS_DSH_ENABLED=true.
 RUN test -n "$CLAUDE_CODE_VERSION" && test -n "$CODEX_VERSION" && test -n "$OPENCODE_VERSION" \
  && npm install -g --no-audit --no-fund \

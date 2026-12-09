@@ -12,8 +12,11 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).parents[1]
-SCRIPT = ROOT / "engines/patch-engines-dockerfile.py"
-FIXTURES = ROOT / "fixtures/engines-dockerfile"
+ENGINES = ROOT.parents[1] / "deploy" / "worker-agent" / "engines"
+SCRIPT = ENGINES / "patch-engines-dockerfile.py"
+FIXTURES = (
+    ROOT.parents[1] / "packages" / "worker-tools" / "fixtures" / "engines-dockerfile"
+)
 STAGE = "/tmp/argus-engines/"
 REQUIRED = {
     "/usr/local/bin/argus-delegate",
@@ -165,7 +168,7 @@ def test_an_unknown_shape_stops_the_install(tmp_path: Path) -> None:
 
 
 def test_install_engines_uses_the_patcher() -> None:
-    install = (ROOT / "engines/install-engines.sh").read_text()
+    install = (ENGINES / "install-engines.sh").read_text()
     assert (
         'python3 "$here/patch-engines-dockerfile.py" "$target/container/Dockerfile"'
         in install

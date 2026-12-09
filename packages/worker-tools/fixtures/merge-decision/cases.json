@@ -1,5 +1,5 @@
 {
-  "comment": "Decision cases shared by apps/api/tests/test_task_readiness.py (readiness.decide_merge, forge_review_policy) and integrations/nanoclaw/argus-merge-auth.test.ts / argus-forge-review.test.ts (taskAuthorizesMerge, taskMayMerge, forgeReviewPolicy). Change a policy and both sides fail until both agree.",
+  "comment": "Decision cases for the authoritative Python decision (readiness.decide_merge, forge_review_policy); the NanoClaw TypeScript copy is checked against the same cases. Shared by apps/api/tests/test_task_readiness.py (readiness.decide_merge, forge_review_policy) and integrations/nanoclaw/argus-merge-auth.test.ts / argus-forge-review.test.ts (taskAuthorizesMerge, taskMayMerge, forgeReviewPolicy). Change a policy and both sides fail until both agree.",
   "merge": [
     {
       "name": "pr_merged with auto_merge",

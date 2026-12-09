@@ -20,7 +20,7 @@ from argus_worker.sessions.failures import (
 from argus_worker.sessions.usage import parse_usage
 
 ROOT = Path(__file__).resolve().parents[4]
-TRANSCRIPTS = ROOT / "integrations" / "nanoclaw" / "fixtures" / "transcripts"
+TRANSCRIPTS = ROOT / "packages" / "worker-tools" / "fixtures" / "transcripts"
 ENGINE_FIXTURES = ROOT / "packages" / "worker-tools" / "engines" / "fixtures"
 QUOTA_FIXTURE = ROOT / "packages" / "core" / "tests" / "fixtures" / "quota-notices.json"
 

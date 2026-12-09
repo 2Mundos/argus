@@ -83,7 +83,7 @@ memory `SessionStart` hooks it registers.
   `integrations/nanoclaw/tests/test_patch_codex_hook_trust.py`
 - `integrations/nanoclaw/tests/e2e/installed-provider-e2e.ts`,
   `installed-provider-preflight.ts` (+ `.test.ts`), `mock_responses_provider.py`
-- `integrations/nanoclaw/engines/install-engines.sh` copies the overlay and runs the
+- `deploy/worker-agent/engines/install-engines.sh` copies the overlay and runs the
   patcher after `patch-codex-cli-path.py`.
 - `integrations/nanoclaw/install.sh` (env allowlist),
   `packages/worker-tools/security/scripts/verify-install.sh` (no-bypass check).

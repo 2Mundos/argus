@@ -3,7 +3,7 @@
 # Never writes agent accessToken fields or secret values — metadata and container-config shape only.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-FIX="$ROOT/integrations/nanoclaw/fixtures/cursor-gateway"
+FIX="$ROOT/packages/worker-tools/fixtures/cursor-gateway"
 ONECLI_URL="${ONECLI_URL:?set ONECLI_URL e.g. http://127.0.0.1:10254}"
 AGENT="${CURSOR_PROBE_AGENT_ID:-scratch-agent}"
 

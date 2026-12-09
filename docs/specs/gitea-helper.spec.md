@@ -178,7 +178,7 @@ matches the head, or the matching comment has no count, `finding_count` is `null
   local proxy. They run in `pnpm test`.
 - Installer acceptance is
   `integrations/nanoclaw/tests/test_gitea_api_install.py`, collected by `uv run pytest`.
-  The shared script `integrations/nanoclaw/install-gitea-api.sh` is what `install.sh`,
+  The shared script `deploy/worker-agent/engines/install-gitea-api.sh` is what `install.sh`,
   `engines/install-engines.sh`, and `engines/apply-tools-layer.sh` call to place
   `gitea-api.mjs`. The pytest **executes that script** (and the real `install.sh` against
   a disposable NanoClaw stub with isolated `HOME` and fake `docker`/`podman` stubs) twice

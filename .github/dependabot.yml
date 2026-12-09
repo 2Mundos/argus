@@ -43,7 +43,7 @@ updates:
       actions:
         patterns: ["*"]
 
-  # integrations/nanoclaw/engines builds on local images; nothing to update there.
+  # deploy/worker-agent/engines builds on local images; nothing to update there.
   - package-ecosystem: docker
     directories:
       - /deploy

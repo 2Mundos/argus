@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-ENGINES = Path(__file__).resolve().parents[1] / "engines"
+ENGINES = Path(__file__).resolve().parents[3] / "deploy" / "worker-agent" / "engines"
 TOOLS = Path(__file__).resolve().parents[3] / "packages" / "worker-tools" / "engines"
 PROBE = ENGINES / "probe-managed-settings.sh"
 SHIPPED = json.loads((TOOLS / "claude-managed-settings.json").read_text())

@@ -8,6 +8,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tools="$here/../../packages/worker-tools"  # Argus-owned in-container tools (moved out of this directory)
+engines="$here/../../deploy/worker-agent/engines"  # shared engine install scripts and tools-layer build
 target="${1:?usage: install.sh /path/to/nanoclaw}"
 [ -f "$target/src/channels/index.ts" ] || { echo "not a NanoClaw checkout: $target" >&2; exit 1; }
 
@@ -104,15 +105,15 @@ cp "$here/argus-oom.test.ts" "$target/src/channels/argus-oom.test.ts"
 cp "$here/argus-claim-isolation.test.ts" "$target/src/channels/argus-claim-isolation.test.ts"
 mkdir -p "$target/src/channels/fixtures"
 rm -rf "$target/src/channels/fixtures/continuation"
-cp -r "$here/fixtures/continuation" "$target/src/channels/fixtures/continuation"
+cp -r "$tools/fixtures/continuation" "$target/src/channels/fixtures/continuation"
 # Chat framing shared with the built-in orchestrator (builtin-orchestrator spec 3.5).
 rm -rf "$target/src/channels/fixtures/chat-framing"
-cp -r "$here/fixtures/chat-framing" "$target/src/channels/fixtures/chat-framing"
+cp -r "$tools/fixtures/chat-framing" "$target/src/channels/fixtures/chat-framing"
 # Merge decisions shared with the API read (worker lifecycle spec 3.7).
 rm -rf "$target/src/channels/fixtures/delivery-process"
-cp -r "$here/fixtures/delivery-process" "$target/src/channels/fixtures/delivery-process"
+cp -r "$tools/fixtures/delivery-process" "$target/src/channels/fixtures/delivery-process"
 rm -rf "$target/src/channels/fixtures/merge-decision"
-cp -r "$here/fixtures/merge-decision" "$target/src/channels/fixtures/merge-decision"
+cp -r "$tools/fixtures/merge-decision" "$target/src/channels/fixtures/merge-decision"
 cp "$here/argus-codex-stub.ts" "$target/src/gateway-providers/argus-codex-stub.ts"
 cp "$here/argus-codex-stub.test.ts" "$target/src/gateway-providers/argus-codex-stub.test.ts"
 cp "$here/argus-cursor-stub.ts" "$target/src/gateway-providers/argus-cursor-stub.ts"
@@ -167,11 +168,11 @@ cp "$here/argus-startup-order.test.ts" "$target/src/channels/argus-startup-order
 cp "$here/argus-onecli-preflight-lease.test.ts" "$target/src/gateway-providers/argus-onecli-preflight-lease.test.ts"
 cp "$here/onecli-path-match.ts" "$target/src/gateway-providers/onecli-path-match.ts"
 mkdir -p "$target/src/gateway-providers/fixtures"
-cp -r "$here/fixtures/cursor-gateway" "$target/src/gateway-providers/fixtures/"
+cp -r "$tools/fixtures/cursor-gateway" "$target/src/gateway-providers/fixtures/"
 cp "$here/init-argus-agent.ts" "$target/scripts/init-argus-agent.ts"
 # Shared helper (also exercised by offline installer tests).
-bash "$here/install-gitea-api.sh" copy-nanoclaw "$target"
-bash "$here/install-gitea-api.sh" patch-nanoclaw-dockerfile "$target"
+bash "$engines/install-gitea-api.sh" copy-nanoclaw "$target"
+bash "$engines/install-gitea-api.sh" patch-nanoclaw-dockerfile "$target"
 
 barrel="$target/src/channels/index.ts"
 if ! grep -q "import './argus.js';" "$barrel"; then

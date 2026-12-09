@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail an engine version bump that does not re-record its transcripts.
 
-Rule (integrations/nanoclaw/fixtures/transcripts/README.md): a change to an
+Rule (packages/worker-tools/fixtures/transcripts/README.md): a change to an
 engine's pinned version re-records at least one `success-*` and one `failure-*`
 case under `transcripts/<engine>/` in the same change. Pins are read from the
 files that hold them, at the merge base with origin/main and in the working
@@ -17,9 +17,11 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TRANSCRIPTS = "integrations/nanoclaw/fixtures/transcripts"
+TRANSCRIPTS = "packages/worker-tools/fixtures/transcripts"
 CASE_TYPES = ("success", "failure")
-ENGINE_DIR = "integrations/nanoclaw/engines"
+ENGINE_DIR = "deploy/worker-agent/engines"
+# Where the pin files lived before the move; a move is not a bump.
+OLD_ENGINE_DIR = "integrations/nanoclaw/engines"
 
 # engine -> (file holding the pin, regex whose group 1 is the version)
 PINS: dict[str, tuple[str, str]] = {
@@ -96,9 +98,18 @@ def check(root: Path, base: str) -> list[str]:
             )
             continue
         old = pin_at(root, merge_base, path, pattern)
+        if old is None and path.startswith(f"{ENGINE_DIR}/"):
+            old = pin_at(
+                root,
+                merge_base,
+                OLD_ENGINE_DIR + path.removeprefix(ENGINE_DIR),
+                pattern,
+            )
         if old is None and engine == "codex":
             # The pin moved from install-engines.sh to engine-pins.sh; a move is not a bump.
-            old = pin_at(root, merge_base, f"{ENGINE_DIR}/install-engines.sh", pattern)
+            old = pin_at(
+                root, merge_base, f"{OLD_ENGINE_DIR}/install-engines.sh", pattern
+            )
         if old == new:
             continue
         prefix = f"{TRANSCRIPTS}/{engine}/"

@@ -12,7 +12,6 @@ description = "Fake secret fixtures in the live-log redaction tests"
 paths = [
   '''packages/core/tests/test_redact\.py''',
   '''apps/api/tests/test_task_log\.py''',
-  '''integrations/nanoclaw/engines/livelog\.test\.mjs''',
   '''packages/worker-tools/engines/livelog\.test\.mjs''',
   '''integrations/nanoclaw/overlays/harness-usage\.test\.ts''',
 ]

@@ -11,7 +11,7 @@
     "lint": "biome check .",
     "format": "biome format --write .",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r test && node --test packages/worker-tools/gitea-api.test.mjs packages/worker-tools/github-api.test.mjs integrations/nanoclaw/argus-merge-auth-env.test.mjs packages/worker-tools/argus-task.test.mjs integrations/nanoclaw/argus-task-attach.test.mjs packages/worker-tools/argus-task-merge.test.mjs integrations/nanoclaw/install-dsh.test.mjs"
+    "test": "pnpm -r test && node --test packages/worker-tools/gitea-api.test.mjs packages/worker-tools/github-api.test.mjs integrations/nanoclaw/argus-merge-auth-env.test.mjs packages/worker-tools/argus-task.test.mjs integrations/nanoclaw/argus-task-attach.test.mjs packages/worker-tools/argus-task-merge.test.mjs deploy/worker-agent/engines/install-dsh.test.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",

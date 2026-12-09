@@ -15,7 +15,10 @@ from pathlib import Path
 import pytest
 
 NANOCLAW = Path(__file__).resolve().parents[1]
-SHIM = NANOCLAW / "argus-oom-priority.sh"
+WORKER_ENGINES = (
+    Path(__file__).resolve().parents[3] / "deploy" / "worker-agent" / "engines"
+)
+SHIM = WORKER_ENGINES / "argus-oom-priority.sh"
 LIB = "/opt/argus-lib"
 REQUIRE = f"--require={LIB}/argus-cpu-count.cjs"
 
@@ -192,7 +195,7 @@ def test_node_preload_trims_os_cpus(count: str | None, expected: str | None) -> 
         [NODE, "-e", code], env=env, capture_output=True, text=True, timeout=30
     ).stdout.strip()
     result = subprocess.run(
-        [NODE, "--require", str(NANOCLAW / "argus-cpu-count.cjs"), "-e", code],
+        [NODE, "--require", str(WORKER_ENGINES / "argus-cpu-count.cjs"), "-e", code],
         env=env,
         capture_output=True,
         text=True,
@@ -226,5 +229,5 @@ def test_sitecustomize_overrides_cpu_count_before_313(
     monkeypatch.delenv("PYTHON_CPU_COUNT", raising=False)
     if count:
         monkeypatch.setenv("PYTHON_CPU_COUNT", count)
-    runpy.run_path(str(NANOCLAW / "argus-cpu-count-sitecustomize.py"))
+    runpy.run_path(str(WORKER_ENGINES / "argus-cpu-count-sitecustomize.py"))
     assert os.cpu_count() == (2 if overridden else host())

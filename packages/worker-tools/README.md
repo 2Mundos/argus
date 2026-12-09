@@ -17,13 +17,15 @@ The mirrored layout keeps the relative imports between these files intact.
 
 ## Consumers
 
-- `integrations/nanoclaw/install.sh`, `install-gitea-api.sh` and
-  `engines/install-engines.sh` copy from here into an installed NanoClaw.
-- `integrations/nanoclaw/engines/apply-tools-layer.sh` stages these files into a flat
+- `integrations/nanoclaw/install.sh`, `deploy/worker-agent/engines/install-gitea-api.sh`
+  and `deploy/worker-agent/engines/install-engines.sh` copy from here into an installed
+  NanoClaw.
+- `deploy/worker-agent/engines/apply-tools-layer.sh` stages these files into a flat
   Docker context, so in-image paths do not depend on this layout.
 - `deploy/Dockerfile.api` ships `engines/model-policy.defaults.json`;
   `argus_api.model_policy` reads it.
 - `make codex-security-acceptance` runs `security/acceptance.py`.
 
-Not moved: NanoClaw-specific TypeScript, installers, probes and shared fixtures stay
-in `integrations/nanoclaw/`.
+Engine install, pin and probe scripts and the layer Dockerfiles live in
+`deploy/worker-agent/engines/`; the shared fixtures live in `fixtures/` here.
+NanoClaw-specific TypeScript and its installer stay in `integrations/nanoclaw/`.

@@ -1,7 +1,7 @@
 /**
  * Grounds task-resumability-preflight.spec.md availability classes against the real
  * materializeTaskInputs consumer (not a mock). Expected preflight classes come from
- * integrations/nanoclaw/fixtures/resumability/availability.json, produced by
+ * packages/worker-tools/fixtures/resumability/availability.json, produced by
  * apps/api/tests/test_resumability_preflight.py via real classify_artifact.
  *
  * An `available` preflight claim must be confirmed by byte count and SHA-256 in the
@@ -26,7 +26,7 @@ const sha = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 
 const FIXTURE = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
-  "fixtures/resumability/availability.json",
+  "../../packages/worker-tools/fixtures/resumability/availability.json",
 );
 
 interface FixtureCase {

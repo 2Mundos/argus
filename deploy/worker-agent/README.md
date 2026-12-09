@@ -18,10 +18,10 @@ or a CLI does not answer `--version`.
 
 ```sh
 deploy/worker-agent/build.sh argus-worker-agent:dev
-integrations/nanoclaw/engines/probe-worker-tools.sh argus-worker-agent:dev
+deploy/worker-agent/engines/probe-worker-tools.sh argus-worker-agent:dev
 ```
 
-`build.sh` stages a flat context from `packages/worker-tools/` and the reused install scripts
-in `integrations/nanoclaw/` (pins: `integrations/nanoclaw/engines/engine-pins.sh`), then runs
+`build.sh` stages a flat context from `packages/worker-tools/` and the install scripts
+in `deploy/worker-agent/engines/` (pins: `deploy/worker-agent/engines/engine-pins.sh`), then runs
 `docker build`. The launcher expects the tag `<registry>/argus-worker-agent:<ARGUS_VERSION>`
 (see the [Phase 4 runbook](../../docs/runbooks/2026-12-09.native-worker-phase4.ref.md)). CI (`worker-agent` job in `.github/workflows/quality.yaml`) builds and probes it.

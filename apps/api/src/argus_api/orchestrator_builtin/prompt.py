@@ -2,7 +2,7 @@
 
 The framing matches the NanoClaw channel's (`integrations/nanoclaw/argus-chat.ts`)
 string for string; both suites read the cases in
-`integrations/nanoclaw/fixtures/chat-framing/cases.json`.
+`packages/worker-tools/fixtures/chat-framing/cases.json`.
 """
 
 import re

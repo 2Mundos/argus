@@ -215,12 +215,16 @@ functional until Phase 6:
    *Phase 1 progress (2026-12-09):* step 1a is done. The Argus-owned in-container
    tools (the `.mjs` CLIs, `engines/*` guards and helpers, `security/*`) moved
    unchanged to `packages/worker-tools/` (layout in its README). NanoClaw's
-   `install.sh`, `install-gitea-api.sh` and `engines/apply-tools-layer.sh` read
-   from there; the tools-layer image has the same in-image paths. Step 1b is done: `deploy/worker-agent/Dockerfile`
+   `install.sh` and the engine scripts read from there; the tools-layer image has the
+   same in-image paths. The engine install, pin and probe scripts and the layer
+   Dockerfiles moved from `integrations/nanoclaw/` to `deploy/worker-agent/engines/`,
+   and the shared fixtures (transcripts, merge decision, delivery process and the
+   rest) to `packages/worker-tools/fixtures/`; `install.sh` copies from the new
+   places into an installed NanoClaw, so its tests keep their relative paths. Step 1b is done: `deploy/worker-agent/Dockerfile`
    (`argus-worker-agent`, `build.sh` stages the context) builds standalone in the
    `worker-agent` CI job with its build-time checks and the offline worker-tools
    probe; nothing uses the image yet. Its npm CLI pins live in
-   `integrations/nanoclaw/engines/engine-pins.sh`.
+   `deploy/worker-agent/engines/engine-pins.sh`.
 3. **Phase 2 (Argus Credential Proxy):** Implement
    [credential-proxy.spec.md](credential-proxy.spec.md) in `apps/api/src/argus_api/proxy/`
    and verify all eight kept engines plus GitHub/Gitea HTTPS without OneCLI or
@@ -484,7 +488,7 @@ functional until Phase 6:
     adapter's env/mount wiring (opaque proxy tokens/sentinels only), command
     arguments, guard/sandbox/hook-trust enforcement, Copilot refusal, `dsh`
     gating, and quota/auth/usage parity against the recorded fixtures in
-    `integrations/nanoclaw/fixtures/`.
+    `packages/worker-tools/fixtures/`.
 - Not verified:
   - Phase 1a/1b image in a live container; Phases 3d/3e; Credential Proxy
     engine parity across live providers and real Docker, Python worker dogfooding

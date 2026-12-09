@@ -21,8 +21,8 @@ AGY_STREAM = (
 )
 CURSOR_STREAM = (
     ROOT
-    / "integrations"
-    / "nanoclaw"
+    / "packages"
+    / "worker-tools"
     / "fixtures"
     / "transcripts"
     / "cursor"

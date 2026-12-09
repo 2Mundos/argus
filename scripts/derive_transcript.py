@@ -4,7 +4,7 @@
     scripts/derive_transcript.py <engine> <events.jsonl> [stderr.txt]
 
 Prints what `argus_worker.sessions` and `argus_worker.relays.stderr_tail` derive from a
-recording, in the shape of `expected.json` (integrations/nanoclaw/fixtures/transcripts/
+recording, in the shape of `expected.json` (packages/worker-tools/fixtures/transcripts/
 README.md). It replaces `transcripts-derive.ts` (bun) for the engines whose parser
 exists in apps/worker: claude, codex, cursor and agy. Not derived here, so
 `scripts/record_transcript.py --derive nanoclaw` stays the only way to draft them:

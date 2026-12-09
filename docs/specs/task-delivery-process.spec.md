@@ -225,7 +225,7 @@ every step as `required, <status>`, `(current)` or `skipped: <reason>`, then
   only once the forge shows the deliverable. The prompt says so instead of forbidding
   `COMPLETE` before the merge.
 - The dashboard and the worker tests read
-  `integrations/nanoclaw/fixtures/delivery-process/` so the renderings cannot drift.
+  `packages/worker-tools/fixtures/delivery-process/` so the renderings cannot drift.
 
 ## 3.9 A run that ends without COMPLETE
 

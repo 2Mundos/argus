@@ -2293,7 +2293,7 @@ describe("delivery process", () => {
   const fixture = JSON.parse(
     readFileSync(
       new URL(
-        "../../integrations/nanoclaw/fixtures/delivery-process/ci-waiting.json",
+        "./fixtures/delivery-process/ci-waiting.json",
         import.meta.url,
       ),
       "utf8",
@@ -2359,7 +2359,7 @@ describe("delivery process", () => {
     const mergeFixture = JSON.parse(
       readFileSync(
         new URL(
-          "../../integrations/nanoclaw/fixtures/delivery-process/merge-contract.json",
+          "./fixtures/delivery-process/merge-contract.json",
           import.meta.url,
         ),
         "utf8",
