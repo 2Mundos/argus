@@ -170,6 +170,14 @@
             "title": "Name",
             "type": "string"
           },
+          "notices": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/AccountNotice"
+            },
+            "title": "Notices",
+            "type": "array"
+          },
           "priority": {
             "title": "Priority",
             "type": "integer"
@@ -735,6 +743,25 @@
           "source"
         ],
         "title": "AccountModel",
+        "type": "object"
+      },
+      "AccountNotice": {
+        "description": "A deprecation-style note about an account; informational, never a block.",
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "AccountNotice",
         "type": "object"
       },
       "AccountState": {

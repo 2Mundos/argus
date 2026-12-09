@@ -82,10 +82,20 @@ export function AccountDetail(props: {
           <span className={`badge account-${a.state}`}>
             <StateIcon state={a.state} /> {a.state}
           </span>
+          {(a.notices ?? []).map((n) => (
+            <span key={n.code} className="badge" title={n.message}>
+              Ends with NanoClaw (Phase 6)
+            </span>
+          ))}
           <button type="button" className="link" onClick={onClose}>
             Close
           </button>
         </div>
+        {(a.notices ?? []).map((n) => (
+          <p key={n.code} className="small muted" role="note">
+            {n.message}
+          </p>
+        ))}
         <p className="muted small">
           {a.provider} · {a.kind.replace("_", " ")} · created <DateChip at={a.created_at} />
           {a.state === "exhausted" && (

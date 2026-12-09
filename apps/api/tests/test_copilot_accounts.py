@@ -303,3 +303,51 @@ async def test_a_copilot_account_reads_unknown_with_no_provider_source(
     assert (status.state, status.reason) == ("unknown", "no_provider_source")
     assert (status.windows, status.observed_at, status.last_probe) == ([], None, None)
     assert account.quota == []
+
+
+def test_copilot_accounts_carry_the_nanoclaw_notice_and_others_do_not(
+    client: TestClient,
+) -> None:
+    create(client, "seat", {"token": TOKEN})
+    client.post(
+        "/api/accounts",
+        json={
+            "name": "claude-1",
+            "provider": "anthropic",
+            "credential": {"api_key": "sk-ant-api03-fake"},
+        },
+        headers=ADMIN,
+    )
+    listed = {
+        a["provider"]: a for a in client.get("/api/accounts", headers=ADMIN).json()
+    }
+    assert [n["code"] for n in listed["copilot"]["notices"]] == ["ends_with_nanoclaw"]
+    assert "Phase 6" in listed["copilot"]["notices"][0]["message"]
+    assert listed["anthropic"]["notices"] == []
+
+
+def test_a_copilot_chain_entry_warns_but_saves(client: TestClient) -> None:
+    entry = {
+        "id": "pair",
+        "mode": "paired",
+        "runtime": "nanoclaw",
+        "harness": {
+            "adapter": "claude",
+            "provider": "anthropic",
+            "model": {"source": "explicit", "id": "claude-opus-4"},
+        },
+        "executor": {
+            "adapter": "copilot",
+            "provider": "copilot",
+            "model": {"source": "explicit", "id": "gpt-5"},
+        },
+    }
+    res = client.put(
+        "/api/settings/execution.chains",
+        json={"value": {"version": 1, "difficulties": {"hard": [entry]}}},
+        headers=ADMIN,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["warnings"] == [
+        "difficulties/hard/pair/executor: copilot ends with NanoClaw (Phase 6)"
+    ]

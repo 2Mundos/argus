@@ -21,6 +21,7 @@ from argus_core.execution_chains import (
     PairedAlternative,
     ResolvedSelector,
     Selector,
+    copilot_warnings,
     required_capabilities,
     resolve_chains,
 )
@@ -140,7 +141,7 @@ async def readiness(
                     wanted.setdefault(selector["account_id"], set()).add(
                         (role, fallback)
                     )
-    warnings: list[str] = []
+    warnings: list[str] = copilot_warnings(levels)
     if has_dsh and not is_dsh_enabled(dsh_enabled):
         warnings.append("dsh executor is disabled (ARGUS_DSH_ENABLED is not true)")
     for account_id in sorted(wanted):

@@ -227,6 +227,11 @@ export function Accounts() {
                   <span className={`badge account-${a.state}`}>
                     <StateIcon state={a.state} /> {a.state}
                   </span>
+                  {(a.notices ?? []).map((n) => (
+                    <span key={n.code} className="badge" title={n.message}>
+                      Ends with NanoClaw (Phase 6)
+                    </span>
+                  ))}
                   {a.state === "exhausted" && (
                     <span className="muted small">
                       {" "}

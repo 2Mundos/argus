@@ -101,6 +101,11 @@ export function googleCredentialNotice(): string {
   );
 }
 
+/** Why a Copilot account is flagged (native-worker spec 3.6); the API sends the same text. */
+export const COPILOT_ENDS_WITH_NANOCLAW =
+  "Ends with NanoClaw (Phase 6): Copilot has no native engine, so this account stops working " +
+  "when NanoClaw is removed. It stays stored but is never leased.";
+
 /** Accepted and rejected Copilot token types, as the import form states them. */
 export function copilotTokenNotice(): string {
   return (

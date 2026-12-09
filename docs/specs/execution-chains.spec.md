@@ -648,3 +648,11 @@ Publication and live activation are separate from their local verification.
   deployment and live activation remain separately authorized operator work.
   No local test proves endpoint reachability or model tool-use quality. No live
   account, setting, model, service, image or capacity is changed here.
+
+## Copilot entries end with NanoClaw
+
+A chain entry whose harness or executor uses `copilot` saves, and the settings
+response adds a `warnings` line naming the difficulty, entry and role
+(`difficulties/hard/pair/executor: copilot ends with NanoClaw (Phase 6)`).
+The dashboard editor shows it. It is a warning, not a validation error
+([native-worker 3.6](native-worker.spec.md)).
