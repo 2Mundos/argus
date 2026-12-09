@@ -4155,6 +4155,11 @@ export interface components {
             max_leases: number | null;
             /** Name */
             name: string;
+            /**
+             * Notices
+             * @default []
+             */
+            notices?: components["schemas"]["AccountNotice"][];
             /** Priority */
             priority: number;
             /** Provider */
@@ -4353,6 +4358,16 @@ export interface components {
              * @enum {string}
              */
             source: "account";
+        };
+        /**
+         * AccountNotice
+         * @description A deprecation-style note about an account; informational, never a block.
+         */
+        AccountNotice: {
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
         };
         /**
          * AccountState

@@ -464,8 +464,10 @@ export function ExecutionChains({
       )}
       {setting?.warnings?.map((warning) => (
         <p className="small" key={warning}>
-          {warning}. The alternative stays saved; admission skips it until the account serves it
-          again.
+          {warning}.{" "}
+          {warning.includes("NanoClaw")
+            ? "The alternative stays saved; it stops working when NanoClaw is removed."
+            : "The alternative stays saved; admission skips it until the account serves it again."}
         </p>
       ))}
       {(error || catalogError || accountsError) && (

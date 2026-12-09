@@ -6,7 +6,12 @@ from enum import StrEnum
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from argus_core.custom_accounts import PROVIDER as CUSTOM_PROVIDER
 from argus_core.custom_accounts import CustomConfig, LeaseSettings
@@ -567,6 +572,21 @@ class CredentialState(BaseModel):
     expires_at: datetime | None = None
 
 
+COPILOT_PROVIDER = "copilot"
+ENDS_WITH_NANOCLAW = "ends_with_nanoclaw"
+ENDS_WITH_NANOCLAW_MESSAGE = (
+    "Ends with NanoClaw (Phase 6): Copilot has no native engine, so this account "
+    "stops working when NanoClaw is removed. It stays stored but is never leased."
+)
+
+
+class AccountNotice(BaseModel):
+    """A deprecation-style note about an account; informational, never a block."""
+
+    code: str
+    message: str
+
+
 class Account(BaseModel):
     """Registry entry. Never contains the credential."""
 
@@ -605,6 +625,20 @@ class Account(BaseModel):
     local: LocalAccountView | None = None
     created_at: datetime
     updated_at: datetime
+
+    # Derived from the provider on validation; Copilot ends with NanoClaw
+    # (native-worker.spec.md 3.6). Informational, never a block.
+    notices: list[AccountNotice] = []
+
+    @model_validator(mode="after")
+    def derive_notices(self) -> "Account":
+        if self.provider == COPILOT_PROVIDER and not self.notices:
+            self.notices = [
+                AccountNotice(
+                    code=ENDS_WITH_NANOCLAW, message=ENDS_WITH_NANOCLAW_MESSAGE
+                )
+            ]
+        return self
 
 
 class LeaseRequest(BaseModel):

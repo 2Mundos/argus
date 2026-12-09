@@ -8,6 +8,7 @@ from argus_core.execution_chains import (
     WORKER_EXECUTION_CAPABILITIES,
     ExecutionChains,
     capability_key,
+    copilot_warnings,
     is_execution_capability,
     required_capabilities,
     resolve_chains,
@@ -550,3 +551,16 @@ def test_both_capability_families_resolve_and_old_ids_keep_their_names():
     assert [capability_key(c.id) for c in EXECUTION_CAPABILITIES] == [
         capability_key(c.id) for c in WORKER_EXECUTION_CAPABILITIES
     ]
+
+
+def test_copilot_warnings_name_each_entry_and_ignore_other_providers():
+    copilot = {"adapter": "copilot", "provider": "copilot", "account_id": "a"}
+    levels = {
+        "hard": [single("plain"), {**paired(), "id": "cp", "executor": copilot}],
+        "simple": [{**single("solo"), "harness": copilot}],
+    }
+    assert copilot_warnings(levels) == [
+        "difficulties/hard/cp/executor: copilot ends with NanoClaw (Phase 6)",
+        "difficulties/simple/solo/harness: copilot ends with NanoClaw (Phase 6)",
+    ]
+    assert copilot_warnings({"hard": [paired()]}) == []

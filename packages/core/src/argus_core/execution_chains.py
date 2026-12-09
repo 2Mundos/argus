@@ -7,8 +7,9 @@ account roles, capacity, credentials and the worker's declared adapter capabilit
 import hashlib
 import json
 import re
+from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -507,3 +508,25 @@ def required_capabilities(alternative: Alternative) -> set[str]:
         f"{alternative.runtime}:{role}:{selector.adapter}:{selector.provider}"
         for role, selector in selectors
     }
+
+
+def copilot_warnings(levels: Mapping[str, Sequence[Mapping[str, Any]]]) -> list[str]:
+    """One warning per chain entry that uses Copilot as harness or executor.
+
+    A warning, never an error: the chain still saves (native-worker.spec.md 3.6).
+    Works on stored JSON so the settings read and write paths share it.
+    """
+    out: list[str] = []
+    for difficulty, alternatives in levels.items():
+        for alternative in alternatives:
+            for role in ("harness", "executor"):
+                selector = alternative.get(role)
+                if selector and "copilot" in (
+                    selector.get("adapter"),
+                    selector.get("provider"),
+                ):
+                    out.append(
+                        f"difficulties/{difficulty}/{alternative.get('id')}/{role}: "
+                        "copilot ends with NanoClaw (Phase 6)"
+                    )
+    return out

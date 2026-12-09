@@ -1,6 +1,7 @@
 import { type FormEvent, useEffect, useState } from "react";
 import { ActionButton, useAction } from "../ActionButton";
 import {
+  COPILOT_ENDS_WITH_NANOCLAW,
   COPILOT_PROVIDER,
   CUSTOM_PROVIDER_PATTERN,
   copilotTokenNotice,
@@ -553,6 +554,11 @@ export function AddAccountForm({
           </label>
         </div>
         {authNotice && <p className="small muted">{authNotice}</p>}
+        {isCopilot && (
+          <p className="small muted" role="note">
+            {COPILOT_ENDS_WITH_NANOCLAW}
+          </p>
+        )}
         {resolvedProvider === "cursor" && (
           <p className="small muted">
             Argus sees a Cursor pool as exhausted only when Cursor refuses work. With on-demand

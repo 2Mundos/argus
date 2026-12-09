@@ -137,6 +137,21 @@ describe("Accounts with copilot", () => {
     expect(screen.getByText(/copilot · subscription/)).toBeTruthy();
   });
 
+  it("flags a copilot account that carries the notice and the add flow", async () => {
+    mock.list = [
+      account({
+        notices: [{ code: "ends_with_nanoclaw", message: "Ends with NanoClaw (Phase 6): gone." }],
+      }),
+    ];
+    render(<Accounts />);
+    expect(await screen.findByText("Ends with NanoClaw (Phase 6)")).toBeTruthy();
+    fireEvent.click(screen.getByText("seat"));
+    expect(screen.getByText("Ends with NanoClaw (Phase 6): gone.")).toBeTruthy();
+    cleanup();
+    await openAdd();
+    expect(screen.getByRole("note").textContent).toContain("Ends with NanoClaw (Phase 6)");
+  });
+
   it("offers the provider with the token notice and a fixed subscription kind", async () => {
     await openAdd();
     expect(screen.getByText(/fine-grained personal access token \(github_pat_/)).toBeTruthy();

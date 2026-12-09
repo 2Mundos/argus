@@ -1,8 +1,14 @@
 ---
-status: implemented
+status: deferred
 created: 2026-10-30
-updated: 2026-11-19
+updated: 2026-12-09
 ---
+
+> **Deferred.** Copilot has no native engine ([native-worker 3.6](native-worker.spec.md)),
+> so Copilot accounts and `execution.chains` entries end with NanoClaw (Phase 6).
+> The behaviour below is unchanged until then; `GET /api/accounts` returns an
+> `ends_with_nanoclaw` notice, the Accounts view shows a badge, and saving a chain
+> with a Copilot entry returns a warning (it still saves).
 
 # Copilot accounts: import, executor lease, delegated CLI
 

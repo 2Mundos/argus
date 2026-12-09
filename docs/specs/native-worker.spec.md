@@ -192,7 +192,7 @@ Every existing engine has an explicit decision in the native worker:
 | **Agy** (`google`) | Harness & Executor | **Supported.** Native Python `agy.py` session adapter + `argus-delegate agy` + Credential Proxy path-scoped injection. |
 | **Muse** (`muse`) | Harness & Executor | **Supported.** Native Python `muse.py` session adapter + `argus-delegate muse` + Credential Proxy scoped injection. |
 | **`dsh`** (opt-in) | Executor (`custom`/`local`) | **Supported** (opt-in behind `ARGUS_DSH_ENABLED=true`) via `argus-delegate dsh`. |
-| **Copilot** | Executor | **Deferred.** Not ported to `apps/worker/`; retired with NanoClaw. |
+| **Copilot** | Executor | **Deferred.** Not ported to `apps/worker/`; retired with NanoClaw. Flagged "ends with NanoClaw (Phase 6)" in `GET /api/accounts` (`notices`), the Accounts view and `execution.chains` save warnings. |
 
 ## 3.5 Internal Orchestrator
 
