@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from argus_core.tasks import ClaimedTask
 from argus_worker import delivery as d
+from argus_worker.sessions.engine import build_prompt
 from worker_support import task_json
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -18,6 +19,11 @@ CASES = json.loads(
 PROCESS = json.loads(
     (
         ROOT / "integrations/nanoclaw/fixtures/delivery-process/ci-waiting.json"
+    ).read_text()
+)
+CONTRACT = json.loads(
+    (
+        ROOT / "integrations/nanoclaw/fixtures/delivery-process/merge-contract.json"
     ).read_text()
 )
 SHA = "a" * 40
@@ -391,3 +397,71 @@ def test_no_task_repository_refuses_every_remote() -> None:
 def test_redact_proxy_url_hides_the_credential() -> None:
     assert d.redact_proxy_url(PROXY) == "http://***@127.0.0.1:8123"
     assert d.redact_proxy_url("http://127.0.0.1:8123") == "http://127.0.0.1:8123"
+
+
+# -- deliverable and merge prompt contract (parity with NanoClaw) -----------------------
+
+
+@pytest.mark.parametrize("case", CONTRACT["cases"], ids=lambda c: c["name"])
+def test_native_prompt_matches_nanoclaw_merge_contract_fixture(
+    case: dict[str, Any],
+) -> None:
+    t = task(**case["task"])
+    assert d.deliverable_lines(t) == case["deliverable_lines"]
+    assert d.grant_lines(t) == [case["grant_line"]]
+    prompt = build_prompt(t)
+    for line in case["deliverable_lines"]:
+        assert line in prompt
+    assert case["grant_line"] in prompt
+    assert "You must merge it yourself" not in prompt
+
+
+def test_native_prompt_repository_delivery_path_and_merge_precedence() -> None:
+    auto_t = task(
+        deliverable="pr_merged",
+        auto_merge=True,
+        project_repository="https://github.com/acme/widget.git",
+        required_capabilities=["repository:write"],
+    )
+    prompt = build_prompt(auto_t)
+    assert "argus-task deliver, argus-task wait merge --pr N" in prompt
+    assert "`argus-task merge --pr N` is also available" in prompt
+    assert "unless the task's own instructions say you must not merge" in prompt
+    assert "argus-task deliver, argus-task merge --pr N" not in prompt
+    assert "This task explicitly authorizes merge" in prompt
+    assert "PUT /pulls/N/merge" in prompt
+
+    denied_t = task(
+        deliverable="pr_merged",
+        auto_merge=True,
+        prompt_trust="orchestrator",
+        input={"delivery": {"deny_merge": True}},
+        project_repository="https://github.com/acme/widget.git",
+        required_capabilities=["repository:write"],
+    )
+    denied_prompt = build_prompt(denied_t)
+    assert "argus-task merge --pr N" not in denied_prompt
+    assert "The owner explicitly denied merge for this task" in denied_prompt
+
+    not_auth_t = task(
+        deliverable="pr_merged",
+        auto_merge=False,
+        project_repository="https://github.com/acme/widget.git",
+        required_capabilities=["repository:write"],
+    )
+    not_auth_prompt = build_prompt(not_auth_t)
+    assert "argus-task merge --pr N" not in not_auth_prompt
+    assert "Do not merge pull requests unless" in not_auth_prompt
+
+
+def test_process_lines_render_merge_authorized_as_allowed_not_required() -> None:
+    proc = CONTRACT["cases"][0]["task"]["delivery_process"]
+    lines = d.process_lines(proc)
+    assert (
+        "  7. merge: required, pending (current): merge_authorized_by_global (allowed, not required)"
+        in lines
+    )
+    assert (
+        "Next action: merge (worker) on merge: merge_authorized_by_global (allowed, not required)"
+        in lines
+    )

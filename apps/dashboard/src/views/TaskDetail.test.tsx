@@ -188,6 +188,29 @@ describe("TaskDetail delivery process", () => {
     expect(mock.paths.some((p) => p.includes("/process"))).toBe(false);
   });
 
+  it("renders merge_authorized_by_<source> as allowed, not required", () => {
+    const withMergeAuth = {
+      ...fixture.process,
+      steps: fixture.process.steps.map((s) =>
+        s.kind === "merge" ? { ...s, reason: "merge_authorized_by_global" } : s,
+      ),
+      next_action: {
+        ...fixture.process.next_action,
+        action: "merge",
+        step: "merge",
+        reason: "merge_authorized_by_global",
+        progress_kind: null,
+      },
+    };
+    const lines = processLines(withMergeAuth as never);
+    expect(lines).toContain(
+      "  7. merge: required, pending: merge_authorized_by_global (allowed, not required)",
+    );
+    expect(lines).toContain(
+      "Next action: merge (worker) on merge: merge_authorized_by_global (allowed, not required)",
+    );
+  });
+
   it("shows no process panel before the projection exists", async () => {
     mock.task = { ...base, state: "running", delivery_process: null };
     mock.trace = { executions: [], timeline: [] };

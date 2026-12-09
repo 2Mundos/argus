@@ -2274,6 +2274,29 @@ describe("delivery process", () => {
     });
   });
 
+  it("renders merge_authorized_by_<source> as allowed, not required", () => {
+    const mergeFixture = JSON.parse(
+      readFileSync(
+        new URL(
+          "../../integrations/nanoclaw/fixtures/delivery-process/merge-contract.json",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
+    const lines = processLines(mergeFixture.cases[0].task.delivery_process);
+    assert.ok(
+      lines.includes(
+        "  7. merge: required, pending (current): merge_authorized_by_global (allowed, not required)",
+      ),
+    );
+    assert.ok(
+      lines.includes(
+        "Next action: merge (worker) on merge: merge_authorized_by_global (allowed, not required)",
+      ),
+    );
+  });
+
   it("says the process is unread when the claim carried none", async () => {
     const r = await run(["process"]);
     assert.equal(r.code, EXIT.ok);

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-26
-updated: 2026-12-04
+updated: 2026-12-09
 ---
 
 # Settings
@@ -362,10 +362,13 @@ tasks whose [deliverable](task-deliverable.spec.md) is `pr_merged`, whoever crea
 them: the operator's setting is the grant, so a task's own `input` is not consulted.
 On, for such a task:
 
-- the claim carries `auto_merge: true`, and the worker's prompt authorizes it to
-  merge its own pull request once the delivery preconditions hold (the same
-  preconditions as `delivery.allow_merge`: exact head, required checks green,
-  review findings resolved);
+- the claim carries `auto_merge: true`, and the worker's prompt states that merge
+  is authorized by `delivery.auto_merge` (not required by it), subject to the
+  delivery preconditions (the same preconditions as `delivery.allow_merge`: exact
+  head, required checks green, review findings resolved) and noting that if the
+  task's own instructions reserve the merge for a human or orchestrator, the worker
+  does not merge (that prose precedence is guidance, while
+  `input.delivery.deny_merge: true` is the enforced per-task veto);
 - a completion succeeds only with the PR merged on the forge
   ([task deliverable](task-deliverable.spec.md) 3.4): an open or unreadable PR is
   refused and the worker keeps its claim to merge and complete again. The task does

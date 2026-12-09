@@ -274,6 +274,13 @@ describe("heldAccountFits with a fallen-back pin", () => {
 });
 
 describe("deliverableLines", () => {
+  const contractFixture = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("./fixtures/delivery-process/merge-contract.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+
   it("states what COMPLETE needs, and only a trusted merge grant lets the worker merge", () => {
     expect(deliverableLines(task() as any)).toEqual([]); // response: nothing to add
     expect(deliverableLines({ ...task(), deliverable: "pr_open" } as any).join("\n")).toContain(
@@ -288,6 +295,17 @@ describe("deliverableLines", () => {
       "Do not merge it",
     );
   });
+
+  for (const c of contractFixture.cases) {
+    it(`matches the shared merge contract fixture: ${c.name}`, () => {
+      const t = { ...task(), ...c.task } as any;
+      expect(deliverableLines(t)).toEqual(c.deliverable_lines);
+      const rendered = renderTask(t, new Map());
+      for (const line of c.deliverable_lines) expect(rendered).toContain(line);
+      expect(rendered).toContain(c.grant_line);
+      expect(rendered).not.toContain("You must merge it yourself");
+    });
+  }
 });
 
 describe("the process file for argus-task", () => {
@@ -627,7 +645,7 @@ describe("renderTask", () => {
     expect(text).not.toContain("Do not merge pull requests unless");
   });
 
-  it("points at argus-task merge only for a task with a merge grant; others get the observation", () => {
+  it("describes argus-task merge as available only for a task with a merge grant, after wait merge", () => {
     const repo = {
       repository_url: "https://git.example.test/org/repo.git",
       required_capabilities: ["repository:write"],
@@ -636,8 +654,10 @@ describe("renderTask", () => {
       task({ ...repo, deliverable: "pr_merged", auto_merge: true }) as any,
       new Map(),
     );
-    expect(granted).toContain("argus-task deliver, argus-task merge --pr N");
-    expect(granted).toContain("`argus-task wait merge` only observes and never merges");
+    expect(granted).toContain("argus-task deliver, argus-task wait merge --pr N");
+    expect(granted).toContain("`argus-task merge --pr N` is also available");
+    expect(granted).toContain("unless the task's own instructions say you must not merge");
+    expect(granted).not.toContain("argus-task deliver, argus-task merge --pr N");
     for (const over of [
       { deliverable: "pr_open", auto_merge: true },
       { deliverable: "pr_green", auto_merge: true },
@@ -662,7 +682,9 @@ describe("renderTask", () => {
     expect(taskAuthorizesMerge(merged as any)).toBe(true);
     const text = renderTask(merged as any, new Map());
     expect(text).toContain("This task explicitly authorizes merge");
-    expect(text).toContain("accepted only after the forge shows it merged");
+    expect(text).toContain("Merge is authorized by delivery.auto_merge, not required");
+    expect(text).toContain("accepted only once the forge shows the PR merged");
+    expect(text).not.toContain("You must merge it yourself");
     // Authority comes from the setting, not from who wrote the task.
     expect(taskAuthorizesMerge({ ...merged, prompt_trust: "worker" } as any)).toBe(true);
     for (const over of [

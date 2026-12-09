@@ -19,6 +19,7 @@ from argus_core.accounts import AccountLease
 from argus_core.quota import QuotaHit
 from argus_core.tasks import ClaimedTask, TaskResult
 
+from argus_worker.delivery import delivery_contract_lines
 from argus_worker.runner import DockerError
 from argus_worker.sessions.base import Directive, SessionContext
 from argus_worker.sessions.exec import ExecResult
@@ -105,7 +106,12 @@ def task_env(task: ClaimedTask) -> dict[str, str]:
 
 
 def build_prompt(task: ClaimedTask) -> str:
-    parts = [COMMIT_ATTRIBUTION_RULE, f"# {task.title}", task.spec]
+    parts = [
+        COMMIT_ATTRIBUTION_RULE,
+        *delivery_contract_lines(task),
+        f"# {task.title}",
+        task.spec,
+    ]
     if task.acceptance:
         parts.append("Acceptance:\n" + "\n".join(f"- {a}" for a in task.acceptance))
     return "\n\n".join(p for p in parts if p)

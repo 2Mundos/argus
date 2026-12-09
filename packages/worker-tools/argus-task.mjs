@@ -1991,6 +1991,8 @@ export const PROCESS_ENV = "ARGUS_DELIVERY_PROCESS";
 export const PROCESS_FILE = "argus-task-process.json";
 
 const shortSha = (sha) => (sha ? String(sha).slice(0, 7) : "none");
+const renderProcessReason = (reason) =>
+  reason.startsWith("merge_authorized_by_") ? `${reason} (allowed, not required)` : reason;
 
 /** The lines for a `DeliveryProcess`, or the unread notice for a missing one. */
 export function processLines(process) {
@@ -2005,7 +2007,7 @@ export function processLines(process) {
   process.steps.forEach((step, i) => {
     const label = step.required ? `required, ${step.status}` : "skipped";
     const current = step.kind === process.current_step ? " (current)" : "";
-    const reason = step.reason ? `: ${step.reason}` : "";
+    const reason = step.reason ? `: ${renderProcessReason(step.reason)}` : "";
     lines.push(`  ${i + 1}. ${step.kind}: ${label}${current}${reason}`);
   });
   if (process.invalidated?.length)
@@ -2014,7 +2016,9 @@ export function processLines(process) {
   if (next) {
     const step = next.step ? ` on ${next.step}` : "";
     const progress = next.progress_kind ? ` [progress kind: ${next.progress_kind}]` : "";
-    lines.push(`Next action: ${next.action} (${next.actor})${step}: ${next.reason}${progress}`);
+    lines.push(
+      `Next action: ${next.action} (${next.actor})${step}: ${renderProcessReason(next.reason)}${progress}`,
+    );
   }
   return lines;
 }

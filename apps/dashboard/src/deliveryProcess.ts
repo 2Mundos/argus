@@ -4,6 +4,9 @@ import type { components } from "@argus/api-client";
 // read integrations/nanoclaw/fixtures/delivery-process/.
 export type DeliveryProcess = components["schemas"]["DeliveryProcess"];
 
+const renderProcessReason = (reason: string): string =>
+  reason.startsWith("merge_authorized_by_") ? `${reason} (allowed, not required)` : reason;
+
 export function processLines(process: DeliveryProcess | null | undefined): string[] {
   if (!process) return ["Delivery process: not read yet."];
   const lines = [
@@ -15,7 +18,9 @@ export function processLines(process: DeliveryProcess | null | undefined): strin
     const label = step.required ? `required, ${step.status}` : "skipped";
     const current = step.kind === process.current_step ? " (current)" : "";
     lines.push(
-      `  ${i + 1}. ${step.kind}: ${label}${current}${step.reason ? `: ${step.reason}` : ""}`,
+      `  ${i + 1}. ${step.kind}: ${label}${current}${
+        step.reason ? `: ${renderProcessReason(step.reason)}` : ""
+      }`,
     );
   });
   if (process.invalidated?.length)
@@ -23,6 +28,8 @@ export function processLines(process: DeliveryProcess | null | undefined): strin
   const next = process.next_action;
   const step = next.step ? ` on ${next.step}` : "";
   const progress = next.progress_kind ? ` [progress kind: ${next.progress_kind}]` : "";
-  lines.push(`Next action: ${next.action} (${next.actor})${step}: ${next.reason}${progress}`);
+  lines.push(
+    `Next action: ${next.action} (${next.actor})${step}: ${renderProcessReason(next.reason)}${progress}`,
+  );
   return lines;
 }

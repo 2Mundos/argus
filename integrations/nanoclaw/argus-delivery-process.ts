@@ -58,6 +58,9 @@ interface Process {
   };
 }
 
+const renderProcessReason = (reason: string): string =>
+  reason.startsWith("merge_authorized_by_") ? `${reason} (allowed, not required)` : reason;
+
 export function processLines(process: Record<string, unknown> | null | undefined): string[] {
   const p = process as unknown as Process | null | undefined;
   if (!p || !Array.isArray(p.steps)) {
@@ -73,7 +76,7 @@ export function processLines(process: Record<string, unknown> | null | undefined
   p.steps.forEach((step, i) => {
     const label = step.required ? `required, ${step.status}` : "skipped";
     const current = step.kind === p.current_step ? " (current)" : "";
-    const reason = step.reason ? `: ${step.reason}` : "";
+    const reason = step.reason ? `: ${renderProcessReason(step.reason)}` : "";
     lines.push(`  ${i + 1}. ${step.kind}: ${label}${current}${reason}`);
   });
   if (p.invalidated?.length)
@@ -82,7 +85,9 @@ export function processLines(process: Record<string, unknown> | null | undefined
   if (next) {
     const step = next.step ? ` on ${next.step}` : "";
     const progress = next.progress_kind ? ` [progress kind: ${next.progress_kind}]` : "";
-    lines.push(`Next action: ${next.action} (${next.actor})${step}: ${next.reason}${progress}`);
+    lines.push(
+      `Next action: ${next.action} (${next.actor})${step}: ${renderProcessReason(next.reason)}${progress}`,
+    );
   }
   return lines;
 }

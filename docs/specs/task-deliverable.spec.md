@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-12-05
+updated: 2026-12-09
 ---
 
 # Task deliverable
@@ -114,9 +114,16 @@ repository identity and write-capability gates remain required for allowed tasks
 All engines use the same channel policy and helper.
 
 **G7 regression and containment.** A prose instruction or legacy false grant can
-coexist with auto-merge and therefore cannot express an explicit veto. Operators
-must author the structured denial before publishing; use `pr_green` when the
-worker should stop after green CI, or retain `pr_merged` when an owner will merge.
+coexist with auto-merge and therefore cannot express an enforced veto. When a task
+is authorized only by `delivery.auto_merge`, the worker contract still states that
+merging is authorized rather than required and instructs the worker to follow a task
+instruction that reserves the merge for a human or orchestrator; however, that
+prose precedence is guidance to the worker rather than an enforced veto. The
+enforced per-task veto remains `input.delivery.deny_merge: true` (which blocks the
+merge token and `argus-task merge` helper regardless of project or global
+auto-merge). Operators must author the structured denial before publishing; use
+`pr_green` when the worker should stop after green CI, or retain `pr_merged` when an
+owner will merge.
 Inspect the task input and merge decision before dispatch. Input is immutable on
 published tasks: for an existing running task, stop/cancel its attempt through the
 supported lifecycle, confirm the worker stopped, and create a replacement with the
@@ -194,8 +201,17 @@ first and the forge is not read.
 
 **Auto-merge.** When the effective `delivery.auto_merge`
 ([settings](settings.spec.md) 3.10) is on for the task's project, a `pr_merged`
-task is authorized to merge itself and is not left to a reviewer. When
-`review.independent` is `off`, its completion needs the PR merged: `complete_task`
+task is **authorized** to merge itself (and is not required to merge by the
+setting alone). Both NanoClaw and native worker contracts tell a worker authorized
+only by `delivery.auto_merge` (`<source>`) that merge is authorized, not required,
+that the task is accepted only once the forge shows the PR merged, and that if the
+task's own instructions say the worker must not merge (a human or orchestrator
+merges), the worker follows that instruction even under auto-merge: it opens the
+PR, gets CI green and reports, and waits. That task-instruction precedence is
+guidance to the worker, not an enforced veto; the enforced per-task veto remains
+`input.delivery.deny_merge: true` (3.3.1), and the merge token and `argus-task
+merge` helper remain gated only by the enforced authorization. When
+`review.independent` is `off`, completion still needs the PR merged: `complete_task`
 reads the task's PR (the reported one, or the one the binding above found) with
 `PrChecker` before the write, never inside it, and `complete` accepts only when
 the forge shows it `merged`. An open, closed or unreadable PR is `422
