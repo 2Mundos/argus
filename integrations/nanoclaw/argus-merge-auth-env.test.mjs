@@ -9,12 +9,12 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { main } from "../../packages/worker-tools/github-api.mjs";
 import {
   mergeAuthorizationToken,
   scopeMergeAuthorization,
   taskMayMerge,
 } from "./argus-merge-auth.ts";
-import { main } from "../../packages/worker-tools/github-api.mjs";
 
 const NAMES = [
   "ARGUS_MERGE_AUTH_KEY",

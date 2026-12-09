@@ -7,8 +7,8 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { forgeReviewLines, scopeForgeReview } from "../argus-forge-review.ts";
 import { main } from "../../../packages/worker-tools/argus-task.mjs";
+import { forgeReviewLines, scopeForgeReview } from "../argus-forge-review.ts";
 
 const REPO = "https://git.example.com/team/project";
 const API = "/api/v1/repos/team/project";
