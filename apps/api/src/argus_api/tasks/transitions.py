@@ -172,6 +172,20 @@ async def _apply(
         event or f"task.{action}",
         {"from": old, "to": new, "attempt": row["attempt"], **(data or {})},
     )
+    if leaving_claim and row["assignee_agent_id"]:
+        # A credential-proxy token lives as long as its claim: the lease ends with
+        # the task unless the holder has another claim.
+        from argus_api.accounts import service as accounts
+
+        async with tx.conn.execute(
+            "SELECT 1 FROM tasks WHERE state = 'claimed' AND assignee_agent_id = ?",
+            (row["assignee_agent_id"],),
+        ) as cur:
+            others = await cur.fetchone()
+        if others is None:
+            await accounts.release(
+                tx, row["assignee_agent_id"], "task_ended", proxy_only=True
+            )
     if leaving_claim:
         # Pending steers belong to this attempt only: they expire, or end `unknown`
         # when a heartbeat carried them (task steering spec 3.3).

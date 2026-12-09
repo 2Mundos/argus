@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-12-08
+updated: 2026-12-09
 ---
 
 # Global account selection
@@ -381,6 +381,11 @@ isolation or sandbox/TLS restrictions.
     account to `available`; a `disabled` one stays disabled.
 
 # 4. Open Questions
+
+Proxy-delivered leases (`credential_delivery: "proxy"`, [credential proxy](credential-proxy.spec.md)
+3.1) are selected like any other, but never reuse a held lease: each claim gets
+its own, so ending the claim ends exactly that token. Whether they need a
+maximum age is open.
 
 Priority is operator-set and static; there is no quota-aware weighting. Whether
 a rate-limited-but-not-exhausted account should rank lower is not decided.

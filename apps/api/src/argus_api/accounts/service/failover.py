@@ -231,7 +231,8 @@ async def auth_rejected(
     account_id: str,
     report: AuthRejectedReport,
 ) -> None:
-    """Write `account.auth_rejected` without exhausting or releasing the lease."""
+    """Write `account.auth_rejected` without exhausting or releasing the lease (a
+    credential-proxy lease is released: its token must stop working)."""
     held = await _lease_on(tx.conn, agent_id, account_id, report.role)
     if held is None:
         raise ConflictError(
@@ -256,6 +257,10 @@ async def auth_rejected(
         report.source,
         _AUTH_REJECTED_REASONS.get(row["provider"], "authentication rejected"),
     )
+    if held["proxy"]:
+        # The credential proxy keeps no lease whose upstream just rejected it; the
+        # worker leases again. Other leases stay, as above.
+        await release(tx, agent_id, "auth_rejected", report.role)
 
 
 async def _record_auth_rejected(

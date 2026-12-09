@@ -8,6 +8,7 @@ from argus_api.config import Settings, parse_proxy_bind
 from argus_api.db import Database
 from argus_api.ops import LoopStats
 from argus_api.proxy.resolver import LeaseResolver
+from argus_api.proxy.reverse import ReverseProxy
 from argus_api.proxy.server import ProxyServer
 from argus_api.proxy.tokens import TokenMinter
 from argus_api.secrets import SecretStore
@@ -22,8 +23,9 @@ class CredentialProxy:
         self.tokens = TokenMinter(settings.credential_proxy_ca_path)
         self.resolver = LeaseResolver(db, secrets)
         self.server = ProxyServer(host, port)
-        # Registration points: task 2b sets `self.server.reverse`, task 2c sets
-        # `self.server.connect`, each from its own module.
+        self.stats = self.server.stats
+        self.server.reverse = ReverseProxy(self.tokens, self.resolver).handle
+        # Registration point: task 2c sets `self.server.connect` from its own module.
 
     async def run(self, stats: LoopStats) -> None:
         self.tokens.ensure_key()

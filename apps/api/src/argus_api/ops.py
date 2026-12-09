@@ -9,13 +9,16 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from argus_core.agents import AgentState
 from argus_core.fleet import PoolStatus
 from argus_core.tasks import TaskState
 
 from argus_api.db import Database, utcnow
+
+if TYPE_CHECKING:
+    from argus_api.proxy.server import ProxyStats
 
 log = logging.getLogger(__name__)
 
@@ -311,6 +314,7 @@ def render_metrics(
     *,
     uptime_s: float,
     secrets_ok: bool,
+    proxy: "ProxyStats | None" = None,
 ) -> str:
     out: list[str] = []
 
@@ -408,7 +412,60 @@ def render_metrics(
     sample("argus_database_size_bytes", snap.db_wal_bytes, file="wal")
     family("argus_disk_free_bytes", "Free space on the data directory's filesystem.")
     sample("argus_disk_free_bytes", snap.disk_free_bytes)
+    if proxy is not None:
+        _render_proxy(proxy, family, sample)
     return "\n".join(out) + "\n"
+
+
+def _render_proxy(proxy: "ProxyStats", family, sample) -> None:
+    """Credential proxy series (credential-proxy spec 3.4): labels are only
+    lease id, provider, mode, upstream host and status code."""
+    from argus_api.proxy.server import LATENCY_BUCKETS_MS
+
+    family(
+        "argus_proxy_requests_total",
+        "Credential proxy requests per lease, upstream and status code.",
+        "counter",
+    )
+    for (lease, provider, mode, host, code), n in sorted(proxy.requests.items()):
+        sample(
+            "argus_proxy_requests_total",
+            n,
+            lease_id=lease,
+            provider=provider,
+            mode=mode,
+            upstream_host=host,
+            status_code=str(code),
+        )
+    family(
+        "argus_proxy_upstream_rejections_total",
+        "Upstream 401, 403 and 429 answers per lease.",
+        "counter",
+    )
+    for (lease, code), n in sorted(proxy.upstream_rejections.items()):
+        sample(
+            "argus_proxy_upstream_rejections_total",
+            n,
+            lease_id=lease,
+            status_code=str(code),
+        )
+    family(
+        "argus_proxy_request_latency_ms",
+        "Credential proxy request latency in milliseconds.",
+        "histogram",
+    )
+    for (lease, provider, mode, host), h in sorted(proxy.latency.items()):
+        labels = {
+            "lease_id": lease,
+            "provider": provider,
+            "mode": mode,
+            "upstream_host": host,
+        }
+        for bound, n in zip(LATENCY_BUCKETS_MS, h.buckets, strict=True):
+            sample("argus_proxy_request_latency_ms_bucket", n, **labels, le=str(bound))
+        sample("argus_proxy_request_latency_ms_bucket", h.count, **labels, le="+Inf")
+        sample("argus_proxy_request_latency_ms_sum", h.total_ms, **labels)
+        sample("argus_proxy_request_latency_ms_count", h.count, **labels)
 
 
 def _escape(value: str) -> str:

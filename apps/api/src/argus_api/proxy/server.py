@@ -53,6 +53,7 @@ class Observation:
     upstream_host: str
     status_code: int
     latency_ms: int
+    from_upstream: bool = True  # False: the proxy itself refused the request
 
 
 Handler = Callable[
@@ -60,16 +61,46 @@ Handler = Callable[
 ]
 
 
+LATENCY_BUCKETS_MS = (10, 50, 100, 500, 1000, 5000, 30000, 120000)
+MAX_SERIES = 4096  # per family; the oldest series is dropped past this
+
+
+class Histogram:
+    def __init__(self) -> None:
+        self.buckets = [0] * len(LATENCY_BUCKETS_MS)
+        self.count = 0
+        self.total_ms = 0
+
+    def add(self, latency_ms: int) -> None:
+        self.count += 1
+        self.total_ms += latency_ms
+        for i, bound in enumerate(LATENCY_BUCKETS_MS):
+            if latency_ms <= bound:
+                self.buckets[i] += 1
+
+
 class ProxyStats:
-    """Counters for the readiness and metrics surface, keyed like the log record."""
+    """Counters and latency histograms for the readiness and metrics surface, keyed
+    like the log record: `(lease_id, provider, mode, upstream_host, status_code)`
+    and the latency of each request. Never headers, query strings or bodies."""
 
     def __init__(self) -> None:
-        self.requests: Counter[tuple[str, str, int]] = Counter()
+        self.requests: Counter[tuple[str, str, str, str, int]] = Counter()
+        self.latency: dict[tuple[str, str, str, str], Histogram] = {}
         self.upstream_rejections: Counter[tuple[str, int]] = Counter()
 
     def observe(self, obs: Observation) -> None:
-        self.requests[(obs.provider, obs.mode, obs.status_code)] += 1
-        if obs.status_code in (401, 403, 429):
+        _bounded(self.requests)
+        self.requests[
+            (obs.lease_id, obs.provider, obs.mode, obs.upstream_host, obs.status_code)
+        ] += 1
+        key = (obs.lease_id, obs.provider, obs.mode, obs.upstream_host)
+        if key not in self.latency:
+            _bounded(self.latency)
+            self.latency[key] = Histogram()
+        self.latency[key].add(obs.latency_ms)
+        if obs.from_upstream and obs.status_code in (401, 403, 429):
+            _bounded(self.upstream_rejections)
             self.upstream_rejections[(obs.lease_id, obs.status_code)] += 1
         log.info(
             "credential proxy lease=%s provider=%s mode=%s upstream=%s status=%d"
@@ -81,6 +112,11 @@ class ProxyStats:
             obs.status_code,
             obs.latency_ms,
         )
+
+
+def _bounded(series: dict) -> None:
+    if len(series) >= MAX_SERIES:
+        del series[next(iter(series))]
 
 
 async def respond(

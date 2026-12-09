@@ -644,7 +644,7 @@
         "type": "string"
       },
       "AccountLease": {
-        "description": "What a leasing agent receives, including the credential to use.",
+        "description": "What a leasing agent receives, including the credential to use. A lease\ndelivered through the credential proxy has an empty `credential` and `proxy`.",
         "properties": {
           "account_id": {
             "title": "Account Id",
@@ -680,6 +680,16 @@
           "provider": {
             "title": "Provider",
             "type": "string"
+          },
+          "proxy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProxyDelivery"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "role": {
             "default": "engine",
@@ -15020,6 +15030,15 @@
             ],
             "title": "Attempt"
           },
+          "credential_delivery": {
+            "default": "inline",
+            "enum": [
+              "inline",
+              "proxy"
+            ],
+            "title": "Credential Delivery",
+            "type": "string"
+          },
           "credential_kinds": {
             "anyOf": [
               {
@@ -20586,6 +20605,31 @@
           "cached_input_tokens"
         ],
         "title": "ProvisionalUsageReport",
+        "type": "object"
+      },
+      "ProxyDelivery": {
+        "description": "How a proxy lease reaches its upstream: the opaque lease token to present\nwhere the credential would go, and the proxy base URL for the lease's provider\n(none when the provider has no direct base-URL route).",
+        "properties": {
+          "base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Url"
+          },
+          "token": {
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "title": "ProxyDelivery",
         "type": "object"
       },
       "PublishItem": {

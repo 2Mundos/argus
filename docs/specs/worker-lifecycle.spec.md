@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-12-03
+updated: 2026-12-09
 ---
 
 # Worker Lifecycle and Task Coordination Spec
@@ -1124,6 +1124,15 @@ value to the next account, and re-sends the task. Details and limits in
 Provider `custom` (an OpenAI-compatible endpoint) is specified in
 [custom accounts](custom-accounts.spec.md); `accounts.config` (migration 0027) holds
 its non-secret settings and a lease returns them as `settings`.
+
+A lease request may opt in with `credential_delivery: "proxy"`
+([credential proxy](credential-proxy.spec.md) 3.1): the lease then has an empty
+`credential`, and `proxy` carries an opaque token and a base URL on the API's
+credential proxy (`409 credential_proxy_disabled` when the proxy is off). The
+lease row has a `proxy` flag (migration 0103); such a lease is one per claim, is
+never reused, and ends with the lease paths below plus the end of the task's
+claim, each recording `account.lease_released`. The default and NanoClaw
+responses are unchanged.
 
 Agents run on subscription or API accounts (Claude, Codex, Cursor, …) that hit
 usage limits. Argus owns the **account registry and leasing** (in SQLite) and

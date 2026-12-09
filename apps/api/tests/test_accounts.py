@@ -1530,3 +1530,284 @@ def test_usage_reports_over_http_reason_idempotency_and_lease(
     assert res.status_code == 403
     client.post("/api/accounts/release", headers=worker)  # no lease at all
     assert client.post(url, json={"input_tokens": 1}, headers=worker).status_code == 403
+
+
+# -- credential proxy leases (credential-proxy spec 3.2, 6) ------------------------------
+
+
+async def proxy_lease(db: Database, store, name: str = "px", agent=A):
+    """A proxy lease and the account it holds, for the lease-ending tests."""
+    account_id = await add(db, store, name, "anthropic")
+    task_id, attempt = await claim_task(db, agent)
+    async with db.write() as tx:
+        leased = await accounts.lease(
+            tx,
+            agent,
+            ["anthropic"],
+            store,
+            task_id=task_id,
+            attempt=attempt,
+            proxy=True,
+        )
+    return leased, account_id, task_id
+
+
+async def replay_events(db: Database, resolver, after: int = 0) -> None:
+    """Feed the committed events to the proxy's resolver as the bus would."""
+    import json
+
+    from argus_api.events import Event
+
+    async with (
+        db.read() as conn,
+        conn.execute(
+            "SELECT id, at, actor, subject_type, subject_id, kind, data FROM events"
+            " WHERE id > ? ORDER BY id",
+            (after,),
+        ) as cur,
+    ):
+        for r in await cur.fetchall():
+            resolver.apply_event(
+                Event(
+                    r["id"],
+                    datetime.fromisoformat(r["at"]),
+                    r["actor"],
+                    r["subject_type"],
+                    r["subject_id"],
+                    r["kind"],
+                    json.loads(r["data"]),
+                )
+            )
+
+
+async def last_event_id(db: Database) -> int:
+    async with db.read() as conn, conn.execute("SELECT max(id) FROM events") as cur:
+        return (await cur.fetchone())[0] or 0
+
+
+async def _release(db, store, leased, account_id, task_id) -> None:
+    async with db.write() as tx:
+        await accounts.release(tx, A, "released")
+
+
+async def _exhausted(db, store, leased, account_id, task_id) -> None:
+    await exhaust(db, store, account_id, task_id=task_id, attempt=1)
+
+
+async def _auth_rejected(db, store, leased, account_id, task_id) -> None:
+    from argus_core.accounts import AuthRejectedReport
+
+    async with db.write() as tx:
+        await accounts.auth_rejected(
+            tx,
+            A,
+            account_id,
+            AuthRejectedReport(task_id=task_id, attempt=1, source="structured"),
+        )
+
+
+async def _task_cancelled(db, store, leased, account_id, task_id) -> None:
+    async with db.write() as tx:
+        await tasks.release(tx, task_id, "admin:test", "operator took it back")
+
+
+async def _task_completed(db, store, leased, account_id, task_id) -> None:
+    async with db.write() as tx:
+        await tasks.complete(tx, A, task_id, 1, TaskResult(summary="done"))
+
+
+async def _agent_lost(db, store, leased, account_id, task_id) -> None:
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE agents SET last_heartbeat_at = ? WHERE id = ?",
+            (ts(tx.now - timedelta(hours=1)), A),
+        )
+        await reap(tx)
+
+
+@pytest.mark.parametrize(
+    "end",
+    [
+        _release,
+        _exhausted,
+        _auth_rejected,
+        _task_cancelled,
+        _task_completed,
+        _agent_lost,
+    ],
+)
+async def test_every_lease_ending_path_kills_the_proxy_token(
+    db: Database, store: MemorySecretStore, end
+) -> None:
+    from argus_api.proxy.resolver import LeaseResolver, ProxyAuthError
+
+    leased, account_id, task_id = await proxy_lease(db, store)
+    resolver = LeaseResolver(db, store)
+    await resolver.resolve(leased.lease_id)
+    assert len(resolver) == 1
+    marker = await last_event_id(db)
+    await end(db, store, leased, account_id, task_id)
+    assert (await active(db)) == []
+    await replay_events(db, resolver, marker)
+    assert len(resolver) == 0  # the events evicted the cached grant
+    with pytest.raises(ProxyAuthError) as err:
+        await resolver.resolve(leased.lease_id)
+    assert err.value.code == "proxy_lease_inactive"
+
+
+async def test_deleting_the_account_evicts_its_cached_grants(
+    db: Database, store: MemorySecretStore
+) -> None:
+    from argus_api.proxy.resolver import LeaseResolver, ProxyAuthError
+
+    leased, account_id, _ = await proxy_lease(db, store, "doomed")
+    resolver = LeaseResolver(db, store)
+    await resolver.resolve(leased.lease_id)
+    async with db.write() as tx:  # the lease ends without an event of its own
+        await tx.conn.execute(
+            "UPDATE account_leases SET released_at = ? WHERE id = ?",
+            (ts(tx.now), leased.lease_id),
+        )
+    marker = await last_event_id(db)
+    async with db.write() as tx:
+        await accounts.delete_account(tx, account_id, "doomed", "admin:test")
+    await replay_events(db, resolver, marker)
+    assert len(resolver) == 0
+    with pytest.raises(ProxyAuthError):
+        await resolver.resolve(leased.lease_id)
+
+
+async def test_release_event_names_only_proxy_leases(
+    db: Database, store: MemorySecretStore
+) -> None:
+    await add(db, store, "plain", "anthropic")
+    await lease(db, store, A)  # not a proxy lease
+    marker = await last_event_id(db)
+    async with db.write() as tx:
+        await accounts.release(tx, A, "released")
+    async with (
+        db.read() as conn,
+        conn.execute(
+            "SELECT count(*) FROM events WHERE id > ? AND kind = 'account.lease_released'",
+            (marker,),
+        ) as cur,
+    ):
+        assert (await cur.fetchone())[0] == 0
+
+    leased, _, _ = await proxy_lease(db, store, "proxied")
+    marker = await last_event_id(db)
+    async with db.write() as tx:
+        await accounts.release(tx, A, "released")
+    async with (
+        db.read() as conn,
+        conn.execute(
+            "SELECT data FROM events WHERE id > ? AND kind = 'account.lease_released'",
+            (marker,),
+        ) as cur,
+    ):
+        rows = await cur.fetchall()
+    assert len(rows) == 1
+    assert leased.lease_id in rows[0]["data"]
+
+
+@pytest.fixture
+def proxy_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Generator[TestClient]:
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("ARGUS_CREDENTIAL_PROXY_BIND", f"127.0.0.1:{port}")
+    with TestClient(app) as c:
+        app.state.secrets = MemorySecretStore()
+        yield c
+    del app.state.credential_proxy  # `main` leaves it behind after shutdown
+
+
+def _proxy_setup(client: TestClient) -> tuple[dict, dict, str]:
+    secret = "sk-ant-api03-SUPER-SECRET"
+    res = client.post(
+        "/api/accounts",
+        json={
+            "name": "claude-px",
+            "provider": "anthropic",
+            "credential": {"api_key": secret},
+        },
+        headers=ADMIN,
+    )
+    assert res.status_code == 201
+    worker = register(client)
+    return worker, claimed_task(client, worker), secret
+
+
+def test_inline_lease_is_unchanged_and_proxy_lease_carries_no_secret(
+    proxy_client: TestClient,
+) -> None:
+    client = proxy_client
+    worker, task, secret = _proxy_setup(client)
+
+    plain = client.post(
+        "/api/accounts/lease", json=lease_payload(task, ["anthropic"]), headers=worker
+    )
+    assert plain.status_code == 200
+    assert plain.json()["credential"] == {"api_key": secret}
+    assert plain.json()["proxy"] is None
+    client.post("/api/accounts/release", headers=worker)
+
+    leased = client.post(
+        "/api/accounts/lease",
+        json=lease_payload(task, ["anthropic"], credential_delivery="proxy"),
+        headers=worker,
+    )
+    assert leased.status_code == 200
+    body = leased.json()
+    assert secret not in leased.text
+    assert body["credential"] == {}
+    port = app.state.credential_proxy.server.port
+    assert body["proxy"]["base_url"] == f"http://127.0.0.1:{port}/proxy/anthropic"
+    assert (
+        body["settings"] is None
+        or body["settings"]["base_url"] == (body["proxy"]["base_url"])
+    )
+    token = body["proxy"]["token"]
+    assert app.state.credential_proxy.tokens.verify(token) == body["lease_id"]
+
+    # The mid-lease refresh endpoint never hands the secret back either.
+    refreshed = client.post(
+        f"/api/accounts/{body['account_id']}/credential/refresh",
+        json={"task_id": task["id"], "attempt": task["attempt"]},
+        headers=worker,
+    )
+    assert secret not in refreshed.text
+
+
+def test_proxy_lease_is_refused_while_the_proxy_is_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.delenv("ARGUS_CREDENTIAL_PROXY_BIND", raising=False)
+    with TestClient(app) as client:
+        app.state.secrets = MemorySecretStore()
+        worker, task, secret = _proxy_setup(client)
+        res = client.post(
+            "/api/accounts/lease",
+            json=lease_payload(task, ["anthropic"], credential_delivery="proxy"),
+            headers=worker,
+        )
+        assert (res.status_code, res.json()["detail"]["code"]) == (
+            409,
+            "credential_proxy_disabled",
+        )
+        assert secret not in res.text
+        # Nothing was leased by the refused request, and inline delivery still works.
+        inline = client.post(
+            "/api/accounts/lease",
+            json=lease_payload(task, ["anthropic"]),
+            headers=worker,
+        )
+        assert inline.json()["credential"] == {"api_key": secret}

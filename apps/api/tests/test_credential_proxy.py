@@ -7,7 +7,8 @@ import json
 import logging
 import socket
 import stat
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from argus_api.proxy.resolver import (
     ProxyAuthError,
     extract,
 )
+from argus_api.proxy.reverse import ReverseProxy
 from argus_api.proxy.scopes import (
     Allow,
     Deny,
@@ -1129,7 +1131,7 @@ async def test_observations_log_no_secrets(caplog: pytest.LogCaptureFixture) -> 
     assert "lease=lease-1" in caplog.text
     assert "status=429" in caplog.text
     assert TOKEN_PREFIX not in caplog.text
-    assert stats.requests[("anthropic", "reverse", 429)] == 1
+    assert stats.requests[("lease-1", "anthropic", "reverse", "api.x", 429)] == 1
     assert stats.upstream_rejections[("lease-1", 429)] == 1
     assert sum(stats.upstream_rejections.values()) == 1
 
@@ -1197,3 +1199,594 @@ def test_bind_set_starts_under_supervision_and_stops_on_exit(
         assert "credential_proxy" in client.app.state.supervised
         assert mode(tmp_path / "proxy-ca" / KEY_FILE) == 0o600
     assert not listening(port)
+
+
+# ---------------------------------------------------------------- reverse proxy
+
+SECRET = "sk-REAL-upstream-secret"
+CLIENT_KEY = "sk-client-own-key"
+
+
+class Upstream:
+    """A fake upstream. Records each request head and body; the test chooses the
+    response with `reply`."""
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[list[str], bytes]] = []
+        self.connects: list[tuple[str, str, int]] = []
+        self.reply: Callable[[asyncio.StreamWriter], Awaitable[None]] = self.ok
+        self.server: asyncio.Server | None = None
+
+    @staticmethod
+    async def ok(writer: asyncio.StreamWriter) -> None:
+        body = b'{"ok":true}'
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Content-Length: %d\r\n\r\n%s" % (len(body), body)
+        )
+
+    async def start(self) -> None:
+        self.server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+
+    @property
+    def port(self) -> int:
+        assert self.server
+        return self.server.sockets[0].getsockname()[1]
+
+    async def stop(self) -> None:
+        assert self.server
+        self.server.close()
+        await self.server.wait_closed()
+
+    async def connector(
+        self, scheme: str, host: str, port: int
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        self.connects.append((scheme, host, port))
+        return await asyncio.open_connection("127.0.0.1", self.port)
+
+    async def _serve(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        raw = await reader.readuntil(b"\r\n\r\n")
+        lines = raw[:-4].decode("latin-1").split("\r\n")
+        heads = {
+            k.lower(): v.strip() for k, _, v in (ln.partition(":") for ln in lines[1:])
+        }
+        body = b""
+        if "content-length" in heads:
+            body = await reader.readexactly(int(heads["content-length"]))
+        elif heads.get("transfer-encoding") == "chunked":
+            while True:
+                size = int((await reader.readuntil(b"\r\n")).strip(), 16)
+                chunk = await reader.readexactly(size + 2)
+                if size == 0:
+                    break
+                body += chunk[:-2]
+        self.requests.append((lines, body))
+        try:
+            await self.reply(writer)
+            await writer.drain()
+        finally:
+            writer.close()
+
+    def header(self, name: str, index: int = -1) -> str | None:
+        lines, _ = self.requests[index]
+        for line in lines[1:]:
+            key, _, value = line.partition(":")
+            if key.lower() == name.lower():
+                return value.strip()
+        return None
+
+    def raw(self, index: int = -1) -> str:
+        return "\r\n".join(self.requests[index][0])
+
+
+@dataclass
+class Rig:
+    port: int
+    upstream: Upstream
+    minter: TokenMinter
+    stats: ProxyStats
+    resolver: LeaseResolver
+    server: ProxyServer | None = None
+
+    def token(self, lease_id: str = "lease-1") -> str:
+        return self.minter.mint(lease_id)
+
+    async def call(
+        self,
+        target: str,
+        *,
+        token: str | None = None,
+        method: str = "POST",
+        body: bytes = b"{}",
+        headers: tuple[str, ...] = (),
+        auth: str = "x-api-key",
+    ) -> bytes:
+        head = [f"{method} {target} HTTP/1.1", "Host: 127.0.0.1"]
+        if token is not None:
+            head.append(
+                f"x-api-key: {token}" if auth == "x-api-key" else f"{auth}: {token}"
+            )
+        head += [f"Content-Length: {len(body)}", *headers]
+        res = await exchange(self.port, request_head(*head) + body)
+        if self.server is not None:  # the observation lands as the connection ends
+            await asyncio.gather(*self.server._connections)
+        return res
+
+
+@pytest.fixture
+async def rig(tmp_path: Path, resolver: LeaseResolver) -> AsyncIterator[Rig]:
+    upstream = Upstream()
+    await upstream.start()
+    minter = TokenMinter(tmp_path / "ca")
+    proxy = ReverseProxy(minter, resolver, connector=upstream.connector)
+    server = ProxyServer("127.0.0.1", 0, reverse=proxy.handle)
+    await server.start()
+    assert server.bound_port
+    yield Rig(server.bound_port, upstream, minter, server.stats, resolver, server)
+    await server.stop()
+    await upstream.stop()
+
+
+def status_of(response: bytes) -> int:
+    return int(response.split(b" ", 2)[1])
+
+
+def error_of(response: bytes) -> str:
+    return json.loads(response.split(b"\r\n\r\n", 1)[1])["error"]
+
+
+async def anthropic_lease(
+    db: Database, store: MemorySecretStore, doc: dict | None = None
+) -> str:
+    acct = await add_account(
+        db, store, "claude", "anthropic", doc or {"api_key": SECRET}
+    )
+    await add_lease(db, acct, "lease-1")
+    return acct
+
+
+async def test_anthropic_route_injects_the_leased_key_not_the_clients(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    await anthropic_lease(db, store)
+    res = await rig.call(
+        "/proxy/anthropic/v1/messages?beta=true",
+        token=rig.token(),
+        headers=(
+            f"Authorization: Bearer {CLIENT_KEY}",
+            f"Cookie: s={CLIENT_KEY}",
+            "Proxy-Authorization: Basic eDp5",
+            "Connection: keep-alive",
+            "anthropic-version: 2023-06-01",
+        ),
+        body=b'{"model":"x"}',
+    )
+    assert status_of(res) == 200
+    assert rig.upstream.connects == [("https", "api.anthropic.com", 443)]
+    lines, body = rig.upstream.requests[0]
+    assert lines[0] == "POST /v1/messages?beta=true HTTP/1.1"
+    assert body == b'{"model":"x"}'
+    assert rig.upstream.header("x-api-key") == SECRET
+    assert rig.upstream.header("host") == "api.anthropic.com"
+    assert rig.upstream.header("anthropic-version") == "2023-06-01"
+    assert rig.upstream.header("authorization") is None
+    assert rig.upstream.header("cookie") is None
+    assert rig.upstream.header("proxy-authorization") is None
+    assert rig.upstream.header("connection") == "close"
+    assert CLIENT_KEY not in rig.upstream.raw()
+    assert TOKEN_PREFIX not in rig.upstream.raw()
+
+
+async def test_anthropic_oauth_material_goes_out_as_a_bearer(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    await anthropic_lease(db, store, {"oauth_token": "oat-secret"})
+    res = await rig.call(
+        "/proxy/anthropic/v1/messages", token=rig.token(), auth="Authorization"
+    )
+    assert status_of(res) == 401  # a bare token with no scheme is not a Bearer
+    res = await rig.call(
+        "/proxy/anthropic/v1/messages",
+        token=f"Bearer {rig.token()}",
+        auth="Authorization",
+    )
+    assert status_of(res) == 200
+    assert rig.upstream.header("authorization") == "Bearer oat-secret"
+    assert rig.upstream.header("x-api-key") is None
+
+
+async def test_openai_route_injects_a_bearer(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    acct = await add_account(
+        db, store, "oa", "openai", {"auth_mode": "apikey", "OPENAI_API_KEY": SECRET}
+    )
+    await add_lease(db, acct, "lease-1")
+    res = await rig.call(
+        "/proxy/openai/v1/chat/completions",
+        token=f"Bearer {rig.token()}",
+        auth="Authorization",
+    )
+    assert status_of(res) == 200
+    assert rig.upstream.connects == [("https", "api.openai.com", 443)]
+    assert rig.upstream.header("authorization") == f"Bearer {SECRET}"
+    assert rig.upstream.requests[0][0][0] == "POST /v1/chat/completions HTTP/1.1"
+
+
+async def test_custom_route_reaches_only_the_accounts_origin(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    config = {"base_url": "http://llm.internal:8080/v1", "label": "x"}
+    acct = await add_account(
+        db, store, "cust", "custom", {"api_key": SECRET}, config=config
+    )
+    await add_lease(db, acct, "lease-1")
+    res = await rig.call(
+        "/proxy/custom/lease-1/v1/chat/completions",
+        token=f"Bearer {rig.token()}",
+        auth="Authorization",
+        headers=("Host: evil.example",),
+    )
+    assert status_of(res) == 200
+    assert rig.upstream.connects == [("http", "llm.internal", 8080)]
+    assert rig.upstream.header("host") == "llm.internal:8080"
+    assert rig.upstream.header("authorization") == f"Bearer {SECRET}"
+
+
+async def test_custom_route_for_another_lease_gets_no_credential(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    config = {"base_url": "https://llm.example.com/v1", "label": "x"}
+    acct = await add_account(
+        db, store, "cust", "custom", {"api_key": SECRET}, config=config
+    )
+    await add_lease(db, acct, "lease-1")
+    await insert_agent(db, "agent-q")
+    await add_lease(db, acct, "lease-2", agent="agent-q")
+    res = await rig.call(
+        "/proxy/custom/lease-2/v1/x",
+        token=f"Bearer {rig.token('lease-1')}",
+        auth="Authorization",
+    )
+    assert (status_of(res), error_of(res)) == (401, "proxy_lease_inactive")
+    assert not rig.upstream.requests
+
+
+async def test_forge_route_injects_basic_auth_over_plain_http(
+    tmp_path: Path, rig: Rig
+) -> None:
+    target = ForgeTarget("gitea", "gitea.lan:3000", "Acme", "App")
+
+    class Forge:
+        async def resolve(self, lease_id: str, **kw):
+            from argus_api.proxy.resolver import LeaseGrant, UpstreamCredential
+
+            return LeaseGrant(
+                AGENT,
+                None,
+                lease_id,
+                "acct",
+                "repository",
+                "gitea",
+                ScopeSpec("repository", "gitea", forge=target),
+                UpstreamCredential("bearer", SECRET),
+            )
+
+    proxy = ReverseProxy(rig.minter, Forge(), connector=rig.upstream.connector)  # type: ignore[arg-type]
+    server = ProxyServer("127.0.0.1", 0, reverse=proxy.handle)
+    await server.start()
+    try:
+        assert server.bound_port
+        forge = Rig(
+            server.bound_port, rig.upstream, rig.minter, server.stats, rig.resolver
+        )
+        basic = base64.b64encode(f"x:{rig.token()}".encode()).decode()
+        res = await forge.call(
+            "/proxy/forge/lease-1/acme/app.git/info/refs?service=git-upload-pack",
+            method="GET",
+            body=b"",
+            token=f"Basic {basic}",
+            auth="Authorization",
+        )
+        assert status_of(res) == 200
+        assert rig.upstream.connects == [("http", "gitea.lan", 3000)]
+        expected = base64.b64encode(f"argus:{SECRET}".encode()).decode()
+        assert rig.upstream.header("authorization") == f"Basic {expected}"
+        assert rig.upstream.requests[0][0][0] == (
+            "GET /acme/app.git/info/refs?service=git-upload-pack HTTP/1.1"
+        )
+        # Another repository on the same forge: refused, nothing goes upstream.
+        other = await forge.call(
+            "/proxy/forge/lease-1/acme/other.git/info/refs",
+            method="GET",
+            body=b"",
+            token=f"Basic {basic}",
+            auth="Authorization",
+        )
+        assert (status_of(other), error_of(other)) == (403, "repo_scope_denied")
+        assert len(rig.upstream.requests) == 1
+    finally:
+        await server.stop()
+
+
+@pytest.mark.parametrize(
+    "mangle",
+    [
+        lambda t: t[:-1] + ("A" if t[-1] != "A" else "B"),
+        lambda t: t + "x",
+        lambda t: "argus-lease-lease-1.deadbeef",
+        lambda t: "sk-ant-client-key",
+    ],
+)
+async def test_tampered_tokens_get_no_credential(
+    db: Database, store: MemorySecretStore, rig: Rig, mangle
+) -> None:
+    await anthropic_lease(db, store)
+    res = await rig.call("/proxy/anthropic/v1/messages", token=mangle(rig.token()))
+    assert (status_of(res), error_of(res)) == (401, "proxy_lease_inactive")
+    assert not rig.upstream.requests
+    res = await rig.call("/proxy/anthropic/v1/messages")  # no token at all
+    assert status_of(res) == 401
+    assert not rig.upstream.requests
+
+
+async def test_revoked_lease_token_stops_working(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    await anthropic_lease(db, store)
+    assert status_of(await rig.call("/proxy/anthropic/v1/m", token=rig.token())) == 200
+    await release_lease(db, "lease-1")
+    rig.resolver.evict("lease-1")  # what the release event does
+    res = await rig.call("/proxy/anthropic/v1/m", token=rig.token())
+    assert (status_of(res), error_of(res)) == (401, "proxy_lease_inactive")
+    assert len(rig.upstream.requests) == 1
+
+
+async def test_expired_credential_material_is_refused_not_refreshed(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    expired = int((datetime.now(UTC) - timedelta(minutes=1)).timestamp() * 1000)
+    doc = {
+        "claudeAiOauth": {
+            "accessToken": "at",
+            "refreshToken": "rt",
+            "expiresAt": expired,
+        }
+    }
+    await anthropic_lease(db, store, doc)
+    res = await rig.call(
+        "/proxy/anthropic/v1/m", token=f"Bearer {rig.token()}", auth="Authorization"
+    )
+    assert (status_of(res), error_of(res)) == (401, "proxy_credential_expired")
+    assert not rig.upstream.connects
+
+
+async def test_wrong_provider_route_gets_no_credential(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    await anthropic_lease(db, store)
+    res = await rig.call("/proxy/openai/v1/chat/completions", token=rig.token())
+    assert (status_of(res), error_of(res)) == (401, "proxy_lease_inactive")
+    assert not rig.upstream.connects
+
+
+@pytest.mark.parametrize(
+    ("target", "status", "code"),
+    [
+        ("/proxy/anthropic/v1/../admin", 400, "path_rejected"),
+        ("/proxy/anthropic/v1/%2e%2e/admin", 400, "path_rejected"),
+        ("/proxy/anthropic/v1/%252e/x", 400, "path_rejected"),
+        ("/proxy/anthropic//v1/x", 400, "path_rejected"),
+        ("/proxy/anthropic/admin/keys", 403, "path_scope_denied"),
+        ("/proxy/anthropic", 400, "path_rejected"),
+        ("/proxy/nope/v1/x", 404, "proxy_route_not_found"),
+        ("/v1/messages", 404, "proxy_route_not_found"),
+        ("/proxy/anthropicx/v1/x", 404, "proxy_route_not_found"),
+    ],
+)
+async def test_bad_paths_never_reach_the_upstream(
+    db: Database,
+    store: MemorySecretStore,
+    rig: Rig,
+    target: str,
+    status: int,
+    code: str,
+) -> None:
+    await anthropic_lease(db, store)
+    res = await rig.call(target, token=rig.token())
+    assert (status_of(res), error_of(res)) == (status, code)
+    assert not rig.upstream.connects
+
+
+async def test_ambiguous_request_framing_is_refused(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    await anthropic_lease(db, store)
+    res = await rig.call(
+        "/proxy/anthropic/v1/m",
+        token=rig.token(),
+        headers=("Transfer-Encoding: chunked",),
+    )
+    assert (status_of(res), error_of(res)) == (400, "bad_request")
+    assert not rig.upstream.connects
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+async def test_upstream_rejections_pass_through_and_are_counted(
+    db: Database, store: MemorySecretStore, rig: Rig, status: int
+) -> None:
+    await anthropic_lease(db, store)
+
+    async def reject(writer: asyncio.StreamWriter) -> None:
+        writer.write(
+            b"HTTP/1.1 %d X\r\nRetry-After: 7\r\nContent-Length: 2\r\n\r\n{}" % status
+        )
+
+    rig.upstream.reply = reject
+    res = await rig.call("/proxy/anthropic/v1/m", token=rig.token())
+    assert status_of(res) == status
+    assert b"Retry-After: 7" in res
+    key = ("lease-1", "anthropic", "reverse", "api.anthropic.com", status)
+    assert rig.stats.requests[key] == 1
+    assert rig.stats.upstream_rejections[("lease-1", status)] == 1
+
+
+async def test_proxy_refusals_are_not_counted_as_upstream_rejections(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    await anthropic_lease(db, store)
+    await rig.call("/proxy/anthropic/admin", token=rig.token())
+    assert sum(rig.stats.requests.values()) == 1
+    assert not rig.stats.upstream_rejections
+
+
+async def test_sse_events_arrive_before_the_upstream_finishes(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    await anthropic_lease(db, store)
+    first_sent = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stream(writer: asyncio.StreamWriter) -> None:
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+        )
+        event = b"data: one\n\n"
+        writer.write(b"%x\r\n%s\r\n" % (len(event), event))
+        await writer.drain()
+        first_sent.set()
+        await release.wait()
+        writer.write(b"0\r\n\r\n")
+
+    rig.upstream.reply = stream
+    reader, writer = await asyncio.open_connection("127.0.0.1", rig.port)
+    writer.write(
+        request_head(
+            "POST /proxy/anthropic/v1/messages HTTP/1.1",
+            "Host: x",
+            f"x-api-key: {rig.token()}",
+            "Content-Length: 2",
+        )
+        + b"{}"
+    )
+    await writer.drain()
+    seen = b""
+    while b"data: one" not in seen:  # the upstream is still open: not buffered
+        seen += await asyncio.wait_for(reader.read(4096), 5)
+    assert not release.is_set()
+    release.set()
+    rest = await asyncio.wait_for(reader.read(), 5)
+    assert rest.endswith(b"0\r\n\r\n")
+    writer.close()
+
+
+async def test_large_bodies_stream_in_bounded_pieces(
+    db: Database, store: MemorySecretStore, rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from argus_api.proxy import reverse
+
+    await anthropic_lease(db, store)
+    size = 6 * 1024 * 1024
+    peak = 0
+    real = reverse._copy_exact
+
+    async def watched(reader, writer, length):
+        nonlocal peak
+        transport = writer.transport
+        orig = writer.write
+
+        def write(data: bytes) -> None:
+            nonlocal peak
+            peak = max(peak, len(data))
+            orig(data)
+
+        writer.write = write  # type: ignore[method-assign]
+        del transport
+        await real(reader, writer, length)
+
+    monkeypatch.setattr(reverse, "_copy_exact", watched)
+
+    async def echo_size(writer: asyncio.StreamWriter) -> None:
+        body = b"x" * size
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size)
+        writer.write(body)
+
+    rig.upstream.reply = echo_size
+    res = await rig.call("/proxy/anthropic/v1/m", token=rig.token(), body=b"y" * size)
+    assert status_of(res) == 200
+    assert len(res.split(b"\r\n\r\n", 1)[1]) == size
+    assert len(rig.upstream.requests[0][1]) == size
+    assert 0 < peak <= reverse.CHUNK
+
+
+async def test_chunked_request_bodies_are_relayed_as_chunked(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    await anthropic_lease(db, store)
+    raw = (
+        request_head(
+            "POST /proxy/anthropic/v1/messages HTTP/1.1",
+            "Host: x",
+            f"x-api-key: {rig.token()}",
+            "Transfer-Encoding: chunked",
+        )
+        + b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    )
+    res = await exchange(rig.port, raw)
+    assert status_of(res) == 200
+    assert rig.upstream.requests[0][1] == b"hello world"
+    assert rig.upstream.header("transfer-encoding") == "chunked"
+
+
+async def test_unreachable_upstream_is_a_502_without_secrets(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    await anthropic_lease(db, store)
+
+    async def refuse(scheme: str, host: str, port: int):
+        raise ConnectionRefusedError(SECRET)
+
+    proxy = ReverseProxy(rig.minter, rig.resolver, connector=refuse)
+    server = ProxyServer("127.0.0.1", 0, reverse=proxy.handle)
+    await server.start()
+    try:
+        assert server.bound_port
+        down = Rig(
+            server.bound_port, rig.upstream, rig.minter, server.stats, rig.resolver
+        )
+        res = await down.call("/proxy/anthropic/v1/m", token=rig.token())
+        assert (status_of(res), error_of(res)) == (502, "upstream_unavailable")
+        assert SECRET.encode() not in res
+    finally:
+        await server.stop()
+
+
+async def test_logs_and_metrics_carry_no_secret(
+    db: Database,
+    store: MemorySecretStore,
+    rig: Rig,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from argus_api.ops import render_metrics, snapshot
+
+    caplog.set_level(logging.DEBUG)
+    await anthropic_lease(db, store)
+    token = rig.token()
+    await rig.call("/proxy/anthropic/v1/m?key=" + CLIENT_KEY, token=token)
+    await rig.call("/proxy/anthropic/v1/m", token=token[:-1] + "0")
+    snap = await snapshot(db, tmp_path / "argus.db", tmp_path)
+    metrics = render_metrics(snap, {}, uptime_s=1.0, secrets_ok=True, proxy=rig.stats)
+    for blob in (caplog.text, metrics):
+        assert SECRET not in blob
+        assert CLIENT_KEY not in blob
+        assert token not in blob
+        assert TOKEN_PREFIX not in blob
+    assert (
+        'argus_proxy_requests_total{lease_id="lease-1",provider="anthropic",'
+        'mode="reverse",upstream_host="api.anthropic.com",status_code="200"} 1'
+    ) in metrics
+    assert "argus_proxy_request_latency_ms_count" in metrics

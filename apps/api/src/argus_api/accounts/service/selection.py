@@ -193,6 +193,7 @@ async def _try_lease(
     local_served_models: Mapping[str, tuple[str, ...] | None] | None = None,
     prefer: OrchestratorPreference | None = None,
     fallback_to_engine: bool = False,
+    proxy: bool = False,
 ) -> AccountLease | None:
     """The best usable account for `role` across every provider: cloud before the
     local model (the reverse with `prefer_local`, whose fallback is the cloud in this
@@ -207,7 +208,7 @@ async def _try_lease(
     With `only_account` (a task's harness account pin, task models spec 3.4) that
     account is the only candidate: when it cannot serve, nothing is leased. `exclude`
     removes accounts a caller already rejected, so it can ask for the next best."""
-    reuse = reuse_held and role == "executor"
+    reuse = reuse_held and role == "executor" and not proxy
     candidates = await _ranked(
         tx,
         agent_id,
@@ -253,7 +254,7 @@ async def _try_lease(
         lease_id = str(uuid4())
         await tx.conn.execute(
             "INSERT INTO account_leases (id, account_id, agent_id, providers, leased_at,"
-            " role) VALUES (?, ?, ?, ?, ?, ?)",
+            " role, proxy) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 lease_id,
                 row["id"],
@@ -261,6 +262,7 @@ async def _try_lease(
                 json.dumps(runtime_providers or []),
                 ts(tx.now),
                 role,
+                int(proxy and row["provider"] != LOCAL_PROVIDER),
             ),
         )
         await record(

@@ -74,10 +74,17 @@ to a `RuntimeKind.WORKER` agent:
     `repository` leases) exact `owner/repository` path scope.
 - The worker supervisor receives only the **opaque proxy token** (or sentinel +
   proxy credentials), never the raw provider or forge secret.
-- On `accounts.release`, `accounts.exhausted`, `accounts.auth_rejected`, task
-  completion/cancellation, or lease TTL expiry, the lease leaves the active set
-  and its cache entry is evicted through the event bus; subsequent requests
-  with that token fail closed with `401 proxy_lease_inactive`.
+- On `accounts.release`, `accounts.exhausted`, `accounts.auth_rejected`,
+  `delete_account`, task completion, cancellation or any other end of the task's
+  claim, or lease expiry, the lease leaves the active set and its cache entry is
+  evicted through the event bus; subsequent requests with that token fail closed
+  with `401 proxy_lease_inactive`. The events are recorded in the same
+  transaction as the change that ends the lease; the proxy never makes a network
+  call in a write transaction. Built (2b): a lease row carries a `proxy` flag
+  (opt-in, `credential_delivery: "proxy"` on the lease request), and ending such
+  a lease records `account.lease_released` with `lease_id`. Leases with the flag
+  are one per claim and are never reused. No lease TTL exists yet, so expiry is
+  the 30 second cache bound plus the end paths above.
 - **Restarts.** Because the token is derived, not stored, it stays valid across
   an Argus restart, so a task container whose `HTTPS_PROXY` or base URL embeds
   it keeps working without being recreated. Streams in flight at the restart
@@ -105,6 +112,22 @@ Used whenever the CLI/bridge supports an explicit base URL:
   never a host named in the request.
 - Local accounts (`local` provider) need no secret and continue using the local
   forwarder / validated endpoint directly.
+- `/proxy/forge/<lease_id>/<owner>/<repo>.git/...` → a plain-http Gitea named by
+  the lease's forge target, injecting HTTP Basic auth. A path outside the
+  leased repository is `403 repo_scope_denied`.
+
+Built in `proxy/reverse.py` (2b). The client presents the lease token where the
+credential would go (`x-api-key`, `Authorization: Bearer` or Basic); the proxy
+verifies it, checks the path lease id for `custom` and `forge`, resolves the
+grant and applies `scopes.decide`: `400 path_rejected` for a bad path,
+`403 repo_scope_denied` or `path_scope_denied` for a path outside the scope.
+Nothing goes upstream on a refusal. It drops hop-by-hop headers, the client's own
+credentials (`Authorization`, `x-api-key`, `Cookie`, `Proxy-Authorization`) and
+`Host`, and injects the leased secret. Request and response bodies, SSE and
+chunked included, stream in 64 KB pieces with no buffering. Upstream 401, 403
+and 429 pass through unchanged and are counted per lease; the proxy never
+refreshes OAuth. Providers without a direct base-URL route get an empty
+credential and a token with no `base_url` (fail closed).
 
 ### Mode B: Scoped HTTPS CONNECT Proxy (Sentinel Swap)
 
@@ -266,9 +289,14 @@ The proxy runs inside `apps/api` and serves workers on the API host only.
     `credential_proxy_ca_dir`.
   - `apps/api/src/argus_api/main.py`: start/stop proxy listener when configured.
   - `apps/api/src/argus_api/accounts/service/`: mint proxy token on lease grant,
-    revoke on `release`, `exhausted`, `auth_rejected`, and `delete_account`.
+    revoke on `release`, `exhausted`, `auth_rejected`, `delete_account` and the
+    end of the task's claim.
   - `apps/api/src/argus_api/accounts/routes.py`: return opaque proxy token
-    fields on `AccountLease` for `RuntimeKind.WORKER` agents (never raw secrets).
+    fields on `AccountLease` (`proxy.token`, `proxy.base_url`, empty
+    `credential`, never raw secrets) when the request opts in with
+    `credential_delivery: "proxy"`; `409 credential_proxy_disabled` when the proxy
+    is off. NanoClaw responses are unchanged. `RuntimeKind.WORKER` arrives with
+    the native worker (phase 3).
 - **Launcher (`deploy/argus`):** Remove `argus-onecli`, `argus-onecli-db`
   (PostgreSQL 18), `argus-onecli-data`, `argus-onecli-pg`, and `onecli.env` in
   native mode; configure `ARGUS_CREDENTIAL_PROXY_BIND` instead.
@@ -278,22 +306,23 @@ The proxy runs inside `apps/api` and serves workers on the API host only.
 
 ## Progress and open items
 
-Phase 2a (tokens, scopes, config, lease resolver, listener skeleton) is built:
-`tokens.py`, `scopes.py`, `resolver.py`, `server.py`, `wiring.py` and the two
-settings. The listener answers `501 not_implemented` to both Mode A and Mode B
-requests; with the bind unset nothing is opened and `proxy-ca/` is never
-written. Still missing (phases 2b to 2d): token minting on lease grant and the
-`AccountLease` fields, the reverse handler, the CA and CONNECT handler, the
-launcher change and the OneCLI removal.
+Phase 2a (tokens, scopes, config, lease resolver, listener skeleton) and 2b
+(reverse handler, token mint and revoke on the lease paths, `AccountLease`
+proxy fields, per-lease metrics) are built. With the bind unset nothing is
+opened and `proxy-ca/` is never written; Mode B still answers `501
+not_implemented`. Still missing (phases 2c to 2d): the CA and CONNECT handler,
+the launcher change and the OneCLI removal.
 
-- **Lease-ending paths with no event naming the lease.** The resolver evicts on
-  `data.lease_id` when an event has one, on the account for the `account.*`
-  kinds listed in `resolver.py`, and on the task for `task.run_ended`,
-  `task.worker_run_ended`, `task.released` and `task.archived`. No event names
-  `lease_id` today, and the `release` path in `accounts/service/_store.py`
-  (for example reason `replaced`) publishes no event at all. The 30 second
-  cache TTL bounds the staleness until the accounts module emits a release
-  event carrying `lease_id` (phase 2b).
+- **Lease expiry.** No lease TTL exists, so a proxy lease lasts until one of
+  its end paths. Open question: whether proxy leases need a maximum age.
+- **Forge routes.** The handler serves `/proxy/forge/...`, but repository leases
+  are never issued yet, so the resolver cannot ground it until they are (2c).
+- **Exhausted accounts.** The resolver keeps serving an active lease on an
+  exhausted account; `exhausted()` ends proxy leases through `release`, which is
+  what closes the route.
+- **Unsupported providers.** google, cursor, muse and the like have no base-URL
+  route in 2b: the lease carries no `base_url` and an empty credential. ChatGPT
+  login `openai` accounts reach `api.openai.com` only.
 - **Not resolvable yet.** A Cursor `api_key` account needs a network exchange
   for an access token, and repository leases are never issued today, so the
   resolver fails closed with `proxy_credential_unavailable` for both.
@@ -315,6 +344,8 @@ launcher change and the OneCLI removal.
   - Phase 0 verifies spec structure, frontmatter, index reachability, path
     policy, and English-only prose.
 - Not verified:
-  - Proxy implementation does not exist yet. Reverse-proxy vs CONNECT behaviour
+  - Against fake local upstreams only (no real provider): reverse routes,
+    secret injection and stripping, revocation, scope refusals, streaming,
+    metrics and logs without secrets, and each lease-ending path. Reverse-proxy vs CONNECT behaviour
     for Claude subscription OAuth, Codex ChatGPT login, Cursor, Agy, Muse, and
     GitHub/Gitea HTTPS must be verified against the real CLIs in Phase 2.
