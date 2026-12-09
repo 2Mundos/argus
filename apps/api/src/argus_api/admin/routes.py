@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Request, status
 from pydantic import BaseModel, Field
 
 from argus_api import auth
@@ -55,11 +55,14 @@ class SecretsReloaded(BaseModel):
 
 @router.post("/secrets/reload")
 async def reload_secrets(
-    db: DbDep, _: AdminDep, secrets: SecretsDep
+    request: Request, db: DbDep, _: AdminDep, secrets: SecretsDep
 ) -> SecretsReloaded:
     """Re-read the SOPS file after editing it by hand (`sops secrets.sops.yaml`),
     then re-check every account's secret reference."""
     await secrets.reload()
+    proxy_svc = getattr(request.app.state, "credential_proxy", None)
+    if proxy_svc is not None:
+        proxy_svc.resolver.evict_all()
     async with db.write() as tx:
         await accounts.reconcile_secrets(tx, secrets)
     return SecretsReloaded(secrets=len(secrets.names()))

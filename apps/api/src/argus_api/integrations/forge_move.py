@@ -89,11 +89,29 @@ async def move_forge_accounts(db: Database, store: SecretStore) -> None:
             )
     async with db.write() as tx:
         now = ts(tx.now)
+        async with tx.conn.execute(
+            "SELECT id, account_id, agent_id FROM account_leases"
+            " WHERE role = 'repository' AND proxy = 1 AND released_at IS NULL"
+        ) as cur:
+            proxied = await cur.fetchall()
         await tx.conn.execute(
             "UPDATE account_leases SET released_at = ?, release_reason = ?"
             " WHERE role = 'repository' AND released_at IS NULL",
             (now, MOVED),
         )
+        for lease_row in proxied:
+            await record(
+                tx,
+                ACTOR,
+                "account",
+                lease_row["account_id"],
+                "account.lease_released",
+                {
+                    "lease_id": lease_row["id"],
+                    "agent_id": lease_row["agent_id"],
+                    "reason": MOVED,
+                },
+            )
         for account in accounts:
             await tx.conn.execute(
                 "UPDATE accounts SET state = 'disabled', disabled_reason = ?,"

@@ -63,6 +63,7 @@ from argus_api.ops import LoopStats, ReadinessCache, supervise_task
 from argus_api.ops_routes import probes as probes_router
 from argus_api.ops_routes import router as ops_router
 from argus_api.orchestrator_builtin import loop as builtin_loop
+from argus_api.proxy.routes import router as proxy_router
 from argus_api.proxy.wiring import CredentialProxy
 from argus_api.routines import runs as routine_runs
 from argus_api.routines.routes import router as routines_router
@@ -283,6 +284,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         ) -> asyncio.Task[None]:
             return supervise_task(asyncio.create_task(coro), stats)
 
+        if settings.credential_proxy_bind:
+            await app.state.credential_proxy.prepare()
         loops = [
             start_loop(
                 reaper.run(
@@ -428,6 +431,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             ),
         ]
         try:
+            if settings.credential_proxy_bind:
+                await asyncio.wait_for(
+                    app.state.credential_proxy.server.started.wait(), 10.0
+                )
             async with mcp_server.endpoint.running():
                 app.state.builtin_ready.set()
                 try:
@@ -483,6 +490,7 @@ for router in (
     onboarding_router,
     conversations_router,
     ops_router,
+    proxy_router,
     runtime_router,
     routines_router,
 ):

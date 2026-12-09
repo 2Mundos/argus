@@ -1002,3 +1002,126 @@ async def test_ambiguous_framing_is_refused(
     )
     assert status == 400 and up.seen.heads == []
     await client.close()
+
+
+@pytest.mark.parametrize(
+    ("target", "want_status"),
+    [
+        ("127.0.0.1:443", 403),
+        ("[::1]:443", 403),
+        ("169.254.169.254:443", 403),
+        ("localhost:443", 403),
+        ("other.example:80", 403),
+        ("other.example:0", 400),
+    ],
+)
+async def test_connect_blocks_loopback_metadata_and_non_443_tunnels(
+    db: Database,
+    cursor_lease: MemorySecretStore,
+    make_rig,
+    target: str,
+    want_status: int,
+) -> None:
+    called = False
+
+    async def should_not_open(host: str, port: int):
+        nonlocal called
+        called = True
+        raise AssertionError(f"tunnel opened to {host}:{port}")
+
+    rig = await make_rig(
+        cursor_resolver(db, cursor_lease),
+        should_not_open,
+        should_not_open,
+    )
+    assert rig.server.bound_port is not None
+    reader, writer = await asyncio.open_connection("127.0.0.1", rig.server.bound_port)
+    raw = f"{AGENT}:{rig.tokens.connect_password(AGENT)}".encode()
+    auth = base64.b64encode(raw).decode()
+    writer.write(
+        f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
+        f"Proxy-Authorization: Basic {auth}\r\n\r\n".encode()
+    )
+    await writer.drain()
+    head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
+    writer.close()
+    assert int(head.split(" ", 2)[1]) == want_status
+    assert not called
+
+
+async def test_connect_strips_cookie_and_api_key_and_rejects_negative_chunk(
+    db: Database, cursor_lease: MemorySecretStore, upstream, make_rig
+) -> None:
+    up = await upstream()
+    rig = await make_rig(
+        cursor_resolver(db, cursor_lease), upstream_opener({CURSOR: up}, up.ca)
+    )
+    client = await connect(rig, CURSOR, trust=rig.ca)
+    status, _, _ = await client.request(
+        get(
+            "/agent.v1.Run",
+            extra="Cookie: session=stolen\r\napi-key: leaked\r\n",
+        )
+    )
+    assert status == 200
+    assert "Cookie:" not in up.seen.heads[0]
+    assert "api-key:" not in up.seen.heads[0]
+    await client.close()
+
+    client2 = await connect(rig, CURSOR, trust=rig.ca)
+    bad_status, _, _ = await client2.request(
+        (
+            f"POST /agent.v1.Run HTTP/1.1\r\nHost: {CURSOR}\r\n"
+            f"Authorization: Bearer {SENTINEL}\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "-3\r\nabc\r\n0\r\n\r\n"
+        ).encode()
+    )
+    assert bad_status == 502
+    await client2.close()
+
+
+async def test_connect_custom_lease_never_terminates_ca_covered_host(
+    db: Database, upstream, make_rig
+) -> None:
+    store = MemorySecretStore()
+    acct = await add_account(
+        db,
+        store,
+        "cust-gem",
+        "custom",
+        {"api_key": "ck-custom-secret"},
+        config={
+            "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+            "label": "x",
+        },
+    )
+    await add_lease(db, acct, "lease-cust")
+    up = await upstream("generativelanguage.googleapis.com")
+
+    async def tunnel(host: str, _port: int):
+        return await asyncio.open_connection("127.0.0.1", up.port)
+
+    rig = await make_rig(LeaseResolver(db, store), upstream_opener({}, up.ca), tunnel)
+    # Must fall through to opaque tunnel (client trusts upstream CA, not proxy CA).
+    client = await connect(rig, "generativelanguage.googleapis.com", trust=up.ca)
+    status, _, _ = await client.request(
+        get("/v1beta/models", "generativelanguage.googleapis.com")
+    )
+    assert status == 200
+    assert "ck-custom-secret" not in up.seen.everything
+    await client.close()
+
+
+async def test_connect_bad_path_returns_400_bad_request_reason(
+    db: Database, cursor_lease: MemorySecretStore, upstream, make_rig
+) -> None:
+    up = await upstream()
+    rig = await make_rig(
+        cursor_resolver(db, cursor_lease), upstream_opener({CURSOR: up}, up.ca)
+    )
+    client = await connect(rig, CURSOR, trust=rig.ca)
+    client.writer.write(get("/agent.v1.Run/%20bad"))
+    await client.writer.drain()
+    head = (await client.reader.readuntil(b"\r\n\r\n")).decode("latin-1")
+    assert head.startswith("HTTP/1.1 400 Bad Request\r\n")
+    await client.close()

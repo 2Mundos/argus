@@ -532,6 +532,15 @@ class GoogleTokenRefresher:
                         )
                 return outcome
             await secrets.put(secret_name, refreshed)
+            async with db.write() as tx:
+                await record(
+                    tx,
+                    "system",
+                    "account",
+                    account_id,
+                    "account.credential_rotated",
+                    {"source": "oauth_refresh"},
+                )
             self._last_attempt[account_id] = (now, "refreshed")
             self._invalid.pop(account_id, None)
             log.info(

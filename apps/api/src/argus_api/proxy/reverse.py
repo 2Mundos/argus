@@ -25,6 +25,7 @@ from collections.abc import Awaitable, Callable
 from urllib.parse import quote, urlsplit
 
 from argus_core.custom_accounts import PROVIDER as CUSTOM_PROVIDER
+from pydantic import ValidationError
 
 from argus_api.proxy.resolver import (
     LEASE_INACTIVE,
@@ -103,6 +104,8 @@ class _Refused(Exception):
         self.status, self.reason, self.code = status, reason, code
 
 
+_HEX_SIZE = re.compile(rb"^[0-9a-fA-F]+$")
+
 _REASONS = {
     400: "Bad Request",
     401: "Unauthorized",
@@ -180,7 +183,8 @@ def _upstream(route: str, grant: LeaseGrant) -> tuple[str, str]:
 def _auth_header(route: str, grant: LeaseGrant) -> tuple[str, str]:
     credential = grant.credential
     if route == "/proxy/forge":
-        raw = base64.b64encode(f"argus:{credential.value}".encode()).decode()
+        username = credential.username or "argus"
+        raw = base64.b64encode(f"{username}:{credential.value}".encode()).decode()
         return "Authorization", f"Basic {raw}"
     if route == ANTHROPIC_ROUTE and credential.kind == "api_key":
         return "x-api-key", credential.value
@@ -246,11 +250,11 @@ async def _copy_chunked(
     """Relay chunked framing as it is, piece by piece, through the trailers."""
     while True:
         line = await _read_line(reader)
+        raw_size = line.split(b";", 1)[0].strip()
+        if not _HEX_SIZE.fullmatch(raw_size):
+            raise ConnectionError("bad chunk size")
+        size = int(raw_size, 16)
         writer.write(line)
-        try:
-            size = int(line.split(b";", 1)[0].strip(), 16)
-        except ValueError as exc:
-            raise ConnectionError("bad chunk size") from exc
         if size == 0:
             while (trailer := await _read_line(reader)) != b"\r\n":
                 writer.write(trailer)
@@ -258,7 +262,10 @@ async def _copy_chunked(
             await writer.drain()
             return
         await _copy_exact(reader, writer, size)
-        writer.write(await _read_line(reader))  # the CRLF after the data
+        crlf = await _read_line(reader)
+        if crlf != b"\r\n":
+            raise ConnectionError("missing chunk CRLF")
+        writer.write(crlf)
         await writer.drain()
 
 
@@ -284,17 +291,53 @@ async def _read_head(reader: asyncio.StreamReader) -> list[str]:
     return raw[:-4].decode("latin-1").split("\r\n")
 
 
+def _connection_nominated(
+    headers: list[tuple[str, str]] | tuple[tuple[str, str], ...],
+) -> set[str]:
+    return {
+        token.strip().lower()
+        for k, v in headers
+        if k.lower() == "connection"
+        for token in v.split(",")
+        if token.strip()
+    }
+
+
 def _response_headers(lines: list[str]) -> list[tuple[str, str]]:
-    headers = []
+    parsed: list[tuple[str, str]] = []
     for line in lines:
-        name, _, value = line.partition(":")
-        if name.lower() not in _HOP_BY_HOP:
-            headers.append((name, value.strip()))
-    return headers
+        name, sep, value = line.partition(":")
+        if not sep or not name:
+            raise _refuse(502, UPSTREAM_UNAVAILABLE)
+        parsed.append((name, value.strip()))
+    drop = _HOP_BY_HOP | _connection_nominated(parsed)
+    return [(k, v) for k, v in parsed if k.lower() not in drop]
+
+
+def _response_framing(headers: list[tuple[str, str]]) -> tuple[bool, int | None]:
+    encodings = [
+        v.strip().lower() for k, v in headers if k.lower() == "transfer-encoding"
+    ]
+    lengths = {v.strip() for k, v in headers if k.lower() == "content-length"}
+    if encodings:
+        if lengths or not any("chunked" in e for e in encodings):
+            raise _refuse(502, UPSTREAM_UNAVAILABLE)
+        return True, None
+    if len(lengths) > 1:
+        raise _refuse(502, UPSTREAM_UNAVAILABLE)
+    if lengths:
+        (raw,) = lengths
+        if not raw.isascii() or not raw.isdigit():
+            raise _refuse(502, UPSTREAM_UNAVAILABLE)
+        return False, int(raw)
+    return False, None
 
 
 async def _relay_response(
-    upstream: asyncio.StreamReader, client: asyncio.StreamWriter, method: str
+    upstream: asyncio.StreamReader,
+    client: asyncio.StreamWriter,
+    method: str,
+    seen: dict[str, str | int],
 ) -> int:
     """Forward the upstream response (interim ones too) and return its final status."""
     while True:
@@ -305,24 +348,25 @@ async def _relay_response(
         except (IndexError, ValueError):
             raise _refuse(502, UPSTREAM_UNAVAILABLE) from None
         headers = _response_headers(lines[1:])
+        if 100 <= status < 200 and status != 101:
+            out = [lines[0]] + [f"{k}: {v}" for k, v in headers]
+            client.write(("\r\n".join(out) + "\r\n\r\n").encode("latin-1"))
+            await client.drain()
+            continue
+        chunked, length = _response_framing(headers)
         out = [lines[0]] + [f"{k}: {v}" for k, v in headers]
-        if status >= 200 or status == 101:
-            out.append("Connection: close")
+        out.append("Connection: close")
         client.write(("\r\n".join(out) + "\r\n\r\n").encode("latin-1"))
         await client.drain()
-        if 100 <= status < 200 and status != 101:
-            continue
+        # Only mark headers sent once the final status head has been written.
+        seen["status"] = status
+        seen["upstream"] = 1
         break
-    names = {k.lower(): v for k, v in headers}
     if method == "HEAD" or status in (101, 204, 304):
         return status
-    if "chunked" in names.get("transfer-encoding", "").lower():
+    if chunked:
         await _copy_chunked(upstream, client)
-    elif "content-length" in names:
-        try:
-            length = int(names["content-length"])
-        except ValueError:
-            raise _refuse(502, UPSTREAM_UNAVAILABLE) from None
+    elif length is not None:
         await _copy_exact(upstream, client, length)
     else:
         await _copy_until_eof(upstream, client)
@@ -374,6 +418,10 @@ class ReverseProxy:
             await respond(
                 writer, exc.status, "Unauthorized", exc.code, challenge=_CHALLENGE
             )
+        except (ValueError, ValidationError):
+            if seen["status"] == 0:
+                seen["status"] = 502
+                await respond(writer, 502, "Bad Gateway", UPSTREAM_UNAVAILABLE)
         except (OSError, TimeoutError, ConnectionError):
             # Upstream trouble before the response began is a 502; after that the
             # client just sees the stream end.
@@ -433,10 +481,9 @@ class ReverseProxy:
             elif length:
                 await _copy_exact(reader, upstream_writer, length)
             await upstream_writer.drain()
-            seen["status"] = (
-                200  # the response head is next: later failures are not a 502
+            status = await _relay_response(
+                upstream_reader, writer, request.method, seen
             )
-            status = await _relay_response(upstream_reader, writer, request.method)
         finally:
             upstream_writer.close()
             with contextlib.suppress(Exception):
@@ -453,7 +500,12 @@ class ReverseProxy:
         length: int | None,
         chunked: bool,
     ) -> bytes:
-        drop = _HOP_BY_HOP | _CLIENT_AUTH | {"host", "expect"}
+        drop = (
+            _HOP_BY_HOP
+            | _connection_nominated(request.headers)
+            | _CLIENT_AUTH
+            | {"host", "expect"}
+        )
         lines = [f"{request.method} {target} HTTP/1.1", f"Host: {authority}"]
         lines += [f"{k}: {v}" for k, v in request.headers if k.lower() not in drop]
         name, value = _auth_header(route, grant)

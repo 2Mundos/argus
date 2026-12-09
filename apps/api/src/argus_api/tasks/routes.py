@@ -63,7 +63,12 @@ from argus_api.deps import (
     TokenDep,
 )
 from argus_api.engines.router import DEFAULT_EXECUTORS
-from argus_api.errors import ForbiddenError, NotFoundError, ValidationFailedError
+from argus_api.errors import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationFailedError,
+)
 from argus_api.events import Event, OverflowedError
 from argus_api.fleet.task_workspace_recovery import DEFAULT_MAX_BYTES
 from argus_api.knowledge import service as knowledge
@@ -118,6 +123,9 @@ class ClaimRequest(BaseModel):
     wait_s: float = Field(default=0, ge=0, le=30)
     # Account providers the runtime can apply: a task restricted to others is skipped.
     runtime_providers: list[str] = []
+    # `proxy`: any reserved engine/executor leases carry opaque proxy tokens and
+    # empty `credential` dicts (credential-proxy spec 3.1).
+    credential_delivery: Literal["inline", "proxy"] = "inline"
 
 
 @router.post("/{task_id}/execution", response_model=None)
@@ -402,6 +410,12 @@ async def claim_task(
 ) -> ClaimedTask | Response:
     """Claim a ready task, long-polling up to `wait_s` seconds for one."""
     disk_guard = request.app.state.disk_guard
+    proxy = body.credential_delivery == "proxy"
+    proxy_base = settings.credential_proxy_client_addr
+    if proxy and (settings.credential_proxy_bind is None or proxy_base is None):
+        raise ConflictError(
+            "the credential proxy is disabled", code="credential_proxy_disabled"
+        )
     local_served_models = await local_health.served_models_for_leases(
         db, secrets, request.app.state.local_health
     )
@@ -424,6 +438,7 @@ async def claim_task(
                     disk_guard=disk_guard,
                     local_served_models=local_served_models,
                     dsh_enabled=settings.dsh_enabled,
+                    proxy=proxy,
                 )
                 project_repository = (
                     await delivery.project_repository_url(tx.conn, task.project)
@@ -540,6 +555,18 @@ async def claim_task(
                         executor_lease = await execution_routes.executor_delivery(
                             conn, execution, agent_id, secrets
                         )
+                if proxy:
+                    assert proxy_base is not None
+                    minter = request.app.state.credential_proxy.tokens
+                    async with db.read() as conn:
+                        if engine_lease is not None:
+                            engine_lease = await accounts.delivered(
+                                conn, engine_lease, minter, proxy_base
+                            )
+                        if executor_lease is not None:
+                            executor_lease = await accounts.delivered(
+                                conn, executor_lease, minter, proxy_base
+                            )
                 if engine_lease is not None:
                     # A claim is never in-process: the worker endpoint.
                     engine_lease = await local_health.deliver(

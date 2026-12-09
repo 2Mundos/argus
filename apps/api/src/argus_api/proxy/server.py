@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
@@ -24,6 +25,10 @@ log = logging.getLogger(__name__)
 
 MAX_HEAD_BYTES = 64 * 1024
 HEAD_TIMEOUT_S = 15.0
+MAX_CONNECTIONS = 256
+
+# RFC 9112 field-name token characters.
+_HEADER_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
 Mode = str  # "reverse" | "connect"
 
@@ -173,12 +178,17 @@ async def read_request(reader: asyncio.StreamReader) -> Request:
     allowed = ("HTTP/1.1", "HTTP/1.0") if method == "CONNECT" else ("HTTP/1.1",)
     if version not in allowed or not method.isalpha() or not method.isupper():
         raise MalformedRequest("unsupported request line")
+    if not target or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in target):
+        raise MalformedRequest("bad request target")
     headers = []
     for line in lines[1:]:
         name, sep, value = line.partition(":")
-        if not sep or not name or name != name.strip():
+        if not sep or not _HEADER_NAME.fullmatch(name):
             raise MalformedRequest("bad header line")
-        headers.append((name, value.strip()))
+        cleaned = value.strip()
+        if any((ord(c) < 0x20 and c != "\t") or ord(c) == 0x7F for c in cleaned):
+            raise MalformedRequest("bad header value")
+        headers.append((name, cleaned))
     return Request(method, target, version, tuple(headers))
 
 
@@ -201,6 +211,7 @@ class ProxyServer:
         self.started = asyncio.Event()
         self._server: asyncio.Server | None = None
         self._connections: set[asyncio.Task[None]] = set()
+        self._writers: set[asyncio.StreamWriter] = set()
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(
@@ -211,15 +222,23 @@ class ProxyServer:
         log.info("credential proxy listening on %s:%d", self.host, self.bound_port)
 
     async def stop(self) -> None:
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
+        server = self._server
+        self._server = None
+        if server is not None:
+            server.close()
+        # Cancel active connection tasks and close client sockets BEFORE awaiting
+        # `server.wait_closed()`: on Python 3.12+, `wait_closed()` blocks until
+        # every accepted client transport closes.
+        for writer in list(self._writers):
+            with contextlib.suppress(Exception):
+                writer.transport.abort()
         for task in list(self._connections):
             task.cancel()
         for task in list(self._connections):
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        if server is not None:
+            await server.wait_closed()
 
     async def serve(self, stats: LoopStats) -> None:
         """The supervised task: open the socket, then idle until cancelled."""
@@ -233,9 +252,16 @@ class ProxyServer:
     async def _on_connect(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        if len(self._connections) >= MAX_CONNECTIONS:
+            await respond(writer, 503, "Service Unavailable", "proxy_overloaded")
+            with contextlib.suppress(Exception):
+                writer.close()
+                await writer.wait_closed()
+            return
         task = asyncio.current_task()
         assert task is not None
         self._connections.add(task)
+        self._writers.add(writer)
         try:
             await self._handle(reader, writer)
         except (ConnectionError, asyncio.CancelledError):
@@ -244,6 +270,7 @@ class ProxyServer:
             log.exception("credential proxy connection failed")
         finally:
             self._connections.discard(task)
+            self._writers.discard(writer)
             with contextlib.suppress(Exception):
                 writer.close()
 

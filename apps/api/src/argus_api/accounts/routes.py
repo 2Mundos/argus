@@ -70,6 +70,7 @@ from argus_api.errors import (
     ForbiddenError,
     ValidationFailedError,
 )
+from argus_api.events import record
 from argus_api.orchestrator import SYSTEM_MARKER, agent_system_pool
 from argus_api.secrets import SecretStoreError, ref_name
 from argus_api.settings import service as settings_service
@@ -559,9 +560,9 @@ async def lease_account(
     A `local` lease names the endpoint of the runtime holding it: the API endpoint
     for a built-in agent, the worker endpoint otherwise (local harness spec, "One
     endpoint per runtime")."""
-    proxy_base = settings.credential_proxy_bind
+    proxy_base = settings.credential_proxy_client_addr
     proxy = body.credential_delivery == "proxy"
-    if proxy and proxy_base is None:
+    if proxy and (settings.credential_proxy_bind is None or proxy_base is None):
         raise ConflictError(
             "the credential proxy is disabled (set ARGUS_CREDENTIAL_PROXY_BIND on"
             " the API to enable it)",
@@ -731,16 +732,20 @@ async def refresh_leased_credential(
     )
     if not held["proxy"]:
         return refreshed
-    if settings.credential_proxy_bind is None:
+    proxy_base = settings.credential_proxy_client_addr
+    if settings.credential_proxy_bind is None or proxy_base is None:
         raise ConflictError(
             "the credential proxy is disabled", code="credential_proxy_disabled"
         )
+    proxy_svc = getattr(request.app.state, "credential_proxy", None)
+    if proxy_svc is not None:
+        proxy_svc.resolver.evict_where(account_id=account_id)
     async with db.read() as conn:
         return await service.delivered(
             conn,
             refreshed,
             request.app.state.credential_proxy.tokens,
-            settings.credential_proxy_bind,
+            proxy_base,
         )
 
 
@@ -898,11 +903,24 @@ async def update_credential(
         async with db.write() as tx:
             await service.disable_for_write_failure(tx, account_id, exc.message)
         raise
+    proxy_svc = getattr(request.app.state, "credential_proxy", None)
+    if proxy_svc is not None:
+        proxy_svc.resolver.evict_where(account_id=account_id)
     if checked and caller.agent_id is None:
         # An admin renewal: the kind follows the credential, nothing else changes.
         async with db.write() as tx:
             await service.credential_renewed(tx, account_id, *checked, caller.actor)
         request.app.state.quota.request(account_id)  # read the renewed login's quota
+    elif caller.agent_id is not None:
+        async with db.write() as tx:
+            await record(
+                tx,
+                f"agent:{caller.agent_id}",
+                "account",
+                account_id,
+                "account.credential_rotated",
+                {"source": "agent_rotation"},
+            )
 
 
 def _credential_shape(value: object) -> object:

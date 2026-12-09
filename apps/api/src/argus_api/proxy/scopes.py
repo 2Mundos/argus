@@ -97,12 +97,14 @@ class PathRejected(ValueError):
 
 def normalize_path(raw: str) -> str:
     """Percent-decode once, then refuse a path that still has a `%`, a `..`, a
-    `//`, a backslash, a control character, or a `?` or `#` (only a decoded `%3F`
-    or `%23` can bring one into a path). Applied before every match, never to the
-    raw path; the caller forwards the normalized path."""
+    `//`, a backslash, a non-ASCII character, a space or control character, or a
+    `?` or `#` (only a decoded `%3F` or `%23` can bring one into a path). Applied
+    before every match, never to the raw path; the caller forwards the normalized
+    path."""
     path = unquote(raw, errors="strict") if raw.isascii() else None
     if (
         path is None
+        or not path.isascii()
         or not path.startswith("/")
         or "%" in path
         or ".." in path
@@ -110,7 +112,7 @@ def normalize_path(raw: str) -> str:
         or "\\" in path
         or "?" in path
         or "#" in path
-        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in path)
+        or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in path)
     ):
         raise PathRejected(raw)
     return path
@@ -140,12 +142,22 @@ def origin_of(base_url: str) -> tuple[str, str]:
     """`(scheme, authority)` of a custom account's `base_url`, re-validated with
     the same rule the account was created under. Private and LAN hosts are fine:
     the guard is that a lease reaches only this origin."""
+    scheme, authority, _ = origin_and_prefix_of(base_url)
+    return scheme, authority
+
+
+def origin_and_prefix_of(base_url: str) -> tuple[str, str, str]:
+    """`(scheme, authority, base_path_prefix)` of a custom account's `base_url`.
+    `base_path_prefix` is `""` when the URL has no path (or `/`), otherwise a
+    normalized leading-slash path without trailing slash (e.g. `/v1beta/openai`)."""
     parts = urlsplit(check_base_url(base_url))
     default = 443 if parts.scheme == "https" else 80
     authority = _canonical(parts.netloc, default)
     if authority is None:
         raise ValueError("base_url has no usable host")
-    return parts.scheme, authority
+    raw_prefix = parts.path.rstrip("/")
+    prefix = normalize_path(raw_prefix) if raw_prefix else ""
+    return parts.scheme, authority, prefix
 
 
 def _under(path: str, prefix: str) -> bool:
@@ -250,26 +262,33 @@ def decide(spec: ScopeSpec, host: str, method: str, raw_path: str) -> Decision:
     if spec.provider == "local":
         return PassThrough()
     if spec.forge is not None:
-        authority = _canonical(host)
+        default_port = 80 if host.endswith(":80") else 443
+        authority = _canonical(host, default_port)
         if authority is None:
             return PassThrough()
+        forge_hosts_allowed = {spec.forge.host}
+        if spec.forge.provider == "github" and spec.forge.host == GITHUB_GIT_HOST:
+            forge_hosts_allowed.add(GITHUB_API_HOST)
         try:
             path = normalize_path(raw_path)
         except PathRejected:
-            if authority in {spec.forge.host, GITHUB_API_HOST}:
+            if authority in forge_hosts_allowed:
                 return Deny(400, PATH_REJECTED)
             return PassThrough()
         return _forge(spec.forge, authority, path)
     if spec.provider == CUSTOM_PROVIDER:
         if not spec.base_url:
             return PassThrough()
-        scheme, origin = origin_of(spec.base_url)
+        scheme, origin, prefix = origin_and_prefix_of(spec.base_url)
         if _canonical(host, 443 if scheme == "https" else 80) != origin:
             return PassThrough()
         try:
-            return Allow(origin, normalize_path(raw_path))
+            path = normalize_path(raw_path)
         except PathRejected:
             return Deny(400, PATH_REJECTED)
+        if prefix and not _under(path, prefix):
+            return Deny(403, PATH_SCOPE_DENIED)
+        return Allow(origin, path)
     scopes = _host_scopes(spec)
     authority = _canonical(host)
     if authority is None or authority not in scopes:
@@ -284,11 +303,10 @@ def decide(spec: ScopeSpec, host: str, method: str, raw_path: str) -> Decision:
 
 
 def hosts_for(spec: ScopeSpec) -> frozenset[str]:
-    """The hosts a lease's credential can ever be injected on (the CONNECT proxy
-    MITMs only these)."""
+    """The hosts a lease's credential can ever be injected on."""
     if spec.forge is not None:
         hosts = {spec.forge.host}
-        if spec.forge.provider == "github":
+        if spec.forge.provider == "github" and spec.forge.host == GITHUB_GIT_HOST:
             hosts.add(GITHUB_API_HOST)
         return frozenset(hosts)
     if spec.provider == CUSTOM_PROVIDER and spec.base_url:
@@ -301,7 +319,19 @@ def margin_for(provider: str) -> timedelta:
     return EXPIRY_MARGIN if provider in {"cursor", "google"} else timedelta(0)
 
 
-def is_fresh(provider: str, expires_at: datetime | None, now: datetime) -> bool:
-    """False when the material is expired or inside the provider's margin; a
-    credential with no known expiry (an API key) is fresh."""
-    return expires_at is None or expires_at - margin_for(provider) > now
+_OAUTH_EXPIRY_REQUIRED = frozenset({("cursor", "oauth"), ("google", "oauth")})
+
+
+def is_fresh(
+    provider: str,
+    expires_at: datetime | None,
+    now: datetime,
+    *,
+    auth_mode: str | None = None,
+) -> bool:
+    """False when the material is expired or inside the provider's margin. OAuth
+    credentials with a mandatory expiry margin (`cursor`/`google` `oauth`) fail
+    closed when `expires_at` is absent; API keys without expiry remain fresh."""
+    if expires_at is None:
+        return (provider, auth_mode) not in _OAUTH_EXPIRY_REQUIRED
+    return expires_at - margin_for(provider) > now

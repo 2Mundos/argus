@@ -25,7 +25,9 @@ from argus_core import (
 from argus_core.accounts import REPOSITORY_PROVIDERS
 from argus_core.custom_accounts import PROVIDER as CUSTOM_PROVIDER
 from argus_core.custom_accounts import CustomConfig
+from pydantic import ValidationError
 
+from argus_api.accounts.eligibility import LEASE_BLOCK_SQL
 from argus_api.db import Database
 from argus_api.events import Event, EventBus, OverflowedError
 from argus_api.proxy.scopes import ScopeSpec, hosts_for, is_fresh
@@ -42,6 +44,7 @@ CREDENTIAL_EXPIRED = "proxy_credential_expired"
 # the account and task kinds below name the account or task whose leases end.
 _ACCOUNT_KINDS = frozenset(
     {
+        "account.updated",
         "account.exhausted",
         "account.auth_rejected",
         "account.auth_expired",
@@ -203,6 +206,9 @@ class LeaseResolver:
     def evict(self, lease_id: str) -> None:
         self._cache.pop(lease_id, None)
 
+    def evict_all(self) -> None:
+        self._cache.clear()
+
     def evict_where(self, **match: str) -> None:
         """Drop every entry whose grant has all the given attributes."""
         for lease_id, entry in list(self._cache.items()):
@@ -245,7 +251,12 @@ class LeaseResolver:
             del self._cache[lease_id]
             entry = None
         grant = entry.grant if entry else await self._load(lease_id)
-        if not is_fresh(grant.provider, grant.credential.expires_at, now):
+        if not is_fresh(
+            grant.provider,
+            grant.credential.expires_at,
+            now,
+            auth_mode=grant.scope.auth_mode,
+        ):
             self.evict(lease_id)
             raise ProxyAuthError(CREDENTIAL_EXPIRED)
         if entry is None:
@@ -253,13 +264,13 @@ class LeaseResolver:
         return grant
 
     async def active_lease_ids(self, agent_id: str) -> list[str]:
-        """The ids of the agent's active leases, read from the database every time
-        so a released lease drops out at once, whatever the cache holds."""
+        """The ids of the agent's active proxy leases, read from the database every
+        time so a released lease drops out at once, whatever the cache holds."""
         async with (
             self._db.read() as conn,
             conn.execute(
                 "SELECT id FROM account_leases WHERE agent_id = ?"
-                " AND released_at IS NULL ORDER BY leased_at, id",
+                " AND proxy = 1 AND released_at IS NULL ORDER BY leased_at, id",
                 (agent_id,),
             ) as cur,
         ):
@@ -268,10 +279,11 @@ class LeaseResolver:
     async def _load(self, lease_id: str) -> LeaseGrant:
         async with self._db.read() as conn:
             async with conn.execute(
-                "SELECT l.agent_id, l.account_id, l.role, a.provider, a.secret_ref,"
+                "SELECT l.agent_id, l.account_id, l.role, a.provider, a.secret_ref,"  # noqa: S608
                 " a.state, a.config FROM account_leases l"
                 " JOIN accounts a ON a.id = l.account_id"
-                " WHERE l.id = ? AND l.released_at IS NULL",
+                " WHERE l.id = ? AND l.proxy = 1 AND l.released_at IS NULL"
+                f" AND {LEASE_BLOCK_SQL} IS NULL",
                 (lease_id,),
             ) as cur:
                 row = await cur.fetchone()
@@ -295,7 +307,12 @@ class LeaseResolver:
         credential, auth_mode = found
         base_url = None
         if provider == CUSTOM_PROVIDER and row["config"]:
-            base_url = CustomConfig.model_validate(json.loads(row["config"])).base_url
+            try:
+                base_url = CustomConfig.model_validate(
+                    json.loads(row["config"])
+                ).base_url
+            except (ValueError, ValidationError) as exc:
+                raise ProxyAuthError(CREDENTIAL_UNAVAILABLE) from exc
         return LeaseGrant(
             agent_id=row["agent_id"],
             task_id=claim["id"] if claim else None,

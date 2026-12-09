@@ -16,7 +16,7 @@ import pytest
 from api_support import insert_agent
 from argus_api.config import Settings, parse_proxy_bind
 from argus_api.db import Database, ts
-from argus_api.events import Event, EventBus
+from argus_api.events import Event, EventBus, record
 from argus_api.main import app
 from argus_api.ops import LoopStats
 from argus_api.proxy import resolver as resolver_mod
@@ -43,10 +43,12 @@ from argus_api.proxy.scopes import (
     origin_of,
 )
 from argus_api.proxy.server import (
+    MalformedRequest,
     Observation,
     ProxyServer,
     ProxyStats,
     Request,
+    read_request,
     respond,
 )
 from argus_api.proxy.tokens import (
@@ -303,9 +305,10 @@ SCOPE_ROWS = [
     # local: never a credential target
     (LOCAL, "127.0.0.1:11434", "/v1/chat/completions", PASS),
     (LOCAL, "api.anthropic.com", "/v1/messages", PASS),
-    # custom: only the leased base_url origin, private and LAN included
+    # custom: only the leased base_url origin and path prefix, private and LAN included
     (CUSTOM, "llm.internal.example:8443", "/api/v1/chat", ALLOW),
-    (CUSTOM, "LLM.internal.example:8443", "/anything", ALLOW),
+    (CUSTOM, "LLM.internal.example:8443", "/api/v1/chat", ALLOW),
+    (CUSTOM, "LLM.internal.example:8443", "/anything", (403, "path_scope_denied")),
     (CUSTOM, "llm.internal.example", "/api/v1/chat", PASS),
     (CUSTOM, "llm.internal.example:8444", "/api/v1/chat", PASS),
     (CUSTOM, "api.openai.com", "/v1/chat/completions", PASS),
@@ -563,13 +566,14 @@ async def add_lease(
     *,
     role: str = "engine",
     agent: str = AGENT,
+    proxy: int = 1,
 ) -> None:
     async with db.write() as tx:
         await tx.conn.execute(
             "INSERT INTO account_leases"
-            " (id, account_id, agent_id, providers, leased_at, role)"
-            " VALUES (?, ?, ?, '[]', ?, ?)",
-            (lease_id, account_id, agent, ts(tx.now), role),
+            " (id, account_id, agent_id, providers, leased_at, role, proxy)"
+            " VALUES (?, ?, ?, '[]', ?, ?, ?)",
+            (lease_id, account_id, agent, ts(tx.now), role, proxy),
         )
 
 
@@ -1799,3 +1803,218 @@ async def test_logs_and_metrics_carry_no_secret(
         'mode="reverse",upstream_host="api.anthropic.com",status_code="200"} 1'
     ) in metrics
     assert "argus_proxy_request_latency_ms_count" in metrics
+
+
+# ---------------------------------------------------------------- hardening regressions
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"GET /proxy/anthropic/v1/m?a=1\nX-Injected: 1 HTTP/1.1\r\nHost: x\r\n\r\n",
+        b"GET /proxy/anthropic/v1/m HTTP/1.1\r\nHost: x\r\nBad Header: v\r\n\r\n",
+        b"GET /proxy/anthropic/v1/m HTTP/1.1\r\nHost: x\r\nX-Foo: a\nb\r\n\r\n",
+    ],
+)
+async def test_read_request_rejects_smuggling_and_bad_headers(raw: bytes) -> None:
+    reader = asyncio.StreamReader()
+    reader.feed_data(raw)
+    reader.feed_eof()
+    with pytest.raises(MalformedRequest):
+        await read_request(reader)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    ["/v1/%20messages", "/v1/%E2%98%83", "/v1/%C3%A9"],
+)
+def test_normalize_path_rejects_spaces_and_decoded_non_ascii(bad_path: str) -> None:
+    with pytest.raises(PathRejected):
+        normalize_path(bad_path)
+
+
+@pytest.mark.parametrize("bad_chunk", [b"-1\r\n", b"-3\r\n", b"+5\r\n", b"0x5\r\n"])
+async def test_reverse_proxy_rejects_signed_or_prefixed_chunk_sizes(
+    db: Database, store: MemorySecretStore, rig: Rig, bad_chunk: bytes
+) -> None:
+    await anthropic_lease(db, store)
+    raw = (
+        request_head(
+            "POST /proxy/anthropic/v1/messages HTTP/1.1",
+            "Host: x",
+            f"x-api-key: {rig.token()}",
+            "Transfer-Encoding: chunked",
+        )
+        + bad_chunk
+        + b"hello\r\n0\r\n\r\n"
+    )
+    res = await exchange(rig.port, raw)
+    assert status_of(res) == 502
+
+
+async def test_reverse_proxy_strips_connection_nominated_headers(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    await anthropic_lease(db, store)
+    res = await rig.call(
+        "/proxy/anthropic/v1/m",
+        token=rig.token(),
+        headers=("Connection: X-Strip-Me, Keep-Alive", "X-Strip-Me: drop"),
+    )
+    assert status_of(res) == 200
+    assert rig.upstream.header("x-strip-me") is None
+
+
+async def test_reverse_proxy_enforces_custom_base_url_prefix(
+    db: Database, store: MemorySecretStore, rig: Rig
+) -> None:
+    config = {"base_url": "http://llm.internal:8080/v1beta/openai", "label": "x"}
+    acct = await add_account(
+        db, store, "cust", "custom", {"api_key": SECRET}, config=config
+    )
+    await add_lease(db, acct, "lease-1")
+    ok = await rig.call(
+        "/proxy/custom/lease-1/v1beta/openai/chat/completions",
+        token=f"Bearer {rig.token()}",
+        auth="Authorization",
+    )
+    assert status_of(ok) == 200
+    denied = await rig.call(
+        "/proxy/custom/lease-1/admin/secret",
+        token=f"Bearer {rig.token()}",
+        auth="Authorization",
+    )
+    assert (status_of(denied), error_of(denied)) == (403, "path_scope_denied")
+
+
+async def test_resolver_rejects_non_proxy_and_auth_rejected_leases(
+    db: Database, store: MemorySecretStore
+) -> None:
+    acct = await add_account(db, store, "ant", "anthropic", {"api_key": SECRET})
+    await add_lease(db, acct, "lease-inline", role="executor", proxy=0)
+    await add_lease(db, acct, "lease-proxy", role="engine", proxy=1)
+    resolver = LeaseResolver(db, store)
+    with pytest.raises(ProxyAuthError, match=LEASE_INACTIVE):
+        await resolver.resolve("lease-inline", now=NOW)
+    assert await resolver.active_lease_ids(AGENT) == ["lease-proxy"]
+    # Recording account.auth_rejected blocks the account even without releasing the lease.
+    async with db.write() as tx:
+        await record(
+            tx,
+            "system",
+            "account",
+            acct,
+            "account.auth_rejected",
+            {"role": "engine", "reason": "401"},
+        )
+    resolver.evict("lease-proxy")
+    with pytest.raises(ProxyAuthError, match=LEASE_INACTIVE):
+        await resolver.resolve("lease-proxy", now=NOW)
+
+
+def test_oauth_expiry_fails_closed_when_missing() -> None:
+    assert is_fresh("cursor", None, NOW, auth_mode="oauth") is False
+    assert is_fresh("google", None, NOW, auth_mode="oauth") is False
+    assert is_fresh("google", None, NOW, auth_mode="api_key") is True
+    assert is_fresh("anthropic", None, NOW, auth_mode="api_key") is True
+
+
+async def test_proxy_server_stop_does_not_hang_with_open_client() -> None:
+    connected = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def hold(_req, _reader, _writer):
+        connected.set()
+        await gate.wait()
+        return None
+
+    server = ProxyServer("127.0.0.1", 0, reverse=hold)
+    await server.start()
+    assert server.bound_port is not None
+    _r, client_w = await asyncio.open_connection("127.0.0.1", server.bound_port)
+    client_w.write(b"GET /hold HTTP/1.1\r\nHost: x\r\n\r\n")
+    await client_w.drain()
+    await connected.wait()
+    await server.stop()
+    client_w.close()
+
+
+def test_claim_proxy_delivery_and_ca_endpoint_and_advertise_addr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    port = free_port()
+    admin_tok = "t" * 32
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", admin_tok)
+    monkeypatch.setenv("ARGUS_CREDENTIAL_PROXY_BIND", f"127.0.0.1:{port}")
+    monkeypatch.setenv("ARGUS_CREDENTIAL_PROXY_ADVERTISE", f"172.17.0.1:{port}")
+    monkeypatch.delenv("ARGUS_CREDENTIAL_PROXY_CA_DIR", raising=False)
+    with TestClient(app) as client:
+        mem_secrets = MemorySecretStore()
+        app.state.secrets = mem_secrets
+        app.state.credential_proxy.resolver._secrets = mem_secrets
+        adm = {"Authorization": f"Bearer {admin_tok}"}
+        # CA PEM endpoint serves the public CA certificate.
+        ca_res = client.get("/api/proxy/ca.pem", headers=adm)
+        assert ca_res.status_code == 200
+        assert ca_res.text.startswith("-----BEGIN CERTIFICATE-----")
+        # Create an Anthropic API key account and a worker agent.
+        api_key = "sk-ant-api03-" + "a" * 40
+        acc = client.post(
+            "/api/accounts",
+            headers=adm,
+            json={
+                "name": "ant-proxy",
+                "provider": "anthropic",
+                "kind": "api_key",
+                "credential": {"api_key": api_key},
+            },
+        )
+        assert acc.status_code == 201, acc.text
+        tok = client.post(
+            "/api/agents/bootstrap-tokens",
+            headers=adm,
+            json={"role": "worker", "capabilities": ["repository:write"]},
+        )
+        assert tok.status_code == 201, tok.text
+        reg = client.post(
+            "/api/agents/register",
+            json={
+                "bootstrap_token": tok.json()["token"],
+                "name": "native-1",
+                "capabilities": ["repository:write"],
+            },
+        )
+        assert reg.status_code == 201, reg.text
+        agent_id = reg.json()["agent"]["id"]
+        w_hdr = {"Authorization": f"Bearer {reg.json()['token']}"}
+        # Worker can also fetch the CA PEM.
+        assert client.get("/api/proxy/ca.pem", headers=w_hdr).status_code == 200
+        # Create and claim a task with credential_delivery="proxy".
+        t_res = client.post(
+            "/api/tasks",
+            headers=adm,
+            json={"project": "demo", "title": "proxy claim", "spec": "do it"},
+        )
+        assert t_res.status_code == 201, t_res.text
+        claim = client.post(
+            "/api/tasks/claim",
+            headers=w_hdr,
+            json={
+                "capabilities": ["repository:write"],
+                "runtime_providers": ["anthropic"],
+                "credential_delivery": "proxy",
+            },
+        )
+        assert claim.status_code == 200, claim.text
+        claimed = claim.json()
+        lease = claimed["engine_lease"]
+        assert lease is not None
+        assert lease["credential"] == {}
+        assert api_key not in claim.text
+        assert lease["proxy"]["token"].startswith(TOKEN_PREFIX)
+        assert lease["proxy"]["base_url"] == f"http://172.17.0.1:{port}/proxy/anthropic"
+        assert lease["proxy"]["connect_password"]
+        assert lease["proxy"]["connect_url"] == (
+            f"http://{agent_id}:{lease['proxy']['connect_password']}@172.17.0.1:{port}"
+        )
