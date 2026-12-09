@@ -358,11 +358,27 @@ native_proxy_require_engine() {
 		die "native workers are not supported on Docker Desktop yet: no single address reaches the credential proxy from both the host worker and task containers (see docs/specs/native-worker.spec.md); use a Linux Docker Engine host"
 }
 
+# The agent image of version V: an image already on the host (built locally with
+# deploy/worker-agent/build.sh, or pulled earlier) is used as is; otherwise the
+# published one is pulled and must carry this version in its OCI version label
+# (native-worker.spec.md 3.6). A pulled image with another label is removed and refused.
+ensure_native_agent_image() {
+	ref=$1
+	v=$2
+	docker image inspect "$ref" >/dev/null 2>&1 && return 0
+	docker pull "$ref" >/dev/null 2>&1 ||
+		die "no worker agent image $ref (not published for $v, or the registry is unreachable); build it locally from an Argus checkout with \`deploy/worker-agent/build.sh $ref\` (or \`argus worker remove\` to run $v without workers)"
+	label=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$ref" 2>/dev/null || true)
+	if [ "$label" != "$v" ]; then
+		docker rmi "$ref" >/dev/null 2>&1 || true
+		die "the pulled worker agent image $ref is labelled '${label:-none}', not $v; refusing it (build it locally with \`deploy/worker-agent/build.sh $ref\`)"
+	fi
+}
+
 prepare_native_workers() {
 	v=$1
 	ref=$(native_agent_image "$v")
-	ensure_image "$ref" 2>/dev/null ||
-		die "no worker agent image $ref; build it locally from an Argus checkout with \`deploy/worker-agent/build.sh $ref\` (or \`argus worker remove\` to run $v without workers)"
+	ensure_native_agent_image "$ref" "$v"
 	mkdir -p "$(ws_root)"
 }
 
@@ -458,7 +474,7 @@ explain_native_workers() {
 Native workers run coding agents in ephemeral Docker containers on this machine:
   - Runs argus-worker as a host process (no Docker socket inside any container).
   - Enables the Credential Proxy inside Argus (no OneCLI or PostgreSQL).
-  - Uses the worker agent image $(native_agent_image) (build locally with \`deploy/worker-agent/build.sh $(native_agent_image)\` if not published).
+  - Uses the worker agent image $(native_agent_image) (pulled from the release registry, or built locally with \`deploy/worker-agent/build.sh $(native_agent_image)\` when it is not published).
 EOF
 }
 

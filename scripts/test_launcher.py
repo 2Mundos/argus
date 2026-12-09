@@ -214,7 +214,11 @@ if cmd == "container" and rest[0] == "inspect":
 elif cmd == "volume" and rest[0] == "inspect":
     sys.exit(0 if rest[1] in s["volumes"] else 1)
 elif cmd == "image" and rest[0] == "inspect":
-    if rest[1] == "-f":
+    if rest[1] == "-f" and "org.opencontainers.image.version" in rest[2]:
+        if norm(rest[-1]) not in s["images"]:
+            sys.exit(1)
+        out(s.get("labels", {}).get(norm(rest[-1]), "") + "\n")
+    elif rest[1] == "-f":
         out("PATH=/usr/bin\nARGUS_VERSION=x\nARGUS_DATA_DIR=/data\n")
     else:
         sys.exit(0 if norm(rest[-1]) in s["images"] else 1)
@@ -223,6 +227,8 @@ elif cmd == "pull":
         sys.stderr.write("Error response from daemon: unauthorized\n")
         sys.exit(1)
     s["images"].append(norm(rest[0]))
+    s.setdefault("labels", {})[norm(rest[0])] = s.get("pull_labels", {}).get(
+        rest[0].rsplit(":", 1)[0], rest[0].rsplit(":", 1)[-1])
     save()
 elif cmd == "rmi":
     ref = norm(rest[-1])
@@ -1578,6 +1584,43 @@ def test_native_worker_setup_missing_image_names_build_command(env: Env) -> None
     expected = f"deploy/worker-agent/build.sh {NATIVE_AGENT}:v0.8.0"
     assert expected in r.stderr
     assert env.config().get("ARGUS_WORKER_MODE", "") == ""
+
+
+def test_native_worker_setup_pulls_the_published_image(env: Env) -> None:
+    env.state["engine"] = "Ubuntu 24.04"
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    try:
+        r = env.run("worker", "setup", "--native", "-y")
+        assert "Native worker is set up" in r.stdout
+        assert ["pull", f"{NATIVE_AGENT}:v0.8.0"] in env.state["calls"]
+        assert f"{NATIVE_AGENT}:v0.8.0" in env.state["images"]
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_native_worker_setup_refuses_a_pulled_image_with_another_version(
+    env: Env,
+) -> None:
+    env.state["engine"] = "Ubuntu 24.04"
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    env.state["pull_labels"] = {NATIVE_AGENT: "v0.7.0"}
+    r = env.run("worker", "setup", "--native", "-y", ok=False)
+    assert "labelled 'v0.7.0', not v0.8.0" in r.stderr
+    assert f"{NATIVE_AGENT}:v0.8.0" not in env.state["images"]
+    assert env.config().get("ARGUS_WORKER_MODE", "") == ""
+
+
+def test_native_worker_setup_offline_falls_back_to_the_local_build_message(
+    env: Env,
+) -> None:
+    env.state["engine"] = "Ubuntu 24.04"
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    env.state["pull_fails"] = True
+    r = env.run("worker", "setup", "--native", "-y", ok=False)
+    assert f"deploy/worker-agent/build.sh {NATIVE_AGENT}:v0.8.0" in r.stderr
 
 
 def test_native_worker_setup_configures_proxy_pool_and_process(env: Env) -> None:

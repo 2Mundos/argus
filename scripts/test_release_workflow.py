@@ -77,6 +77,30 @@ def validate(wf: dict[str, Any]) -> list[str]:
     matrix = jobs["worker-images"]["strategy"]["matrix"]["include"]
     if {m["arch"] for m in matrix} != {"amd64", "arm64"}:
         errs.append("worker-images must build amd64 and arm64")
+    for step in ("imagetools create", "imagetools inspect"):
+        if not [
+            s
+            for s in jobs["worker-manifests"]["steps"]
+            if step in str(s.get("run", ""))
+            and "argus-worker-agent" in str(s.get("run", ""))
+        ]:
+            errs.append(f"worker-manifests {step} omits argus-worker-agent")
+    if not steps_with(jobs["worker-images"], "deploy/worker-agent/build.sh"):
+        errs.append("worker-images does not build argus-worker-agent")
+    if not [
+        s
+        for s in jobs["worker-images"]["steps"]
+        if "argus-worker-agent" in str(s.get("run", ""))
+        and "image.version" in str(s.get("run", ""))
+    ]:
+        errs.append("argus-worker-agent is not labelled with the version")
+    if not [
+        s
+        for s in jobs["finalize"]["steps"]
+        if ":latest" in str(s.get("run", ""))
+        and "argus-worker-agent" in str(s.get("run", ""))
+    ]:
+        errs.append("finalize does not promote argus-worker-agent")
     return errs
 
 
@@ -131,6 +155,24 @@ def mutate(wf: dict[str, Any], fn: Any) -> dict[str, Any]:
                 include=[{"arch": "amd64", "runner": "ubuntu-latest"}]
             ),
             "worker-images must build amd64 and arm64",
+        ),
+        (
+            lambda j: j["finalize"].update(
+                steps=[
+                    {**s, "run": str(s.get("run", "")).replace("argus-worker-agent", "x")}
+                    for s in j["finalize"]["steps"]
+                ]
+            ),
+            "finalize does not promote argus-worker-agent",
+        ),
+        (
+            lambda j: j["worker-manifests"].update(
+                steps=[
+                    {**s, "run": str(s.get("run", "")).replace("argus-worker-agent", "x")}
+                    for s in j["worker-manifests"]["steps"]
+                ]
+            ),
+            "worker-manifests imagetools create omits argus-worker-agent",
         ),
         (
             lambda j: j["finalize"].update(

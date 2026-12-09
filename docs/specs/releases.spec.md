@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-18
-updated: 2026-11-24
+updated: 2026-12-09
 ---
 
 # Releases
@@ -36,7 +36,9 @@ publishes everything else.
   is never published.
 - Further jobs build and push the worker images
   `ghcr.io/<owner>/argus-nanoclaw-host:vX.Y.Z` and `…/argus-nanoclaw-agent:vX.Y.Z`
-  ([local workers](local-workers.spec.md) 3.1), with the same `latest` rule. Both
+  ([local workers](local-workers.spec.md) 3.1), and the standalone native agent image
+  `…/argus-worker-agent:vX.Y.Z` ([native worker](native-worker.spec.md) 3.2, built by
+  `deploy/worker-agent/build.sh` with the version, revision and source labels), with the same `latest` rule. Both
   are multi-arch: each architecture builds natively on its own runner (the
   ~6 GB agent image is impractical under QEMU) and pushes `vX.Y.Z-amd64` /
   `vX.Y.Z-arm64`; a manifest job joins them into the `vX.Y.Z` manifests and
@@ -128,7 +130,7 @@ requires files there to be named `YYYY-MM-DD.vX-Y-Z.ref.md`.
 
 ## 3.7 `latest` follows the newest release
 
-The `finalize` job (3.9) tags the API image and both worker images `latest`
+The `finalize` job (3.9) tags the API image and all three worker images `latest`
 when the tag it builds is the highest
 `vX.Y.Z` in the repository, so a dispatch rebuild of an older tag never moves
 `latest` backwards. `latest` is for trying Argus; a deployment pins `vX.Y.Z`,
@@ -151,7 +153,8 @@ to an advanced workflow with the same ignore.
 ## 3.9 A release is public only when it is ready
 
 A release is **ready** when `ghcr.io/<owner>/argus:vX.Y.Z` and
-`ghcr.io/<owner>/argus-nanoclaw-{host,agent}:vX.Y.Z` all exist with `linux/amd64`
+`ghcr.io/<owner>/argus-nanoclaw-{host,agent}:vX.Y.Z` and
+`ghcr.io/<owner>/argus-worker-agent:vX.Y.Z` all exist with `linux/amd64`
 and `linux/arm64` variants labelled `org.opencontainers.image.version=vX.Y.Z`.
 Only a ready release may get a public GitHub release or move `latest`, because
 `install.sh` and the launcher pick the newest GitHub release and then need the
@@ -160,11 +163,11 @@ same version of every image ([local workers](local-workers.spec.md) 3.5).
 The jobs run in this order, each `needs:` the one before:
 
 1. `publish`: checks the tag (3.1) and pushes the API image `vX.Y.Z` only.
-2. `worker-images`: builds and pushes `vX.Y.Z-amd64` and `vX.Y.Z-arm64` of both
-   worker images, one runner per architecture.
+2. `worker-images`: builds and pushes `vX.Y.Z-amd64` and `vX.Y.Z-arm64` of all
+   three worker images, one runner per architecture.
 3. `worker-manifests`: joins them into the `vX.Y.Z` manifests, then inspects all
-   three images and fails unless both platforms and the version label are there.
-4. `finalize`: moves `latest` for all three images when the tag is the newest (3.7),
+   four images and fails unless both platforms and the version label are there.
+4. `finalize`: moves `latest` for all four images when the tag is the newest (3.7),
    then creates the GitHub release (or re-attaches `install.sh` to an existing one).
    It is the only job that does either.
 
