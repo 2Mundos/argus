@@ -11322,8 +11322,11 @@
             "type": "string"
           },
           "runtime": {
-            "const": "nanoclaw",
             "default": "nanoclaw",
+            "enum": [
+              "nanoclaw",
+              "worker"
+            ],
             "title": "Runtime",
             "type": "string"
           },
@@ -17699,7 +17702,10 @@
             "type": "string"
           },
           "runtime": {
-            "const": "nanoclaw",
+            "enum": [
+              "nanoclaw",
+              "worker"
+            ],
             "title": "Runtime",
             "type": "string"
           }
@@ -17956,6 +17962,16 @@
           "version": {
             "title": "Version",
             "type": "string"
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkerOptions-Output"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -17973,6 +17989,7 @@
           "docker",
           "kubernetes",
           "nanoclaw",
+          "worker",
           "template",
           "name",
           "status",
@@ -18347,6 +18364,16 @@
                 "type": "null"
               }
             ]
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkerOptions-Input"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -18482,6 +18509,16 @@
               }
             ],
             "title": "Template"
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkerOptions-Input"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -23922,6 +23959,7 @@
         "enum": [
           "plain",
           "nanoclaw",
+          "worker",
           "builtin"
         ],
         "title": "RuntimeKind",
@@ -24872,7 +24910,10 @@
             "type": "string"
           },
           "runtime": {
-            "const": "nanoclaw",
+            "enum": [
+              "nanoclaw",
+              "worker"
+            ],
             "title": "Runtime",
             "type": "string"
           }
@@ -31015,6 +31056,126 @@
         ],
         "title": "WipKind",
         "type": "string"
+      },
+      "WorkerOptions-Input": {
+        "description": "The `worker` runtime (native-worker spec 3.3): `apps/worker` starts the agent\ncontainer itself, so there is no NanoClaw checkout, OneCLI URL, Docker socket\npath or image archive to configure. Every path is an absolute path on the Docker\nhost, mounted at the identical path inside the worker container.",
+        "properties": {
+          "agent_image": {
+            "minLength": 1,
+            "title": "Agent Image",
+            "type": "string"
+          },
+          "checkpoint_dir": {
+            "anyOf": [
+              {
+                "pattern": "^/",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checkpoint Dir"
+          },
+          "keep_alive": {
+            "default": true,
+            "title": "Keep Alive",
+            "type": "boolean"
+          },
+          "repositories": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "title": "Repositories",
+            "type": "object"
+          },
+          "workspace_recovery_dir": {
+            "anyOf": [
+              {
+                "pattern": "^/",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace Recovery Dir"
+          },
+          "workspaces_root": {
+            "pattern": "^/",
+            "title": "Workspaces Root",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspaces_root",
+          "agent_image"
+        ],
+        "title": "WorkerOptions",
+        "type": "object"
+      },
+      "WorkerOptions-Output": {
+        "description": "The `worker` runtime (native-worker spec 3.3): `apps/worker` starts the agent\ncontainer itself, so there is no NanoClaw checkout, OneCLI URL, Docker socket\npath or image archive to configure. Every path is an absolute path on the Docker\nhost, mounted at the identical path inside the worker container.",
+        "properties": {
+          "agent_image": {
+            "minLength": 1,
+            "title": "Agent Image",
+            "type": "string"
+          },
+          "checkpoint_dir": {
+            "anyOf": [
+              {
+                "pattern": "^/",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checkpoint Dir"
+          },
+          "keep_alive": {
+            "default": true,
+            "title": "Keep Alive",
+            "type": "boolean"
+          },
+          "repositories": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "title": "Repositories",
+            "type": "object"
+          },
+          "workspace_recovery_dir": {
+            "anyOf": [
+              {
+                "pattern": "^/",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace Recovery Dir"
+          },
+          "workspaces_root": {
+            "pattern": "^/",
+            "title": "Workspaces Root",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspaces_root",
+          "agent_image",
+          "checkpoint_dir",
+          "workspace_recovery_dir",
+          "keep_alive",
+          "repositories"
+        ],
+        "title": "WorkerOptions",
+        "type": "object"
       },
       "WorkerTemplate": {
         "properties": {

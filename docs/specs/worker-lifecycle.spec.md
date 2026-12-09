@@ -1112,6 +1112,17 @@ Consequences for Argus:
   Code's own `claudeAiOauth.accessToken`; an access token already past its
   `expiresAt` is refused (the channel does not refresh OAuth tokens), never applied.
 
+*Native worker (Phase 3a).* `runtime: worker` with `worker` options
+(`agent_image`, `workspaces_root`, `checkpoint_dir`, `workspace_recovery_dir`,
+`keep_alive`, `repositories`) is a pool runtime beside `nanoclaw`
+([native worker](native-worker.spec.md) §3.3; SQLite check widened by migration
+0104, existing rows copied unchanged). It is defined and validated only:
+`_scale` starts no instance for it and `container_spec` refuses it with "native
+worker launch is not available in this build". Every NanoClaw-only branch
+(descendant labels, install-dir check, model policy env, workspace cleanup,
+disk-guard pause, retention, termination preserve) keeps its meaning for
+`nanoclaw` and takes no action for `worker` until the launcher exists.
+
 ## 3.9 Account pool and fallback
 
 *Built for NanoClaw* (`integrations/nanoclaw/argus-accounts.ts`): the channel

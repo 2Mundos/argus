@@ -52,6 +52,10 @@ class Settings:
     nanoclaw_instances_root: str | None = None
     nanoclaw_agent_image: str | None = None
     nanoclaw_host_image: str = "argus-nanoclaw-host:dev"
+    # Native worker template (native-worker spec 3a): defined, not launchable yet.
+    worker_workspaces_root: str | None = None
+    worker_agent_image: str | None = None
+    worker_host_image: str = "argus-worker:dev"
     nanoclaw_docker_runtime: str | None = None
     nanoclaw_agent_image_archive: str | None = None
     nanoclaw_allow_docker_socket: bool = False
@@ -215,6 +219,11 @@ class Settings:
             nanoclaw_instances_root=os.environ.get("ARGUS_NANOCLAW_INSTANCES_ROOT")
             or None,
             nanoclaw_agent_image=os.environ.get("ARGUS_NANOCLAW_AGENT_IMAGE") or None,
+            worker_workspaces_root=os.environ.get("ARGUS_WORKER_WORKSPACES_ROOT")
+            or None,
+            worker_agent_image=os.environ.get("ARGUS_WORKER_AGENT_IMAGE") or None,
+            worker_host_image=os.environ.get("ARGUS_WORKER_HOST_IMAGE")
+            or "argus-worker:dev",
             nanoclaw_host_image=os.environ.get("ARGUS_NANOCLAW_HOST_IMAGE")
             or "argus-nanoclaw-host:dev",
             nanoclaw_docker_runtime=os.environ.get("ARGUS_NANOCLAW_DOCKER_RUNTIME")

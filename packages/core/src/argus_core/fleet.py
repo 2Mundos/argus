@@ -16,6 +16,8 @@ POOL_NAME_PATTERN = r"^[a-z0-9][a-z0-9-]{0,39}$"
 # task holds a repository lease, and materialize task inputs. A capability only
 # makes a task claimable; the lease, preflight and isolation stay per task.
 NANOCLAW_WORKER_CAPABILITIES = ("repository:write", "task-inputs")
+# The native worker is built to do the same (native-worker spec 3.3).
+WORKER_CAPABILITIES = ("repository:write", "task-inputs")
 
 
 def validate_repository_url(raw: str) -> str:
@@ -47,6 +49,7 @@ class TargetKind(StrEnum):
 class RuntimeKind(StrEnum):
     PLAIN = "plain"  # any image that speaks the Argus API itself
     NANOCLAW = "nanoclaw"
+    WORKER = "worker"  # the native worker (native-worker spec 3.3)
     BUILTIN = "builtin"  # the built-in orchestrator loop (builtin-orchestrator 3.2)
 
 
@@ -276,6 +279,44 @@ class NanoclawOptions(BaseModel):
         return self
 
 
+class WorkerOptions(BaseModel):
+    """The `worker` runtime (native-worker spec 3.3): `apps/worker` starts the agent
+    container itself, so there is no NanoClaw checkout, OneCLI URL, Docker socket
+    path or image archive to configure. Every path is an absolute path on the Docker
+    host, mounted at the identical path inside the worker container."""
+
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
+    # Parent of the per-instance working directories. No length limit: nothing binds
+    # a Unix socket below it (NanoClaw's 56-character cap does not apply).
+    workspaces_root: str = Field(pattern=r"^/")
+    # The task agent image, already present on that Docker daemon.
+    agent_image: str = Field(min_length=1)
+    # Node-local checkpoint store for unpublished WIP (ARGUS_CHECKPOINT_DIR).
+    checkpoint_dir: str | None = Field(default=None, pattern=r"^/")
+    # Node-local task workspace preservation store (ARGUS_WORKSPACE_RECOVERY_DIR).
+    workspace_recovery_dir: str | None = Field(default=None, pattern=r"^/")
+    # The instance stays alive across tasks; off: one task per container.
+    keep_alive: bool = True
+    # Explicit project -> HTTPS repository allowlist; values are not secrets.
+    repositories: dict[str, str] = {}
+
+    @model_validator(mode="after")
+    def validate_repositories(self) -> "WorkerOptions":
+        for project, raw in self.repositories.items():
+            try:
+                validate_repository_url(raw)
+            except ValueError:
+                raise ValueError(
+                    "repositories must map project names to HTTPS owner/repository URLs"
+                ) from None
+            if not project:
+                raise ValueError(
+                    "repositories must map project names to HTTPS owner/repository URLs"
+                )
+        return self
+
+
 class PoolUpsert(BaseModel):
     target: TargetKind = TargetKind.DOCKER
     runtime: RuntimeKind = RuntimeKind.PLAIN
@@ -293,6 +334,7 @@ class PoolUpsert(BaseModel):
     docker: DockerOptions = DockerOptions()
     kubernetes: KubernetesOptions | None = None  # required for the kubernetes target
     nanoclaw: NanoclawOptions | None = None  # required for the nanoclaw runtime
+    worker: WorkerOptions | None = None  # required for the worker runtime
     template: str | None = Field(default=None, max_length=40)  # worker launch 3
 
     @model_validator(mode="after")
@@ -325,6 +367,19 @@ class PoolUpsert(BaseModel):
                 raise ValueError("the kubernetes target needs the `kubernetes` options")
             if self.runtime != RuntimeKind.PLAIN:
                 raise ValueError("only the plain runtime runs on the kubernetes target")
+        if self.runtime == RuntimeKind.WORKER:
+            if self.worker is None:
+                raise ValueError("the worker runtime needs the `worker` options")
+            if self.agents_per_instance != 1:
+                raise ValueError("the worker runtime runs one agent per instance")
+            if self.image == self.worker.agent_image:
+                raise ValueError(
+                    "image and worker.agent_image must differ: "
+                    f"image={self.image!r} equals worker.agent_image "
+                    "(worker image vs task agent image)"
+                )
+        elif self.worker is not None:
+            raise ValueError("`worker` options need the worker runtime")
         if self.runtime == RuntimeKind.NANOCLAW:
             if self.nanoclaw is None:
                 raise ValueError("the nanoclaw runtime needs the `nanoclaw` options")
@@ -397,6 +452,7 @@ class PoolPatch(BaseModel):
     docker: DockerOptions | None = None
     kubernetes: KubernetesOptions | None = None
     nanoclaw: NanoclawOptions | None = None
+    worker: WorkerOptions | None = None
 
 
 class ScaleRequest(BaseModel):

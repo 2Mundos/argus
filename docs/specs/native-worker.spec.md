@@ -150,8 +150,8 @@ upstream NanoClaw checkout:
   - Omitted by design: `install_dir`, `onecli_url`, `docker_socket`,
     `agent_image_archive`.
 - Add `WORKER_CAPABILITIES = ("repository:write", "task-inputs")`.
-- Extend `execution.chains` and `review.chains`
-  ([execution chains](execution-chains.spec.md)) to accept `"runtime": "worker"`
+- Extend `execution.chains` (the reviewer walks it too;
+  [execution chains](execution-chains.spec.md)) to accept `"runtime": "worker"`
   alongside `"nanoclaw"` during coexistence, normalizing `"nanoclaw"` to
   `"worker"` on final retirement.
 - Decouple execution capability prefixes (`worker:*` / runtime-neutral) from
@@ -225,6 +225,19 @@ functional until Phase 6:
 4. **Phase 3 (Native Python Worker):** Build `apps/worker/`, wire
    `RuntimeKind.WORKER` into core/API/dashboard/launcher (`argus worker setup
    --native`), and ship passing unit/integration/security tests.
+   *Phase 3 progress (2026-12-09):* step 3a is done in core and the fleet API:
+   `RuntimeKind.WORKER`, `WorkerOptions`, `WORKER_CAPABILITIES`, `worker` on pool
+   upsert/patch, the `native-worker` template, `runtime: "worker"` in
+   `execution.chains` with `worker:*` capability ids beside `nanoclaw:*`,
+   migration 0104 (widens the `pools.runtime` check; NanoClaw rows copied
+   unchanged), capability checks (`worker_workspaces_root`, `worker_agent_image`,
+   `credential_proxy`, `worker_launch`), and the MCP `update_pool` `worker`
+   option. Launching a worker pool is refused ("native worker launch is not
+   available in this build") and the reconciler starts nothing for it.
+   `review.chains` was removed by migration 0089; the reviewer walks
+   `execution.chains`, so 3.3 needs no second setting. Not done: `apps/worker/`,
+   the launcher, the dashboard source, and the engines catalog (NanoClaw ids
+   only until a worker can run).
 5. **Phase 4 (Shadow Dogfooding & Parity Gate):** Run `argus-worker` on preview
    for at least 50 real dogfooding tasks, with at least five on each kept
    engine, alongside NanoClaw. Gate Phase 5 on equal or better first-claim
@@ -260,6 +273,9 @@ functional until Phase 6:
   virtualenv on the host, or ship a lightweight single-file/pex/PyInstaller
   binary per release architecture so hosts without Python 3.12 can still run
   `argus worker setup` with zero host toolchain setup?
+- Should the worker pool get its own policy settings (`ARGUS_WORKER_*`
+  allowlists) before the launcher exists, or is the Credential Proxy readiness
+  check enough for 3a? 3a adds none.
 - When Phase 6 runs `NNNN_retire_nanoclaw.sql`, should retired `nanoclaw` pool
   rows remain visible read-only in the Pools archive view or be soft-archived
   with a one-click "recreate as native worker" action?

@@ -214,6 +214,8 @@ def container_spec(
                 env["ARGUS_CUSTOM_BRIDGE_PORT"] = str(CUSTOM_BRIDGE_PORT)
                 env["ARGUS_CUSTOM_BRIDGE_CONTAINER"] = container_name(instance_id)
                 ports[f"{CUSTOM_BRIDGE_PORT}/tcp"] = (HOST_GATEWAY, None)
+    elif pool.runtime == "worker":
+        raise TargetError("native worker launch is not available in this build")
     elif pool.runtime != "plain":
         raise TargetError(f"runtime {pool.runtime!r} is not supported")
     return ContainerSpec(

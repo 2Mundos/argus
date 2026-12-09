@@ -5,7 +5,11 @@ from copy import deepcopy
 import pytest
 from argus_core.execution_chains import (
     EXECUTION_CAPABILITIES,
+    WORKER_EXECUTION_CAPABILITIES,
     ExecutionChains,
+    capability_key,
+    is_execution_capability,
+    required_capabilities,
     resolve_chains,
 )
 from pydantic import ValidationError
@@ -508,3 +512,41 @@ def test_capabilities_publish_effort_support_per_role():
         "nanoclaw:executor:dsh:custom",
     ]:
         assert caps[id].efforts == [] and caps[id].effort_interface is None
+
+
+def test_worker_runtime_chains_need_worker_capabilities_and_nanoclaw_is_unchanged():
+    legacy = single()
+    native = {**single("native"), "runtime": "worker"}
+    chains = ExecutionChains.model_validate(
+        {"version": 1, "difficulties": {"standard": [native, legacy]}}
+    )
+    native_alt, legacy_alt = chains.difficulties["standard"]
+    assert native_alt.runtime == "worker" and legacy_alt.runtime == "nanoclaw"
+    assert required_capabilities(native_alt) == {
+        "execution-chains-v1",
+        "worker:harness:claude:local",
+    }
+    assert required_capabilities(legacy_alt) == {
+        "execution-chains-v1",
+        "nanoclaw:harness:claude:local",
+    }
+    assert ExecutionChains.model_validate(chains.model_dump()) == chains
+    with pytest.raises(ValidationError):
+        ExecutionChains.model_validate(
+            {
+                "version": 1,
+                "difficulties": {"standard": [{**single(), "runtime": "docker"}]},
+            }
+        )
+
+
+def test_both_capability_families_resolve_and_old_ids_keep_their_names():
+    assert is_execution_capability("nanoclaw:harness:claude:local")
+    assert is_execution_capability("worker:harness:claude:local")
+    assert not is_execution_capability("python")
+    assert capability_key("nanoclaw:executor:dsh:custom") == "executor:dsh:custom"
+    assert capability_key("worker:executor:dsh:custom") == "executor:dsh:custom"
+    assert next(c.id for c in EXECUTION_CAPABILITIES).startswith("nanoclaw:")
+    assert [capability_key(c.id) for c in EXECUTION_CAPABILITIES] == [
+        capability_key(c.id) for c in WORKER_EXECUTION_CAPABILITIES
+    ]

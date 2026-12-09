@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-17
-updated: 2026-12-03
+updated: 2026-12-09
 ---
 
 # Execution chains
@@ -130,6 +130,15 @@ selectors, including a single-layer first choice and mixed fallback modes.
 its client/agent loop; `provider` identifies the account lane. Thus
 `nanoclaw` + `claude` + `local` means the existing local harness transport, not
 Anthropic service, not a model named Claude, and not a standalone OpenCode loop.
+
+`runtime` accepts `nanoclaw` and `worker` (the native worker, [native
+worker](native-worker.spec.md) §3.3). A stored `nanoclaw` value is never
+rewritten. The capability id is `<runtime>:<role>:<adapter>:<provider>`, so a
+`worker` alternative requires `worker:*` ids and a `nanoclaw` one still
+requires `nanoclaw:*`; agents advertise either family and the claim keeps both
+(`is_execution_capability`). The engines catalog still lists the NanoClaw ids
+only until a worker can run. `review.chains` no longer exists (migration 0089);
+the independent reviewer walks `execution.chains`, so one setting covers both.
 
 The initial implementation targets these existing adapter combinations:
 

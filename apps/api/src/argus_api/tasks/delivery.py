@@ -365,9 +365,10 @@ async def pool_repository_sets(
     (invalid legacy values and `global` skipped). One pool read for all projects."""
     found: dict[str, set[tuple[str, str, str]]] = {}
     for pool in await fleet.list_pools(conn):
-        if pool.nanoclaw is None:
+        options = pool.nanoclaw or pool.worker
+        if options is None:
             continue
-        for project, url in pool.nanoclaw.repositories.items():
+        for project, url in options.repositories.items():
             if project == "global":
                 continue
             if repo := canonical_identity(url):

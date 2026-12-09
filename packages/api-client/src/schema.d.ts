@@ -8254,9 +8254,9 @@ export interface components {
             /**
              * Runtime
              * @default nanoclaw
-             * @constant
+             * @enum {string}
              */
-            runtime?: "nanoclaw";
+            runtime?: "nanoclaw" | "worker";
             /**
              * Same Provider Same Account
              * @default false
@@ -10492,9 +10492,9 @@ export interface components {
             mode: "paired";
             /**
              * Runtime
-             * @constant
+             * @enum {string}
              */
-            runtime: "nanoclaw";
+            runtime: "nanoclaw" | "worker";
         };
         /** PendingItem */
         PendingItem: {
@@ -10598,6 +10598,7 @@ export interface components {
             updated_at: string;
             /** Version */
             version: string;
+            worker: components["schemas"]["WorkerOptions-Output"] | null;
         };
         /** PoolCapability */
         PoolCapability: {
@@ -10710,6 +10711,7 @@ export interface components {
             /** Memory Mb */
             memory_mb?: number | null;
             nanoclaw?: components["schemas"]["NanoclawOptions-Input"] | null;
+            worker?: components["schemas"]["WorkerOptions-Input"] | null;
         };
         /**
          * PoolStatus
@@ -10768,6 +10770,7 @@ export interface components {
             target?: components["schemas"]["TargetKind"];
             /** Template */
             template?: string | null;
+            worker?: components["schemas"]["WorkerOptions-Input"] | null;
         };
         /** PoolsOverview */
         PoolsOverview: {
@@ -12676,7 +12679,7 @@ export interface components {
          * RuntimeKind
          * @enum {string}
          */
-        RuntimeKind: "plain" | "nanoclaw" | "builtin";
+        RuntimeKind: "plain" | "nanoclaw" | "worker" | "builtin";
         /** RuntimeSpec */
         RuntimeSpec: {
             /** Codex Turn Timeout S */
@@ -12981,9 +12984,9 @@ export interface components {
             mode: "single";
             /**
              * Runtime
-             * @constant
+             * @enum {string}
              */
-            runtime: "nanoclaw";
+            runtime: "nanoclaw" | "worker";
         };
         /** SkipFinding */
         SkipFinding: {
@@ -14894,6 +14897,64 @@ export interface components {
          * @enum {string}
          */
         WipKind: "published" | "local_only" | "unknown" | "absent";
+        /**
+         * WorkerOptions
+         * @description The `worker` runtime (native-worker spec 3.3): `apps/worker` starts the agent
+         *     container itself, so there is no NanoClaw checkout, OneCLI URL, Docker socket
+         *     path or image archive to configure. Every path is an absolute path on the Docker
+         *     host, mounted at the identical path inside the worker container.
+         */
+        "WorkerOptions-Input": {
+            /** Agent Image */
+            agent_image: string;
+            /** Checkpoint Dir */
+            checkpoint_dir?: string | null;
+            /**
+             * Keep Alive
+             * @default true
+             */
+            keep_alive?: boolean;
+            /**
+             * Repositories
+             * @default {}
+             */
+            repositories?: {
+                [key: string]: string;
+            };
+            /** Workspace Recovery Dir */
+            workspace_recovery_dir?: string | null;
+            /** Workspaces Root */
+            workspaces_root: string;
+        };
+        /**
+         * WorkerOptions
+         * @description The `worker` runtime (native-worker spec 3.3): `apps/worker` starts the agent
+         *     container itself, so there is no NanoClaw checkout, OneCLI URL, Docker socket
+         *     path or image archive to configure. Every path is an absolute path on the Docker
+         *     host, mounted at the identical path inside the worker container.
+         */
+        "WorkerOptions-Output": {
+            /** Agent Image */
+            agent_image: string;
+            /** Checkpoint Dir */
+            checkpoint_dir: string | null;
+            /**
+             * Keep Alive
+             * @default true
+             */
+            keep_alive: boolean;
+            /**
+             * Repositories
+             * @default {}
+             */
+            repositories: {
+                [key: string]: string;
+            };
+            /** Workspace Recovery Dir */
+            workspace_recovery_dir: string | null;
+            /** Workspaces Root */
+            workspaces_root: string;
+        };
         /** WorkerTemplate */
         WorkerTemplate: {
             defaults: components["schemas"]["TemplateDefaults"];
