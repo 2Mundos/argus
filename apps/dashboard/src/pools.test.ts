@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { ApiError, type Pool } from "./api";
-import { catalog, nanoclawCatalog } from "./catalogFixture";
+import { catalog, nanoclawCatalog, nativeWorkerCatalog } from "./catalogFixture";
 import {
   buildPool,
   envPatch,
   imageChoices,
   imageRefError,
   parseEnv,
+  parseRepositories,
   poolErrors,
   toForm,
 } from "./pools";
@@ -284,5 +285,140 @@ describe("poolErrors", () => {
   it("falls back to a form-level message", () => {
     const err = new ApiError(403, "docker_socket_not_allowed", "needs opt-in");
     expect(poolErrors(err)).toEqual({ form: "needs opt-in" });
+  });
+
+  it("maps native worker field paths", () => {
+    const err = new ApiError(422, "validation_error", "rejected", [
+      "worker.workspaces_root: must start with /",
+      "worker.agent_image: required",
+      "worker.repositories.demo: bad URL",
+    ]);
+    expect(poolErrors(err)).toEqual({
+      workspacesRoot: "must start with /",
+      agentImage: "required",
+      repositories: "bad URL",
+    });
+  });
+});
+
+const workerPool = {
+  name: "nw",
+  target: "docker",
+  runtime: "worker",
+  image: "argus-worker:dev",
+  capabilities: ["repository:write", "task-inputs"],
+  agents_per_instance: 1,
+  desired_replicas: 1,
+  max_replicas: 3,
+  env: {},
+  cpus: null,
+  memory_mb: null,
+  allow_mutable_images: false,
+  docker: {
+    host: null,
+    network: null,
+    extra_networks: [],
+    extra_hosts: ["host.docker.internal:host-gateway"],
+    runtime: null,
+  },
+  kubernetes: null,
+  nanoclaw: null,
+  worker: {
+    workspaces_root: "/var/lib/argus/workspaces",
+    agent_image: "argus-worker-agent:dev",
+    checkpoint_dir: "/var/lib/argus/ckpt",
+    workspace_recovery_dir: null,
+    keep_alive: true,
+    repositories: { demo: "https://github.com/org/demo" },
+  },
+  template: "native-worker",
+  version: "v1",
+} as unknown as Pool;
+
+describe("worker runtime in buildPool and imageChoices", () => {
+  it("edits only changed WorkerOptions fields and keeps the rest", () => {
+    expect(buildPool(workerPool, toForm(workerPool)).unchanged).toBe(true);
+    const { body } = buildPool(workerPool, {
+      ...toForm(workerPool),
+      keepAlive: false,
+      workspaceRecoveryDir: "/var/lib/argus/rec",
+    });
+    expect(body).toEqual({
+      worker: {
+        ...workerPool.worker,
+        keep_alive: false,
+        workspace_recovery_dir: "/var/lib/argus/rec",
+      },
+    });
+  });
+
+  it("validates WorkerOptions paths, repositories, and cross-role images", () => {
+    const cat = nativeWorkerCatalog();
+    const bad = buildPool(
+      undefined,
+      {
+        ...toForm(),
+        name: "nw",
+        runtime: "worker",
+        image: "argus-worker-agent:dev",
+        agentImage: "argus-worker:dev",
+        workspacesRoot: "relative",
+        checkpointDir: "rel",
+        repositories: "demo=http://insecure.example/a/b",
+      },
+      cat,
+    );
+    expect(bad.errors.image).toMatch(/worker agent image/);
+    expect(bad.errors.agentImage).toMatch(/worker host image/);
+    expect(bad.errors.workspacesRoot).toMatch(/absolute path/);
+    expect(bad.errors.checkpointDir).toMatch(/absolute path/);
+    expect(bad.errors.repositories).toMatch(/HTTPS/);
+  });
+
+  it("builds a full PUT body for a new worker pool", () => {
+    const { body, errors } = buildPool(undefined, {
+      ...toForm(),
+      name: "nw",
+      runtime: "worker",
+      image: "argus-worker:dev",
+      agentImage: "argus-worker-agent:dev",
+      workspacesRoot: "/var/lib/argus/workspaces",
+      repositories: "demo=https://github.com/org/demo",
+    });
+    expect(errors).toEqual({});
+    expect(body).toMatchObject({
+      runtime: "worker",
+      target: "docker",
+      image: "argus-worker:dev",
+      agents_per_instance: 1,
+      worker: {
+        workspaces_root: "/var/lib/argus/workspaces",
+        agent_image: "argus-worker-agent:dev",
+        checkpoint_dir: null,
+        workspace_recovery_dir: null,
+        keep_alive: true,
+        repositories: { demo: "https://github.com/org/demo" },
+      },
+    });
+  });
+
+  it("lists configured worker host and agent image choices", () => {
+    const cat = nativeWorkerCatalog();
+    const where = { runtime: "worker", target: "docker", dockerHost: "" } as const;
+    const host = imageChoices(cat, "host", where);
+    const agent = imageChoices(cat, "agent", where);
+    expect(host.kind === "options" && host.options.map((o) => o.value)).toEqual([
+      "argus-worker:dev",
+    ]);
+    expect(agent.kind === "options" && agent.options.map((o) => o.value)).toEqual([
+      "argus-worker-agent:dev",
+    ]);
+  });
+
+  it("parses valid and invalid repository mappings", () => {
+    expect(parseRepositories("a=https://github.com/o/r\n").repositories).toEqual({
+      a: "https://github.com/o/r",
+    });
+    expect(parseRepositories("bad").error).toMatch(/Line 1/);
   });
 });

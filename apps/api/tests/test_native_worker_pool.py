@@ -1,7 +1,8 @@
 # ruff: noqa: F811  (fixtures imported from test_launch are redefined as arguments)
-"""The native worker runtime is defined and validated, never launched
-(docs/specs/native-worker.spec.md, Phase 3a)."""
+"""The native worker runtime: validation, preflight, and REST/MCP launch
+(docs/specs/native-worker.spec.md, Phase 3a + 3e)."""
 
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from pydantic import ValidationError
 from test_launch import (  # noqa: F401  (fixtures)
     ADMIN,
     client,
+    passes,
     public_url,
     target,
 )
@@ -39,8 +41,8 @@ def body(**kw) -> dict:
     } | kw
 
 
-def test_a_worker_pool_is_created_read_patched_and_deleted_without_starting_anything(
-    client: TestClient, target: FakeTarget
+def test_a_worker_pool_refuses_launch_without_proxy_and_starts_nothing(
+    client: TestClient, target: FakeTarget, passes: Callable[[int], None]
 ) -> None:
     assert client.put("/api/pools/nw", json=body(), headers=ADMIN).status_code == 200
     pool = client.get("/api/pools/nw", headers=ADMIN).json()
@@ -57,7 +59,7 @@ def test_a_worker_pool_is_created_read_patched_and_deleted_without_starting_anyt
     )
     assert res.status_code == 200, res.text
     assert res.json()["worker"]["keep_alive"] is False
-    # Nothing starts, and a launch is refused with the reason.
+    # Without ARGUS_CREDENTIAL_PROXY_BIND, launch is refused and reconciler starts nothing.
     launch = client.post(
         "/api/pools/nw/launch",
         json={"expected_desired_replicas": 1},
@@ -65,19 +67,85 @@ def test_a_worker_pool_is_created_read_patched_and_deleted_without_starting_anyt
     )
     assert launch.status_code == 409
     assert any(
-        "native worker launch is not available" in d
-        for d in launch.json()["detail"]["details"]
+        "credential_proxy_disabled" in d for d in launch.json()["detail"]["details"]
     )
+    passes(2)
     assert target.started == []
+    failing = client.get("/api/pools/nw", headers=ADMIN).json()
+    assert failing["status"] == "failing"
+    assert "credential_proxy_disabled" in (failing["last_error"] or "")
     client.patch(
         "/api/pools/nw",
-        json={"expected_version": res.json()["version"], "desired_replicas": 0},
+        json={"expected_version": failing["version"], "desired_replicas": 0},
         headers=ADMIN,
     )
     deleted = client.delete(
         "/api/pools/nw", params={"confirm_name": "nw"}, headers=ADMIN
     )
     assert deleted.status_code == 204
+
+
+@pytest.mark.parametrize(
+    "extra_env",
+    [{"ARGUS_CREDENTIAL_PROXY_BIND": "127.0.0.1:10256"}],
+    indirect=True,
+)
+def test_worker_pool_launches_via_rest_and_mcp_when_proxy_is_enabled(
+    client: TestClient,
+    target: FakeTarget,
+    passes: Callable[[int], None],
+    tmp_path: Path,
+    extra_env: dict[str, str],
+) -> None:
+    ws = str(tmp_path / "ws")
+    Path(ws).mkdir()
+    target.shares_filesystem = True
+    target.images = {"argus-agent:1"}
+    opts = {
+        "agent_image": "argus-agent:1",
+        "workspaces_root": ws,
+        "checkpoint_dir": str(tmp_path / "ckpt"),
+        "repositories": {"proj": "https://github.com/org/repo"},
+    }
+    assert (
+        client.put("/api/pools/nw", json=body(worker=opts), headers=ADMIN).status_code
+        == 200
+    )
+    launch = client.post(
+        "/api/pools/nw/launch",
+        json={"expected_desired_replicas": 0},
+        headers=ADMIN,
+    )
+    assert launch.status_code == 200, launch.text
+    assert launch.json()["desired_replicas"] == 1
+    passes(3)
+    assert len(target.started) == 1
+    spec = target.specs[target.started[0]]
+    assert spec.env["ARGUS_WORKSPACES_ROOT"] == ws
+    assert spec.env["ARGUS_AGENT_IMAGE"] == "argus-agent:1"
+    assert spec.env["ARGUS_KEEP_ALIVE"] == "1"
+    assert spec.env["ARGUS_BOOTSTRAP_TOKEN"].startswith("argus_boot_")
+    assert spec.env["ARGUS_CHECKPOINT_DIR"] == str(tmp_path / "ckpt")
+    assert (
+        '"proj": "https://github.com/org/repo"' in spec.env["ARGUS_REPOSITORIES_JSON"]
+    )
+    assert not any(
+        "docker.sock" in m.host or "docker.sock" in m.container for m in spec.mounts
+    )
+
+    # MCP launch_worker uses the same service path.
+    admin = ADMIN["Authorization"].removeprefix("Bearer ")
+    mcp_launch = tool(
+        client,
+        admin,
+        "launch_worker",
+        pool="nw",
+        expected_desired_replicas=1,
+    )
+    assert "error" not in mcp_launch, mcp_launch
+    assert mcp_launch["desired_replicas"] == 2
+    passes(3)
+    assert len(target.started) == 2
 
 
 @pytest.mark.parametrize(
@@ -129,20 +197,33 @@ def test_worker_pool_capability_checks_report_each_prerequisite(
     res = client.get("/api/fleet/capabilities", params={"pool": "nw"}, headers=ADMIN)
     assert res.status_code == 200, res.text
     checks = {c["name"]: c for p in res.json()["pools"] for c in p["checks"]}
-    for name in ("credential_proxy", "worker_launch", "worker_agent_image"):
+    for name in ("credential_proxy", "worker_agent_image"):
         assert checks[name]["ok"] is not True
     assert "credential_proxy_disabled" in checks["credential_proxy"]["detail"]
-    assert "not available in this build" in checks["worker_launch"]["detail"]
+
+    # Remote Docker hosts are refused for native workers (same-host proxy only).
+    client.put(
+        "/api/pools/remote",
+        json=body(docker={"host": "ssh://far"}),
+        headers=ADMIN,
+    )
+    client.app.state.targets.override("docker", "ssh://far", FakeTarget())
+    remote_res = client.get(
+        "/api/fleet/capabilities", params={"pool": "remote"}, headers=ADMIN
+    )
+    remote = next(p for p in remote_res.json()["pools"] if p["name"] == "remote")
+    assert not remote["launchable"]
+    assert any("same" in c["name"] and c["ok"] is False for c in remote["checks"])
 
 
 def test_proxy_readiness_follows_the_bind_setting() -> None:
-    off, launch = worker_runtime_checks(False)
+    [off] = worker_runtime_checks(False)
     assert off.ok is False and "ARGUS_CREDENTIAL_PROXY_BIND" in off.detail
-    assert launch.ok is False
+    assert "credential_proxy_disabled" in off.detail
     assert worker_runtime_checks(True)[0].ok is True
 
 
-def test_native_worker_template_creates_a_pool_and_starts_nothing(
+def test_native_worker_template_creates_a_pool_and_launches_when_ready(
     client: TestClient,
     target: FakeTarget,
     tmp_path: Path,
@@ -171,6 +252,12 @@ def test_native_worker_template_creates_a_pool_and_starts_nothing(
         worker_agent_image="argus-agent:1",
         worker_workspaces_root=str(tmp_path),
     )
+    cat2 = client.get("/api/fleet/templates", headers=ADMIN).json()["templates"]
+    tpl2 = next(t for t in cat2 if t["id"] == "native-worker")
+    assert tpl2["ready"] is True
+    assert tpl2["readiness"][0]["agent_image"]["image"] == "argus-agent:1"
+    assert tpl2["readiness"][0]["host_image"]["image"] == "argus-worker:dev"
+
     res = client.post(
         "/api/fleet/workers",
         json={"template": "native-worker", "name": "nw"},
@@ -181,7 +268,20 @@ def test_native_worker_template_creates_a_pool_and_starts_nothing(
     assert pool["runtime"] == "worker" and pool["worker"]["agent_image"] == (
         "argus-agent:1"
     )
-    assert target.started == []
+    assert pool["desired_replicas"] == 1
+
+    # MCP create_worker uses the same service function.
+    admin = ADMIN["Authorization"].removeprefix("Bearer ")
+    mcp_res = tool(
+        client,
+        admin,
+        "create_worker",
+        template="native-worker",
+        name="nw-mcp",
+    )
+    assert "error" not in mcp_res, mcp_res
+    assert mcp_res["pool"]["runtime"] == "worker"
+    assert mcp_res["desired_replicas"] == 1
 
 
 def test_mcp_updates_a_worker_pool_through_the_same_service(

@@ -139,19 +139,19 @@ NANOCLAW_ORCHESTRATOR = TemplateDef(
 NATIVE_WORKER = TemplateDef(
     id="native-worker",
     name="Native worker",
-    description="Argus's own worker, with Credential Proxy access. Can be defined and"
-    " validated; it cannot be launched in this build.",
+    description="Argus's own native worker, with Credential Proxy access and no"
+    " OneCLI or PostgreSQL.",
     runtime=RuntimeKind.WORKER,
     warning=None,
     notes=(
-        "Launch is not available in this build: the pool can be created and edited,"
-        " and nothing starts.",
+        "One agent per instance, by design.",
         "Needs the Credential Proxy (ARGUS_CREDENTIAL_PROXY_BIND); serves workers on"
         " this host only.",
     ),
     setup=(
         "Set ARGUS_WORKER_WORKSPACES_ROOT, ARGUS_WORKER_AGENT_IMAGE and"
-        " ARGUS_CREDENTIAL_PROXY_BIND on the Argus process.",
+        " ARGUS_CREDENTIAL_PROXY_BIND on the Argus process (or run"
+        " `argus worker setup --native`).",
     ),
 )
 # Worker-create templates only; the orchestrator pool is created by enabling it.
@@ -163,6 +163,10 @@ NANOCLAW_IDS = (NANOCLAW_SANDBOX.id, NANOCLAW_SOCKET.id, NANOCLAW_ORCHESTRATOR.i
 LAUNCHER_WORKERS = (
     "Run `argus worker setup` on the machine running Argus: it provides the"
     " prerequisites listed here"
+)
+LAUNCHER_NATIVE_WORKERS = (
+    "Run `argus worker setup --native` on the machine running Argus: it provides"
+    " the prerequisites listed here"
 )
 LAUNCHER_PUBLIC_URL = (
     "Run `argus worker setup` (NanoClaw workers) or `argus up --docker` (other"
@@ -526,6 +530,16 @@ async def _judge_native_worker(
 ) -> None:
     info = f.info
     assert info is not None
+    r.add(
+        "same_host",
+        f.host is None,
+        "runs on the API host"
+        if f.host is None
+        else "native workers serve the API host only; remote Docker hosts are not"
+        " supported",
+        "Select the local node (This machine); remote Docker hosts are served by"
+        " NanoClaw",
+    )
     for env, value in (
         ("ARGUS_WORKER_WORKSPACES_ROOT", settings.worker_workspaces_root),
         ("ARGUS_WORKER_AGENT_IMAGE", settings.worker_agent_image),
@@ -539,9 +553,7 @@ async def _judge_native_worker(
     for check in capabilities.worker_runtime_checks(
         settings.credential_proxy_bind is not None
     ):
-        # The launch check is a standing fact of this build, not an operator fix.
-        if check.name == "credential_proxy":
-            r.merge(check)
+        r.merge(check)
     if settings.worker_workspaces_root:
         r.merge(
             capabilities.path_check(
@@ -655,6 +667,7 @@ async def _judge(
             host_image, agent_image = _nanoclaw_images(settings, r, sandboxed)
         elif tpl.id == NATIVE_WORKER.id:
             await _judge_native_worker(settings, f, targets, r)
+            host_image, agent_image = _worker_images(settings, r)
         else:
             images = await _judge_worker(settings, f, targets, r)
     if settings.launcher and r.missing:
@@ -662,6 +675,8 @@ async def _judge(
             r.missing.insert(0, LAUNCHER_WORKERS)
         elif tpl.id == NANOCLAW_SANDBOX.id:
             r.missing.insert(0, LAUNCHER_SANDBOX)
+        elif tpl.id == NATIVE_WORKER.id:
+            r.missing.insert(0, LAUNCHER_NATIVE_WORKERS)
     return Readiness(
         node=f.option.id,
         ready=not r.missing,
@@ -710,6 +725,37 @@ def _nanoclaw_images(
             else "not checked",
         ),
     )
+
+
+def _worker_images(
+    settings: Settings, r: _Report
+) -> tuple[RuntimeImage | None, RuntimeImage | None]:
+    """The configured host and agent images for the native worker template."""
+    by_name = {c.name: c for c in r.checks}
+    agent_check = by_name.get("worker_agent_image")
+    host = (
+        RuntimeImage(
+            image=settings.worker_host_image,
+            source="config",
+            setting="ARGUS_WORKER_HOST_IMAGE",
+            present=None,
+            detail="host worker image",
+        )
+        if settings.worker_host_image
+        else None
+    )
+    agent = (
+        RuntimeImage(
+            image=settings.worker_agent_image,
+            source="config",
+            setting="ARGUS_WORKER_AGENT_IMAGE",
+            present=None if agent_check is None else agent_check.ok,
+            detail=agent_check.detail if agent_check else "not checked",
+        )
+        if settings.worker_agent_image
+        else None
+    )
+    return host, agent
 
 
 async def catalog(

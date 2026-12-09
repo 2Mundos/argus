@@ -22,9 +22,10 @@ the first `argus up`, which asks before it gives Docker access or pulls the
 images (3.7). The steps it runs are also commands of their own:
 
 ```bash
-argus worker setup     # pull the worker images, start the gateway, reconfigure Argus
-argus worker status    # what is set up, versions, gateway health
-argus worker remove    # undo it (keeps gateway data unless --purge)
+argus worker setup            # pull the worker images, start the gateway, reconfigure Argus
+argus worker setup --native   # configure Credential Proxy (no OneCLI/Postgres), native pool, host argus-worker
+argus worker status           # what is set up, versions, gateway or native worker health
+argus worker remove           # undo it (keeps data unless --purge; --purge also cleans leftover argus-onecli*)
 ```
 
 After `setup`, the dashboard's "New worker" offers a ready
@@ -42,9 +43,13 @@ at the same version as Argus.
   host-level install; the manual route ([worker launch](worker-launch.spec.md),
   the runbook) stays for it.
 - No remote Docker hosts or Kubernetes: `worker setup` prepares this machine.
-- No native worker setup: the `worker` runtime exists in Argus as a defined,
-  non-launchable pool ([worker launch](worker-launch.spec.md)); `argus worker
-  setup --native` waits for [native worker](native-worker.spec.md) Phase 3e.
+- Native worker setup (`argus worker setup --native`): sets
+  `ARGUS_CREDENTIAL_PROXY_BIND` (`bridge_ip()` on Linux, `127.0.0.1` on
+  Docker Desktop), omits all `argus-onecli*`/PostgreSQL resources and
+  `onecli.env`, creates the `native` pool with `WorkerOptions`, and supervises
+  `argus-worker` resolved from `PATH` (default `argus worker setup` keeps
+  NanoClaw + OneCLI unchanged; packaging `argus-worker` onto the host remains
+  open per [native worker](native-worker.spec.md) §4).
 - No change to how the fleet starts, leases or isolates workers. The launcher
   produces the same settings `provision.sh` documents.
 
@@ -225,6 +230,9 @@ Delivered as separate PRs, in this order:
    `argus uninstall` ([launcher](launcher.spec.md) 3.9). The README
    Quickstart drops the `argus worker setup` line and documents
    `argus uninstall`.
+6. Native worker launcher mode (Phase 3e): `argus worker setup --native`,
+   `status`, and `remove` in `deploy/argus`, covered against fake `docker` and
+   `curl` in `scripts/test_launcher.py`.
 
 The runbook keeps the manual route and links here for the launcher one.
 

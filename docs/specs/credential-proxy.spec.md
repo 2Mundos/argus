@@ -430,11 +430,23 @@ isolation checks (§4.4, `credential_isolation.py`, in CI); it fixed three proxy
 bugs it found: Mode A `401` without a challenge (git never retried), CONNECT
 refusals counted as upstream rejections in the metrics, and `CONNECT` over
 HTTP/1.0 rejected. With the bind unset nothing is opened and `proxy-ca/` is
-never written. Still missing: mounting the CA and the CONNECT credential into
-containers, the launcher change, the OneCLI removal, and the live check of each
-engine (below).
+never written. Phase 3e wired `deploy/argus worker setup --native` to set
+`ARGUS_CREDENTIAL_PROXY_BIND` to `bridge_ip()` (or `127.0.0.1` on Docker
+Desktop) and skip `argus-onecli*` / PostgreSQL / `onecli.env`, while leaving
+the proxy disabled for non-native installs; `RuntimeKind.WORKER` preflight
+and reconciler paths fail closed with `credential_proxy_disabled` when unset.
+Still missing: Phase 4–6 OneCLI removal, `argus-worker` packaging, and the
+live check of each engine (below).
 
 ### Open items
+
+- **Containerized API bind vs advertise address (Phase 3e).** `ProxyServer`
+  binds to the host part of `ARGUS_CREDENTIAL_PROXY_BIND` and `delivered()`
+  returns that same address as `proxy.base_url`. When `apps/api` runs inside a
+  Docker bridge container started by `deploy/argus`, it cannot bind to the host
+  `bridge_ip()` directly unless `--network=host` is used or `apps/api` splits
+  bind host (`0.0.0.0:10256` mapped to host `bridge_ip:10256`) from advertised
+  URL.
 
 - **Live verification.** Every engine in §4 was verified offline only, against
   fake upstreams. The real answer, real OAuth refresh and the hosts a full model

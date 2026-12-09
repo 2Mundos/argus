@@ -56,7 +56,14 @@ def client(
     monkeypatch.setenv("ARGUS_RECONCILE_INTERVAL_S", "0.2")
     monkeypatch.delenv("DOCKER_HOST", raising=False)
     for name in list(os.environ):
-        if name.startswith(("ARGUS_NANOCLAW_", "ARGUS_WORKER_", "ARGUS_FLEET_")):
+        if name.startswith(
+            (
+                "ARGUS_NANOCLAW_",
+                "ARGUS_WORKER_",
+                "ARGUS_FLEET_",
+                "ARGUS_CREDENTIAL_PROXY_",
+            )
+        ):
             monkeypatch.delenv(name)
     for name, value in extra_env.items():
         monkeypatch.setenv(name, value)

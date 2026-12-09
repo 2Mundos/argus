@@ -133,6 +133,34 @@ describe("guided form", () => {
     expect(onCreate.mock.calls[0]?.[0].image).toBe("b:1");
   });
 
+  it("preselects native-worker when ready and creates without a warning checkbox", async () => {
+    const onCreate = vi.fn(async (_: CreateWorkerRequest) => {});
+    render(
+      <GuidedWorkerForm catalog={catalog({ worker: false, native: true })} onCreate={onCreate} />,
+    );
+    expect((screen.getByLabelText(/Native worker/) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("native-worker");
+    await userEvent.click(screen.getByRole("button", { name: "Create 1 worker" }));
+    expect(onCreate).toHaveBeenCalledWith({
+      template: "native-worker",
+      node: "local",
+      name: "native-worker",
+      quantity: 1,
+    });
+  });
+
+  it("shows credential_proxy_disabled when native-worker is not ready", async () => {
+    const onCreate = vi.fn(async () => {});
+    render(
+      <GuidedWorkerForm catalog={catalog({ worker: true, native: false })} onCreate={onCreate} />,
+    );
+    await userEvent.click(screen.getByLabelText(/Native worker/));
+    expect(screen.getByRole("status").textContent).toMatch(/credential_proxy_disabled/);
+    expect((screen.getByRole("button", { name: /Create/ }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+  });
+
   it("a double click submits once and an error is shown, not hidden", async () => {
     let reject: (e: Error) => void = () => {};
     const onCreate = vi.fn(

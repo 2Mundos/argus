@@ -43,7 +43,8 @@ In scope:
    account does not complete this step. A link opens the Accounts tab for the
    others (Cursor, custom). Cursor and Copilot cannot carry a worker alone.
 2. **Create a first worker.** The guided template form from the Agents view,
-   unchanged (`GET /api/fleet/templates`, `POST /api/fleet/workers`).
+   unchanged (`GET /api/fleet/templates`, `POST /api/fleet/workers`), offering
+   ready worker templates including `native-worker` alongside NanoClaw.
 3. **Start the internal orchestrator** (optional, skippable). Shows what it does
    and costs, an editable `orchestrator.daily_budget_usd`, and an Enable button
    that writes `orchestrator.enabled = true`. What it shows depends on

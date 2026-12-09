@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import pytest
@@ -295,6 +295,11 @@ import json, os, sys
 with open(os.environ["FAKE_STATE"]) as f:
     s = json.load(f)
 url = sys.argv[-1]
+def save():
+    with open(os.environ["FAKE_STATE"], "w") as f:
+        json.dump(s, f)
+def body_arg():
+    return sys.argv[sys.argv.index("-d") + 1] if "-d" in sys.argv else ""
 if url.endswith("/releases/latest"):
     print("HTTP/2 302\r\nlocation: https://github.com/2Mundos/argus/releases/tag/%s\r\n" % s["latest"])
     sys.exit(0)
@@ -315,6 +320,19 @@ if url.endswith("/api/agents"):
     # The gateway's agents endpoint: open to a bearer token once a user exists.
     has_token = any(a.startswith("Authorization: Bearer ") for a in sys.argv)
     print("200" if s["gateway"] == "open" or (s["gateway"] == "seeded" and has_token) else "401", end="")
+    sys.exit(0)
+if "/api/pools/" in url:
+    name = url.rsplit("/api/pools/", 1)[1]
+    s.setdefault("pools", {})[name] = json.loads(body_arg() or "{}")
+    s.setdefault("api_calls", []).append(["PUT", f"/api/pools/{name}"])
+    save()
+    print("200", end="")
+    sys.exit(0)
+if url.endswith("/api/agents/bootstrap-tokens"):
+    payload = json.loads(body_arg() or "{}")
+    s.setdefault("api_calls", []).append(["POST", "/api/agents/bootstrap-tokens", payload])
+    save()
+    sys.stdout.write(json.dumps({"token": "argus_boot_fake", "role": payload.get("role", "worker")}))
     sys.exit(0)
 if url.endswith("/readyz"):
     running = s["containers"].get("argus", {}).get("running", False)
@@ -1474,3 +1492,163 @@ def test_first_install_refuses_a_latest_release_without_worker_images(
     r = env.run("up", "--workers", ok=False)
     assert f"no worker image {missing}:v0.8.0" in r.stderr
     assert not any(c[0] == "stop" for c in env.state["calls"])
+
+
+# -- native workers (docs/specs/native-worker.spec.md 3.3, 3.6) ---------------
+
+
+NATIVE_HOST = f"{IMAGE}-worker"
+NATIVE_AGENT = f"{IMAGE}-worker-agent"
+
+
+def _install_fake_argus_worker(env: Env) -> Path:
+    captured = env.tmp / "fake-argus-worker-env.json"
+    worker = env.bin / "argus-worker"
+    worker.write_text(
+        f"""#!{sys.executable}
+import json, os, signal, sys, time
+part = {str(captured)!r} + ".tmp"
+with open(part, "w") as f:
+    json.dump({{k: v for k, v in os.environ.items() if k.startswith("ARGUS_")}}, f)
+os.replace(part, {str(captured)!r})
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+while True:
+    time.sleep(0.1)
+"""
+    )
+    worker.chmod(0o755)
+    return captured
+
+
+def _stop_fake_worker(env: Env) -> None:
+    pid_file = env.home / "worker.pid"
+    if not pid_file.exists():
+        return
+    try:
+        pid = int(pid_file.read_text().strip())
+    except ValueError:
+        return
+    with suppress(ProcessLookupError):
+        os.kill(pid, 9)
+
+
+def test_non_native_install_never_opens_credential_proxy(env: Env) -> None:
+    env.install("v0.8.0")
+    e = arg_env(env.run_args())
+    assert "ARGUS_CREDENTIAL_PROXY_BIND" not in e
+    assert not any(":10256" in a for a in env.run_args())
+
+
+def test_native_worker_setup_requires_argus_worker_on_path(env: Env) -> None:
+    env.install("v0.8.0")
+    r = env.run("worker", "setup", "--native", "-y", ok=False)
+    assert "argus-worker was not found on PATH" in r.stderr
+    assert env.config()["ARGUS_WORKERS"] == "0"
+    assert env.config().get("ARGUS_WORKER_MODE", "") == ""
+
+
+@pytest.mark.parametrize(
+    ("engine", "expected_bind"),
+    [("Ubuntu 24.04", "172.17.0.1:10256"), ("Docker Desktop", "127.0.0.1:10256")],
+)
+def test_native_worker_setup_configures_proxy_pool_and_process(
+    env: Env, engine: str, expected_bind: str
+) -> None:
+    env.state["engine"] = engine
+    env.install("v0.8.0")
+    captured = _install_fake_argus_worker(env)
+    try:
+        r = env.run("worker", "setup", "--native", "-y")
+        assert "Native worker is set up" in r.stdout
+        cfg = env.config()
+        assert cfg["ARGUS_WORKERS"] == "1"
+        assert cfg["ARGUS_WORKER_MODE"] == "native"
+        assert cfg["ARGUS_DOCKER"] == "1"
+
+        # No OneCLI containers, networks, volumes, or secrets in native mode.
+        assert "argus-onecli" not in env.state["containers"]
+        assert "argus-onecli-db" not in env.state["containers"]
+        assert "argus-onecli-data" not in env.state["volumes"]
+        assert "argus-onecli-pg" not in env.state["volumes"]
+        assert env.state["networks"] == []
+        assert not (env.home / "onecli.env").exists()
+
+        args = env.run_args()
+        e = arg_env(args)
+        ws_dir = env.data_home / "argus" / "workspaces"
+        assert e["ARGUS_CREDENTIAL_PROXY_BIND"] == expected_bind
+        assert e["ARGUS_WORKER_AGENT_IMAGE"] == f"{NATIVE_AGENT}:v0.8.0"
+        assert e["ARGUS_WORKER_WORKSPACES_ROOT"] == str(ws_dir)
+        assert "ARGUS_NANOCLAW_ONECLI_URL" not in e
+        assert "127.0.0.1:10256:10256" in args
+        if engine == "Ubuntu 24.04":
+            assert f"{expected_bind}:10256" in args
+        else:
+            assert "172.17.0.1:10256:10256" not in args
+
+        pool = env.state["pools"]["native"]
+        assert pool["runtime"] == "worker"
+        assert pool["template"] == "native-worker"
+        assert pool["image"] == f"{NATIVE_HOST}:v0.8.0"
+        assert pool["worker"]["agent_image"] == f"{NATIVE_AGENT}:v0.8.0"
+        assert pool["worker"]["workspaces_root"] == str(ws_dir)
+        assert pool["worker"]["keep_alive"] is True
+
+        pid = int((env.home / "worker.pid").read_text().strip())
+        assert oct((env.home / "worker.env").stat().st_mode & 0o777) == "0o600"
+        deadline = __import__("time").monotonic() + 3.0
+        while not captured.is_file() and __import__("time").monotonic() < deadline:
+            __import__("time").sleep(0.02)
+        assert captured.is_file(), (env.home / "worker.log").read_text()
+        worker_env = json.loads(captured.read_text())
+        assert worker_env["ARGUS_BOOTSTRAP_TOKEN"] == "argus_boot_fake"
+        assert worker_env["ARGUS_AGENT_IMAGE"] == f"{NATIVE_AGENT}:v0.8.0"
+        assert worker_env["ARGUS_WORKSPACES_ROOT"] == str(ws_dir)
+
+        status = env.run("worker", "status")
+        assert "Worker mode:   native" in status.stdout
+        assert f"Proxy bind:    {expected_bind}" in status.stdout
+        assert f"Worker:        running (pid {pid})" in status.stdout
+
+        _stop_fake_worker(env)
+        stopped_status = env.run("worker", "status")
+        assert "Worker:        stopped" in stopped_status.stdout
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_native_worker_remove_and_purge_cleans_onecli_leftovers(env: Env) -> None:
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    # Seed leftover OneCLI artifacts from an older install.
+    env.state["containers"]["argus-onecli"] = {
+        "image": "onecli:old",
+        "running": True,
+        "mounts": [],
+        "env": [],
+    }
+    env.state["volumes"]["argus-onecli-data"] = {"db": "", "files": []}
+    env.state["volumes"]["argus-onecli-pg"] = {"db": "", "files": []}
+    env.state["networks"].append("argus-onecli-control")
+    try:
+        env.run("worker", "setup", "--native", "-y")
+        pid = int((env.home / "worker.pid").read_text().strip())
+
+        rm_res = env.run("worker", "remove", "--purge")
+        assert "Removed the native worker" in rm_res.stdout
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        assert not (env.home / "worker.pid").exists()
+        assert not (env.home / "worker.env").exists()
+        assert not (env.data_home / "argus" / "workspaces").exists()
+        assert "argus-onecli" not in env.state["containers"]
+        assert "argus-onecli-data" not in env.state["volumes"]
+        assert "argus-onecli-pg" not in env.state["volumes"]
+        assert env.state["networks"] == []
+        cfg = env.config()
+        assert cfg["ARGUS_WORKERS"] == "0"
+        assert cfg.get("ARGUS_WORKER_MODE", "") == ""
+        assert "ARGUS_CREDENTIAL_PROXY_BIND" not in arg_env(env.run_args())
+    finally:
+        _stop_fake_worker(env)

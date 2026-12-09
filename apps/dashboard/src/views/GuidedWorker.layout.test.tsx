@@ -58,7 +58,7 @@ describe("radio semantics, labels and keyboard", () => {
     form({ worker: true, socket: true, nanoclaw: true });
     const group = screen.getByRole("group", { name: /What kind of worker/ });
     const radios = within(group).getAllByRole("radio") as HTMLInputElement[];
-    expect(radios).toHaveLength(3);
+    expect(radios).toHaveLength(4);
     expect(new Set(radios.map((r) => r.name))).toEqual(new Set(["template"]));
   });
 

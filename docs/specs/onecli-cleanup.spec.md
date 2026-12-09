@@ -21,7 +21,10 @@ every orchestrator request (fixed by the orchestrator's own lease,
 [internal orchestrator](internal-orchestrator.spec.md) 3.1).
 
 This spec adds an opt-in, dry-run-first loop in the API that deletes the OneCLI
-agent and the secrets of instances stored as `terminated`.
+agent and the secrets of instances stored as `terminated`. Note that native
+worker mode ([native worker](native-worker.spec.md), [credential proxy](credential-proxy.spec.md))
+uses the in-process Credential Proxy instead of OneCLI and needs no OneCLI
+cleanup loop; this spec remains active for NanoClaw installs until Phase 6.
 
 # 2. Non-Goals
 

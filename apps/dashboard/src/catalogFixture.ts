@@ -15,7 +15,13 @@ const defaults = (name: string, capabilities: string[] = []) => ({
 });
 
 export function catalog(
-  over: { worker?: boolean; nanoclaw?: boolean; socket?: boolean; images?: string[] } = {},
+  over: {
+    worker?: boolean;
+    native?: boolean;
+    nanoclaw?: boolean;
+    socket?: boolean;
+    images?: string[];
+  } = {},
 ): TemplateCatalog {
   const images = (over.images ?? ["echo:1"]).map((image) => ({
     image,
@@ -23,6 +29,7 @@ export function catalog(
     source: "label",
   }));
   const worker = over.worker ?? true;
+  const native = over.native ?? false;
   const nc = over.nanoclaw ?? false;
   const sock = over.socket ?? false;
   return {
@@ -112,8 +119,67 @@ export function catalog(
           },
         ],
       },
+      {
+        id: "native-worker",
+        name: "Native worker",
+        description: "Argus's own native worker, with Credential Proxy access",
+        runtime: "worker",
+        notes: ["One agent per instance, by design.", "Needs the Credential Proxy."],
+        warning: null,
+        setup: [
+          "Set ARGUS_WORKER_WORKSPACES_ROOT, ARGUS_WORKER_AGENT_IMAGE and ARGUS_CREDENTIAL_PROXY_BIND.",
+        ],
+        defaults: defaults("native-worker", NANOCLAW_CAPABILITIES),
+        ready: native,
+        readiness: [
+          {
+            node: "local",
+            ready: native,
+            checks: [
+              check(
+                "credential_proxy",
+                native,
+                native
+                  ? "the Credential Proxy listens (ARGUS_CREDENTIAL_PROXY_BIND is set)"
+                  : "credential_proxy_disabled: set ARGUS_CREDENTIAL_PROXY_BIND to run native workers",
+              ),
+            ],
+            missing: native
+              ? []
+              : [
+                  "credential_proxy_disabled: set ARGUS_CREDENTIAL_PROXY_BIND to run native workers",
+                ],
+            images: [],
+          },
+        ],
+      },
     ],
   } as TemplateCatalog;
+}
+
+/** The catalog with the native worker template reporting its configured host and agent images. */
+export function nativeWorkerCatalog(): TemplateCatalog {
+  const cat = catalog({ native: true });
+  for (const t of cat.templates) {
+    if (t.runtime !== "worker") continue;
+    for (const r of t.readiness) {
+      r.host_image = {
+        image: "argus-worker:dev",
+        source: "config",
+        setting: "ARGUS_WORKER_HOST_IMAGE",
+        present: null,
+        detail: "host worker image",
+      };
+      r.agent_image = {
+        image: "argus-worker-agent:dev",
+        source: "config",
+        setting: "ARGUS_WORKER_AGENT_IMAGE",
+        present: true,
+        detail: "present",
+      };
+    }
+  }
+  return cat;
 }
 
 /** The catalog with both NanoClaw templates reporting their configured host and agent images. */
