@@ -2,12 +2,12 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
-  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -4012,7 +4012,7 @@ describe("task-scoped repository auth", () => {
       const prepared = await prepareTaskWorkspace({
         groupDir: oldGroup,
         taskId: REPO_ID,
-        repositoryUrl: REPO,
+        repositoryUrl: `${REPO}.git`,
       });
       if (!prepared.ok) throw new Error(prepared.error);
       writeFileSync(path.join(prepared.path, "draft.md"), "unpublished work");
@@ -4021,7 +4021,7 @@ describe("task-scoped repository auth", () => {
         storeRoot: staged,
         taskId: REPO_ID,
         attempt: 1,
-        repositoryUrl: REPO,
+        repositoryUrl: `${REPO}.git`,
         nodeId: defaultNodeId(),
       });
       expect(saved.ok).toBe(true);
@@ -4054,6 +4054,11 @@ describe("task-scoped repository auth", () => {
       await h.adapter.setup(h.setup);
       return { w, h, reads: () => reads };
     };
+    // The store's task directory must stay private: move it, never copy it.
+    const land = (staged: string, store: string) => {
+      if (!existsSync(path.join(store, REPO_ID)))
+        renameSync(path.join(staged, REPO_ID), path.join(store, REPO_ID));
+    };
     const block = (w: ReturnType<typeof world>) =>
       w.calls.find((c) => c.path === `/tasks/${REPO_ID}/block`);
 
@@ -4061,7 +4066,7 @@ describe("task-scoped repository auth", () => {
       const staged = await stage();
       const { w, h } = await run((read, { store }) => {
         if (read < landing) return "running";
-        cpSync(staged, store, { recursive: true, force: true });
+        land(staged, store);
         return "saved";
       });
       await until(() => h.inbound.length > 0);
@@ -4093,7 +4098,7 @@ describe("task-scoped repository auth", () => {
         const ws = path.join(h.groupDir, "task-workspaces", REPO_ID);
         mkdirSync(ws, { recursive: true });
         writeFileSync(path.join(ws, "other.txt"), "mine");
-        cpSync(staged, store, { recursive: true, force: true });
+        land(staged, store);
         return "saved";
       });
       await until(() => block(w) !== undefined);
