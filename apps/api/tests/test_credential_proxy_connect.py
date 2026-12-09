@@ -113,7 +113,8 @@ def test_ca_is_reissued_when_the_host_set_changes(
     assert not ca.covers("git.example.org")
     with caplog.at_level("WARNING"):
         assert ProxyCA(tmp_path / "proxy-ca").ensure({"git.example.org"}) is True
-    assert "reissued" in caplog.text and "git.example.org" in caplog.text
+    reissue = [r for r in caplog.records if "reissued" in r.getMessage()]
+    assert [r.args[0] for r in reissue] == [["git.example.org"]]
     fresh = ProxyCA(tmp_path / "proxy-ca")
     fresh.ensure({"git.example.org"})
     assert fresh.cert_pem != first and fresh.covers("git.example.org")
