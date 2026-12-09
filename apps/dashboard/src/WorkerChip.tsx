@@ -172,9 +172,7 @@ export function WorkerChip({
                 .join(" · ")}
             >
               {provider && <ProviderMark provider={provider} />}
-              <span className="model-chip-id">
-                {[provider, model ? shortModelName(model) : null].filter(Boolean).join(" · ")}
-              </span>
+              <span className="model-chip-id">{model ? shortModelName(model) : "?"}</span>
               {configured ? <ConfiguredIcon /> : null}
             </span>
           )}
