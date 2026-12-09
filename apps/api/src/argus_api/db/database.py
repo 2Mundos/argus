@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import itertools
+import logging
 import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
@@ -12,6 +13,11 @@ import aiosqlite
 
 from argus_api.db.migrate import Migration, load_migrations, migrate
 from argus_api.events import Event, EventBus
+
+log = logging.getLogger(__name__)
+
+# A writer wait or hold at or above this is logged as a WARNING (no env setting).
+_SLOW_WRITE_MS = 250
 
 _BUSY_TIMEOUT_MS = 5000
 
@@ -43,6 +49,8 @@ class Tx:
     now: datetime
     events: list[Event] = field(default_factory=list)
     transient: list[Event] = field(default_factory=list)  # published, never stored
+    # Run after COMMIT, dropped on rollback: for log lines that claim a change landed.
+    after_commit: list[Callable[[], None]] = field(default_factory=list)
 
     @asynccontextmanager
     async def savepoint(self) -> AsyncGenerator[None]:
@@ -55,6 +63,7 @@ class Tx:
         name = f"sp_{next(_savepoints)}"
         mark = len(self.events)
         transient_mark = len(self.transient)
+        commit_mark = len(self.after_commit)
         await self.conn.execute(f"SAVEPOINT {name}")
         try:
             yield
@@ -63,6 +72,7 @@ class Tx:
             await self.conn.execute(f"RELEASE {name}")
             del self.events[mark:]
             del self.transient[transient_mark:]
+            del self.after_commit[commit_mark:]
             raise
         await self.conn.execute(f"RELEASE {name}")
 
@@ -137,33 +147,50 @@ class Database:
 
         Events recorded in the transaction are published only after commit.
         """
-        async with self._write_lock:
-            self._write_since = time.monotonic()
-            self._write_owner = asyncio.current_task()
-            try:
-                await self._writer.execute("BEGIN IMMEDIATE")
-                tx = Tx(self._writer, self._clock())
+        requested = time.monotonic()
+        slow: tuple[int, int] | None = None
+        try:
+            async with self._write_lock:
+                self._write_since = time.monotonic()
+                wait_ms = round((self._write_since - requested) * 1000)
+                self._write_owner = asyncio.current_task()
                 try:
-                    yield tx
-                except BaseException:
-                    await self._writer.execute("ROLLBACK")
-                    raise
-                try:
-                    await self._writer.execute("COMMIT")
-                except BaseException:
-                    # A cancelled COMMIT may still complete in aiosqlite's thread: roll
-                    # back only what is still open, and never let a failed ROLLBACK
-                    # replace the original error (a swallowed CancelledError leaves a
-                    # background loop running forever).
-                    if self._writer.in_transaction:
-                        with contextlib.suppress(Exception):
-                            await self._writer.execute("ROLLBACK")
-                    raise
-            finally:
-                self._write_since = None
-                self._write_owner = None
+                    await self._writer.execute("BEGIN IMMEDIATE")
+                    tx = Tx(self._writer, self._clock())
+                    try:
+                        yield tx
+                    except BaseException:
+                        await self._writer.execute("ROLLBACK")
+                        raise
+                    try:
+                        await self._writer.execute("COMMIT")
+                    except BaseException:
+                        # A cancelled COMMIT may still complete in aiosqlite's thread:
+                        # roll back only what is still open, and never let a failed
+                        # ROLLBACK replace the original error (a swallowed
+                        # CancelledError leaves a background loop running forever).
+                        if self._writer.in_transaction:
+                            with contextlib.suppress(Exception):
+                                await self._writer.execute("ROLLBACK")
+                        raise
+                finally:
+                    hold_ms = round((time.monotonic() - self._write_since) * 1000)
+                    self._write_since = None
+                    self._write_owner = None
+                    if wait_ms >= _SLOW_WRITE_MS or hold_ms >= _SLOW_WRITE_MS:
+                        slow = (wait_ms, hold_ms)
+        finally:
+            if slow is not None:
+                # After the lock is released, so a blocked stderr cannot extend the
+                # hold. Timings only: never the SQL or its parameters.
+                log.warning(
+                    "slow sqlite write",
+                    extra={"fields": {"wait_ms": slow[0], "hold_ms": slow[1]}},
+                )
         for event in (*tx.events, *tx.transient):
             self.bus.publish(event)
+        for hook in tx.after_commit:
+            hook()
 
     def writing(self) -> bool:
         """True inside this task's own write transaction; another task's open write

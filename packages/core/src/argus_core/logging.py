@@ -334,12 +334,14 @@ class LogSpan:
 
     def _finish(self, exc_type: type[BaseException] | None) -> None:
         duration_ms = round((time.monotonic() - self._started) * 1000)
-        if exc_type is not None:
+        if self._outcome is not None:
+            outcome = self._outcome  # an explicit outcome wins over the exception
+        elif exc_type is not None:
             outcome = (
                 "cancelled" if issubclass(exc_type, asyncio.CancelledError) else "error"
             )
         else:
-            outcome = self._outcome or "ok"
+            outcome = "ok"
         level = (
             logging.WARNING if outcome in ("refused", "lost", "error") else logging.INFO
         )

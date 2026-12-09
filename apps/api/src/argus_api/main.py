@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator, Coroutine
 from contextlib import asynccontextmanager
 from typing import Any
 
-from argus_core.logging import configure_logging
+from argus_core.logging import configure_logging, log_context
 from argus_core.tasks import InvalidTransitionError
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.encoders import jsonable_encoder
@@ -284,7 +284,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         def start_loop(
             coro: Coroutine[Any, Any, None], stats: LoopStats
         ) -> asyncio.Task[None]:
-            return supervise_task(asyncio.create_task(coro), stats)
+            # create_task copies the current context, so bind `loop` around it.
+            with log_context(loop=stats.name):
+                return supervise_task(asyncio.create_task(coro), stats)
 
         if settings.credential_proxy_bind:
             await app.state.credential_proxy.prepare()
@@ -511,13 +513,17 @@ app.add_middleware(RequestLoggingMiddleware)
 
 
 @app.exception_handler(DomainError)
-async def domain_error(_: Request, exc: DomainError) -> JSONResponse:
+async def domain_error(request: Request, exc: DomainError) -> JSONResponse:
+    _log_error(request, exc.status, exc.code)
     return _error(exc.status, exc.code, exc.message, exc.details)
 
 
 @app.exception_handler(RequestValidationError)
-async def request_invalid(_: Request, exc: RequestValidationError) -> JSONResponse:
+async def request_invalid(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
     """FastAPI's 422, without the offending input: a body can hold a secret."""
+    _log_error(request, 422, "request_invalid")
     errors = [
         {k: v for k, v in e.items() if k not in ("input", "ctx", "url")}
         for e in exc.errors()
@@ -526,8 +532,27 @@ async def request_invalid(_: Request, exc: RequestValidationError) -> JSONRespon
 
 
 @app.exception_handler(InvalidTransitionError)
-async def invalid_transition(_: Request, exc: InvalidTransitionError) -> JSONResponse:
+async def invalid_transition(
+    request: Request, exc: InvalidTransitionError
+) -> JSONResponse:
+    _log_error(request, 409, "invalid_transition")
     return _error(409, "invalid_transition", str(exc))
+
+
+def _log_error(request: Request, status: int, code: str) -> None:
+    """One record per handled error; never the body, query or validation input."""
+    log.log(
+        logging.WARNING if status in (401, 403, 429) or status >= 500 else logging.INFO,
+        "request rejected",
+        extra={
+            "fields": {
+                "status": status,
+                "code": code,
+                "method": request.method,
+                "path": request.url.path,
+            }
+        },
+    )
 
 
 def _error(

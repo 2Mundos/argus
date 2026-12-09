@@ -1,5 +1,5 @@
 ---
-status: partial
+status: implemented
 created: 2026-12-09
 updated: 2026-12-09
 ---
@@ -186,7 +186,8 @@ Additional per-record structured fields (such as `phase`, `status`, `code`,
   `register` (with `functools.wraps` so the MCP SDK sees the original parameter
   annotations and schema) binds `log_context(tool=fn.__name__, task_id=...)`
   (when a string `task_id` argument is present) and logs one completion line
-  (`tool`, `outcome` = `ok` | `error`, `duration_ms`). `_call()` forwards the
+  (`tool`, `outcome` = `ok` | `error` | `cancelled`, `duration_ms`; `task_id`
+  is found whether passed by keyword or position). `_call()` forwards the
   bound `req_id` as `X-Request-ID` on its `httpx.ASGITransport` request, and
   the middleware's reuse rule above keeps one `req_id` and suppresses duplicate
   `INFO` access lines for the inner `/api/...` hop. Tool arguments and return
@@ -211,13 +212,14 @@ Additional per-record structured fields (such as `phase`, `status`, `code`,
 - **Claim and routing diagnostics (`apps/api/src/argus_api/tasks/claim.py`):**
   - A `disk_low` refusal raises `ConflictError(code="disk_low")` (HTTP `409`)
     and is already recorded by the error handler above, not as a `204`.
-  - A successful claim logs `INFO` with `task_id`, `attempt`, `agent_id`, and
-    selected provider/route when applicable.
+  - A successful claim logs `INFO` with `task_id`, `attempt`, and `agent_id`,
+    emitted after the transaction commits (`Tx.after_commit`), so a rollback
+    never leaves a false line.
   - When `claim()` returns `None` (`204`), it adds **zero extra database
     queries** inside the write transaction. It reports only the facts already
     known on that path:
     1. `reason=stale_host` when `_on_stale_host()` returned true (`DEBUG`, plus
-       a rate-limited `INFO` at most once per 60 s per `agent_id`).
+       a rate-limited `INFO` at most once per 60 s per `agent_id` and reason).
     2. `reason=no_match` when the candidate query returned no rows (`DEBUG`
        only; capability mismatches against live workers are already persisted
        and logged when `_note_incompatible()` writes a `task.incompatible`
@@ -226,7 +228,7 @@ Additional per-record structured fields (such as `phase`, `status`, `code`,
        rows but every candidate was skipped in-loop, carrying the already-known
        in-loop counts (`quota_wait`, `budget_exhausted`, `runtime_gate`,
        `execution_chain`, `no_account`): logged at `DEBUG`, plus a rate-limited
-       `INFO` summary at most once per 60 s per `agent_id`.
+       `INFO` summary at most once per 60 s per `agent_id` and reason.
 - **Credential proxy (`apps/api/src/argus_api/proxy/server.py`):**
   `ProxyStats.observe()` already logs every `Observation`. Update that log call
   in `ProxyStats.observe()` to pass structured fields (`lease_id`, `provider`,
@@ -251,7 +253,8 @@ Additional per-record structured fields (such as `phase`, `status`, `code`,
   - When `wait_ms >= 250` or `hold_ms >= 250` (a fixed `_SLOW_WRITE_MS = 250`
     constant, no extra env setting), log a `WARNING` carrying `wait_ms`,
     `hold_ms`, and the active `log_context` (`req_id`, `loop`, `task_id`). SQL
-    statements and bound parameter values are never logged.
+    statements and bound parameter values are never logged. The warning is
+    emitted after the writer lock is released, so logging cannot extend the hold.
 
 ## 3.5 Worker attempt lifecycle spans
 
@@ -265,15 +268,21 @@ completion record at `INFO` (or `WARNING` on `refused`/`lost`/`error`) with
 `phase`, `outcome` (`ok` | `refused` | `lost` | `error` | `cancelled`), and
 `duration_ms`.
 
+The heartbeat loop binds the current attempt's `task_id` and `attempt` on each
+beat, so its failures correlate too. A `report` span covers one report including
+its transient retries (it warns only when the report finally fails) and the
+fail delivery paths.
+
 The native worker instruments one span per attempt phase:
 
-1. `claim` — task claimed and attempt context established.
+1. `claim` — not a span (the claim is a long poll): one `INFO` `task claimed`
+   record when the attempt context is established.
 2. `leases` — engine/executor leases acquired and proxy settings resolved.
 3. `preflight` — workspace checkout/restore, inputs, integrations, and
    repository/executor preflight checks.
 4. `container_start` — session container created and started.
 5. `session_turn` — each engine turn (initial or resumed after steer/pause),
-   carrying `provider` and resolved engine/model when known.
+   carrying the lease's `provider`.
 6. `report` — attempt result (`complete`, `fail`, `block`, `pause`) delivered
    to the API.
 7. `checkpoint` and `teardown` — unpublished work preserved and container
@@ -337,27 +346,6 @@ shippers, so secrets must never appear in them:
    decide whether a read-only CLI/API "attempt timeline" stitcher or opt-in
    OTLP export is still needed.
 
-## Open items
-
-Phase 1 (foundation) is implemented. Phase 2 items remaining:
-
-- **3.3 MCP tool wrapper & `_call()` header forwarding:** wrap registered MCP
-  tool functions in `apps/api/src/argus_api/mcp_tools/_core.py` to bind
-  `tool`/`task_id` and log completion, and forward bound `req_id` as
-  `X-Request-ID` in `_call()`.
-- **3.4 API error handlers:** structured logs in `domain_error`,
-  `invalid_transition`, and `request_invalid` in `apps/api/src/argus_api/main.py`.
-- **3.4 Claim diagnostics:** claim success and zero-extra-query `stale_host` /
-  `no_match` / `candidates_skipped` diagnostics in
-  `apps/api/src/argus_api/tasks/claim.py`.
-- **3.4 Supervised loop context binding:** bind `loop=<name>` inside
-  `start_loop` in `apps/api/src/argus_api/main.py` before `asyncio.create_task()`.
-- **3.4 SQLite slow-write warnings:** measure `wait_ms` and `hold_ms` (reusing
-  `_write_since`) in `apps/api/src/argus_api/db/database.py` and warn at 250 ms.
-- **3.5 Worker attempt lifecycle spans:** bind `agent_id`, `instance_id`,
-  `task_id`, `attempt`, wrap attempt phases with `log_span`, and propagate
-  context into all worker relays.
-
 # 5. Constraints
 
 - **Single-node, zero new runtime dependencies:** Python stdlib only (`logging`,
@@ -420,9 +408,7 @@ Phase 1 (foundation) is implemented. Phase 2 items remaining:
     and ensure all relays (`attach`, `changes`, `command_blocked`, `fenced`,
     `milestones`, `pr_urls`, `provisional_usage`, `stderr_tail`,
     `task_signals`, `usage`) execute within that context.
-- **Docs updated when implemented:** Move this spec from `draft` to `partial`
-  (after Phase 1) and `implemented` (after Phase 2), and cross-link it from
-  [operations](operations.spec.md).
+- **Docs:** this spec is cross-linked from [operations](operations.spec.md).
 
 ## Verification boundary
 
@@ -447,8 +433,18 @@ Phase 1 (foundation) is implemented. Phase 2 items remaining:
   - `apps/worker`: `WorkerSettings.from_env()` log validation, `ArgusClient`
     per-attempt `X-Request-ID` minting, `ArgusError.request_id`, token
     redaction registration/unregistration, and `cli.main()` `-v` override.
+- Verified (Phase 2, unit and fixture level):
+  - `apps/api`: MCP `tool()` wrapper (`tool`/`task_id` binding, `ok`/`error`
+    outcome, no argument logging, SDK signature preserved) and one `req_id`
+    shared between an `/mcp` call and its in-process REST hop; error handler
+    levels and fields without request input; `Database.write()` slow-write
+    warning carrying only `wait_ms`/`hold_ms`; claim success and the
+    `no_match` / `candidates_skipped` reasons with the 60 s per-agent `INFO`
+    rate limit.
+  - `apps/worker`: attempt spans (`leases`, `container_start`, `session_turn`,
+    `report`, `teardown`) in order, each carrying `agent_id`, `instance_id`,
+    `task_id` and `attempt`.
 - Not verified:
-  - Phase 2 instrumentation (listed under **Open items** above).
   - Real-container smoke of `deploy/Dockerfile.api` verifying `argus_api` `INFO`
     records (including `ProxyStats.observe()`) appear in `docker logs` with UTC
     timestamps and without duplicate uvicorn access lines.

@@ -120,3 +120,54 @@ def test_worker_cli_verbose_overrides_level_and_invalid_env_exits_2(
 
     assert cli.main(["-v"]) == 0
     assert configured == [("DEBUG", "json")]
+
+
+async def test_attempt_spans_carry_identity_and_attempt_context() -> None:
+    from argus_core.logging import get_log_context
+    from argus_core.tasks import TaskResult
+    from argus_worker.sessions.base import Directive, ScriptedSession
+    from worker_support import FakeArgus, make_worker, task_json
+
+    seen: list[tuple[str, dict[str, str | int]]] = []
+
+    class Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            fields = getattr(record, "fields", {})
+            seen.append((fields.get("phase", record.getMessage()), get_log_context()))
+
+    fake = FakeArgus()
+    fake.on("POST /tasks/claim", task_json())
+    worker, _, _ = make_worker(
+        fake,
+        [ScriptedSession([Directive("complete", result=TaskResult(summary="ok"))])],
+    )
+    log = logging.getLogger("argus_worker")
+    handler = Collect()
+    log.addHandler(handler)
+    orig_level = log.level
+    log.setLevel(logging.DEBUG)
+    try:
+        await worker.run()
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(orig_level)
+
+    phases = [p for p, _ in seen]
+    ordered = [
+        "task claimed",
+        "leases",
+        "container_start",
+        "session_turn",
+        "report",
+        "teardown",
+    ]
+    assert [p for p in phases if p in ordered and p != "task claimed"][:1] == ["leases"]
+    assert phases.index("leases") < phases.index("container_start")
+    assert phases.index("container_start") < phases.index("session_turn")
+    assert (
+        phases.index("session_turn") < phases.index("report") < phases.index("teardown")
+    )
+    for phase, ctx in seen:
+        if phase in ordered:
+            assert ctx["agent_id"] and ctx["instance_id"]
+            assert ctx["attempt"] == 1 and ctx["task_id"]

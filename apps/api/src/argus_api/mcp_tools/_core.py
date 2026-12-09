@@ -1,16 +1,22 @@
 """Core MCP server, middleware, HTTP forwarding and shared schema types."""
 
+import asyncio
+import functools
+import inspect
+import logging
+import time
 from base64 import b64decode
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import FunctionType
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
 import httpx2 as httpx
 from argus_core.auth import Scope
 from argus_core.conversations import CHAT_TURN_HEADER
+from argus_core.logging import current_req_id, log_context
 from fastapi import FastAPI
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import Context, MCPServer
@@ -66,6 +72,8 @@ Orchestrators: read the skill at skill://argus-orchestrator/SKILL.md (also the
 prompt "argus-orchestrator") before acting: what you must and must not do."""
 
 
+log = logging.getLogger(__name__)
+
 server = MCPServer("argus", version="0.1.0", instructions=INSTRUCTIONS)
 
 
@@ -118,10 +126,48 @@ def _compact_schema(obj: Any, *, preserve_keys: bool = False) -> Any:
     return obj
 
 
+def _logged[F: FunctionType](fn: F) -> F:
+    """Bind `tool` (and a string `task_id` argument) and log one completion line.
+    Arguments and results are never logged."""
+    name = fn.__name__
+    params = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        task_id = params.bind_partial(*args, **kwargs).arguments.get("task_id")
+        started = time.monotonic()
+        outcome = "ok"
+        with log_context(
+            tool=name, task_id=task_id if isinstance(task_id, str) else None
+        ):
+            try:
+                return await fn(*args, **kwargs)
+            except asyncio.CancelledError:
+                outcome = "cancelled"
+                raise
+            except BaseException:
+                outcome = "error"
+                raise
+            finally:
+                log.log(
+                    logging.WARNING if outcome == "error" else logging.INFO,
+                    "mcp tool finished",
+                    extra={
+                        "fields": {
+                            "outcome": outcome,
+                            "duration_ms": round((time.monotonic() - started) * 1000),
+                        }
+                    },
+                )
+
+    return cast(F, wrapper)
+
+
 def tool[F: FunctionType](audience: frozenset[Scope]) -> Callable[[F], F]:
     def register(fn: F) -> F:
         audiences[fn.__name__] = audience
-        registered = server.tool()(fn)
+        server.tool()(_logged(fn))
+        registered = fn
         t = server._tool_manager.get_tool(fn.__name__)
         if t is not None:
             t.parameters = _compact_schema(t.parameters)
@@ -285,6 +331,9 @@ async def _call(
     turn = (ctx.headers or {}).get(CHAT_TURN_HEADER.lower())
     if turn:
         headers = {CHAT_TURN_HEADER: turn, **(headers or {})}
+    req_id = current_req_id()
+    if req_id:
+        headers = {"X-Request-ID": req_id, **(headers or {})}
     assert _app is not None
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=_app), base_url="http://argus", timeout=60
