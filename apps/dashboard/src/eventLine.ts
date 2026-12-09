@@ -2,7 +2,7 @@ import type { ArgusEvent } from "./api";
 
 /** Transient output kinds: not history and not status-bar material. */
 export function isTransientEvent(event: Pick<ArgusEvent, "kind">): boolean {
-  return event.kind === "task.log" || event.kind === "task.changes";
+  return event.kind === "task.log" || event.kind === "task.changes" || event.kind === "task.cost";
 }
 
 /** One-line summary for a status bar or event list row. */
