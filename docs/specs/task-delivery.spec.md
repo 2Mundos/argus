@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-24
-updated: 2026-11-27
+updated: 2026-12-09
 ---
 
 # Task delivery
@@ -99,7 +99,11 @@ failed.
 is in ([forge integrations](forge-integrations.spec.md) 3.5; SOPS-backed; Basic for
 Gitea, Bearer for GitHub); no other credential path. Outside any write transaction,
 overall budget **8 s**, no redirects, concurrent reads of one PR share one in-flight
-fetch, a full projection is reused for **15 s**.
+fetch, a full projection is reused for **15 s**. The PR read retries **once** after a
+timeout or connect error while budget remains (first attempt connects for at most
+**3 s**, so a ~5 s resolver stall leaves room for the retry); statuses are never
+retried. A failed read (`unknown`) is reused for **1 s** only and logs one line with
+its reason (`timeout`, `connect_error`, `status:<code>`, `no_login`), host and PR.
 
 For one PR it may issue, in order, bounded GETs:
 
