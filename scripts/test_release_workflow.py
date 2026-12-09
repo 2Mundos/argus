@@ -77,14 +77,16 @@ def validate(wf: dict[str, Any]) -> list[str]:
     matrix = jobs["worker-images"]["strategy"]["matrix"]["include"]
     if {m["arch"] for m in matrix} != {"amd64", "arm64"}:
         errs.append("worker-images must build amd64 and arm64")
-    for step in ("imagetools create", "imagetools inspect"):
+    errs.extend(
+        f"worker-manifests {step} omits argus-worker-agent"
+        for step in ("imagetools create", "imagetools inspect")
         if not [
             s
             for s in jobs["worker-manifests"]["steps"]
             if step in str(s.get("run", ""))
             and "argus-worker-agent" in str(s.get("run", ""))
-        ]:
-            errs.append(f"worker-manifests {step} omits argus-worker-agent")
+        ]
+    )
     if not steps_with(jobs["worker-images"], "deploy/worker-agent/build.sh"):
         errs.append("worker-images does not build argus-worker-agent")
     if not [
@@ -159,7 +161,10 @@ def mutate(wf: dict[str, Any], fn: Any) -> dict[str, Any]:
         (
             lambda j: j["finalize"].update(
                 steps=[
-                    {**s, "run": str(s.get("run", "")).replace("argus-worker-agent", "x")}
+                    {
+                        **s,
+                        "run": str(s.get("run", "")).replace("argus-worker-agent", "x"),
+                    }
                     for s in j["finalize"]["steps"]
                 ]
             ),
@@ -168,7 +173,10 @@ def mutate(wf: dict[str, Any], fn: Any) -> dict[str, Any]:
         (
             lambda j: j["worker-manifests"].update(
                 steps=[
-                    {**s, "run": str(s.get("run", "")).replace("argus-worker-agent", "x")}
+                    {
+                        **s,
+                        "run": str(s.get("run", "")).replace("argus-worker-agent", "x"),
+                    }
                     for s in j["worker-manifests"]["steps"]
                 ]
             ),
