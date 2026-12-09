@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -60,10 +61,11 @@ import {
   sanitizeNotice,
   verifyRepositoryAssignment,
 } from "./argus-accounts.js";
+import { checkpointTaskWorkspace, defaultNodeId } from "./argus-checkpoint.js";
 import { seedClaudeContinuation } from "./argus-quota-resume.js";
 import { sessionRepositoryProbe } from "./argus-repo-preflight.js";
 import { until } from "./argus-test-until.js";
-import { fencePriorWorkspaces } from "./argus-workspace.js";
+import { fencePriorWorkspaces, prepareTaskWorkspace } from "./argus-workspace.js";
 
 // NanoClaw's own modules are replaced, so the real `recycleRuntime` runs against a
 // fake registry of containers, not NanoClaw's database or a real container runtime.
@@ -3987,6 +3989,125 @@ describe("task-scoped repository auth", () => {
     await until(() => h.inbound.length > 0);
     expect(reads).toEqual(["?attempt=2", "?attempt=2"]);
     expect(w.calls.some((c) => c.path === `/tasks/${REPO_ID}/block`)).toBe(false);
+  });
+
+  // The old worker saves its checkpoint after its claim ended: the restore re-runs when a
+  // row turns `saved` while the claim waits (task workspace spec 3.7).
+  describe("a checkpoint saved after the claim", () => {
+    const REPO = "https://git.example.test/org/repo";
+    const row = (checkpoint_state: string | null) => [
+      {
+        attempt: 1,
+        owner_agent_id: "other-instance-agent",
+        owner_node_id: defaultNodeId(),
+        owner_status: "ended",
+        checkpoint_state,
+      },
+    ];
+    /** What the old instance saves: a checkpoint of its unpublished work in `staged`. */
+    const stage = async () => {
+      const staged = mkdtempSync(path.join(os.tmpdir(), "argus-staged-"));
+      const oldGroup = mkdtempSync(path.join(os.tmpdir(), "argus-old-group-"));
+      groupDirs.push(staged, oldGroup);
+      const prepared = await prepareTaskWorkspace({
+        groupDir: oldGroup,
+        taskId: REPO_ID,
+        repositoryUrl: `${REPO}.git`,
+      });
+      if (!prepared.ok) throw new Error(prepared.error);
+      writeFileSync(path.join(prepared.path, "draft.md"), "unpublished work");
+      const saved = await checkpointTaskWorkspace({
+        groupDir: oldGroup,
+        storeRoot: staged,
+        taskId: REPO_ID,
+        attempt: 1,
+        repositoryUrl: `${REPO}.git`,
+        nodeId: defaultNodeId(),
+      });
+      expect(saved.ok).toBe(true);
+      return staged;
+    };
+    const run = async (
+      onRead: (
+        read: number,
+        ctx: { store: string; h: ReturnType<typeof harness> },
+      ) => string | null,
+    ) => {
+      const w = repoWorld({ ...repoTask(), attempt: 2, prior_workspaces: row(null) });
+      const store = mkdtempSync(path.join(os.tmpdir(), "argus-ckpt-store-"));
+      groupDirs.push(store);
+      let reads = 0;
+      let h!: ReturnType<typeof harness>;
+      const fetchImpl = (async (url: string, init: RequestInit) => {
+        const p = new URL(url).pathname.replace(/^\/api/, "");
+        if (p !== `/tasks/${REPO_ID}/prior-workspaces`) return w.fetchImpl(url, init);
+        reads++;
+        return new Response(JSON.stringify(row(onRead(reads, { store, h }))), { status: 200 });
+      }) as unknown as typeof fetch;
+      h = harness(
+        w,
+        true,
+        { repositories: { global: REPO } },
+        { fetch: fetchImpl, checkpointRoot: store },
+      );
+      live.push(h.adapter);
+      await h.adapter.setup(h.setup);
+      return { w, h, reads: () => reads };
+    };
+    // The store's task directory must stay private: move it, never copy it.
+    const land = (staged: string, store: string) => {
+      if (!existsSync(path.join(store, REPO_ID)))
+        renameSync(path.join(staged, REPO_ID), path.join(store, REPO_ID));
+    };
+    const block = (w: ReturnType<typeof world>) =>
+      w.calls.find((c) => c.path === `/tasks/${REPO_ID}/block`);
+
+    it.each([3, 20])("restores a checkpoint that lands at read %i", async (landing) => {
+      const staged = await stage();
+      const { w, h } = await run((read, { store }) => {
+        if (read < landing) return "running";
+        land(staged, store);
+        return "saved";
+      });
+      await until(() => h.inbound.length > 0);
+      expect(
+        readFileSync(path.join(h.groupDir, "task-workspaces", REPO_ID, "draft.md"), "utf8"),
+      ).toBe("unpublished work");
+      expect(block(w)).toBeUndefined();
+    });
+
+    it("blocks as unverified when the checkpoint never appears", async () => {
+      const { w, reads } = await run(() => "running");
+      await until(() => block(w) !== undefined);
+      expect(block(w)!.body).toMatchObject({ reason: "env_workspace_prior_unverified" });
+      expect(reads()).toBe(35);
+    });
+
+    it("proceeds as soon as the row turns nothing_to_save", async () => {
+      const { w, h, reads } = await run((read) => (read < 3 ? "running" : "nothing_to_save"));
+      await until(() => h.inbound.length > 0);
+      expect(reads()).toBe(3);
+      expect(block(w)).toBeUndefined();
+    });
+
+    it("returns the conflict of a late checkpoint and replaces nothing", async () => {
+      const staged = await stage();
+      const { w, h } = await run((read, { store, h }) => {
+        if (read < 2) return "running";
+        // This instance now holds different work for the same task.
+        const ws = path.join(h.groupDir, "task-workspaces", REPO_ID);
+        mkdirSync(ws, { recursive: true });
+        writeFileSync(path.join(ws, "other.txt"), "mine");
+        land(staged, store);
+        return "saved";
+      });
+      await until(() => block(w) !== undefined);
+      expect(String(block(w)!.body.reason)).toMatch(/^env_(checkpoint|workspace)/);
+      expect(block(w)!.body.reason).not.toBe("env_workspace_prior_unverified");
+      const ws = path.join(h.groupDir, "task-workspaces", REPO_ID);
+      expect(readFileSync(path.join(ws, "other.txt"), "utf8")).toBe("mine");
+      expect(existsSync(path.join(ws, "draft.md"))).toBe(false);
+    });
   });
 });
 

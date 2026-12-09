@@ -189,3 +189,140 @@ async def test_a_refused_workspace_comes_back_as_a_refusal(tmp_path: Path) -> No
     assert refusal is not None
     assert refusal.reason == "env_workspace_remote_mismatch"
     assert refusal.workspace_refused is False
+
+
+# -- a checkpoint saved after the claim: the restore re-runs while the fence waits ----
+
+PRIOR = "GET /tasks/3f2a9c1e-5b7d-4e8a-9c3b-1d2e4f6a8b0c/prior-workspaces"
+
+
+def late_save_setup(
+    tmp_path: Path, remote: str, *, existing: bool = False
+) -> tuple[WorkspaceLifecycle, WorkspaceLifecycle, Path]:
+    """`old` (another agent, its own group) saves into `staged`; `new` claims attempt 2
+    on the same node with an empty store until the test copies `staged` over."""
+    old_fake = FakeArgus()
+    old_client = ArgusClient("http://argus.test", transport=old_fake.transport())
+    old_client.agent_id = "agent-0"
+    staged = tmp_path / "staged"
+    old = WorkspaceLifecycle(
+        old_client,
+        group_dir=str(tmp_path / "old-group"),
+        checkpoint_dir=str(staged),
+        prior_recheck_s=0,
+    )
+    new = lifecycle(FakeArgus(), tmp_path)
+    return old, new, staged
+
+
+async def save_prior_work(old: WorkspaceLifecycle, remote: str) -> None:
+    first = claimed(remote)
+    assert await old.before_start(first) is None
+    assert old.workspace is not None
+    Path(old.workspace.path, "wip.txt").write_text("unpublished\n")
+    await old.after_attempt(first, completed=False)
+
+
+def prior_row(node_id: str, state: str | None) -> dict[str, Any]:
+    return {
+        "attempt": 1,
+        "owner_agent_id": "agent-0",
+        "owner_node_id": node_id,
+        "owner_status": "ended",
+        "checkpoint_state": state,
+    }
+
+
+def lifecycle_with_fake(
+    tmp_path: Path,
+) -> tuple[WorkspaceLifecycle, FakeArgus]:
+    fake = FakeArgus()
+    return lifecycle(fake, tmp_path), fake
+
+
+@pytest.mark.parametrize("ticks", [5, 20])
+async def test_a_checkpoint_saved_after_the_claim_is_restored_not_refused(
+    tmp_path: Path, remote: str, ticks: int
+) -> None:
+    import shutil
+
+    old, _, staged = late_save_setup(tmp_path, remote)
+    await save_prior_work(old, remote)
+    new, fake = lifecycle_with_fake(tmp_path)
+    store = tmp_path / "store"
+    reads = 0
+
+    def reply(_: dict[str, Any]) -> Any:
+        nonlocal reads
+        reads += 1
+        if reads < ticks:
+            return [prior_row(new.node_id, "running")]
+        shutil.copytree(staged, store, dirs_exist_ok=True)
+        return [prior_row(new.node_id, "saved")]
+
+    fake.on(PRIOR, reply)
+    task = claimed(remote, attempt=2, prior_workspaces=[prior_row(new.node_id, None)])
+    assert await new.before_start(task) is None
+    assert new.workspace is not None
+    assert Path(new.workspace.path, "wip.txt").read_text() == "unpublished\n"
+    assert reads == ticks
+
+
+async def test_a_checkpoint_that_never_appears_blocks_after_the_window(
+    tmp_path: Path, remote: str
+) -> None:
+    from argus_worker.workspace.lifecycle import PRIOR_RECHECKS
+
+    new, fake = lifecycle_with_fake(tmp_path)
+    fake.on(PRIOR, lambda _: [prior_row(new.node_id, "running")])
+    task = claimed(remote, attempt=2, prior_workspaces=[prior_row(new.node_id, None)])
+    refusal = await new.before_start(task)
+    assert refusal is not None
+    assert refusal.reason == "env_workspace_prior_unverified"
+    assert fake.seen().count(PRIOR) == PRIOR_RECHECKS
+
+
+async def test_a_prior_row_that_turns_nothing_to_save_ends_the_wait(
+    tmp_path: Path, remote: str
+) -> None:
+    new, fake = lifecycle_with_fake(tmp_path)
+    rows = iter(["running", "running", "nothing_to_save"])
+    fake.on(PRIOR, lambda _: [prior_row(new.node_id, next(rows))])
+    task = claimed(remote, attempt=2, prior_workspaces=[prior_row(new.node_id, None)])
+    assert await new.before_start(task) is None
+    assert fake.seen().count(PRIOR) == 3
+
+
+async def test_a_late_checkpoint_that_conflicts_replaces_nothing(
+    tmp_path: Path, remote: str
+) -> None:
+    import shutil
+
+    old, _, staged = late_save_setup(tmp_path, remote)
+    await save_prior_work(old, remote)
+    new, fake = lifecycle_with_fake(tmp_path)
+    store = tmp_path / "store"
+    # This instance already holds different unpublished work at the claim.
+    first = claimed(remote)
+    assert await new.before_start(first) is None
+    assert new.workspace is not None
+    path = new.workspace.path
+    own = Path(path, "other.txt")
+    own.write_text("mine\n")
+    reads = 0
+
+    def reply(_: dict[str, Any]) -> Any:
+        nonlocal reads
+        reads += 1
+        if reads < 3:
+            return [prior_row(new.node_id, "running")]
+        shutil.copytree(staged, store, dirs_exist_ok=True)
+        return [prior_row(new.node_id, "saved")]
+
+    fake.on(PRIOR, reply)
+    task = claimed(remote, attempt=2, prior_workspaces=[prior_row(new.node_id, None)])
+    refusal = await new.before_start(task)
+    assert refusal is not None
+    assert refusal.reason.startswith("env_checkpoint")
+    assert own.read_text() == "mine\n"
+    assert not Path(path, "wip.txt").exists()

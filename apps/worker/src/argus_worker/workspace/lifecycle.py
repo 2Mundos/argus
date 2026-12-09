@@ -43,9 +43,9 @@ from argus_worker.workspace.recovery import restore_if_needed
 
 log = logging.getLogger("argus_worker")
 
-PRIOR_RECHECKS = (
-    5  # re-reads of an unreported earlier checkpoint step before the fence blocks
-)
+# Re-reads of an unreported earlier checkpoint step before the fence blocks: 35 x 2 s =
+# 70 s, beyond the 10-40 s an old worker takes to save its checkpoint after its claim ended.
+PRIOR_RECHECKS = 35
 
 # (task, branch) -> the forge's head sha of the task branch, or None when unreadable.
 PublishedHead = Callable[[ClaimedTask, str], Awaitable[str | None]]
@@ -123,16 +123,7 @@ class WorkspaceLifecycle:
         if needs_write and self.checkpoint_dir and task.attempt > 1:
             # A retry resumes the previous attempt's unpublished work before anything
             # else touches the workspace; an untrusted checkpoint blocks.
-            restored = await restore_task_workspace(
-                group_dir=group_dir,
-                store_root=self.checkpoint_dir,
-                task_id=task.id,
-                repository_url=repository_url,
-                expected=expected,
-                attempt=task.attempt,
-                node_id=self.node_id,
-                git=self.git,
-            )
+            restored = await self._restore(task, repository_url, expected=expected)
             if not restored.ok:
                 return (
                     Refusal(
@@ -189,6 +180,24 @@ class WorkspaceLifecycle:
             return None, False, prepared
         return Refusal(prepared.reason, prepared.error), False, None
 
+    async def _restore(
+        self,
+        task: ClaimedTask,
+        repository_url: str,
+        *,
+        expected: ExpectedCheckpoint | None,
+    ):
+        return await restore_task_workspace(
+            group_dir=self.group_dir,
+            store_root=str(self.checkpoint_dir),
+            task_id=task.id,
+            repository_url=repository_url,
+            expected=expected,
+            attempt=task.attempt,
+            node_id=self.node_id,
+            git=self.git,
+        )
+
     async def _fence(
         self,
         task: ClaimedTask,
@@ -231,7 +240,18 @@ class WorkspaceLifecycle:
                 published_head=bool(published),
             )
 
+        def saved_key(rows: Sequence[PriorWorkspace] | None) -> str:
+            return ",".join(
+                str(p.attempt)
+                for p in rows or []
+                if p.checkpoint_state == "saved"
+                and p.owner_agent_id != self.client.agent_id
+            )
+
         fenced = fence(task.prior_workspaces)
+        # The old worker saves its checkpoint after its claim ended, so a row can turn
+        # `saved` while this claim waits: the restore re-runs once per newly saved set.
+        restored_key = saved_key(task.prior_workspaces)
         # An attempt that ended a moment ago (a quota requeue) may not have reported its
         # checkpoint step when this claim arrived: read the rows again before refusing.
         for _ in range(PRIOR_RECHECKS):
@@ -239,14 +259,26 @@ class WorkspaceLifecycle:
                 break
             await asyncio.sleep(self.prior_recheck_s)
             try:
-                fenced = fence(
-                    [
-                        _prior(p)
-                        for p in await self.client.prior_workspaces(
-                            task.id, task.attempt
-                        )
-                    ]
-                )
+                rows = [
+                    _prior(p)
+                    for p in await self.client.prior_workspaces(task.id, task.attempt)
+                ]
+                key = saved_key(rows)
+                if key and key != restored_key and self.checkpoint_dir:
+                    restored_key = key
+                    restored = await self._restore(
+                        task, repository_url, expected=expected
+                    )
+                    if not restored.ok:
+                        return Refusal(
+                            restored.reason or "env_checkpoint_invalid",
+                            restored.error or "",
+                        ), False
+                    if restored.proof is not None:
+                        restore_proof = restored.proof
+                    if restored.restored:
+                        restored_work = True
+                fenced = fence(rows)
             except Exception as err:
                 log.debug("Could not re-read the prior workspaces: %s", err)
         if fenced is None:

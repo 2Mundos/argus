@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-29
-updated: 2026-11-30
+updated: 2026-12-09
 ---
 
 # Task checkpoint: keep a task's unpublished work across attempts and workers
@@ -165,6 +165,11 @@ supersedes nothing and succeeds. A newer checkpoint written by another holder
 under the same lease is judged independently and stays unless it is covered too.
 
 ## 3.4 Restore
+
+A worker saves its checkpoint only after its claim ended, 10-40 s after a lease expired,
+so a retry claimed right after an expiry can find the store still empty. The claim then
+waits for the prior row to turn `saved` (up to 70 s, [task workspace](task-workspace.spec.md)
+3.7) and re-runs this restore once when it does.
 
 For attempt 2 or later, before the workspace step, the channel restores the newest
 valid checkpoint of the task into `<group>/task-workspaces/<task id>`:

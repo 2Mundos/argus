@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-27
-updated: 2026-12-04
+updated: 2026-12-09
 ---
 
 # Task workspace: a stable per-task git workspace, checked before the model
@@ -245,8 +245,16 @@ ended, unreported attempt whose owner is no longer live
 requeue, a timeout) can be claimed again before its worker's checkpoint report lands, because
 the report needs the claim to have ended first. When every unproven row has no step or a
 `running` one, the channel reads the rows again (`GET /tasks/{id}/prior-workspaces?attempt=N`,
-five times, `priorRecheckMs` apart) and fences on the fresh rows; only a step still
-unreported after that blocks. Otherwise nothing is created and the task is blocked, spending no
+35 times, `priorRecheckMs` apart: 70 s, past the 10-40 s an old worker takes to save after
+its claim ended) and fences on the fresh rows; only a step still unreported after that
+blocks. The wait ends at once when no unproven row is still unreported or `running`. When a
+re-read shows a foreign row newly `saved`, the channel re-runs the checkpoint restore
+([task checkpoint](task-checkpoint.spec.md) 3.4) with the same options, then fences with its
+proof: a restore that succeeds resumes the prior work, one that fails returns its own
+refusal (conflict, invalid, unavailable) and replaces nothing. The restore is not re-run
+when the saved rows did not change. The wait runs inside the claim, whose heartbeat keeps
+the lease alive; a prior row that stays `running` forever (a worker that died) delays the
+block by the full window. Otherwise nothing is created and the task is blocked, spending no
 attempt, with the attempt, owner, node, status and checkpoint step named:
 
 - `saved`: `env_workspace_prior_unavailable`. Its checkpoint is not in this node's store
