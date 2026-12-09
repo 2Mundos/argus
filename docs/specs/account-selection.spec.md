@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-11-30
+updated: 2026-12-08
 ---
 
 # Global account selection
@@ -399,9 +399,11 @@ the model-policy snapshot or `argus-delegate` output.
 - `packages/core`: `accounts.py` (`role_accepts`, `LeaseRequest.runtime_providers`,
   `ExhaustedReport.runtime_providers`), `fleet.py` (retired options dropped),
   `engines.py` (`best_priority`).
-- `apps/api`: `accounts/service.py` (`_try_lease`, `exhausted`, `earliest_reset`),
-  `engines/router.py` and `routes.py`, `config.py`, `fleet/runtimes.py`,
-  `fleet/templates.py`, `mcp_server.py`; OpenAPI and client types regenerated.
+- `apps/api`: `accounts/service/` (`_store.py`, `registry.py`, `selection.py`,
+  `leasing.py`, `failover.py`, re-exported by `__init__.py` — `_try_lease`,
+  `exhausted`, `earliest_reset`), `engines/router.py` and `routes.py`, `config.py`,
+  `fleet/runtimes.py`, `fleet/templates.py`, `mcp_server.py`; OpenAPI and client
+  types regenerated.
 - Rollout of the Claude sentinel stub needs two layers: the NanoClaw **host**
   (`install.sh` adds `argus-claude-stub.ts` and wraps `onecli.ts`; rebuild and
   restart the host) and the **agent image** (`argus-delegate.mjs`, via
@@ -415,7 +417,7 @@ the model-policy snapshot or `argus-delegate` output.
 - Quota failover (3.6): `packages/core` `quota.py` (patterns), `tasks.py`
   (`Action.REQUEUE`, `ready → blocked`, `refill_at`, `serving_account`,
   `failover`), `accounts.py` (`AwaitingQuotaRequest/Result`); `apps/api`
-  `accounts/service.py` (`fail_task`, `exhausted`, `mark_awaiting_quota`),
+  `accounts/service/` (`failover.py`: `fail_task`, `exhausted`, `mark_awaiting_quota`),
   `tasks/service.py` (`pause_for_quota`, `await_quota_ready`, `block_switch_failed`),
   `accounts/eligibility.py`, `tasks/routes.py`,
   `accounts/routes.py`; dashboard `failover.tsx`; OpenAPI and client regenerated.
