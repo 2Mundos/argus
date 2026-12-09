@@ -1785,7 +1785,8 @@ async def test_logs_and_metrics_carry_no_secret(
     await anthropic_lease(db, store)
     token = rig.token()
     await rig.call("/proxy/anthropic/v1/m?key=" + CLIENT_KEY, token=token)
-    await rig.call("/proxy/anthropic/v1/m", token=token[:-1] + "0")
+    tampered = token[:-1] + ("1" if token.endswith("0") else "0")
+    await rig.call("/proxy/anthropic/v1/m", token=tampered)
     snap = await snapshot(db, tmp_path / "argus.db", tmp_path)
     metrics = render_metrics(snap, {}, uptime_s=1.0, secrets_ok=True, proxy=rig.stats)
     for blob in (caplog.text, metrics):
