@@ -905,9 +905,13 @@ async def test_kubernetes_route_end_to_end_tls_and_scoping(tmp_path: Path) -> No
     ) -> None:
         try:
             data = await reader.read(4096)
+            if not data:
+                return
             served.append(data.decode("latin1"))
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
             await writer.drain()
+        except OSError:
+            return
         finally:
             writer.close()
 
