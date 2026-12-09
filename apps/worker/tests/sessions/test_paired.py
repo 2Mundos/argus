@@ -1,0 +1,537 @@
+"""Paired execution, dynamic engine selection, Copilot refusal, dsh gating, and Worker loop tests."""
+
+import json
+from collections.abc import Collection, Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+
+from argus_core.accounts import AccountKind, AccountLease, LeaseRole, ProxyDelivery
+from argus_core.custom_accounts import LeaseSettings
+from argus_core.execution_chains import (
+    ExecutionSelection,
+    PairedAlternative,
+    ResolvedSelector,
+    Selector,
+    SingleAlternative,
+)
+from argus_core.tasks import ClaimedTask
+from argus_worker.config import WorkerSettings
+from argus_worker.loop import Worker
+from argus_worker.runner import ContainerRunner, check_env
+from argus_worker.sessions.base import SessionContext
+from argus_worker.sessions.exec import ExecResult
+from argus_worker.sessions.paired import (
+    EXECUTOR_ENV_FILE,
+    RUNTIME_PROVIDERS,
+    NativeSessionFactory,
+)
+from argus_worker.sessions.wiring import MUSE_SENTINEL, ProxySettings
+from worker_support import (
+    AGENT_TOKEN,
+    BOOTSTRAP,
+    FakeArgus,
+    StubDocker,
+    task_json,
+)
+
+ROOT = Path(__file__).resolve().parents[4]
+MANAGED_SETTINGS_FILE = (
+    ROOT / "packages" / "worker-tools" / "engines" / "claude-managed-settings.json"
+)
+SECCOMP = (
+    ROOT / "packages" / "worker-tools" / "security" / "argus-codex-worker.seccomp.json"
+)
+NOW = datetime(2026, 10, 20, 22, 6, 0, tzinfo=UTC)
+
+
+class FakeExec:
+    def __init__(self, handler=None) -> None:
+        self.calls: list[tuple[tuple[str, ...], dict[str, str], str | None]] = []
+        self.files: dict[str, tuple[str, str]] = {}
+        self.opaque: set[str] = set()
+        self.handler = handler
+
+    def allow(self, values: Collection[str]) -> None:
+        self.opaque |= set(values)
+
+    async def write_file(self, path: str, content: str, mode: str = "600") -> None:
+        self.files[path] = (content, mode)
+
+    async def run(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        stdin: str | None = None,
+        cwd: str | None = None,
+    ) -> ExecResult:
+        env_dict = dict(env or {})
+        check_env(env_dict, (), self.opaque)
+        self.calls.append((tuple(argv), env_dict, stdin))
+        if self.handler is not None:
+            return self.handler(tuple(argv), env_dict, stdin)
+        return ExecResult(0, "", "")
+
+
+def _lease(
+    provider: str,
+    role: LeaseRole = "engine",
+    *,
+    kind: AccountKind = AccountKind.API_KEY,
+    base_url: str | None = None,
+    settings: LeaseSettings | None = None,
+    token: str | None = None,
+) -> AccountLease:
+    return AccountLease(
+        lease_id=f"lease-{role}",
+        account_id=f"acct-{provider}",
+        name=provider,
+        provider=provider,
+        kind=kind,
+        role=role,
+        credential={},
+        settings=settings,
+        proxy=ProxyDelivery(token=token or f"pt-{role}", base_url=base_url),
+    )
+
+
+def _selection(
+    harness_adapter: str,
+    harness_provider: str,
+    harness_model: str,
+    executor: tuple[str, str, str] | None = None,
+) -> ExecutionSelection:
+    h_sel = Selector.model_validate(
+        {
+            "adapter": harness_adapter,
+            "provider": harness_provider,
+            "model": {"source": "explicit", "id": harness_model},
+        }
+    )
+    e_sel = (
+        Selector.model_validate(
+            {
+                "adapter": executor[0],
+                "provider": executor[1],
+                "model": {"source": "explicit", "id": executor[2]},
+            }
+        )
+        if executor is not None
+        else None
+    )
+    return ExecutionSelection(
+        source="global",
+        revision="rev-1",
+        difficulty="standard",
+        index=0,
+        generation=1,
+        alternative=(
+            PairedAlternative(
+                id="alt-1",
+                mode="paired",
+                runtime="worker",
+                harness=h_sel,
+                executor=e_sel,
+            )
+            if e_sel is not None
+            else SingleAlternative(
+                id="alt-1",
+                mode="single",
+                runtime="worker",
+                harness=h_sel,
+            )
+        ),
+        harness=ResolvedSelector(
+            selector=h_sel, account_id="acct-h", lease_id="lh", model=harness_model
+        ),
+        executor=(
+            ResolvedSelector(
+                selector=e_sel,
+                account_id="acct-e",
+                lease_id="le",
+                model=executor[2],
+            )
+            if e_sel is not None and executor is not None
+            else None
+        ),
+    )
+
+
+def test_copilot_is_not_in_runtime_providers() -> None:
+    assert "copilot" not in RUNTIME_PROVIDERS
+
+
+async def test_paired_claude_harness_with_muse_executor_wires_both_safely() -> None:
+    managed = MANAGED_SETTINGS_FILE.read_text()
+
+    def handler(argv, env, _stdin):
+        if argv[0] == "sh":
+            return ExecResult(0, managed, "")
+        return ExecResult(
+            0,
+            json.dumps({"type": "result", "is_error": False, "result": "paired ok"}),
+            "",
+        )
+
+    ex = FakeExec(handler)
+    sel = _selection(
+        "claude",
+        "anthropic",
+        "claude-sonnet-4-6",
+        executor=("muse", "muse", "muse-spark-1.3"),
+    )
+    task = ClaimedTask.model_validate(task_json(execution=sel.model_dump(mode="json")))
+    session = NativeSessionFactory().create(task)
+    session.attach(
+        SessionContext(
+            exec=ex,
+            leases={
+                "engine": _lease(
+                    "anthropic",
+                    "engine",
+                    base_url="http://127.0.0.1:10256/proxy/anthropic",
+                ),
+                "executor": _lease("muse", "executor"),
+            },
+            workdir="/ws/inst-1",
+            proxy=ProxySettings(
+                connect_url="http://agent-1:pw@172.17.0.1:10256",
+                ca_file="/etc/argus/proxy-ca.pem",
+            ),
+            now=lambda: NOW,
+        )
+    )
+    await session.start(task, {})
+    d = await session.next_directive()
+    assert d is not None and d.kind == "complete"
+    assert EXECUTOR_ENV_FILE in ex.files
+    exec_env = json.loads(ex.files[EXECUTOR_ENV_FILE][0])
+    assert exec_env["META_API_KEY"] == MUSE_SENTINEL
+    cli_env = ex.calls[-1][1]
+    assert cli_env["ARGUS_EXECUTOR_ENV_FILE"] == EXECUTOR_ENV_FILE
+    assert cli_env["META_API_KEY"] == MUSE_SENTINEL
+    assert cli_env["ANTHROPIC_API_KEY"] == "pt-engine"
+
+
+async def test_copilot_refused_as_harness_and_as_executor() -> None:
+    copilot_exec_sel = _selection(
+        "claude",
+        "anthropic",
+        "claude-sonnet-4-6",
+        executor=("copilot", "copilot", "gpt-5"),
+    )
+    tasks_and_leases = [
+        # Synthetic copilot-only engine lease when execution is omitted:
+        (
+            ClaimedTask.model_validate(task_json()),
+            {"engine": _lease("copilot", "engine")},
+        ),
+        # Valid paired execution selection with copilot as executor:
+        (
+            ClaimedTask.model_validate(
+                task_json(execution=copilot_exec_sel.model_dump(mode="json"))
+            ),
+            {
+                "engine": _lease(
+                    "anthropic", "engine", base_url="http://proxy/anthropic"
+                ),
+                "executor": _lease("copilot", "executor"),
+            },
+        ),
+    ]
+    for task, leases in tasks_and_leases:
+        ex = FakeExec()
+        session = NativeSessionFactory().create(task)
+        session.attach(
+            SessionContext(
+                exec=ex,
+                leases=leases,
+                workdir="/ws/inst-1",
+                proxy=ProxySettings(connect_url="http://proxy:10256"),
+            )
+        )
+        await session.start(task, {})
+        d = await session.next_directive()
+        assert d is not None
+        assert d.kind == "fail"
+        assert d.reason == "runtime_switch_failed"
+        assert "copilot_not_supported" in d.text
+        assert ex.calls == []
+
+
+async def test_dsh_executor_refused_unless_enabled_and_runs_when_enabled() -> None:
+    sel = _selection(
+        "claude",
+        "anthropic",
+        "claude-sonnet-4-6",
+        executor=("dsh", "custom", "deepseek/deepseek-v3"),
+    )
+    settings = LeaseSettings(
+        base_url="http://127.0.0.1:10256/proxy/custom/le/v1",
+        label="openrouter",
+        model="deepseek/deepseek-v3",
+        provider=None,
+    )
+    task = ClaimedTask.model_validate(task_json(execution=sel.model_dump(mode="json")))
+    leases = {
+        "engine": _lease("anthropic", "engine", base_url="http://proxy/anthropic"),
+        "executor": _lease(
+            "custom",
+            "executor",
+            base_url="http://127.0.0.1:10256/proxy/custom/le/v1",
+            settings=settings,
+        ),
+    }
+
+    s_off = NativeSessionFactory().create(task)
+    s_off.attach(
+        SessionContext(
+            exec=FakeExec(),
+            leases=leases,
+            workdir="/ws/inst-1",
+            proxy=ProxySettings(dsh_enabled=False),
+        )
+    )
+    await s_off.start(task, {})
+    d_off = await s_off.next_directive()
+    assert d_off is not None and d_off.kind == "fail"
+    assert d_off.reason == "runtime_switch_failed"
+    assert "dsh_disabled" in d_off.text
+
+    managed = MANAGED_SETTINGS_FILE.read_text()
+    ex_on = FakeExec(
+        lambda argv, *_: (
+            ExecResult(0, managed, "")
+            if argv[0] == "sh"
+            else ExecResult(
+                0, json.dumps({"type": "result", "is_error": False, "result": "ok"}), ""
+            )
+        )
+    )
+    s_on = NativeSessionFactory().create(task)
+    s_on.attach(
+        SessionContext(
+            exec=ex_on,
+            leases=leases,
+            workdir="/ws/inst-1",
+            proxy=ProxySettings(dsh_enabled=True),
+        )
+    )
+    await s_on.start(task, {})
+    d_on = await s_on.next_directive()
+    assert d_on is not None and d_on.kind == "complete"
+    assert ex_on.calls[-1][1]["ARGUS_DSH_ENABLED"] == "true"
+
+
+async def test_factory_resolves_engine_from_ctx_leases_and_switches_on_failover() -> (
+    None
+):
+    """Loop clears task.engine_lease before factory.create(); NativeSessionFactory must
+    resolve the engine from ctx.leases['engine'] and switch engines on cross-provider failover."""
+    managed = MANAGED_SETTINGS_FILE.read_text()
+
+    def handler(argv, env, _stdin):
+        if argv[0] == "sh":
+            return ExecResult(0, managed, "")
+        if argv[0] == "claude":
+            return ExecResult(
+                1,
+                json.dumps(
+                    {
+                        "type": "result",
+                        "is_error": True,
+                        "result": "You've hit your session limit · resets 2am (UTC)",
+                        "session_id": "cl-1",
+                    }
+                ),
+                "",
+            )
+        if argv[0] == "muse":
+            return ExecResult(0, json.dumps({"result": "muse took over"}), "")
+        # muse runs through sh -c "... && muse exec ..."
+        if argv[0] == "sh":
+            return ExecResult(0, "", "")
+        return ExecResult(1, "", "unexpected")
+
+    def muse_or_claude_handler(argv, env, stdin):
+        if argv[0] == "sh" and "managed-settings.json" in argv[2]:
+            return ExecResult(0, managed, "")
+        if argv[0] == "sh" and "muse exec" in argv[2]:
+            return ExecResult(0, json.dumps({"result": "muse took over"}), "")
+        return handler(argv, env, stdin)
+
+    ex = FakeExec(muse_or_claude_handler)
+    # task has NO execution selection and NO engine_lease (just like loop.py passes it).
+    task = ClaimedTask.model_validate(task_json())
+    session = NativeSessionFactory().create(task)
+    session.attach(
+        SessionContext(
+            exec=ex,
+            leases={
+                "engine": _lease(
+                    "anthropic",
+                    "engine",
+                    base_url="http://127.0.0.1:10256/proxy/anthropic",
+                )
+            },
+            workdir="/ws/inst-1",
+            proxy=ProxySettings(connect_url="http://agent-1:pw@172.17.0.1:10256"),
+            now=lambda: NOW,
+        )
+    )
+    await session.start(task, {})
+    d1 = await session.next_directive()
+    assert d1 is not None and d1.kind == "quota"
+
+    # Failover returns a muse lease instead of anthropic!
+    await session.apply_lease(_lease("muse", "engine"))
+    d2 = await session.next_directive()
+    assert d2 is not None and d2.kind == "complete"
+    assert d2.text == "muse took over"
+
+
+class _ScriptedExecDocker(StubDocker):
+    """StubDocker that also answers `docker exec` for Worker + NativeSessionFactory e2e."""
+
+    def __init__(self, exec_handler) -> None:
+        super().__init__()
+        self.exec_handler = exec_handler
+        self.exec_calls: list[tuple[str, ...]] = []
+
+    async def run(self, *args: str, stdin: str | None = None) -> tuple[int, str, str]:
+        if args[0] == "exec":
+            self.exec_calls.append(args)
+            return self.exec_handler(args, stdin)
+        return await super().run(*args)
+
+
+async def test_worker_loop_drives_native_codex_with_bwrap_and_no_secret_leak() -> None:
+    fake = FakeArgus()
+    fake.on("POST /tasks/claim", task_json())
+    fake.on(
+        "POST /accounts/lease",
+        {
+            "lease_id": "l-openai",
+            "account_id": "acct-openai",
+            "name": "codex-main",
+            "provider": "openai",
+            "kind": "api_key",
+            "role": "engine",
+            "credential": {},
+            "proxy": {
+                "token": "pt-openai",
+                "base_url": "http://127.0.0.1:10256/proxy/openai/v1",
+            },
+        },
+    )
+
+    hooks_state = {"trusted": False}
+
+    def exec_handler(args, stdin):
+        # Extract argv after container name
+        idx = args.index("argus-inst-1-t1-1")
+        argv = args[idx + 1 :]
+        if argv[:2] == ("sh", "-c") and "ARGUS_CODEX_SANDBOX" in argv[2]:
+            return 0, "", ""
+        if argv[:2] == ("test", "-r"):
+            return 0, "", ""
+        if argv[0] == "codex" and argv[1] == "app-server":
+            req = [
+                json.loads(line) for line in (stdin or "").splitlines() if line.strip()
+            ][2]
+            if req["method"] == "hooks/list":
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            "id": 2,
+                            "result": {
+                                "data": [
+                                    {
+                                        "cwd": "/srv/argus/workspaces/inst-1",
+                                        "hooks": [
+                                            {
+                                                "key": "/tmp/argus-home/.codex/hooks.json:pre_tool_use:0:0",
+                                                "eventName": "preToolUse",
+                                                "command": "python3 /usr/local/lib/argus/command_guard.py",
+                                                "matcher": "Bash",
+                                                "enabled": True,
+                                                "source": "user",
+                                                "sourcePath": "/tmp/argus-home/.codex/hooks.json",
+                                                "currentHash": f"sha256:{'a' * 64}",
+                                                "trustStatus": (
+                                                    "trusted"
+                                                    if hooks_state["trusted"]
+                                                    else "untrusted"
+                                                ),
+                                            }
+                                        ],
+                                    }
+                                ]
+                            },
+                        }
+                    ),
+                    "",
+                )
+            if req["method"] == "config/batchWrite":
+                hooks_state["trusted"] = True
+                return 0, json.dumps({"id": 2, "result": {"status": "ok"}}), ""
+        if argv[0] == "codex" and argv[1] == "exec":
+            return (
+                0,
+                "\n".join(
+                    [
+                        json.dumps({"type": "thread.started", "thread_id": "th-e2e"}),
+                        json.dumps(
+                            {
+                                "type": "item.completed",
+                                "item": {
+                                    "type": "agent_message",
+                                    "text": "codex e2e ok",
+                                },
+                            }
+                        ),
+                    ]
+                ),
+                "",
+            )
+        return 0, "", ""
+
+    docker = _ScriptedExecDocker(exec_handler)
+    settings = WorkerSettings.from_env(
+        {
+            "ARGUS_URL": "http://argus.test",
+            "ARGUS_BOOTSTRAP_TOKEN": BOOTSTRAP,
+            "ARGUS_WORKSPACES_ROOT": "/srv/argus/workspaces",
+            "ARGUS_AGENT_IMAGE": "argus-worker-agent:test",
+            "ARGUS_WORKER_NAME": "w1",
+            "ARGUS_NODE_ID": "node-1",
+            "ARGUS_WORKER_INSTANCE": "inst-1",
+            "ARGUS_WORKER_CODEX_BWRAP": "1",
+            "ARGUS_WORKER_SECCOMP": str(SECCOMP),
+        }
+    )
+    from argus_worker.api_client import ArgusClient
+
+    client = ArgusClient("http://argus.test", transport=fake.transport())
+    runner = ContainerRunner(docker, "inst-1", forbidden_values=[BOOTSTRAP])
+    worker = Worker(settings, client, NativeSessionFactory(), runner)
+    fake.on_idle = worker.request_stop
+
+    await worker.run()
+    await client.aclose()
+
+    run_args = " ".join(docker.run_args())
+    assert "ARGUS_CODEX_SANDBOX=bwrap" in run_args
+    assert f"seccomp={SECCOMP}" in run_args
+    assert "apparmor=argus-codex-worker" in run_args
+    assert AGENT_TOKEN not in run_args
+    assert BOOTSTRAP not in run_args
+    for call in docker.exec_calls:
+        joined = " ".join(call)
+        assert AGENT_TOKEN not in joined
+        assert BOOTSTRAP not in joined
+    assert (
+        fake.bodies("POST /tasks/{id}/complete")[0]["result"]["summary"]
+        == "codex e2e ok"
+    )

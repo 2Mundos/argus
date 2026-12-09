@@ -12,6 +12,7 @@ from argus_worker.config import ConfigError, WorkerSettings
 from argus_worker.loop import Worker
 from argus_worker.runner import ContainerRunner, SubprocessDocker
 from argus_worker.sessions.base import SessionFactory
+from argus_worker.sessions.paired import NativeSessionFactory
 
 
 def install_signals(worker: Worker, loop: asyncio.AbstractEventLoop) -> None:
@@ -42,13 +43,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
     try:
-        WorkerSettings.from_env()
+        settings = WorkerSettings.from_env()
     except ConfigError as err:
         print(f"argus-worker: {err}", file=sys.stderr)
         return 2
-    # Engine adapters arrive in phase 3c; until then no factory is registered.
-    print("argus-worker: no engine adapter is installed (phase 3c)", file=sys.stderr)
-    return 3
+    asyncio.run(serve(settings, NativeSessionFactory()))
+    return 0
 
 
 if __name__ == "__main__":

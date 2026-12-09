@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-11-17
+updated: 2026-12-09
 ---
 
 # Codex accounts: import, dedicated login, engine selection
@@ -187,6 +187,11 @@ equal paths that end in the same record, and let the pool choose the engine:
   the REST route share the same policy function.
 - `integrations/nanoclaw`: `openai` provider mapping, per-provider OneCLI
   secrets, engine selection on lease, `engine.selected` report.
+- Native worker (`apps/worker`): `sessions/codex.py` and `sessions/wiring.py`
+  deliver non-secret sentinel `auth.json` + [credential proxy](credential-proxy.spec.md)
+  Mode A (`OPENAI_BASE_URL` / `chatgpt_base_url` + opaque `OPENAI_API_KEY`) or
+  Mode B (`HTTPS_PROXY` CONNECT), mount the `bwrap` seccomp/AppArmor profiles, and
+  enforce Codex hook trust.
 - Dashboard: the Accounts view gets the Codex wizard: import a file, or
   generate a login (code and link on the page), with the resulting account
   shown by id and name only.

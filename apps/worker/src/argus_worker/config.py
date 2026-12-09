@@ -12,6 +12,7 @@ from argus_worker import __version__
 
 DEFAULT_SECCOMP = "packages/worker-tools/security/argus-codex-worker.seccomp.json"
 DEFAULT_APPARMOR = "argus-codex-worker"
+DEFAULT_ENGINES_DIR = "packages/worker-tools/engines"
 
 
 class ConfigError(ValueError):
@@ -44,6 +45,11 @@ class WorkerSettings:
     seccomp_profile: Path | None = None
     apparmor_profile: str | None = DEFAULT_APPARMOR
     codex_bwrap: bool = False
+    # The scoped CONNECT proxy and the CA file inside the image (Mode B engines).
+    proxy_connect_url: str | None = None
+    proxy_ca_file: str | None = None
+    dsh_enabled: bool = False
+    engines_dir: Path = Path(DEFAULT_ENGINES_DIR)
     features: tuple[str, ...] = ("steer",)
     extra_env: Mapping[str, str] = field(default_factory=dict)
 
@@ -74,4 +80,10 @@ class WorkerSettings:
             seccomp_profile=Path(seccomp) if seccomp else None,
             apparmor_profile=env.get("ARGUS_WORKER_APPARMOR", DEFAULT_APPARMOR) or None,
             codex_bwrap=env.get("ARGUS_WORKER_CODEX_BWRAP", "0") == "1",
+            proxy_connect_url=env.get("ARGUS_PROXY_CONNECT_URL", "").strip() or None,
+            proxy_ca_file=env.get("ARGUS_PROXY_CA_FILE", "").strip() or None,
+            dsh_enabled=env.get("ARGUS_DSH_ENABLED", "") == "true",
+            engines_dir=Path(
+                env.get("ARGUS_ENGINES_DIR", "").strip() or DEFAULT_ENGINES_DIR
+            ),
         )

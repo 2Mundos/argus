@@ -279,9 +279,13 @@ In scope:
   `worker` tokens may call `run_local` (budgeted) and `list_engines`.
 
 Native worker (`runtime: worker`, [native worker](native-worker.spec.md) 3.4):
-for every engine here the decision is "not offered yet". The engines catalog
-lists the `nanoclaw:*` execution capabilities only; the `worker:*` ids resolve
-in chains and in claims but the catalog adds them when a worker can run.
+for every engine here the catalog decision is "not offered yet". Phase 3c adds
+the engine session adapters (`claude`, `codex`, `paired`, `bridge`, `cursor`,
+`agy`, `muse`, opt-in `dsh` behind `ARGUS_DSH_ENABLED=true`, explicit Copilot
+refusal) with [credential proxy](credential-proxy.spec.md) wiring under
+`apps/worker/src/argus_worker/sessions/`. The engines catalog still lists the
+`nanoclaw:*` execution capabilities only; the `worker:*` ids resolve in chains
+and in claims and will be exposed in the catalog when Phases 3d–3e complete.
 
 # 4. Open Questions
 

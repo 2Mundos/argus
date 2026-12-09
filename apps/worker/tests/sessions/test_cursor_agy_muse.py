@@ -1,0 +1,210 @@
+"""CursorEngine, AgyEngine, and MuseEngine adapter tests."""
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from argus_core.accounts import AccountKind, AccountLease, ProxyDelivery
+from argus_worker.sessions.agy import AgyEngine
+from argus_worker.sessions.base import SessionContext
+from argus_worker.sessions.cursor import CursorEngine
+from argus_worker.sessions.engine import EngineError, Run
+from argus_worker.sessions.exec import ExecResult
+from argus_worker.sessions.failures import MUSE_AUTH_REJECTED
+from argus_worker.sessions.muse import PROMPT_FILE, MuseEngine
+from argus_worker.sessions.wiring import ProxySettings
+
+ROOT = Path(__file__).resolve().parents[4]
+AGY_STREAM = (
+    ROOT / "packages" / "worker-tools" / "engines" / "fixtures" / "agy-stream.jsonl"
+)
+CURSOR_STREAM = (
+    ROOT
+    / "integrations"
+    / "nanoclaw"
+    / "fixtures"
+    / "transcripts"
+    / "cursor"
+    / "success-stream"
+    / "events.jsonl"
+)
+NOW = datetime(2026, 10, 20, 22, 6, 0, tzinfo=UTC)
+
+
+def _dummy_ctx(
+    provider: str, kind: AccountKind = AccountKind.API_KEY
+) -> SessionContext:
+    class _NoopExec:
+        def allow(self, values):
+            pass
+
+        async def write_file(self, path, content, mode="600"):
+            pass
+
+        async def run(self, argv, *, env=None, stdin=None, cwd=None):
+            return ExecResult(0, "", "")
+
+    return SessionContext(
+        exec=_NoopExec(),
+        leases={
+            "engine": AccountLease(
+                lease_id="l1",
+                account_id="acct-1",
+                name="main",
+                provider=provider,
+                kind=kind,
+                role="engine",
+                credential={},
+                proxy=ProxyDelivery(token="pt-1", base_url=None),
+            )
+        },
+        workdir="/ws/inst-1",
+        proxy=ProxySettings(
+            connect_url="http://agent-1:pw@172.17.0.1:10256",
+            ca_file="/etc/argus/proxy-ca.pem",
+        ),
+        now=lambda: NOW,
+    )
+
+
+def test_cursor_engine_command_and_parse() -> None:
+    eng = CursorEngine()
+    cmd = eng.command(Run("fix bug", "composer-2.5", "/ws/inst-1"))
+    assert cmd.argv == (
+        "agent",
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--workspace",
+        "/ws/inst-1",
+        "--trust",
+        "--background-shell-timeout",
+        "30",
+        "--force",
+        "--model",
+        "composer-2.5",
+        "fix bug",
+    )
+
+    ok = eng.parse(ExecResult(0, CURSOR_STREAM.read_text(), ""), NOW)
+    assert ok.kind == "complete"
+    assert "OK." in ok.text
+    assert ok.usage is not None and ok.usage["input_tokens"] == 14799
+
+    expired = eng.parse(ExecResult(1, "", "Error: 401 proxy_credential_expired"), NOW)
+    assert expired.kind == "auth"
+
+
+def test_agy_engine_api_key_and_oauth_modes_and_parse() -> None:
+    eng = AgyEngine()
+    ctx_key = _dummy_ctx("google", AccountKind.API_KEY)
+    eng.wiring(ctx_key.leases["engine"], ctx_key)
+    cmd_key = eng.command(Run("hi", "gemini-3.1-pro", "/ws", effort="high"))
+    assert cmd_key.argv == (
+        "agy",
+        "--settings",
+        '{"modelProvider":"gemini"}',
+        "--output-format",
+        "stream-json",
+        "--dangerously-skip-permissions",
+        "--disable-slash-commands",
+        "--model",
+        "gemini-3.1-pro",
+        "--effort",
+        "high",
+        "-p",
+        "hi",
+    )
+
+    ctx_oauth = _dummy_ctx("google", AccountKind.SUBSCRIPTION)
+    eng.wiring(ctx_oauth.leases["engine"], ctx_oauth)
+    cmd_oauth = eng.command(Run("hi", "gemini-3.1-pro", "/ws"))
+    assert "--settings" not in cmd_oauth.argv
+
+    ok = eng.parse(ExecResult(0, AGY_STREAM.read_text(), ""), NOW)
+    assert ok.kind == "complete"
+    assert ok.text == "Checking the repository.\nAll tests pass.\n"
+    assert ok.usage is not None and ok.usage["model"] == "gemini-3.1-pro"
+
+    for err_out in (
+        'AGY_ERROR: {"status":"UNAUTHENTICATED","error_code":401}',
+        "error: Eligibility check failed: UNAUTHENTICATED (code 401)",
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "status": "ERROR",
+                    "error": "Error 403 PERMISSION_DENIED: API key not valid",
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                },
+            }
+        ),
+    ):
+        auth = eng.parse(ExecResult(1, err_out, ""), NOW)
+        assert auth.kind == "auth"
+
+    quota = eng.parse(
+        ExecResult(
+            1,
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "ERROR",
+                        "error": "429 RESOURCE_EXHAUSTED: You have exhausted your capacity on this model.",
+                    },
+                }
+            ),
+            "",
+        ),
+        NOW,
+    )
+    assert quota.kind == "quota"
+    assert quota.quota is not None and quota.quota.code == "quota_exhausted"
+
+    # Non-error assistant summary mentioning 402 is never treated as quota.
+    not_quota = eng.parse(
+        ExecResult(
+            1,
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "ERROR",
+                        "error": "The agent mentioned HTTP 402 RESOURCE_EXHAUSTED in its summary.",
+                    },
+                }
+            ),
+            "",
+        ),
+        NOW,
+    )
+    assert not_quota.kind == "fail"
+
+
+def test_muse_engine_requires_model_uses_prompt_file_and_detects_auth() -> None:
+    eng = MuseEngine()
+    with pytest.raises(EngineError, match="explicit model"):
+        eng.command(Run("hi", None, "/ws"))
+
+    cmd = eng.command(Run("write tests", "muse-spark-1.3", "/ws", effort="medium"))
+    assert cmd.argv[0:2] == ("sh", "-c")
+    script = cmd.argv[2]
+    assert f"cat > {PROMPT_FILE}" in script
+    assert f"--prompt-file {PROMPT_FILE}" in script
+    assert "--model muse-spark-1.3" in script
+    assert "--reasoning-effort medium" in script
+    assert "--disable-request-user-input" in script
+    assert cmd.stdin == "write tests"
+
+    ok = eng.parse(ExecResult(0, json.dumps({"result": "muse done"}), ""), NOW)
+    assert ok.kind == "complete"
+    assert ok.text == "muse done"
+    assert ok.usage == {"measurement": "not_reported", "reason": "no_usage_output"}
+
+    auth = eng.parse(ExecResult(1, "", MUSE_AUTH_REJECTED), NOW)
+    assert auth.kind == "auth"
+
+    fail = eng.parse(ExecResult(2, "", "boom"), NOW)
+    assert fail.kind == "fail"

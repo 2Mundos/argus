@@ -1,0 +1,141 @@
+"""Claude Code headless (`claude -p --output-format stream-json`) as an `Engine`.
+
+The command guard, repeat guard and commit-attribution check are the image's managed
+settings (`/etc/claude-code/managed-settings.json`): the adapter never writes them, it
+refuses to run a turn when they are missing. The credential is the proxy lease token
+in place of the API key or OAuth token (Mode A), or the sentinel login (Mode B).
+"""
+
+import json
+from datetime import datetime
+
+from argus_core.accounts import AccountLease
+from argus_core.quota import sanitize_notice
+
+from argus_worker.sessions import wiring
+from argus_worker.sessions.base import SessionContext
+from argus_worker.sessions.engine import ENVIRONMENT, Command, EngineError, Outcome, Run
+from argus_worker.sessions.exec import ExecResult
+from argus_worker.sessions.failures import claude_quota, derive_claude, json_objects
+from argus_worker.sessions.usage import parse_usage
+from argus_worker.sessions.wiring import Wiring
+
+MANAGED_SETTINGS = "/etc/claude-code/managed-settings.json"
+GUARD_DIR = "/usr/local/lib/argus"
+GUARD_FILES = ("command_guard.py", "repeat_guard.py", "commit_attribution.py")
+
+
+def tail(text: str, limit: int = 300) -> str:
+    return sanitize_notice(" ".join(text.split())[-limit:], limit)
+
+
+def registers_command_guard(settings: object) -> bool:
+    """True when Claude managed settings register `command_guard.py` on PreToolUse Bash."""
+    if not isinstance(settings, dict):
+        return False
+    hooks = settings.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    pre = hooks.get("PreToolUse")
+    if not isinstance(pre, list):
+        return False
+    for entry in pre:
+        if not isinstance(entry, dict):
+            continue
+        matcher = entry.get("matcher")
+        if not isinstance(matcher, str) or "Bash" not in matcher.split("|"):
+            continue
+        inner = entry.get("hooks")
+        if isinstance(inner, list) and any(
+            isinstance(h, dict) and "command_guard.py" in str(h.get("command", ""))
+            for h in inner
+        ):
+            return True
+    return False
+
+
+async def require_guards(ctx: SessionContext) -> None:
+    """The guards are baked into the image; a missing or unhooked one fails the attempt."""
+    paths = [MANAGED_SETTINGS, *(f"{GUARD_DIR}/{f}" for f in GUARD_FILES)]
+    checks = " && ".join(f"test -r {p}" for p in paths)
+    result = await ctx.exec.run(["sh", "-c", f"{checks} && cat {MANAGED_SETTINGS}"])
+    if result.code != 0:
+        raise EngineError(
+            ENVIRONMENT,
+            "env_guard_missing: the image lacks the Claude managed settings or a guard",
+        )
+    try:
+        doc = json.loads(result.stdout)
+    except ValueError as err:
+        raise EngineError(
+            ENVIRONMENT,
+            "env_guard_missing: Claude managed settings is malformed JSON",
+        ) from err
+    if not registers_command_guard(doc):
+        raise EngineError(
+            ENVIRONMENT,
+            "env_guard_missing: Claude managed settings does not register command_guard.py on Bash",
+        )
+
+
+def claude_outcome(
+    result: ExecResult, now: datetime, usage_engine: str = "claude"
+) -> Outcome:
+    events = json_objects(result.stdout)
+    o = derive_claude(events, now)
+    usage = parse_usage(usage_engine, result.stdout)
+    if o.auth_expired_failure is not None:
+        text = o.auth_expired_error or "authentication failed"
+        return Outcome("auth", text, session_id=o.session_id, usage=usage)
+    hit = claude_quota(o, now)
+    if hit is not None:
+        return Outcome("quota", hit.reason, hit, o.session_id, usage)
+    if o.is_error is False:
+        return Outcome(
+            "complete", o.result_text or "", session_id=o.session_id, usage=usage
+        )
+    text = o.result_text if o.is_error else None
+    return Outcome(
+        "fail",
+        text
+        or tail(result.stderr)
+        or f"claude exited with code {result.code} without a result",
+        session_id=o.session_id,
+        usage=usage,
+    )
+
+
+class ClaudeEngine:
+    name = "claude"
+    resumable = True
+
+    def wiring(self, lease: AccountLease, ctx: SessionContext) -> Wiring:
+        return wiring.claude(lease, ctx.proxy)
+
+    async def prepare(self, ctx: SessionContext, env: dict[str, str]) -> None:
+        if env.get("ARGUS_COMMAND_GUARD", "").lower() not in ("0", "off"):
+            await require_guards(ctx)
+
+    def command(self, run: Run) -> Command:
+        argv = [
+            "claude",
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--permission-mode",
+            "bypassPermissions",
+        ]
+        if run.model:
+            argv += ["--model", run.model]
+        if run.effort:
+            argv += ["--effort", run.effort]
+        if run.session_id:
+            argv += ["--resume", run.session_id]
+        return Command(tuple(argv), stdin=run.prompt)
+
+    def parse(self, result: ExecResult, now: datetime) -> Outcome:
+        return claude_outcome(result, now)
+
+    async def close(self) -> None:
+        return None

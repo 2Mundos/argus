@@ -244,9 +244,17 @@ functional until Phase 6:
    loop (attempt fencing, in-place pause and resume for ask and quota, leave on
    SIGTERM) and the `Session` protocol with a scripted fake. Leases are always
    requested with `credential_delivery="proxy"`; the container receives only the
-   opaque proxy token and base URLs. Not done: engine adapters (3c), workspace,
-   checkpoint, relay and delivery code (3d), the launcher, the dashboard source and
-   the engines catalog (3e; NanoClaw ids only until a worker can run).
+   opaque proxy token and base URLs.
+   Step 3c is done in `apps/worker/src/argus_worker/sessions/`:
+   engine adapters `claude.py`, `codex.py`, `paired.py`, `bridge.py` (`custom` and
+   `local`), `cursor.py`, `agy.py`, and `muse.py`, opt-in `dsh` executor behind
+   `ARGUS_DSH_ENABLED=true`, explicit Copilot refusal (`copilot_not_supported`),
+   Credential Proxy wiring (`wiring.py`), recorded-transcript failure/usage
+   parsers (`failures.py`, `usage.py`), dynamic per-lease engine switching in
+   `loop.py` / `runner.py`, and parity/unit suites in `apps/worker/tests/sessions/`.
+   Not done: workspace, checkpoint, relay and delivery code (3d), the launcher,
+   the dashboard source and the engines catalog (3e; NanoClaw ids only until a
+   worker can run).
 5. **Phase 4 (Shadow Dogfooding & Parity Gate):** Run `argus-worker` on preview
    for at least 50 real dogfooding tasks, with at least five on each kept
    engine, alongside NanoClaw. Gate Phase 5 on equal or better first-claim
@@ -292,6 +300,17 @@ functional until Phase 6:
 - When Phase 6 runs `NNNN_retire_nanoclaw.sql`, should retired `nanoclaw` pool
   rows remain visible read-only in the Pools archive view or be soft-archived
   with a one-click "recreate as native worker" action?
+- **Cursor `api_key` host exchange (Phase 3c):** Because `apps/worker` never
+  holds raw provider secrets, exchanging a Cursor `api_key` via
+  `POST https://api2.cursor.sh/auth/exchange_user_api_key` belongs in
+  `apps/api`'s Credential Proxy (`resolver.py` currently raises
+  `proxy_credential_unavailable` per [credential proxy](credential-proxy.spec.md)
+  §3.4 Open items). Decide whether `resolver.py` performs the exchange before
+  Phase 4 or `cursor` `api_key` accounts stay deferred on native workers.
+- **CONNECT proxy delivery fields on claim/lease (Phase 3e):** `ProxySettings`
+  (`connect_url`, `ca_file`, `ca_host_path`) is wired in `apps/worker/sessions/`
+  but `WorkerSettings` / launcher provisioning does not yet populate them from
+  a worker registration or lease payload.
 
 # 5. Constraints
 
@@ -363,8 +382,13 @@ functional until Phase 6:
     `argus-worker-agent:ci` (build-time checks: command guard, commit attribution,
     managed settings, required binaries, each CLI's `--version`) and runs
     `probe-worker-tools.sh` against it. Nothing runs on the image.
+  - Phase 3c: `uv run pytest apps/worker/tests` verifies every kept engine
+    adapter's env/mount wiring (opaque proxy tokens/sentinels only), command
+    arguments, guard/sandbox/hook-trust enforcement, Copilot refusal, `dsh`
+    gating, and quota/auth/usage parity against the recorded fixtures in
+    `integrations/nanoclaw/fixtures/`.
 - Not verified:
-  - Phases 1a (tool relocation) and 1b (standalone image in CI) exist; the image is unused. Credential Proxy
-    engine parity across all eight kept engines, Python worker dogfooding
+  - Phase 1a/1b image in a live container; Phases 3d/3e; Credential Proxy
+    engine parity across live providers and real Docker, Python worker dogfooding
     parity (at least 50 real tasks), security acceptance, and launcher upgrade/migration
     all remain to be verified as each phase ships.

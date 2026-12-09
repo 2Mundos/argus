@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-11-03
+updated: 2026-12-09
 ---
 
 # Claude accounts: import, dedicated login, renewal
@@ -163,6 +163,11 @@ let the operator **renew** an existing one without recreating it:
 - Dashboard: **Add Claude account** (three paths: import file/paste, token with a
   type, dedicated login) and a **Renew** action on each `anthropic` row, which
   opens the same wizard prefilled with that account.
+- Native worker (`apps/worker`): `sessions/claude.py` and `sessions/wiring.py`
+  drive `claude -p --output-format stream-json` using [credential proxy](credential-proxy.spec.md)
+  Mode A (`ANTHROPIC_BASE_URL` for `api_key`) or Mode B (`HTTPS_PROXY` CONNECT
+  and `SSL_CERT_FILE` for subscription tokens) and verify the managed-settings
+  command-guard hook before launch.
 
 ## Verification boundary
 

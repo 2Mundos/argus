@@ -9,11 +9,16 @@ the loop tests drive.
 import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Literal, Protocol
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal, Protocol
 
 from argus_core.accounts import AccountLease
+from argus_core.quota import QuotaHit
 from argus_core.tasks import ClaimedTask, TaskResult
+
+from argus_worker.sessions.exec import Exec
+from argus_worker.sessions.wiring import ProxySettings
 
 
 @dataclass(frozen=True)
@@ -33,6 +38,9 @@ class Directive:
     resource: str | None = None
     until: datetime | None = None
     attempt: int | None = None
+    # A quota directive's classification (`argus_core.quota`): the loop reports its
+    # reason code and reset provenance with the exhaustion.
+    quota: QuotaHit | None = None
 
 
 @dataclass(frozen=True)
@@ -56,7 +64,35 @@ class Call:
 Step = Directive | Wait | Call | None  # None: the session ends without a directive
 
 
+class Reporter(Protocol):
+    """The slice of the API client an adapter reports provider failures through."""
+
+    async def auth_rejected(self, account_id: str, body: dict[str, Any]) -> None: ...
+
+
+@dataclass
+class SessionContext:
+    """What the loop hands a session once the container is up (phase 3c; additive).
+
+    `leases` is keyed by role (`engine`, `executor`). `exec` runs commands in the
+    attempt's container. `engines_dir` is where the Argus engine tools live on the
+    host, for the files an adapter writes into the container.
+    """
+
+    exec: Exec
+    leases: dict[str, AccountLease]
+    workdir: str
+    proxy: ProxySettings = field(default_factory=ProxySettings)
+    reporter: Reporter | None = None
+    engines_dir: Path | None = None
+    now: Callable[[], datetime] = lambda: datetime.now(UTC)
+
+
 class Session(Protocol):
+    def attach(self, ctx: SessionContext) -> None:
+        """Called once, before `start`, with the attempt's container context."""
+        ...
+
     async def start(self, task: ClaimedTask, env: dict[str, str]) -> None: ...
 
     async def next_directive(self) -> Directive | None:
@@ -93,6 +129,10 @@ class ScriptedSession:
     leases: list[AccountLease] = field(default_factory=list)
     flushed: int = 0
     stopped: int = 0
+    ctx: SessionContext | None = None
+
+    def attach(self, ctx: SessionContext) -> None:
+        self.ctx = ctx
 
     async def start(self, task: ClaimedTask, env: dict[str, str]) -> None:
         self.started.append(task)

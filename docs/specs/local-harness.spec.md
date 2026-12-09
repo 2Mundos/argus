@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-11-04
+updated: 2026-12-09
 ---
 
 # Local Strata harness (NanoClaw failover)
@@ -339,6 +339,9 @@ account one endpoint per runtime.
   `argus-local-forward.ts` (engine or executor lease), `anthropic-redirect.mjs`,
   `argus-delegate.mjs` guard and OpenCode settings, `argus.ts` harness/settings
   sync (under NanoClaw `DATA_DIR`), `install.sh` OneCLI wrap.
+- Native worker (`apps/worker`): `sessions/bridge.py` (`BridgeClaudeEngine("local")`
+  + `LocalForward`), `sessions/wiring.py` (`local`, `opencode`, `dsh`), and
+  `sessions/paired.py` (`executor_wiring`) drive local leases without API secrets.
 
 ## Verification boundary
 

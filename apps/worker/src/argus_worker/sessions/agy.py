@@ -1,0 +1,85 @@
+"""Antigravity `agy` (`--output-format stream-json`) as an `Engine`.
+
+The container holds a Gemini API key sentinel or an OAuth token stub; the Credential
+Proxy's path-scoped CONNECT injection supplies the real credential on the wire. The
+same engine runs as a paired executor through `argus-delegate agy` (`paired.py`).
+"""
+
+from datetime import datetime
+
+from argus_core.accounts import AccountKind, AccountLease
+from argus_core.quota import classify_quota
+
+from argus_worker.sessions import wiring
+from argus_worker.sessions.base import SessionContext
+from argus_worker.sessions.claude import tail
+from argus_worker.sessions.engine import Command, Outcome, Run
+from argus_worker.sessions.exec import ExecResult
+from argus_worker.sessions.failures import agy_auth_rejected, json_objects
+from argus_worker.sessions.usage import parse_usage
+from argus_worker.sessions.wiring import Wiring
+
+
+class AgyEngine:
+    name = "agy"
+    resumable = False
+
+    def __init__(self) -> None:
+        self.api_key_mode = False
+
+    def wiring(self, lease: AccountLease, ctx: SessionContext) -> Wiring:
+        self.api_key_mode = lease.kind == AccountKind.API_KEY
+        return wiring.agy(lease, ctx.proxy)
+
+    async def prepare(self, ctx: SessionContext, env: dict[str, str]) -> None:
+        return None
+
+    def command(self, run: Run) -> Command:
+        argv = ["agy"]
+        if self.api_key_mode:
+            argv += ["--settings", '{"modelProvider":"gemini"}']
+        argv += [
+            "--output-format",
+            "stream-json",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+        ]
+        if run.model:
+            argv += ["--model", run.model]
+        if run.effort:
+            argv += ["--effort", run.effort]
+        return Command((*argv, "-p", run.prompt))
+
+    def parse(self, result: ExecResult, now: datetime) -> Outcome:
+        usage = parse_usage("agy", result.stdout)
+        final = next(
+            (
+                e
+                for e in reversed(json_objects(result.stdout))
+                if e.get("event") == "result"
+            ),
+            None,
+        )
+        body = final.get("result") if final else None
+        if isinstance(body, dict) and body.get("status") == "SUCCESS":
+            text = body.get("response")
+            return Outcome(
+                "complete", text if isinstance(text, str) else "", usage=usage
+            )
+        out = f"{result.stdout}\n{result.stderr}"
+        text = tail(out)
+        if agy_auth_rejected(out):
+            return Outcome("auth", text, usage=usage)
+        err_msg = body.get("error") if isinstance(body, dict) else None
+        for candidate in (err_msg, result.stderr):
+            if isinstance(candidate, str) and candidate.strip():
+                for line in candidate.splitlines():
+                    hit = classify_quota(line.strip(), "google", now)
+                    if hit is not None:
+                        return Outcome("quota", hit.reason, hit, usage=usage)
+        return Outcome(
+            "fail", text or f"agy exited with code {result.code}", usage=usage
+        )
+
+    async def close(self) -> None:
+        return None
