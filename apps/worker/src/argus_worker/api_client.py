@@ -481,6 +481,38 @@ class ArgusClient:
     async def auth_rejected(self, account_id: str, body: dict[str, Any]) -> None:
         await self._call("POST", f"/accounts/{account_id}/auth-rejected", body)
 
+    async def refresh_credential(
+        self,
+        account_id: str,
+        *,
+        task_id: str,
+        attempt: int,
+        role: Role,
+        force: bool = False,
+    ) -> AccountLease:
+        """Ask the control plane for a refreshed proxy-delivered lease mid-attempt."""
+        data = await self._call(
+            "POST",
+            f"/accounts/{account_id}/credential/refresh",
+            {
+                "task_id": task_id,
+                "attempt": attempt,
+                "role": role,
+                "force": force,
+            },
+        )
+        refreshed = AccountLease.model_validate(data)
+        if refreshed.provider != "local" and (
+            refreshed.credential or refreshed.proxy is None
+        ):
+            raise ArgusError(
+                409,
+                "lease_not_proxied",
+                f"the refreshed {role} lease for {refreshed.provider} was not delivered "
+                "through the credential proxy",
+            )
+        return refreshed
+
     async def usage(self, account_id: str, body: dict[str, Any]) -> None:
         await self._call("POST", f"/accounts/{account_id}/usage", body)
 

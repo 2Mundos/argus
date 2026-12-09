@@ -62,3 +62,19 @@ Read the hosts and paths it reached from the API log (`credential proxy` lines c
 lease, mode, upstream host and status, never headers or bodies) and compare them with
 the spec tables; update the spec with anything new. Pick the engine's cheapest model.
 Never run this against the preview install.
+
+### Per engine on a native worker (operator step)
+
+Launch the pool with `argus worker setup --native`, run one cheap task per engine, and
+for each check the container (`docker exec`) holds sentinels only (`env`, the engine's
+auth file) and the API log shows the upstream host, path class and status:
+
+| Engine | Smoke argument | Expect |
+| --- | --- | --- |
+| Cursor (`agent`) | `cursor` | `api2.cursor.sh` `/agent.v1.*` allowed; an `api_key` account is refused before the container starts |
+| Agy OAuth / API key | `agy` | `cloudcode-pa` `/v1internal*` or `generativelanguage` `/v1beta/models*` allowed; after expiry one forced refresh, one retry |
+| Muse | `muse` | `api.meta.ai` allowed |
+| Claude login | `claude` | `api.anthropic.com` `/v1/*` allowed |
+| Codex ChatGPT | `codex` | `chatgpt.com` `/backend-api/*` allowed |
+
+Record new hosts or paths in credential-proxy.spec.md Open items; do not widen a scope.

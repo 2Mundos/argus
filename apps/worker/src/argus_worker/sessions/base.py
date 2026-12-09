@@ -41,6 +41,8 @@ class Directive:
     # A quota directive's classification (`argus_core.quota`): the loop reports its
     # reason code and reset provenance with the exhaustion.
     quota: QuotaHit | None = None
+    failed_role: Literal["harness", "executor"] = "harness"
+    execution_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,16 @@ class Reporter(Protocol):
     """The slice of the API client an adapter reports provider failures through."""
 
     async def auth_rejected(self, account_id: str, body: dict[str, Any]) -> None: ...
+
+    async def refresh_credential(
+        self,
+        account_id: str,
+        *,
+        task_id: str,
+        attempt: int,
+        role: Literal["engine", "executor"],
+        force: bool = False,
+    ) -> AccountLease: ...
 
 
 @dataclass

@@ -331,3 +331,24 @@ def test_check_env_rejects_non_opaque_credential_var_and_forbidden_values() -> N
         check_env({"SOME_VAR": "argus-agent-secret"}, FORBIDDEN_VALUES, {"pt-1"})
     with pytest.raises(SpecError):
         check_env({"ARGUS_AGENT_TOKEN": "pt-1"}, (), {"pt-1"})
+
+
+def test_codex_auth_json_last_refresh_is_fresh_and_cursor_api_key_refuses_closed() -> (
+    None
+):
+    from datetime import UTC, datetime
+
+    fixed = datetime(2026, 12, 9, 18, 30, 0, tzinfo=UTC)
+    auth = json.loads(wiring.codex_auth_json(now=fixed))
+    assert auth["last_refresh"] == fixed.isoformat()
+    default_auth = json.loads(wiring.codex_auth_json())
+    parsed = datetime.fromisoformat(default_auth["last_refresh"])
+    assert parsed >= fixed and parsed.tzinfo is not None
+
+    proxy = ProxySettings(
+        connect_url="http://agent-1:pw@172.17.0.1:10256",
+        ca_file="/etc/argus/proxy-ca.pem",
+    )
+    with pytest.raises(WiringError, match="proxy_credential_unavailable") as exc_info:
+        wiring.cursor(_lease("cursor", AccountKind.API_KEY), proxy)
+    assert exc_info.value.reason == "account_unavailable"

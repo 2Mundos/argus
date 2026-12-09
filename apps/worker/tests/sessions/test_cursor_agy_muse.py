@@ -95,6 +95,13 @@ def test_cursor_engine_command_and_parse() -> None:
     expired = eng.parse(ExecResult(1, "", "Error: 401 proxy_credential_expired"), NOW)
     assert expired.kind == "auth"
 
+    unavail = eng.parse(
+        ExecResult(1, "", "proxy_credential_unavailable: Not resolvable yet"),
+        NOW,
+    )
+    assert unavail.kind == "fail"
+    assert unavail.reason == "account_unavailable"
+
 
 def test_agy_engine_api_key_and_oauth_modes_and_parse() -> None:
     eng = AgyEngine()
@@ -130,6 +137,7 @@ def test_agy_engine_api_key_and_oauth_modes_and_parse() -> None:
     for err_out in (
         'AGY_ERROR: {"status":"UNAUTHENTICATED","error_code":401}',
         "error: Eligibility check failed: UNAUTHENTICATED (code 401)",
+        "401 proxy_credential_expired",
         json.dumps(
             {
                 "event": "result",
@@ -143,6 +151,25 @@ def test_agy_engine_api_key_and_oauth_modes_and_parse() -> None:
     ):
         auth = eng.parse(ExecResult(1, err_out, ""), NOW)
         assert auth.kind == "auth"
+
+    silent_401 = eng.parse(
+        ExecResult(
+            0,
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "response": "⚠ UNAUTHENTICATED: Expected OAuth 2 access token, login cookie or other valid authentication credential.",
+                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                    },
+                }
+            ),
+            "",
+        ),
+        NOW,
+    )
+    assert silent_401.kind == "auth"
 
     quota = eng.parse(
         ExecResult(

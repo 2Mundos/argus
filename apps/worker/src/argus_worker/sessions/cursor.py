@@ -72,7 +72,10 @@ class CursorEngine:
             if isinstance(text, str) and text
             else tail(result.stderr + result.stdout)
         )
-        if auth_rejected_text(f"{result.stderr}\n{text}"):
+        combined = f"{result.stderr}\n{text}"
+        if "proxy_credential_unavailable" in combined:
+            return Outcome("fail", text, usage=usage, reason="account_unavailable")
+        if auth_rejected_text(combined):
             return Outcome("auth", text, usage=usage)
         return Outcome(
             "fail", text or f"agent exited with code {result.code}", usage=usage

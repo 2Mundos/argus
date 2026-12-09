@@ -51,6 +51,7 @@ class DockerExec:
         self.container = container
         self.opaque_values = set(opaque_values)
         self.forbidden_values = tuple(forbidden_values)
+        self._ensured_tmpdirs: set[str] = set()
 
     def allow(self, values: Collection[str]) -> None:
         """Accept more opaque values (the token of a lease applied mid-attempt)."""
@@ -66,6 +67,13 @@ class DockerExec:
     ) -> ExecResult:
         env = env or {}
         check_env(env, self.forbidden_values, self.opaque_values)
+        if (tmpdir := env.get("TMPDIR")) and tmpdir not in self._ensured_tmpdirs:
+            self._ensured_tmpdirs.add(tmpdir)
+            code, _out, err = await self.docker.run(
+                "exec", self.container, "mkdir", "-p", tmpdir
+            )
+            if code != 0:
+                raise DockerError(f"creating {tmpdir} failed: {err.strip()[:200]}")
         args = ["exec", "-i"]
         if cwd:
             args += ["-w", cwd]

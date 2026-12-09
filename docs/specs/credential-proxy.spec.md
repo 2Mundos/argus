@@ -446,13 +446,24 @@ When the Credential Proxy is enabled and `ARGUS_GOOGLE_REFRESH_INTERVAL_S > 0`
 OAuth credentials within `REFRESH_MARGIN` (10 min) on the shared
 `GoogleTokenRefresher` and emits `account.credential_rotated`, so `LeaseResolver`
 evicts its cache and Google OAuth tokens stay fresh between claims.
+Mode B engines on native workers: offline end-to-end tests
+(`apps/worker/tests/test_mode_b_e2e.py`) run the real worker wiring for Cursor, Agy
+(OAuth and API key), Muse, Claude login and Codex ChatGPT login through the real
+in-process proxy and fake TLS upstreams. They assert the real credential reaches the
+fake upstream only on the allowed host and path, the container holds sentinels only,
+a disallowed path gets `403 path_scope_denied` with no injection, and another host is
+an opaque tunnel. An Agy `401` on the native path forces one `credential/refresh`
+(proxy delivery only) and one retry, then fails over. The Cursor `api_key` exchange
+stays unbuilt.
 Still missing: Phase 4–6 OneCLI removal, `argus-worker` packaging, and the
 live check of each engine (below).
 
 ### Open items
 
 - **Live verification.** Every engine in §4 was verified offline only, against
-  fake upstreams. The real answer, real OAuth refresh and the hosts a full model
+  fake upstreams, including end to end through the native worker wiring
+  (`test_mode_b_e2e.py`); no real engine CLI has yet run in the agent image
+  through the proxy. The real answer, real OAuth refresh and the hosts a full model
   turn reaches need the operator step in the runbook
   (`packages/worker-tools/security/CREDENTIAL-PROXY-RUNBOOK.md`, layer 3).
 - **Claude extra paths (owner decision).** `api.anthropic.com/api/*` and

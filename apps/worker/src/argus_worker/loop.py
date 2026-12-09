@@ -11,11 +11,12 @@ import contextlib
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
 from argus_core.accounts import AccountLease, ExhaustedReport
 from argus_core.agents import AgentRuntime, AgentState
+from argus_core.execution_chains import ExecutionReport
 from argus_core.logging import (
     log_context,
     log_span,
@@ -52,6 +53,40 @@ MAX_TRANSIENT_RETRIES = 3
 # Providers the credential proxy deliberately does not carry: a `local` lease holds no
 # secret and is used as delivered.
 UNPROXIED_PROVIDERS = frozenset({"local"})
+
+
+ExecutionReason = Literal[
+    "quota",
+    "provider_unavailable",
+    "auth_missing",
+    "auth_expired",
+    "not_installed",
+    "model_not_served",
+    "provider_protocol",
+    "provider_transport",
+]
+
+_EXECUTION_REASONS: dict[str | None, ExecutionReason] = {
+    "quota": "quota",
+    "provider_unavailable": "provider_unavailable",
+    "auth_missing": "auth_missing",
+    "auth_expired": "auth_expired",
+    "not_installed": "not_installed",
+    "model_not_served": "model_not_served",
+    "provider_protocol": "provider_protocol",
+    "provider_transport": "provider_transport",
+}
+
+
+def _map_execution_reason(fail_reason: str, exec_reason: str | None) -> ExecutionReason:
+    mapped = _EXECUTION_REASONS.get(exec_reason)
+    if mapped is not None:
+        return mapped
+    return (
+        "provider_unavailable"
+        if fail_reason == "account_unavailable"
+        else "provider_protocol"
+    )
 
 
 def _connect_secrets(connect_url: str | None) -> list[str]:
@@ -629,6 +664,42 @@ class Worker:
 
     # -- directives ----------------------------------------------------------------
 
+    async def _deliver_failure_directive(
+        self,
+        cur: Attempt,
+        d: Directive,
+        attempt: int,
+        err_msg: str,
+        fail_reason: str,
+        *,
+        failed_role: str = "harness",
+        exec_reason: str | None = None,
+    ) -> None:
+        task = cur.task
+        if task.execution is not None and fail_reason in (
+            "account_unavailable",
+            "provider_failure",
+            "runtime_switch_failed",
+        ):
+            await self._teardown(cur)
+            reason = _map_execution_reason(fail_reason, exec_reason)
+            report = ExecutionReport(
+                attempt=attempt,
+                generation=task.execution.generation,
+                action="advance",
+                stopped=True,
+                failed_role="executor" if failed_role == "executor" else "harness",
+                reason=reason,
+                detail=err_msg[:300] or None,
+            )
+            await self._send(
+                cur, d, lambda: self.client.report_execution(task.id, report)
+            )
+            return
+        await self._send(
+            cur, d, lambda: self.client.fail(task.id, attempt, err_msg, fail_reason)
+        )
+
     async def _handle(self, cur: Attempt, d: Directive) -> bool:
         """Deliver one directive. True ends the attempt."""
         task = cur.task
@@ -636,6 +707,26 @@ class Worker:
         if d.kind == "complete":
             result = d.result or TaskResult(summary=d.text or "done")
             await self._before_terminal(task, cur.container, "complete", result.summary)
+            if (fn := getattr(self.hooks, "consume_executor_failure", None)) and (
+                failure := fn()
+            ) is not None:
+                err_msg, fail_reason, exec_reason = failure
+                await self._deliver_failure_directive(
+                    cur,
+                    d,
+                    attempt,
+                    err_msg,
+                    fail_reason,
+                    failed_role="executor",
+                    exec_reason=exec_reason,
+                )
+                return True
+            if (fn := getattr(self.hooks, "consume_executor_recovery", None)) and fn():
+                await cur.session.inject(
+                    "[Argus] The delegated Google executor credential was refreshed after a 401; "
+                    "repeat your delegation step and continue."
+                )
+                raise Nudged
             await self._send(
                 cur, d, lambda: self.client.complete(task.id, attempt, result)
             )
@@ -646,12 +737,34 @@ class Worker:
                 await self._before_terminal(task, cur.container, "fail", d.text)
                 or d.text
             )
-            await self._send(
+            if (fn := getattr(self.hooks, "consume_executor_failure", None)) and (
+                failure := fn()
+            ) is not None:
+                err_msg, fail_reason, exec_reason = failure
+                await self._deliver_failure_directive(
+                    cur,
+                    d,
+                    attempt,
+                    err_msg,
+                    fail_reason,
+                    failed_role="executor",
+                    exec_reason=exec_reason,
+                )
+                return True
+            if (fn := getattr(self.hooks, "consume_executor_recovery", None)) and fn():
+                await cur.session.inject(
+                    "[Argus] The delegated Google executor credential was refreshed after a 401; "
+                    "repeat your delegation step and continue."
+                )
+                raise Nudged
+            await self._deliver_failure_directive(
                 cur,
                 d,
-                lambda: self.client.fail(
-                    task.id, attempt, err_msg, d.reason or "worker_fail"
-                ),
+                attempt,
+                err_msg,
+                d.reason or "worker_fail",
+                failed_role=d.failed_role,
+                exec_reason=d.execution_reason,
             )
             return True
         if d.kind == "block":
@@ -702,6 +815,29 @@ class Worker:
 
     async def _quota(self, cur: Attempt, d: Directive, attempt: int) -> bool:
         task = cur.task
+        if task.execution is not None:
+            reason = (
+                "auth_expired"
+                if d.quota is not None and d.quota.code == "auth_expired"
+                else "quota"
+            )
+            await self._teardown(cur)
+            report_exec = ExecutionReport(
+                attempt=attempt,
+                generation=task.execution.generation,
+                action="advance",
+                stopped=True,
+                failed_role=d.failed_role,
+                reason=reason,
+                until=d.until,
+                detail=d.text[:300] or None,
+            )
+            exec_res = await self._send(
+                cur, d, lambda: self.client.report_execution(task.id, report_exec)
+            )
+            if exec_res.paused and not await self._wait_resumed(cur):
+                return True
+            return not exec_res.paused
         account_id = cur.engine_lease.account_id if cur.engine_lease else ""
         providers = self.factory.runtime_providers
         report = ExhaustedReport(
