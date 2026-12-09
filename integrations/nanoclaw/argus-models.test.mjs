@@ -7,7 +7,7 @@ import { registerHooks, stripTypeScriptTypes } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { loadPolicy, selectModel } from "./engines/model-policy.mjs";
+import { loadPolicy, selectModel } from "../../packages/worker-tools/engines/model-policy.mjs";
 
 registerHooks({
   load(url, context, next) {
@@ -34,11 +34,15 @@ registerHooks({
     const sibling = /^\.\/(argus-[\w-]+)\.js$/.exec(specifier);
     if (sibling)
       return { shortCircuit: true, url: new URL(`./${sibling[1]}.ts`, import.meta.url).href };
-    if (specifier === "./model-policy.mjs")
+    // Argus-owned tools moved to packages/worker-tools/; the installed layout copies them back beside the channel.
+    const tool = /^\.\/((?:engines\/)?[\w-]+\.mjs)$/.exec(specifier);
+    if (tool) {
+      const name = tool[1] === "model-policy.mjs" ? "engines/model-policy.mjs" : tool[1];
       return {
         shortCircuit: true,
-        url: new URL("./engines/model-policy.mjs", import.meta.url).href,
+        url: new URL(`../../packages/worker-tools/${name}`, import.meta.url).href,
       };
+    }
     const stubs = {
       "../db/messaging-groups.js":
         "export async function getMessagingGroupByPlatform(){return {id:'mg'}}; export async function getMessagingGroupAgents(){return [{agent_group_id:'ag'}]}",

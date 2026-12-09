@@ -9,8 +9,9 @@ from pathlib import Path
 import pytest
 
 ENGINES = Path(__file__).resolve().parents[1] / "engines"
+TOOLS = Path(__file__).resolve().parents[3] / "packages" / "worker-tools" / "engines"
 PROBE = ENGINES / "probe-managed-settings.sh"
-SHIPPED = json.loads((ENGINES / "claude-managed-settings.json").read_text())
+SHIPPED = json.loads((TOOLS / "claude-managed-settings.json").read_text())
 DOCKERFILE = (ENGINES / "Dockerfile.tools-layer").read_text()
 
 
@@ -33,7 +34,7 @@ def _variant(mutate) -> dict:
 
 
 def test_shipped_settings_pass() -> None:
-    assert _probe(str(ENGINES / "claude-managed-settings.json")).returncode == 0
+    assert _probe(str(TOOLS / "claude-managed-settings.json")).returncode == 0
 
 
 @pytest.mark.parametrize(

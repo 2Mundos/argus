@@ -1,4 +1,4 @@
-"""Repeat guard log counter (integrations/nanoclaw/engines/repeat_guard_counts.py),
+"""Repeat guard log counter (packages/worker-tools/engines/repeat_guard_counts.py),
 exercised on sample lines and through the real script."""
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ENGINES = Path(__file__).resolve().parents[1] / "engines"
+ENGINES = Path(__file__).resolve().parents[3] / "packages" / "worker-tools" / "engines"
 SCRIPT = ENGINES / "repeat_guard_counts.py"
 spec = importlib.util.spec_from_file_location("repeat_guard_counts", SCRIPT)
 assert spec and spec.loader

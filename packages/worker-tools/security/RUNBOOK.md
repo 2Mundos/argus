@@ -21,7 +21,7 @@ v2 has never been loaded. On a non-offline run with `codex` + `bun` present,
 installed provider; a denial failure there is a **`failed`** receipt. That receipt
 does **not** authorize deploy or activation.
 
-Run from the Argus repo root (or `integrations/nanoclaw/security/` for the detail scripts).
+Run from the Argus repo root (or `packages/worker-tools/security/` for the detail scripts).
 Image example: `argus-nanoclaw-agent:radar-74b160e-deadline7200`. No `--privileged`, no
 `SYS_ADMIN`, no global sysctl, no `unconfined`, no Docker restart.
 
@@ -86,7 +86,7 @@ Detail scripts below remain the authoritative procedure for each piece the runne
 
 ## 1. Install and load the profile (root)
 ```bash
-cd integrations/nanoclaw/security
+cd packages/worker-tools/security
 sudo apparmor_parser -QK -S argus-codex-worker.apparmor >/dev/null   # re-validate as root
 sudo install -m 0644 -o root -g root argus-codex-worker.apparmor /etc/apparmor.d/argus-codex-worker
 sudo apparmor_parser -r -W /etc/apparmor.d/argus-codex-worker
@@ -234,7 +234,7 @@ measures clean; until then it stays `pending` / `blocked`.
 
 ## Offline-only detail (also under step 0 `--offline`)
 ```bash
-cd integrations/nanoclaw/security
+cd packages/worker-tools/security
 scripts/validate-offline.sh
 scripts/verify-install.sh /path/to/nanoclaw-git-checkout   # disposable fixture: install.sh twice + tsc + driver tests
 ```

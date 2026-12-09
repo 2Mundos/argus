@@ -103,7 +103,7 @@ checkpoint resume.
 
 # 6. Implementation Consequences
 
-- `integrations/nanoclaw/gitea-api.mjs` (and GitHub helper): `repo-preflight
+- `packages/worker-tools/gitea-api.mjs` (and GitHub helper): `repo-preflight
   --access read|write`.
 - `integrations/nanoclaw/argus-repo-preflight.ts`: pass `--access`, assert read or
   write verdicts.

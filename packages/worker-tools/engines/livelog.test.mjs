@@ -659,7 +659,7 @@ test("codex exec: the captured unauthenticated stream (0.162.1) reads as retries
   const raw = fs.readFileSync(
     path.join(
       path.dirname(fileURLToPath(import.meta.url)),
-      "../fixtures/codex-0.162.1/exec-unauth.sanitized.jsonl",
+      "../../../integrations/nanoclaw/fixtures/codex-0.162.1/exec-unauth.sanitized.jsonl",
     ),
   );
   const got = [];

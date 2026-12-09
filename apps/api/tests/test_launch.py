@@ -545,7 +545,7 @@ def test_mcp_discovery_and_launch(client: TestClient) -> None:
 GUARD = "/etc/claude-code/managed-settings.json"
 SHIPPED_GUARD = (
     Path(__file__).parents[3]
-    / "integrations/nanoclaw/engines/claude-managed-settings.json"
+    / "packages/worker-tools/engines/claude-managed-settings.json"
 ).read_text()
 
 

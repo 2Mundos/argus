@@ -269,8 +269,8 @@ why you are here.
   `prompt_trust`; worker child tasks await approval
 - [Codex worker sandbox profile (candidate)](specs/codex-sandbox-profile.spec.md) —
   default-on AppArmor/seccomp candidates so Codex's Bubblewrap can run in a
-  worker (`off` escape hatch); [provenance](../integrations/nanoclaw/security/PROVENANCE.md)
-  and [runbook](../integrations/nanoclaw/security/RUNBOOK.md)
+  worker (`off` escape hatch); [provenance](../packages/worker-tools/security/PROVENANCE.md)
+  and [runbook](../packages/worker-tools/security/RUNBOOK.md)
 - [Browser-helper validation assets](specs/browser-helper-validation.spec.md) —
   opt-in check of a sandbox-ON Chromium in a hardened container with a candidate
   seccomp profile; validation only, no approval, no runtime wiring

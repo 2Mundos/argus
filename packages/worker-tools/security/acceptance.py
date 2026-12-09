@@ -34,12 +34,10 @@ DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 OUTPUT_CAP = 4096
 MAX_CHECKS = 32
 RULE_MARKERS = ("bwrap", "CapEff", "NoNewPrivs", "seccomp", "imageDigest", "uid")
-PREFLIGHT_TS = (
-    Path(__file__).resolve().parent.parent
-    / "tests"
-    / "e2e"
-    / "installed-provider-preflight.ts"
-)
+SECURITY = Path(__file__).resolve().parent
+DEFAULT_REPO = SECURITY.parent.parent.parent
+NANOCLAW = DEFAULT_REPO / "integrations" / "nanoclaw"
+PREFLIGHT_TS = NANOCLAW / "tests" / "e2e" / "installed-provider-preflight.ts"
 SECRETS = [
     (re.compile(r"/mcp/[A-Za-z0-9_-]+"), "/mcp/<redacted>"),
     (re.compile(r"//[^/@\s]+@"), "//<redacted>@"),
@@ -48,10 +46,6 @@ SECRETS = [
         r"\1: <redacted>",
     ),
 ]
-
-SECURITY = Path(__file__).resolve().parent
-NANOCLAW = SECURITY.parent
-DEFAULT_REPO = NANOCLAW.parent.parent
 
 HOOK_TRUST_E2E_ACTION = (
     "install codex and bun on PATH, then run without --offline "

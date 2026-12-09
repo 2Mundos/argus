@@ -158,7 +158,7 @@ account's configured `base_url` with the leased API key held only in host memory
 
 # 6. Implementation Consequences
 
-- `integrations/nanoclaw/engines/anthropic-openai-bridge.mjs` and tests.
+- `packages/worker-tools/engines/anthropic-openai-bridge.mjs` and tests.
 - `integrations/nanoclaw/argus-custom-harness.ts`, `argus-custom-bridge.ts`, tests.
 - `argus-accounts.ts` (`custom` mapping, `runtime_providers`, quota patterns),
   `argus.ts` (lease settings, bridge lifecycle, model-policy context),
@@ -173,7 +173,7 @@ account's configured `base_url` with the leased API key held only in host memory
 ## Verification boundary
 
 - Commands:
-  - `node --test integrations/nanoclaw/engines/anthropic-openai-bridge.test.mjs integrations/nanoclaw/engines/argus-delegate.test.mjs`
+  - `node --test packages/worker-tools/engines/anthropic-openai-bridge.test.mjs packages/worker-tools/engines/argus-delegate.test.mjs`
   - `make test-docker` (real-Docker bridge reachability; needs a Docker daemon)
   - `make test` runs the whole Python and Node suite.
 - Verified: unit level for the message translation and the delegate, and one

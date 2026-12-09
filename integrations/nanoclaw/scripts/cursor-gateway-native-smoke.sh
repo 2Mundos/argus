@@ -10,9 +10,9 @@ ONECLI_NAME="${ARGUS_CURSOR_ONECLI_CONTAINER:-argus-cursor-scratch-onecli}"
 NET="${ARGUS_CURSOR_DOCKER_NETWORK:-argus-cursor-scratch-net}"
 IMAGE="${ARGUS_CURSOR_PROBE_IMAGE:-argus-nanoclaw-agent:99e6c88-gitea}"
 UP_LOG="$WORK/logs/upstream.jsonl"
-DELEGATE="$ROOT/integrations/nanoclaw/engines/argus-delegate.mjs"
-POLICY="$ROOT/integrations/nanoclaw/engines/model-policy.mjs"
-POLICY_DEFAULTS="$ROOT/integrations/nanoclaw/engines/model-policy.defaults.json"
+DELEGATE="$ROOT/packages/worker-tools/engines/argus-delegate.mjs"
+POLICY="$ROOT/packages/worker-tools/engines/model-policy.mjs"
+POLICY_DEFAULTS="$ROOT/packages/worker-tools/engines/model-policy.defaults.json"
 
 if ! docker inspect "$ONECLI_NAME" >/dev/null 2>&1; then
   echo "native smoke: $ONECLI_NAME not running" >&2

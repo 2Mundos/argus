@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-ENGINES = Path(__file__).resolve().parents[1] / "engines"
+ENGINES = Path(__file__).resolve().parents[3] / "packages" / "worker-tools" / "engines"
 MODULE = ENGINES / "commit_attribution.py"
 PRODUCTION_HOOKS = "/usr/local/lib/argus/git-hooks"
 PRODUCTION_GIT = "/usr/local/lib/argus/bin/git"

@@ -19,7 +19,7 @@ from typing import NamedTuple
 ROOT = Path(__file__).resolve().parent.parent
 SCAN_DIRS = ("apps/api", "packages/core", "scripts")
 # TS/JS tests: a line scan (no parser), same rules where they apply.
-SCRIPT_DIRS = ("integrations/nanoclaw", "apps/dashboard/src")
+SCRIPT_DIRS = ("integrations/nanoclaw", "packages/worker-tools", "apps/dashboard/src")
 SCRIPT_SUFFIXES = (".test.ts", ".test.tsx", ".test.mjs")
 SKIP_PARTS = {".venv", "node_modules", "__pycache__", "dist", "build"}
 

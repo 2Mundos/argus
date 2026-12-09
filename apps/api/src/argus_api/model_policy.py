@@ -1,7 +1,7 @@
 """Preferred models: read and edit the model policy (docs/specs/model-selection.spec.md).
 
-Validation and the revision mirror integrations/nanoclaw/engines/model-policy.mjs;
-integrations/nanoclaw/engines/model-policy.fixture.json pins both to the same revisions.
+Validation and the revision mirror packages/worker-tools/engines/model-policy.mjs;
+packages/worker-tools/engines/model-policy.fixture.json pins both to the same revisions.
 """
 
 import hashlib
@@ -29,7 +29,7 @@ SCOPES = ("harness", "implementation")
 # what it was without them. Order is canonical (mirrors model-policy.mjs).
 OPTIONAL_SCOPES = ("trivial", "hard_harness", "hard_implementation")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
-DEFAULTS_REL = "integrations/nanoclaw/engines/model-policy.defaults.json"
+DEFAULTS_REL = "packages/worker-tools/engines/model-policy.defaults.json"
 
 Policy = dict[str, dict[str, list[str]]]
 

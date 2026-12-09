@@ -29,7 +29,7 @@ export const CODEX_SANDBOX_PROFILE = "codex-bwrap" as const;
 export const CODEX_SANDBOX_OFF = "off" as const;
 export type SecurityProfileId = typeof CODEX_SANDBOX_PROFILE;
 
-/** The name `apparmor_parser` loads from integrations/nanoclaw/security/argus-codex-worker.apparmor. */
+/** The name `apparmor_parser` loads from packages/worker-tools/security/argus-codex-worker.apparmor. */
 export const APPARMOR_PROFILE_NAME = "argus-codex-worker";
 export const SECCOMP_FILE_NAME = "argus-codex-worker.seccomp.json";
 

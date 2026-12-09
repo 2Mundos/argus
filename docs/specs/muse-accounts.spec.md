@@ -247,7 +247,7 @@ No secret value appears below.
 
 - Commands:
   - `uv run pytest -q -p no:cacheprovider packages/core/tests/test_muse_auth.py`
-  - `node --test integrations/nanoclaw/engines/argus-delegate.test.mjs`
+  - `node --test packages/worker-tools/engines/argus-delegate.test.mjs`
   - `deploy/nanoclaw-host/build-release.sh <tag>` runs the channel and ACP
     provider suites.
   - `make test` runs the whole Python and Node suite.

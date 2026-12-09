@@ -94,6 +94,11 @@
     ],
     "packages/api-client/": [".json", ".md"],
     "packages/api-client/src/": [".ts"],
+    "packages/worker-tools/": [".mjs", ".mts", ".md", ".py", ".sh"],
+    "packages/worker-tools/engines/": [".json", ".mjs", ".mts", ".py", "argus-git", "commit-msg"],
+    "packages/worker-tools/engines/fixtures/": [".README.md", ".json", ".jsonl", ".md", ".txt"],
+    "packages/worker-tools/fixtures/": [".bin", ".json", ".jsonl", ".md", ".txt"],
+    "packages/worker-tools/security/": [".apparmor", ".json", ".md", ".py", ".sh"],
     "packages/core/": [".json", ".py", ".toml"],
     "packages/core/src/": [".py", "argus-test-services"],
     "scripts/": [".json", ".jsonl", ".mjs", ".py", ".sh", ".ts"],
@@ -155,7 +160,8 @@
     "apps/dashboard/public/",
     "assets/",
     "docs/",
-    "integrations/nanoclaw/fixtures/"
+    "integrations/nanoclaw/fixtures/",
+    "packages/worker-tools/fixtures/"
   ],
   "binary_message": "{path} is a binary file outside the directories that hold binaries (binary_dirs: {allowed}). Do not commit it; images belong in assets/ or docs/, anything else is generated and stays out of the repo"
 }

@@ -137,7 +137,7 @@ on create and replace, and deliver it to the **delegated** Cursor CLI
 - Verified: unit and fake-API level. Import validation and the `executor` lease run
   against an in-memory database and store; the channel stub and delegate run with fake
   credentials (`integrations/nanoclaw/argus-cursor-stub.test.ts` only in a provisioned NanoClaw
-  checkout, `integrations/nanoclaw/engines/argus-delegate.test.mjs` under `node --test`).
+  checkout, `packages/worker-tools/engines/argus-delegate.test.mjs` under `node --test`).
 - Not verified: a live Cursor model call (none runs in CI); the fleet acceptance (native
   CLI exit code 0 and a controlled nonce echo), recorded in
   [the Cursor fleet smoke](../runbooks/2026-10-18.cursor-fleet-smoke.ref.md); any

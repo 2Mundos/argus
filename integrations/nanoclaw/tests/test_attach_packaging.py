@@ -10,7 +10,8 @@ import re
 from pathlib import Path
 
 NANOCLAW = Path(__file__).resolve().parents[1]
-CLI = (NANOCLAW / "argus-task.mjs").read_text()
+TOOLS = Path(__file__).resolve().parents[3] / "packages" / "worker-tools"
+CLI = (TOOLS / "argus-task.mjs").read_text()
 RELAY = (NANOCLAW / "argus-attach-relay.ts").read_text()
 
 
@@ -41,15 +42,15 @@ def test_cli_and_relay_agree_on_the_bridge_files() -> None:
 
 
 def test_cli_ships_in_every_image_path() -> None:
-    assert (NANOCLAW / "argus-task.mjs").exists()
+    assert (TOOLS / "argus-task.mjs").exists()
     layer = (NANOCLAW / "engines/Dockerfile.tools-layer").read_text()
     assert "COPY --chmod=0755 argus-task.mjs /usr/local/bin/argus-task" in layer
     assert (
-        'cp "$here/../argus-task.mjs"'
+        'cp "$tools/argus-task.mjs"'
         in (NANOCLAW / "engines/build-project-image.sh").read_text()
     )
     assert (
-        'task_src="$here/argus-task.mjs"'
+        'task_src="$tools/argus-task.mjs"'
         in (NANOCLAW / "install-gitea-api.sh").read_text()
     )
 

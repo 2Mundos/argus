@@ -30,6 +30,8 @@ const REPO = "https://git.example.com/team/project";
 const ENV = {
   ARGUS_REPOSITORY_URL: REPO,
   ARGUS_REPOSITORIES_JSON: JSON.stringify({ p: REPO }),
+  // The bridge dir is this file's dir: keep a live claim's stored process out of the tests.
+  ARGUS_MODEL_POLICY_FILE: join(tmpdir(), "argus-task-test-bridge", "argus-model-policy.json"),
 };
 const API = "/api/v1/repos/team/project";
 const HEAD = "a".repeat(40);
@@ -2208,7 +2210,13 @@ describe("usage", () => {
 
 describe("delivery process", () => {
   const fixture = JSON.parse(
-    readFileSync(new URL("./fixtures/delivery-process/ci-waiting.json", import.meta.url), "utf8"),
+    readFileSync(
+      new URL(
+        "../../integrations/nanoclaw/fixtures/delivery-process/ci-waiting.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
   );
   const env = { ...ENV, [PROCESS_ENV]: JSON.stringify(fixture.process) };
 

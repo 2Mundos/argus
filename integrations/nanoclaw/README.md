@@ -65,7 +65,7 @@ names the one that matches the repository. The commands, exit codes and the oper
 are in [the Gitea helper spec](../../docs/specs/gitea-helper.spec.md), and the GitHub
 differences, token permissions and rollout in
 [GitHub repositories](../../docs/specs/github-repositories.spec.md). Their offline tests run
-with `node --test integrations/nanoclaw/gitea-api.test.mjs integrations/nanoclaw/github-api.test.mjs`
+with `node --test packages/worker-tools/gitea-api.test.mjs packages/worker-tools/github-api.test.mjs`
 (also part of `pnpm test`).
 
 ### Codex sandbox profile (default on for Codex agents)

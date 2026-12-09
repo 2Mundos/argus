@@ -737,7 +737,7 @@ fallback, and a listener bound only at that address with it in `proxy-url`) and
   server in the session config with neither token nor URL in the prompt or logs),
   the `integrationLines` prompt stating delegated runs do not inherit MCP servers
   with no grant URL or token in the rendered text, plus
-  `node --test integrations/nanoclaw/engines/argus-delegate.test.mjs` (no executor
+  `node --test packages/worker-tools/engines/argus-delegate.test.mjs` (no executor
   spawn carries MCP configuration) and `tests/test_command_guard.py`.
 - End to end: `ARGUS_TEST_KUBECTL=<kubectl> uv run pytest
   apps/api/tests/test_integration_kubectl_e2e.py` runs the API, the channel module and

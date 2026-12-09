@@ -184,7 +184,7 @@ on create and replace, and deliver it to the **delegated** GitHub Copilot CLI
 - Verified: unit and fake-API level only. Token-shape validation, the executor lease
   and the dashboard form run against an in-memory database and store; the delegate and
   stub are covered by `integrations/nanoclaw/argus-copilot-stub.test.ts` and
-  `integrations/nanoclaw/engines/argus-delegate.test.mjs` with fake credentials (the first runs only in
+  `packages/worker-tools/engines/argus-delegate.test.mjs` with fake credentials (the first runs only in
   a provisioned NanoClaw checkout).
 - Not verified: the real GitHub Copilot CLI with a real token, including which token
   types it accepts today; a delegated job in a real worker; any production node.

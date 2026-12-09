@@ -86,15 +86,15 @@ memory `SessionStart` hooks it registers.
 - `integrations/nanoclaw/engines/install-engines.sh` copies the overlay and runs the
   patcher after `patch-codex-cli-path.py`.
 - `integrations/nanoclaw/install.sh` (env allowlist),
-  `integrations/nanoclaw/security/scripts/verify-install.sh` (no-bypass check).
-- `integrations/nanoclaw/security/acceptance.py` (+
+  `packages/worker-tools/security/scripts/verify-install.sh` (no-bypass check).
+- `packages/worker-tools/security/acceptance.py` (+
   `integrations/nanoclaw/tests/test_security_acceptance.py`): unified operator
   acceptance with the sandbox profile runner; `make codex-security-acceptance`.
 
 ## Verification boundary
 
 - **Operator entry point:** `make codex-security-acceptance` →
-  `integrations/nanoclaw/security/acceptance.py`. One runner proves (or honestly
+  `packages/worker-tools/security/acceptance.py`. One runner proves (or honestly
   blocks) the sandbox profile **and** the trusted guard hook together. Layers:
   - **Deterministic** (`--offline`, CI-safe): `bun test overlays/codex-hook-trust.test.ts
     tests/e2e/installed-provider-preflight.test.ts`; `pytest

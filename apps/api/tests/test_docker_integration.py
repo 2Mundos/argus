@@ -400,7 +400,7 @@ def test_custom_bridge_published_port_reaches_agent_containers() -> None:
     from argus_api.fleet.runtimes import CUSTOM_BRIDGE_PORT
     from argus_api.fleet.targets import HOST_GATEWAY, ContainerSpec, DockerTarget, Mount
 
-    engines = ROOT / "integrations/nanoclaw/engines"
+    engines = ROOT / "packages/worker-tools/engines"
     net = f"argus-it-bridge-{uuid.uuid4().hex[:8]}"
     key = uuid.uuid4().hex + uuid.uuid4().hex
     subprocess.run(
