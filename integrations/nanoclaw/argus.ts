@@ -278,7 +278,9 @@ export const SUMMARY_MAX_CHARS = 10_000;
 const PROGRESS_MAX_CHARS = 2000;
 const PROGRESS_MIN_INTERVAL_MS = 10_000; // Argus allows one progress note per 10 s
 const CLAIM_WAIT_S = 20;
-const PRIOR_RECHECKS = 5; // re-reads of an unreported earlier checkpoint step before the fence blocks
+// Re-reads of an unreported earlier checkpoint step before the fence blocks: 35 x 2 s = 70 s,
+// beyond the 10-40 s an old worker takes to save its checkpoint after its claim ended.
+const PRIOR_RECHECKS = 35;
 const MAX_PAGE_CHARS = 4000;
 const MAX_PAGES_INLINED = 3;
 const MAX_RESENDS = 3; // already_answered re-injects; mid-attempt account switch removed
@@ -4263,14 +4265,12 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
     let restoredWork = false;
     let restoreProof: RestoreProof | undefined;
     let preservationProof: PreservationProof | undefined;
-    if (needsWrite && storeRoot && task.attempt > 1) {
-      // A retry resumes the previous attempt's unpublished work before anything else
-      // touches the workspace; an untrusted checkpoint blocks instead of being ignored.
+    const restoreCheckpoint = async () => {
       const restored = await restoreTaskWorkspace({
         groupDir,
-        storeRoot,
+        storeRoot: storeRoot as string,
         taskId: task.id,
-        repositoryUrl: task.repository_url,
+        repositoryUrl: task.repository_url as string,
         // A checkpoint named by the continuation contract is required, not merely preferred.
         expected: parseCheckpointRef(task.continuation?.wip?.ref),
         attempt: task.attempt,
@@ -4281,6 +4281,13 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
         restoredWork = true;
         log.info("Restored checkpointed work", { task: task.id, checkpoint: restored.id });
       }
+      return restored;
+    };
+    if (needsWrite && storeRoot && task.attempt > 1) {
+      // A retry resumes the previous attempt's unpublished work before anything else
+      // touches the workspace; an untrusted checkpoint blocks instead of being ignored.
+      const restored = await restoreCheckpoint();
+      if (!restored.ok) return restored;
     }
     const recoveryRoot = process.env.ARGUS_WORKSPACE_RECOVERY_DIR?.trim();
     // After checkpoint restore and before the fence: only when this instance had no
@@ -4335,6 +4342,14 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
           publishedHead,
         });
       let fenced = fence(task.prior_workspaces);
+      // The old worker saves its checkpoint after its claim ended, so a row can turn `saved`
+      // while this claim waits: the restore re-runs once per newly saved set of rows.
+      const savedKey = (rows: ArgusTask["prior_workspaces"]) =>
+        (rows ?? [])
+          .filter((p) => p.checkpoint_state === "saved" && p.owner_agent_id !== agentId)
+          .map((p) => String(p.attempt))
+          .join(",");
+      let restoredKey = savedKey(task.prior_workspaces);
       // An attempt that ended a moment ago (a quota requeue) may not have reported its
       // checkpoint step when this claim arrived: read the rows again before refusing.
       for (let i = 0; fenced?.pending && i < PRIOR_RECHECKS; i++) {
@@ -4344,7 +4359,16 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
             "GET",
             `/tasks/${task.id}/prior-workspaces?attempt=${task.attempt}`,
           );
-          if (Array.isArray(data)) fenced = fence(data as ArgusTask["prior_workspaces"]);
+          if (Array.isArray(data)) {
+            const rows = data as ArgusTask["prior_workspaces"];
+            const key = savedKey(rows);
+            if (key && key !== restoredKey && storeRoot && task.attempt > 1) {
+              restoredKey = key;
+              const restored = await restoreCheckpoint();
+              if (!restored.ok) return restored;
+            }
+            fenced = fence(rows);
+          }
         } catch (err) {
           log.debug("Could not re-read the prior workspaces", { task: task.id, err });
         }
