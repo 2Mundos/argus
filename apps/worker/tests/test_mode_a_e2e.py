@@ -71,6 +71,8 @@ OTHER_REPO_URL = "https://github.com/other/secret-repo"
 _CERT_START = datetime(2026, 1, 1, tzinfo=UTC)
 _CERT_END = datetime(2028, 1, 1, tzinfo=UTC)
 
+FE_JS = "const f=globalThis.fetch;globalThis.fetch=async(...a)=>{try{return await f(...a)}catch(e){console.error('FETCHERR',String(e),String(e.cause));throw e}};process.on('uncaughtException',e=>console.error('UNCAUGHT',e&&e.stack))"
+
 
 class _UpstreamCA:
     """Throwaway ECDSA CA issuing leaf certs for fake TLS upstreams."""
@@ -548,11 +550,12 @@ api_out = subprocess.run(
     text=True,
 )
 if api_out.returncode != 0:
-    diag = subprocess.run(
-        ["node", "-e", "console.log(process.version, process.env.NODE_USE_ENV_PROXY, process.env.HTTPS_PROXY ? 'proxy' : 'noproxy'); fetch('https://api.github.com/repos/acme/widget').then(r => console.log(r.status)).catch(e => console.log(String(e), String(e.cause)))"],
+    Path("/tmp/fe.cjs").write_text({FE_JS!r})
+    d = subprocess.run(
+        ["node", "-r", "/tmp/fe.cjs", {str(github_api_mjs)!r}, "create", "--title", "t", "--head", branch, "--base", "main", "--body", "b"],
         capture_output=True, text=True,
     )
-    sys.stderr.write("DIAG " + diag.stdout.replace(chr(10), " ")[:300] + "\\n")
+    sys.stderr.write("DIAG " + (d.stderr + d.stdout).replace(chr(10), " ")[:400] + "\\n")
     sys.exit(1)
 pr = json.loads(api_out.stdout)
 assert pr["number"] == 7, pr
