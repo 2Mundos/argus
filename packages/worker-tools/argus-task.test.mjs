@@ -2291,13 +2291,7 @@ describe("usage", () => {
 
 describe("delivery process", () => {
   const fixture = JSON.parse(
-    readFileSync(
-      new URL(
-        "./fixtures/delivery-process/ci-waiting.json",
-        import.meta.url,
-      ),
-      "utf8",
-    ),
+    readFileSync(new URL("./fixtures/delivery-process/ci-waiting.json", import.meta.url), "utf8"),
   );
   const env = { ...ENV, [PROCESS_ENV]: JSON.stringify(fixture.process) };
 
@@ -2358,10 +2352,7 @@ describe("delivery process", () => {
   it("renders merge_authorized_by_<source> as allowed, not required", () => {
     const mergeFixture = JSON.parse(
       readFileSync(
-        new URL(
-          "./fixtures/delivery-process/merge-contract.json",
-          import.meta.url,
-        ),
+        new URL("./fixtures/delivery-process/merge-contract.json", import.meta.url),
         "utf8",
       ),
     );
