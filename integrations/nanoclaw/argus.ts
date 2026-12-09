@@ -122,8 +122,8 @@ import {
   writeProcessFile,
 } from "./argus-delivery-process.js";
 import {
-  forgeReviewLines,
   closingReference,
+  forgeReviewLines,
   prBodyRefsOnly,
   prBodyRefsOnlyLines,
   reviewBeforePrLines,
@@ -897,7 +897,9 @@ function repositoryTaskLines(
         ]),
   ];
   if (!readOnly)
-    lines.push(...forgeReviewLines(task), ...reviewBeforePrLines(task),
+    lines.push(
+      ...forgeReviewLines(task),
+      ...reviewBeforePrLines(task),
       ...prBodyRefsOnlyLines(task),
       ...issueClosureLines(task),
     );

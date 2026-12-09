@@ -1,13 +1,13 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
+  closingReference,
   forgeReviewLines,
   forgeReviewPolicy,
-  closingReference,
   prBodyRefsOnlyLines,
   reviewBeforePrLines,
-  scopePrBodyRefsOnly,
   scopeForgeReview,
+  scopePrBodyRefsOnly,
   scopeReviewBeforePr,
 } from "./argus-forge-review.js";
 
