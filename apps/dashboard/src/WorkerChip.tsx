@@ -1,5 +1,8 @@
 import type { Agent } from "./api";
 import { eventWorker } from "./format";
+import { ProjectChip } from "./TaskLabel";
+import { shortModelName } from "./views/ModelChip";
+import { ConfiguredIcon, ProviderMark } from "./views/providerIcons";
 import {
   agentIdFromActor,
   useWorkerPanel,
@@ -80,19 +83,31 @@ export function WorkerChip({
   const label = workerLabel(resolved, agentId);
   const isSelected = selected ?? selectedId === agentId;
   const state = stateWord(kind);
+  const providerModel = [resolved?.provider, resolved?.model].filter(Boolean).join("/");
   const title =
     layout === "icon"
       ? (resolved?.name ?? label)
-      : [resolved?.name, resolved?.runtime?.engine, state, resolved?.end_reason]
+      : [
+          resolved?.name,
+          resolved?.runtime?.engine,
+          state,
+          resolved?.current_project,
+          providerModel || undefined,
+          resolved?.end_reason,
+        ]
           .filter(Boolean)
           .join(" · ");
 
-  return (
+  const mainButton = (
     <button
       type="button"
-      className={`worker-chip worker-${kind}${isSelected ? " selected" : ""}${
-        layout === "inline" ? " worker-chip-inline" : ""
-      }${layout === "icon" ? " worker-chip-icon" : ""}${className ? ` ${className}` : ""}`}
+      className={
+        layout === "rail"
+          ? "worker-chip-main"
+          : `worker-chip worker-${kind}${isSelected ? " selected" : ""}${
+              layout === "inline" ? " worker-chip-inline" : ""
+            }${layout === "icon" ? " worker-chip-icon" : ""}${className ? ` ${className}` : ""}`
+      }
       title={title || agentId}
       aria-current={isSelected ? "true" : undefined}
       aria-label={`Open worker ${label}${layout === "icon" ? "" : ` (${state})`}`}
@@ -131,6 +146,41 @@ export function WorkerChip({
         </>
       )}
     </button>
+  );
+
+  if (layout !== "rail") return mainButton;
+
+  const project = resolved?.current_project;
+  const provider = resolved?.provider;
+  const model = resolved?.model;
+  const configured = !!model && resolved?.model_observed === false;
+  return (
+    <div
+      className={`worker-chip-card worker-${kind}${isSelected ? " selected" : ""}${
+        className ? ` ${className}` : ""
+      }`}
+    >
+      {mainButton}
+      {(project || provider || model) && (
+        <div className="worker-chip-meta">
+          {project && <ProjectChip project={project} />}
+          {(provider || model) && (
+            <span
+              className="badge model-chip"
+              title={[provider, model, configured ? "configured" : null]
+                .filter(Boolean)
+                .join(" · ")}
+            >
+              {provider && <ProviderMark provider={provider} />}
+              <span className="model-chip-id">
+                {[provider, model ? shortModelName(model) : null].filter(Boolean).join(" · ")}
+              </span>
+              {configured ? <ConfiguredIcon /> : null}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 

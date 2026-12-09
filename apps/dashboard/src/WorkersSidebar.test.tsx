@@ -72,12 +72,13 @@ afterEach(() => {
   calls.agents = undefined;
   openWorker.mockClear();
   localStorage.clear();
+  window.location.hash = "";
 });
 
 describe("WorkersSidebar", () => {
   it("shows the worker rail without a right-rail live log block", async () => {
     renderRail();
-    expect(await screen.findByRole("complementary", { name: "Running workers" })).toBeTruthy();
+    expect(await screen.findByRole("complementary", { name: "Active workers" })).toBeTruthy();
     expect(screen.getByText("Workers")).toBeTruthy();
     expect(
       screen.getByRole("button", { name: /Open worker nanoclaw-socket-abc12345 \(running\)/i }),
@@ -121,7 +122,7 @@ describe("WorkersSidebar", () => {
   });
 });
 
-describe("WorkersSidebar quiet and ended workers", () => {
+describe("WorkersSidebar quiet and paused workers", () => {
   it("shows state quiet with the age of quiet_since, not the heartbeat age", async () => {
     calls.agents = [{ ...liveWorker, quiet_since: "2026-10-29T14:35:00Z" }];
     renderRail();
@@ -150,41 +151,85 @@ describe("WorkersSidebar quiet and ended workers", () => {
     expect(screen.getByText(/1 paused/)).toBeTruthy();
   });
 
-  it("lists at most eight ended workers, newest first, dimmed with end_reason", async () => {
-    const ended = (n: number): Agent => ({
-      ...liveWorker,
-      id: `agent-e${n}`,
-      name: `ended-${n}`,
-      state: "lost",
-      claimed_tasks: 0,
-      ended_at: `2026-10-29T${String(n).padStart(2, "0")}:00:00Z`,
-      end_reason: `reason-${n}`,
-    });
-    calls.agents = [liveWorker, ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(ended)];
-    renderRail();
-    await screen.findByRole("button", { name: /Open worker ended-10/i });
-    const chips = [...document.querySelectorAll(".worker-chip.worker-ended")];
-    expect(chips.map((c) => c.querySelector(".worker-name")?.textContent)).toEqual([
-      "ended-10",
-      "ended-9",
-      "ended-8",
-      "ended-7",
-      "ended-6",
-      "ended-5",
-      "ended-4",
-      "ended-3",
-    ]);
-    expect(chips[0]?.querySelector(".worker-end-reason")?.textContent).toBe("reason-10");
-    expect(screen.queryByText("reason-2")).toBeNull();
-  });
-
-  it("omits the end reason when it is null", async () => {
+  it("hides draining and ended workers, listing active ones only", async () => {
     calls.agents = [
-      { ...liveWorker, state: "gone", ended_at: "2026-10-29T14:00:00Z", end_reason: null },
+      liveWorker,
+      { ...liveWorker, id: "agent-d1", name: "draining-1", state: "draining" },
+      {
+        ...liveWorker,
+        id: "agent-e1",
+        name: "ended-1",
+        state: "lost",
+        ended_at: "2026-10-29T14:00:00Z",
+        end_reason: "heartbeat timeout",
+      },
+      {
+        ...liveWorker,
+        id: "agent-g1",
+        name: "gone-1",
+        state: "gone",
+        ended_at: "2026-10-29T13:00:00Z",
+        end_reason: "left",
+      },
     ];
     renderRail();
     await screen.findByRole("button", { name: /Open worker nanoclaw-socket-abc12345/i });
-    expect(document.querySelector(".worker-end-reason")).toBeNull();
+    expect(screen.queryByRole("button", { name: /draining-1/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /ended-1/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /gone-1/i })).toBeNull();
+    expect(screen.getByText(/1 active/)).toBeTruthy();
+  });
+
+  it("shows None active when only draining or ended workers exist", async () => {
+    calls.agents = [{ ...liveWorker, state: "draining" }];
+    renderRail();
+    expect(await screen.findByText("None active")).toBeTruthy();
+  });
+
+  it("shows project and provider/model chips on the rail card", async () => {
+    calls.agents = [
+      {
+        ...liveWorker,
+        current_project: "radar-web",
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+        model_observed: true,
+      },
+    ];
+    renderRail();
+    const chip = await screen.findByRole("button", {
+      name: /Open worker nanoclaw-socket-abc12345 \(running\)/i,
+    });
+    const card = chip.closest(".worker-chip-card");
+    expect(card).toBeTruthy();
+    const link = screen.getByRole("link", { name: "Open Radar Web task graph" });
+    expect(link.getAttribute("href")).toBe("#projects/radar-web/graph");
+    const badge = card?.querySelector(".badge.model-chip");
+    expect(badge?.textContent).toContain("anthropic");
+    expect(badge?.textContent).toContain("Sonnet 4.5");
+    expect(badge?.getAttribute("title")).toBe("anthropic · claude-sonnet-4-5");
+    expect(card?.querySelector(".configured-icon")).toBeNull();
+    // The project link navigates without opening the worker panel.
+    fireEvent.click(link);
+    expect(openWorker).not.toHaveBeenCalled();
+    expect(window.location.hash).toBe("#projects/radar-web/graph");
+  });
+
+  it("marks a configured-only model on the rail chip", async () => {
+    calls.agents = [
+      { ...liveWorker, provider: "openai", model: "gpt-5-codex", model_observed: false },
+    ];
+    renderRail();
+    await screen.findByRole("button", { name: /Open worker/i });
+    const badge = document.querySelector(".badge.model-chip");
+    expect(badge?.getAttribute("title")).toContain("configured");
+    expect(badge?.querySelector(".configured-icon")).toBeTruthy();
+  });
+
+  it("omits the meta row when no project or model is reported", async () => {
+    renderRail();
+    await screen.findByRole("button", { name: /Open worker nanoclaw-socket-abc12345/i });
+    expect(document.querySelector(".worker-chip-meta")).toBeNull();
   });
 });
 

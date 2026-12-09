@@ -72,6 +72,15 @@ class Agent(BaseModel):
     quiet_since: datetime | None = None
     # Earliest paused_at among claimed tasks with pause_reason (session continuity 3.2).
     paused_since: datetime | None = None
+    # Derived on read, never stored: the project of the current claimed task
+    # (most recently updated; null while the worker holds none), and the
+    # provider/model of its latest model run, delegate layer first. The model
+    # is the observed model when reported, else the configured or requested
+    # one (`model_observed` says which).
+    current_project: str | None = None
+    provider: str | None = None
+    model: str | None = None
+    model_observed: bool = False
 
 
 class BootstrapTokenCreate(BaseModel):

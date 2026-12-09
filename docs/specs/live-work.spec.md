@@ -138,6 +138,24 @@ The sources are:
 - Artifacts and Models come from their own endpoints and are not part of this
   window.
 
+## 3.6 Workers rail
+
+- The rail lists **active** workers only (`role` worker, `state` active).
+  Draining workers and recently ended ones (lost/gone) are not shown; the
+  summary counts active workers with busy, paused and quiet subsets. An empty
+  rail reads "None active".
+- Each rail card carries, under the worker name, a project chip for the project
+  of the task it currently holds — linking to that project's task graph
+  (`#projects/<slug>/graph`) without opening the worker panel — and a
+  provider/model chip for its latest model run (delegate layer first; observed
+  model, else configured or requested, marked when only configured). Both
+  chips are absent while the worker holds no task and has reported no run. The
+  data is the derived `current_project`/`provider`/`model` fields on the shared
+  `GET /api/agents` read ([worker lifecycle](worker-lifecycle.spec.md) 3.4); no
+  extra fetch.
+- Clicking the card's main row opens the worker panel (3.2); the collapsed rail
+  shows state icons for the same active workers.
+
 # 4. Open Questions
 
 - Whether NanoClaw should send a progress note when the agent starts a tool or a

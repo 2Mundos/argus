@@ -1644,6 +1644,17 @@
             "title": "Created At",
             "type": "string"
           },
+          "current_project": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Project"
+          },
           "end_reason": {
             "anyOf": [
               {
@@ -1687,6 +1698,22 @@
             "title": "Last Heartbeat At",
             "type": "string"
           },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "model_observed": {
+            "default": false,
+            "title": "Model Observed",
+            "type": "boolean"
+          },
           "name": {
             "title": "Name",
             "type": "string"
@@ -1702,6 +1729,17 @@
               }
             ],
             "title": "Paused Since"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider"
           },
           "quiet_since": {
             "anyOf": [

@@ -310,6 +310,13 @@ Large outputs are never stored in `result`; it holds artifact references (3.12).
   state. Whether an active agent is *busy* or *idle* is derived from the tasks it
   holds (`claimed_tasks`), never stored, so it cannot drift from the tasks table.
   The agent row is created at registration; there is no stored `registering`.
+- Agent reads also derive, never store, the worker's current project and latest
+  model for compact lists: `current_project` is the project of its most recently
+  updated claimed task (null while it holds none), and `provider`/`model` come
+  from its latest model run, delegate layer first, the observed model when
+  reported else the configured or requested one (`model_observed` says which; a
+  missing provider is derived from the run's executor or engine). Like
+  `claimed_tasks`, these are computed at read so they cannot drift.
 - An agent registers on boot (`POST /agents/register`) with a one-time
   bootstrap token injected into its container, and receives a long-lived agent
   token (3.6). Bootstrap tokens expire (default 1 h) and cannot authenticate

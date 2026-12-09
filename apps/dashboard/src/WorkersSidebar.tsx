@@ -4,7 +4,6 @@ import { useNow } from "./views/Activity";
 import { WorkerChip } from "./WorkerChip";
 import { useWorkerPanel } from "./WorkerPanel";
 
-const ENDED_LIMIT = 8;
 const RAIL_KEY = "argus.workers-rail";
 
 function storedCollapsed(): boolean {
@@ -23,21 +22,9 @@ function rememberCollapsed(collapsed: boolean): void {
   }
 }
 
-function liveWorkers(agents: Agent[] | undefined): Agent[] {
-  return (agents ?? []).filter(
-    (a) => a.role === "worker" && (a.state === "active" || a.state === "draining"),
-  );
-}
-
-/** Newest ended workers (lost/gone), so a quiet hour does not empty the rail. */
-function recentlyEnded(agents: Agent[] | undefined): Agent[] {
-  return (agents ?? [])
-    .filter(
-      (a) =>
-        a.role === "worker" && (a.state === "lost" || a.state === "gone") && a.ended_at != null,
-    )
-    .sort((a, b) => new Date(b.ended_at!).getTime() - new Date(a.ended_at!).getTime())
-    .slice(0, ENDED_LIMIT);
+/** The rail lists active workers only: draining and ended ones stay out. */
+function activeWorkers(agents: Agent[] | undefined): Agent[] {
+  return (agents ?? []).filter((a) => a.role === "worker" && a.state === "active");
 }
 
 function RailChevron({ collapsed }: { collapsed: boolean }) {
@@ -55,25 +42,21 @@ function RailChevron({ collapsed }: { collapsed: boolean }) {
   );
 }
 
-/** Full-height rail of live workers; selection drives the main worker panel. */
+/** Full-height rail of active workers; selection drives the main worker panel. */
 export function WorkersSidebar({ selectedId }: { selectedId: string | null }) {
   const now = useNow(5000);
   const [collapsed, setCollapsed] = useState(storedCollapsed);
   const { agents, agentsError: error } = useWorkerPanel();
-  const workers = liveWorkers(agents);
-  const ended = recentlyEnded(agents);
+  const workers = activeWorkers(agents);
   const paused = workers.filter((a) => a.paused_since).length;
   const busy = workers.filter((a) => a.claimed_tasks > 0 && !a.paused_since).length;
   const quiet = workers.filter((a) => a.quiet_since && !a.paused_since).length;
-  const listed = [...workers, ...ended];
   const summary =
     agents === undefined
       ? ""
-      : `${workers.length} live${busy > 0 ? ` · ${busy} busy` : ""}${
+      : `${workers.length} active${busy > 0 ? ` · ${busy} busy` : ""}${
           paused > 0 ? ` · ${paused} paused` : ""
-        }${quiet > 0 ? ` · ${quiet} quiet` : ""}${
-          ended.length > 0 ? ` · ${ended.length} ended` : ""
-        }`;
+        }${quiet > 0 ? ` · ${quiet} quiet` : ""}`;
 
   function toggleCollapsed() {
     setCollapsed((value) => {
@@ -83,7 +66,7 @@ export function WorkersSidebar({ selectedId }: { selectedId: string | null }) {
   }
 
   return (
-    <aside className={`workers-rail${collapsed ? " collapsed" : ""}`} aria-label="Running workers">
+    <aside className={`workers-rail${collapsed ? " collapsed" : ""}`} aria-label="Active workers">
       <header className="workers-rail-head">
         <div className="rail-title">
           {!collapsed && <p className="workers-rail-label">Workers</p>}
@@ -114,11 +97,11 @@ export function WorkersSidebar({ selectedId }: { selectedId: string | null }) {
       <div id="workers-rail-list" hidden={collapsed}>
         {agents === undefined ? (
           <p className="workers-rail-empty muted small">{error ? "—" : "…"}</p>
-        ) : listed.length === 0 ? (
-          <p className="workers-rail-empty muted small">None live</p>
+        ) : workers.length === 0 ? (
+          <p className="workers-rail-empty muted small">None active</p>
         ) : (
           <ul className="workers-list">
-            {listed.map((a) => (
+            {workers.map((a) => (
               <li key={a.id}>
                 <WorkerChip
                   agentId={a.id}
