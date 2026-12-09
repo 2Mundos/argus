@@ -28,6 +28,7 @@ from argus_worker.workspace.lifecycle import WorkspaceLifecycle
 from worker_support import (
     FakeArgus,
     StubDocker,
+    free_port,
     lease_json,
     make_settings,
     make_worker,
@@ -91,6 +92,7 @@ async def test_failed_attempt_checkpoints_after_the_claim_ended_on_the_real_api(
 ) -> None:
     monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("ARGUS_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("ARGUS_CREDENTIAL_PROXY_BIND", f"127.0.0.1:{free_port()}")
     async with app.router.lifespan_context(app):
         asgi = httpx.ASGITransport(app=app)
         admin = ArgusClient("http://argus.test", ADMIN_TOKEN, transport=asgi)
@@ -203,6 +205,7 @@ async def test_end_to_end_native_hooks_through_real_api(
 ) -> None:
     monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("ARGUS_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("ARGUS_CREDENTIAL_PROXY_BIND", f"127.0.0.1:{free_port()}")
     async with app.router.lifespan_context(app):
         asgi = httpx.ASGITransport(app=app)
         admin = ArgusClient("http://argus.test", ADMIN_TOKEN, transport=asgi)

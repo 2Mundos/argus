@@ -12,6 +12,7 @@ from worker_support import (
     FakeArgus,
     StubDocker,
     err,
+    lease_json,
     make_worker,
     steer_once,
     task_json,
@@ -87,48 +88,18 @@ async def test_fail_and_block_directives_report_with_the_attempt() -> None:
 
 
 async def test_container_gets_only_the_proxy_token_never_the_agent_token() -> None:
-    fake = fake_with_task()
+    fake = fake_with_task(engine_lease=lease_json("engine"))
     session = ScriptedSession([done()])
     worker, docker, _ = make_worker(fake, [session])
     await worker.run()
 
-    assert fake.bodies(LEASE)[0]["credential_delivery"] == "proxy"
+    assert fake.bodies(CLAIM)[0]["credential_delivery"] == "proxy"
     assert session.env["ARGUS_PROXY_TOKEN_ENGINE"] == "pt-engine"
     flat = " ".join(docker.run_args())
     assert "ARGUS_PROXY_TOKEN_ENGINE=pt-engine" in flat
     assert AGENT_TOKEN not in flat
     assert BOOTSTRAP not in flat
     assert "ARGUS_AGENT_TOKEN" not in flat
-
-
-async def test_the_claims_inline_credential_is_replaced_by_a_proxy_lease() -> None:
-    inline = {
-        "lease_id": "l0",
-        "account_id": "acct-engine",
-        "name": "main",
-        "provider": "anthropic",
-        "kind": "api_key",
-        "role": "engine",
-        "credential": {"api_key": "sk-raw-key"},
-    }
-    fake = fake_with_task(engine_lease=inline)
-    session = ScriptedSession([done()])
-    worker, docker, _ = make_worker(fake, [session])
-    await worker.run()
-
-    assert "sk-raw-key" not in " ".join(docker.run_args())
-    assert "sk-raw-key" not in str(session.env)
-    assert session.started[0].engine_lease is None
-
-
-async def test_proxy_disabled_fails_the_attempt_without_starting_a_container() -> None:
-    fake = fake_with_task()
-    fake.on(LEASE, err(409, "credential_proxy_disabled", "no proxy listener"))
-    worker, docker, _ = make_worker(fake, [])
-    await worker.run()
-
-    assert "credential_proxy_disabled" in fake.bodies(FAIL)[0]["error"]
-    assert "run" not in docker.verbs()
 
 
 async def test_ask_pauses_in_place_and_delivers_the_answer_after_resume() -> None:
@@ -166,7 +137,7 @@ async def test_repeated_ask_with_already_paused_stays_in_the_attempt() -> None:
 
 
 async def test_quota_pause_resumes_in_place_on_a_fresh_proxy_lease() -> None:
-    fake = fake_with_task()
+    fake = fake_with_task(engine_lease=lease_json("engine"))
     session = ScriptedSession([Directive("quota", "rate limited"), done("after quota")])
     worker, _, _ = make_worker(fake, [session])
     fake.on(HEARTBEAT, steer_once("t1", 1, "quota is back"))
@@ -179,7 +150,9 @@ async def test_quota_pause_resumes_in_place_on_a_fresh_proxy_lease() -> None:
     exhausted = fake.bodies("POST /accounts/acct-engine/exhausted")[0]
     assert exhausted["task_id"] == "t1"
     assert exhausted["attempt"] == 1
-    assert len(fake.bodies(LEASE)) == 2  # claim-time lease, then the re-lease
+    # the claim's own lease is used; only the engine switch leases again
+    assert len(fake.bodies(LEASE)) == 1
+    assert fake.bodies(LEASE)[0]["credential_delivery"] == "proxy"
     assert [lease.proxy.token for lease in session.leases if lease.proxy] == [
         "pt-engine"
     ]

@@ -276,6 +276,24 @@ functional until Phase 6:
    the Credential Proxy on the API container's own address, advertised as
    `bridge_ip():10256` (Linux Engine only), without OneCLI or PostgreSQL and supervising `argus-worker` from
    `PATH` while `argus worker remove --purge` retains `argus-onecli*` cleanup.
+   Follow-up A to 3e (claim with proxy delivery) is done in `apps/worker/`: the
+   claim always carries `credential_delivery: "proxy"` and the worker uses the
+   engine and executor leases it returns, so no `/accounts/lease` call is made at
+   attempt start and no raw credential reaches the host process (a claim lease
+   for a proxied provider that is inline or has no `proxy` is refused; `local`
+   is used as delivered; the one lease call left is the engine switch after
+   quota or failover, and a claim that returns no engine lease because the agent
+   already holds one). `lease.proxy.connect_url` feeds `ProxySettings`, the task
+   container's `HTTPS_PROXY` and the git environment per attempt; the CONNECT
+   URL and its password are scanned out of engine output and never logged.
+   `proxy_ca.py` fetches `GET /api/proxy/ca.pem` at startup and before each
+   attempt, writes it atomically (0644) under `ARGUS_PROXY_CA_DIR` and mounts it
+   read-only at `/etc/argus/proxy-ca.pem`, the only mount besides the workspace
+   root. `409 credential_proxy_disabled` on claim backs off with a log line naming
+   `ARGUS_CREDENTIAL_PROXY_BIND` and `argus worker setup --native`; at startup it
+   exits with that message. `ARGUS_PROXY_CONNECT_URL` and `ARGUS_PROXY_CA_FILE`
+   are gone. `NativeAttemptHooks` takes the URL from the leases unless
+   `git_proxy_url` pins one (additive).
    Remaining for Phases 4–6: Phase 4 parity dogfooding gate (50+ real tasks on
    preview), Phase 5 default flip / `argus worker migrate` / multi-arch
    `argus-worker-agent` release images / deprecation notices, and Phase 6
@@ -347,10 +365,6 @@ functional until Phase 6:
   `proxy_credential_unavailable` per [credential proxy](credential-proxy.spec.md)
   §3.4 Open items). Decide whether `resolver.py` performs the exchange before
   Phase 4 or `cursor` `api_key` accounts stay deferred on native workers.
-- **CONNECT proxy delivery fields on claim/lease (Phase 3e):** `ProxySettings`
-  (`connect_url`, `ca_file`, `ca_host_path`) is wired in `apps/worker/sessions/`
-  but `WorkerSettings` / launcher provisioning does not yet populate them from
-  a worker registration or lease payload.
 
 # 5. Constraints
 

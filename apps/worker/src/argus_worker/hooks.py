@@ -104,6 +104,18 @@ def docker_run_adapter(docker: DockerCli) -> DockerRun:
     return _run
 
 
+def _connect_url(leases: Mapping[Role, AccountLease]) -> str | None:
+    """The agent's CONNECT URL, identical on all of its delivered leases."""
+    return next(
+        (
+            x.proxy.connect_url
+            for x in leases.values()
+            if x.proxy and x.proxy.connect_url
+        ),
+        None,
+    )
+
+
 class NativeAttemptHooks:
     """Composes workspace lifecycle, task inputs, task integrations, delivery env,
     and async spool relays around each attempt in `Worker`."""
@@ -287,7 +299,8 @@ class NativeAttemptHooks:
         scope_command_guard(env, self.pool_command_guard, task.command_guard_enabled)
         scope_git_proxy(
             env,
-            proxy_url=self.git_proxy_url,
+            # Per attempt: the CONNECT URL the claim delivered, unless one is pinned.
+            proxy_url=self.git_proxy_url or _connect_url(leases),
             ca_path=self.git_ca_path,
             repository=task.project_repository,
         )

@@ -13,6 +13,7 @@ from argus_worker import __version__
 DEFAULT_SECCOMP = "packages/worker-tools/security/argus-codex-worker.seccomp.json"
 DEFAULT_APPARMOR = "argus-codex-worker"
 DEFAULT_ENGINES_DIR = "packages/worker-tools/engines"
+DEFAULT_PROXY_CA_DIR = "~/.local/state/argus-worker"
 
 
 class ConfigError(ValueError):
@@ -45,9 +46,10 @@ class WorkerSettings:
     seccomp_profile: Path | None = None
     apparmor_profile: str | None = DEFAULT_APPARMOR
     codex_bwrap: bool = False
-    # The scoped CONNECT proxy and the CA file inside the image (Mode B engines).
-    proxy_connect_url: str | None = None
-    proxy_ca_file: str | None = None
+    # Worker-owned host directory holding the credential proxy's public CA.
+    proxy_ca_dir: Path = Path(DEFAULT_PROXY_CA_DIR)
+    # How long a claim waits after a proxy configuration failure before trying again.
+    config_backoff_s: float = 60.0
     dsh_enabled: bool = False
     engines_dir: Path = Path(DEFAULT_ENGINES_DIR)
     features: tuple[str, ...] = ("steer",)
@@ -71,12 +73,13 @@ class WorkerSettings:
             )
         except ValueError as err:
             raise ConfigError(str(err)) from err
+        instance_id = env.get("ARGUS_WORKER_INSTANCE", "").strip() or name
         return cls(
             api_url=_required(env, "ARGUS_URL"),
             bootstrap_token=_required(env, "ARGUS_BOOTSTRAP_TOKEN"),
             name=name,
             node_id=node_id,
-            instance_id=env.get("ARGUS_WORKER_INSTANCE", "").strip() or name,
+            instance_id=instance_id,
             options=options,
             cpus=env.get("ARGUS_WORKER_CPUS", "2"),
             memory=env.get("ARGUS_WORKER_MEMORY", "4g"),
@@ -84,8 +87,10 @@ class WorkerSettings:
             seccomp_profile=Path(seccomp) if seccomp else None,
             apparmor_profile=env.get("ARGUS_WORKER_APPARMOR", DEFAULT_APPARMOR) or None,
             codex_bwrap=env.get("ARGUS_WORKER_CODEX_BWRAP", "0") == "1",
-            proxy_connect_url=env.get("ARGUS_PROXY_CONNECT_URL", "").strip() or None,
-            proxy_ca_file=env.get("ARGUS_PROXY_CA_FILE", "").strip() or None,
+            proxy_ca_dir=Path(
+                env.get("ARGUS_PROXY_CA_DIR", "").strip() or DEFAULT_PROXY_CA_DIR
+            ).expanduser()
+            / instance_id,
             dsh_enabled=env.get("ARGUS_DSH_ENABLED", "") == "true",
             engines_dir=Path(
                 env.get("ARGUS_ENGINES_DIR", "").strip() or DEFAULT_ENGINES_DIR

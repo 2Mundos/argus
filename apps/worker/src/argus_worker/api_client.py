@@ -23,6 +23,12 @@ Role = Literal["engine", "executor"]
 
 CLAIM_LOST = frozenset({"stale_attempt", "not_assignee", "not_claimed"})
 
+# 409 codes meaning the install's credential proxy cannot serve this worker: a
+# configuration failure (`ARGUS_CREDENTIAL_PROXY_BIND`), not a transient error.
+PROXY_UNAVAILABLE = frozenset(
+    {"credential_proxy_disabled", "credential_proxy_not_ready"}
+)
+
 
 class ArgusError(Exception):
     def __init__(
@@ -37,6 +43,10 @@ class ArgusError(Exception):
     @property
     def claim_lost(self) -> bool:
         return self.status == 409 and self.code in CLAIM_LOST
+
+    @property
+    def proxy_unavailable(self) -> bool:
+        return self.status == 409 and self.code in PROXY_UNAVAILABLE
 
     @property
     def permanent(self) -> bool:
@@ -160,6 +170,7 @@ class ArgusClient:
         params: dict[str, Any] | None = None,
         content: bytes | None = None,
         content_type: str | None = None,
+        as_text: bool = False,
     ) -> Any:
         headers: dict[str, str] = {}
         if self.token:
@@ -180,6 +191,8 @@ class ArgusClient:
             headers=headers,
         )
         data: Any = None
+        if as_text and res.status_code < 400:
+            return res.text
         if res.content:
             try:
                 data = res.json()
@@ -245,9 +258,14 @@ class ArgusClient:
                 "capabilities": capabilities,
                 "runtime_providers": runtime_providers,
                 "wait_s": wait_s,
+                "credential_delivery": "proxy",
             },
         )
         return ClaimedTask.model_validate(data) if data else None
+
+    async def proxy_ca(self) -> str:
+        """The public PEM certificate of the credential proxy's CA."""
+        return await self._call("GET", "/proxy/ca.pem", as_text=True)
 
     async def complete(
         self,

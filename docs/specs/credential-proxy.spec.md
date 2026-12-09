@@ -496,7 +496,9 @@ live check of each engine (below).
   `credential_delivery: "proxy"` so reserved engine and executor leases (including
   `execution.chains` tuples) carry opaque proxy tokens, `connect_url` /
   `connect_password`, and empty `credential` dicts. `GET /api/proxy/ca.pem`
-  serves the public CA certificate to authenticated callers.
+  serves the public CA certificate to authenticated callers. `apps/worker`
+  claims with this delivery, fetches the CA and mounts it read-only into every
+  task container.
   `ARGUS_CREDENTIAL_PROXY_ADVERTISE` optionally separates the advertised
   `host:port` from `ARGUS_CREDENTIAL_PROXY_BIND` when the API runs in a
   container.
