@@ -193,10 +193,15 @@ valid checkpoint of the task into `<group>/task-workspaces/<task id>`:
   differs in any byte is not listed. It also lists `supersededAttempts`: the attempts of
   older checkpoints that carry a valid supersession record (3.4.2) whose successor is the
   restored checkpoint, an equivalent one, or another such superseded checkpoint.
-- The workspace is absent or pristine (no commits, no changes): the restored
+- The workspace is absent or clean at the checkpoint's base (no local commits, no staged,
+  unstaged or untracked changes, HEAD at or behind the checkpoint's head): the restored
   repository is built in a temporary directory, verified against the manifest
-  (HEAD, staged, unstaged and untracked sets, and their content hashes) and renamed into place.
-- The workspace holds different work, or is on another branch:
+  (HEAD, staged, unstaged and untracked sets, and their content hashes) and swapped in
+  atomically: the old directory is moved aside, the new one renamed into place, then the
+  old one dropped (put back if the rename fails). Git-ignored files of the old
+  directory go with it; a checkpoint never captured them.
+- The workspace holds different work (a local commit, a stash, a staged, unstaged or
+  untracked change, or a HEAD that is not the checkpoint's head or its ancestor), or is on another branch:
   `env_checkpoint_conflict`. Nothing is replaced, merged or reset. This includes
   a checkpoint whose work a later attempt published but that was not superseded
   (no proof, or not provably covered, 3.3).

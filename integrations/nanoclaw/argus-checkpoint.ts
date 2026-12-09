@@ -962,7 +962,9 @@ export interface RestoreOpts {
 /**
  * Restore the latest verified checkpoint of the task into its workspace, before any
  * model starts. `none` when no checkpoint exists and none was expected. Existing work
- * in the destination is never replaced: it must be pristine, or already equal.
+ * in the destination is never replaced: it must be absent, clean at the checkpoint's base
+ * (no local commits, no staged, unstaged or untracked changes, HEAD at or behind the
+ * checkpoint's head), or already equal.
  */
 export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreResult> {
   const { groupDir, storeRoot, taskId, repositoryUrl } = opts;
@@ -1034,6 +1036,7 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
       throw new Failure("env_checkpoint_invalid", "the workspaces root resolves outside the group");
 
     const existing = await lstat(ws).catch(() => null);
+    let leftoverHead: string | null = null;
     if (existing) {
       const ctx = await openWorkspace(groupDir, taskId, repositoryUrl, git).catch((err) => {
         throw err instanceof Failure ? new Failure("env_checkpoint_conflict", err.message) : err;
@@ -1050,17 +1053,14 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
           reason: "already_present",
           proof: restoreProof(m, manifestSha256, "already_present", same, older),
         };
-      if (
-        here.head ||
-        here.localCommits ||
-        here.staged.length ||
-        here.unstaged.length ||
-        here.untracked.length
-      )
+      if (here.localCommits || here.staged.length || here.unstaged.length || here.untracked.length)
         throw new Failure(
           "env_checkpoint_conflict",
           "the workspace already holds different work; nothing was replaced",
         );
+      // A clean checkout may be replaced only when its HEAD is behind the checkpoint's:
+      // checked below, in the rebuilt repository that holds the bundle's objects.
+      leftoverHead = here.head;
     }
 
     tmp = path.join(realRoot, `.tmp-restore-${taskId}-${randomBytes(4).toString("hex")}`);
@@ -1076,10 +1076,23 @@ export async function restoreTaskWorkspace(opts: RestoreOpts): Promise<RestoreRe
         "the restored workspace differs from the manifest",
       );
     if (existing) {
-      // Verified pristine above (only our own bootstrap): move it aside, swap, then drop it.
+      if (leftoverHead && leftoverHead !== m.head) {
+        const behind =
+          !!m.head &&
+          (await git(["merge-base", "--is-ancestor", leftoverHead, m.head], tmp, realRoot).then(
+            () => true,
+            () => false,
+          ));
+        if (!behind)
+          throw new Failure(
+            "env_checkpoint_conflict",
+            "the workspace already holds different work; nothing was replaced",
+          );
+      }
+      // Verified clean above (no work, HEAD at or behind the checkpoint): move it aside, swap, then drop it.
       const aside = path.join(
         realRoot,
-        `.tmp-pristine-${taskId}-${randomBytes(4).toString("hex")}`,
+        `.tmp-leftover-${taskId}-${randomBytes(4).toString("hex")}`,
       );
       await rename(ws, aside);
       try {
