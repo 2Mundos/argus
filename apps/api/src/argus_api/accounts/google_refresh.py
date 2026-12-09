@@ -16,13 +16,14 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from argus_core import google_auth
 
@@ -32,6 +33,9 @@ from argus_api.config import Settings
 from argus_api.db import Database
 from argus_api.events import record
 from argus_api.secrets import SecretStore, ref_name
+
+if TYPE_CHECKING:
+    from argus_api.ops import LoopStats
 
 log = logging.getLogger(__name__)
 
@@ -565,6 +569,13 @@ class GoogleTokenRefresher:
         not repeatedly leased; transient errors log and leave it eligible.
         """
         current = now or datetime.now(UTC)
+        await self._refresh_usable(db, secrets, current)
+
+    async def _refresh_usable(
+        self, db: Database, secrets: SecretStore, now: datetime
+    ) -> list[RefreshOutcome]:
+        """One pass over the usable Google OAuth accounts (shared by the claim path
+        and the periodic loop); `_refresh_row` skips tokens that are not near expiry."""
         async with (
             db.read() as conn,
             conn.execute(
@@ -576,15 +587,49 @@ class GoogleTokenRefresher:
         ):
             rows = await cur.fetchall()
 
-        for row in rows:
+        return [
             await self._refresh_row(
                 db,
                 secrets,
                 str(row["id"]),
                 str(row["name"]),
                 row["secret_ref"],
-                now=current,
+                now=now,
             )
+            for row in rows
+        ]
+
+    async def refresh_pass(
+        self,
+        db: Database,
+        secrets: SecretStore,
+        *,
+        now: datetime | None = None,
+    ) -> list[RefreshOutcome]:
+        """Periodic control-plane pass: same accounts, locks, cooldowns and events
+        as `refresh_for_lease`, independent of any claim or lease."""
+        return await self._refresh_usable(db, secrets, now or datetime.now(UTC))
+
+    async def run(
+        self,
+        db: Database,
+        secrets: SecretStore,
+        interval_s: float,
+        stats: LoopStats | None = None,
+    ) -> None:
+        """Supervised loop: one `refresh_pass` per interval; a failed pass is
+        logged and retried at the next one."""
+        while True:
+            await asyncio.sleep(interval_s)
+            started = time.monotonic()
+            try:
+                await self.refresh_pass(db, secrets)
+                if stats is not None:
+                    stats.record(time.monotonic() - started)
+            except Exception:
+                log.exception("Google refresh pass failed; trying again next interval")
+                if stats is not None:
+                    stats.record(time.monotonic() - started, ok=False)
 
     async def refresh_account(
         self,

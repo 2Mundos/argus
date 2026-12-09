@@ -49,7 +49,8 @@ Antigravity CLI (`argus-delegate agy`):
   naming the credential; Argus never looks in those places.
 - Refreshing Google OAuth access tokens inside the NanoClaw channel or worker
   container; refresh runs only in the Argus control plane (which owns the SOPS
-  store) before leasing, never in workers. The channel still rejects expired or
+  store) before leasing and via its periodic background pass when the Credential
+  Proxy is enabled, never in workers. The channel still rejects expired or
   near-expired tokens at apply time (five-minute margin, matching Cursor).
 - A dedicated interactive OAuth login wizard driven by Argus (the Codex and
   Claude pattern). v1 is import only.
@@ -104,7 +105,15 @@ Antigravity CLI (`argus-delegate agy`):
   may long-poll), the control plane inspects usable Google OAuth accounts outside
   any write transaction and refreshes any credential whose `expiry` is within
   10 minutes (or already past) and that carries a `refresh_token`, serialized per
-  account:
+  account. When the Credential Proxy is enabled (`ARGUS_CREDENTIAL_PROXY_BIND`
+  is set) and `ARGUS_GOOGLE_REFRESH_INTERVAL_S` is above `0` (default `60` s; `0`
+  turns it off), a supervised background loop (`google_refresh` in
+  `apps/api/src/argus_api/main.py`, not registered in readiness `loops`) runs
+  the same pass (`GoogleTokenRefresher.refresh_pass`) periodically on the shared
+  `app.state.google_refresher`, sharing the account set, per-account locks,
+  `ATTEMPT_COOLDOWN`, outcomes, and events (`account.credential_rotated`,
+  `account.auth_rejected`) with the claim and lease paths so proxied tokens stay
+  fresh between claims:
   - **Direct HTTP**: when `client_id` and `client_secret` are provided in the
     credential document or via `ARGUS_GOOGLE_OAUTH_CLIENT_ID` /
     `ARGUS_GOOGLE_OAUTH_CLIENT_SECRET`, posts `grant_type=refresh_token` to
@@ -328,7 +337,9 @@ Antigravity CLI (`argus-delegate agy`):
   `model_trace.py`; `quota.py`; `execution_chains.py` (`agy`/`google` selector
   and effort levels).
 - `apps/api`: `google` validation on create/replace; `accounts/google_refresh.py`
-  pre-lease OAuth refresh; auth-rejection reason in `accounts/service.py`;
+  pre-lease and periodic Credential Proxy OAuth refresh (`refresh_pass`, `run`);
+  `config.py` (`ARGUS_GOOGLE_REFRESH_INTERVAL_S`); `main.py` (`google_refresh`
+  supervised loop); auth-rejection reason in `accounts/service.py`;
   `antigravity` entry in `engines/catalog.py` and `engines/image_tools.py`;
   regenerated OpenAPI client (`make openapi`).
 - `integrations/nanoclaw`: `argus-accounts.ts` (API key + OAuth mappings, `engine: "agy"`),
@@ -357,7 +368,7 @@ Antigravity CLI (`argus-delegate agy`):
 ## Verification boundary
 
 - Commands:
-  - `uv run pytest -q -p no:cacheprovider packages/core/tests/test_google_auth.py apps/api/tests/test_google_accounts.py`
+  - `uv run pytest -q -p no:cacheprovider packages/core/tests/test_google_auth.py apps/api/tests/test_google_accounts.py apps/api/tests/test_google_refresh_loop.py`
   - `node --test packages/worker-tools/engines/argus-delegate.test.mjs packages/worker-tools/engines/usage.test.mjs packages/worker-tools/engines/livelog.test.mjs`
   - `pnpm --filter @argus/dashboard exec vitest run src/views/AccountsGoogle.test.tsx src/views/Accounts.test.tsx`
   - `make check`

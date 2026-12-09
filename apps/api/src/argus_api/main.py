@@ -234,6 +234,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             supervised["credential_proxy"] = LoopStats(
                 "credential_proxy", 60.0, event_driven=True
             )
+        google_refresh_on = (
+            bool(settings.credential_proxy_bind)
+            and settings.google_refresh_interval_s > 0
+        )
+        if google_refresh_on:
+            supervised["google_refresh"] = LoopStats(
+                "google_refresh", settings.google_refresh_interval_s
+            )
         if settings.onecli_cleanup_url:
             supervised["onecli_cleanup"] = LoopStats(
                 "onecli_cleanup", settings.onecli_cleanup_interval_s
@@ -415,6 +423,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                     )
                 ]
                 if settings.credential_proxy_bind
+                else []
+            ),
+            *(
+                [
+                    start_loop(
+                        app.state.google_refresher.run(
+                            db,
+                            app.state.secrets,
+                            settings.google_refresh_interval_s,
+                            supervised["google_refresh"],
+                        ),
+                        supervised["google_refresh"],
+                    )
+                ]
+                if google_refresh_on
                 else []
             ),
             *(

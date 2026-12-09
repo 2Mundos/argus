@@ -44,9 +44,9 @@ completely for the [native worker](native-worker.spec.md):
   The proxy runs as an optional in-process listener inside `apps/api` (off by
   default unless enabled for local workers).
 - **No automatic OAuth refresh inside the proxy hot path.** OAuth refresh stays
-  in Argus's existing control-plane refresh paths (such as
-  `accounts/google_refresh.py`) before leasing; the proxy reads the current
-  decrypted lease material and fails closed if expired.
+  in Argus's existing control-plane refresh paths (`accounts/google_refresh.py`)
+  before leasing and in its periodic background pass between claims; the proxy
+  reads the current decrypted lease material and fails closed if expired.
 - **No wildcard secret injection.** A proxy token never injects a credential on
   an arbitrary host or path; every route enforces an explicit host + path (or
   exact `owner/repository` for Git) allowlist.
@@ -405,8 +405,9 @@ inside `argus-worker-agent:ci` (`worker-agent` job).
   `connect.py`).
 - **Config & wiring:**
   - `apps/api/src/argus_api/config.py`: `credential_proxy_bind`,
-    `credential_proxy_ca_dir`.
-  - `apps/api/src/argus_api/main.py`: start/stop proxy listener when configured.
+    `credential_proxy_ca_dir`, `google_refresh_interval_s`.
+  - `apps/api/src/argus_api/main.py`: start/stop proxy listener and the
+    `google_refresh` loop when configured.
   - `apps/api/src/argus_api/accounts/service/`: mint proxy token on lease grant,
     revoke on `release`, `exhausted`, `auth_rejected`, `delete_account` and the
     end of the task's claim.
@@ -439,6 +440,12 @@ never written. Phase 3e wired `deploy/argus worker setup --native` to set
 Desktop) and skip `argus-onecli*` / PostgreSQL / `onecli.env`, while leaving
 the proxy disabled for non-native installs; `RuntimeKind.WORKER` preflight
 and reconciler paths fail closed with `credential_proxy_disabled` when unset.
+When the Credential Proxy is enabled and `ARGUS_GOOGLE_REFRESH_INTERVAL_S > 0`
+(default `60` s, `0` disables), a supervised `google_refresh` loop in
+`apps/api` (`accounts/google_refresh.py`) periodically refreshes usable Google
+OAuth credentials within `REFRESH_MARGIN` (10 min) on the shared
+`GoogleTokenRefresher` and emits `account.credential_rotated`, so `LeaseResolver`
+evicts its cache and Google OAuth tokens stay fresh between claims.
 Still missing: Phase 4–6 OneCLI removal, `argus-worker` packaging, and the
 live check of each engine (below).
 
@@ -517,7 +524,8 @@ live check of each engine (below).
 
 - Commands:
   - `pytest apps/api/tests/test_credential_proxy.py
-    apps/api/tests/test_credential_proxy_connect.py`
+    apps/api/tests/test_credential_proxy_connect.py
+    apps/api/tests/test_google_refresh_loop.py`
   - `make credential-isolation ARGS=--self-test` (CI `python` job), and with
     `--image argus-worker-agent:ci` (CI `worker-agent` job)
   - `make proxy-harness ARGS="--out /tmp/harness.json"` (installed CLIs)
