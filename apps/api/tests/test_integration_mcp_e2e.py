@@ -40,6 +40,7 @@ from test_integration_delivery import TOKEN, deliver, make_task, start
 from test_integration_kubectl_e2e import (
     HOST_IP,
     MCP_HOST,
+    NATIVE,
     NODE,
     ROOT,
     ChannelHost,
@@ -58,7 +59,7 @@ _MISSING = [
     why
     for why, missing in (
         ("curl is the session's MCP client here", CURL is None),
-        ("node runs the channel and its broker", NODE is None),
+        ("node runs the channel and its broker", NODE is None and not NATIVE),
         ("the broker refuses loopback; no other IPv4 to serve on", HOST_IP is None),
     )
     if missing
@@ -395,8 +396,8 @@ async def test_grants_are_fenced_by_attempt_and_end_on_revocation(
 
 @E2E
 @pytest.mark.skipif(
-    not (CODEX_RUNNER and BUN),
-    reason="opt-in: ARGUS_ACCEPTANCE_CODEX_RUNNER names an installed runner root"
+    NATIVE or not (CODEX_RUNNER and BUN),
+    reason="NanoClaw only (the native worker has no TS Codex provider), or opt-in: ARGUS_ACCEPTANCE_CODEX_RUNNER names an installed runner root"
     " (container/agent-runner with the Codex provider) and bun is on PATH",
 )
 async def test_installed_codex_consumes_the_session_through_the_broker(

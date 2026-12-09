@@ -781,6 +781,18 @@ fallback, and a listener bound only at that address with it in `proxy-url`) and
   redacted), the Codex receipt and the live checks still pending.
   Measured 2026-11-28: 17 passed in installed mode with codex-cli 0.162.1 on a
   NanoClaw checkout with this change built.
+- Native worker acceptance: `make integrations-acceptance ARGS="--worker [DIR] [--out F]"`
+  runs the same two end-to-end modules, unchanged, against the Python channel
+  (`argus_worker.integrations`) in process, with no NanoClaw checkout, node or bun.
+  Without `DIR` the channel loads from `apps/worker` (proof `source-only`); with the
+  `site-packages` (or venv) of an installed `uv tool install ./apps/worker` it loads
+  from there (proof `installed-client`, `argus_worker` must resolve outside
+  `apps/worker`). The receipt keeps its format and adds `target: worker`, the
+  `argus_worker` origin and its module hashes. `--worker` excludes `--nanoclaw` and
+  `--codex-runner`. Skipped natively, with the reason in the receipt: the installed
+  Codex provider consuming the session (`installed-codex-mcp-e2e.ts`) needs bun and a
+  NanoClaw runner, so Codex consumption stays NanoClaw-only until a worker image
+  Codex run covers it.
 - No real MCP server, Kubernetes cluster, credential, gateway, sibling session
   container or model run is exercised by these checks; the one real MCP client is
   codex-cli in the opt-in Codex mode.

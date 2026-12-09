@@ -3,7 +3,7 @@
 
     ARGUS_DB=copy-of-argus.db scripts/record_transcript.py <task_id> <attempt> \
         <engine> <case> --source "<task or incident, engine CLI and version>" \
-        [--redact VALUE ...] [--stderr PATH] [--root DIR]
+        [--redact VALUE ...] [--stderr PATH] [--root DIR] [--derive worker|nanoclaw]
 
 Reads the attempt's delegate log (the engine's output, one event or line per row)
 and writes <root>/<engine>/<case>/ with:
@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from argus_core.redact import redact as redact_credentials
+from derive_transcript import NATIVE_ENGINES, derive_case
 
 REPO = Path(__file__).resolve().parents[1]
 ROOT = REPO / "integrations/nanoclaw/fixtures/transcripts"
@@ -165,6 +166,14 @@ def derive(engine: str, output: Path, stderr: Path | None = None) -> str:
     return out.stdout
 
 
+def derive_native(engine: str, output: Path, stderr: Path | None = None) -> str:
+    """expected.json text from the native worker's parsers (no NanoClaw, no bun)."""
+    derived = derive_case(
+        engine, output.read_text(), stderr.read_text() if stderr else ""
+    )
+    return json.dumps(derived, indent=2, ensure_ascii=False) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("task_id")
@@ -189,6 +198,13 @@ def main(argv: list[str] | None = None) -> int:
         metavar="PATH",
         help="file with the engine's stderr; its last 16 KiB is kept, redacted",
     )
+    parser.add_argument(
+        "--derive",
+        choices=("worker", "nanoclaw"),
+        default="worker",
+        help="who drafts expected.json: the native worker's parsers (default; no "
+        "sessionTail.failure, no copilot) or NanoClaw's transcripts-derive.ts (bun)",
+    )
     parser.add_argument("--db", default=os.environ.get("ARGUS_DB"), help="or $ARGUS_DB")
     parser.add_argument("--root", type=Path, default=ROOT)
     args = parser.parse_args(argv)
@@ -197,6 +213,11 @@ def main(argv: list[str] | None = None) -> int:
     for part in (args.engine, args.case):
         if not part or part in (".", "..") or "/" in part or "\\" in part:
             parser.error(f"not a plain directory name: {part!r}")
+    if args.derive == "worker" and args.engine not in NATIVE_ENGINES:
+        parser.error(
+            f"no native parser for {args.engine}; use --derive nanoclaw "
+            f"(native: {', '.join(NATIVE_ENGINES)})"
+        )
     if not _VERSION.search(args.source):
         parser.error("--source must name the engine version, such as 'copilot 1.0.105'")
     extra = tuple(args.redact)
@@ -236,7 +257,8 @@ def main(argv: list[str] | None = None) -> int:
         if stderr:
             stderr_file = Path(tmp) / "stderr.txt"
             stderr_file.write_text(stderr)
-        expected = derive(args.engine, output, stderr_file)
+        draft = derive if args.derive == "nanoclaw" else derive_native
+        expected = draft(args.engine, output, stderr_file)
     sizes = [len(t.encode()) for t in (text, stderr, expected, source)]
     if sum(sizes) > MAX_BYTES:
         raise SystemExit(
