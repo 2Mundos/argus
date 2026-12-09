@@ -1,0 +1,203 @@
+"""The attach host bridge: ownership, validation, spool integrity, receipts."""
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from argus_worker.relays.attach import (
+    ATTACH_RECEIPTS_FILE,
+    ATTACH_REQUESTS_FILE,
+    ATTACH_ROLES,
+    ATTACH_SPOOL_DIR,
+    ATTACH_STATUS_FILE,
+    AttachRelay,
+    parse_attach_request,
+    reset_attach_spool,
+)
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def request(**over: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "v": 1,
+        "type": "attach",
+        "request_id": "a" * 32,
+        "nonce": "b" * 32,
+        "task_id": "t1",
+        "attempt": 2,
+        "name": "r.md",
+        "role": "report",
+        "bytes": 3,
+        "sha256": sha("abc"),
+    }
+    return {**base, **over}
+
+
+def stored_ok(req: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "artifact_id": "art1",
+        "name": req["name"],
+        "role": req["role"],
+        "bytes": req["bytes"],
+        "sha256": req["sha256"],
+        "duplicate": False,
+        "renamed": False,
+    }
+
+
+class Bridge:
+    def __init__(self, tmp_path: Path, active: Any = None, store: Any = None) -> None:
+        self.dir = tmp_path
+        self.calls: list[dict[str, Any]] = []
+        self.active = active or (lambda: True)
+        self.custom = store
+        reset_attach_spool(tmp_path)
+        self.relay = AttachRelay(
+            tmp_path, "t1", 2, lambda: self.active(), self._store, now=lambda: 0.0
+        )
+
+    async def _store(self, req: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(req)
+        return await self.custom(req) if self.custom else stored_ok(req)
+
+    def receipts(self) -> list[dict[str, Any]]:
+        path = self.dir / ATTACH_RECEIPTS_FILE
+        return [json.loads(x) for x in path.read_text().splitlines()]
+
+    async def send(
+        self, rec: dict[str, Any], spooled: str | None = "abc"
+    ) -> dict[str, Any]:
+        if spooled is not None:
+            (self.dir / ATTACH_SPOOL_DIR / rec.get("nonce", "b" * 32)).write_text(
+                spooled
+            )
+        with (self.dir / ATTACH_REQUESTS_FILE).open("a") as f:
+            f.write(f"{json.dumps(rec)}\n")
+        await self.relay.poll()
+        return self.receipts()[-1]
+
+
+async def test_stores_the_active_attempts_request_and_rebuilds_the_receipt(
+    tmp_path: Path,
+) -> None:
+    b = Bridge(tmp_path)
+    r = await b.send(request(extra="ignored", artifact_id="forged"))
+    assert r["ok"] is True
+    assert r["artifact_id"] == "art1"
+    assert "extra" not in r
+    assert sorted(r) == [
+        "artifact_id",
+        "at",
+        "attempt",
+        "bytes",
+        "duplicate",
+        "name",
+        "nonce",
+        "ok",
+        "renamed",
+        "request_id",
+        "role",
+        "sha256",
+        "task_id",
+        "type",
+        "v",
+    ]
+
+
+async def test_stale_cross_task_late_and_malformed_requests_store_nothing(
+    tmp_path: Path,
+) -> None:
+    closed = {"on": False}
+    b = Bridge(tmp_path, active=lambda: not closed["on"])
+    refused = [
+        (request(attempt=1), "stale_attempt"),
+        (request(attempt=3), "stale_attempt"),
+        (request(task_id="t2"), "wrong_task"),
+        (request(role="summary"), "invalid_request"),
+        (request(sha256="xyz"), "invalid_request"),
+        (request(bytes=0), "invalid_request"),
+        (request(v=2), "unsupported_protocol"),
+    ]
+    for rec, code in refused:
+        r = await b.send(rec)
+        assert r["ok"] is False, code
+        assert r["error"]["code"] == code
+    closed["on"] = True
+    late = await b.send(request())
+    assert late["error"]["code"] == "no_active_attempt"
+    assert b.calls == []
+
+
+async def test_checks_the_spooled_bytes_and_never_follows_a_link(
+    tmp_path: Path,
+) -> None:
+    b = Bridge(tmp_path)
+    assert (await b.send(request(), "abd"))["error"]["code"] == "integrity_mismatch"
+    missing = await b.send(request(nonce="c" * 32), None)
+    assert missing["error"]["code"] == "spool_missing"
+    secret = tmp_path / "secret.txt"
+    secret.write_text("abc")
+    (tmp_path / ATTACH_SPOOL_DIR / ("d" * 32)).symlink_to(secret)
+    linked = await b.send(request(nonce="d" * 32), None)
+    assert linked["error"]["code"] == "unsafe_spool"
+    assert b.calls == []
+
+
+async def test_a_retryable_failure_does_not_use_up_the_allowance(
+    tmp_path: Path,
+) -> None:
+    state = {"fail": True}
+
+    async def store(req: dict[str, Any]) -> dict[str, Any]:
+        if state["fail"]:
+            return {
+                "ok": False,
+                "code": "upload_failed",
+                "message": "retry",
+                "retryable": True,
+            }
+        return {**stored_ok(req), "role": None, "artifact_id": "a1"}
+
+    b = Bridge(tmp_path, store=store)
+    first = await b.send(request())
+    assert first["error"]["retryable"] is True
+    state["fail"] = False
+    retry = await b.send(request(nonce="e" * 32), "abc")
+    assert retry["ok"] is True
+
+
+async def test_receipts_hold_no_bytes(tmp_path: Path) -> None:
+    b = Bridge(tmp_path)
+    await b.send(request(), "abc")
+    text = (tmp_path / ATTACH_RECEIPTS_FILE).read_text()
+    assert "YWJj" not in text
+    assert '"data"' not in text
+
+
+async def test_the_offer_is_written_on_open_and_withdrawn_on_stop(
+    tmp_path: Path,
+) -> None:
+    b = Bridge(tmp_path)
+    b.relay.open()
+    status = json.loads((tmp_path / ATTACH_STATUS_FILE).read_text())
+    assert (status["task_id"], status["attempt"]) == ("t1", 2)
+    assert status["roles"] == list(ATTACH_ROLES)
+    await b.relay.stop()
+    assert not (tmp_path / ATTACH_STATUS_FILE).exists()
+
+
+@pytest.mark.parametrize("role", ATTACH_ROLES)
+def test_parses_requests_with_every_role_the_cli_accepts(role: str) -> None:
+    parsed = parse_attach_request(json.dumps(request(role=role)), "t1", 2)
+    assert parsed is not None
+    assert parsed.request is not None
+
+
+def test_a_line_that_is_not_json_parses_to_none() -> None:
+    assert parse_attach_request("not json", "t1", 2) is None

@@ -9,8 +9,9 @@ and the lease: the worker waits for the resume steer and continues in place.
 import asyncio
 import contextlib
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 from argus_core.accounts import AccountLease, ExhaustedReport
 from argus_core.agents import AgentRuntime, AgentState
@@ -49,6 +50,29 @@ class GaveUp(Exception):
     """A report kept failing transiently; the lease expiry will release the claim."""
 
 
+@dataclass(frozen=True)
+class Refusal:
+    """The environment cannot run this task: the task is blocked with a typed reason."""
+
+    reason: str
+    error: str
+    workspace_refused: bool = False
+
+
+class AttemptHooks(Protocol):
+    """Extension points around one attempt (native-worker spec 3.1, Phase 3d).
+
+    `before_start` runs after the leases and before the container starts; a `Refusal`
+    blocks the task. `after_attempt` runs once per attempt that was not refused, after
+    the session and container are gone and whether or not the claim is still held;
+    `completed` is true when the attempt delivered its result. Neither may raise.
+    """
+
+    async def before_start(self, task: ClaimedTask) -> Refusal | None: ...
+
+    async def after_attempt(self, task: ClaimedTask, *, completed: bool) -> None: ...
+
+
 @dataclass
 class Attempt:
     task: ClaimedTask
@@ -60,6 +84,7 @@ class Attempt:
     exited: asyncio.Future[Any] | None = None
     engine_lease: AccountLease | None = None
     nudged: set[str] = field(default_factory=set)
+    completed: bool = False
 
     @property
     def number(self) -> int:
@@ -73,7 +98,10 @@ class Worker:
         client: ArgusClient,
         factory: SessionFactory,
         runner: ContainerRunner,
+        hooks: AttemptHooks | None = None,
     ) -> None:
+        self.hooks = hooks
+        self._completed: set[str] = set()
         self.settings = settings
         self.client = client
         self.factory = factory
@@ -97,6 +125,8 @@ class Worker:
         self.heartbeat_interval_s = reg.heartbeat_interval_s
         # Anything a crashed predecessor of this instance left behind goes first.
         await self.runner.reap_orphans()
+        if on_startup := getattr(self.hooks, "on_startup", None):
+            await on_startup()
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         try:
             await self._claim_loop()
@@ -165,6 +195,12 @@ class Worker:
         for steer in res.steers:
             if steer.task_id == cur.task.id and steer.attempt == cur.number:
                 cur.steers.put_nowait(steer)
+        if (
+            not cur.lost.is_set()
+            and not self.stop.is_set()
+            and (on_hb := getattr(self.hooks, "on_heartbeat", None)) is not None
+        ):
+            await on_hb(cur.task)
 
     async def _heartbeat_loop(self) -> None:
         while not self.stop.is_set():
@@ -227,7 +263,7 @@ class Worker:
         )
 
     def _container_env(
-        self, task: ClaimedTask, leases: dict[Role, AccountLease]
+        self, task: ClaimedTask, leases: Mapping[Role, AccountLease]
     ) -> dict[str, str]:
         env = {"ARGUS_TASK_ID": task.id, "ARGUS_ATTEMPT": str(task.attempt)}
         for role, lease in leases.items():
@@ -237,10 +273,11 @@ class Worker:
             env[f"ARGUS_PROXY_TOKEN_{tag}"] = lease.proxy.token
             if lease.proxy.base_url:
                 env[f"ARGUS_PROXY_URL_{tag}"] = lease.proxy.base_url
+        if enrich := getattr(self.hooks, "container_env", None):
+            enrich(task, env, leases)
         return env
 
     async def _run_attempt(self, task: ClaimedTask) -> None:
-        s = self.settings
         providers = self.factory.runtime_providers
         leases: dict[Role, AccountLease] = {}
         try:
@@ -253,7 +290,39 @@ class Worker:
             await self._preflight_failed(task, err)
             return
         task = task.model_copy(update={"engine_lease": None, "executor_lease": None})
+        hooks = self.hooks
+        if hooks is None:
+            await self._run_container(task, leases)
+            return
+        refusal = await hooks.before_start(task)
+        if refusal is not None:
+            await self._block_refused(task, refusal)
+            for role in leases:
+                with contextlib.suppress(ArgusError):
+                    await self.client.release(role)
+            return
+        self._completed.discard(task.id)
+        try:
+            await self._run_container(task, leases)
+        finally:
+            await hooks.after_attempt(task, completed=task.id in self._completed)
+            self._completed.discard(task.id)
 
+    async def _block_refused(self, task: ClaimedTask, refusal: Refusal) -> None:
+        log.warning("Environment preflight failed: %s", refusal.reason)
+        with contextlib.suppress(ArgusError):
+            await self.client.block(
+                task.id,
+                task.attempt,
+                refusal.reason,
+                refusal.error,
+                workspace_refused=refusal.workspace_refused,
+            )
+
+    async def _run_container(
+        self, task: ClaimedTask, leases: dict[Role, AccountLease]
+    ) -> None:
+        s = self.settings
         name = f"argus-{s.instance_id}-{task.id[:12]}-{task.attempt}"
         root = f"{s.options.workspaces_root}/{s.instance_id}"
         is_codex = leases["engine"].provider == "openai" or (
@@ -312,7 +381,10 @@ class Worker:
         pump = asyncio.create_task(self._pump(cur))
         pending: asyncio.Future[Directive | None] | None = None
         try:
-            await cur.session.start(task, self._container_env(task, leases))
+            env = self._container_env(task, leases)
+            await cur.session.start(task, env)
+            if on_started := getattr(self.hooks, "on_started", None):
+                await on_started(task, name, leases)
             while True:
                 if pending is None:
                     pending = asyncio.ensure_future(cur.session.next_directive())
@@ -321,18 +393,30 @@ class Worker:
                     return
                 if kind == "exited":
                     info = value
+                    msg = await self._before_terminal(
+                        task,
+                        cur.container,
+                        "exited",
+                        f"container exited with code {info.code}",
+                    )
                     await self._deliver_fail(
                         task,
-                        f"container exited with code {info.code}",
+                        msg or f"container exited with code {info.code}",
                         oom_kill=info.oom_killed,
                     )
                     return
                 pending = None
                 directive: Directive | None = value
                 if directive is None:
+                    msg = await self._before_terminal(
+                        task,
+                        cur.container,
+                        "session_lost",
+                        "the engine session ended without a result",
+                    )
                     await self._deliver_fail(
                         task,
-                        "the engine session ended without a result",
+                        msg or "the engine session ended without a result",
                         "session_lost",
                     )
                     return
@@ -419,6 +503,13 @@ class Worker:
         cur.resumed.clear()
         return True
 
+    async def _before_terminal(
+        self, task: ClaimedTask, container: str, kind: str, text: str | None
+    ) -> str | None:
+        if fn := getattr(self.hooks, "before_terminal", None):
+            return await fn(task, container, kind, text)
+        return text
+
     # -- directives ----------------------------------------------------------------
 
     async def _handle(self, cur: Attempt, d: Directive) -> bool:
@@ -427,16 +518,22 @@ class Worker:
         attempt = d.attempt if d.attempt is not None else cur.number
         if d.kind == "complete":
             result = d.result or TaskResult(summary=d.text or "done")
+            await self._before_terminal(task, cur.container, "complete", result.summary)
             await self._send(
                 cur, d, lambda: self.client.complete(task.id, attempt, result)
             )
+            self._completed.add(task.id)
             return True
         if d.kind == "fail":
+            err_msg = (
+                await self._before_terminal(task, cur.container, "fail", d.text)
+                or d.text
+            )
             await self._send(
                 cur,
                 d,
                 lambda: self.client.fail(
-                    task.id, attempt, d.text, d.reason or "worker_fail"
+                    task.id, attempt, err_msg, d.reason or "worker_fail"
                 ),
             )
             return True
@@ -511,6 +608,8 @@ class Worker:
             return True
         lease = await self._lease(task, "engine", providers)
         cur.engine_lease = lease
+        if on_lease := getattr(self.hooks, "on_lease_changed", None):
+            await on_lease(task, {"engine": lease})
         await cur.session.apply_lease(lease)
         return False
 

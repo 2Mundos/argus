@@ -908,7 +908,7 @@ async def materialize_task_inputs(
     if isinstance(listed, list):
         raw_items = listed
     elif isinstance(listed, dict):
-        raw_items = listed.get("inputs") or listed.get("items")
+        raw_items = listed["inputs"] if "inputs" in listed else listed.get("items")
     else:
         raw_items = None
     if not isinstance(raw_items, list):
@@ -948,7 +948,10 @@ async def materialize_task_inputs(
     run.items = items
 
     try:
-        group = await group_dir() if callable(group_dir) else group_dir
+        if isinstance(group_dir, str | os.PathLike) or group_dir is None:
+            group = group_dir
+        else:
+            group = await group_dir()
         group_real, held = _open_dirs(group, task_id)
     except Exception as err:
         return await run.unusable(err)

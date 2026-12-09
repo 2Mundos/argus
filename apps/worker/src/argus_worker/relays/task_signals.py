@@ -26,7 +26,15 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..workspace.checkout import TASK_WORKSPACES_DIR, task_workspace_path
-from ._common import parse_instant_ms, Clock, PollingRelay, error_code, error_status, is_claim_lost, log
+from ._common import (
+    Clock,
+    PollingRelay,
+    error_code,
+    error_status,
+    is_claim_lost,
+    log,
+    parse_instant_ms,
+)
 
 READ_MAX = 4096
 STALE_MS = 15 * 60_000  # a wait call is capped well below this (spec 3.3)

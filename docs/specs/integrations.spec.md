@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-12
-updated: 2026-11-28
+updated: 2026-12-09
 ---
 
 # Integrations: MCP connections and Kubernetes clusters
@@ -26,6 +26,8 @@ MCP one as a per-attempt server URL on a broker that holds the token. Three kind
 They are managed in **Setup → Integrations** (`#setup/integrations`) and the REST API,
 apart from provider [Accounts](claude-accounts.spec.md) (model credentials agents
 lease) and typed [Settings](settings.spec.md) (which never hold a secret).
+
+**Native worker.** `apps/worker/` delivers task integrations with the same scoping: the scoped MCP broker and the Kubernetes task route in `argus_worker.integrations`, `kubectl` from the image and no kubeconfig baked in ([native worker](native-worker.spec.md), Phase 3d).
 
 # 2. Non-Goals
 

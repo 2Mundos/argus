@@ -107,6 +107,9 @@ def _api_status(err: BaseException) -> int | None:
 def failure(err: BaseException) -> IntegrationError:
     if isinstance(err, IntegrationError):
         return err
+    # Network errors subclass OSError in Python; classify them before local fs OSError.
+    if isinstance(err, ConnectionError | TimeoutError):
+        return IntegrationError("env_integration_unavailable", "Argus unreachable")
     # A local filesystem error: its errno name only (its message names paths).
     if isinstance(err, OSError):
         name = errno.errorcode.get(err.errno or 0, "error")

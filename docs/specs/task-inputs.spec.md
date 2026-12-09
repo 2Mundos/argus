@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-30
-updated: 2026-11-06
+updated: 2026-12-09
 ---
 
 # Task inputs: hand bytes to a later attempt through the NanoClaw channel
@@ -34,6 +34,8 @@ This spec closes the loop end to end:
 The scope is `attach` (REST and MCP), a read-only inputs view and a receipt
 endpoint in the API, `integrations/nanoclaw/argus-inputs.ts` with its calls in
 `runTask`, the `task-inputs` capability, and one operator-side upload helper.
+
+**Native worker.** `apps/worker/` materializes inputs and posts receipts with the same layout, limits and failure reasons (`argus_worker.workspace.inputs`; [native worker](native-worker.spec.md), Phase 3d).
 
 # 2. Non-Goals
 

@@ -143,6 +143,7 @@ class ArgusClient:
         timeout_s: float = 60.0,
     ) -> None:
         self.token = token
+        self.agent_id: str | None = None
         self._http = httpx.AsyncClient(
             base_url=url.rstrip("/") + "/api", transport=transport, timeout=timeout_s
         )
@@ -207,6 +208,7 @@ class ArgusClient:
         )
         registration = Registration.model_validate(data)
         self.token = registration.token
+        self.agent_id = str(registration.agent.get("id") or "") or None
         return registration
 
     async def heartbeat(

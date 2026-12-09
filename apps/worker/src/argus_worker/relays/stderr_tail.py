@@ -4,6 +4,7 @@ artifact. Every cap here counts UTF-8 bytes and cuts at a code-point boundary.
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -15,15 +16,21 @@ from ._common import parse_instant_ms, safe_int
 
 STDERR_TAIL_ARTIFACT = "stderr-tail"
 STDERR_TAIL_MAX_BYTES = 16 * 1024  # the in-memory tail, and the artifact
-STDERR_TAIL_INLINE_BYTES = 2 * 1024  # a task error with a tail excerpt, pointer included
-STDERR_TAIL_REDACTION_VERSION = "1"  # bump when redact_session_tail changes what it scrubs
+STDERR_TAIL_INLINE_BYTES = (
+    2 * 1024
+)  # a task error with a tail excerpt, pointer included
+STDERR_TAIL_REDACTION_VERSION = (
+    "1"  # bump when redact_session_tail changes what it scrubs
+)
 STDERR_TAIL_POINTER = f" (full tail: artifact {STDERR_TAIL_ARTIFACT})"
 SESSION_LOG_TAIL_LINES = 200  # `docker logs --tail`: lines read per container
 
 # ASCII word boundaries, as the credential patterns expect: a secret right after a
 # non-ASCII letter is still a secret.
 _USERINFO = re.compile(r"\b([a-z][a-z0-9+.-]*://)[^\s/?#@]*@", re.IGNORECASE | re.ASCII)
-_PROXY = re.compile(r"\b((?:https?|all|no)_proxy\s*[=:]\s*)\S+", re.IGNORECASE | re.ASCII)
+_PROXY = re.compile(
+    r"\b((?:https?|all|no)_proxy\s*[=:]\s*)\S+", re.IGNORECASE | re.ASCII
+)
 _TOKEN = re.compile(
     r"\b(?:bearer\s+|sk-|eyJ|ghp_|github_pat_)[A-Za-z0-9._~+/=-]{8,}",
     re.IGNORECASE | re.ASCII,
@@ -166,7 +173,7 @@ async def read_session_evidence(
     exit_code: int | None = None
     oom_killed: bool | None = None
     container: str | None = None
-    try:
+    with contextlib.suppress(Exception):  # the container may already be removed
         out, _ = await run(
             [
                 "inspect",
@@ -175,7 +182,7 @@ async def read_session_evidence(
                 container_id,
             ]
         )
-        code, running, oom, name = (out.strip().split("|") + ["", "", "", ""])[:4]
+        code, running, oom, name = [*out.strip().split("|"), "", "", "", ""][:4]
         if running != "true" and code != "":
             m = re.match(r"\s*([+-]?\d+)", code)
             exit_code = int(m.group(1)) if m else None
@@ -183,8 +190,6 @@ async def read_session_evidence(
             oom_killed = oom == "true"
         if name:
             container = name.removeprefix("/")
-    except Exception:
-        pass  # the container may already be removed
     try:
         stdout, stderr = await run(["logs", "--tail", str(lines), container_id])
     except Exception:

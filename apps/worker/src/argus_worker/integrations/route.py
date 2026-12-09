@@ -608,9 +608,18 @@ _IFNAME = re.compile(r"[A-Za-z0-9_.@-]{1,15}")
 def system_interfaces() -> dict[str, list[NicAddress]]:
     """The host's interfaces from `ip -j addr`; empty when that is unavailable (the
     route then has no address and fails closed)."""
+    import shutil
+
+    ip_bin = shutil.which("ip")
+    if not ip_bin:
+        return {}
     try:
-        out = subprocess.run(
-            ["ip", "-j", "addr"], capture_output=True, text=True, timeout=5, check=True
+        out = subprocess.run(  # noqa: S603 — fixed ip binary from which()
+            [ip_bin, "-j", "addr"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
         ).stdout
         data = json.loads(out)
     except (OSError, ValueError, subprocess.SubprocessError):

@@ -56,9 +56,12 @@ def isolated_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch) -> None
 
 def _identity_config() -> str:
     """Identity through a config file: the worker git hooks reject GIT_AUTHOR_* vars."""
-    path = os.path.join(tempfile.gettempdir(), f"argus-test-gitconfig-{os.getuid()}")
-    with open(path, "w") as fh:
-        fh.write("[user]\n\tname = Argus Test\n\temail = test@example.invalid\n")
+    path = os.path.join(
+        tempfile.gettempdir(), f"argus-test-gitconfig-{os.getuid()}-{os.getpid()}"
+    )
+    if not os.path.exists(path):
+        with open(path, "w") as fh:
+            fh.write("[user]\n\tname = Argus Test\n\temail = test@example.invalid\n")
     return path
 
 
@@ -1038,11 +1041,11 @@ def saved_row(attempt: int, **over: Any) -> PriorWorkspace:
     return PriorWorkspace(**base)
 
 
-def restore_proof(task_id: str, **over: Any) -> Any:
+def restore_proof(_task_id: str, **over: Any) -> Any:
     from argus_worker.workspace.checkpoint import RestoreProof
 
     base: dict[str, Any] = {
-        "task_id": task_id,
+        "task_id": _task_id,
         "repository_url": REPO,
         "node_id": NODE,
         "checkpoint_id": EXPECTED.id,
@@ -1326,7 +1329,7 @@ class TestFenceRestoreProofWithCheckpoints:
 
 
 def failed_row(attempt: int, **over: Any) -> PriorWorkspace:
-    return prior(attempt=attempt, checkpoint_state="failed", **over)
+    return prior(**({"attempt": attempt, "checkpoint_state": "failed"} | over))
 
 
 def preservation_proof(task_id: str, **over: Any) -> PreservationProof:

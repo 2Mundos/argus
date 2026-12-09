@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-24
-updated: 2026-11-25
+updated: 2026-12-09
 ---
 
 # Workspace cleanup: terminated NanoClaw instance directories
@@ -20,6 +20,8 @@ instance whose stored state is `terminated`, and only after any unpublished git
 work in it has been archived outside the instances root and verified. It also
 adds the audit trail, the operator surfaces (REST, MCP, dashboard) and a
 restore tool.
+
+**Native worker.** Native worker task workspaces live under `WorkerOptions.workspaces_root` (no 56-character limit) in the same layout, so this cleanup reads them unchanged ([native worker](native-worker.spec.md), Phase 3d).
 
 # 2. Non-Goals
 
