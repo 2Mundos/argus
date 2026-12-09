@@ -36,7 +36,7 @@ The commands:
 | `argus tray [--background\|--stop] [--url BASE_URL]` | Manually start or gracefully stop the desktop tray ([desktop tray](tray.spec.md)); normally started automatically by `up`, requires `uv` on the host. With `--url`, monitor a remote Argus instead of the local install. |
 | `argus token` · `argus logs [-f]` · `argus down` | Print the admin token · container logs · stop and remove the container (never the volume). |
 | `argus unlock` | Removes a stale lock left by a command that died (3.7). |
-| `argus worker setup\|status\|remove` | Workers on this machine: published worker images, the OneCLI gateway, Docker access ([local workers](local-workers.spec.md)). The first `up` offers `setup`; these add or remove workers later. Mutating subcommands take the lock (3.7). | `worker setup` first checks the gateway: it calls `GET /api/agents` on 127.0.0.1:10254 with the token from `$ARGUS_HOME/onecli-api-key` (or `ONECLI_API_KEY` in the extra env) and starts no workers when that fails; a gateway with no users and no API keys gets the sign-up URL and the step to run, and a non-zero exit.
+| `argus worker setup [--native]\|status\|remove` | Workers on this machine: published worker images, the OneCLI gateway, Docker access ([local workers](local-workers.spec.md)), or native host-supervised `argus-worker` with the Credential Proxy (`--native`). The first `up` offers NanoClaw `setup`; these add or remove workers later. Mutating subcommands take the lock (3.7). | `worker setup` (NanoClaw) first checks the gateway: it calls `GET /api/agents` on 127.0.0.1:10254 with the token from `$ARGUS_HOME/onecli-api-key` (or `ONECLI_API_KEY` in the extra env) and starts no workers when that fails; a gateway with no users and no API keys gets the sign-up URL and the step to run, and a non-zero exit. `--native` requires `argus-worker` on `PATH`, skips OneCLI/PostgreSQL, and enables `ARGUS_CREDENTIAL_PROXY_BIND`.
 | `argus uninstall [--keep-data] [-y]` | Removes the containers, images, volumes, files and launcher this install created, after listing them and asking (3.9). |
 
 # 2. Non-Goals
@@ -235,16 +235,18 @@ without `-y` it refuses). It removes, in this order:
 1. Stop the desktop tray, if running, and wait for it to release its singleton
    lock before removing anything ([desktop tray](tray.spec.md)). Failure to stop
    it leaves the installation intact and asks the operator to quit it and retry.
-2. The worker containers and network as `argus worker remove` does, if workers
-   are set up, and the Argus container as `argus down` does.
+2. The native worker host process (if running), the worker containers and
+   network as `argus worker remove` does, if workers are set up, and the Argus
+   container as `argus down` does.
 3. The images the launcher pulled, by exact reference: Argus and the worker
    images at the configured and previous versions (from `argus.prev` and the
    backup names), and the pinned gateway images. An image another container
    still uses is left and reported; nothing is pruned.
-4. The worker checkouts under `$ARGUS_DATA_HOME/nanoclaw`.
+4. The worker checkouts under `$ARGUS_DATA_HOME/nanoclaw` and native
+   workspaces under `$ARGUS_DATA_HOME/workspaces`.
 5. Unless `--keep-data`: the Argus volume (database, artifacts and the backups
    inside it), the gateway volumes, and `$ARGUS_HOME` (config, age key,
-   `onecli.env`). The confirmation names the volume and says that its backups
+   `onecli.env`, `worker.*`). The confirmation names the volume and says that its backups
    and the age key go with it, so `argus backup` cannot save them; copying a
    backup and the key out comes first.
 6. The installed launcher and `argus.prev`, last.
@@ -302,7 +304,10 @@ Argus again; the tray's own Up and Restart suppress another tray launch.
   ready without an admin-token file, a second mutating command refused while
   the lock is held, backup pruning, `uninstall` with and without
   `--keep-data` (only named objects removed, an image still in use left,
-  refused without a terminal and `-y`), and the first-run worker question
+  refused without a terminal and `-y`),
+  `argus worker setup --native`, `status`, and `remove` (Credential Proxy bind,
+  no OneCLI/PostgreSQL containers or volumes, `argus-worker` from `PATH`,
+  `--purge` cleaning leftover `argus-onecli*`), and the first-run worker question
   (asked once; `--workers`, `--no-workers`, no terminal). `install.sh` runs against the same
   fakes: the newest release by default, `ARGUS_VERSION` when set, over HTTPS,
   with the Docker fallback when the fetch fails; `tray --url` with no usable

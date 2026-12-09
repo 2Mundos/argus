@@ -69,7 +69,8 @@ export function GuidedWorkerForm(props: {
           {catalog.launcher ? (
             <>
               Workers are not set up on this install. On the machine running Argus, run{" "}
-              <code>argus worker setup</code>.
+              <code>argus worker setup --native</code> (or <code>argus worker setup</code> for
+              NanoClaw).
             </>
           ) : (
             "ARGUS_PUBLIC_URL is not set: no worker can reach Argus. Set it to the address workers use to reach this Argus (README, Run with Docker)."

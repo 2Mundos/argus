@@ -263,9 +263,24 @@ functional until Phase 6:
    optional lifecycle hooks `on_startup`, `container_env`, `on_started`,
    `on_heartbeat`, `on_lease_changed`, `before_terminal` wired by
    `NativeAttemptHooks` in `hooks.py`); the after-attempt checkpoint step also
-   runs when the claim is already gone. Not done: the launcher,
-   the dashboard source and the engines catalog (3e; NanoClaw ids only until a
-   worker can run).
+   runs when the claim is already gone.
+   Step 3e is done across the control-plane, dashboard, and launcher surfaces:
+   API/MCP (`fleet/{capabilities,runtimes,reconciler,service,templates}.py`,
+   `main.py`) launch `RuntimeKind.WORKER` pools on same-host Docker via the
+   shared service and reconciler path when the Credential Proxy is enabled and
+   refuse with `credential_proxy_disabled` (or `same_host` on remote Docker
+   hosts) otherwise; Dashboard (`pools.ts`, `catalogFixture.ts`,
+   `views/PoolEditor.tsx`, `views/GuidedWorker.tsx`, `views/Onboarding.tsx`)
+   creates and edits `worker` pools with `WorkerOptions`; and `deploy/argus`
+   adds `argus worker setup --native`, `status`, and `remove`, enabling
+   `ARGUS_CREDENTIAL_PROXY_BIND` on `bridge_ip()` (or loopback on Docker
+   Desktop) without OneCLI or PostgreSQL and supervising `argus-worker` from
+   `PATH` while `argus worker remove --purge` retains `argus-onecli*` cleanup.
+   Remaining for Phases 4–6: Phase 4 parity dogfooding gate (50+ real tasks on
+   preview), Phase 5 default flip / `argus worker migrate` / multi-arch
+   `argus-worker-agent` release images / deprecation notices, and Phase 6
+   removal of NanoClaw, OneCLI, and `onecli_cleanup.py` with the non-destructive
+   SQLite retirement migration.
 5. **Phase 4 (Shadow Dogfooding & Parity Gate):** Run `argus-worker` on preview
    for at least 50 real dogfooding tasks, with at least five on each kept
    engine, alongside NanoClaw. Gate Phase 5 on equal or better first-claim
@@ -297,10 +312,21 @@ functional until Phase 6:
 
 # 4. Open Questions
 
-- Should `deploy/argus` install `argus-worker` via a bundled `uv`/Python
-  virtualenv on the host, or ship a lightweight single-file/pex/PyInstaller
-  binary per release architecture so hosts without Python 3.12 can still run
-  `argus worker setup` with zero host toolchain setup?
+- **Launcher packaging (open, deferred from 3e):** `deploy/argus worker setup
+  --native` currently resolves `argus-worker` from `PATH` and fails clearly
+  when missing; whether `deploy/argus` later installs a bundled `uv`/Python
+  virtualenv or ships a single-file binary per architecture remains open.
+- **API reconciler vs host-supervised `argus-worker` (3e gap):** `deploy/argus`
+  provisions the `native` pool with `desired_replicas: 0` because
+  `reconciler.py` starts a `TargetKind.DOCKER` container on `pool.image`
+  whenever `desired_replicas > 0`, whereas `argus-worker` currently runs as a
+  host process under the launcher rather than a published host container.
+- **Containerized API proxy bind vs advertise (3e gap):** `ProxyServer` binds
+  to `ARGUS_CREDENTIAL_PROXY_BIND` and `delivered()` also uses it as the URL
+  handed to containers; inside a bridge-networked `argus` container started by
+  `deploy/argus`, binding directly to the host `bridge_ip()` fails unless the
+  container uses host networking or `apps/api` separates bind address from
+  advertised URL.
 - Should the worker pool get its own policy settings (`ARGUS_WORKER_*`
   allowlists) before the launcher exists, or is the Credential Proxy readiness
   check enough for 3a? 3a adds none.

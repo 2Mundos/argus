@@ -173,6 +173,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             model_policy_path=settings.model_policy_path,
             launcher=settings.launcher,
             project_runtime=settings.project_runtime,
+            credential_proxy=settings.credential_proxy_bind is not None,
         )
         app.state.secrets_ok = secrets_error is None
         app.state.started_at = time.monotonic()

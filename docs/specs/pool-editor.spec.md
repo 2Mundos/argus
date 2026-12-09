@@ -9,10 +9,11 @@ updated: 2026-10-29
 # 1. Purpose and Scope
 
 The dashboard's pool editor edits an existing pool (`PATCH /api/pools/{name}`)
-and creates a plain pool (`PUT /api/pools/{name}`). Before this spec its only
-image field set the pool's top-level `image`, so an operator could not tell the
-**host image** from the **NanoClaw agent image** (`nanoclaw.agent_image`), and
-putting an agent image in the host field made worker startup fail.
+and creates a plain or native worker pool (`PUT /api/pools/{name}`). Before this
+spec its only image field set the pool's top-level `image`, so an operator could
+not tell the **host image** from the **worker agent image**
+(`nanoclaw.agent_image` or `worker.agent_image`), and putting an agent image in
+the host field made worker startup fail.
 
 This spec defines which settings the editor exposes, where its image choices
 come from, and how it handles stale versions and server errors.
@@ -25,7 +26,9 @@ come from, and how it handles stale versions and server errors.
 - No editing of `target`, `runtime`, `template` or `mode` of an existing pool.
 - No editing of `node_selector`, `image_pull_secrets`, `service_account`,
   NanoClaw paths (`install_dir`, `instances_root`, `agent_image_archive`) or
-  gateway options. They are preserved, not shown.
+  gateway options. They are preserved, not shown. (For `worker` runtime pools,
+  the editor exposes `WorkerOptions` fields: `workspaces_root`,
+  `checkpoint_dir`, `workspace_recovery_dir`, `keep_alive`, and `repositories`.)
 - No NanoClaw pool creation in this editor; the New worker flow does that.
 - No schema migration.
 - No use of other pools' agent images as a catalog.
@@ -38,6 +41,7 @@ come from, and how it handles stale versions and server errors.
 | --- | --- | --- |
 | Host image | `image` | always |
 | NanoClaw agent image | `nanoclaw.agent_image` | runtime is `nanoclaw` |
+| Worker agent image | `worker.agent_image` | runtime is `worker` |
 
 Each has its own label and help text saying which one it is. The editor never
 offers one role's image as a choice for the other, and refuses a save where the
@@ -110,7 +114,9 @@ Edit sends **only changed fields** plus `expected_version`.
 
 ## 3.6 Create
 
-Create is for plain pools and builds the full PUT body from the same fields.
+Create supports `plain` pools and `worker` runtime Docker pools (building the
+full `PUT` body from the same fields, plus `WorkerOptions` when `runtime` is
+`worker`).
 
 # 4. Open Questions
 

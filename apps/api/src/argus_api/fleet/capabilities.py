@@ -30,9 +30,6 @@ PROBE_TIMEOUT_S = 5.0
 # Where Claude Code reads managed settings on Linux; the tools layer installs them here.
 MANAGED_SETTINGS_PATH = "/etc/claude-code/managed-settings.json"
 REPOSITORY_WRITE = "repository:write"
-# Until the launcher (native-worker Phase 3e) starts worker instances, a `worker`
-# pool can be defined and validated but never launched.
-WORKER_LAUNCH_UNAVAILABLE = "native worker launch is not available in this build"
 
 _Location = tuple[str, str | None, str | None]  # (kind, host/context, namespace)
 
@@ -394,7 +391,7 @@ async def environment_checks(
 
 def worker_runtime_checks(credential_proxy: bool) -> list[Check]:
     """Checks for a `worker` pool that need no target: the Credential Proxy it
-    reaches Argus's accounts through, and the launcher that does not exist yet."""
+    reaches Argus's accounts through."""
     return [
         Check(
             name="credential_proxy",
@@ -404,7 +401,6 @@ def worker_runtime_checks(credential_proxy: bool) -> list[Check]:
             else "credential_proxy_disabled: set ARGUS_CREDENTIAL_PROXY_BIND to run"
             " native workers",
         ),
-        Check(name="worker_launch", ok=False, detail=WORKER_LAUNCH_UNAVAILABLE),
     ]
 
 
@@ -447,6 +443,15 @@ async def judge_pool(
         checks.append(quota)
     if pool.runtime == RuntimeKind.WORKER:
         checks += worker_runtime_checks(credential_proxy)
+        if pool.docker.host is not None:
+            checks.append(
+                Check(
+                    name="same_host",
+                    ok=False,
+                    detail="native workers serve the API host only; remote Docker"
+                    " hosts are not supported",
+                )
+            )
     if info is not None:
         if pool.docker.runtime:
             have = pool.docker.runtime in info.runtimes

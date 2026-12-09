@@ -573,15 +573,15 @@ def _to_pool(row: aiosqlite.Row) -> Pool:
 
 
 async def pool_agent_images(conn: aiosqlite.Connection) -> set[str]:
-    """The agent images the NanoClaw pools declare now."""
+    """The agent images the NanoClaw and native worker pools declare now."""
     images: set[str] = set()
     async with conn.execute(
-        "SELECT config FROM pools WHERE runtime = 'nanoclaw'"
+        "SELECT runtime, config FROM pools WHERE runtime IN ('nanoclaw', 'worker')"
     ) as cur:
         for r in await cur.fetchall():
-            if image := (json.loads(r["config"]).get("nanoclaw") or {}).get(
-                "agent_image"
-            ):
+            cfg = json.loads(r["config"])
+            section = cfg.get("nanoclaw" if r["runtime"] == "nanoclaw" else "worker")
+            if image := (section or {}).get("agent_image"):
                 images.add(image)
     return images
 

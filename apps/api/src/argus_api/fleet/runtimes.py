@@ -215,7 +215,34 @@ def container_spec(
                 env["ARGUS_CUSTOM_BRIDGE_CONTAINER"] = container_name(instance_id)
                 ports[f"{CUSTOM_BRIDGE_PORT}/tcp"] = (HOST_GATEWAY, None)
     elif pool.runtime == "worker":
-        raise TargetError("native worker launch is not available in this build")
+        w = pool.worker
+        if w is None:  # guarded by PoolUpsert; kept for a clear error on bad rows
+            raise TargetError("pool uses the worker runtime but has no worker options")
+        if bootstrap_tokens:
+            env["ARGUS_BOOTSTRAP_TOKEN"] = bootstrap_tokens[0]
+        env |= {
+            "ARGUS_WORKER_NAME": agent_name(pool.name, instance_id, worker_name),
+            "ARGUS_WORKER_INSTANCE": instance_id,
+            "ARGUS_WORKSPACES_ROOT": w.workspaces_root,
+            "ARGUS_AGENT_IMAGE": w.agent_image,
+            "ARGUS_KEEP_ALIVE": "1" if w.keep_alive else "0",
+            "ARGUS_REPOSITORIES_JSON": json.dumps(w.repositories, sort_keys=True),
+            "NO_PROXY": "host.docker.internal,127.0.0.1,localhost",
+        }
+        if model_policy is not None:
+            env["ARGUS_MODEL_POLICY"] = model_policy
+        if git_identity is not None:
+            env["ARGUS_GIT_AUTHOR_NAME"], env["ARGUS_GIT_AUTHOR_EMAIL"] = git_identity
+        mounts = [Mount(w.workspaces_root, w.workspaces_root, "rw")]
+        if w.checkpoint_dir:
+            env["ARGUS_CHECKPOINT_DIR"] = w.checkpoint_dir
+            env.setdefault("ARGUS_NODE_ID", f"argus-pool-{pool.name}")
+            mounts.append(Mount(w.checkpoint_dir, w.checkpoint_dir, "rw"))
+        if w.workspace_recovery_dir:
+            env["ARGUS_WORKSPACE_RECOVERY_DIR"] = w.workspace_recovery_dir
+            mounts.append(
+                Mount(w.workspace_recovery_dir, w.workspace_recovery_dir, "rw")
+            )
     elif pool.runtime != "plain":
         raise TargetError(f"runtime {pool.runtime!r} is not supported")
     return ContainerSpec(

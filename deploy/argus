@@ -166,10 +166,12 @@ Usage: argus <command>
   logs [-f]          container logs
   down               stop and remove the container (never the volume)
   unlock             remove a stale lock left by a command that died
-  worker setup [-y]  run workers on this machine: worker images, gateway, Docker access
+  worker setup [--native] [-y]
+                     run workers on this machine (NanoClaw by default, or --native
+                     for host argus-worker with the Credential Proxy)
   worker status      what `worker setup` set up
   worker remove [--purge]
-                     undo `worker setup` (--purge also deletes gateway data and checkouts)
+                     undo `worker setup` (--purge also deletes workspaces, gateway data, and checkouts)
   uninstall [--keep-data] [-y]
                      remove everything the launcher created (--keep-data keeps
                      the volumes and config for a later `argus up`)
@@ -189,6 +191,7 @@ load_config() {
 	ARGUS_DOCKER=0
 	ARGUS_EXTRA_ENV=$ARGUS_HOME/extra.env
 	ARGUS_WORKERS=0
+	ARGUS_WORKER_MODE=
 	ARGUS_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}/argus
 	HAVE_CONFIG=0
 	if [ -f "$CONF" ]; then
@@ -212,6 +215,7 @@ ARGUS_VOLUME='$ARGUS_VOLUME'
 ARGUS_DOCKER='$ARGUS_DOCKER'
 ARGUS_EXTRA_ENV='$ARGUS_EXTRA_ENV'
 ARGUS_WORKERS='$ARGUS_WORKERS'
+ARGUS_WORKER_MODE='$ARGUS_WORKER_MODE'
 ARGUS_DATA_HOME='$ARGUS_DATA_HOME'
 EOF
 	mv "$tmp" "$CONF"
@@ -326,8 +330,124 @@ bridge_ip() { docker network inspect bridge --format '{{(index .IPAM.Config 0).G
 # -- local workers (docs/specs/local-workers.spec.md) ---------------------------
 
 worker_image() { printf '%s/argus-nanoclaw-%s:%s' "${ARGUS_IMAGE%/*}" "$1" "${2:-$ARGUS_VERSION}"; }
+native_agent_image() { printf '%s/argus-worker-agent:%s' "${ARGUS_IMAGE%/*}" "${1:-$ARGUS_VERSION}"; }
+native_host_image() { printf '%s/argus-worker:%s' "${ARGUS_IMAGE%/*}" "${1:-$ARGUS_VERSION}"; }
 nc_root() { printf '%s/nanoclaw' "$ARGUS_DATA_HOME"; }
 nc_src() { printf '%s/%s/src' "$(nc_root)" "$1"; }
+ws_root() { printf '%s/workspaces' "$ARGUS_DATA_HOME"; }
+native_worker_bin() { command -v argus-worker 2>/dev/null || true; }
+
+native_proxy_bind() {
+	if desktop_engine; then
+		printf '127.0.0.1:10256'
+	else
+		printf '%s:10256' "$(bridge_ip)"
+	fi
+}
+
+prepare_native_workers() {
+	v=$1
+	ref=$(native_agent_image "$v")
+	ensure_image "$ref" 2>/dev/null ||
+		die "no worker agent image $ref (releases before native workers have none); \`argus update\` to a newer release, or \`argus worker remove\` to run $v without workers"
+	mkdir -p "$(ws_root)"
+}
+
+native_worker_pid() {
+	[ -s "$ARGUS_HOME/worker.pid" ] || return 1
+	pid=$(cat "$ARGUS_HOME/worker.pid" 2>/dev/null || true)
+	case $pid in '' | *[!0-9]*) return 1 ;; esac
+	kill -0 "$pid" 2>/dev/null || return 1
+	printf '%s' "$pid"
+}
+
+native_worker_stop() {
+	if pid=$(native_worker_pid); then
+		kill -TERM "$pid" 2>/dev/null || true
+		i=0
+		while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do
+			sleep 0.1 2>/dev/null || sleep 1
+			i=$((i + 1))
+		done
+		! kill -0 "$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+	fi
+	rm -f "$ARGUS_HOME/worker.pid"
+}
+
+admin_token() {
+	if t=$(docker exec "$ARGUS_CONTAINER" cat /data/admin-token 2>/dev/null) && [ -n "$t" ]; then
+		printf '%s' "$t"
+	elif [ -s "$ARGUS_EXTRA_ENV" ]; then
+		sed -n 's/^ARGUS_ADMIN_TOKEN=//p' "$ARGUS_EXTRA_ENV" | tail -n 1
+	fi
+}
+
+# Create/update the native pool and mint a one-time bootstrap token via the API.
+native_provision_pool_and_token() {
+	tok=$(admin_token)
+	[ -n "$tok" ] ||
+		die "no admin token found in $ARGUS_CONTAINER:/data/admin-token or $ARGUS_EXTRA_ENV to provision the native worker"
+	ws=$(ws_root)
+	agent_img=$(native_agent_image)
+	host_img=$(native_host_image)
+	pool_json=$(printf '{"target":"docker","runtime":"worker","image":"%s","capabilities":["repository:write","task-inputs"],"agents_per_instance":1,"desired_replicas":0,"max_replicas":1,"template":"native-worker","worker":{"workspaces_root":"%s","agent_image":"%s","keep_alive":true}}' "$host_img" "$ws" "$agent_img")
+	code=$(curl -sS -o /dev/null -w '%{http_code}' -X PUT \
+		-H "Authorization: Bearer $tok" -H "Content-Type: application/json" \
+		-d "$pool_json" "http://127.0.0.1:$ARGUS_PORT/api/pools/native" 2>/dev/null || true)
+	case $code in
+	2??) ;;
+	*) die "could not create the native worker pool (HTTP ${code:-000})" ;;
+	esac
+	resp=$(curl -fsS -X POST \
+		-H "Authorization: Bearer $tok" -H "Content-Type: application/json" \
+		-d '{"role":"worker"}' "http://127.0.0.1:$ARGUS_PORT/api/agents/bootstrap-tokens" 2>/dev/null) ||
+		die "could not mint a bootstrap token for argus-worker"
+	boot=$(printf '%s' "$resp" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+	[ -n "$boot" ] || die "bootstrap token response had no token field"
+	printf '%s' "$boot"
+}
+
+native_worker_start() {
+	worker_bin=$(native_worker_bin)
+	[ -n "$worker_bin" ] ||
+		die "argus-worker was not found on PATH; install argus-worker on this host and rerun \`argus worker setup --native\`"
+	native_worker_stop
+	boot_tok=$(native_provision_pool_and_token)
+	wenv=$ARGUS_HOME/worker.env
+	wlog=$ARGUS_HOME/worker.log
+	part=$wenv.part.$$
+	(
+		umask 077
+		cat >"$part" <<EOF
+ARGUS_URL='http://127.0.0.1:$ARGUS_PORT'
+ARGUS_BOOTSTRAP_TOKEN='$boot_tok'
+ARGUS_WORKSPACES_ROOT='$(ws_root)'
+ARGUS_AGENT_IMAGE='$(native_agent_image)'
+ARGUS_WORKER_NAME='native-worker'
+ARGUS_WORKER_INSTANCE='native'
+ARGUS_KEEP_ALIVE='1'
+EOF
+	)
+	mv "$part" "$wenv"
+	touch "$wlog" && chmod 600 "$wlog"
+	(
+		set -a
+		# shellcheck disable=SC1090
+		. "$wenv"
+		set +a
+		nohup "$worker_bin" </dev/null >>"$wlog" 2>&1 &
+		echo $! >"$ARGUS_HOME/worker.pid"
+	)
+}
+
+explain_native_workers() {
+	cat <<EOF
+Native workers run coding agents in ephemeral Docker containers on this machine:
+  - Runs argus-worker as a host process (no Docker socket inside any container).
+  - Enables the Credential Proxy inside Argus (no OneCLI or PostgreSQL).
+  - Pulls the worker agent image $(native_agent_image).
+EOF
+}
 
 # Prints why workers cannot run under ARGUS_DATA_HOME, if they cannot (3.2).
 data_home_problem() {
@@ -367,7 +487,7 @@ prepare_workers() {
 # release, in the stopped database of IMAGE. A failure only warns: the prune
 # below keeps whatever a pool still references.
 repoint_pools() {
-	[ "$ARGUS_WORKERS" = 1 ] || return 0
+	[ "$ARGUS_WORKERS" = 1 ] && [ "$ARGUS_WORKER_MODE" != native ] || return 0
 	with_volume "$1" python -c "$PY_POOLS" repoint "$(nc_root)" "$(nc_src "$ARGUS_VERSION")" \
 		"$(worker_image host)" "$(worker_image agent)" ||
 		say "argus: could not repoint the worker pools to $ARGUS_VERSION; their checkouts are kept" >&2
@@ -561,19 +681,30 @@ start_container() {
 			set -- "$@" -p "$(bridge_ip):$ARGUS_PORT:8000"
 		fi
 		if [ "$ARGUS_WORKERS" = 1 ]; then
-			# The settings provision.sh prints, for this version's images and checkout.
-			root=$(nc_root)
-			set -- "$@" -v "$root:$root" \
-				-e "ARGUS_NANOCLAW_INSTALL_DIR=$(nc_src "$ARGUS_VERSION")" \
-				-e "ARGUS_NANOCLAW_INSTANCES_ROOT=$root/i" \
-				-e "ARGUS_NANOCLAW_HOST_IMAGE=$(worker_image host)" \
-				-e "ARGUS_NANOCLAW_AGENT_IMAGE=$(worker_image agent)" \
-				-e "ARGUS_NANOCLAW_ONECLI_URL=http://onecli:10254" \
-				-e "ARGUS_NANOCLAW_NETWORK=$GW_NET" \
-				-e ARGUS_NANOCLAW_ALLOW_DOCKER_SOCKET=true \
-				-e ARGUS_NANOCLAW_DOCKER_SOCKET=/var/run/docker.sock \
-				-e "ARGUS_NANOCLAW_USER=$(id -u):$(id -g)" \
-				-e "ARGUS_NANOCLAW_GROUP_ADD=$gid"
+			if [ "$ARGUS_WORKER_MODE" = native ]; then
+				proxy_bind=$(native_proxy_bind)
+				ws=$(ws_root)
+				set -- "$@" -p "127.0.0.1:10256:10256"
+				desktop_engine || set -- "$@" -p "$proxy_bind:10256"
+				set -- "$@" -v "$ws:$ws" \
+					-e "ARGUS_CREDENTIAL_PROXY_BIND=$proxy_bind" \
+					-e "ARGUS_WORKER_WORKSPACES_ROOT=$ws" \
+					-e "ARGUS_WORKER_AGENT_IMAGE=$(native_agent_image)"
+			else
+				# The settings provision.sh prints, for this version's images and checkout.
+				root=$(nc_root)
+				set -- "$@" -v "$root:$root" \
+					-e "ARGUS_NANOCLAW_INSTALL_DIR=$(nc_src "$ARGUS_VERSION")" \
+					-e "ARGUS_NANOCLAW_INSTANCES_ROOT=$root/i" \
+					-e "ARGUS_NANOCLAW_HOST_IMAGE=$(worker_image host)" \
+					-e "ARGUS_NANOCLAW_AGENT_IMAGE=$(worker_image agent)" \
+					-e "ARGUS_NANOCLAW_ONECLI_URL=http://onecli:10254" \
+					-e "ARGUS_NANOCLAW_NETWORK=$GW_NET" \
+					-e ARGUS_NANOCLAW_ALLOW_DOCKER_SOCKET=true \
+					-e ARGUS_NANOCLAW_DOCKER_SOCKET=/var/run/docker.sock \
+					-e "ARGUS_NANOCLAW_USER=$(id -u):$(id -g)" \
+					-e "ARGUS_NANOCLAW_GROUP_ADD=$gid"
+			fi
 		fi
 	fi
 	say "Starting Argus $ARGUS_VERSION..."
@@ -790,10 +921,18 @@ cmd_up() {
 			workers_failed=1
 		fi
 	elif [ "$ARGUS_WORKERS" = 1 ]; then
-		worker_steps "$ARGUS_VERSION"
+		if [ "$ARGUS_WORKER_MODE" = native ]; then
+			prepare_native_workers "$ARGUS_VERSION"
+		else
+			worker_steps "$ARGUS_VERSION"
+		fi
 	fi
 	save_config
+	[ "$ARGUS_WORKER_MODE" != native ] || native_worker_stop
 	restart_argus
+	if [ "$ARGUS_WORKERS" = 1 ] && [ "$ARGUS_WORKER_MODE" = native ]; then
+		native_worker_start
+	fi
 	[ "$want_tray" = 0 ] || auto_start_tray
 	if newest=$(latest_version 2>/dev/null) && version_lt "$ARGUS_VERSION" "$newest"; then
 		say "Argus $newest is available: run \`argus update\`."
@@ -876,12 +1015,19 @@ cmd_apply_update() {
 	self=$(self_path)
 	current=$ARGUS_VERSION
 	# Worker images and checkout first: a missing one stops here, before any change.
-	[ "$ARGUS_WORKERS" != 1 ] || prepare_workers "$target"
+	if [ "$ARGUS_WORKERS" = 1 ]; then
+		if [ "$ARGUS_WORKER_MODE" = native ]; then
+			prepare_native_workers "$target"
+		else
+			prepare_workers "$target"
+		fi
+	fi
 	if container_exists; then
 		old_image=$(docker container inspect -f '{{.Image}}' "$ARGUS_CONTAINER")
 	else
 		old_image=$(image)
 	fi
+	native_worker_stop
 	stop_and_remove
 	backup=$(backup_offline "$old_image" "$current")
 	say "Backed up the database: $backup"
@@ -891,7 +1037,13 @@ cmd_apply_update() {
 	start_container
 	if wait_ready; then
 		rm -f "$self.prev"
-		[ "$ARGUS_WORKERS" != 1 ] || prune_checkouts "$target"
+		if [ "$ARGUS_WORKERS" = 1 ]; then
+			if [ "$ARGUS_WORKER_MODE" = native ]; then
+				native_worker_start
+			else
+				prune_checkouts "$target"
+			fi
+		fi
 		print_access
 		return 0
 	fi
@@ -904,6 +1056,7 @@ cmd_apply_update() {
 	start_container
 	[ ! -f "$self.prev" ] || mv "$self.prev" "$self"
 	if wait_ready; then
+		[ "$ARGUS_WORKERS" != 1 ] || [ "$ARGUS_WORKER_MODE" != native ] || native_worker_start
 		say "Rolled back: Argus $current is running on the database from before the upgrade." >&2
 	else
 		say "Rollback did not become ready either. The pre-upgrade backup is $backup." >&2
@@ -936,7 +1089,14 @@ cmd_restore() {
 	fi
 	with_volume "$cur_image" test -f "/data/backups/$name" || die "restore: no backup $name in $ARGUS_VOLUME"
 	ensure_image "$(image "$version")"
-	[ "$ARGUS_WORKERS" != 1 ] || prepare_workers "$version"
+	if [ "$ARGUS_WORKERS" = 1 ]; then
+		if [ "$ARGUS_WORKER_MODE" = native ]; then
+			prepare_native_workers "$version"
+		else
+			prepare_workers "$version"
+		fi
+	fi
+	native_worker_stop
 	stop_and_remove
 	before=$(backup_offline "$cur_image" "$ARGUS_VERSION" "$name")
 	say "Backed up the current database first: $before"
@@ -949,6 +1109,7 @@ cmd_restore() {
 		print_failure
 		exit 1
 	fi
+	[ "$ARGUS_WORKERS" != 1 ] || [ "$ARGUS_WORKER_MODE" != native ] || native_worker_start
 	print_access
 }
 
@@ -959,15 +1120,24 @@ cmd_worker() {
 	setup) worker_setup "$@" ;;
 	status) worker_status ;;
 	remove) worker_remove "$@" ;;
-	*) die "usage: argus worker setup [-y] | status | remove [--purge]" ;;
+	*) die "usage: argus worker setup [--native] [-y] | status | remove [--purge]" ;;
 	esac
 }
 
 worker_setup() {
 	assume_yes=0
+	native=0
 	for a in "$@"; do
-		case $a in -y | --yes) assume_yes=1 ;; *) die "worker setup: unknown argument $a" ;; esac
+		case $a in
+		-y | --yes) assume_yes=1 ;;
+		--native) native=1 ;;
+		*) die "worker setup: unknown argument $a" ;;
+		esac
 	done
+	if [ "$native" = 1 ]; then
+		native_worker_setup "$assume_yes"
+		return
+	fi
 	take_lock
 	load_config
 	[ "$HAVE_CONFIG" = 1 ] || die "no install found at $ARGUS_HOME; run \`argus up\` first"
@@ -978,18 +1148,60 @@ worker_setup() {
 		read -r ans <"$TTY"
 		case $ans in y | Y | yes) ;; *) die "cancelled" ;; esac
 	fi
+	native_worker_stop
 	worker_steps "$ARGUS_VERSION"
 	ARGUS_DOCKER=1
 	ARGUS_WORKERS=1
+	ARGUS_WORKER_MODE=
 	save_config
 	restart_argus
 	say "Workers are set up. In the dashboard: Agents > New worker > \"NanoClaw, host Docker socket\"."
+}
+
+native_worker_setup() {
+	assume_yes=$1
+	take_lock
+	load_config
+	[ "$HAVE_CONFIG" = 1 ] || die "no install found at $ARGUS_HOME; run \`argus up\` first"
+	worker_bin=$(native_worker_bin)
+	[ -n "$worker_bin" ] ||
+		die "argus-worker was not found on PATH; install argus-worker on this host and rerun \`argus worker setup --native\`"
+	if [ "$assume_yes" != 1 ]; then
+		have_tty || die "no terminal to confirm on; rerun with -y"
+		explain_native_workers
+		printf 'Continue? [y/N] '
+		read -r ans <"$TTY"
+		case $ans in y | Y | yes) ;; *) die "cancelled" ;; esac
+	fi
+	native_worker_stop
+	gateway_down
+	prepare_native_workers "$ARGUS_VERSION"
+	ARGUS_DOCKER=1
+	ARGUS_WORKERS=1
+	ARGUS_WORKER_MODE=native
+	save_config
+	restart_argus
+	native_worker_start
+	say "Native worker is set up (argus-worker running on this host; pool: native)."
 }
 
 worker_status() {
 	load_config
 	if [ "$ARGUS_WORKERS" != 1 ]; then
 		say "Workers are not set up; run \`argus worker setup\`."
+		return 0
+	fi
+	if [ "$ARGUS_WORKER_MODE" = native ]; then
+		say "Worker mode:   native"
+		say "Agent image:   $(native_agent_image)"
+		ws=$(ws_root)
+		[ -d "$ws" ] && say "Workspaces:    $ws" || say "Workspaces:    missing ($ws); run \`argus up\`"
+		say "Proxy bind:    $(native_proxy_bind)"
+		if pid=$(native_worker_pid); then
+			say "Worker:        running (pid $pid)"
+		else
+			say "Worker:        stopped"
+		fi
 		return 0
 	fi
 	say "Worker images: $(worker_image host) $(worker_image agent)"
@@ -1009,18 +1221,31 @@ worker_remove() {
 	take_lock
 	load_config
 	[ "$HAVE_CONFIG" = 1 ] || die "no install found at $ARGUS_HOME"
+	was_native=0
+	[ "$ARGUS_WORKER_MODE" = native ] && was_native=1
+	native_worker_stop
 	gateway_down
 	ARGUS_WORKERS=0
+	ARGUS_WORKER_MODE=
 	save_config
 	restart_argus
 	if [ "$purge" = 1 ]; then
 		for vol in argus-onecli-data argus-onecli-pg; do
 			! docker volume inspect "$vol" >/dev/null 2>&1 || docker volume rm "$vol" >/dev/null
 		done
-		rm -rf "$(nc_root)" "$ARGUS_HOME/onecli.env"
-		say "Removed the workers, the gateway data and the NanoClaw checkouts."
+		rm -rf "$(nc_root)" "$(ws_root)" "$ARGUS_HOME/onecli.env" \
+			"$ARGUS_HOME/worker.env" "$ARGUS_HOME/worker.pid" "$ARGUS_HOME/worker.log"
+		if [ "$was_native" = 1 ]; then
+			say "Removed the native worker, workspaces and leftover gateway data."
+		else
+			say "Removed the workers, the gateway data and the NanoClaw checkouts."
+		fi
 	else
-		say "Removed the workers. Gateway data and checkouts stay for a later setup (--purge deletes them)."
+		if [ "$was_native" = 1 ]; then
+			say "Removed the native worker. Workspaces stay for a later setup (--purge deletes them)."
+		else
+			say "Removed the workers. Gateway data and checkouts stay for a later setup (--purge deletes them)."
+		fi
 	fi
 }
 
@@ -1029,6 +1254,7 @@ worker_remove() {
 digest_ref() { printf '%s@%s' "${1%%:*}" "${1#*@}"; } # name:tag@digest -> name@digest
 
 remove_containers() {
+	native_worker_stop
 	gateway_down
 	stop_and_remove
 }
@@ -1065,13 +1291,14 @@ cmd_uninstall() {
 	done
 	refs="$(digest_ref "$ONECLI_IMAGE") $(digest_ref "$ONECLI_DB_IMAGE")"
 	for v in $versions; do
-		refs="$refs $(image "$v") $(worker_image host "$v") $(worker_image agent "$v")"
+		refs="$refs $(image "$v") $(worker_image host "$v") $(worker_image agent "$v") $(native_agent_image "$v")"
 	done
 	images=
 	for ref in $refs; do
 		if docker image inspect "$ref" >/dev/null 2>&1; then images="$images $ref"; fi
 	done
 	root=$(nc_root)
+	ws=$(ws_root)
 	volumes=
 	if [ "$keep" = 0 ]; then
 		for vol in "$ARGUS_VOLUME" argus-onecli-data argus-onecli-pg; do
@@ -1081,10 +1308,12 @@ cmd_uninstall() {
 
 	say "This removes:"
 	[ ! -f "$ARGUS_HOME/tray.lock" ] || say "  desktop tray"
+	! native_worker_pid >/dev/null || say "  native worker process"
 	[ -z "$containers" ] || say "  containers:$containers"
 	[ -z "$network" ] || say "  network: $network"
 	for i in $images; do say "  image: $i"; done
 	[ ! -d "$root" ] || say "  worker checkouts: $root"
+	[ "$keep" != 0 ] || [ ! -d "$ws" ] || say "  worker workspaces: $ws"
 	for vol in $volumes; do
 		if [ "$vol" = "$ARGUS_VOLUME" ] && [ -n "$summary" ]; then
 			size=$(printf '%s\n' "$summary" | sed -n 1p | awk '{ printf "%.1f MB", $1 / 1048576 }')
@@ -1118,7 +1347,7 @@ cmd_uninstall() {
 			die "uninstall: quit the desktop tray and retry; nothing was removed"
 	fi
 	left=0
-	if [ -n "$containers$network" ]; then
+	if [ -n "$containers$network" ] || native_worker_pid >/dev/null; then
 		run_step "remove the containers" remove_containers
 		[ "$STEP_OK" = 1 ] || left=$((left + 1))
 	fi
@@ -1130,6 +1359,10 @@ cmd_uninstall() {
 	done
 	if [ -d "$root" ]; then
 		run_step "remove $root" rm -rf "$root"
+		[ "$STEP_OK" = 1 ] || left=$((left + 1))
+	fi
+	if [ "$keep" = 0 ] && [ -d "$ws" ]; then
+		run_step "remove $ws" rm -rf "$ws"
 		[ "$STEP_OK" = 1 ] || left=$((left + 1))
 	fi
 	for vol in $volumes; do
@@ -1356,6 +1589,7 @@ logs) load_config && exec docker logs "$@" "$ARGUS_CONTAINER" ;;
 down)
 	take_lock
 	load_config
+	native_worker_stop
 	stop_and_remove
 	say "Stopped and removed $ARGUS_CONTAINER; data stays in volume $ARGUS_VOLUME."
 	;;
