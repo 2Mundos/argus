@@ -333,7 +333,7 @@ def test_check_env_rejects_non_opaque_credential_var_and_forbidden_values() -> N
         check_env({"ARGUS_AGENT_TOKEN": "pt-1"}, (), {"pt-1"})
 
 
-def test_codex_auth_json_last_refresh_is_fresh_and_cursor_api_key_refuses_closed() -> (
+def test_codex_auth_json_last_refresh_is_fresh_and_cursor_api_key_wires_sentinels() -> (
     None
 ):
     from datetime import UTC, datetime
@@ -349,6 +349,7 @@ def test_codex_auth_json_last_refresh_is_fresh_and_cursor_api_key_refuses_closed
         connect_url="http://agent-1:pw@172.17.0.1:10256",
         ca_file="/etc/argus/proxy-ca.pem",
     )
-    with pytest.raises(WiringError, match="proxy_credential_unavailable") as exc_info:
-        wiring.cursor(_lease("cursor", AccountKind.API_KEY), proxy)
-    assert exc_info.value.reason == "account_unavailable"
+    keyed = wiring.cursor(_lease("cursor", AccountKind.API_KEY), proxy)
+    login = wiring.cursor(_lease("cursor", AccountKind.SUBSCRIPTION), proxy)
+    assert keyed == login
+    assert "CURSOR_API_KEY" not in keyed.env

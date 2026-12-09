@@ -78,8 +78,8 @@ exits with status 2.
 Cursor, Agy, Muse, Claude login leases without a proxy base URL and Codex ChatGPT-login
 leases run through the scoped CONNECT proxy: the container holds sentinels only
 (`sessions/wiring.py`) and the proxy swaps in the real credential on the allowed hosts
-and paths. A Cursor `api_key` lease still fails closed (`proxy_credential_unavailable`,
-reason `account_unavailable`) so execution-chain failover runs; there is no exchange.
+and paths. A Cursor `api_key` lease is wired like a login: the proxy exchanges the key
+in the API, and the container never holds it.
 
 When an Agy turn ends with a provider auth rejection (the `UNAUTHENTICATED (code 401)`
 notice, `AGY_ERROR` or `proxy_credential_expired`), the worker calls

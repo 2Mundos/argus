@@ -26,7 +26,9 @@ on create and replace, and deliver it to the **delegated** Cursor CLI
   lease and never replaces the primary harness.
 - **Delivery**: the NanoClaw channel (trusted host) writes the credential into
   the OneCLI vault. API keys are exchanged for a short-lived access token on the
-  host only (`POST https://api2.cursor.sh/auth/exchange_user_api_key`); the
+  host only (`POST https://api2.cursor.sh/auth/exchange_user_api_key`): by the
+  channel for OneCLI, and by the credential proxy resolver in `apps/api` for
+  native workers ([credential proxy](credential-proxy.spec.md) §3.4). The
   worker never performs that exchange. OAuth logins use the exchanged or imported
   `accessToken` on the host; `refreshToken` stays in Argus, is never sent to
   OneCLI or the container, and is **not** refreshed automatically by the channel
@@ -107,8 +109,8 @@ on create and replace, and deliver it to the **delegated** Cursor CLI
 
 - Admin scope for import and credential replace. Workers lease only; the container
   never sees the real access token, refresh token, or API key.
-- API key exchange and lease apply run on the NanoClaw host, not in the worker
-  container.
+- API key exchange and lease apply run on the NanoClaw host (OneCLI) or in the
+  API's credential proxy (native workers), never in the worker container.
 - No credential value in a response, listing, event, log, or error.
 
 # 6. Implementation Consequences
@@ -123,8 +125,9 @@ on create and replace, and deliver it to the **delegated** Cursor CLI
 - Native worker (`apps/worker`): `sessions/cursor.py` and `sessions/wiring.py`
   write the non-secret sentinel `auth.json` and `cli-config.json` and wire
   [credential proxy](credential-proxy.spec.md) Mode B (`HTTPS_PROXY` CONNECT
-  scoped to `api2.cursor.sh`) for subscription tokens; host-side `api_key`
-  exchange belongs in `apps/api/proxy/resolver.py` and remains open.
+  scoped to `api2.cursor.sh`) for subscription tokens; `api_key`
+  accounts wire the same sentinels; the exchange runs in
+  `apps/api/proxy/cursor_exchange.py` via `proxy/resolver.py`.
 - **Acceptance (automated)**: `make check`; channel/gateway tests after
   `install.sh` into a NanoClaw checkout; fake-credential delegate/proxy probes
   in the integration scripts (no live Cursor model in CI).

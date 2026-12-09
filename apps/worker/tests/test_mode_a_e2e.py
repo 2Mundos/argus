@@ -23,7 +23,6 @@ import httpx2 as httpx
 import pytest
 from argus_api.main import app
 from argus_api.secrets import MemorySecretStore
-from argus_core.accounts import AccountKind
 from argus_worker.api_client import ArgusClient
 from argus_worker.delivery import FORGE_TOKEN_VARS
 from argus_worker.hooks import NativeAttemptHooks
@@ -39,12 +38,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from worker_support import (
-    FakeArgus,
     free_port,
-    lease_json,
     make_settings,
-    make_worker,
-    task_json,
 )
 
 SECCOMP_PROFILE = (
@@ -1117,29 +1112,6 @@ async def test_unservable_cursor_api_key_lease_fails_over_cleanly_in_execution_c
         )
         await admin.aclose()
         await client.aclose()
-
-
-async def test_unservable_cursor_api_key_without_chain_fails_classified() -> None:
-    fake = FakeArgus()
-    cursor_lease = lease_json(
-        provider="cursor",
-        connect_url="http://agent-1:pw@127.0.0.1:10256",
-    )
-    cursor_lease["kind"] = AccountKind.API_KEY.value
-    fake.on("POST /tasks/claim", task_json(engine_lease=cursor_lease))
-    worker, _, _ = make_worker(
-        fake,
-        [],
-        ARGUS_KEEP_ALIVE="0",
-    )
-    worker.factory = NativeSessionFactory()
-    await worker.run()
-
-    fails = fake.bodies("POST /tasks/{id}/fail")
-    assert len(fails) == 1
-    assert fails[0]["reason"] == "account_unavailable"
-    assert "proxy_credential_unavailable" in fails[0]["error"]
-    assert "POST /accounts/{id}/auth-rejected" not in fake.seen()
 
 
 async def test_worker_env_refusal_blocks_cleanly_on_real_api(

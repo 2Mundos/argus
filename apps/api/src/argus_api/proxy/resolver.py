@@ -30,6 +30,7 @@ from pydantic import ValidationError
 from argus_api.accounts.eligibility import LEASE_BLOCK_SQL
 from argus_api.db import Database
 from argus_api.events import Event, EventBus, OverflowedError
+from argus_api.proxy.cursor_exchange import CursorExchanger, ExchangeError
 from argus_api.proxy.scopes import ForgeTarget, ScopeSpec, hosts_for, is_fresh
 from argus_api.secrets import SecretStore, ref_name
 
@@ -157,8 +158,8 @@ def extract(
         if token := _text(doc.get("api_key")):
             return UpstreamCredential("bearer", token), "api_key"
     elif provider == "cursor":
-        # An `api_key` account needs an exchange for a short-lived access token,
-        # which is a network call; it is not made here.
+        # An `api_key` account is exchanged in `LeaseResolver._load` (a network
+        # call); this function only reads material that needs none.
         if token := _text(doc.get("accessToken")):
             return UpstreamCredential(
                 "bearer", token, cursor_auth.jwt_expiry(token)
@@ -201,12 +202,14 @@ class LeaseResolver:
         *,
         ttl_s: float = CACHE_TTL_S,
         monotonic: Callable[[], float] = time.monotonic,
+        exchanger: CursorExchanger | None = None,
     ) -> None:
         self._db = db
         self._secrets = secrets
         self._ttl_s = ttl_s
         self._monotonic = monotonic
         self._cache: dict[str, _Entry] = {}
+        self._exchanger = CursorExchanger() if exchanger is None else exchanger
 
     def __len__(self) -> int:
         return len(self._cache)
@@ -230,6 +233,7 @@ class LeaseResolver:
             self.evict(lease_id)
         if event.kind in _ACCOUNT_KINDS or event.kind in _INTEGRATION_KINDS:
             self.evict_where(account_id=event.subject_id)
+            self._exchanger.evict(event.subject_id)
         elif event.kind in _TASK_KINDS:
             self.evict_where(task_id=event.subject_id)
         agent_id = event.data.get("agent_id")
@@ -259,17 +263,27 @@ class LeaseResolver:
             del self._cache[lease_id]
             entry = None
         grant = entry.grant if entry else await self._load(lease_id)
-        if not is_fresh(
-            grant.provider,
-            grant.credential.expires_at,
-            now,
-            auth_mode=grant.scope.auth_mode,
-        ):
+        if not self._fresh(grant, now) and grant.provider == cursor_auth.PROVIDER:
+            # An exchanged token inside the margin is exchanged again; an imported
+            # login re-reads the same expired material and is refused below.
+            self.evict(lease_id)
+            entry = None
+            grant = await self._load(lease_id)
+        if not self._fresh(grant, now):
             self.evict(lease_id)
             raise ProxyAuthError(CREDENTIAL_EXPIRED)
         if entry is None:
             self._cache[lease_id] = _Entry(grant, self._monotonic() + self._ttl_s)
         return grant
+
+    @staticmethod
+    def _fresh(grant: LeaseGrant, now: datetime) -> bool:
+        return is_fresh(
+            grant.provider,
+            grant.credential.expires_at,
+            now,
+            auth_mode=grant.scope.auth_mode,
+        )
 
     async def active_lease_ids(self, agent_id: str) -> list[str]:
         """The ids of the agent's active proxy leases, read from the database every
@@ -316,6 +330,8 @@ class LeaseResolver:
         name = ref_name(row["secret_ref"])
         doc = self._secrets.get(name) if name else None
         found = extract(provider, doc) if doc else None
+        if found is None and provider == cursor_auth.PROVIDER and doc:
+            found = await self._exchange_cursor(row["account_id"], doc)
         if found is None:
             raise ProxyAuthError(CREDENTIAL_UNAVAILABLE)
         credential, auth_mode = found
@@ -342,6 +358,18 @@ class LeaseResolver:
             ),
             credential=credential,
         )
+
+    async def _exchange_cursor(
+        self, account_id: str, doc: dict[str, Any]
+    ) -> tuple[UpstreamCredential, str] | None:
+        api_key = _text(doc.get("api_key"))
+        if api_key is None:
+            return None
+        try:
+            token = await self._exchanger.token_for(account_id, api_key)
+        except ExchangeError as exc:
+            raise ProxyAuthError(CREDENTIAL_UNAVAILABLE) from exc
+        return UpstreamCredential("bearer", token.value, token.expires_at), "oauth"
 
     async def _load_repository_lease(self, conn: Any, lease_id: str) -> LeaseGrant:
         async with conn.execute(

@@ -181,7 +181,7 @@ Every existing engine has an explicit decision in the native worker:
 | **Codex** (`openai`) | Harness & Executor | **Supported.** Direct Codex CLI (`codex exec --json`), `bwrap` sandbox profile (`argus-codex-worker.seccomp.json` / `.apparmor`), hook trust, Credential Proxy (`openai_base_url` in `~/.codex/config.toml`, since the CLI ignores `OPENAI_BASE_URL`; or CONNECT). |
 | **Custom** (OpenRouter / OpenAI-compat) | Harness (bridge) & Executor (`opencode`, `codex`, `dsh`) | **Supported.** Reuses `anthropic-openai-bridge.mjs` and Credential Proxy. |
 | **Local** (Ollama / llama.cpp / vLLM) | Harness (bridge) & Executor | **Supported.** Local forwarder + bridge; no secret injection needed. |
-| **Cursor** (`agent`) | Executor | **Supported.** Host-side API-key exchange + non-secret sentinel `auth.json` + Credential Proxy scoped to `api2.cursor.sh` (`/agent.v1.*`, `/aiserver.v1.*`). `api_key` accounts stay off native workers until Mode B lands (3.7, decision 4). |
+| **Cursor** (`agent`) | Executor | **Supported.** Control-plane API-key exchange in the Credential Proxy resolver + non-secret sentinel `auth.json` + Credential Proxy scoped to `api2.cursor.sh` (`/agent.v1.*`, `/aiserver.v1.*`). `api_key` and login accounts both lease to native workers. |
 | **Agy** (`google`) | Harness & Executor | **Supported.** Native Python `agy.py` session adapter + `argus-delegate agy` + Credential Proxy path-scoped injection. |
 | **Muse** (`muse`) | Harness & Executor | **Supported.** Native Python `muse.py` session adapter + `argus-delegate muse` + Credential Proxy scoped injection. |
 | **`dsh`** (opt-in) | Executor (`custom`/`local`) | **Supported** (opt-in behind `ARGUS_DSH_ENABLED=true`) via `argus-delegate dsh`. |
@@ -365,8 +365,8 @@ functional until Phase 6:
 3. **Dogfooding order.** Phase 4 dogfooding starts with Claude and Codex in
    Mode A once tasks A and B have merged; Mode B proceeds in parallel (3.6,
    item 5).
-4. **Cursor.** Cursor `api_key` accounts stay off native workers until Mode B
-   lands ([credential proxy](credential-proxy.spec.md) §3.4 Open items).
+4. **Cursor.** Cursor `api_key` accounts lease to native workers: the
+   resolver exchanges the key ([credential proxy](credential-proxy.spec.md) §3.4).
 5. **Container lifetime.** One container per attempt by default; `keep_alive`
    only decides whether the worker claims another task. Revisit after measuring
    during dogfooding.

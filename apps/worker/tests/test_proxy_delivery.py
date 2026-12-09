@@ -172,9 +172,12 @@ async def test_proxy_disabled_at_startup_fails_clearly(tmp_path: Path) -> None:
     assert fake.seen()[-1] == "POST /agents/me/leave"
 
 
-async def test_mode_b_engines_get_the_delivered_connect_url(tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", ["subscription", "api_key"])
+async def test_mode_b_engines_get_the_delivered_connect_url(
+    tmp_path: Path, kind: str
+) -> None:
     cursor = lease_json(provider="cursor", connect_url=CONNECT)
-    cursor["kind"] = "subscription"
+    cursor["kind"] = kind
     fake = FakeArgus()
     fake.on(CLAIM, task_json(engine_lease=cursor))
     session = ScriptedSession([done()])

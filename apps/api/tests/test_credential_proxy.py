@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx2 as httpx
 import pytest
 from api_support import insert_agent
 from argus_api.config import Settings, parse_proxy_bind
@@ -20,6 +21,7 @@ from argus_api.events import Event, EventBus, record
 from argus_api.main import app
 from argus_api.ops import LoopStats
 from argus_api.proxy import resolver as resolver_mod
+from argus_api.proxy.cursor_exchange import EXCHANGE_URL, CursorExchanger
 from argus_api.proxy.resolver import (
     CREDENTIAL_EXPIRED,
     CREDENTIAL_UNAVAILABLE,
@@ -906,7 +908,6 @@ async def test_fresh_oauth_material_resolves_as_bearer(
 @pytest.mark.parametrize(
     ("provider", "doc"),
     [
-        ("cursor", {"api_key": "needs-an-exchange"}),  # a network call: not here
         ("anthropic", {"unrelated": "x"}),
         ("anthropic", {"api_key": "   "}),
         ("openai", {"auth_mode": "chatgpt", "tokens": {"refresh_token": "r"}}),
@@ -2111,3 +2112,249 @@ def test_claim_proxy_delivery_and_ca_endpoint_and_advertise_addr(
         assert lease["proxy"]["connect_url"] == (
             f"http://{agent_id}:{lease['proxy']['connect_password']}@172.17.0.1:{port}"
         )
+
+
+# ------------------------------------------------- Cursor api_key exchange
+
+CURSOR_KEY = "key_cursor_exchange_secret"
+
+
+class FakeExchange:
+    """A fake `/auth/exchange_user_api_key` endpoint behind a mock transport."""
+
+    def __init__(self) -> None:
+        self.requests: list[httpx.Request] = []
+        self.answers: list[Callable[[], httpx.Response]] = []
+        self.clock = NOW
+        self.gate: asyncio.Event | None = None
+
+    def ok(self, ttl: timedelta = timedelta(hours=1)) -> None:
+        token = jwt(self.clock + ttl)
+        self.answers.append(
+            lambda: httpx.Response(
+                200, json={"accessToken": token, "refreshToken": "refresh-secret"}
+            )
+        )
+
+    def status(self, code: int) -> None:
+        self.answers.append(lambda: httpx.Response(code, text="upstream says no"))
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.gate is not None:
+            await self.gate.wait()
+        if not self.answers:
+            raise httpx.ConnectTimeout("timed out", request=request)
+        return self.answers.pop(0)()
+
+
+@pytest.fixture
+def fake_exchange() -> FakeExchange:
+    return FakeExchange()
+
+
+@pytest.fixture
+def cursor_resolver(
+    db: Database, store: MemorySecretStore, mono: Mono, fake_exchange: FakeExchange
+) -> LeaseResolver:
+    exchanger = CursorExchanger(
+        transport=httpx.MockTransport(fake_exchange),
+        now=lambda: fake_exchange.clock,
+        retry_delay_s=0,
+    )
+    # A zero TTL makes every resolve reload, so the exchange cache is what is tested.
+    return LeaseResolver(db, store, ttl_s=0.0, monotonic=mono, exchanger=exchanger)
+
+
+async def cursor_lease(db: Database, store: MemorySecretStore, key: str = CURSOR_KEY):
+    acct = await add_account(db, store, "cur-key", "cursor", {"api_key": key})
+    await add_lease(db, acct, "lease-1")
+    return acct
+
+
+async def test_cursor_api_key_resolves_to_exchanged_bearer(
+    db: Database,
+    store: MemorySecretStore,
+    cursor_resolver: LeaseResolver,
+    fake_exchange: FakeExchange,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    await cursor_lease(db, store)
+    fake_exchange.ok()
+    grant = await cursor_resolver.resolve("lease-1", now=NOW)
+    assert grant.credential.kind == "bearer"
+    assert grant.credential.value == jwt(NOW + timedelta(hours=1))
+    assert grant.credential.expires_at == NOW + timedelta(hours=1)
+    assert grant.scope.auth_mode == "oauth"
+    assert grant.hosts == hosts_for(grant.scope)
+    (req,) = fake_exchange.requests
+    assert (req.method, str(req.url)) == ("POST", EXCHANGE_URL)
+    assert req.headers["authorization"] == f"Bearer {CURSOR_KEY}"
+    assert req.content == b"{}"
+    assert CURSOR_KEY not in repr(grant) + caplog.text
+    assert "refresh-secret" not in repr(grant) + caplog.text
+
+
+async def test_cursor_exchange_is_cached_until_the_margin(
+    db: Database,
+    store: MemorySecretStore,
+    cursor_resolver: LeaseResolver,
+    fake_exchange: FakeExchange,
+) -> None:
+    await cursor_lease(db, store)
+    fake_exchange.ok(timedelta(minutes=20))
+    first = await cursor_resolver.resolve("lease-1", now=NOW)
+    again = await cursor_resolver.resolve("lease-1", now=NOW + timedelta(minutes=14))
+    assert again.credential.value == first.credential.value
+    assert len(fake_exchange.requests) == 1
+    # Inside the 5-minute margin the next resolve exchanges again.
+    fake_exchange.clock = NOW + timedelta(minutes=16)
+    fake_exchange.ok()
+    renewed = await cursor_resolver.resolve("lease-1", now=fake_exchange.clock)
+    assert renewed.credential.value != first.credential.value
+    assert len(fake_exchange.requests) == 2
+
+
+async def test_cached_lease_grant_refreshes_near_expiry(
+    db: Database,
+    store: MemorySecretStore,
+    mono: Mono,
+    fake_exchange: FakeExchange,
+) -> None:
+    exchanger = CursorExchanger(
+        transport=httpx.MockTransport(fake_exchange),
+        now=lambda: fake_exchange.clock,
+    )
+    resolver = LeaseResolver(
+        db, store, ttl_s=3600.0, monotonic=mono, exchanger=exchanger
+    )
+    await cursor_lease(db, store)
+    fake_exchange.ok(timedelta(minutes=10))
+    await resolver.resolve("lease-1", now=NOW)
+    fake_exchange.clock = NOW + timedelta(minutes=6)
+    fake_exchange.ok()
+    grant = await resolver.resolve("lease-1", now=fake_exchange.clock)
+    assert grant.credential.expires_at == fake_exchange.clock + timedelta(hours=1)
+    assert len(fake_exchange.requests) == 2
+
+
+@pytest.mark.parametrize("code", [401, 403, 400])
+async def test_cursor_rejected_key_is_unavailable_without_retry(
+    db: Database,
+    store: MemorySecretStore,
+    cursor_resolver: LeaseResolver,
+    fake_exchange: FakeExchange,
+    caplog: pytest.LogCaptureFixture,
+    code: int,
+) -> None:
+    await cursor_lease(db, store)
+    fake_exchange.status(code)
+    with pytest.raises(ProxyAuthError) as err:
+        await cursor_resolver.resolve("lease-1", now=NOW)
+    assert (err.value.status, err.value.code) == (401, CREDENTIAL_UNAVAILABLE)
+    assert len(fake_exchange.requests) == 1
+    assert CURSOR_KEY not in caplog.text
+    assert "upstream says no" not in caplog.text
+    assert len(cursor_resolver) == 0
+
+
+async def test_cursor_timeout_retries_once_then_refuses(
+    db: Database,
+    store: MemorySecretStore,
+    cursor_resolver: LeaseResolver,
+    fake_exchange: FakeExchange,
+) -> None:
+    await cursor_lease(db, store)
+    with pytest.raises(ProxyAuthError) as err:  # the fake times out when empty
+        await cursor_resolver.resolve("lease-1", now=NOW)
+    assert err.value.code == CREDENTIAL_UNAVAILABLE
+    assert len(fake_exchange.requests) == 2
+    # A transient 503 then a good answer succeeds on the retry.
+    fake_exchange.status(503)
+    fake_exchange.ok()
+    grant = await cursor_resolver.resolve("lease-1", now=NOW)
+    assert grant.credential.kind == "bearer"
+    assert len(fake_exchange.requests) == 4
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        lambda: httpx.Response(200, text="not json"),
+        lambda: httpx.Response(200, json={"accessToken": "not-a-jwt"}),
+        lambda: httpx.Response(200, json={"refreshToken": "r"}),
+        lambda: httpx.Response(
+            200, json={"accessToken": jwt(NOW + timedelta(minutes=1))}
+        ),
+    ],
+)
+async def test_cursor_answer_without_usable_token_is_unavailable(
+    db: Database,
+    store: MemorySecretStore,
+    cursor_resolver: LeaseResolver,
+    fake_exchange: FakeExchange,
+    answer: Callable[[], httpx.Response],
+) -> None:
+    await cursor_lease(db, store)
+    fake_exchange.answers.append(answer)
+    with pytest.raises(ProxyAuthError) as err:
+        await cursor_resolver.resolve("lease-1", now=NOW)
+    assert err.value.code == CREDENTIAL_UNAVAILABLE
+
+
+async def test_concurrent_cursor_leases_exchange_once(
+    db: Database,
+    store: MemorySecretStore,
+    cursor_resolver: LeaseResolver,
+    fake_exchange: FakeExchange,
+) -> None:
+    acct = await cursor_lease(db, store)
+    await add_lease(db, acct, "lease-2", role="executor")
+    fake_exchange.gate = asyncio.Event()
+    fake_exchange.ok()
+    tasks = [
+        asyncio.create_task(cursor_resolver.resolve(lease, now=NOW))
+        for lease in ("lease-1", "lease-2", "lease-1")
+    ]
+    while not fake_exchange.requests:
+        await asyncio.sleep(0)
+    fake_exchange.gate.set()
+    grants = await asyncio.gather(*tasks)
+    assert len(fake_exchange.requests) == 1
+    assert len({g.credential.value for g in grants}) == 1
+
+
+async def test_rotated_cursor_key_is_exchanged_on_the_next_lease(
+    db: Database,
+    store: MemorySecretStore,
+    cursor_resolver: LeaseResolver,
+    fake_exchange: FakeExchange,
+) -> None:
+    await cursor_lease(db, store)
+    fake_exchange.ok()
+    await cursor_resolver.resolve("lease-1", now=NOW)
+    await store.put("cur-key", {"api_key": "key_rotated"})
+    fake_exchange.ok(timedelta(hours=2))
+    grant = await cursor_resolver.resolve("lease-1", now=NOW)
+    assert grant.credential.expires_at == NOW + timedelta(hours=2)
+    assert fake_exchange.requests[-1].headers["authorization"] == "Bearer key_rotated"
+
+
+async def test_injected_header_is_the_exchanged_token_and_never_the_key(
+    db: Database,
+    store: MemorySecretStore,
+    cursor_resolver: LeaseResolver,
+    fake_exchange: FakeExchange,
+) -> None:
+    from argus_api.proxy.connect import injection
+
+    await cursor_lease(db, store)
+    fake_exchange.ok()
+    grant = await cursor_resolver.resolve("lease-1", now=NOW)
+    header, value = injection(grant, "api2.cursor.sh", "/agent.v1.Run")
+    assert (header, value) == (
+        "Authorization",
+        f"Bearer {jwt(NOW + timedelta(hours=1))}",
+    )
+    assert CURSOR_KEY not in value + repr(grant)

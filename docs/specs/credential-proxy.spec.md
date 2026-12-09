@@ -454,7 +454,7 @@ fake upstream only on the allowed host and path, the container holds sentinels o
 a disallowed path gets `403 path_scope_denied` with no injection, and another host is
 an opaque tunnel. An Agy `401` on the native path forces one `credential/refresh`
 (proxy delivery only) and one retry, then fails over. The Cursor `api_key` exchange
-stays unbuilt.
+is covered by `test_credential_proxy.py` against a fake endpoint; no live call.
 Repository leases back the forge routes: the proxy-delivered repository lease
 (`repository_leases`, migration `0105`) lets Mode A git and forge API calls
 reach the project's forge integration without the token leaving the API.
@@ -498,12 +498,19 @@ the live check of each engine (below).
 - **Unsupported providers.** google, cursor, muse and the like have no base-URL
   route in 2b: the lease carries no `base_url` and an empty credential. ChatGPT
   login `openai` accounts reach `api.openai.com` only.
-- **Not resolvable yet.** A Cursor `api_key` account needs a network exchange
-  for an access token, so the
-  resolver fails closed with `proxy_credential_unavailable`.
-  Decided 2026-12-09 ([native worker](native-worker.spec.md) 3.7, decision 4):
-  Cursor `api_key` accounts stay off native workers, Mode B included; the
-  resolver does not perform the exchange.
+- **Cursor `api_key` exchange.** The resolver trades the key for a short-lived
+  access token in the control plane (`proxy/cursor_exchange.py`): `POST
+  https://api2.cursor.sh/auth/exchange_user_api_key`, key as bearer, empty JSON
+  body, 15 s timeout, one retry on a network error, timeout, `429` or `5xx`.
+  The answer's `accessToken` must be a JWT with an `exp` beyond the 5-minute
+  margin; the refresh token in the answer is dropped. The token is cached per
+  account in memory only (a restart exchanges again), single-flight per
+  account, held beside the key it came from, so a rotated key is exchanged on the next
+  lease; an expired or margin-bound cached grant is exchanged again. Refusals are
+  all `401 proxy_credential_unavailable`; the log names the account and a fixed
+  reason (`key_rejected`, `exchange_unavailable`, `no_usable_token`), never the
+  key, the token or upstream text. The exchange path stays refused to the
+  container (`path_scope_denied`).
 - **Forge host added at runtime.** The CA host set is fixed at start; a forge
   integration added while the API runs fails closed (opaque tunnel) until the
   next restart. Live reissue is not built.
