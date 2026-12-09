@@ -9,7 +9,8 @@ that error into the structured providerFailure
 `{provider:"claude", kind:"rate_limit", resets_at?}` with the generic notice text. A turn
 whose assistant message the SDK marked `authentication_failed` (that value only, reset
 after every result) errors with the fixed marker instead, which becomes
-`{provider:"claude", kind:"auth_expired"}`.
+`{provider:"claude", kind:"auth_expired"}`. The agy marker `agy_auth_expired`
+(overlays/agy-provider.ts) becomes `{provider:"agy", kind:"auth_expired"}`.
 The poll-loop and formatter hooks extend the providerFailure plumbing of NanoClaw's add-codex
 skill. The runner at the pinned commit has none, so this script first adds the minimal
 plumbing itself (the `providerFailure` content field, `classifyProviderFailure`, and the
@@ -154,6 +155,14 @@ CODEX_USAGE_BLOCK = (
     "    if (limit) return limit;\n"
     "  }\n"
 )
+# agy answers its own 401 as a normal message; overlays/agy-provider.ts fails that turn with
+# this fixed marker (AGY_AUTH_EXPIRED), a literal here because agy.ts exists only with the
+# engines overlay.
+AGY_AUTH_BLOCK = (
+    "  if (providerName === 'agy' && error === 'agy_auth_expired') {\n"
+    "    return { provider: 'agy', kind: 'auth_expired' };\n"
+    "  }\n"
+)
 CLAUDE_IMPORT = "import { claudeRateLimitFailure, claudeAuthExpiredFailure } from './providers/claude-rate-limit.js';\n"
 CODEX_IMPORT = (
     "import { codexUsageLimitFailure } from './providers/codex-usage-limit.js';\n"
@@ -292,6 +301,11 @@ def main(root: Path) -> None:
                 CLAUDE_CLASSIFY_BLOCK,
                 CLAUDE_CLASSIFY_BLOCK + CODEX_USAGE_BLOCK,
                 (CLAUDE_HOOK + CODEX_USAGE_BLOCK,),
+            ),
+            (
+                "agy auth expired",
+                CODEX_USAGE_BLOCK,
+                CODEX_USAGE_BLOCK + AGY_AUTH_BLOCK,
             ),
         ],
     )

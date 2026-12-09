@@ -4,9 +4,11 @@ import path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
+  AGY_AUTH_EXPIRED,
   AGY_SENTINEL_API_KEY,
   AgyAcpError,
   AgyProvider,
+  isAgyAuthRejected,
   stageAgyAuth,
 } from "./agent-runner/src/providers/agy.js";
 import type { AgentQuery, ProviderEvent } from "./agent-runner/src/providers/types.js";
@@ -73,6 +75,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         ],
       },
     });
+  }
+  if (scenario === "unauthenticated") {
+    chunk(p.sessionId, "⚠ UNAUTHENTICATED: Request had invalid authentication credentials. Expected OAuth 2 access token.", "m1");
+    return send({ id: m.id, result: { stopReason: "end_turn" } });
   }
   chunk(p.sessionId, "before the tool", "m1");
   update(p.sessionId, { sessionUpdate: "tool_call", toolCallId: "t1" });
@@ -310,5 +316,39 @@ describe("Agy ACP provider", () => {
       if (event.type === "activity") query.abort();
     }
     expect(seen.map((event) => event.type)).toEqual(["init", "activity"]);
+  });
+
+  it("fails a turn answered with agy's 401 notice with the auth marker, not as a result", async () => {
+    const query = provider("unauthenticated").query({ prompt: "hi", cwd: dir });
+    query.end();
+    const { events, error } = await collect(query);
+    expect(error).toBeUndefined();
+    const ended = events.filter((event) => event.type === "result");
+    expect(ended).toEqual([{ type: "result", text: null, isError: true, error: AGY_AUTH_EXPIRED }]);
+  });
+});
+
+describe("isAgyAuthRejected", () => {
+  const notice =
+    "⚠ UNAUTHENTICATED: Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential.";
+  it.each([
+    [notice, true],
+    [`\n  ${notice}\n`, true],
+    ["⚠️ UNAUTHENTICATED Request had invalid authentication credentials.", true],
+    ["⚠ [401] UNAUTHENTICATED ... Expected OAuth 2 access token", true],
+    // Near misses: prose, other warnings, other errors, the words quoted in a longer answer.
+    [
+      "The route returns UNAUTHENTICATED when the request has invalid authentication credentials.",
+      false,
+    ],
+    ["I fixed the unauthenticated handler.", false],
+    ["⚠ RESOURCE_EXHAUSTED: quota exceeded", false],
+    ["⚠ UNAUTHENTICATED", false],
+    ["⚠ PERMISSION_DENIED: Request had insufficient authentication scopes.", false],
+    ["Done. Note: ⚠ UNAUTHENTICATED ... invalid authentication credentials was in the log.", false],
+    [`${notice} ${"x".repeat(900)}`, false],
+    ["", false],
+  ])("%j -> %s", (text, expected) => {
+    expect(isAgyAuthRejected(text)).toBe(expected);
   });
 });

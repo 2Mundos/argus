@@ -1249,6 +1249,57 @@ export interface AppliedLeases {
 }
 
 /**
+ * Write one lease secret: PATCH the vault entry when it exists, else create it
+ * (`create`; a refresh only updates what the lease apply made). Returns its id.
+ * Shared by the lease apply and the mid-lease refresh so the naming and the body
+ * stay one thing.
+ */
+async function writeSecret(
+  onecli: OneCliClient,
+  secrets: Array<{ id: string; name: string }>,
+  mapping: ProviderMapping,
+  index: number,
+  secretName: string,
+  value: string,
+  host: string,
+  create: boolean,
+): Promise<string> {
+  const endpoint = mapping.generic?.endpoints[index];
+  const body = endpoint
+    ? {
+        name: secretName,
+        type: "generic",
+        value,
+        hostPattern: endpoint.host ?? host,
+        pathPattern: endpoint.pathPattern,
+        injectionConfig: {
+          headerName: mapping.generic!.headerName,
+          valueFormat: mapping.generic!.valueFormat,
+        },
+      }
+    : { name: secretName, type: mapping.type, value, hostPattern: host };
+  let secret = secrets.find((s) => s.name === secretName);
+  if (secret) {
+    // A credential-dependent host (API key vs login) may change with the value;
+    // a generic secret is always sent whole so its host, path and header are ours.
+    await onecli.call(
+      "PATCH",
+      `/secrets/${secret.id}`,
+      endpoint
+        ? body
+        : typeof mapping.host === "function"
+          ? { value, hostPattern: host }
+          : { value },
+    );
+  } else if (create) {
+    secret = await onecli.call("POST", "/secrets", body);
+  } else {
+    throw new Error(`vault secret ${secretName} is missing; the lease must be applied again`);
+  }
+  return secret!.id;
+}
+
+/**
  * Make `leases` exactly the credentials this agent group can use (first lease =
  * the engine's). Idempotent. A secret of an earlier lease that is not in the
  * list is unassigned, so a released lease leaves no usable residual secret.
@@ -1308,37 +1359,7 @@ async function applyLeasesPrepared(
         (lease.provider === "google" ? googleOauthExpiryMs(lease.credential) : null);
     }
     for (const [index, secretName] of names.entries()) {
-      const endpoint = mapping.generic?.endpoints[index];
-      const body = endpoint
-        ? {
-            name: secretName,
-            type: "generic",
-            value,
-            hostPattern: endpoint.host ?? host,
-            pathPattern: endpoint.pathPattern,
-            injectionConfig: {
-              headerName: mapping.generic!.headerName,
-              valueFormat: mapping.generic!.valueFormat,
-            },
-          }
-        : { name: secretName, type: mapping.type, value, hostPattern: host };
-      let secret = secrets.find((s) => s.name === secretName);
-      if (secret) {
-        // A credential-dependent host (API key vs login) may change with the value;
-        // a generic secret is always sent whole so its host, path and header are ours.
-        await onecli.call(
-          "PATCH",
-          `/secrets/${secret.id}`,
-          endpoint
-            ? body
-            : typeof mapping.host === "function"
-              ? { value, hostPattern: host }
-              : { value },
-        );
-      } else {
-        secret = await onecli.call("POST", "/secrets", body);
-      }
-      ids.push(secret!.id);
+      ids.push(await writeSecret(onecli, secrets, mapping, index, secretName, value, host, true));
     }
   }
   if (leases.some((lease) => lease.role === "repository")) {
@@ -1373,6 +1394,235 @@ export const applyLease = (
   target: ApplyTarget,
   lease: AccountLease,
 ): Promise<string> => applyLeases(onecli, target, [lease]);
+
+/**
+ * Update the vault secrets of an applied Google lease with its refreshed credential
+ * (docs/specs/google-accounts.spec.md, "Mid-lease credential refresh"). The three
+ * secrets are the ones `applyLeasesDetailed` wrote and the agent already holds, so
+ * only their values change; a missing one means the lease must be applied again.
+ * Returns when the written token stops working (epoch ms), if the credential says.
+ */
+export async function refreshGoogleSecrets(
+  onecli: OneCliClient,
+  target: ApplyTarget,
+  lease: AccountLease,
+  fetchImpl: typeof fetch = fetch,
+): Promise<number | null> {
+  if (lease.provider !== "google") throw new Error("only a google lease has refreshable secrets");
+  const { mapping, value, host } = await secretFor(lease, fetchImpl);
+  const secrets: Array<{ id: string; name: string }> = await onecli.call("GET", "/secrets");
+  for (const [index, name] of secretNames(target.identifier, mapping).entries()) {
+    await writeSecret(onecli, secrets, mapping, index, name, value, host, false);
+  }
+  return googleOauthExpiryMs(lease.credential);
+}
+
+/** Re-apply this long before the delivered Google token expires. */
+export const GOOGLE_REFRESH_MARGIN_MS = 8 * 60_000;
+/** The refresh period when the credential does not say when its token expires. */
+export const GOOGLE_REFRESH_FALLBACK_MS = 40 * 60_000;
+/** The server allows one provider attempt per account per 60 s; wait a little longer. */
+export const GOOGLE_REFRESH_RETRY_MS = 65_000;
+/** Transient answers retried per cycle before the token's expiry. */
+export const GOOGLE_REFRESH_MAX_RETRIES = 4;
+
+export type GoogleRefreshRole = "engine" | "executor";
+/** `rejected`: the refresh token is refused (renew the account); `gone`: the lease or claim ended. */
+export type GoogleRefreshOutcome = "refreshed" | "rejected" | "gone" | "unavailable";
+
+export interface GoogleRefreshTask {
+  id: string;
+  attempt: number;
+}
+
+export interface GoogleRefresherDeps {
+  now: () => number;
+  /** Schedule `fn` after `ms`; the result cancels it. */
+  setTimer: (fn: () => void, ms: number) => () => void;
+  /** `POST /accounts/{id}/credential/refresh`; throws the server's `{status, code}` error. */
+  refresh: (
+    lease: AccountLease,
+    body: { task_id: string; attempt: number; role: GoogleRefreshRole; force: boolean },
+  ) => Promise<AccountLease>;
+  /** Write the refreshed credential into the vault (`refreshGoogleSecrets`); returns its expiry. */
+  apply: (lease: AccountLease) => Promise<number | null>;
+  /** The server refused the refresh token for good: fail the attempt. Never throws into the timer. */
+  onRejected: (role: GoogleRefreshRole, lease: AccountLease) => void | Promise<void>;
+  /** Non-secret facts only. */
+  log: (level: "info" | "warn", message: string, fields: Record<string, unknown>) => void;
+}
+
+interface Held {
+  lease: AccountLease;
+  task: GoogleRefreshTask;
+  cancel: (() => void) | null;
+  /** Bumped by every stop and restart: a refresh that finishes under an older one is dropped. */
+  epoch: number;
+}
+
+/**
+ * Keeps the vault copy of a leased Google account's token fresh. The lease apply
+ * writes a snapshot; this re-applies it before the token expires (one timer per
+ * role), and `recover` forces a refresh when agy still saw a 401. No timer outlives
+ * its lease: `stop`/`stopAll` cancel it and an in-flight refresh that finishes after
+ * a stop writes nothing. Never logs a token, a refresh token or a message.
+ */
+export class GoogleCredentialRefresher {
+  private readonly held = new Map<GoogleRefreshRole, Held>();
+
+  constructor(private readonly deps: GoogleRefresherDeps) {}
+
+  /** Hold `lease` for `role` (replacing any earlier one) and schedule its refresh. */
+  start(role: GoogleRefreshRole, lease: AccountLease, task: GoogleRefreshTask): void {
+    this.stop(role);
+    if (lease.provider !== "google") return;
+    const entry: Held = { lease, task, cancel: null, epoch: (this.held.get(role)?.epoch ?? 0) + 1 };
+    this.held.set(role, entry);
+    const expiry = googleOauthExpiryMs(lease.credential);
+    const wait =
+      expiry === null
+        ? GOOGLE_REFRESH_FALLBACK_MS
+        : Math.max(expiry - GOOGLE_REFRESH_MARGIN_MS - this.deps.now(), GOOGLE_REFRESH_RETRY_MS);
+    this.schedule(role, entry, wait, 0);
+  }
+
+  stop(role: GoogleRefreshRole): void {
+    const entry = this.held.get(role);
+    if (!entry) return;
+    entry.cancel?.();
+    entry.epoch += 1;
+    this.held.delete(role);
+  }
+
+  stopAll(): void {
+    for (const role of [...this.held.keys()]) this.stop(role);
+  }
+
+  /** Whether a timer is armed for `role` (tests and diagnostics). */
+  has(role: GoogleRefreshRole): boolean {
+    return this.held.has(role);
+  }
+
+  /**
+   * Refresh now, forced, and re-apply: the recovery for a provider 401. Does not call
+   * `onRejected`; the caller fails the attempt on `rejected`.
+   */
+  async recover(role: GoogleRefreshRole): Promise<GoogleRefreshOutcome> {
+    const entry = this.held.get(role);
+    if (!entry) return "gone";
+    entry.cancel?.();
+    entry.cancel = null;
+    const outcome = await this.once(role, entry, true);
+    if (outcome === "refreshed" || outcome === "unavailable") {
+      if (this.held.get(role) === entry) this.schedule(role, entry, this.nextWait(entry), 0);
+    }
+    return outcome;
+  }
+
+  private nextWait(entry: Held): number {
+    const expiry = googleOauthExpiryMs(entry.lease.credential);
+    return expiry === null
+      ? GOOGLE_REFRESH_FALLBACK_MS
+      : Math.max(expiry - GOOGLE_REFRESH_MARGIN_MS - this.deps.now(), GOOGLE_REFRESH_RETRY_MS);
+  }
+
+  private schedule(role: GoogleRefreshRole, entry: Held, ms: number, retries: number): void {
+    entry.cancel = this.deps.setTimer(() => {
+      entry.cancel = null;
+      void this.fire(role, entry, retries);
+    }, ms);
+  }
+
+  private async fire(role: GoogleRefreshRole, entry: Held, retries: number): Promise<void> {
+    if (this.held.get(role) !== entry) return;
+    const outcome = await this.once(role, entry, false);
+    if (this.held.get(role) !== entry) return;
+    if (outcome === "refreshed") {
+      this.schedule(role, entry, this.nextWait(entry), 0);
+    } else if (outcome === "unavailable") {
+      const expiry = googleOauthExpiryMs(entry.lease.credential);
+      const next = this.deps.now() + GOOGLE_REFRESH_RETRY_MS;
+      if (retries < GOOGLE_REFRESH_MAX_RETRIES && (expiry === null || next < expiry)) {
+        this.schedule(role, entry, GOOGLE_REFRESH_RETRY_MS, retries + 1);
+      } else {
+        this.deps.log("warn", "Google credential refresh gave up before the token expiry", {
+          role,
+          account: entry.lease.name,
+          retries,
+        });
+        this.stop(role);
+      }
+    } else if (outcome === "rejected") {
+      this.stop(role);
+      try {
+        await this.deps.onRejected(role, entry.lease);
+      } catch (err) {
+        this.deps.log("warn", "Could not fail the attempt after a rejected credential refresh", {
+          role,
+          err: err instanceof Error ? err.name : "error",
+        });
+      }
+    } else {
+      this.stop(role);
+    }
+  }
+
+  /** One refresh and re-apply. On success `entry.lease` becomes the refreshed lease. */
+  private async once(
+    role: GoogleRefreshRole,
+    entry: Held,
+    force: boolean,
+  ): Promise<GoogleRefreshOutcome> {
+    const epoch = entry.epoch;
+    let refreshed: AccountLease;
+    try {
+      refreshed = await this.deps.refresh(entry.lease, {
+        task_id: entry.task.id,
+        attempt: entry.task.attempt,
+        role,
+        force,
+      });
+    } catch (err) {
+      const { status, code } = err as { status?: unknown; code?: unknown };
+      if (entry.epoch !== epoch) return "gone";
+      if (status === 409 && code === "credential_refresh_rejected") return "rejected";
+      // A conflict (`not_leased`, a stale attempt, a missing credential) or a missing
+      // claim means the lease is over; a 503 or a transport error is worth another try.
+      if (status === 409 || status === 404 || status === 403) {
+        this.deps.log("info", "Google credential refresh stopped: the lease is gone", {
+          role,
+          code: typeof code === "string" ? code : null,
+        });
+        return "gone";
+      }
+      this.deps.log("warn", "Google credential refresh did not succeed", {
+        role,
+        account: entry.lease.name,
+        status: typeof status === "number" ? status : null,
+        code: typeof code === "string" ? code : null,
+      });
+      return "unavailable";
+    }
+    if (entry.epoch !== epoch) return "gone";
+    try {
+      await this.deps.apply({ ...refreshed, role });
+    } catch {
+      // The vault write failed (names nothing secret); the token is not delivered yet.
+      this.deps.log("warn", "Google credential could not be written to the vault", {
+        role,
+        account: entry.lease.name,
+      });
+      return "unavailable";
+    }
+    if (entry.epoch !== epoch) return "gone";
+    entry.lease = { ...refreshed, role };
+    this.deps.log("info", "Google credential re-applied to the vault", {
+      role,
+      account: refreshed.name,
+    });
+    return "refreshed";
+  }
+}
 
 /** `stated`: the provider gave a time with a zone; `ambiguous`: it named one we cannot place; `absent`: none. */
 export type ResetStatus = "stated" | "ambiguous" | "absent";
@@ -1628,6 +1878,9 @@ export function describeLogTail(logTail: string, lines = 3, limit = 300): string
 const STRUCTURED_AUTH_EXPIRED_REASON = "OpenAI/Codex authentication expired";
 const STRUCTURED_CLAUDE_AUTH_REASON = "Claude authentication failed";
 const STRUCTURED_CODEX_LIMIT_REASON = "Codex usage limit reached";
+/** Fixed text for an agy 401 that survived the credential refresh; not account evidence. */
+export const STRUCTURED_AGY_AUTH_REASON =
+  "Antigravity (agy) rejected the Google credential and the refreshed one";
 
 /** The runner's placeholder when the provider's own message did not reach the notice. */
 export function isGenericFailureNotice(noticeText: string): boolean {
@@ -1660,8 +1913,11 @@ function rateLimitReason(resetsAt: unknown): {
  * runner sends it only for a turn the SDK marked `authentication_failed`
  * (overlays/claude-rate-limit.ts), so billing, rate-limit, organization or on-hold
  * errors and any notice or log text never qualify; the channel records the
- * rejection with the fixed reason and fails the attempt as usual. Anything else
- * (unknown value, other account provider, bad shape) is not a decision: null. The
+ * rejection with the fixed reason and fails the attempt as usual.
+ * `{provider:"agy", kind:"auth_expired"}` against a held `google` account is a plain
+ * `failed` with a fixed reason, never `auth_rejected` (overlays/agy-provider.ts; only
+ * `409 credential_refresh_rejected` is permanent).
+ * Anything else (unknown value, other account provider, bad shape) is not a decision: null. The
  * reason is the sanitized notice when given, else a fixed text; a reset counts only
  * with a zone.
  */
@@ -1684,6 +1940,12 @@ export function classifyProviderFailure(
       reason: STRUCTURED_CLAUDE_AUTH_REASON,
       source: "structured",
     };
+  }
+  // A 401 alone is never proof the account is bad (the vault copy may only be stale): a
+  // plain failure with a fixed reason, never `auth_rejected`. The channel force-refreshes
+  // and retries once before it treats it as a failure at all (argus.ts).
+  if (accountProvider === "google" && provider === "agy" && kind === "auth_expired") {
+    return { kind: "failed", reason: STRUCTURED_AGY_AUTH_REASON };
   }
   if (accountProvider === "openai" && provider === "codex" && kind === "auth_expired") {
     return {

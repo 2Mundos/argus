@@ -158,9 +158,47 @@ Antigravity CLI (`argus-delegate agy`):
   `force` refreshes a token whose expiry is not near, for a provider 401 on it.
   Tested deterministically with fake tokens and an injected token endpoint
   (`apps/api/tests/test_google_accounts.py`). The historical 401 of task 62c4b502
-  is not proven to be this mechanism. Not covered offline: the worker calling
-  this endpoint on a 401 and re-applying the credential (separate follow-up), and
-  a live Google refresh, which needs separately authorized live verification.
+  is not proven to be this mechanism.
+  - **NanoClaw caller.** The lease apply writes the token into the three vault
+    secrets (`argus-<identifier>-google-userinfo`, `-google-cloudcode-daily`,
+    `-google-cloudcode`) once. While a task holds the lease, `GoogleCredentialRefresher`
+    (`argus-accounts.ts`) keeps one timer per role (engine, executor): 8 minutes
+    before the delivered token expires it calls the refresh endpoint, then updates
+    the same three secrets in place (`refreshGoogleSecrets`; no assignment changes)
+    and arms the next cycle from the new expiry (40 minutes when the credential
+    states none). `503 credential_refresh_unavailable` and a failed vault write
+    are retried every 65 s, at most four times and only before the old expiry.
+    Any other `409` (`not_leased`, a stale attempt), a missing claim, the end
+    of the attempt, a lease release or an engine switch stops the timer; a refresh
+    that finishes after the stop writes nothing. `409 credential_refresh_rejected`
+    is permanent: no retry, and the attempt fails once (an execution-chain task
+    advances with `auth_expired`, any other task is failed as `provider_failure`
+    with the account named); the server already recorded `account.auth_rejected`,
+    so the channel reports nothing more.
+  - **A 401 that still happens.** agy prints its 401 as an assistant message
+    (`⚠ UNAUTHENTICATED ... Expected OAuth 2 access token`); the overlay turns
+    that exact shape into the error `agy_auth_expired` and the runner sends the
+    failure notice with `providerFailure {provider: "agy", kind: "auth_expired"}`.
+    Once per attempt the channel forces a refresh (`force: true`), re-applies and
+    sends the turn again. A second 401, a `503` or a lost lease fails the attempt
+    with a fixed reason ("Antigravity (agy) rejected the Google credential and the
+    refreshed one") and a class that is not an exhaustion, so the account stays
+    available to other tasks: `POST /tasks/{id}/fail` with `provider_failure`, or,
+    on an execution route, an `advance` with reason `provider_protocol` (never
+    `auth_expired`, which blocks the account for everyone), so requeue or failover
+    runs. A 401 alone is never `auth_rejected`: the vault copy may only be stale.
+  - No token, refresh token or authorization value is logged or reported; the
+    logs carry the role, the account name, the HTTP status and the error code.
+  - The native worker path needs none of this: the credential proxy resolves the
+    token per request ([credential proxy](credential-proxy.spec.md)).
+  - Open questions: the orchestrator (chat) lease has no task claim, so the
+    endpoint refuses it and no timer runs for it; a turn there that outlives its
+    token fails with the provider's own text until the next lease. Fixing it needs
+    a server change (a refresh scoped to the orchestrator lease). No existing
+    failure kind means "fail over or requeue without blocking the account": the
+    non-chain `provider_failure` carries it today. Not covered offline: a live
+    Google refresh and a live agy 401, which need separately authorized live
+    verification.
 - **Harness and executor provider**: `google` joins `anthropic`, `openai` and `muse`
   in `ENGINE_PROVIDERS` (never in `EXECUTOR_ONLY`); both the `engine` and `executor`
   lease roles may return it. The `agy` harness and executor both run on the `google`
@@ -296,7 +334,9 @@ Antigravity CLI (`argus-delegate agy`):
 - `integrations/nanoclaw`: `argus-accounts.ts` (API key + OAuth mappings, `engine: "agy"`),
   `argus-agy-stub.ts` (sentinel env / OAuth stub mount), `install.sh` (`onecli.ts`
   hook and `CODEX_ENV_ALLOWLIST`), `argus.ts` (`PIN_PROVIDERS`, `renderTask`),
-  `overlays/agy-provider.ts`, `overlays/agy-provider.test.ts`, `overlays/agy-host.ts`
+  `overlays/agy-provider.ts`, `overlays/agy-provider.test.ts`, `overlays/agy-host.ts`,
+  `patch-claude-rate-limit.py` (the `auth_expired` failure notice of an agy 401),
+  `GoogleCredentialRefresher` and `refreshGoogleSecrets` in `argus-accounts.ts`,
   (ACP harness provider and per-group state mount), `provision.sh`,
   `engines/install-agy.sh` (SHA-512 pinned `1.5.12` installer),
   `engines/patch-engines-dockerfile.py`, `engines/install-engines.sh`,
@@ -327,6 +367,13 @@ Antigravity CLI (`argus-delegate agy`):
   `daily-cloudcode-pa.googleapis.com`, `stream-json` usage/error output, and
   `agy acp --gemini-dir` `initialize`, `session/new`, `session/load` (`-32002` miss),
   and `session/set_config_option` for `model` and `thought_level`).
+- Verified (fake clock, fake vault and fake API): the refresh `PATCH`es the three
+  secrets before the old expiry once per cycle and stops on release; a 401 turn
+  gets one forced refresh and one retry, a second 401 fails the attempt with no
+  `auth_rejected` report; `409 credential_refresh_rejected` does not retry;
+  `503` retries are bounded; `not_leased` stops the timer; no fake token appears
+  in logs, progress or failures (`argus-accounts.test.ts`,
+  `overlays/agy-provider.test.ts`).
 - Not verified: a live paid Gemini API or Google OAuth subscription call or live
   `agy acp` harness turn; an agent Docker image build running `install-agy.sh` and
   `smoke.sh`; a real OneCLI gateway swap in a live worker container; any production node.
