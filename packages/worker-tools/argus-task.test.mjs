@@ -30,6 +30,8 @@ const REPO = "https://git.example.com/team/project";
 const ENV = {
   ARGUS_REPOSITORY_URL: REPO,
   ARGUS_REPOSITORIES_JSON: JSON.stringify({ p: REPO }),
+  // The bridge dir is this file's dir: keep a live claim's stored process out of the tests.
+  ARGUS_MODEL_POLICY_FILE: join(tmpdir(), "argus-task-test-bridge", "argus-model-policy.json"),
 };
 const API = "/api/v1/repos/team/project";
 const HEAD = "a".repeat(40);
