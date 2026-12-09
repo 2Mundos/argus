@@ -17,6 +17,7 @@ from argus_core.agents import (
     AgentState,
     BootstrapTokenCreate,
 )
+from argus_core.tasks import EXECUTOR_PROVIDERS, HARNESS_PROVIDERS
 
 from argus_api.accounts import service as accounts
 from argus_api.agents.tokens import (
@@ -51,7 +52,7 @@ async def get_agent(conn: aiosqlite.Connection, agent_id: str) -> Agent:
         row = await cur.fetchone()
     if row is None:
         raise NotFoundError(f"agent not found: {agent_id}")
-    return _to_agent(row)
+    return (await _with_model(conn, [_to_agent(row)]))[0]
 
 
 async def list_agents(
@@ -67,7 +68,8 @@ async def list_agents(
         params.append(state)
     sql = _SELECT + " WHERE " + " AND ".join(where)
     async with conn.execute(sql + " ORDER BY a.created_at DESC, a.id", params) as cur:
-        return [_to_agent(r) for r in await cur.fetchall()]
+        agents = [_to_agent(r) for r in await cur.fetchall()]
+    return await _with_model(conn, agents)
 
 
 async def archive_matching(
@@ -452,9 +454,57 @@ _SELECT = (
     " (SELECT min(t.quiet_at) FROM tasks t WHERE t.state = 'claimed'"
     " AND t.assignee_agent_id = a.id AND t.quiet_at IS NOT NULL) AS quiet_since,"
     " (SELECT min(t.paused_at) FROM tasks t WHERE t.state = 'claimed'"
-    " AND t.assignee_agent_id = a.id AND t.pause_reason IS NOT NULL) AS paused_since"
+    " AND t.assignee_agent_id = a.id AND t.pause_reason IS NOT NULL) AS paused_since,"
+    " (SELECT t.project FROM tasks t WHERE t.state = 'claimed'"
+    " AND t.assignee_agent_id = a.id"
+    " ORDER BY t.updated_at DESC, t.id LIMIT 1) AS current_project"
     " FROM agents a"
 )
+
+
+async def _with_model(conn: aiosqlite.Connection, agents: list[Agent]) -> list[Agent]:
+    """Fill `provider`/`model` from each agent's latest model run, delegate
+    layer first (then harness), in one query for the whole list. The model is
+    the observed one when reported, else configured, else requested."""
+    if not agents:
+        return agents
+    placeholders = ",".join("?" * len(agents))
+    sql = (
+        "SELECT agent_id, layer, engine, executor, provider,"  # noqa: S608
+        " requested_model, configured_model, observed_model FROM ("
+        " SELECT e.*, ROW_NUMBER() OVER (PARTITION BY e.agent_id, e.layer"
+        " ORDER BY coalesce(e.started_at, e.recorded_at) DESC, e.rowid DESC) AS rn"
+        f" FROM model_executions e WHERE e.agent_id IN ({placeholders}))"
+        " WHERE rn = 1"
+    )
+    async with conn.execute(sql, [a.id for a in agents]) as cur:
+        latest: dict[str, dict[str, aiosqlite.Row]] = {}
+        for row in await cur.fetchall():
+            latest.setdefault(row["agent_id"], {})[row["layer"]] = row
+    for agent in agents:
+        layers = latest.get(agent.id, {})
+        for layer in ("delegate", "harness"):
+            row = layers.get(layer)
+            if row is None:
+                continue
+            model = (
+                row["observed_model"]
+                or row["configured_model"]
+                or row["requested_model"]
+            )
+            provider = row["provider"]
+            if provider is None:
+                if layer == "delegate" and row["executor"] in EXECUTOR_PROVIDERS:
+                    provider = EXECUTOR_PROVIDERS[row["executor"]]
+                elif layer == "harness" and row["engine"] in HARNESS_PROVIDERS:
+                    provider = HARNESS_PROVIDERS[row["engine"]]
+            if model is None and provider is None:
+                continue
+            agent.provider = provider
+            agent.model = model
+            agent.model_observed = row["observed_model"] is not None
+            break
+    return agents
 
 
 def _to_agent(row: aiosqlite.Row) -> Agent:

@@ -9,8 +9,10 @@ from argus_api.agents.service import LOST_AFTER_S
 from argus_api.auth import authenticate as auth_authenticate
 from argus_api.db import Database
 from argus_api.errors import ConflictError, LeaseConflictError, UnauthorizedError
+from argus_api.modeltrace import service as modeltrace
 from argus_api.tasks import service as tasks
 from argus_core.agents import AgentRegister, AgentState, BootstrapTokenCreate, Role
+from argus_core.model_trace import ExecutionReport
 from argus_core.tasks import TaskCreate
 from argus_core.tasks import TaskState as S
 
@@ -274,3 +276,82 @@ async def test_reaper_loop_runs_passes_and_survives_errors(
         loop.cancel()
     async with db.read() as conn:
         assert (await agents.get_agent(conn, reg.agent.id)).state is AgentState.LOST
+
+
+async def test_agent_read_reports_claimed_project_and_latest_delegate_model(
+    db: Database,
+) -> None:
+    busy = await register(db)
+    idle = await register(db)
+    task = await claim_one(db, busy.agent.id)
+    async with db.write() as tx:
+        # A harness run and a newer delegate run: the delegate layer wins, and
+        # its provider is derived from the executor when none was reported.
+        await modeltrace.record_execution(
+            tx,
+            busy.agent.id,
+            task.id,
+            task.attempt,
+            ExecutionReport(
+                key="harness-1",
+                layer="harness",
+                state="running",
+                engine="claude",
+                observed_model="claude-opus-4-5",
+                evidence="cli_output",
+            ),
+        )
+        await modeltrace.record_execution(
+            tx,
+            busy.agent.id,
+            task.id,
+            task.attempt,
+            ExecutionReport(
+                key="delegate-1",
+                layer="delegate",
+                state="running",
+                executor="codex",
+                configured_model="gpt-5-codex",
+            ),
+        )
+    async with db.read() as conn:
+        listed = {a.id: a for a in await agents.list_agents(conn)}
+        got = await agents.get_agent(conn, busy.agent.id)
+    me = listed[busy.agent.id]
+    assert me.current_project == "demo"
+    assert (me.provider, me.model, me.model_observed) == (
+        "openai",
+        "gpt-5-codex",
+        False,
+    )
+    assert (got.provider, got.model) == ("openai", "gpt-5-codex")
+    other = listed[idle.agent.id]
+    assert other.current_project is None
+    assert (other.provider, other.model, other.model_observed) == (None, None, False)
+
+
+async def test_agent_read_falls_back_to_harness_run(db: Database) -> None:
+    reg = await register(db)
+    task = await claim_one(db, reg.agent.id)
+    async with db.write() as tx:
+        await modeltrace.record_execution(
+            tx,
+            reg.agent.id,
+            task.id,
+            task.attempt,
+            ExecutionReport(
+                key="harness-1",
+                layer="harness",
+                state="running",
+                engine="agy",
+                provider="google",
+                requested_model="gemini-3-pro",
+            ),
+        )
+    async with db.read() as conn:
+        me = await agents.get_agent(conn, reg.agent.id)
+    assert (me.provider, me.model, me.model_observed) == (
+        "google",
+        "gemini-3-pro",
+        False,
+    )

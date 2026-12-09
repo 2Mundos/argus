@@ -4619,6 +4619,8 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Current Project */
+            current_project?: string | null;
             /** End Reason */
             end_reason: string | null;
             /** Ended At */
@@ -4632,10 +4634,19 @@ export interface components {
              * Format: date-time
              */
             last_heartbeat_at: string;
+            /** Model */
+            model?: string | null;
+            /**
+             * Model Observed
+             * @default false
+             */
+            model_observed?: boolean;
             /** Name */
             name: string;
             /** Paused Since */
             paused_since?: string | null;
+            /** Provider */
+            provider?: string | null;
             /** Quiet Since */
             quiet_since?: string | null;
             role: components["schemas"]["Role"];
