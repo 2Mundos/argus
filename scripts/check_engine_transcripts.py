@@ -96,6 +96,9 @@ def check(root: Path, base: str) -> list[str]:
             )
             continue
         old = pin_at(root, merge_base, path, pattern)
+        if old is None and engine == "codex":
+            # The pin moved from install-engines.sh to engine-pins.sh; a move is not a bump.
+            old = pin_at(root, merge_base, f"{ENGINE_DIR}/install-engines.sh", pattern)
         if old == new:
             continue
         prefix = f"{TRANSCRIPTS}/{engine}/"
