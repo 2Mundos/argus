@@ -752,6 +752,94 @@ class TestUntrustedCheckpointBlocksTheResume:
             n for n in os.listdir(os.path.dirname(p.path)) if n.startswith(".")
         ] == []
 
+    async def _leftover(self, w: World, at: str) -> str:
+        """Restore once into B, then make B a clean checkout at `at` (published: no local commit)."""
+        r = await restore(w)
+        assert r.ok and r.restored
+        ws = ws_b(w)
+        target = git(ws, "rev-parse", "HEAD" if at == "head" else "HEAD~2")
+        git(ws, "reset", "-q", "--hard", target)
+        git(ws, "clean", "-qfdx")
+        git(ws, "update-ref", "refs/remotes/origin/main", target)
+        Path(ws, ".git", "leftover-marker").write_text("old\n")
+        return ws
+
+    @pytest.mark.parametrize("at", ["head", "base"])
+    async def test_replaces_a_clean_leftover_workspace(self, ready, at: str):
+        w, _ = ready
+        head_a = git(w.ws_a, "rev-parse", "HEAD")
+        before = snapshot(w.ws_a)
+        ws = await self._leftover(w, at)
+        r = await restore(w)
+        assert r.ok and r.restored and r.head == head_a
+        assert git(ws, "rev-parse", "HEAD") == head_a
+        assert not os.path.exists(os.path.join(ws, ".git", "leftover-marker"))
+        assert snapshot(ws) == {
+            k: v for k, v in before.items() if k not in ("ignored.log", ".env")
+        }
+        assert [n for n in os.listdir(os.path.dirname(ws)) if n.startswith(".")] == []
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "local-commit",
+            "staged",
+            "unstaged",
+            "untracked",
+            "stash",
+            "another-branch",
+            "not-ancestor",
+        ],
+    )
+    async def test_keeps_a_leftover_with_real_work(self, ready, case: str):
+        w, _ = ready
+        ws = await self._leftover(w, "base")
+        mine = Path(ws, "mine.txt")
+        if case == "local-commit":
+            write(mine, "m\n")
+            git(ws, "add", "mine.txt")
+            git(ws, "commit", "-q", "-m", "mine")
+        elif case == "staged":
+            write(mine, "m\n")
+            git(ws, "add", "mine.txt")
+        elif case == "unstaged":
+            write(Path(ws, "base.txt"), "edited\n")
+        elif case == "untracked":
+            write(mine, "m\n")
+        elif case == "stash":
+            write(Path(ws, "base.txt"), "edited\n")
+            git(ws, "stash", "-q")
+        elif case == "another-branch":
+            git(ws, "symbolic-ref", "HEAD", "refs/heads/main")
+        else:
+            write(mine, "m\n")
+            git(ws, "add", "mine.txt")
+            git(ws, "commit", "-q", "-m", "elsewhere")
+            git(ws, "update-ref", "refs/remotes/origin/main", "HEAD")
+        before = snapshot(ws, False)
+        failed(await restore(w), "env_checkpoint_conflict")
+        assert snapshot(ws, False) == before
+        assert [n for n in os.listdir(os.path.dirname(ws)) if n.startswith(".")] == []
+
+    async def test_puts_the_old_workspace_back_when_the_swap_fails(
+        self, ready, monkeypatch: pytest.MonkeyPatch
+    ):
+        w, _ = ready
+        ws = await self._leftover(w, "base")
+        before = snapshot(ws, False)
+        real_rename = os.rename
+
+        def rename(src: Any, dst: Any) -> None:
+            if str(src).startswith(os.path.join(os.path.dirname(ws), ".tmp-restore-")):
+                raise OSError("swap failed")
+            real_rename(src, dst)
+
+        monkeypatch.setattr(checkpoint_mod.os, "rename", rename)
+        assert not (await restore(w)).ok
+        monkeypatch.undo()
+        assert snapshot(ws, False) == before
+        assert [n for n in os.listdir(os.path.dirname(ws)) if n.startswith(".")] == []
+
     @pytest.mark.parametrize(
         ("rel", "body"),
         [

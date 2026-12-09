@@ -761,6 +761,113 @@ describe("a checkpoint that cannot be trusted blocks the resume and never discar
   );
 });
 
+describe("restore over a leftover workspace", () => {
+  /** Restore once into B, then turn B into a clean checkout at `at` (published, so no local commit). */
+  async function leftover(w: World, at: "head" | "base"): Promise<string> {
+    expect(await restore(w)).toMatchObject({ ok: true, restored: true });
+    const ws = wsB(w);
+    const target = git(ws, "rev-parse", at === "head" ? "HEAD" : "HEAD~2");
+    git(ws, "reset", "-q", "--hard", target);
+    git(ws, "clean", "-qfdx");
+    git(ws, "update-ref", "refs/remotes/origin/main", target);
+    writeFileSync(path.join(ws, ".git", "leftover-marker"), "old\n");
+    return ws;
+  }
+  const restoredWorkspace = (w: World, c: Awaited<ReturnType<typeof ckpt>>, before: string) => {
+    if (!c.ok || c.empty) throw new Error("unreachable");
+    expect(git(wsB(w), "rev-parse", "HEAD")).toBe(before);
+    expect(existsSync(path.join(wsB(w), ".git", "leftover-marker"))).toBe(false); // the old directory is gone
+    expect(git(wsB(w), "diff", "--cached", "--name-only")).toContain("staged-new.txt");
+    expect(readdirSync(path.dirname(wsB(w))).filter((n) => n.startsWith("."))).toEqual([]);
+  };
+
+  it.each(["head", "base"] as const)("replaces a clean leftover at the %s", async (at) => {
+    const w = await world();
+    const headA = git(w.wsA, "rev-parse", "HEAD");
+    const c = await ckpt(w);
+    await leftover(w, at);
+    const r = await restore(w);
+    expect(r).toMatchObject({ ok: true, restored: true, head: headA });
+    restoredWorkspace(w, c, headA);
+    expect(snapshot(wsB(w))).toEqual(
+      Object.fromEntries(
+        Object.entries(snapshot(w.wsA)).filter(([k]) => !["ignored.log", ".env"].includes(k)),
+      ),
+    );
+  });
+
+  it("still reports already_present for a leftover equal to the checkpoint", async () => {
+    const w = await world();
+    await ckpt(w);
+    expect(await restore(w)).toMatchObject({ ok: true, restored: true });
+    expect(await restore(w)).toMatchObject({
+      ok: true,
+      restored: false,
+      reason: "already_present",
+    });
+  });
+
+  it.each([
+    [
+      "a local commit",
+      (ws: string) => {
+        writeFileSync(path.join(ws, "mine.txt"), "m\n");
+        git(ws, "add", "mine.txt");
+        git(ws, "commit", "-q", "-m", "mine");
+      },
+    ],
+    [
+      "a staged change",
+      (ws: string) => {
+        writeFileSync(path.join(ws, "mine.txt"), "m\n");
+        git(ws, "add", "mine.txt");
+      },
+    ],
+    ["an unstaged change", (ws: string) => writeFileSync(path.join(ws, "base.txt"), "edited\n")],
+    ["an untracked file", (ws: string) => writeFileSync(path.join(ws, "mine.txt"), "m\n")],
+    [
+      "a stash",
+      (ws: string) => {
+        writeFileSync(path.join(ws, "base.txt"), "edited\n");
+        git(ws, "stash", "-q");
+      },
+    ],
+    ["another branch", (ws: string) => git(ws, "symbolic-ref", "HEAD", "refs/heads/main")],
+    [
+      "a head that is not an ancestor",
+      (ws: string) => {
+        writeFileSync(path.join(ws, "mine.txt"), "m\n");
+        git(ws, "add", "mine.txt");
+        git(ws, "commit", "-q", "-m", "elsewhere");
+        git(ws, "update-ref", "refs/remotes/origin/main", "HEAD"); // published: no local commit
+      },
+    ],
+  ])("keeps a leftover with %s: conflict, nothing replaced", async (_n, mutate) => {
+    const w = await world();
+    await ckpt(w);
+    const ws = await leftover(w, "base");
+    mutate(ws);
+    const before = snapshot(ws, false);
+    expect(await restore(w)).toMatchObject({ ok: false, reason: "env_checkpoint_conflict" });
+    expect(snapshot(ws, false)).toEqual(before);
+    expect(readdirSync(path.dirname(ws)).filter((n) => n.startsWith("."))).toEqual([]);
+  });
+
+  it("keeps the old workspace when the restore itself fails", async () => {
+    const w = await world();
+    await ckpt(w);
+    const ws = await leftover(w, "base");
+    const before = snapshot(ws, false);
+    const failing: GitRunner = (args, cwd, ceiling) =>
+      args[0] === "apply"
+        ? Promise.reject(new Error("apply failed"))
+        : defaultGit(args, cwd, ceiling);
+    expect(await restore(w, { git: failing })).toMatchObject({ ok: false });
+    expect(snapshot(ws, false)).toEqual(before);
+    expect(readdirSync(path.dirname(ws)).filter((n) => n.startsWith("."))).toEqual([]);
+  });
+});
+
 describe("leases, concurrency and limits", () => {
   it("blocks while another holder has the task's lease, and takes over an expired one", async () => {
     const w = await world();

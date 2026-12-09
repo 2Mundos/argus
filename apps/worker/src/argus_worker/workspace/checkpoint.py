@@ -719,12 +719,10 @@ class _Observed:
     sensitive_in_commits: list[str]
 
     def has_work(self) -> bool:
+        """Real local work. A bare HEAD is not work: whether it is behind the checkpoint's
+        head is decided against the rebuilt repository."""
         return bool(
-            self.head
-            or self.local_commits
-            or self.staged
-            or self.unstaged
-            or self.untracked
+            self.local_commits or self.staged or self.unstaged or self.untracked
         )
 
 
@@ -1296,7 +1294,9 @@ async def restore_task_workspace(
 ) -> RestoreResult:
     """Restore the latest verified checkpoint of the task into its workspace, before any
     model starts. `none` when no checkpoint exists and none was expected. Existing work
-    in the destination is never replaced: it must be pristine, or already equal.
+    in the destination is never replaced: it must be absent, clean at the checkpoint's base
+    (no local commits, no staged, unstaged or untracked changes, HEAD at or behind the
+    checkpoint's head), or already equal.
     `expected` is from the task's continuation WIP reference: that exact checkpoint is
     required."""
     bad = _precheck(group_dir, store_root, repository_url)
@@ -1370,6 +1370,7 @@ async def restore_task_workspace(
             )
 
         existing = _lstat(ws)
+        leftover_head: str | None = None
         if existing is not None:
             try:
                 ctx = await _open_workspace(group_dir, task_id, repository_url, git)
@@ -1394,6 +1395,9 @@ async def restore_task_workspace(
                     "env_checkpoint_conflict",
                     "the workspace already holds different work; nothing was replaced",
                 )
+            # A clean checkout may be replaced only when its HEAD is behind the checkpoint's:
+            # checked below, in the rebuilt repository that holds the bundle's objects.
+            leftover_head = here.head
 
         tmp = os.path.join(real_root, f".tmp-restore-{task_id}-{secrets.token_hex(4)}")
         os.mkdir(tmp, 0o700)
@@ -1408,10 +1412,27 @@ async def restore_task_workspace(
                 "the restored workspace differs from the manifest",
             )
         if existing is not None:
-            # Verified pristine above (only our own bootstrap): move it aside, swap, then
-            # drop it.
+            if leftover_head and leftover_head != m["head"]:
+                behind = False
+                if m["head"]:
+                    try:
+                        await git(
+                            ["merge-base", "--is-ancestor", leftover_head, m["head"]],
+                            tmp,
+                            real_root,
+                        )
+                        behind = True
+                    except Exception:
+                        behind = False
+                if not behind:
+                    raise CheckpointError(
+                        "env_checkpoint_conflict",
+                        "the workspace already holds different work; nothing was replaced",
+                    )
+            # Verified clean above (no work, HEAD at or behind the checkpoint): move it
+            # aside, swap, then drop it.
             aside = os.path.join(
-                real_root, f".tmp-pristine-{task_id}-{secrets.token_hex(4)}"
+                real_root, f".tmp-leftover-{task_id}-{secrets.token_hex(4)}"
             )
             os.rename(ws, aside)
             try:
