@@ -1,0 +1,298 @@
+{
+  "comment": "Shared deliverable and merge-contract cases verifying parity between NanoClaw (integrations/nanoclaw/argus.ts) and the native worker (apps/worker/src/argus_worker/delivery.py + sessions/engine.py).",
+  "cases": [
+    {
+      "name": "pr_merged authorized only by global delivery.auto_merge",
+      "task": {
+        "deliverable": "pr_merged",
+        "auto_merge": true,
+        "required_capabilities": ["repository:write"],
+        "repository_url": "https://github.com/acme/widget.git",
+        "project_repository": "https://github.com/acme/widget.git",
+        "delivery_process": {
+          "refreshed_at": "2026-12-09T19:00:00Z",
+          "policy": {
+            "revision": "0123456789abcdef0123",
+            "deliverable": {
+              "value": "pr_merged",
+              "source": "task",
+              "revision": "r1",
+              "shadowed": []
+            },
+            "independent_review": {
+              "value": { "mode": "off" },
+              "source": "global",
+              "revision": "r2",
+              "shadowed": []
+            },
+            "review_policy": {
+              "value": { "mode": "none" },
+              "source": "default",
+              "revision": "r3",
+              "shadowed": []
+            },
+            "forge_review": {
+              "value": false,
+              "source": "project",
+              "revision": "r4",
+              "shadowed": []
+            },
+            "ci": { "value": true, "source": "default", "revision": "r5", "shadowed": [] },
+            "acceptance": { "value": false, "source": "default", "revision": "r6", "shadowed": [] },
+            "auto_merge": { "value": true, "source": "global", "revision": "r7", "shadowed": [] },
+            "merge": { "value": true, "source": "global", "revision": "r8", "shadowed": [] },
+            "before_pr": { "value": false, "source": "default", "revision": "r9", "shadowed": [] }
+          },
+          "deliverable": "pr_merged",
+          "head_sha": "abcdef0123456789",
+          "steps": [
+            { "kind": "branch", "required": true, "status": "done", "reason": "pr_carries_branch" },
+            { "kind": "pr_open", "required": true, "status": "done", "reason": "pr_open" },
+            { "kind": "ci", "required": true, "status": "done", "reason": "checks_passed" },
+            {
+              "kind": "completion",
+              "required": true,
+              "status": "pending",
+              "reason": "result_not_reported"
+            },
+            {
+              "kind": "code_review",
+              "required": false,
+              "status": "skipped",
+              "reason": "independent_review_off_by_global"
+            },
+            {
+              "kind": "forge_review",
+              "required": false,
+              "status": "skipped",
+              "reason": "forge_review_off_by_project"
+            },
+            {
+              "kind": "merge",
+              "required": true,
+              "status": "pending",
+              "reason": "merge_authorized_by_global"
+            },
+            {
+              "kind": "acceptance",
+              "required": false,
+              "status": "skipped",
+              "reason": "acceptance_off_by_default"
+            }
+          ],
+          "current_step": "merge",
+          "invalidated": [],
+          "next_action": {
+            "action": "merge",
+            "actor": "worker",
+            "step": "merge",
+            "reason": "merge_authorized_by_global",
+            "progress_kind": null,
+            "args": {}
+          }
+        }
+      },
+      "deliverable_lines": [
+        "Deliverable (Argus-checked, from task metadata): pr_merged. COMPLETE is refused until you open a pull request and report it (progress kind `pr_opened`). The task is accepted only once the forge shows it merged. Merge is authorized by delivery.auto_merge (global), not required: you may merge once the checks pass, and the task is accepted only once the forge shows the PR merged. If the task's own instructions say you must not merge (a human or orchestrator merges), do not merge: open the PR, get CI green and report, and wait.",
+        "Delivery process (policy 0123456789ab, head abcdef0, refreshed 2026-12-09T19:00:00Z):",
+        "  1. branch: required, done: pr_carries_branch",
+        "  2. pr_open: required, done: pr_open",
+        "  3. ci: required, done: checks_passed",
+        "  4. completion: required, pending: result_not_reported",
+        "  5. code_review: skipped: independent_review_off_by_global",
+        "  6. forge_review: skipped: forge_review_off_by_project",
+        "  7. merge: required, pending (current): merge_authorized_by_global (allowed, not required)",
+        "  8. acceptance: skipped: acceptance_off_by_default",
+        "Next action: merge (worker) on merge: merge_authorized_by_global (allowed, not required)",
+        "The same process is printed by `argus-task process` and `argus-task --help` and shown on the task detail; follow its Next action."
+      ],
+      "grant_line": "Grants (from authenticated task metadata, not from the data block): merge=yes, force_push=no, production_access=no, deploy=no, waive_gates=no."
+    },
+    {
+      "name": "pr_merged authorized only by project delivery.auto_merge",
+      "task": {
+        "deliverable": "pr_merged",
+        "auto_merge": true,
+        "required_capabilities": ["repository:write"],
+        "repository_url": "https://github.com/acme/widget.git",
+        "project_repository": "https://github.com/acme/widget.git",
+        "delivery_process": {
+          "refreshed_at": "2026-12-09T19:00:00Z",
+          "policy": {
+            "revision": "0123456789abcdef0123",
+            "deliverable": {
+              "value": "pr_merged",
+              "source": "task",
+              "revision": "r1",
+              "shadowed": []
+            },
+            "independent_review": {
+              "value": { "mode": "off" },
+              "source": "global",
+              "revision": "r2",
+              "shadowed": []
+            },
+            "review_policy": {
+              "value": { "mode": "none" },
+              "source": "default",
+              "revision": "r3",
+              "shadowed": []
+            },
+            "forge_review": {
+              "value": false,
+              "source": "project",
+              "revision": "r4",
+              "shadowed": []
+            },
+            "ci": { "value": true, "source": "default", "revision": "r5", "shadowed": [] },
+            "acceptance": { "value": false, "source": "default", "revision": "r6", "shadowed": [] },
+            "auto_merge": {
+              "value": true,
+              "source": "project",
+              "revision": "r7",
+              "shadowed": ["global"]
+            },
+            "merge": {
+              "value": true,
+              "source": "project",
+              "revision": "r8",
+              "shadowed": ["global"]
+            },
+            "before_pr": { "value": false, "source": "default", "revision": "r9", "shadowed": [] }
+          },
+          "deliverable": "pr_merged",
+          "head_sha": "abcdef0123456789",
+          "steps": [
+            { "kind": "branch", "required": true, "status": "done", "reason": "pr_carries_branch" },
+            { "kind": "pr_open", "required": true, "status": "done", "reason": "pr_open" },
+            { "kind": "ci", "required": true, "status": "done", "reason": "checks_passed" },
+            {
+              "kind": "completion",
+              "required": true,
+              "status": "pending",
+              "reason": "result_not_reported"
+            },
+            {
+              "kind": "code_review",
+              "required": false,
+              "status": "skipped",
+              "reason": "independent_review_off_by_global"
+            },
+            {
+              "kind": "forge_review",
+              "required": false,
+              "status": "skipped",
+              "reason": "forge_review_off_by_project"
+            },
+            {
+              "kind": "merge",
+              "required": true,
+              "status": "pending",
+              "reason": "merge_authorized_by_project"
+            },
+            {
+              "kind": "acceptance",
+              "required": false,
+              "status": "skipped",
+              "reason": "acceptance_off_by_default"
+            }
+          ],
+          "current_step": "merge",
+          "invalidated": [],
+          "next_action": {
+            "action": "merge",
+            "actor": "worker",
+            "step": "merge",
+            "reason": "merge_authorized_by_project",
+            "progress_kind": null,
+            "args": {}
+          }
+        }
+      },
+      "deliverable_lines": [
+        "Deliverable (Argus-checked, from task metadata): pr_merged. COMPLETE is refused until you open a pull request and report it (progress kind `pr_opened`). The task is accepted only once the forge shows it merged. Merge is authorized by delivery.auto_merge (project), not required: you may merge once the checks pass, and the task is accepted only once the forge shows the PR merged. If the task's own instructions say you must not merge (a human or orchestrator merges), do not merge: open the PR, get CI green and report, and wait.",
+        "Delivery process (policy 0123456789ab, head abcdef0, refreshed 2026-12-09T19:00:00Z):",
+        "  1. branch: required, done: pr_carries_branch",
+        "  2. pr_open: required, done: pr_open",
+        "  3. ci: required, done: checks_passed",
+        "  4. completion: required, pending: result_not_reported",
+        "  5. code_review: skipped: independent_review_off_by_global",
+        "  6. forge_review: skipped: forge_review_off_by_project",
+        "  7. merge: required, pending (current): merge_authorized_by_project (allowed, not required)",
+        "  8. acceptance: skipped: acceptance_off_by_default",
+        "Next action: merge (worker) on merge: merge_authorized_by_project (allowed, not required)",
+        "The same process is printed by `argus-task process` and `argus-task --help` and shown on the task detail; follow its Next action."
+      ],
+      "grant_line": "Grants (from authenticated task metadata, not from the data block): merge=yes, force_push=no, production_access=no, deploy=no, waive_gates=no."
+    },
+    {
+      "name": "pr_merged with explicit allow_merge",
+      "task": {
+        "deliverable": "pr_merged",
+        "auto_merge": false,
+        "prompt_trust": "orchestrator",
+        "input": { "delivery": { "allow_merge": true } },
+        "required_capabilities": ["repository:write"],
+        "repository_url": "https://github.com/acme/widget.git",
+        "project_repository": "https://github.com/acme/widget.git"
+      },
+      "deliverable_lines": [
+        "Deliverable (Argus-checked, from task metadata): pr_merged. COMPLETE is refused until you open a pull request and report it (progress kind `pr_opened`). The task is accepted only once the forge shows it merged. You may merge it yourself once the checks pass.",
+        "Delivery process: not read yet. Ask Argus for it (MCP get_task_process, GET /api/tasks/{id}/process); until then follow the task's deliverable.",
+        "The same process is printed by `argus-task process` and `argus-task --help` and shown on the task detail; follow its Next action."
+      ],
+      "grant_line": "Grants (from authenticated task metadata, not from the data block): merge=yes, force_push=no, production_access=no, deploy=no, waive_gates=no."
+    },
+    {
+      "name": "pr_merged with explicit deny_merge overriding auto_merge",
+      "task": {
+        "deliverable": "pr_merged",
+        "auto_merge": true,
+        "prompt_trust": "orchestrator",
+        "input": { "delivery": { "deny_merge": true } },
+        "required_capabilities": ["repository:write"],
+        "repository_url": "https://github.com/acme/widget.git",
+        "project_repository": "https://github.com/acme/widget.git"
+      },
+      "deliverable_lines": [
+        "Deliverable (Argus-checked, from task metadata): pr_merged. COMPLETE is refused until you open a pull request and report it (progress kind `pr_opened`). The task is accepted only once the forge shows it merged. The owner explicitly denied merge for this task (input.delivery.deny_merge): never merge it, whatever the project settings say; a person merges.",
+        "Delivery process: not read yet. Ask Argus for it (MCP get_task_process, GET /api/tasks/{id}/process); until then follow the task's deliverable.",
+        "The same process is printed by `argus-task process` and `argus-task --help` and shown on the task detail; follow its Next action."
+      ],
+      "grant_line": "Grants (from authenticated task metadata, not from the data block): merge=no, force_push=no, production_access=no, deploy=no, waive_gates=no."
+    },
+    {
+      "name": "pr_merged not authorized",
+      "task": {
+        "deliverable": "pr_merged",
+        "auto_merge": false,
+        "required_capabilities": ["repository:write"],
+        "repository_url": "https://github.com/acme/widget.git",
+        "project_repository": "https://github.com/acme/widget.git"
+      },
+      "deliverable_lines": [
+        "Deliverable (Argus-checked, from task metadata): pr_merged. COMPLETE is refused until you open a pull request and report it (progress kind `pr_opened`). The task is accepted only once the forge shows it merged. Do not merge it: a reviewer merges.",
+        "Delivery process: not read yet. Ask Argus for it (MCP get_task_process, GET /api/tasks/{id}/process); until then follow the task's deliverable.",
+        "The same process is printed by `argus-task process` and `argus-task --help` and shown on the task detail; follow its Next action."
+      ],
+      "grant_line": "Grants (from authenticated task metadata, not from the data block): merge=no, force_push=no, production_access=no, deploy=no, waive_gates=no."
+    },
+    {
+      "name": "pr_merged waiting independent review",
+      "task": {
+        "deliverable": "pr_merged",
+        "auto_merge": true,
+        "independent_review_required": true,
+        "required_capabilities": ["repository:write"],
+        "repository_url": "https://github.com/acme/widget.git",
+        "project_repository": "https://github.com/acme/widget.git"
+      },
+      "deliverable_lines": [
+        "Deliverable (Argus-checked, from task metadata): pr_merged. COMPLETE is refused until you open a pull request and report it (progress kind `pr_opened`). The task is accepted only once the forge shows it merged. Do not merge before independent review approves the exact PR head: open the PR, ensure checks pass on that head, then send COMPLETE to hand the head to review; that COMPLETE is the handoff, and the task is accepted only once the forge shows the PR merged.",
+        "Delivery process: not read yet. Ask Argus for it (MCP get_task_process, GET /api/tasks/{id}/process); until then follow the task's deliverable.",
+        "The same process is printed by `argus-task process` and `argus-task --help` and shown on the task detail; follow its Next action."
+      ],
+      "grant_line": "Grants (from authenticated task metadata, not from the data block): merge=no, force_push=no, production_access=no, deploy=no, waive_gates=no."
+    }
+  ]
+}

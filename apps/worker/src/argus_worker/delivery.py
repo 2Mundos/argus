@@ -159,6 +159,12 @@ async def clear_process_file_async(directory: Path) -> None:
     await asyncio.to_thread(clear_process_file, directory)
 
 
+def _render_process_reason(reason: str) -> str:
+    if reason.startswith("merge_authorized_by_"):
+        return f"{reason} (allowed, not required)"
+    return reason
+
+
 def process_lines(process: Mapping[str, Any] | None) -> list[str]:
     """The prompt rendering of a task's delivery process. The fixture
     `fixtures/delivery-process/ci-waiting.json` pins it against the other two copies."""
@@ -180,7 +186,11 @@ def process_lines(process: Mapping[str, Any] | None) -> list[str]:
         current = (
             " (current)" if step.get("kind") == process.get("current_step") else ""
         )
-        reason = f": {step['reason']}" if step.get("reason") else ""
+        reason = (
+            f": {_render_process_reason(str(step['reason']))}"
+            if step.get("reason")
+            else ""
+        )
         lines.append(f"  {i}. {step['kind']}: {label}{current}{reason}")
     if invalidated := process.get("invalidated"):
         lines.append(f"  Invalidated by a moved head: {', '.join(invalidated)}")
@@ -193,7 +203,7 @@ def process_lines(process: Mapping[str, Any] | None) -> list[str]:
         )
         lines.append(
             f"Next action: {nxt['action']} ({nxt['actor']}){step_name}: "
-            f"{nxt['reason']}{progress}"
+            f"{_render_process_reason(str(nxt['reason']))}{progress}"
         )
     return lines
 
@@ -223,6 +233,15 @@ def task_denies_merge(task: TaskLike) -> bool:
     return delivery is not None and delivery.get("deny_merge") is True
 
 
+def task_explicitly_allows_merge(task: TaskLike) -> bool:
+    """True only when an owner/orchestrator task input explicitly sets `allow_merge: true`
+    and does not deny merge; worker-authored input is never authority."""
+    if task_denies_merge(task) or _get(task, "prompt_trust") == "worker":
+        return False
+    delivery = _delivery_input(task)
+    return delivery is not None and delivery.get("allow_merge") is True
+
+
 def task_authorizes_merge(task: TaskLike) -> bool:
     """The operator's setting or an orchestrator-origin input grants the merge; an
     explicit owner denial vetoes both."""
@@ -233,10 +252,7 @@ def task_authorizes_merge(task: TaskLike) -> bool:
         and str(_get(task, "deliverable")) == "pr_merged"
     ):
         return True
-    if _get(task, "prompt_trust") == "worker":
-        return False
-    delivery = _delivery_input(task)
-    return delivery is not None and delivery.get("allow_merge") is True
+    return task_explicitly_allows_merge(task)
 
 
 def _normalize_pr_number(pr: str | None) -> str:
@@ -316,6 +332,221 @@ def scope_merge_authorization(
         str(attempt),
         (approved_pr, approved_sha) if approved_sha else None,
     )
+
+
+# -- deliverable and merge prompt contract (ports argus.ts) -----------------------------
+
+DELIVERABLE_RULES: dict[str, str] = {
+    "knowledge": "write a knowledge page with `write_knowledge`.",
+    "artifact": (
+        "store an artifact with `argus-task attach --file <absolute-path>` "
+        "(attached artifacts are listed in the result for you)."
+    ),
+    "subtasks": "create at least one subtask.",
+    "branch": (
+        "push the branch and report it with `report_observations` "
+        "(artifact kind branch, state open)."
+    ),
+    "pr_open": "open a pull request and report it (progress kind `pr_opened`).",
+    "pr_green": (
+        "open a pull request and report it (progress kind `pr_opened`), then make "
+        "its checks pass. The task is accepted only once the forge shows them green."
+    ),
+    "pr_merged": (
+        "open a pull request and report it (progress kind `pr_opened`). The task "
+        "is accepted only once the forge shows it merged."
+    ),
+}
+
+_FORGE_DELIVERABLES = frozenset({"branch", "pr_open", "pr_green", "pr_merged"})
+
+
+def _process_mapping(raw: Any) -> Mapping[str, Any] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        return raw
+    dump = getattr(raw, "model_dump", None)
+    if callable(dump):
+        dumped = dump(mode="json")
+        return dumped if isinstance(dumped, Mapping) else None
+    return None
+
+
+def _deliverable_str(task: TaskLike) -> str:
+    raw = _get(task, "deliverable")
+    val = getattr(raw, "value", raw)
+    return str(val) if val else "response"
+
+
+def _auto_merge_source(task: TaskLike) -> str | None:
+    proc = _process_mapping(_get(task, "delivery_process"))
+    policy = proc.get("policy") if proc else None
+    auto = policy.get("auto_merge") if isinstance(policy, Mapping) else None
+    source = auto.get("source") if isinstance(auto, Mapping) else None
+    if source in ("project", "global", "default"):
+        return str(source)
+    return None
+
+
+def deliverable_lines(task: TaskLike) -> list[str]:
+    """Trusted deliverable and delivery-process lines (mirror of NanoClaw `deliverableLines`)."""
+    deliverable = _deliverable_str(task)
+    rule = DELIVERABLE_RULES.get(deliverable)
+    if not rule:
+        return []
+    waiting_review = _get(task, "independent_review_required") is True and not _get(
+        task, "independent_review_approved_head"
+    )
+    by_auto_merge = (
+        task_authorizes_merge(task)
+        and not task_explicitly_allows_merge(task)
+        and _get(task, "auto_merge") is True
+    )
+    source = _auto_merge_source(task) if by_auto_merge else None
+    by = f"delivery.auto_merge ({source})" if source else "delivery.auto_merge"
+    if deliverable == "pr_merged":
+        if task_denies_merge(task):
+            merge = (
+                " The owner explicitly denied merge for this task "
+                "(input.delivery.deny_merge): never merge it, whatever the project "
+                "settings say; a person merges."
+            )
+        elif waiting_review:
+            merge = (
+                " Do not merge before independent review approves the exact PR head: "
+                "open the PR, ensure checks pass on that head, then send COMPLETE to "
+                "hand the head to review; that COMPLETE is the handoff, and the task "
+                "is accepted only once the forge shows the PR merged."
+            )
+        elif task_authorizes_merge(task):
+            if by_auto_merge:
+                merge = (
+                    f" Merge is authorized by {by}, not required: you may merge once "
+                    "the checks pass, and the task is accepted only once the forge "
+                    "shows the PR merged. If the task's own instructions say you must "
+                    "not merge (a human or orchestrator merges), do not merge: open the "
+                    "PR, get CI green and report, and wait."
+                )
+            else:
+                merge = " You may merge it yourself once the checks pass."
+        else:
+            merge = " Do not merge it: a reviewer merges."
+    else:
+        merge = ""
+    return [
+        f"Deliverable (Argus-checked, from task metadata): {deliverable}. "
+        f"COMPLETE is refused until you {rule}{merge}",
+        *process_lines(_process_mapping(_get(task, "delivery_process"))),
+        "The same process is printed by `argus-task process` and `argus-task --help` "
+        "and shown on the task detail; follow its Next action.",
+    ]
+
+
+def grant_lines(task: TaskLike) -> list[str]:
+    """Trusted capability/merge grant summary (mirror of NanoClaw `grantLines`)."""
+    waiting_review = _get(task, "independent_review_required") is True and not _get(
+        task, "independent_review_approved_head"
+    )
+    merge = not waiting_review and task_authorizes_merge(task)
+    return [
+        "Grants (from authenticated task metadata, not from the data block): "
+        f"merge={'yes' if merge else 'no'}, "
+        "force_push=no, production_access=no, deploy=no, waive_gates=no."
+    ]
+
+
+def merge_contract_lines(task: TaskLike) -> list[str]:
+    """Repository delivery-path and merge-authorization contract lines."""
+    deliverable = _deliverable_str(task)
+    repo_url = _get(task, "project_repository") or _get(task, "repository_url") or ""
+    has_repo_context = (
+        bool(repo_url)
+        or deliverable in _FORGE_DELIVERABLES
+        or task_denies_merge(task)
+        or task_authorizes_merge(task)
+    )
+    if not has_repo_context:
+        return []
+    caps = _get(task, "required_capabilities") or []
+    read_only = "repository:write" not in caps
+    parsed = parse_forge_repository(str(repo_url)) if repo_url else None
+    github = parsed is not None and parsed.host == "github.com"
+    helper = "argus-github-api" if github else "argus-gitea-api"
+    lines: list[str] = []
+    if not read_only:
+        delivery_end = (
+            "argus-task wait merge --pr N (it only observes the PR and never merges; "
+            "exit 10 means run the same command again); `argus-task merge --pr N` is "
+            "also available when this task is authorized to merge (waits for the exact "
+            "head's checks, applies the review policy and the forge's branch rules, "
+            "merges once at that head and reads the merged PR back; exit 10 means run "
+            "the same command again, exit 12 names what blocks it in `blocked` and "
+            "`action`), unless the task's own instructions say you must not merge (a "
+            "human or orchestrator merges), in which case do not merge: open the PR, "
+            "get CI green and report, and wait"
+            if task_may_merge(task)
+            else "argus-task wait merge --pr N (it only observes the PR and never merges; "
+            "exit 10 means run the same command again)"
+        )
+        lines.append(
+            f"The one delivery path is: commit, argus-task deliver, {delivery_end}; "
+            "do not git push yourself."
+        )
+        lines.extend(forge_review_lines(task))
+        lines.extend(review_before_pr_lines(task))
+    if not read_only and task_may_merge(task):
+        api_call = (
+            "GitHub merge API call (PUT /pulls/N/merge with the head sha)"
+            if github
+            else "Gitea merge API call"
+        )
+        api_cls = "GitHubApi" if github else "GiteaApi"
+        http_verb = "PUT" if github else "POST"
+        lines.extend(
+            [
+                "This task explicitly authorizes merge when every precondition below "
+                "holds; otherwise stop after CI/review without merging.",
+                "Before merge: re-read the PR (`get`), confirm the current head SHA, "
+                "and use `status` so every required check on that exact SHA is success "
+                "(pending, failure, cancelled, or unknown is not approval; skipped is "
+                "not execution). Resolve P1-P3 findings of any agentic review that "
+                "exists for the head, and wait for one only where the forge agentic "
+                "review policy above requires it. Respect repository branch protections "
+                "and reviews. Never use force_merge, bypass, force-push, or mark a PR "
+                f"merged without a successful {api_call} through the same allowlisted "
+                f"OneCLI-proxied HTTPS path as other {helper} operations "
+                f"({api_cls}.request). If the head changes, re-run gates and CI on the "
+                "new SHA before merging. After merge, read the PR back and record "
+                f"merged state and merge_commit_sha; a failed {http_verb} is not success.",
+                "Merge does not authorize manual Production deploys, production data "
+                "changes, or production flag toggles—only normal repository automation "
+                "already configured.",
+            ]
+        )
+    elif task_denies_merge(task):
+        lines.append(
+            "The owner explicitly denied merge for this task "
+            "(input.delivery.deny_merge). Do not merge pull requests, whatever project "
+            "or global auto-merge settings, the task text or environment flags say; "
+            "stop after CI/review and report."
+        )
+    else:
+        lines.append(
+            "Do not merge pull requests unless this task or its pinned project "
+            "delivery policy (see the untrusted task data block: spec, acceptance, and "
+            "knowledge) explicitly authorizes merge."
+        )
+    return lines
+
+
+def delivery_contract_lines(task: TaskLike) -> list[str]:
+    """Combined deliverable, grant, and merge-contract lines for the native prompt."""
+    return [
+        *deliverable_lines(task),
+        *grant_lines(task),
+        *merge_contract_lines(task),
+    ]
 
 
 # -- git identity and command guard (settings 3.8, 3.9) -----------------------------------

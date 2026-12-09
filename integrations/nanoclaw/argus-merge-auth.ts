@@ -19,17 +19,22 @@ export function taskDeniesMerge(task: ArgusTask): boolean {
   return (delivery as Record<string, unknown>).deny_merge === true;
 }
 
+/** True only when an owner/orchestrator task input explicitly sets `allow_merge: true`
+ *  and does not deny merge; worker-authored input is never authority. */
+export function taskExplicitlyAllowsMerge(task: ArgusTask): boolean {
+  if (taskDeniesMerge(task) || task.prompt_trust === "worker") return false;
+  const delivery = task.input?.delivery;
+  if (!delivery || typeof delivery !== "object" || Array.isArray(delivery)) return false;
+  return (delivery as Record<string, unknown>).allow_merge === true;
+}
+
 /** True only when the operator's setting or an orchestrator-origin input grants the merge;
  *  an explicit owner denial vetoes both. */
 export function taskAuthorizesMerge(task: ArgusTask): boolean {
   if (taskDeniesMerge(task)) return false;
   // The operator's setting, delivered with the claim, is authenticated metadata.
   if (task.auto_merge === true && task.deliverable === "pr_merged") return true;
-  // `input` of a worker-created task is worker-authored: it can never grant authority.
-  if (task.prompt_trust === "worker") return false;
-  const delivery = task.input?.delivery;
-  if (!delivery || typeof delivery !== "object" || Array.isArray(delivery)) return false;
-  return (delivery as Record<string, unknown>).allow_merge === true;
+  return taskExplicitlyAllowsMerge(task);
 }
 
 /** Extract a bare PR number from a PR URL or `#N`/`N` string, else `""`. */

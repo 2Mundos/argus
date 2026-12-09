@@ -170,6 +170,7 @@ import {
   scopeMergeAuthorization,
   taskAuthorizesMerge,
   taskDeniesMerge,
+  taskExplicitlyAllowsMerge,
   taskMayMerge,
 } from "./argus-merge-auth.js";
 import { createMilestoneRelay, MILESTONE_RELAY_FILE } from "./argus-milestone-relay.js";
@@ -864,7 +865,7 @@ function repositoryTaskLines(
   // Only a task the channel issued a merge authorization for (see argus-merge-auth.ts) is told
   // about `merge`; any other task gets the observation, which never merges.
   const deliveryEnd = taskMayMerge(task)
-    ? "argus-task merge --pr N (waits for the exact head's checks, applies the review policy and the forge's branch rules, merges once at that head and reads the merged PR back; exit 10 means run the same command again, exit 12 names what blocks it in `blocked` and `action`). `argus-task wait merge` only observes and never merges"
+    ? "argus-task wait merge --pr N (it only observes the PR and never merges; exit 10 means run the same command again); `argus-task merge --pr N` is also available when this task is authorized to merge (waits for the exact head's checks, applies the review policy and the forge's branch rules, merges once at that head and reads the merged PR back; exit 10 means run the same command again, exit 12 names what blocks it in `blocked` and `action`), unless the task's own instructions say you must not merge (a human or orchestrator merges), in which case do not merge: open the PR, get CI green and report, and wait"
     : "argus-task wait merge --pr N (it only observes the PR and never merges; exit 10 means run the same command again)";
   const lines = [
     `Repository (allowlisted): ${task.repository_url}`,
@@ -1490,11 +1491,24 @@ const DELIVERABLE_RULES: Record<string, string> = {
     "open a pull request and report it (progress kind `pr_opened`). The task is accepted only once the forge shows it merged.",
 };
 
+function autoMergeSource(task: ArgusTask): "project" | "global" | "default" | null {
+  const policy = (
+    task.delivery_process as { policy?: { auto_merge?: { source?: unknown } } } | null | undefined
+  )?.policy;
+  const source = policy?.auto_merge?.source;
+  if (source === "project" || source === "global" || source === "default") return source;
+  return null;
+}
+
 export function deliverableLines(task: ArgusTask): string[] {
   const rule = DELIVERABLE_RULES[task.deliverable ?? "response"];
   if (!rule) return [];
   const waitingReview =
     task.independent_review_required === true && !task.independent_review_approved_head;
+  const byAutoMerge =
+    taskAuthorizesMerge(task) && !taskExplicitlyAllowsMerge(task) && task.auto_merge === true;
+  const source = byAutoMerge ? autoMergeSource(task) : null;
+  const by = source ? `delivery.auto_merge (${source})` : "delivery.auto_merge";
   const merge =
     task.deliverable === "pr_merged"
       ? taskDeniesMerge(task)
@@ -1502,8 +1516,8 @@ export function deliverableLines(task: ArgusTask): string[] {
         : waitingReview
           ? " Do not merge before independent review approves the exact PR head: open the PR, ensure checks pass on that head, then send COMPLETE to hand the head to review; that COMPLETE is the handoff, and the task is accepted only once the forge shows the PR merged."
           : taskAuthorizesMerge(task)
-            ? task.auto_merge === true
-              ? " You must merge it yourself once the checks pass: COMPLETE is accepted only after the forge shows it merged."
+            ? byAutoMerge
+              ? ` Merge is authorized by ${by}, not required: you may merge once the checks pass, and the task is accepted only once the forge shows the PR merged. If the task's own instructions say you must not merge (a human or orchestrator merges), do not merge: open the PR, get CI green and report, and wait.`
               : " You may merge it yourself once the checks pass."
             : " Do not merge it: a reviewer merges."
       : "";
