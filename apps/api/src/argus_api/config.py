@@ -115,6 +115,10 @@ class Settings:
     # `stalled` and retried. 0 disables (stall-visibility 3.6).
     stall_fail_s: int = 3600
     # Workspace cleanup (workspace-cleanup.spec.md 3.1): off, and dry-run when on.
+    # Credential proxy (credential-proxy.spec.md 3.4): unset means disabled and no
+    # socket or key file is ever created. `host:port`, never a wildcard address.
+    credential_proxy_bind: str | None = None
+    credential_proxy_ca_dir: Path | None = None  # default: <data_dir>/proxy-ca
     onecli_cleanup_url: str | None = None
     onecli_cleanup_api_key: str | None = None
     onecli_cleanup_dry_run: bool = True
@@ -157,6 +161,10 @@ class Settings:
     @property
     def engines_ledger_path(self) -> Path:
         return self.engines_ledger or self.data_dir / "engines-ledger.json"
+
+    @property
+    def credential_proxy_ca_path(self) -> Path:
+        return self.credential_proxy_ca_dir or self.data_dir / "proxy-ca"
 
     @property
     def artifacts_dir(self) -> Path:
@@ -288,6 +296,10 @@ class Settings:
             ),
             quiet_claim_s=int(os.environ.get("ARGUS_QUIET_CLAIM_S", 1200)),
             stall_fail_s=int(os.environ.get("ARGUS_STALL_FAIL_S", 3600)),
+            credential_proxy_bind=_proxy_bind("ARGUS_CREDENTIAL_PROXY_BIND"),
+            credential_proxy_ca_dir=Path(ca_dir)
+            if (ca_dir := os.environ.get("ARGUS_CREDENTIAL_PROXY_CA_DIR"))
+            else None,
             onecli_cleanup_url=os.environ.get("ARGUS_ONECLI_CLEANUP_URL") or None,
             onecli_cleanup_api_key=os.environ.get("ARGUS_ONECLI_CLEANUP_API_KEY")
             or None,
@@ -481,6 +493,37 @@ def _route_bind(name: str) -> str | None:
         return route_bind(raw)
     except ValueError as exc:
         raise ValueError(f"{name}: {exc}") from None
+
+
+def parse_proxy_bind(value: str) -> tuple[str, int]:
+    """`host:port` (or `[v6]:port`) of the credential proxy listener. An empty host
+    and the wildcard addresses (`0.0.0.0`, `::`) are refused: the proxy binds to
+    the Docker bridge or loopback, never to every interface."""
+    host, sep, port_text = value.strip().rpartition(":")
+    host = host.removeprefix("[").removesuffix("]")
+    if not sep or not host or not port_text.isascii() or not port_text.isdigit():
+        raise ValueError(f"{value!r} is not host:port")
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise ValueError(f"port {port} is out of range")
+    try:
+        wildcard = ipaddress.ip_address(host).is_unspecified
+    except ValueError:
+        wildcard = False
+    if wildcard:
+        raise ValueError(f"{host!r} is a wildcard address; bind a specific interface")
+    return host, port
+
+
+def _proxy_bind(name: str) -> str | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        host, port = parse_proxy_bind(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name}: {exc}") from None
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
 def _csv(name: str) -> tuple[str, ...]:

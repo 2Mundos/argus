@@ -1,0 +1,215 @@
+"""The optional credential proxy listener (credential-proxy spec 3.4, 5).
+
+An in-process asyncio server, off unless `ARGUS_CREDENTIAL_PROXY_BIND` is set. It
+parses one HTTP/1.1 request head and hands the connection to a registered handler:
+`CONNECT` to the connect handler (Mode B), everything else to the reverse handler
+(Mode A). Both answer `501 not_implemented` until their module registers itself;
+the handler owns the connection from the request head on, so it streams the body
+and decides about keep-alive.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from collections import Counter
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+
+from argus_api.ops import LoopStats
+
+log = logging.getLogger(__name__)
+
+MAX_HEAD_BYTES = 64 * 1024
+HEAD_TIMEOUT_S = 15.0
+
+Mode = str  # "reverse" | "connect"
+
+
+@dataclass(frozen=True)
+class Request:
+    """A parsed request head. `headers` keeps wire order; values may be secrets."""
+
+    method: str
+    target: str
+    version: str
+    headers: tuple[tuple[str, str], ...] = field(repr=False)
+
+    def header(self, name: str) -> str | None:
+        lowered = name.lower()
+        return next((v for k, v in self.headers if k.lower() == lowered), None)
+
+
+@dataclass(frozen=True)
+class Observation:
+    """The only facts the proxy logs or counts about a request: never headers,
+    query strings or bodies."""
+
+    lease_id: str
+    provider: str
+    mode: str
+    upstream_host: str
+    status_code: int
+    latency_ms: int
+
+
+Handler = Callable[
+    [Request, asyncio.StreamReader, asyncio.StreamWriter], Awaitable[Observation | None]
+]
+
+
+class ProxyStats:
+    """Counters for the readiness and metrics surface, keyed like the log record."""
+
+    def __init__(self) -> None:
+        self.requests: Counter[tuple[str, str, int]] = Counter()
+        self.upstream_rejections: Counter[tuple[str, int]] = Counter()
+
+    def observe(self, obs: Observation) -> None:
+        self.requests[(obs.provider, obs.mode, obs.status_code)] += 1
+        if obs.status_code in (401, 403, 429):
+            self.upstream_rejections[(obs.lease_id, obs.status_code)] += 1
+        log.info(
+            "credential proxy lease=%s provider=%s mode=%s upstream=%s status=%d"
+            " latency_ms=%d",
+            obs.lease_id,
+            obs.provider,
+            obs.mode,
+            obs.upstream_host,
+            obs.status_code,
+            obs.latency_ms,
+        )
+
+
+async def respond(
+    writer: asyncio.StreamWriter, status: int, reason: str, code: str
+) -> None:
+    """A small JSON error that closes the connection."""
+    body = f'{{"error":"{code}"}}'.encode()
+    writer.write(
+        f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+        + body
+    )
+    with contextlib.suppress(ConnectionError):
+        await writer.drain()
+
+
+async def not_implemented(
+    request: Request, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+) -> Observation | None:
+    started = time.monotonic()
+    await respond(writer, 501, "Not Implemented", "not_implemented")
+    mode = "connect" if request.method == "CONNECT" else "reverse"
+    return Observation(
+        "-", "-", mode, "-", 501, int((time.monotonic() - started) * 1000)
+    )
+
+
+class MalformedRequest(ValueError):
+    pass
+
+
+async def read_request(reader: asyncio.StreamReader) -> Request:
+    """One request head. Raises `MalformedRequest` (and nothing else for bad input)."""
+    try:
+        raw = await reader.readuntil(b"\r\n\r\n")
+    except (asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
+        raise MalformedRequest("incomplete or oversized request head") from exc
+    if len(raw) > MAX_HEAD_BYTES:
+        raise MalformedRequest("request head too large")
+    try:
+        lines = raw[:-4].decode("latin-1").split("\r\n")
+        method, target, version = lines[0].split(" ")
+    except ValueError:
+        raise MalformedRequest("bad request line") from None
+    if version != "HTTP/1.1" or not method.isalpha() or not method.isupper():
+        raise MalformedRequest("unsupported request line")
+    headers = []
+    for line in lines[1:]:
+        name, sep, value = line.partition(":")
+        if not sep or not name or name != name.strip():
+            raise MalformedRequest("bad header line")
+        headers.append((name, value.strip()))
+    return Request(method, target, version, tuple(headers))
+
+
+class ProxyServer:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        reverse: Handler = not_implemented,
+        connect: Handler = not_implemented,
+        stats: ProxyStats | None = None,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.reverse = reverse
+        self.connect = connect
+        self.stats = stats or ProxyStats()
+        self.bound_port: int | None = None
+        self.started = asyncio.Event()
+        self._server: asyncio.Server | None = None
+        self._connections: set[asyncio.Task[None]] = set()
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(
+            self._on_connect, self.host, self.port, limit=MAX_HEAD_BYTES
+        )
+        self.bound_port = self._server.sockets[0].getsockname()[1]
+        self.started.set()
+        log.info("credential proxy listening on %s:%d", self.host, self.bound_port)
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        for task in list(self._connections):
+            task.cancel()
+        for task in list(self._connections):
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def serve(self, stats: LoopStats) -> None:
+        """The supervised task: open the socket, then idle until cancelled."""
+        try:
+            await self.start()
+            stats.record(0.0)
+            await asyncio.Event().wait()
+        finally:
+            await self.stop()
+
+    async def _on_connect(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        self._connections.add(task)
+        try:
+            await self._handle(reader, writer)
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        except Exception:
+            log.exception("credential proxy connection failed")
+        finally:
+            self._connections.discard(task)
+            with contextlib.suppress(Exception):
+                writer.close()
+
+    async def _handle(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            request = await asyncio.wait_for(read_request(reader), HEAD_TIMEOUT_S)
+        except (MalformedRequest, TimeoutError):
+            await respond(writer, 400, "Bad Request", "bad_request")
+            return
+        handler = self.connect if request.method == "CONNECT" else self.reverse
+        observation = await handler(request, reader, writer)
+        if observation is not None:
+            self.stats.observe(observation)
