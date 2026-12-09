@@ -30,6 +30,7 @@ const mock = vi.hoisted(() => ({
   catalog: undefined as unknown as TemplateCatalog,
   reads: [] as string[],
   refresh: [] as (() => Promise<unknown>)[],
+  statusGate: undefined as Promise<void> | undefined,
   posts: [] as Record<string, unknown>[],
   put: vi.fn(async () => ({ key: "onboarding.dismissed", value: true, source: "global" })),
 }));
@@ -47,7 +48,10 @@ vi.mock("../api", () => ({
     }
     mock.reads.push(path);
     if (path === "/api/engines") return { engines: [], local: null };
-    if (path === "/api/onboarding") return { ...mock.status };
+    if (path === "/api/onboarding") {
+      await mock.statusGate;
+      return { ...mock.status };
+    }
     if (path === "/api/settings/{key}") return mock.put();
     if (path === "/api/fleet/templates") {
       return mock.catalog;
@@ -103,6 +107,7 @@ afterEach(() => {
   mock.put.mockClear();
   mock.posts = [];
   mock.refresh = [];
+  mock.statusGate = undefined;
 });
 
 beforeEach(() => {
@@ -275,6 +280,32 @@ describe("OnboardingWizard", () => {
     expect(mock.reads.length).toBeGreaterThan(reads);
     expect(screen.getByRole("button", { name: "Add local model" })).toBeTruthy();
     expect(screen.queryByText("no docker socket")).toBeNull();
+  });
+
+  it("keeps a step picked before the first onboarding status arrives", async () => {
+    mock.status = {
+      account: false,
+      worker: false,
+      orchestrator: false,
+      dismissed: false,
+      orchestrator_runtime: null,
+    };
+    mock.catalog = orchestratorCatalog(false, [["no docker socket"]]);
+    let release = () => {};
+    mock.statusGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    render(<OnboardingWizard open initialStep={3} onClose={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: /Add an account/ }));
+    await screen.findByRole("button", { name: "Add local model" });
+    await act(async () => {
+      release();
+      await Promise.all(mock.refresh.map((reload) => reload()));
+    });
+    expect(screen.getByRole("button", { name: "Add local model" })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /Add an account/ }).getAttribute("aria-current"),
+    ).toBe("step");
   });
 
   it("offers Copilot as executor-only: it imports as a subscription and never completes step 1", async () => {
