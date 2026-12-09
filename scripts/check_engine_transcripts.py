@@ -27,7 +27,7 @@ PINS: dict[str, tuple[str, str]] = {
         "apps/api/src/argus_api/accounts/clients.py",
         r"claude-code-releases/(\d[^/\s\"']*)/",
     ),
-    "codex": (f"{ENGINE_DIR}/install-engines.sh", r'^CODEX_VERSION="([^"]+)"'),
+    "codex": (f"{ENGINE_DIR}/engine-pins.sh", r'^CODEX_VERSION="([^"]+)"'),
     "copilot": (
         f"{ENGINE_DIR}/install-copilot-cli.sh",
         r'^VERSION="\$\{COPILOT_CLI_VERSION:-([^}]+)\}"',
