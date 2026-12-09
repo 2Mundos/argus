@@ -21,8 +21,10 @@ import { OUTBOUND_SCHEMA } from "../mailbox/sqlite/schema.js";
 import type { ChannelSetup } from "./adapter.js";
 import {
   accountsFromEnv,
+  authRejectedReply,
   closeSessionFromEnv,
   createArgusAdapter,
+  executionFailureReason,
   leaseFailureDetail,
   renderTask,
 } from "./argus.js";
@@ -42,13 +44,19 @@ import {
   exchangeCursorApiKey,
   executorFirst,
   executorFor,
+  GOOGLE_REFRESH_MARGIN_MS,
+  GOOGLE_REFRESH_MAX_RETRIES,
+  GoogleCredentialRefresher,
+  googleOauthAccessToken,
   googleProblem,
   jwtExpiryMs,
   OneCliClient,
   preferredExecutorForLease,
   providerForExecutor,
+  refreshGoogleSecrets,
   releaseRepositoryLease,
   runtimeProviders,
+  STRUCTURED_AGY_AUTH_REASON,
   sanitizeNotice,
   verifyRepositoryAssignment,
 } from "./argus-accounts.js";
@@ -1763,6 +1771,264 @@ describe("google credential documents", () => {
       googleOauthLease({ role: "engine" }),
     ]);
     expect(oauthOut.engine).toBe("agy");
+  });
+});
+
+// -- mid-lease credential refresh (docs/specs/google-accounts.spec.md) ------------------
+
+const FRESH_ACCESS = "ya29.FAKE_REFRESHED_ACCESS_NOT_REAL";
+const FRESH_REFRESH_TOKEN = "1//FAKE_REFRESH_TOKEN_NOT_REAL";
+
+/** A Google OAuth lease whose token stops working at `expiryMs`. */
+const googleLeaseExpiring = (expiryMs: number, access = GOOGLE_OAUTH_ACCESS) =>
+  googleOauthLease({
+    role: "engine",
+    credential: {
+      token: {
+        access_token: access,
+        refresh_token: FRESH_REFRESH_TOKEN,
+        token_type: "Bearer",
+        expiry: new Date(expiryMs).toISOString(),
+      },
+    },
+  });
+
+/** Manual timers on a fake clock: `advance` runs what falls due, awaiting async callbacks. */
+function fakeClock(start = 1_000_000_000_000) {
+  let nowMs = start;
+  let seq = 0;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  return {
+    now: () => nowMs,
+    setTimer: (fn: () => void, ms: number) => {
+      const id = ++seq;
+      timers.set(id, { at: nowMs + ms, fn });
+      return () => timers.delete(id);
+    },
+    pending: () => timers.size,
+    async advance(ms: number) {
+      const target = nowMs + ms;
+      for (;;) {
+        const due = [...timers.entries()]
+          .filter(([, t]) => t.at <= target)
+          .sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        nowMs = Math.max(nowMs, due[1].at);
+        due[1].fn();
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+      }
+      nowMs = target;
+    },
+  };
+}
+
+function refresherHarness(
+  start: AccountLease,
+  refresh: (body: { force: boolean; role: string }) => Promise<AccountLease>,
+) {
+  const clock = fakeClock();
+  const logs: string[] = [];
+  const applied: AccountLease[] = [];
+  const rejected: string[] = [];
+  const refreshes: Array<{ at: number; force: boolean; role: string }> = [];
+  const refresher = new GoogleCredentialRefresher({
+    now: clock.now,
+    setTimer: clock.setTimer,
+    refresh: async (_lease, body) => {
+      refreshes.push({ at: clock.now(), force: body.force, role: body.role });
+      return refresh(body);
+    },
+    apply: async (l) => {
+      applied.push(l);
+      return null;
+    },
+    onRejected: (role) => {
+      rejected.push(role);
+    },
+    log: (level, message, fields) => logs.push(`${level} ${message} ${JSON.stringify(fields)}`),
+  });
+  return { clock, logs, applied, rejected, refreshes, refresher, start };
+}
+
+describe("GoogleCredentialRefresher", () => {
+  const T0 = 1_000_000_000_000;
+  const task = { id: "t1", attempt: 1 };
+  const err = (status: number, code: string) => Object.assign(new Error(code), { status, code });
+
+  it("re-applies the refreshed token before the old expiry, once per cycle, and stops on release", async () => {
+    const first = googleLeaseExpiring(T0 + 60 * 60_000);
+    const h = refresherHarness(first, async () =>
+      googleLeaseExpiring(h.clock.now() + 60 * 60_000, FRESH_ACCESS),
+    );
+    h.refresher.start("engine", first, task);
+    await h.clock.advance(60 * 60_000 - GOOGLE_REFRESH_MARGIN_MS - 1);
+    expect(h.refreshes).toEqual([]);
+    await h.clock.advance(1);
+    expect(h.refreshes).toEqual([
+      { at: T0 + 60 * 60_000 - GOOGLE_REFRESH_MARGIN_MS, force: false, role: "engine" },
+    ]);
+    expect(h.refreshes[0]!.at).toBeLessThan(T0 + 60 * 60_000);
+    expect(h.applied.map((l) => googleOauthAccessToken(l.credential))).toEqual([FRESH_ACCESS]);
+    // The next cycle follows the new expiry, not the old one.
+    await h.clock.advance(60 * 60_000 - GOOGLE_REFRESH_MARGIN_MS);
+    expect(h.refreshes).toHaveLength(2);
+    h.refresher.stop("engine");
+    expect(h.clock.pending()).toBe(0);
+    await h.clock.advance(10 * 60 * 60_000);
+    expect(h.refreshes).toHaveLength(2);
+  });
+
+  it("drops a refresh that finishes after the lease was released", async () => {
+    const first = googleLeaseExpiring(T0 + 20 * 60_000);
+    let release!: () => void;
+    const h = refresherHarness(first, () => {
+      return new Promise<AccountLease>((resolve) => {
+        release = () => resolve(googleLeaseExpiring(T0 + 90 * 60_000, FRESH_ACCESS));
+      });
+    });
+    h.refresher.start("engine", first, task);
+    await h.clock.advance(20 * 60_000);
+    h.refresher.stopAll();
+    release();
+    await h.clock.advance(1);
+    expect(h.applied).toEqual([]);
+    expect(h.clock.pending()).toBe(0);
+  });
+
+  it("stops without retrying on not_leased", async () => {
+    const first = googleLeaseExpiring(T0 + 20 * 60_000);
+    const h = refresherHarness(first, async () => {
+      throw err(409, "not_leased");
+    });
+    h.refresher.start("engine", first, task);
+    await h.clock.advance(20 * 60_000);
+    expect(h.refreshes).toHaveLength(1);
+    expect(h.refresher.has("engine")).toBe(false);
+    expect(h.clock.pending()).toBe(0);
+    expect(h.rejected).toEqual([]);
+  });
+
+  it("hands a permanent credential_refresh_rejected to onRejected without a retry", async () => {
+    const first = googleLeaseExpiring(T0 + 20 * 60_000);
+    const h = refresherHarness(first, async () => {
+      throw err(409, "credential_refresh_rejected");
+    });
+    h.refresher.start("engine", first, task);
+    await h.clock.advance(20 * 60_000);
+    await h.clock.advance(60 * 60_000);
+    expect(h.refreshes).toHaveLength(1);
+    expect(h.rejected).toEqual(["engine"]);
+    expect(h.applied).toEqual([]);
+    expect(h.refresher.has("engine")).toBe(false);
+  });
+
+  it("retries a 503 on a bound and gives up before the expiry", async () => {
+    const first = googleLeaseExpiring(T0 + 20 * 60_000);
+    const h = refresherHarness(first, async () => {
+      throw err(503, "credential_refresh_unavailable");
+    });
+    h.refresher.start("engine", first, task);
+    await h.clock.advance(12 * 60_000);
+    // The first try is at expiry - margin; the retries follow 65 s apart and stop before expiry.
+    await h.clock.advance(60 * 60_000);
+    expect(h.refreshes.length).toBeGreaterThan(1);
+    expect(h.refreshes.length).toBeLessThanOrEqual(GOOGLE_REFRESH_MAX_RETRIES + 1);
+    expect(h.refreshes.every((r) => r.at < T0 + 20 * 60_000)).toBe(true);
+    expect(h.refresher.has("engine")).toBe(false);
+    expect(h.rejected).toEqual([]);
+  });
+
+  it("recovers on demand with force, re-applies and keeps the schedule", async () => {
+    const first = googleLeaseExpiring(T0 + 60 * 60_000);
+    const h = refresherHarness(first, async () =>
+      googleLeaseExpiring(h.clock.now() + 60 * 60_000, FRESH_ACCESS),
+    );
+    h.refresher.start("engine", first, task);
+    expect(await h.refresher.recover("engine")).toBe("refreshed");
+    expect(h.refreshes).toEqual([{ at: T0, force: true, role: "engine" }]);
+    expect(h.applied).toHaveLength(1);
+    expect(h.clock.pending()).toBe(1);
+    expect(await h.refresher.recover("executor")).toBe("gone");
+  });
+
+  it("recover reports a refused refresh token without calling onRejected", async () => {
+    const first = googleLeaseExpiring(T0 + 60 * 60_000);
+    const h = refresherHarness(first, async () => {
+      throw err(409, "credential_refresh_rejected");
+    });
+    h.refresher.start("engine", first, task);
+    expect(await h.refresher.recover("engine")).toBe("rejected");
+    expect(h.rejected).toEqual([]);
+  });
+
+  it("never logs a token, a refresh token or an authorization value", async () => {
+    const first = googleLeaseExpiring(T0 + 20 * 60_000);
+    let n = 0;
+    const h = refresherHarness(first, async () => {
+      n += 1;
+      if (n === 1) throw Object.assign(new Error(`Bearer ${FRESH_ACCESS}`), { status: 503 });
+      return googleLeaseExpiring(h.clock.now() + 60 * 60_000, FRESH_ACCESS);
+    });
+    h.refresher.start("engine", first, task);
+    await h.clock.advance(20 * 60_000);
+    await h.clock.advance(5 * 60_000);
+    await h.refresher.recover("engine");
+    expect(h.logs.length).toBeGreaterThan(0);
+    const all = h.logs.join("\n");
+    for (const secret of [FRESH_ACCESS, FRESH_REFRESH_TOKEN, GOOGLE_OAUTH_ACCESS, "Bearer "]) {
+      expect(all).not.toContain(secret);
+    }
+  });
+});
+
+describe("refreshGoogleSecrets", () => {
+  const target = { identifier: "g", name: "G" };
+
+  it("patches the three secrets in place with the refreshed token", async () => {
+    const w = world({ leases: [] });
+    const onecli = new OneCliClient("http://127.0.0.1:10254", w.fetchImpl);
+    await applyLeases(onecli, target, [codexLease(), googleOauthLease({ role: "engine" })]);
+    const expiry = Date.parse("2099-06-01T00:00:00Z");
+    const fresh = googleOauthLease({
+      role: "engine",
+      credential: {
+        token: { access_token: FRESH_ACCESS, token_type: "Bearer", expiry: "2099-06-01T00:00:00Z" },
+      },
+    });
+    const before = w.onecli.secrets.length;
+    expect(await refreshGoogleSecrets(onecli, target, fresh, w.fetchImpl)).toBe(expiry);
+    expect(w.onecli.secrets).toHaveLength(before);
+    const google = w.onecli.secrets.filter((s) => String(s.name).startsWith("argus-g-google-"));
+    expect(google).toHaveLength(3);
+    for (const s of google) expect(s.value).toBe(FRESH_ACCESS);
+    const patches = w.calls.filter((c) => c.method === "PATCH" && /^\/secrets\//.test(c.path));
+    expect(patches).toHaveLength(3);
+  });
+
+  it("refuses a lease that is not Google", async () => {
+    const w = world({ leases: [] });
+    const onecli = new OneCliClient("http://127.0.0.1:10254", w.fetchImpl);
+    await expect(refreshGoogleSecrets(onecli, target, codexLease(), w.fetchImpl)).rejects.toThrow(
+      /only a google lease/,
+    );
+  });
+});
+
+describe("classifyProviderFailure for agy", () => {
+  it("is a plain failure with a fixed reason, never auth_rejected or exhausted", () => {
+    const f = classifyProviderFailure({ provider: "agy", kind: "auth_expired" }, "google");
+    expect(f).toEqual({ kind: "failed", reason: STRUCTURED_AGY_AUTH_REASON });
+    expect(classifyProviderFailure({ provider: "agy", kind: "auth_expired" }, "anthropic")).toBe(
+      null,
+    );
+  });
+
+  it("advances an execution route without blocking the account for everyone", () => {
+    expect(executionFailureReason({ provider: "agy", kind: "auth_expired" }, "google")).toBe(
+      "provider_protocol",
+    );
+    expect(executionFailureReason({ provider: "agy", kind: "auth_expired" }, "openai")).toBeNull();
   });
 });
 
@@ -5868,5 +6134,116 @@ describe("leaseFailureDetail", () => {
     expect(detail).toContain("OneCLI GET /agents failed: 401");
     expect(detail).not.toMatch(/abcdefgh12345678|SECRETVALUE1234|FAKE_ACCESS_TOKEN|hunter2/);
     expect(detail.length).toBeLessThanOrEqual(300);
+  });
+});
+
+describe("agy 401 recovery and the Google refresh timer in the channel", () => {
+  const AGY_401 = {
+    kind: "chat",
+    content: {
+      text: "The agent run failed.",
+      failureNotice: true,
+      providerFailure: { provider: "agy", kind: "auth_expired" },
+    },
+  };
+  const FIXED_NOW = Date.parse("2030-01-01T00:00:00Z");
+  const googleEngine = () => googleLeaseExpiring(FIXED_NOW + 60 * 60_000);
+  const refreshed = () => googleLeaseExpiring(FIXED_NOW + 120 * 60_000, FRESH_ACCESS);
+  const refreshPath = "/accounts/a-google-2/credential/refresh";
+  const failCall = (w: ReturnType<typeof world>) =>
+    w.calls.find((c) => c.path === "/tasks/t1/fail");
+  const start = async (respond: (path: string, body: any) => Response | undefined) => {
+    const w = world({ leases: [googleEngine(), "no_account"], tasks: [task()], respond });
+    const h = harness(w, true, {}, { now: () => FIXED_NOW });
+    live.push(h.adapter);
+    await h.adapter.setup(h.setup);
+    await until(() => h.inbound.length > 0);
+    return { w, h };
+  };
+  const secretValues = (w: ReturnType<typeof world>) =>
+    w.onecli.secrets.filter((s) => /-google-/.test(String(s.name))).map((s) => s.value);
+  const noSecrets = (w: ReturnType<typeof world>, h: ReturnType<typeof harness>) => {
+    const seen = JSON.stringify([w.calls.filter((c) => c.who === "argus"), h.inbound]);
+    for (const secret of [FRESH_ACCESS, FRESH_REFRESH_TOKEN, GOOGLE_OAUTH_ACCESS]) {
+      expect(seen).not.toContain(secret);
+    }
+  };
+
+  it("arms one refresh before the token expiry when the Google lease is applied", async () => {
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    try {
+      await start(() => undefined);
+      const wait = 60 * 60_000 - GOOGLE_REFRESH_MARGIN_MS;
+      expect(timers.mock.calls.filter(([, ms]) => ms === wait)).toHaveLength(1);
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
+  it("a 401 forces a refresh, re-applies and sends the turn once; a second 401 fails the attempt", async () => {
+    const { w, h } = await start((path) =>
+      path === refreshPath ? new Response(JSON.stringify(refreshed()), { status: 200 }) : undefined,
+    );
+    expect(secretValues(w)).toEqual(Array(3).fill(GOOGLE_OAUTH_ACCESS));
+    await h.adapter.deliver("local", h.thread(), AGY_401 as any);
+    await until(() => h.inbound.length === 2);
+    const refreshCalls = w.calls.filter((c) => c.path === refreshPath);
+    expect(refreshCalls.map((c) => c.body)).toEqual([
+      { task_id: "t1", attempt: 1, role: "engine", force: true },
+    ]);
+    expect(secretValues(w)).toEqual(Array(3).fill(FRESH_ACCESS));
+    expect(failCall(w)).toBeUndefined();
+    // The retry fails the same way: classified, once, with no account-wide consequence.
+    await h.adapter.deliver("local", h.thread(), AGY_401 as any);
+    await until(() => failCall(w) !== undefined);
+    expect(w.calls.filter((c) => c.path === refreshPath)).toHaveLength(1);
+    expect(failCall(w)!.body).toMatchObject({
+      attempt: 1,
+      reason: "provider_failure",
+      error: STRUCTURED_AGY_AUTH_REASON,
+    });
+    expect(w.calls.filter((c) => /\/auth-rejected$|\/exhausted$/.test(c.path))).toEqual([]);
+    noSecrets(w, h);
+  });
+
+  it("a refused refresh token fails the attempt once through the auth-rejected path, with no retry", async () => {
+    const { w, h } = await start((path) =>
+      path === refreshPath
+        ? new Response(
+            JSON.stringify({ detail: { code: "credential_refresh_rejected", message: "refused" } }),
+            { status: 409 },
+          )
+        : undefined,
+    );
+    await h.adapter.deliver("local", h.thread(), AGY_401 as any);
+    await until(() => failCall(w) !== undefined);
+    expect(h.inbound).toHaveLength(1);
+    expect(w.calls.filter((c) => c.path === "/tasks/t1/fail")).toHaveLength(1);
+    expect(failCall(w)!.body).toMatchObject({ attempt: 1, reason: "provider_failure" });
+    expect(failCall(w)!.body.error).toBe(
+      authRejectedReply({ name: "google-2", provider: "google" }),
+    );
+    // The server recorded the rejection on the 409; the channel does not report it again.
+    expect(w.calls.filter((c) => /\/auth-rejected$|\/exhausted$/.test(c.path))).toEqual([]);
+    expect(secretValues(w)).toEqual(Array(3).fill(GOOGLE_OAUTH_ACCESS));
+    noSecrets(w, h);
+  });
+
+  it("an unavailable refresh (503) fails the attempt with the classified reason", async () => {
+    const { w, h } = await start((path) =>
+      path === refreshPath
+        ? new Response(
+            JSON.stringify({
+              detail: { code: "credential_refresh_unavailable", message: "later" },
+            }),
+            { status: 503 },
+          )
+        : undefined,
+    );
+    await h.adapter.deliver("local", h.thread(), AGY_401 as any);
+    await until(() => failCall(w) !== undefined);
+    expect(failCall(w)!.body.error).toBe(STRUCTURED_AGY_AUTH_REASON);
+    expect(w.calls.filter((c) => /\/auth-rejected$|\/exhausted$/.test(c.path))).toEqual([]);
+    noSecrets(w, h);
   });
 });

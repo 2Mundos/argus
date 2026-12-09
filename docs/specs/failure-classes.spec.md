@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-10-24
-updated: 2026-12-03
+updated: 2026-12-09
 ---
 
 # Failure classes
@@ -115,6 +115,18 @@ reasons and adds `failure_class` to each failure row and a count per class.
   with `failures` and `attempt` unchanged, and the cursor moves to the next
   alternative. With no alternative left the task blocks as
   `execution_chain_exhausted` (not failed) until an account is marked available.
+- **An agy 401 is not an expired login.** NanoClaw's `agy` provider (Google
+  accounts) reports a 401 as `providerFailure {provider: "agy", kind: "auth_expired"}`.
+  The vault copy of the Google token may only be stale, so it is no evidence against
+  the account: the channel forces one credential refresh and sends the turn again
+  ([Google accounts](google-accounts.spec.md), "Mid-lease credential refresh"). When
+  that fails too, the attempt ends with the fixed text "Antigravity (agy) rejected
+  the Google credential and the refreshed one" as `provider_failure` (class `task`,
+  the text matches no pattern above), or on an execution route as an `advance` with
+  reason `provider_protocol`: no `account.auth_rejected`, no `auth_expired` block, no
+  notice. Only `409 credential_refresh_rejected` from the refresh endpoint is
+  the account's permanent failure, and the server records that itself. The native
+  worker never sees this class: its credential proxy resolves the token per request.
 - **Backoff.** A `transient` fail that requeues sets `tasks.retry_at` to
   `tx.now + min(60 · 2^(failures − 1), 900)` s, `failures` counted after this
   fail (60 s, 120 s, 240 s, …, at most 15 min). `claim()` skips a ready task

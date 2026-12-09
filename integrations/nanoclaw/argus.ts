@@ -63,15 +63,19 @@ import {
   executorFirst,
   type FailureKind,
   type ForgeCredential,
+  GoogleCredentialRefresher,
+  type GoogleRefreshRole,
   isGenericFailureNotice,
   LeaseApplyError,
   normalizeRepositoryUrl,
   OneCliClient,
   preferredExecutorForLease,
   providerForExecutor,
+  refreshGoogleSecrets,
   releaseRepositoryLease,
   repositoryLeaseFromForge,
   runtimeProviders,
+  STRUCTURED_AGY_AUTH_REASON,
   verifyRepositoryAssignment,
 } from "./argus-accounts.js";
 import {
@@ -729,6 +733,10 @@ export function executionFailureReason(
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const failure = value as Record<string, unknown>;
   const expected = provider === "openai" ? "codex" : provider === "anthropic" ? "claude" : provider;
+  // An agy 401 that survived the credential refresh: the account is not proven bad (the
+  // vault copy was stale at most), so the route advances without blocking it for everyone.
+  if (provider === "google" && failure.provider === "agy" && failure.kind === "auth_expired")
+    return "provider_protocol";
   if (failure.provider !== expected && failure.provider !== provider) return null;
   const allowed: ExecutionFailureReason[] = [
     "provider_unavailable",
@@ -2318,6 +2326,40 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
   let resends = 0;
   let account: { id: string; name: string; provider: string } | null = null;
   let executor: { id: string; name: string; provider: string } | null = null;
+  /** The attempt's one forced credential refresh after an agy 401 was spent. */
+  let agyAuthRetried = false;
+  /**
+   * Keeps the vault copy of a leased Google token fresh while the lease lives
+   * (docs/specs/google-accounts.spec.md, "Mid-lease credential refresh"). Stopped with
+   * the attempt (`finishTask`) and on every lease release.
+   */
+  const googleRefresher: GoogleCredentialRefresher | null = cfg.accounts
+    ? new GoogleCredentialRefresher({
+        now: () => cfg.now?.() ?? Date.now(),
+        setTimer: (fn, ms) => {
+          const timer = setTimeout(fn, ms);
+          timer.unref?.();
+          return () => clearTimeout(timer);
+        },
+        refresh: async (lease, body) =>
+          (
+            await client.call(
+              "POST",
+              `/accounts/${encodeURIComponent(lease.account_id)}/credential/refresh`,
+              body,
+            )
+          ).data as AccountLease,
+        apply: async (lease) =>
+          refreshGoogleSecrets(
+            cfg.accounts!.onecli,
+            await cfg.accounts!.resolveTarget(),
+            lease,
+            cfg.fetch ?? fetch,
+          ),
+        onRejected: (role, lease) => failRejectedGoogleRefresh(role, lease),
+        log: (level, message, fields) => log[level](message, fields),
+      })
+    : null;
   let leasedAt = 0; // when the engine lease was last confirmed for a claimed task
   let switchFailure: string | null = null; // the runtime did not stop for the last switch
   // Why `ensureAccount` returned false: `quota` when no account is usable, else a
@@ -3208,6 +3250,8 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       });
     }
     runtimeSelection = null;
+    googleRefresher?.stopAll();
+    agyAuthRetried = false;
     usageRelay?.stop();
     usageRelay = null;
     if (usageTimer) clearInterval(usageTimer);
@@ -3598,12 +3642,91 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
     finishTask();
   }
 
+  /**
+   * The server refused the Google refresh token for good (`409 credential_refresh_rejected`)
+   * and has already recorded `account.auth_rejected`: fail the attempt so the account is
+   * replaced, and report nothing more about the account. An executor whose credential is
+   * refused is left to the delegate, which fails on the CLI's own rejection.
+   */
+  async function failRejectedGoogleRefresh(
+    role: GoogleRefreshRole,
+    lease: { name: string; provider: string },
+  ): Promise<void> {
+    const task = currentClaim;
+    if (!task || current?.id !== task.id) return;
+    log.warn("Google credential refresh was refused; failing the attempt", {
+      account: lease.name,
+      role,
+    });
+    if (role !== "engine") return;
+    if (task.execution) {
+      await advanceExecution(task, "auth_expired");
+      return;
+    }
+    // The run is still going: its session stops before the next lease.
+    recycleOnLease = true;
+    await client
+      .call("POST", `/tasks/${task.id}/fail`, {
+        attempt: task.attempt,
+        error: authRejectedReply(lease),
+        reason: "provider_failure",
+      })
+      .catch((err) =>
+        log.warn("Could not fail the attempt after a rejected credential refresh", {
+          err: safeText(err instanceof Error ? err.message : String(err), 200),
+        }),
+      );
+    finishTask();
+  }
+
+  /**
+   * agy saw a 401 although the vault copy was kept fresh: force one refresh, re-apply and
+   * send the turn again. True when the attempt went on; false leaves the failure to be
+   * classified (a second 401, an unavailable refresh, a lost lease), and a refused refresh
+   * token already failed the attempt.
+   */
+  async function recoverAgyAuth(
+    task: { id: string; attempt: number },
+    failure: FailureKind,
+  ): Promise<boolean> {
+    if (
+      failure.kind !== "failed" ||
+      failure.reason !== STRUCTURED_AGY_AUTH_REASON ||
+      account?.provider !== "google" ||
+      !googleRefresher ||
+      agyAuthRetried
+    )
+      return false;
+    agyAuthRetried = true;
+    const held = account;
+    const outcome = await googleRefresher.recover("engine");
+    if (outcome === "refreshed") {
+      log.info("Agy rejected the token; the credential was refreshed and the turn is sent again", {
+        account: held.name,
+      });
+      resends += 1;
+      await injectTask(
+        task.id,
+        task.attempt,
+        "[Argus] The model provider rejected your last request for authentication. The access was renewed; repeat your last step and continue.",
+      );
+      return true;
+    }
+    if (outcome === "rejected") {
+      await failRejectedGoogleRefresh("engine", held);
+      return true;
+    }
+    return false;
+  }
+
   async function handleFailure(
     task: { id: string; attempt: number },
     noticeText: string,
     providerFailure?: unknown,
     harnessQuota?: FailureKind,
   ): Promise<void> {
+    const early = classifyProviderFailure(providerFailure, account?.provider);
+    if (early && (await recoverAgyAuth(task, early))) return;
     await reportHarness(task, "failed");
     const textual = harnessQuota ?? classifyFailure(noticeText, account?.provider);
     let f: FailureKind =
@@ -5086,6 +5209,8 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
     >,
   ): Promise<void> {
     const held: AccountLease[] = [lease];
+    // The leases change: no refresh timer of the old ones may write into the vault.
+    googleRefresher?.stopAll();
     // The executor (a delegated CLI) is the best usable account across providers
     // too. It is held only when it is of another provider than the engine's: the
     // vault keeps one account per provider, and the engine's serves the CLI of its
@@ -5222,6 +5347,10 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       ? { id: held[1].account_id, name: held[1].name, provider: held[1].provider }
       : null;
     activeAccountLeases = [...held];
+    // The vault holds a snapshot of each Google token: keep it fresh while the lease lives.
+    const refreshTask = { id: task.id, attempt: task.attempt };
+    googleRefresher?.start("engine", lease, refreshTask);
+    if (held[1]) googleRefresher?.start("executor", held[1], refreshTask);
     if (activeRepositoryLease && activeRepositoryUrl) {
       await applyRepositoryLease(
         acc.onecli,
@@ -5432,6 +5561,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
         // An execution-chain claim owns a reserved tuple that `advanceExecution`
         // releases atomically through the fenced `/execution` endpoint; a blanket
         // release here would drop the tuple before the advance check and strand it.
+        googleRefresher?.stopAll();
         if (!task.execution) {
           await client.call("POST", "/accounts/release").catch(() => undefined);
         }
@@ -5603,6 +5733,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
         if (err instanceof ArgusError && err.code === "execution_runtime_reset_required") {
           if (!cfg.accounts?.recycleRuntime) throw err;
           await cfg.accounts.recycleRuntime();
+          googleRefresher?.stopAll();
           await client.call("POST", "/accounts/release?role=executor");
           await client.call("POST", "/accounts/release?role=engine");
           account = null;
@@ -5617,6 +5748,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
           log.warn("The leased account is no longer usable; dropping it", { message: err.message });
           account = null;
           recycleOnLease = true;
+          googleRefresher?.stopAll();
           await client.call("POST", "/accounts/release?role=engine").catch(() => undefined);
           continue;
         }

@@ -48,6 +48,33 @@ const AGY_OAUTH_STUB_PATH = "/home/node/.gemini/antigravity-cli/antigravity-oaut
 /** Not a credential: mirrors AGY_SENTINEL_API_KEY in argus-agy-stub.ts and argus-delegate.mjs. */
 export const AGY_SENTINEL_API_KEY = "AIzaSyARGUS_ONECLI_SENTINEL_not_a_credential_00000";
 
+/**
+ * The `error` of a turn that agy answered with its own 401. `agy acp` reports a
+ * rejected OAuth token as an ordinary assistant message and a normal end of turn
+ * (`⚠ UNAUTHENTICATED ... Request had invalid authentication credentials. Expected
+ * OAuth 2 access token`), so the overlay recognises the text and fails the turn with
+ * this fixed marker; the poll loop (patch-claude-rate-limit.py) turns it into the
+ * structured providerFailure `{provider:"agy", kind:"auth_expired"}`. The text never
+ * leaves the container.
+ */
+export const AGY_AUTH_EXPIRED = "agy_auth_expired";
+
+/**
+ * Whether the whole assistant message is agy's 401 notice. A text pattern over a CLI
+ * whose output is not a contract (recorded from agy 1.5.12): this is the only place
+ * it lives. It must be the entire short message, opening with the warning sign and
+ * `UNAUTHENTICATED`, so a model discussing the words never matches.
+ */
+export function isAgyAuthRejected(message: string): boolean {
+  const text = message.trim();
+  return (
+    text.length <= 800 &&
+    /^⚠\uFE0F?\s*(?:\[[^\]]*\]\s*)?UNAUTHENTICATED\b[\s\S]*?(?:invalid authentication credentials|Expected OAuth 2 access token)/.test(
+      text,
+    )
+  );
+}
+
 type Json = Record<string, unknown>;
 
 export interface AgyRuntime {
@@ -498,6 +525,10 @@ export class AgyProvider implements AgentProvider {
     if (outcome.failure) throw outcome.failure;
     if (outcome.stopReason !== "end_turn") {
       throw new AgyAcpError(`Agy stopped the turn: ${String(outcome.stopReason)}`);
+    }
+    if (isAgyAuthRejected(message)) {
+      yield { type: "result", text: null, isError: true, error: AGY_AUTH_EXPIRED };
+      return;
     }
     yield { type: "result", text: message || null };
   }
