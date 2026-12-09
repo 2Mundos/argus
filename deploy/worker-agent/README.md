@@ -4,7 +4,7 @@ The standalone Argus worker agent image (`argus-worker-agent`), built from
 `node:22-trixie-slim` with no NanoClaw checkout, clone or patch
 ([native-worker.spec.md](../../docs/specs/native-worker.spec.md) §3.2, Phase 1).
 The host-native `argus-worker` runs task containers from it (`argus worker setup --native`);
-NanoClaw, project images and pools are unchanged. In Phase 4 it is built locally, not published.
+NanoClaw, project images and pools are unchanged. A tagged release publishes it multi-arch; the launcher pulls it and falls back to a local build.
 
 Contents: the OS toolchain (git, ssh, rsync, python3, uv, make, ripgrep, jq, wget, patch,
 kubectl), the pinned coding CLIs (Claude Code, Codex, opencode, Cursor `agent`, Agy, Muse;

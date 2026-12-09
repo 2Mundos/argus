@@ -138,6 +138,13 @@ upstream NanoClaw checkout:
   the pinned coding CLIs for supported engines, and `packages/worker-tools/`, and
   verifies `command_guard`, `commit_attribution`, and managed settings at build
   time.
+- A tagged release publishes the image multi-arch (linux/amd64 and linux/arm64) as
+  `ghcr.io/<owner>/argus-worker-agent:vX.Y.Z`, labelled
+  `org.opencontainers.image.version`; the release jobs and `latest` rule are in
+  [releases](releases.spec.md) 3.9. `argus worker setup --native` uses an image already
+  on the host (a local `deploy/worker-agent/build.sh` build wins), otherwise pulls the
+  published tag and refuses, and removes, a pulled image whose version label is not the
+  launcher's version. If the pull fails the launcher names the local build command.
 - Project runtime images ([project runtime](project-runtime.spec.md)) continue
   layering on top of `argus-worker-agent` unchanged.
 
@@ -343,10 +350,12 @@ functional until Phase 6:
    (generic-failure classifier, no Python port), and Copilot transcripts
    (`--derive nanoclaw`, needs bun; the parser is not ported). These are gaps in
    the gate, not passes.
-6. **Phase 5 (Default Flip & Deprecation Release):** Make `argus-worker` +
+6. **Phase 5 (Default Flip & Deprecation Release):** *Progress:* multi-arch
+   `argus-worker-agent` images are published by `.github/workflows/release.yaml` and
+   pulled by the launcher (§3.2); the first real publish is the next tagged release.
+   Make `argus-worker` +
    Credential Proxy + `builtin` orchestrator the default for one release cycle,
-   publish multi-arch `argus-worker-agent` images in
-   `.github/workflows/release.yaml`, provide `argus worker migrate`, and emit
+   provide `argus worker migrate`, and emit
    deprecation notices for remaining `nanoclaw` pools. Copilot gets its own
    notice: the dashboard Accounts view, `GET /api/accounts`, and the
    `execution.chains` validator flag every `copilot` account and chain entry as
