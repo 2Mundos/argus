@@ -7,6 +7,8 @@ import asyncio
 from argus_api.config import Settings, parse_proxy_bind
 from argus_api.db import Database
 from argus_api.ops import LoopStats
+from argus_api.proxy.ca import CryptographyLeafIssuer, ProxyCA, forge_hosts
+from argus_api.proxy.connect import ConnectHandler
 from argus_api.proxy.resolver import LeaseResolver
 from argus_api.proxy.reverse import ReverseProxy
 from argus_api.proxy.server import ProxyServer
@@ -25,10 +27,19 @@ class CredentialProxy:
         self.server = ProxyServer(host, port)
         self.stats = self.server.stats
         self.server.reverse = ReverseProxy(self.tokens, self.resolver).handle
-        # Registration point: task 2c sets `self.server.connect` from its own module.
+        self.ca = ProxyCA(settings.credential_proxy_ca_path)
+        self.db = db
+        self.server.connect = ConnectHandler(
+            self.tokens,
+            self.resolver,
+            self.ca,
+            CryptographyLeafIssuer(self.ca),
+            self.server.stats,
+        )
 
     async def run(self, stats: LoopStats) -> None:
         self.tokens.ensure_key()
+        self.ca.ensure(await forge_hosts(self.db))
         async with asyncio.TaskGroup() as group:
             group.create_task(self.resolver.watch())
             group.create_task(self.server.serve(stats))

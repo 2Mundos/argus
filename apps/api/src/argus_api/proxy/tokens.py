@@ -17,7 +17,9 @@ from pathlib import Path
 TOKEN_PREFIX = "argus-lease-"  # noqa: S105 - a public prefix, not a secret
 KEY_FILE = "token.key"
 KEY_BYTES = 32
+CONNECT_PURPOSE = b"connect:"
 _LEASE_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+_AGENT_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _MAC = re.compile(r"[A-Za-z0-9_-]{43}")  # unpadded base64url of 32 bytes
 
 
@@ -25,8 +27,8 @@ class TokenKeyError(RuntimeError):
     """The key file is not a usable 256-bit key. Never names key bytes."""
 
 
-def _mac(key: bytes, lease_id: str) -> str:
-    digest = hmac.new(key, lease_id.encode(), hashlib.sha256).digest()
+def _mac(key: bytes, lease_id: str, purpose: bytes = b"") -> str:
+    digest = hmac.new(key, purpose + lease_id.encode(), hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
 
 
@@ -80,3 +82,18 @@ class TokenMinter:
             return None
         expected = _mac(self._key_bytes(), lease_id)
         return lease_id if hmac.compare_digest(mac, expected) else None
+
+    def connect_password(self, agent_id: str) -> str:
+        """The `HTTPS_PROXY` password of an agent (spec 3.2): HMAC-SHA256 over the
+        agent id under the same key, domain-separated from lease tokens. The user
+        is the agent id itself. Derived, never stored."""
+        if not _AGENT_ID.fullmatch(agent_id):
+            raise ValueError("agent id has an unexpected shape")
+        return _mac(self._key_bytes(), agent_id, CONNECT_PURPOSE)
+
+    def verify_connect(self, user: str, password: str) -> str | None:
+        """The agent id a genuine CONNECT credential names, else None."""
+        if not _AGENT_ID.fullmatch(user) or not _MAC.fullmatch(password):
+            return None
+        expected = _mac(self._key_bytes(), user, CONNECT_PURPOSE)
+        return user if hmac.compare_digest(password, expected) else None

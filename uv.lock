@@ -269,6 +269,7 @@ source = { editable = "apps/api" }
 dependencies = [
     { name = "aiosqlite" },
     { name = "argus-core" },
+    { name = "cryptography" },
     { name = "docker" },
     { name = "fastapi" },
     { name = "jsonschema" },
@@ -286,6 +287,7 @@ dev = [
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.22.1" },
     { name = "argus-core", editable = "packages/core" },
+    { name = "cryptography", specifier = ">=50.0.2" },
     { name = "docker", specifier = ">=7.1" },
     { name = "fastapi", specifier = ">=0.165.1" },
     { name = "jsonschema", specifier = ">=4.26.0" },

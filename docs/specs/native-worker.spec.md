@@ -203,9 +203,10 @@ functional until Phase 6:
    remote Docker hosts cannot reach it, so remote native workers are
    unsupported for now and NanoClaw keeps serving them
    ([credential proxy](credential-proxy.spec.md) §3.6). Progress: 2a (tokens,
-   scopes, config, lease resolver, listener skeleton) and 2b (reverse handler,
-   token mint and revoke, `AccountLease` proxy fields) are built; the CONNECT
-   handler and the launcher change are not.
+   scopes, config, lease resolver, listener skeleton), 2b (reverse handler,
+   token mint and revoke, `AccountLease` proxy fields) and 2c (per-install
+   name-constrained CA, leaf issuer, CONNECT handler) are built; mounting the CA
+   and the launcher change are not.
 4. **Phase 3 (Native Python Worker):** Build `apps/worker/`, wire
    `RuntimeKind.WORKER` into core/API/dashboard/launcher (`argus worker setup
    --native`), and ship passing unit/integration/security tests.

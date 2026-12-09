@@ -32,7 +32,7 @@ Antigravity CLI (`argus-delegate agy`):
   the `executor` lease role may select one next to the engine's account.
 - **Delivery**: the NanoClaw channel (trusted host) writes the credential into
   the OneCLI vault using generic path-scoped secrets. The worker holds only a
-  **non-secret sentinel**, and the gateway injects the real credential on the
+  **non-secret sentinel** (the native credential proxy's CONNECT mode can swap it, see [credential proxy](credential-proxy.spec.md) §3.2), and the gateway injects the real credential on the
   wire for the hosts and paths `agy` authenticates against (§3, delivery). The
   real key or OAuth token never enters the container, image, checkout or a log.
 - **Selection**: both engine and executor leases pick the best usable account across

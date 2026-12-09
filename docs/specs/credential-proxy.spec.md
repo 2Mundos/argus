@@ -133,12 +133,31 @@ credential and a token with no `base_url` (fail closed).
 
 Used for CLIs and Git operations that pin upstream HTTPS origins:
 
-- Argus generates a per-install private root CA at
-  `$ARGUS_DATA_DIR/proxy-ca/` (key mode `0600`, public cert mounted read-only
-  into task containers via `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS` /
-  `GIT_SSL_CAINFO`). The CA carries X.509 name constraints (`permittedSubtrees`)
-  listing only the credential hosts in §3.3, so a leaked CA key cannot
-  impersonate any other site; adding a credential host means reissuing the CA.
+- Argus generates a per-install private root CA (`proxy/ca.py`) under
+  `$ARGUS_CREDENTIAL_PROXY_CA_DIR` (default `<data_dir>/proxy-ca/`): `ca.key`
+  (mode `0600`, never leaves the directory) and `ca.pem` (public, mounted
+  read-only into task containers via `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS` /
+  `GIT_SSL_CAINFO`). The CA carries a critical X.509 `nameConstraints` extension
+  whose `permittedSubtrees` list only the credential hosts of §3.3 (the fixed
+  provider hosts plus the hosts of active forge integrations at issue time), so a
+  leaked CA key cannot impersonate any other site. DNS constraints also permit
+  subdomains of a listed name. On each start the proxy compares the desired host
+  set with the certificate on disk and reissues the CA on a difference, logging
+  the added and removed hosts. A forge host added while the API runs is not
+  covered until the next restart: it gets an opaque tunnel, never MITM or
+  injection.
+- Leaf certificates come from a `LeafIssuer` (`CryptographyLeafIssuer`): ECDSA
+  P-256, SAN for the one host, `serverAuth`, 24 h validity, cached per hostname
+  (LRU of 256, renewed an hour before expiry), TLS 1.2 minimum, ALPN `http/1.1`
+  only. These parameters are provisional until task 2d decides (§4).
+- The CONNECT credential is stateless: the user is the agent id and the password
+  is `base64url(HMAC-SHA256(token.key, "connect:" + agent_id))` under the same
+  per-install key as lease tokens, with a domain-separating prefix so a lease
+  token's mac never doubles as a CONNECT password. The proxy recomputes and
+  compares in constant time (`407 proxy_auth_required` otherwise). The credential
+  is valid only while the agent holds at least one active lease, read from the
+  database on every `CONNECT` and on every request inside a tunnel; a revoked
+  lease fails closed on the next request.
 - A CLI that ignores those variables (for example a Rust or Go binary that
   bundles its own roots) cannot use Mode B; whether each Mode B CLI trusts the
   mounted CA is a Phase 2 check (§4).
@@ -148,15 +167,18 @@ Used for CLIs and Git operations that pin upstream HTTPS origins:
   sentinel contract in `cursor-accounts.spec.md`, `google-accounts.spec.md`, and
   `muse-accounts.spec.md`).
 - On `CONNECT <host>:443`:
-  - If `<host>` is **not** in the active leases' allowed host set, the proxy
-    either tunnels opaque TCP without MITM (for normal package/docs traffic if
-    egress is allowed) or blocks per network policy — it **never** injects a
-    credential.
+  - If `<host>` is **not** in the active leases' allowed host set (or the CA does
+    not cover it), the proxy tunnels opaque TCP without MITM — no certificate
+    change, no injection, and no network policy of its own — so it **never**
+    injects a credential.
   - If `<host>` **is** an allowed credential target for that lease, the proxy
     terminates TLS with an on-the-fly leaf cert signed by the per-install CA,
     checks the request path against the lease's path allowlist, replaces the
     sentinel header/token with the real secret, and forwards upstream over
-    verified TLS.
+    verified TLS over HTTP/1.1, streaming bodies in both directions. Refusals:
+    `403 path_scope_denied`, `400 path_rejected` (normalization failure),
+    `403 repo_scope_denied`, `401 proxy_lease_inactive`; none carries a
+    credential, and `/auth/exchange_user_api_key` is never allowed through.
 
 ## 3.3 Per-Provider Scoping Rules
 
@@ -306,12 +328,13 @@ The proxy runs inside `apps/api` and serves workers on the API host only.
 
 ## Progress and open items
 
-Phase 2a (tokens, scopes, config, lease resolver, listener skeleton) and 2b
+Phase 2a (tokens, scopes, config, lease resolver, listener skeleton), 2b
 (reverse handler, token mint and revoke on the lease paths, `AccountLease`
-proxy fields, per-lease metrics) are built. With the bind unset nothing is
-opened and `proxy-ca/` is never written; Mode B still answers `501
-not_implemented`. Still missing (phases 2c to 2d): the CA and CONNECT handler,
-the launcher change and the OneCLI removal.
+proxy fields, per-lease metrics) and 2c (the CA, leaf issuer and CONNECT
+handler, `ca.py` and `connect.py`) are built. With the bind unset nothing is
+opened and `proxy-ca/` is never written. Still missing (phase 2d and the
+launcher): mounting the CA and the CONNECT credential into containers, the
+launcher change and the OneCLI removal.
 
 - **Lease expiry.** No lease TTL exists, so a proxy lease lasts until one of
   its end paths. Open question: whether proxy leases need a maximum age.
@@ -326,6 +349,20 @@ the launcher change and the OneCLI removal.
 - **Not resolvable yet.** A Cursor `api_key` account needs a network exchange
   for an access token, and repository leases are never issued today, so the
   resolver fails closed with `proxy_credential_unavailable` for both.
+- **Forge host added at runtime.** The CA host set is fixed at start; a forge
+  integration added while the API runs fails closed (opaque tunnel) until the
+  next restart. Live reissue is not built.
+- **Repository leases.** No lease source exists for repository accounts, so
+  those leases fail closed (`proxy_credential_unavailable`); the forge
+  injection forms (Basic on Git, `Bearer` on the GitHub API, `token` on the Gitea
+  API) are exercised in tests with a stub resolver. Custom-account `base_url`
+  hosts are not in the CA and are served by Mode A.
+- **Opaque tunnel reach.** A tunnelled `CONNECT` can reach any `host:port` the
+  API host can, including its loopback. No network policy is invented here; the
+  owner decides whether the tunnel needs one.
+- **Unresolvable lease on CONNECT.** A lease that cannot resolve has unknown
+  hosts, so a `CONNECT` to its host falls back to an opaque tunnel; inside an
+  already terminated tunnel the request gets `401` with the resolver's code.
 - **Inferred scope rules to confirm.** A Gitea repository API lives under
   `/api/v1/repos/<owner>/<repo>[/...]` on the same host as Git; the GitHub and
   Gitea API forms allow the bare `/repos/<owner>/<repo>` path. The `chatgpt.com`
@@ -337,7 +374,8 @@ the launcher change and the OneCLI removal.
   - Phase 0 (this draft): `python3 scripts/check_specs.py`,
     `python3 scripts/validate_docs.py`, `python3 scripts/check_paths.py --all`,
     `python3 scripts/validate_language.py`.
-  - Phase 2 (when built): `pytest apps/api/tests/test_credential_proxy.py`,
+  - Phase 2 (when built): `pytest apps/api/tests/test_credential_proxy.py
+    apps/api/tests/test_credential_proxy_connect.py`,
     `make check`, and bounded per-engine proxy smoke tests against real
     container CLIs.
 - Verified:
@@ -346,6 +384,7 @@ the launcher change and the OneCLI removal.
 - Not verified:
   - Against fake local upstreams only (no real provider): reverse routes,
     secret injection and stripping, revocation, scope refusals, streaming,
-    metrics and logs without secrets, and each lease-ending path. Reverse-proxy vs CONNECT behaviour
+    metrics and logs without secrets, and each lease-ending path; CONNECT mode
+    likewise over loopback fake TLS upstreams. Reverse-proxy vs CONNECT behaviour
     for Claude subscription OAuth, Codex ChatGPT login, Cursor, Agy, Muse, and
     GitHub/Gitea HTTPS must be verified against the real CLIs in Phase 2.
