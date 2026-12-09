@@ -81,14 +81,14 @@ CLAUDE_SENTINEL = "sk-ant-oat01-ARGUS-SENTINEL-not-a-credential"
 CODEX_SENTINEL_ACCESS = "ARGUS-CODEX-SENTINEL-not-a-credential"
 CURSOR_SENTINEL_REFRESH = "onecli-managed-refresh-not-a-credential"
 AGY_SENTINEL_API_KEY = "AIzaSyARGUS_ONECLI_SENTINEL_not_a_credential_00000"
-AGY_SENTINEL_OAUTH = "ya29.ARGUS_ONECLI_SENTINEL_not_a_credential"
+AGY_SENTINEL_ACCESS = "ya29.ARGUS_ONECLI_SENTINEL_not_a_credential"
 MUSE_SENTINEL = "ARGUS-MUSE-SENTINEL-not-a-credential"
 GIT_SENTINEL = "ARGUS-GIT-SENTINEL-not-a-credential"
 SENTINELS = (
     CLAUDE_SENTINEL,
     CODEX_SENTINEL_ACCESS,
     AGY_SENTINEL_API_KEY,
-    AGY_SENTINEL_OAUTH,
+    AGY_SENTINEL_ACCESS,
     MUSE_SENTINEL,
     GIT_SENTINEL,
 )
@@ -981,7 +981,7 @@ def agy_api_key_b(h: Harness, leases, home, env) -> Prepared:
 def agy_oauth_b(h: Harness, leases, home, env) -> Prepared:
     stub = {
         "token": {
-            "access_token": AGY_SENTINEL_OAUTH,
+            "access_token": AGY_SENTINEL_ACCESS,
             "token_type": "Bearer",
             "refresh_token": "1//onecli-managed-refresh-not-a-credential",
             "expiry": "2099-01-01T00:00:00Z",
