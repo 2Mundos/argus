@@ -48,6 +48,7 @@ from argus_api.accounts.service.leasing import (
     _lease_available,
     _note_held,
     claim,
+    delivered,
     lease,
 )
 from argus_api.accounts.service.registry import (
@@ -141,6 +142,7 @@ __all__ = [
     "credential_renewed",
     "credential_state",
     "delete_account",
+    "delivered",
     "disable_for_write_failure",
     "earliest_reset",
     "exhausted",

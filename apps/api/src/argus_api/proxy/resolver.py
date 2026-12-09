@@ -52,7 +52,20 @@ _ACCOUNT_KINDS = frozenset(
     }
 )
 _TASK_KINDS = frozenset(
-    {"task.run_ended", "task.worker_run_ended", "task.released", "task.archived"}
+    {
+        "task.run_ended",
+        "task.worker_run_ended",
+        "task.released",
+        "task.archived",
+        # The claim ended (a completed, handed-off, failed, expired, requeued or
+        # cancelled task): the next resolve re-reads the lease and its task.
+        "task.complete",
+        "task.handoff",
+        "task.fail",
+        "task.expire",
+        "task.requeue",
+        "task.cancel",
+    }
 )
 
 

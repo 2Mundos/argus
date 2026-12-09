@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from urllib.parse import urlsplit
 
 import aiosqlite
 from argus_core.accounts import (
     LOCAL_PROVIDER,
     AccountLease,
     LeaseRole,
+    ProxyDelivery,
 )
 from argus_core.custom_accounts import (
     PROVIDER as CUSTOM_PROVIDER,
@@ -35,6 +37,7 @@ from argus_api.errors import (
     ConflictError,
     ValidationFailedError,
 )
+from argus_api.proxy.tokens import TokenMinter
 from argus_api.secrets import SecretStore, ref_name
 from argus_api.tasks import service as tasks
 
@@ -54,6 +57,7 @@ async def lease(
     runtime: str = "worker",
     local_served_models: Mapping[str, tuple[str, ...] | None] | None = None,
     dsh_enabled: bool | None = None,
+    proxy: bool = False,
 ) -> AccountLease:
     """Lease the best usable account for `role`, ranked globally by priority (then
     least leased, then name); the local model is a tier below every cloud account,
@@ -68,7 +72,9 @@ async def lease(
     first on its own provider; when that cannot serve, the plain ranking applies.
     A lease on the preferred provider carries the preferred `model`.
     `credential_kinds` narrows eligibility to those kinds, never the order
-    (builtin-orchestrator spec 3.4)."""
+    (builtin-orchestrator spec 3.4). With `proxy` the lease row is marked for the
+    credential proxy (`delivered` swaps the credential for a token); a `local`
+    account has no secret and is never proxied."""
     if not runtime_providers:
         raise ValidationFailedError("runtime_providers must be non-empty")
     pin = None
@@ -118,6 +124,7 @@ async def lease(
             local_served_models=local_served_models,
             prefer=prefer,
             fallback_to_engine=fallback_to_engine,
+            proxy=proxy,
         )
         if result is not None:
             result = prefer.apply(result)
@@ -136,6 +143,7 @@ async def lease(
             local_served_models=local_served_models,
             prefer=prefer,
             fallback_to_engine=fallback_to_engine,
+            proxy=proxy,
         )
     if result is None:
         reset = await earliest_reset(tx, role, allowed)
@@ -333,3 +341,39 @@ async def _note_held(
     scope = await _scope(tx, task.id, "engine", runtime_providers, agent_id)
     if scope.choice is not None and scope.choice.fits(held["provider"], held["id"]):
         await _note_switch(tx, agent_id, task.id, task.attempt, scope, held)
+
+
+async def delivered(
+    conn: aiosqlite.Connection,
+    leased: AccountLease,
+    minter: TokenMinter,
+    proxy_base: str,
+) -> AccountLease:
+    """`leased` as the worker receives it: for a proxy lease the opaque token and the
+    proxy base URL replace the credential (and a `custom` account's own `base_url`),
+    so no raw secret leaves Argus. Any other lease is returned unchanged."""
+    async with conn.execute(
+        "SELECT proxy FROM account_leases WHERE id = ?", (leased.lease_id,)
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None or not row["proxy"]:
+        return leased
+    base = f"http://{proxy_base}/proxy"
+    settings = leased.settings
+    route = {"anthropic": f"{base}/anthropic", "openai": f"{base}/openai"}.get(
+        leased.provider
+    )
+    if leased.provider == CUSTOM_PROVIDER and settings is not None:
+        # The proxy forwards the path after the lease id to the account's origin,
+        # so the account's own base path stays part of the client's base URL.
+        prefix = urlsplit(settings.base_url).path.rstrip("/")
+        route = f"{base}/custom/{leased.lease_id}{prefix}"
+    if settings is not None and route is not None:
+        settings = settings.model_copy(update={"base_url": route})
+    return leased.model_copy(
+        update={
+            "credential": {},
+            "settings": settings,
+            "proxy": ProxyDelivery(token=minter.mint(leased.lease_id), base_url=route),
+        }
+    )

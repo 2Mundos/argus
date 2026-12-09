@@ -56,6 +56,9 @@ async def metrics(
         {**_loops(request), **request.app.state.supervised},
         uptime_s=time.monotonic() - request.app.state.started_at,
         secrets_ok=request.app.state.secrets_ok,
+        proxy=getattr(
+            getattr(request.app.state, "credential_proxy", None), "stats", None
+        ),
     )
     return PlainTextResponse(
         text, media_type="text/plain; version=0.0.4; charset=utf-8"

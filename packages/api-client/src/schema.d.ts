@@ -4290,7 +4290,8 @@ export interface components {
         AccountKind: "api_key" | "subscription";
         /**
          * AccountLease
-         * @description What a leasing agent receives, including the credential to use.
+         * @description What a leasing agent receives, including the credential to use. A lease
+         *     delivered through the credential proxy has an empty `credential` and `proxy`.
          */
         AccountLease: {
             /** Account Id */
@@ -4308,6 +4309,7 @@ export interface components {
             name: string;
             /** Provider */
             provider: string;
+            proxy?: components["schemas"]["ProxyDelivery"] | null;
             /**
              * Role
              * @default engine
@@ -9515,6 +9517,12 @@ export interface components {
         LeaseRequest: {
             /** Attempt */
             attempt?: number | null;
+            /**
+             * Credential Delivery
+             * @default inline
+             * @enum {string}
+             */
+            credential_delivery?: "inline" | "proxy";
             /** Credential Kinds */
             credential_kinds?: components["schemas"]["AccountKind"][] | null;
             /**
@@ -11530,6 +11538,18 @@ export interface components {
             run_key: string;
             /** Task Id */
             task_id: string;
+        };
+        /**
+         * ProxyDelivery
+         * @description How a proxy lease reaches its upstream: the opaque lease token to present
+         *     where the credential would go, and the proxy base URL for the lease's provider
+         *     (none when the provider has no direct base-URL route).
+         */
+        ProxyDelivery: {
+            /** Base Url */
+            base_url?: string | null;
+            /** Token */
+            token: string;
         };
         /** PublishItem */
         PublishItem: {

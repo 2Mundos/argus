@@ -633,6 +633,10 @@ class LeaseRequest(BaseModel):
     # them, like `runtime_providers` (the built-in orchestrator sends `api_key`,
     # builtin-orchestrator spec 3.4). Absent: every kind.
     credential_kinds: list[AccountKind] | None = Field(default=None, min_length=1)
+    # `proxy`: the lease carries an opaque token and the credential proxy's base URL
+    # instead of the credential (credential-proxy spec 3.1); `409
+    # credential_proxy_disabled` while the proxy is off. Absent: the credential.
+    credential_delivery: Literal["inline", "proxy"] = "inline"
 
     @model_validator(mode="after")
     def claim_given_whole(self) -> "LeaseRequest":
@@ -641,8 +645,18 @@ class LeaseRequest(BaseModel):
         return self
 
 
+class ProxyDelivery(BaseModel):
+    """How a proxy lease reaches its upstream: the opaque lease token to present
+    where the credential would go, and the proxy base URL for the lease's provider
+    (none when the provider has no direct base-URL route)."""
+
+    token: str
+    base_url: str | None = None
+
+
 class AccountLease(BaseModel):
-    """What a leasing agent receives, including the credential to use."""
+    """What a leasing agent receives, including the credential to use. A lease
+    delivered through the credential proxy has an empty `credential` and `proxy`."""
 
     lease_id: str
     account_id: str
@@ -656,6 +670,7 @@ class AccountLease(BaseModel):
     # Internal orchestrator only: the harness model `orchestrator.model` names, set
     # when this lease is on that model's provider (internal orchestrator spec 3.1).
     model: str | None = None
+    proxy: ProxyDelivery | None = None
 
 
 class NativeSessionReport(BaseModel):

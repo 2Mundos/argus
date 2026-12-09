@@ -28,6 +28,7 @@ log = logging.getLogger("argus_api.accounts.service")
 
 DEFAULT_COOLDOWN = timedelta(hours=1)
 
+LEASE_RELEASED = "account.lease_released"  # only for proxy leases
 NO_ACCOUNT = "no_account"  # the lease error code; tasks wait as `awaiting_quota`
 
 
@@ -40,16 +41,40 @@ def is_cursor_key_account(provider: str, kind: str) -> bool:
 
 
 async def release(
-    tx: Tx, agent_id: str, reason: str, role: LeaseRole | None = None
+    tx: Tx,
+    agent_id: str,
+    reason: str,
+    role: LeaseRole | None = None,
+    *,
+    proxy_only: bool = False,
 ) -> None:
-    """End the agent's active leases: one role, or all of them. A freed slot wakes
+    """End the agent's active leases: one role, or all of them (`proxy_only`: just
+    the credential-proxy ones, whose token must die with the task). A freed slot wakes
     as many quota-waiting tasks as can now be served (`tasks.wake_waiting`), except
     when the lease is only being `replaced` by a new one in the same call."""
+    async with tx.conn.execute(
+        "SELECT id, account_id FROM account_leases WHERE agent_id = ? AND proxy = 1"
+        " AND released_at IS NULL AND (? IS NULL OR role = ?)",
+        (agent_id, role, role),
+    ) as found:
+        proxied = await found.fetchall()
     cur = await tx.conn.execute(
         "UPDATE account_leases SET released_at = ?, release_reason = ?"
-        " WHERE agent_id = ? AND released_at IS NULL AND (? IS NULL OR role = ?)",
-        (ts(tx.now), reason, agent_id, role, role),
+        " WHERE agent_id = ? AND released_at IS NULL AND (? IS NULL OR role = ?)"
+        " AND (? = 0 OR proxy = 1)",
+        (ts(tx.now), reason, agent_id, role, role, int(proxy_only)),
     )
+    # The credential proxy evicts on this event (it names the lease), so a token
+    # stops working as the release commits.
+    for row in proxied:
+        await record(
+            tx,
+            f"agent:{agent_id}",
+            "account",
+            row["account_id"],
+            LEASE_RELEASED,
+            {"lease_id": row["id"], "agent_id": agent_id, "reason": reason},
+        )
     if cur.rowcount and reason != "replaced":
         await tasks.wake_waiting(tx)
 

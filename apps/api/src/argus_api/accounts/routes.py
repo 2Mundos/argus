@@ -559,6 +559,14 @@ async def lease_account(
     A `local` lease names the endpoint of the runtime holding it: the API endpoint
     for a built-in agent, the worker endpoint otherwise (local harness spec, "One
     endpoint per runtime")."""
+    proxy_base = settings.credential_proxy_bind
+    proxy = body.credential_delivery == "proxy"
+    if proxy and proxy_base is None:
+        raise ConflictError(
+            "the credential proxy is disabled (set ARGUS_CREDENTIAL_PROXY_BIND on"
+            " the API to enable it)",
+            code="credential_proxy_disabled",
+        )
     local_served_models = await local_health.served_models_for_leases(
         db, secrets, _health(request)
     )
@@ -595,7 +603,16 @@ async def lease_account(
             runtime=runtime,
             local_served_models=local_served_models,
             dsh_enabled=settings.dsh_enabled,
+            proxy=proxy,
         )
+        if proxy:
+            assert proxy_base is not None  # refused above
+            leased = await service.delivered(
+                tx.conn,
+                leased,
+                request.app.state.credential_proxy.tokens,
+                proxy_base,
+            )
     return await local_health.deliver(_health(request), leased, runtime)
 
 
@@ -659,6 +676,7 @@ async def refresh_leased_credential(
     db: DbDep,
     agent_id: AgentDep,
     secrets: SecretsDep,
+    settings: SettingsDep,
 ) -> AccountLease:
     """Return a current credential for an account the caller still leases.
 
@@ -702,7 +720,7 @@ async def refresh_leased_credential(
     credential = secrets.get(name) if name else None
     if credential is None:
         raise ConflictError("account credential missing", code="credential_missing")
-    return AccountLease(
+    refreshed = AccountLease(
         lease_id=held["id"],
         account_id=account_id,
         name=row["name"],
@@ -711,6 +729,19 @@ async def refresh_leased_credential(
         role=body.role,
         credential=credential,
     )
+    if not held["proxy"]:
+        return refreshed
+    if settings.credential_proxy_bind is None:
+        raise ConflictError(
+            "the credential proxy is disabled", code="credential_proxy_disabled"
+        )
+    async with db.read() as conn:
+        return await service.delivered(
+            conn,
+            refreshed,
+            request.app.state.credential_proxy.tokens,
+            settings.credential_proxy_bind,
+        )
 
 
 @router.post("/{account_id}/mark-available", status_code=status.HTTP_204_NO_CONTENT)
