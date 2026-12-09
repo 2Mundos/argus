@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, Coroutine
 from contextlib import asynccontextmanager
 from typing import Any
 
+from argus_core.logging import configure_logging
 from argus_core.tasks import InvalidTransitionError
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.encoders import jsonable_encoder
@@ -65,6 +66,7 @@ from argus_api.ops_routes import router as ops_router
 from argus_api.orchestrator_builtin import loop as builtin_loop
 from argus_api.proxy.routes import router as proxy_router
 from argus_api.proxy.wiring import CredentialProxy
+from argus_api.request_logging import RequestLoggingMiddleware
 from argus_api.routines import runs as routine_runs
 from argus_api.routines.routes import router as routines_router
 from argus_api.runtime import service as runtime_service
@@ -113,6 +115,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     settings = Settings.from_env()
+    configure_logging(settings.log_level, settings.log_format)
     refuse_preview_data(settings.data_dir)
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     with DataDirLock(settings.data_dir):
@@ -503,6 +506,8 @@ app.add_middleware(mcp_server.SlashAlias)
 app.add_middleware(SecurityHeadersMiddleware)
 # Outermost, so every response is compressed after the others have set their headers.
 app.add_middleware(Compression)
+# Truly outermost: binds req_id, sets X-Request-ID, and logs request completion.
+app.add_middleware(RequestLoggingMiddleware)
 
 
 @app.exception_handler(DomainError)

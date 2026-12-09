@@ -28,6 +28,7 @@ def get_secrets(request: Request) -> SecretStore:
 
 
 async def get_caller(
+    request: Request,
     db: Annotated[Database, Depends(get_db)],
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
 ) -> Identity:
@@ -35,7 +36,13 @@ async def get_caller(
     if credentials is None:
         raise UnauthorizedError("missing bearer token", code="missing_token")
     async with db.read() as conn:
-        return await authenticate(conn, credentials.credentials, now=db.now())
+        identity = await authenticate(conn, credentials.credentials, now=db.now())
+    request.state.caller_kind = (
+        "agent"
+        if identity.agent_id is not None and identity.scope == Scope.WORKER
+        else identity.scope.value
+    )
+    return identity
 
 
 def require(*scopes: Scope):

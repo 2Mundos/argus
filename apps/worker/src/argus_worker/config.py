@@ -7,6 +7,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from argus_core.fleet import WORKER_CAPABILITIES, WorkerOptions
+from argus_core.logging import (
+    DEFAULT_LOG_FORMAT,
+    DEFAULT_LOG_LEVEL,
+    parse_log_format,
+    parse_log_level,
+)
 
 from argus_worker import __version__
 
@@ -54,6 +60,8 @@ class WorkerSettings:
     engines_dir: Path = Path(DEFAULT_ENGINES_DIR)
     features: tuple[str, ...] = ("steer",)
     extra_env: Mapping[str, str] = field(default_factory=dict)
+    log_level: str = DEFAULT_LOG_LEVEL
+    log_format: str = DEFAULT_LOG_FORMAT
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "WorkerSettings":
@@ -71,6 +79,8 @@ class WorkerSettings:
                 workspace_recovery_dir=recovery_dir,
                 keep_alive=env.get("ARGUS_KEEP_ALIVE", "1") != "0",
             )
+            log_level = parse_log_level(env.get("ARGUS_LOG_LEVEL"))
+            log_format = parse_log_format(env.get("ARGUS_LOG_FORMAT"))
         except ValueError as err:
             raise ConfigError(str(err)) from err
         instance_id = env.get("ARGUS_WORKER_INSTANCE", "").strip() or name
@@ -95,4 +105,6 @@ class WorkerSettings:
             engines_dir=Path(
                 env.get("ARGUS_ENGINES_DIR", "").strip() or DEFAULT_ENGINES_DIR
             ),
+            log_level=log_level,
+            log_format=log_format,
         )

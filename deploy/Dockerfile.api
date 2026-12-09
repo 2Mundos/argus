@@ -112,4 +112,4 @@ USER nobody
 ENV UVICORN_HOST=0.0.0.0
 EXPOSE 8000
 ENTRYPOINT ["argus-entrypoint"]
-CMD ["uvicorn", "argus_api.main:app", "--port", "8000"]
+CMD ["uvicorn", "argus_api.main:app", "--port", "8000", "--no-access-log"]

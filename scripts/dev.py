@@ -345,7 +345,16 @@ def cmd_api(args: argparse.Namespace) -> int:
     env = {**os.environ, "ARGUS_DATA_DIR": str(data_dir)}
     os.execvpe(
         "uv",
-        ["uv", "run", "uvicorn", "argus_api.main:app", "--reload", "--port", str(api)],
+        [
+            "uv",
+            "run",
+            "uvicorn",
+            "argus_api.main:app",
+            "--reload",
+            "--port",
+            str(api),
+            "--no-access-log",
+        ],
         env,
     )
 

@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from argus_core.accounts import AccountLease, ExhaustedReport
 from argus_core.agents import AgentRuntime, AgentState
+from argus_core.logging import register_redacted_secret, unregister_redacted_secret
 from argus_core.tasks import ClaimedTask, TaskResult
 
 from argus_worker.api_client import (
@@ -420,12 +421,13 @@ class Worker:
             ),
             None,
         )
+        connect_secrets = _connect_secrets(connect_url)
         forbidden = tuple(
             v
             for v in (
                 *self.runner.forbidden_values,
                 self.client.token,
-                *_connect_secrets(connect_url),
+                *connect_secrets,
             )
             if v
         )
@@ -457,6 +459,8 @@ class Worker:
         cur.exited = asyncio.ensure_future(self.runner.wait(name))
         self.current = cur
         pump = asyncio.create_task(self._pump(cur))
+        for secret in connect_secrets:
+            register_redacted_secret(secret)
         pending: asyncio.Future[Directive | None] | None = None
         try:
             env = self._container_env(task, leases)
@@ -520,6 +524,8 @@ class Worker:
             for role in leases:
                 with contextlib.suppress(ArgusError):
                     await self.client.release(role)
+            for secret in connect_secrets:
+                unregister_redacted_secret(secret)
 
     async def _teardown(self, cur: Attempt) -> None:
         with contextlib.suppress(Exception):
