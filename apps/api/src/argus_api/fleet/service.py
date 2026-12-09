@@ -8,7 +8,10 @@ import aiosqlite
 from argus_core.agents import AgentRuntime
 from argus_core.auth import Scope
 from argus_core.decisions import Audience, DecisionKind
-from argus_core.execution_chains import EXECUTION_CAPABILITIES
+from argus_core.execution_chains import (
+    EXECUTION_CAPABILITIES,
+    WORKER_EXECUTION_CAPABILITIES,
+)
 from argus_core.fleet import (
     REDACTED,
     CapabilityDrift,
@@ -40,6 +43,7 @@ _CONFIG_FIELDS = (
     "docker",
     "kubernetes",
     "nanoclaw",
+    "worker",
     "template",
 )
 
@@ -468,7 +472,11 @@ async def capability_drift(conn: aiosqlite.Connection) -> list[CapabilityDrift]:
         available = [(r["provider"], r["name"]) for r in await cur.fetchall()]
     drift: list[CapabilityDrift] = []
     for provider in sorted({p for p, _ in available}):
-        ids = sorted(c.id for c in EXECUTION_CAPABILITIES if c.provider == provider)
+        ids = sorted(
+            c.id
+            for c in (*EXECUTION_CAPABILITIES, *WORKER_EXECUTION_CAPABILITIES)
+            if c.provider == provider
+        )
         if ids and served.isdisjoint(ids):
             names = [n for p, n in available if p == provider]
             drift.append(

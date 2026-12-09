@@ -72,6 +72,7 @@ async def fleet_capabilities(
         settings.public_url,
         launcher=settings.launcher,
         env=env,
+        credential_proxy=settings.credential_proxy_bind is not None,
     )
 
 
@@ -254,7 +255,11 @@ async def launch_worker(
         )
     # Probed before the write: no target call inside a write transaction.
     verdict = await capabilities.discover_pool(
-        pool, request.app.state.targets, settings.public_url, env
+        pool,
+        request.app.state.targets,
+        settings.public_url,
+        env,
+        credential_proxy=settings.credential_proxy_bind is not None,
     )
     # A full pool is reported by the write below as `pool_at_capacity`.
     full = {c.detail for c in verdict.checks if c.name == "capacity"}
@@ -417,6 +422,7 @@ async def run_workspace_cleanup(
             raise WorkspaceCleanupDisabledError("workspace cleanup is disabled")
         async with db.read() as conn:
             pools = await service.list_pools(conn)
+        # Worker pools are not scanned yet: their cleanup lands with the launcher.
         roots = [p.nanoclaw.instances_root for p in pools if p.nanoclaw]
         problem = workspace_cleanup.check_archive_root(
             settings.workspace_cleanup_archive_root, roots

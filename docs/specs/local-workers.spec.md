@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-03
-updated: 2026-11-11
+updated: 2026-12-09
 ---
 
 # Local workers
@@ -42,6 +42,9 @@ at the same version as Argus.
   host-level install; the manual route ([worker launch](worker-launch.spec.md),
   the runbook) stays for it.
 - No remote Docker hosts or Kubernetes: `worker setup` prepares this machine.
+- No native worker setup: the `worker` runtime exists in Argus as a defined,
+  non-launchable pool ([worker launch](worker-launch.spec.md)); `argus worker
+  setup --native` waits for [native worker](native-worker.spec.md) Phase 3e.
 - No change to how the fleet starts, leases or isolates workers. The launcher
   produces the same settings `provision.sh` documents.
 

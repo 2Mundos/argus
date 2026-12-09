@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-11-14
+updated: 2026-12-09
 ---
 
 # Worker launch and node capabilities
@@ -293,6 +293,18 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
   network after `containers.run` (or before starting a container left in the
   `created` state), tolerates an already attached network, and removes a container
   it could not connect. Argus never creates or edits a network.
+- **Native worker template (`native-worker`, runtime `worker`).** Listed beside
+  the others and ready only when `ARGUS_WORKER_WORKSPACES_ROOT`,
+  `ARGUS_WORKER_AGENT_IMAGE` (present on the node) and the Credential Proxy
+  (`ARGUS_CREDENTIAL_PROXY_BIND`; otherwise `credential_proxy_disabled`) are set.
+  The pool it builds carries `WorkerOptions` and `WORKER_CAPABILITIES`; its
+  image is `ARGUS_WORKER_HOST_IMAGE` and must differ from the agent image. A
+  `worker` object on a pool of another runtime is refused. Creating, patching and
+  validating start nothing; capability checks add `worker_launch`, which is
+  false, so a launch is `not_launchable` with "native worker launch is not
+  available in this build", and the reconciler never starts a worker instance
+  (until the launcher of native-worker step 3e). NanoClaw-only policy
+  (`enforce_nanoclaw_*`, route bind, session quota) does not apply to it.
 - Pools record the `template` they came from (a field in the pool's config JSON,
   no migration). The pool editor preserves every field it does not show,
   including `docker.runtime`, `docker.network`, `docker.extra_networks`, and `nanoclaw`.

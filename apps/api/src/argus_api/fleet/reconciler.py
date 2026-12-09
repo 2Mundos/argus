@@ -309,6 +309,8 @@ async def _scale(tx: Tx, pool: Pool, settings: FleetSettings) -> list[_Start | _
     desired = min(pool.desired_replicas, pool.max_replicas)
     actions: list[_Start | _Stop] = []
     if len(live) < desired:
+        if pool.runtime == "worker":
+            return []  # defined, not launchable until the launcher exists (3e)
         if hold := await _crash_loop_hold(tx, pool.name, settings):
             await _set_status(tx, pool.name, "failing", hold)
             return []

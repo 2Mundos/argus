@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-12-03
+updated: 2026-12-09
 ---
 
 # Engines, executors and the local model
@@ -277,6 +277,11 @@ In scope:
   Strata via `host.docker.internal` with a strict `ANTHROPIC_BASE_URL` allowlist.
 - **Scopes:** `admin` and `orchestrator` read the catalogue and may route;
   `worker` tokens may call `run_local` (budgeted) and `list_engines`.
+
+Native worker (`runtime: worker`, [native worker](native-worker.spec.md) 3.4):
+for every engine here the decision is "not offered yet". The engines catalog
+lists the `nanoclaw:*` execution capabilities only; the `worker:*` ids resolve
+in chains and in claims but the catalog adds them when a worker can run.
 
 # 4. Open Questions
 

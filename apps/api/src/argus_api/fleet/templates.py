@@ -15,6 +15,7 @@ from pathlib import Path
 from argus_core.fleet import (
     NANOCLAW_WORKER_CAPABILITIES,
     TEMPLATE_DEFAULT_MAX_REPLICAS,
+    WORKER_CAPABILITIES,
     Check,
     CreateWorkerRequest,
     DockerOptions,
@@ -29,6 +30,7 @@ from argus_core.fleet import (
     TargetKind,
     TemplateCatalog,
     TemplateDefaults,
+    WorkerOptions,
     WorkerTemplate,
 )
 from pydantic import ValidationError
@@ -134,8 +136,26 @@ NANOCLAW_ORCHESTRATOR = TemplateDef(
     ),
     setup=_NC_COMMON_SETUP,
 )
+NATIVE_WORKER = TemplateDef(
+    id="native-worker",
+    name="Native worker",
+    description="Argus's own worker, with Credential Proxy access. Can be defined and"
+    " validated; it cannot be launched in this build.",
+    runtime=RuntimeKind.WORKER,
+    warning=None,
+    notes=(
+        "Launch is not available in this build: the pool can be created and edited,"
+        " and nothing starts.",
+        "Needs the Credential Proxy (ARGUS_CREDENTIAL_PROXY_BIND); serves workers on"
+        " this host only.",
+    ),
+    setup=(
+        "Set ARGUS_WORKER_WORKSPACES_ROOT, ARGUS_WORKER_AGENT_IMAGE and"
+        " ARGUS_CREDENTIAL_PROXY_BIND on the Argus process.",
+    ),
+)
 # Worker-create templates only; the orchestrator pool is created by enabling it.
-TEMPLATES = (NANOCLAW_SOCKET, NANOCLAW_SANDBOX, ARGUS_WORKER)
+TEMPLATES = (NANOCLAW_SOCKET, NANOCLAW_SANDBOX, ARGUS_WORKER, NATIVE_WORKER)
 ALL_TEMPLATES = (*TEMPLATES, NANOCLAW_ORCHESTRATOR)
 NANOCLAW_IDS = (NANOCLAW_SANDBOX.id, NANOCLAW_SOCKET.id, NANOCLAW_ORCHESTRATOR.id)
 
@@ -494,6 +514,57 @@ async def _judge_nanoclaw(
         )
 
 
+def _worker_options(settings: Settings) -> WorkerOptions:
+    return WorkerOptions(
+        workspaces_root=settings.worker_workspaces_root or "",
+        agent_image=settings.worker_agent_image or "",
+    )
+
+
+async def _judge_native_worker(
+    settings: Settings, f: _Facts, targets: TargetRegistry, r: _Report
+) -> None:
+    info = f.info
+    assert info is not None
+    for env, value in (
+        ("ARGUS_WORKER_WORKSPACES_ROOT", settings.worker_workspaces_root),
+        ("ARGUS_WORKER_AGENT_IMAGE", settings.worker_agent_image),
+    ):
+        r.add(
+            env.lower(),
+            bool(value),
+            f"{env} is {'set' if value else 'not set'}",
+            f"Set {env} on the Argus process",
+        )
+    for check in capabilities.worker_runtime_checks(
+        settings.credential_proxy_bind is not None
+    ):
+        # The launch check is a standing fact of this build, not an operator fix.
+        if check.name == "credential_proxy":
+            r.merge(check)
+    if settings.worker_workspaces_root:
+        r.merge(
+            capabilities.path_check(
+                "worker_workspaces_root",
+                settings.worker_workspaces_root,
+                info.shares_filesystem,
+                is_dir=True,
+            ),
+            "Create the workspaces root directory",
+        )
+    if settings.worker_agent_image:
+        r.merge(
+            await _image(
+                targets,
+                f.host,
+                settings.worker_agent_image,
+                "worker_agent_image",
+                "",
+            ),
+            f"Load the worker agent image {settings.worker_agent_image} on the node",
+        )
+
+
 async def _judge_worker(
     settings: Settings, f: _Facts, targets: TargetRegistry, r: _Report
 ) -> list[ImageChoice]:
@@ -582,6 +653,8 @@ async def _judge(
             sandboxed = tpl.id == NANOCLAW_SANDBOX.id
             await _judge_nanoclaw(settings, f, targets, r, sandboxed=sandboxed)
             host_image, agent_image = _nanoclaw_images(settings, r, sandboxed)
+        elif tpl.id == NATIVE_WORKER.id:
+            await _judge_native_worker(settings, f, targets, r)
         else:
             images = await _judge_worker(settings, f, targets, r)
     if settings.launcher and r.missing:
@@ -672,6 +745,8 @@ async def catalog(
                         list(NANOCLAW_WORKER_CAPABILITIES)
                         if tpl.runtime == RuntimeKind.NANOCLAW
                         and tpl.id != NANOCLAW_ORCHESTRATOR.id
+                        else list(WORKER_CAPABILITIES)
+                        if tpl.runtime == RuntimeKind.WORKER
                         else []
                     ),
                     extra_hosts=list(EXTRA_HOSTS),
@@ -798,6 +873,26 @@ def build_pool(
                 runtime=settings.nanoclaw_docker_runtime if sandboxed else None,
             ),
             nanoclaw=_nanoclaw_options(settings, sandboxed),
+            target=TargetKind.DOCKER,
+            desired_replicas=desired,
+            max_replicas=cap,
+            env=env,
+            template=tpl.id,
+        )
+    if tpl.id == NATIVE_WORKER.id:
+        if req.image is not None:
+            raise ValidationFailedError(
+                "this template's image is fixed by the server", code="unknown_image"
+            )
+        return name, PoolUpsert(
+            runtime=RuntimeKind.WORKER,
+            image=settings.worker_host_image,
+            capabilities=adv.capabilities
+            if adv and adv.capabilities is not None
+            else list(tpl.defaults.capabilities),
+            agents_per_instance=1,
+            docker=DockerOptions(host=host, extra_hosts=extra_hosts),
+            worker=_worker_options(settings),
             target=TargetKind.DOCKER,
             desired_replicas=desired,
             max_replicas=cap,

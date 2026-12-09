@@ -252,10 +252,30 @@ def _validate_selector(
         )
 
 
+# Both runtimes stay valid while NanoClaw and the native worker coexist; a stored
+# "nanoclaw" value is never rewritten (native-worker spec 3.3).
+ChainRuntime = Literal["nanoclaw", "worker"]
+# Execution capability ids start with the runtime family that serves them. Old
+# `nanoclaw:*` ids and `worker:*` ids name the same role/adapter/provider triple.
+CAPABILITY_FAMILIES = ("nanoclaw", "worker")
+
+
+def is_execution_capability(capability: str) -> bool:
+    return capability.startswith(tuple(f"{f}:" for f in CAPABILITY_FAMILIES))
+
+
+def capability_key(capability: str) -> str:
+    """`role:adapter:provider` of an execution capability id of either family."""
+    for family in CAPABILITY_FAMILIES:
+        if capability.startswith(f"{family}:"):
+            return capability.removeprefix(f"{family}:")
+    return capability
+
+
 class SingleAlternative(ClosedModel):
     id: Identifier
     mode: Literal["single"]
-    runtime: Literal["nanoclaw"]
+    runtime: ChainRuntime
     harness: Selector
 
     @model_validator(mode="after")
@@ -267,7 +287,7 @@ class SingleAlternative(ClosedModel):
 class PairedAlternative(ClosedModel):
     id: Identifier
     mode: Literal["paired"]
-    runtime: Literal["nanoclaw"]
+    runtime: ChainRuntime
     harness: Selector
     executor: Selector
 
@@ -427,7 +447,7 @@ class ExecutionReportResult(ClosedModel):
 
 class ExecutionCapability(ClosedModel):
     id: str
-    runtime: Literal["nanoclaw"] = "nanoclaw"
+    runtime: ChainRuntime = "nanoclaw"
     role: Literal["harness", "executor"]
     adapter: str
     provider: str
@@ -442,33 +462,41 @@ class ExecutionCapability(ClosedModel):
     effort_unlisted_models: Literal["supported", "unverified"] | None = None
 
 
-EXECUTION_CAPABILITIES = [
-    ExecutionCapability.model_validate(
-        {
-            "id": f"nanoclaw:{role}:{adapter}:{provider}",
-            "role": role,
-            "adapter": adapter,
-            "provider": provider,
-            "model_sources": sorted(sources),
-            "modes": ["single", "paired"] if role == "harness" else ["paired"],
-            "excluded_harness_providers": ["local"]
-            if role == "executor" and adapter not in {"agent", "opencode", "dsh"}
-            else [],
-            "same_provider_same_account": role == "executor" and provider != "custom",
-            **(
-                {
-                    "efforts": effort.efforts,
-                    "effort_interface": effort.interface,
-                    "effort_model_rules": effort.model_rules,
-                    "effort_unlisted_models": effort.unlisted_models,
-                }
-                if (effort := _EFFORT.get((role, adapter, provider)))
-                else {}
-            ),
-        }
-    )
-    for (role, adapter, provider), sources in _SELECTOR_SOURCES.items()
-]
+def _capabilities(runtime: str) -> list[ExecutionCapability]:
+    return [
+        ExecutionCapability.model_validate(
+            {
+                "id": f"{runtime}:{role}:{adapter}:{provider}",
+                "runtime": runtime,
+                "role": role,
+                "adapter": adapter,
+                "provider": provider,
+                "model_sources": sorted(sources),
+                "modes": ["single", "paired"] if role == "harness" else ["paired"],
+                "excluded_harness_providers": ["local"]
+                if role == "executor" and adapter not in {"agent", "opencode", "dsh"}
+                else [],
+                "same_provider_same_account": role == "executor"
+                and provider != "custom",
+                **(
+                    {
+                        "efforts": effort.efforts,
+                        "effort_interface": effort.interface,
+                        "effort_model_rules": effort.model_rules,
+                        "effort_unlisted_models": effort.unlisted_models,
+                    }
+                    if (effort := _EFFORT.get((role, adapter, provider)))
+                    else {}
+                ),
+            }
+        )
+        for (role, adapter, provider), sources in _SELECTOR_SOURCES.items()
+    ]
+
+
+EXECUTION_CAPABILITIES = _capabilities("nanoclaw")
+# The same matrix under the native worker's prefix (native-worker spec 3.3).
+WORKER_EXECUTION_CAPABILITIES = _capabilities("worker")
 
 
 def required_capabilities(alternative: Alternative) -> set[str]:

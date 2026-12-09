@@ -8,6 +8,7 @@ from typing import Any
 import aiosqlite
 from argus_core.accounts import ENGINE_PROVIDERS
 from argus_core.agents import AgentState
+from argus_core.execution_chains import is_execution_capability
 from argus_core.tasks import Action, Task
 
 from argus_api.access import record_lease_grant
@@ -118,7 +119,7 @@ async def claim(
         route_caps = [
             c
             for c in capabilities
-            if c == "execution-chains-v1" or c.startswith("nanoclaw:")
+            if c == "execution-chains-v1" or is_execution_capability(c)
         ]
         await tx.conn.execute(
             "UPDATE agents SET capabilities=? WHERE id=?",
