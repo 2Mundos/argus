@@ -1490,7 +1490,9 @@ export interface paths {
          * Create Worker
          * @description Create a pool from a template and request its first workers, in one
          *     confirmed call. The pool is rebuilt server-side from the template; refusals
-         *     happen before anything is written. Success means *requested*.
+         *     happen before anything is written. Success means *requested*. The
+         *     `native-worker` template is refused with `409 worker_launch_host_only`: the
+         *     host launcher (`argus worker setup --native`) runs native workers.
          */
         post: operations["create_worker_api_fleet_workers_post"];
         delete?: never;
@@ -2024,7 +2026,9 @@ export interface paths {
         /**
          * Upsert Pool
          * @description Create or replace a pool definition, including its replica cap (admin only).
-         *     The reconciler converges instances to it within seconds. This replaces `env`
+         *     The reconciler converges instances to it within seconds. A `worker` pool
+         *     (registered by the host launcher) needs `desired_replicas` 0, else
+         *     `409 worker_launch_host_only`. This replaces `env`
          *     whole; PATCH changes single variables without resending the others.
          *     `422 inprocess_system_only` for the in-process target: only enabling the
          *     built-in orchestrator writes one.
@@ -2036,7 +2040,8 @@ export interface paths {
          * @description Delete a pool definition (admin only). `confirm_name` must equal the
          *     current name; `409 system_pool` for the internal orchestrator;
          *     `409 pool_in_use` while any instance is not terminated. Terminated instance
-         *     rows for the pool are removed with it.
+         *     rows for the pool are removed with it. For a `worker` pool this removes only
+         *     the definition: `argus worker remove` stops the host process.
          */
         delete: operations["delete_pool_api_pools__name__delete"];
         options?: never;
@@ -2085,7 +2090,8 @@ export interface paths {
          * Launch Worker
          * @description Request one more worker from the pool. Refused (nothing changes) when the
          *     node cannot start it now. Success means *requested*: the reconciler starts
-         *     the instance next pass; follow it in `/instances`.
+         *     the instance next pass; follow it in `/instances`. A `worker` runtime pool
+         *     is `409 worker_launch_host_only`: only the host launcher starts it.
          */
         post: operations["launch_worker_api_pools__name__launch_post"];
         delete?: never;
@@ -2107,6 +2113,7 @@ export interface paths {
          * Scale Pool
          * @description Set desired replicas. Orchestrators may scale up to `max_replicas`; asking
          *     for more opens a decision for a human (`decision_id`) instead of failing.
+         *     Scaling a `worker` pool above 0 is `409 worker_launch_host_only`.
          */
         post: operations["scale_pool_api_pools__name__scale_post"];
         delete?: never;

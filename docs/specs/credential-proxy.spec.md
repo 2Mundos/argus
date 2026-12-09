@@ -480,6 +480,9 @@ live check of each engine (below).
 - **Not resolvable yet.** A Cursor `api_key` account needs a network exchange
   for an access token, and repository leases are never issued today, so the
   resolver fails closed with `proxy_credential_unavailable` for both.
+  Decided 2026-12-09 ([native worker](native-worker.spec.md) 3.7, decision 4):
+  Cursor `api_key` accounts stay off native workers until Mode B lands; the
+  resolver does not perform the exchange before then.
 - **Forge host added at runtime.** The CA host set is fixed at start; a forge
   integration added while the API runs fails closed (opaque tunnel) until the
   next restart. Live reissue is not built.

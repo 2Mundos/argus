@@ -77,8 +77,6 @@ class FleetSettings:
     launcher: bool = False
     # Project runtimes are on: their builds are part of the start gate.
     project_runtime: bool = True
-    # True when ARGUS_CREDENTIAL_PROXY_BIND is set; required to start `worker` pools.
-    credential_proxy: bool = False
 
 
 @dataclass(frozen=True)
@@ -208,7 +206,11 @@ async def _decide(
                 )
                 terminated.append(inst["id"])
                 actions.append(_Stop(obs.ref))  # remove the exited container
-            elif inst["id"] in may_start and _start_due(inst, tx, settings):
+            elif (
+                pool.runtime != "worker"
+                and inst["id"] in may_start
+                and _start_due(inst, tx, settings)
+            ):
                 actions.append(_Start(inst["id"]))
         elif state == "running":
             if obs is None or obs.status == "exited":
@@ -308,18 +310,13 @@ async def _scale(tx: Tx, pool: Pool, settings: FleetSettings) -> list[_Start | _
         (pool.name,),
     ) as cur:
         live = list(await cur.fetchall())
-    desired = min(pool.desired_replicas, pool.max_replicas)
+    # The host launcher runs `worker` pools (native worker 3.6, decision 2):
+    # their desired replicas are never converged here, only wound down.
+    desired = (
+        0 if pool.runtime == "worker" else min(pool.desired_replicas, pool.max_replicas)
+    )
     actions: list[_Start | _Stop] = []
     if len(live) < desired:
-        if pool.runtime == "worker" and not settings.credential_proxy:
-            await _set_status(
-                tx,
-                pool.name,
-                "failing",
-                "credential_proxy_disabled: set ARGUS_CREDENTIAL_PROXY_BIND to run"
-                " native workers",
-            )
-            return []
         if hold := await _crash_loop_hold(tx, pool.name, settings):
             await _set_status(tx, pool.name, "failing", hold)
             return []
@@ -499,9 +496,7 @@ async def _act(
             (
                 ts(tx.now),
                 pool.image,
-                pool.nanoclaw.agent_image
-                if pool.nanoclaw
-                else (pool.worker.agent_image if pool.worker else None),
+                pool.nanoclaw.agent_image if pool.nanoclaw else None,
                 action.instance_id,
             ),
         )
@@ -525,18 +520,6 @@ async def _act(
             blocking.append(gone)
     if blocking:
         reason = "; ".join(c.detail for c in blocking)
-        async with db.write() as tx:
-            await tx.conn.execute(
-                "UPDATE instances SET last_error = ? WHERE id = ?",
-                (reason, action.instance_id),
-            )
-            await _set_status(tx, pool_name, "failing", reason)
-        return
-    if pool.runtime == "worker" and not settings.credential_proxy:
-        reason = (
-            "credential_proxy_disabled: set ARGUS_CREDENTIAL_PROXY_BIND to run"
-            " native workers"
-        )
         async with db.write() as tx:
             await tx.conn.execute(
                 "UPDATE instances SET last_error = ? WHERE id = ?",
@@ -578,7 +561,7 @@ async def _act(
 
 def _model_policy(pool: Pool, settings: FleetSettings) -> str | None:
     """The canonical policy JSON for a new instance; only its revision is logged."""
-    if pool.runtime not in ("nanoclaw", "worker") or settings.model_policy_path is None:
+    if pool.runtime != "nanoclaw" or settings.model_policy_path is None:
         return None
     try:
         policy, rev = model_policy.effective_env(settings.model_policy_path)

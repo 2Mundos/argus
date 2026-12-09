@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Pool, TemplateCatalog } from "../api";
-import { catalog, nanoclawCatalog, nativeWorkerCatalog } from "../catalogFixture";
+import { catalog, nanoclawCatalog } from "../catalogFixture";
 import { PoolEditor, resetSessionCatalogForTests } from "./PoolEditor";
 
 const net = vi.hoisted(() => {
@@ -472,72 +472,6 @@ describe("PoolEditor create", () => {
       env: {},
       desired_replicas: 0,
       max_replicas: 3,
-    });
-  });
-
-  it("creates a native worker pool with WorkerOptions when runtime=worker is selected", async () => {
-    const seen = serve(nativeWorkerCatalog(), () => json({ name: "nw" }));
-    render(<PoolEditor onClose={() => {}} />);
-    await userEvent.type(screen.getByLabelText("Name"), "nw");
-    await userEvent.selectOptions(screen.getByLabelText("Runtime"), "worker");
-    await userEvent.selectOptions(await screen.findByLabelText("Host image"), "argus-worker:dev");
-    await userEvent.selectOptions(
-      await screen.findByLabelText("Worker agent image"),
-      "argus-worker-agent:dev",
-    );
-    await userEvent.type(screen.getByLabelText("Workspaces root"), "/var/lib/argus/workspaces");
-    await save();
-    await waitFor(() => expect(writes(seen).length).toBe(1));
-    const [req] = writes(seen);
-    expect(req?.method).toBe("PUT");
-    expect(await req?.json()).toMatchObject({
-      runtime: "worker",
-      target: "docker",
-      image: "argus-worker:dev",
-      agents_per_instance: 1,
-      worker: {
-        workspaces_root: "/var/lib/argus/workspaces",
-        agent_image: "argus-worker-agent:dev",
-        checkpoint_dir: null,
-        workspace_recovery_dir: null,
-        keep_alive: true,
-        repositories: {},
-      },
-    });
-  });
-
-  it("edits a native worker pool and preserves untouched WorkerOptions", async () => {
-    const workerPool = {
-      ...pool,
-      name: "nw",
-      runtime: "worker",
-      image: "argus-worker:dev",
-      nanoclaw: null,
-      docker: { ...pool.docker, runtime: null, network: null },
-      worker: {
-        workspaces_root: "/var/lib/argus/workspaces",
-        agent_image: "argus-worker-agent:dev",
-        checkpoint_dir: "/var/lib/argus/ckpt",
-        workspace_recovery_dir: null,
-        keep_alive: true,
-        repositories: { demo: "https://github.com/org/demo" },
-      },
-      template: "native-worker",
-    } as unknown as Pool;
-    const seen = serve(nativeWorkerCatalog(), () => json(workerPool));
-    open(workerPool);
-    await screen.findByRole("option", { name: "argus-worker-agent:dev" });
-    await userEvent.click(screen.getByLabelText(/Keep worker alive/));
-    await save();
-    await waitFor(() => expect(writes(seen).length).toBe(1));
-    const [req] = writes(seen);
-    expect(req?.method).toBe("PATCH");
-    expect(await req?.json()).toEqual({
-      expected_version: "v1",
-      worker: {
-        ...workerPool.worker,
-        keep_alive: false,
-      },
     });
   });
 });

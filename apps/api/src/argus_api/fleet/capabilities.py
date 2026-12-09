@@ -20,7 +20,7 @@ from argus_core.fleet import (
 from argus_core.runtime import RuntimeSpecError, recipe_digest, resolve
 
 from argus_api.fleet import runtimes
-from argus_api.fleet.runtimes import session_quota_env
+from argus_api.fleet.runtimes import WORKER_LAUNCH_HOST_ONLY_MESSAGE, session_quota_env
 from argus_api.fleet.targets import Target, TargetError, TargetInfo, TargetRegistry
 from argus_api.runtime.gate import spec_of
 from argus_api.settings import service as settings_service
@@ -389,31 +389,30 @@ async def environment_checks(
     return checks, blocking
 
 
-def worker_runtime_checks(credential_proxy: bool) -> list[Check]:
-    """Checks for a `worker` pool that need no target: the Credential Proxy it
-    reaches Argus's accounts through."""
-    return [
-        Check(
-            name="credential_proxy",
-            ok=credential_proxy,
-            detail="the Credential Proxy listens (ARGUS_CREDENTIAL_PROXY_BIND is set)"
-            if credential_proxy
-            else "credential_proxy_disabled: set ARGUS_CREDENTIAL_PROXY_BIND to run"
-            " native workers",
-        ),
-    ]
-
-
 async def judge_pool(
     pool: Pool,
     targets: TargetRegistry,
     public_url_configured: bool,
     probed: tuple[TargetCapability, TargetInfo | None],
     env: Environment | None = None,
-    credential_proxy: bool = False,
 ) -> PoolCapability:
     cap, info = probed
     loc = _location(pool)
+    if pool.runtime == RuntimeKind.WORKER:
+        # Native worker 3.6, decision 2: the host launcher runs these; the API
+        # only shows them.
+        host_only = Check(
+            name="host_launcher", ok=False, detail=WORKER_LAUNCH_HOST_ONLY_MESSAGE
+        )
+        return PoolCapability(
+            name=pool.name,
+            target=pool.target,
+            runtime=pool.runtime,
+            launchable=False,
+            free_slots=0,
+            checks=[host_only],
+            blockers=[host_only.detail],
+        )
     blocking: list[Check] = []
     checks = [
         Check(
@@ -441,17 +440,6 @@ async def judge_pool(
     )
     if (quota := session_quota_check(pool)) is not None:
         checks.append(quota)
-    if pool.runtime == RuntimeKind.WORKER:
-        checks += worker_runtime_checks(credential_proxy)
-        if pool.docker.host is not None:
-            checks.append(
-                Check(
-                    name="same_host",
-                    ok=False,
-                    detail="native workers serve the API host only; remote Docker"
-                    " hosts are not supported",
-                )
-            )
     if info is not None:
         if pool.docker.runtime:
             have = pool.docker.runtime in info.runtimes
@@ -499,19 +487,6 @@ async def judge_pool(
                         is_dir=False,
                     )
                 )
-        if pool.runtime == RuntimeKind.WORKER and pool.worker:
-            fs = info.shares_filesystem
-            checks += [
-                path_check(
-                    "worker_workspaces_root",
-                    pool.worker.workspaces_root,
-                    fs,
-                    is_dir=True,
-                ),
-                await _image_check(
-                    targets, loc, pool.worker.agent_image, "worker_agent_image"
-                ),
-            ]
         if env is not None:
             found, blocking = await environment_checks(pool, env, targets.get(*loc))
             checks += found
@@ -539,7 +514,6 @@ async def discover(
     *,
     launcher: bool = False,
     env: Environment | None = None,
-    credential_proxy: bool = False,
 ) -> FleetCapabilities:
     locs = list(dict.fromkeys([("docker", None, None), *map(_location, pools)]))
     probed = dict(
@@ -555,7 +529,6 @@ async def discover(
                 public_url is not None,
                 probed[_location(p)],
                 env,
-                credential_proxy,
             )
             for p in pools
         )
@@ -573,9 +546,6 @@ async def discover_pool(
     targets: TargetRegistry,
     public_url: str | None,
     env: Environment | None = None,
-    credential_proxy: bool = False,
 ) -> PoolCapability:
     probed = await _probe(targets, _location(pool))
-    return await judge_pool(
-        pool, targets, public_url is not None, probed, env, credential_proxy
-    )
+    return await judge_pool(pool, targets, public_url is not None, probed, env)

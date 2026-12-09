@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-30
-updated: 2026-11-11
+updated: 2026-12-09
 ---
 
 # Onboarding
@@ -44,7 +44,11 @@ In scope:
    others (Cursor, custom). Cursor and Copilot cannot carry a worker alone.
 2. **Create a first worker.** The guided template form from the Agents view,
    unchanged (`GET /api/fleet/templates`, `POST /api/fleet/workers`), offering
-   ready worker templates including `native-worker` alongside NanoClaw.
+   the ready worker templates. `native-worker` stays listed but is guidance, not
+   a launch: choosing it shows "run `argus worker setup --native` on the machine
+   running Argus" and the `ARGUS_PUBLIC_URL` note, with no Create button (the
+   host launcher owns native workers; [native worker](native-worker.spec.md)
+   3.7, decision 2).
 3. **Start the internal orchestrator** (optional, skippable). Shows what it does
    and costs, an editable `orchestrator.daily_budget_usd`, and an Enable button
    that writes `orchestrator.enabled = true`. What it shows depends on

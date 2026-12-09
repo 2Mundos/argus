@@ -29,6 +29,13 @@ NANOCLAW_HOST_PIDS_LIMIT = 4096
 CUSTOM_BRIDGE_PORT = 3141
 # What a built-in instance gets as ARGUS_URL: it never uses a URL.
 BUILTIN_URL = "inprocess"
+# Native worker 3.6, decision 2: `worker` pools run as host processes the host
+# launcher supervises; the API, MCP and dashboard never start one.
+WORKER_LAUNCH_HOST_ONLY = "worker_launch_host_only"
+WORKER_LAUNCH_HOST_ONLY_MESSAGE = (
+    "worker pools are launched only by the host launcher: run"
+    " `argus worker setup --native` on the machine running Argus"
+)
 
 
 def descendant_label(pool: Pool) -> str | None:
@@ -98,6 +105,7 @@ def container_spec(
     `model_policy` (canonical JSON) becomes its ARGUS_MODEL_POLICY, fixed for the
     life of the container. `git_identity` (name, email) becomes the pinned
     ARGUS_GIT_AUTHOR_NAME/EMAIL; unset, the worker's git refuses to commit.
+    `worker`: never: the host launcher runs it (TargetError).
     `builtin`: the in-process orchestrator loop; its env names only who it is and
     how to register, and it reaches the app through an ASGI transport
     (builtin-orchestrator spec 3.2).
@@ -215,34 +223,7 @@ def container_spec(
                 env["ARGUS_CUSTOM_BRIDGE_CONTAINER"] = container_name(instance_id)
                 ports[f"{CUSTOM_BRIDGE_PORT}/tcp"] = (HOST_GATEWAY, None)
     elif pool.runtime == "worker":
-        w = pool.worker
-        if w is None:  # guarded by PoolUpsert; kept for a clear error on bad rows
-            raise TargetError("pool uses the worker runtime but has no worker options")
-        if bootstrap_tokens:
-            env["ARGUS_BOOTSTRAP_TOKEN"] = bootstrap_tokens[0]
-        env |= {
-            "ARGUS_WORKER_NAME": agent_name(pool.name, instance_id, worker_name),
-            "ARGUS_WORKER_INSTANCE": instance_id,
-            "ARGUS_WORKSPACES_ROOT": w.workspaces_root,
-            "ARGUS_AGENT_IMAGE": w.agent_image,
-            "ARGUS_KEEP_ALIVE": "1" if w.keep_alive else "0",
-            "ARGUS_REPOSITORIES_JSON": json.dumps(w.repositories, sort_keys=True),
-            "NO_PROXY": "host.docker.internal,127.0.0.1,localhost",
-        }
-        if model_policy is not None:
-            env["ARGUS_MODEL_POLICY"] = model_policy
-        if git_identity is not None:
-            env["ARGUS_GIT_AUTHOR_NAME"], env["ARGUS_GIT_AUTHOR_EMAIL"] = git_identity
-        mounts = [Mount(w.workspaces_root, w.workspaces_root, "rw")]
-        if w.checkpoint_dir:
-            env["ARGUS_CHECKPOINT_DIR"] = w.checkpoint_dir
-            env.setdefault("ARGUS_NODE_ID", f"argus-pool-{pool.name}")
-            mounts.append(Mount(w.checkpoint_dir, w.checkpoint_dir, "rw"))
-        if w.workspace_recovery_dir:
-            env["ARGUS_WORKSPACE_RECOVERY_DIR"] = w.workspace_recovery_dir
-            mounts.append(
-                Mount(w.workspace_recovery_dir, w.workspace_recovery_dir, "rw")
-            )
+        raise TargetError(WORKER_LAUNCH_HOST_ONLY_MESSAGE)
     elif pool.runtime != "plain":
         raise TargetError(f"runtime {pool.runtime!r} is not supported")
     return ContainerSpec(

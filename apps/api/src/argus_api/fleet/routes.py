@@ -72,7 +72,6 @@ async def fleet_capabilities(
         settings.public_url,
         launcher=settings.launcher,
         env=env,
-        credential_proxy=settings.credential_proxy_bind is not None,
     )
 
 
@@ -97,7 +96,9 @@ async def create_worker(
 ) -> CreateWorkerResult:
     """Create a pool from a template and request its first workers, in one
     confirmed call. The pool is rebuilt server-side from the template; refusals
-    happen before anything is written. Success means *requested*."""
+    happen before anything is written. Success means *requested*. The
+    `native-worker` template is refused with `409 worker_launch_host_only`: the
+    host launcher (`argus worker setup --native`) runs native workers."""
     if caller.scope is not Scope.ADMIN:
         if body.advanced is not None:
             raise ForbiddenError("advanced options need an admin token")
@@ -153,7 +154,9 @@ async def upsert_pool(
     caller: AdminDep,
 ) -> Pool:
     """Create or replace a pool definition, including its replica cap (admin only).
-    The reconciler converges instances to it within seconds. This replaces `env`
+    The reconciler converges instances to it within seconds. A `worker` pool
+    (registered by the host launcher) needs `desired_replicas` 0, else
+    `409 worker_launch_host_only`. This replaces `env`
     whole; PATCH changes single variables without resending the others.
     `422 inprocess_system_only` for the in-process target: only enabling the
     built-in orchestrator writes one."""
@@ -203,7 +206,8 @@ async def delete_pool(
     """Delete a pool definition (admin only). `confirm_name` must equal the
     current name; `409 system_pool` for the internal orchestrator;
     `409 pool_in_use` while any instance is not terminated. Terminated instance
-    rows for the pool are removed with it."""
+    rows for the pool are removed with it. For a `worker` pool this removes only
+    the definition: `argus worker remove` stops the host process."""
     async with db.write() as tx:
         await service.delete_pool(tx, name, confirm_name, caller.actor)
 
@@ -222,7 +226,8 @@ async def scale_pool(
     name: PoolName, body: ScaleRequest, db: DbDep, caller: ManagerDep
 ) -> ScaleResult:
     """Set desired replicas. Orchestrators may scale up to `max_replicas`; asking
-    for more opens a decision for a human (`decision_id`) instead of failing."""
+    for more opens a decision for a human (`decision_id`) instead of failing.
+    Scaling a `worker` pool above 0 is `409 worker_launch_host_only`."""
     async with db.read() as conn:
         await require_not_internal_orchestrator(conn, caller, action="scale_pool")
     async with db.write() as tx:
@@ -243,7 +248,8 @@ async def launch_worker(
 ) -> LaunchResult:
     """Request one more worker from the pool. Refused (nothing changes) when the
     node cannot start it now. Success means *requested*: the reconciler starts
-    the instance next pass; follow it in `/instances`."""
+    the instance next pass; follow it in `/instances`. A `worker` runtime pool
+    is `409 worker_launch_host_only`: only the host launcher starts it."""
     service.require_launch_precondition(
         body.expected_desired_replicas, body.unconditional
     )
@@ -253,13 +259,10 @@ async def launch_worker(
         env = await capabilities.load_environment(
             conn, project_runtime=settings.project_runtime
         )
+    service.require_not_worker_launch(pool.runtime)
     # Probed before the write: no target call inside a write transaction.
     verdict = await capabilities.discover_pool(
-        pool,
-        request.app.state.targets,
-        settings.public_url,
-        env,
-        credential_proxy=settings.credential_proxy_bind is not None,
+        pool, request.app.state.targets, settings.public_url, env
     )
     # A full pool is reported by the write below as `pool_at_capacity`.
     full = {c.detail for c in verdict.checks if c.name == "capacity"}
