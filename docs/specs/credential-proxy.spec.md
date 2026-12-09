@@ -505,7 +505,7 @@ the live check of each engine (below).
   The answer's `accessToken` must be a JWT with an `exp` beyond the 5-minute
   margin; the refresh token in the answer is dropped. The token is cached per
   account in memory only (a restart exchanges again), single-flight per
-  account, keyed by a hash of the key so a rotated key is exchanged on the next
+  account, held beside the key it came from, so a rotated key is exchanged on the next
   lease; an expired or margin-bound cached grant is exchanged again. Refusals are
   all `401 proxy_credential_unavailable`; the log names the account and a fixed
   reason (`key_rejected`, `exchange_unavailable`, `no_usable_token`), never the

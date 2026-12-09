@@ -11,7 +11,7 @@ text is logged or returned.
 from __future__ import annotations
 
 import asyncio
-import hashlib
+import hmac
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -49,10 +49,6 @@ class ExchangedToken:
     expires_at: datetime
 
 
-def _fingerprint(api_key: str) -> str:
-    return hashlib.sha256(api_key.encode()).hexdigest()
-
-
 class CursorExchanger:
     """Per-account in-memory cache of exchanged tokens with single-flight."""
 
@@ -66,7 +62,7 @@ class CursorExchanger:
         self._transport = transport
         self._now = now
         self._retry_delay_s = retry_delay_s
-        # account id -> (key fingerprint, token); a rotated key misses the cache.
+        # account id -> (key, token); a rotated key misses the cache. Memory only.
         self._cache: dict[str, tuple[str, ExchangedToken]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
@@ -80,12 +76,11 @@ class CursorExchanger:
         return token.expires_at - margin_for("cursor") > self._now()
 
     async def token_for(self, account_id: str, api_key: str) -> ExchangedToken:
-        fingerprint = _fingerprint(api_key)
-        if (token := self._hit(account_id, fingerprint)) is not None:
+        if (token := self._hit(account_id, api_key)) is not None:
             return token
         lock = self._locks.setdefault(account_id, asyncio.Lock())
         async with lock:
-            if (token := self._hit(account_id, fingerprint)) is not None:
+            if (token := self._hit(account_id, api_key)) is not None:
                 return token
             try:
                 token = await self._exchange(api_key)
@@ -97,12 +92,16 @@ class CursorExchanger:
                     exc.reason,
                 )
                 raise
-            self._cache[account_id] = (fingerprint, token)
+            self._cache[account_id] = (api_key, token)
             return token
 
-    def _hit(self, account_id: str, fingerprint: str) -> ExchangedToken | None:
+    def _hit(self, account_id: str, api_key: str) -> ExchangedToken | None:
         cached = self._cache.get(account_id)
-        if cached and cached[0] == fingerprint and self._usable(cached[1]):
+        if (
+            cached
+            and hmac.compare_digest(cached[0].encode(), api_key.encode())
+            and self._usable(cached[1])
+        ):
             return cached[1]
         return None
 
