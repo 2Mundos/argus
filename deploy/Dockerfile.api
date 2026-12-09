@@ -75,7 +75,7 @@ COPY --from=buildx --chmod=755 /buildx /usr/local/lib/docker/cli-plugins/docker-
 COPY deploy/litestream.yml /etc/litestream.yml
 COPY deploy/entrypoint.sh /usr/local/bin/argus-entrypoint
 COPY --from=build /app /app
-COPY integrations/nanoclaw/engines/model-policy.defaults.json /app/integrations/nanoclaw/engines/
+COPY packages/worker-tools/engines/model-policy.defaults.json /app/packages/worker-tools/engines/
 COPY --from=dashboard /src/apps/dashboard/dist /app/dashboard
 # The host launcher and every release's notes travel with the image, so
 # `argus update` installs the matching launcher and shows notes offline.

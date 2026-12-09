@@ -20,7 +20,8 @@ TASK_ENV = {
     "ARGUS_RUN_KEY": "r1:t1:abc",
 }
 
-ENGINES = Path(__file__).resolve().parents[1] / "engines"
+ENGINES = Path(__file__).resolve().parents[3] / "packages" / "worker-tools" / "engines"
+LAYER = Path(__file__).resolve().parents[1] / "engines"
 spec = importlib.util.spec_from_file_location(
     "repeat_guard", ENGINES / "repeat_guard.py"
 )
@@ -191,8 +192,8 @@ def test_hooks_are_registered():
 
 
 def test_image_installs_the_hook():
-    assert "repeat_guard.py" in (ENGINES / "Dockerfile.tools-layer").read_text()
-    assert "repeat_guard.py" in (ENGINES / "apply-tools-layer.sh").read_text()
+    assert "repeat_guard.py" in (LAYER / "Dockerfile.tools-layer").read_text()
+    assert "repeat_guard.py" in (LAYER / "apply-tools-layer.sh").read_text()
 
 
 def lines(file):

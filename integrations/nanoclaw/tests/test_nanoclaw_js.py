@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 NANOCLAW = Path(__file__).resolve().parents[1]
+TOOLS = Path(__file__).resolve().parents[3] / "packages" / "worker-tools"
 
 
 def _loopback_env() -> dict[str, str]:
@@ -18,8 +19,8 @@ def _loopback_env() -> dict[str, str]:
 
 def test_anthropic_redirect_allowlist() -> None:
     subprocess.run(
-        ["node", "--test", str(NANOCLAW / "engines/anthropic-redirect.test.mjs")],
-        cwd=NANOCLAW / "engines",
+        ["node", "--test", str(TOOLS / "engines/anthropic-redirect.test.mjs")],
+        cwd=TOOLS / "engines",
         check=True,
         env=_loopback_env(),
         timeout=60,
@@ -28,8 +29,8 @@ def test_anthropic_redirect_allowlist() -> None:
 
 def test_anthropic_openai_bridge() -> None:
     subprocess.run(
-        ["node", "--test", str(NANOCLAW / "engines/anthropic-openai-bridge.test.mjs")],
-        cwd=NANOCLAW / "engines",
+        ["node", "--test", str(TOOLS / "engines/anthropic-openai-bridge.test.mjs")],
+        cwd=TOOLS / "engines",
         check=True,
         env=_loopback_env(),
         timeout=60,

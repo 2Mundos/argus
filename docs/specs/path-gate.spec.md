@@ -86,14 +86,14 @@ only way to add an unusual file.
 
 - `scripts/check_paths.py`, `scripts/path_policy.json`, `scripts/check_changed.py`,
   `Makefile` (`lint`), `.github/workflows/quality.yaml`,
-  `integrations/nanoclaw/argus-task.mjs`, `integrations/nanoclaw/argus.ts`.
+  `packages/worker-tools/argus-task.mjs`, `integrations/nanoclaw/argus.ts`.
 - Tests: `scripts/test_check_paths.py`, `scripts/test_check_changed.py`,
-  `integrations/nanoclaw/argus-task.test.mjs`.
+  `packages/worker-tools/argus-task.test.mjs`.
 
 ## Verification boundary
 
 - Commands: `uv run pytest scripts/test_check_paths.py scripts/test_check_changed.py`;
-  `node --test integrations/nanoclaw/argus-task.test.mjs`;
+  `node --test packages/worker-tools/argus-task.test.mjs`;
   `python3 scripts/check_paths.py --all`.
 - Verified: each rule, rename and existing-file handling, the policy notice and the
   JSON shape on temporary git repos; the real tree at HEAD has zero violations;

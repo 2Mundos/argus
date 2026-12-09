@@ -209,7 +209,7 @@ for each; regenerated `openapi.json` and `schema.d.ts`.
 - Commands:
   - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_kinds_progress.py`
   - `pnpm --dir apps/dashboard test` (includes `milestones.test.tsx`)
-  - `node --test integrations/nanoclaw/engines/milestones.test.mjs`
+  - `node --test packages/worker-tools/engines/milestones.test.mjs`
   - `make test` runs the whole Python and Node suite.
 - Verified: unit and fake-API level only: the milestone API and model against an in-memory database, `milestones.mjs` through `node --test`, and the dashboard card and activity in jsdom tests.
 - Deterministic protocol evidence for `looping`: `tests/test_repeat_guard.py` runs the real hook and checks one record with the right identity; `argus-milestone-relay.test.ts` feeds it to the relay (one post at 8; stale, later-attempt, other-task, wrong-run-key and malformed lines post nothing). This is not proof of what a model sees; see the repeat-call draft.

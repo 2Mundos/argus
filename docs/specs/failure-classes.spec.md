@@ -595,7 +595,7 @@ because a probe there would falsely block credentials available only in the work
 See [custom accounts](custom-accounts.spec.md) for the authorization boundary.
 
 **Evidence matrix.** Each route has one of three statuses, kept in code as
-`PROBE_EVIDENCE` (`integrations/nanoclaw/engines/argus-delegate.mjs`) and printed,
+`PROBE_EVIDENCE` (`packages/worker-tools/engines/argus-delegate.mjs`) and printed,
 without reading any credential or making any request, by `argus-delegate --probe-matrix`:
 `proven` (a 401, 403 or 2xx was observed from the real gateway), `mocked-only` (the
 request and its classification are tested against mocks and local sockets only) and

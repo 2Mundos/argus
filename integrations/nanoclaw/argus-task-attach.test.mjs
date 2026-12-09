@@ -25,7 +25,7 @@ import {
   parseAttachRequest,
   resetAttachSpool,
 } from "./argus-attach-relay.ts";
-import { artifactName, EXIT, main } from "./argus-task.mjs";
+import { artifactName, EXIT, main } from "../../packages/worker-tools/argus-task.mjs";
 
 const scratch = mkdtempSync(join(tmpdir(), "argus-attach-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));

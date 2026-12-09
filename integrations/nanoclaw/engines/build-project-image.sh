@@ -7,6 +7,7 @@
 # printed, so `tag="$(build-project-image.sh radar argus-nanoclaw-agent:abc | tail -1)"` works.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+tools="$here/../../../packages/worker-tools"
 project="${1:?usage: build-project-image.sh PROJECT BASE_TAG}"
 base="${2:?usage: build-project-image.sh PROJECT BASE_TAG}"
 dockerfile="$here/projects/$project.Dockerfile"
@@ -15,11 +16,11 @@ dockerfile="$here/projects/$project.Dockerfile"
 suffix="${base##*:}"   # no ':' -> the whole ref
 suffix="${suffix//[^A-Za-z0-9_.-]/-}"
 tag="argus-nanoclaw-agent:$project-$suffix"
-gitea_src="$here/../gitea-api.mjs"
+gitea_src="$tools/gitea-api.mjs"
 [[ -f "$gitea_src" ]] || { echo "missing Gitea helper: $gitea_src" >&2; exit 2; }
 cp "$gitea_src" "$here/gitea-api.mjs"
-cp "$here/../github-api.mjs" "$here/github-api.mjs"
-cp "$here/../argus-task.mjs" "$here/argus-task.mjs"
+cp "$tools/github-api.mjs" "$here/github-api.mjs"
+cp "$tools/argus-task.mjs" "$here/argus-task.mjs"
 cleanup() { rm -f "$here/gitea-api.mjs" "$here/github-api.mjs" "$here/argus-task.mjs"; rm -rf "$here/.graft-stage"; }
 trap cleanup EXIT
 if [ "$project" = radar ]; then

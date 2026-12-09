@@ -14,7 +14,7 @@ from test_launch import ADMIN, agent_token, bearer
 
 FIXTURE = (
     Path(model_policy.__file__).resolve().parents[4]
-    / "integrations/nanoclaw/engines/model-policy.fixture.json"
+    / "packages/worker-tools/engines/model-policy.fixture.json"
 )
 POLICY = {
     "harness": {"codex": ["luna", "sol"], "claude": ["sonnet"]},

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Place argus-gitea-api and argus-github-api from integrations/nanoclaw/{gitea,github}-api.mjs.
+# Place argus-gitea-api and argus-github-api from packages/worker-tools/{gitea,github}-api.mjs.
 # github-api.mjs imports ./gitea-api.mjs, so both modules always land side by side.
 # Shared by install.sh, engines/install-engines.sh, apply-tools-layer.sh, and offline tests.
 #   install-gitea-api.sh copy-nanoclaw TARGET        → TARGET/container + TARGET/{src,dist}/channels
@@ -13,11 +13,12 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-src="$here/gitea-api.mjs"
-types="$here/gitea-api.d.mts"
-gh_src="$here/github-api.mjs"
-gh_types="$here/github-api.d.mts"
-task_src="$here/argus-task.mjs"
+tools="$here/../../packages/worker-tools"
+src="$tools/gitea-api.mjs"
+types="$tools/gitea-api.d.mts"
+gh_src="$tools/github-api.mjs"
+gh_types="$tools/github-api.d.mts"
+task_src="$tools/argus-task.mjs"
 for f in "$src" "$gh_src" "$task_src"; do [[ -f "$f" ]] || { echo "missing $f" >&2; exit 2; }; done
 
 cmd="${1:?usage: install-gitea-api.sh copy-nanoclaw|patch-nanoclaw-dockerfile|stage-engines|stage-tools-ctx|install-bin DEST}"

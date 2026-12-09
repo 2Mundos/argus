@@ -397,7 +397,7 @@ None.
 
 - Commands:
   - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_review_fix.py apps/api/tests/test_pre_merge_independent_review.py apps/api/tests/test_review_settle.py apps/api/tests/test_merge_resume.py apps/api/tests/test_review_executor_ran.py apps/api/tests/test_review_policy.py apps/api/tests/test_review_finding_verification.py apps/api/tests/test_review_rounds_api.py apps/api/tests/test_delivery_dispatch.py apps/api/tests/test_delivery_ladder.py apps/api/tests/test_execution_routes.py apps/api/tests/test_settings.py apps/api/tests/test_task_deliverable.py apps/api/tests/test_task_readiness.py`
-  - `node --test integrations/nanoclaw/argus-task-merge.test.mjs integrations/nanoclaw/argus-merge-auth-env.test.mjs`
+  - `node --test packages/worker-tools/argus-task-merge.test.mjs integrations/nanoclaw/argus-merge-auth-env.test.mjs`
   - `uv run ruff check` / `ruff format --check` / `uv run ty check`
   - `python3 scripts/check_specs.py && python3 scripts/validate_docs.py && python3 scripts/validate_language.py && python3 scripts/check_paths.py`
 - Verified: deterministic end-to-end pre-merge workflow against in-memory SQLite

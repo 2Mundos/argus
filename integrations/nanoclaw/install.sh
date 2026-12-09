@@ -7,14 +7,15 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+tools="$here/../../packages/worker-tools"  # Argus-owned in-container tools (moved out of this directory)
 target="${1:?usage: install.sh /path/to/nanoclaw}"
 [ -f "$target/src/channels/index.ts" ] || { echo "not a NanoClaw checkout: $target" >&2; exit 1; }
 
 mkdir -p "$target/dist/channels"
 for dir in "$target/src/channels" "$target/dist/channels"; do
-  cp "$here/engines/model-policy.mjs" "$here/engines/model-policy.defaults.json" "$dir/"
+  cp "$tools/engines/model-policy.mjs" "$tools/engines/model-policy.defaults.json" "$dir/"
 done
-cp "$here/engines/model-policy.d.mts" "$target/src/channels/"
+cp "$tools/engines/model-policy.d.mts" "$target/src/channels/"
 cp "$here/argus.ts" "$target/src/channels/argus.ts"
 cp "$here/argus-quota-resume.ts" "$target/src/channels/argus-quota-resume.ts"
 cp "$here/argus-quota-resume.test.ts" "$target/src/channels/argus-quota-resume.test.ts"
@@ -80,7 +81,7 @@ cp "$here/argus-guard.ts" "$target/src/channels/argus-guard.ts"
 cp "$here/argus-guard.test.ts" "$target/src/channels/argus-guard.test.ts"
 # The guard test asserts the shipped manifest registers the hook; keep the pair together.
 mkdir -p "$target/src/channels/engines"
-cp "$here/engines/claude-managed-settings.json" "$target/src/channels/engines/claude-managed-settings.json"
+cp "$tools/engines/claude-managed-settings.json" "$target/src/channels/engines/claude-managed-settings.json"
 cp "$here/argus.test.ts" "$target/src/channels/argus.test.ts"
 # Unknown steer outcomes (task steering spec 3.3-3.6), run by scripts/steer-unknown-e2e.sh.
 cp "$here/argus-steer-unknown.e2e.test.ts" "$target/src/channels/argus-steer-unknown.e2e.test.ts"
@@ -125,15 +126,15 @@ cp "$here/argus-opencode-stub.ts" "$target/src/gateway-providers/argus-opencode-
 cp "$here/argus-opencode-stub.test.ts" "$target/src/gateway-providers/argus-opencode-stub.test.ts"
 cp "$here/argus-claude-stub.ts" "$target/src/gateway-providers/argus-claude-stub.ts"
 cp "$here/argus-claude-stub.test.ts" "$target/src/gateway-providers/argus-claude-stub.test.ts"
-cp "$here/engines/anthropic-redirect.mjs" "$target/src/gateway-providers/anthropic-redirect.mjs"
+cp "$tools/engines/anthropic-redirect.mjs" "$target/src/gateway-providers/anthropic-redirect.mjs"
 mkdir -p "$target/src/gateway-providers/engines" "$target/dist/gateway-providers/engines"
 # cp takes one destination: copy into each directory separately.
 for dir in "$target/src/gateway-providers/engines" "$target/dist/gateway-providers/engines"; do
-  cp "$here/engines/account-settings.mjs" "$here/engines/anthropic-openai-bridge.mjs" "$dir/"
-  cp "$here/engines/opencode-gateway.mjs" "$dir/"
+  cp "$tools/engines/account-settings.mjs" "$tools/engines/anthropic-openai-bridge.mjs" "$dir/"
+  cp "$tools/engines/opencode-gateway.mjs" "$dir/"
 done
-cp "$here/engines/anthropic-openai-bridge.d.mts" "$target/src/gateway-providers/engines/"
-cp "$here/engines/opencode-gateway.d.mts" "$target/src/gateway-providers/engines/"
+cp "$tools/engines/anthropic-openai-bridge.d.mts" "$target/src/gateway-providers/engines/"
+cp "$tools/engines/opencode-gateway.d.mts" "$target/src/gateway-providers/engines/"
 cp "$here/argus-local-harness.ts" "$target/src/gateway-providers/argus-local-harness.ts"
 cp "$here/argus-local-harness.test.ts" "$target/src/gateway-providers/argus-local-harness.test.ts"
 cp "$here/argus-custom-harness.ts" "$target/src/gateway-providers/argus-custom-harness.ts"
@@ -144,12 +145,12 @@ cp "$here/argus-custom-bridge.test.ts" "$target/src/gateway-providers/argus-cust
 # installed directories that path, with types for tsc and the runtime copy in dist/.
 for dir in channels gateway-providers; do
   mkdir -p "$target/src/$dir/engines" "$target/dist/$dir/engines"
-  cp "$here/engines/anthropic-redirect.mjs" "$target/src/$dir/engines/anthropic-redirect.mjs"
-  cp "$here/engines/anthropic-redirect.mjs" "$target/dist/$dir/engines/anthropic-redirect.mjs"
-  cp "$here/engines/anthropic-redirect.d.mts" "$target/src/$dir/engines/anthropic-redirect.d.mts"
-  cp "$here/engines/opencode-gateway.mjs" "$target/src/$dir/engines/"
-  cp "$here/engines/opencode-gateway.d.mts" "$target/src/$dir/engines/"
-  cp "$here/engines/opencode-gateway.mjs" "$target/dist/$dir/engines/"
+  cp "$tools/engines/anthropic-redirect.mjs" "$target/src/$dir/engines/anthropic-redirect.mjs"
+  cp "$tools/engines/anthropic-redirect.mjs" "$target/dist/$dir/engines/anthropic-redirect.mjs"
+  cp "$tools/engines/anthropic-redirect.d.mts" "$target/src/$dir/engines/anthropic-redirect.d.mts"
+  cp "$tools/engines/opencode-gateway.mjs" "$target/src/$dir/engines/"
+  cp "$tools/engines/opencode-gateway.d.mts" "$target/src/$dir/engines/"
+  cp "$tools/engines/opencode-gateway.mjs" "$target/dist/$dir/engines/"
 done
 # The channel imports the harness helpers from its own directory.
 printf '%s\n' "export * from '../gateway-providers/argus-local-harness.js';" > "$target/src/channels/argus-local-harness.ts"
@@ -769,7 +770,7 @@ cp "$here/argus-codex-sandbox.ts" "$target/src/drivers/argus-codex-sandbox.ts"
 cp "$here/argus-codex-sandbox.test.ts" "$target/src/drivers/argus-codex-sandbox.test.ts"
 cp "$here/argus-codex-sandbox-composition.test.ts" "$target/src/argus-codex-sandbox-composition.test.ts"
 mkdir -p "$target/security"
-cp "$here/security/argus-codex-worker.seccomp.json" "$target/security/argus-codex-worker.seccomp.json"
+cp "$tools/security/argus-codex-worker.seccomp.json" "$target/security/argus-codex-worker.seccomp.json"
 
 # Idempotent and upgrading: also rewrites an earlier version of these hooks (patch-codex-sandbox.py).
 python3 "$here/patch-codex-sandbox.py" "$target"

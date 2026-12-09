@@ -317,7 +317,7 @@ Antigravity CLI (`argus-delegate agy`):
 
 - Commands:
   - `uv run pytest -q -p no:cacheprovider packages/core/tests/test_google_auth.py apps/api/tests/test_google_accounts.py`
-  - `node --test integrations/nanoclaw/engines/argus-delegate.test.mjs integrations/nanoclaw/engines/usage.test.mjs integrations/nanoclaw/engines/livelog.test.mjs`
+  - `node --test packages/worker-tools/engines/argus-delegate.test.mjs packages/worker-tools/engines/usage.test.mjs packages/worker-tools/engines/livelog.test.mjs`
   - `pnpm --filter @argus/dashboard exec vitest run src/views/AccountsGoogle.test.tsx src/views/Accounts.test.tsx`
   - `make check`
 - Verified: unit, fake-API, fake-ACP, and offline real-binary proxy/ACP probe level

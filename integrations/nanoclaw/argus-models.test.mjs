@@ -7,7 +7,7 @@ import { registerHooks, stripTypeScriptTypes } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { loadPolicy, selectModel } from "./engines/model-policy.mjs";
+import { loadPolicy, selectModel } from "../../packages/worker-tools/engines/model-policy.mjs";
 
 registerHooks({
   load(url, context, next) {
@@ -37,7 +37,7 @@ registerHooks({
     if (specifier === "./model-policy.mjs")
       return {
         shortCircuit: true,
-        url: new URL("./engines/model-policy.mjs", import.meta.url).href,
+        url: new URL("../../packages/worker-tools/engines/model-policy.mjs", import.meta.url).href,
       };
     const stubs = {
       "../db/messaging-groups.js":

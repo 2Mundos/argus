@@ -52,7 +52,7 @@ visibility](stall-visibility.spec.md), [task steering](task-steering.spec.md),
 
 ## 3.1 Shape
 
-One file, `integrations/nanoclaw/argus-task.mjs`, installed in agent images as
+One file, `packages/worker-tools/argus-task.mjs`, installed in agent images as
 `/usr/local/bin/argus-task` beside `gitea-api.mjs` and `github-api.mjs`, which it imports.
 It picks the forge client from the repository URL (`repositoryClient`), reads the same
 `ARGUS_REPOSITORY_URL` / `--repository` and `ARGUS_REPOSITORIES_JSON` allowlist as the
@@ -552,7 +552,7 @@ after a cap, a steer or an ambiguous response never merges twice. A steer ends t
 
 # 6. Implementation Consequences
 
-- `integrations/nanoclaw/argus-task.mjs`, `argus-task.test.mjs` and `argus-task-merge.test.mjs` (run by the root
+- `packages/worker-tools/argus-task.mjs`, `argus-task.test.mjs` and `argus-task-merge.test.mjs` (run by the root
   `pnpm test`); `github-api.mjs` flags contradictory check runs and `gitea-api.mjs` exports the
   merge-authorization check for `merge` (3.11). It ships through the tools layer (`Dockerfile.tools-layer`, staged by
   `install-gitea-api.sh stage-tools-ctx`), which provisioning applies to every agent
@@ -576,6 +576,6 @@ after a cap, a steer or an ambiguous response never merges twice. A steer ends t
 
 ## Verification boundary
 
-- Commands: `make test` (runs `integrations/nanoclaw/argus-task.test.mjs`, `argus-task-merge.test.mjs`, `argus-task-attach.test.mjs` and `argus-task-signals.test.ts`); `uv run pytest -q -p no:cacheprovider integrations/nanoclaw/tests/test_attach_packaging.py`.
+- Commands: `make test` (runs `packages/worker-tools/argus-task.test.mjs`, `argus-task-merge.test.mjs`, `argus-task-attach.test.mjs` and `argus-task-signals.test.ts`); `uv run pytest -q -p no:cacheprovider integrations/nanoclaw/tests/test_attach_packaging.py`.
 - Verified: unit and fixture level with a fake forge, an injected clock and a fake store; the attach CLI runs against the real bridge with a fake store.
 - Not verified: a real forge or CI provider, the helpers inside a deployed worker image, real harness CLIs, and production.

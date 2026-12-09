@@ -104,7 +104,7 @@ Make an OpenAI-compatible endpoint (presets: OpenRouter,
   `--model`; the account's role `model`; the [model policy](model-selection.spec.md)
   chain of the engine; the executor's native default.
 - **Engine use**:
-  - **Delegate** (`integrations/nanoclaw/engines/argus-delegate.mjs`): lease `settings`
+  - **Delegate** (`packages/worker-tools/engines/argus-delegate.mjs`): lease `settings`
     reach it as `executor_settings` in the pinned task context or as the JSON in
     `ARGUS_ACCOUNT_SETTINGS`; neither holds a secret. The key is read only from the
     environment variable `ARGUS_ACCOUNT_API_KEY`, never from argv, a file or the report.
@@ -182,7 +182,7 @@ Make an OpenAI-compatible endpoint (presets: OpenRouter,
 - Tests: `packages/core/tests/test_custom_accounts.py`,
   `apps/api/tests/test_custom_accounts.py` (in-process fake provider),
   `apps/api/tests/test_builtin_orchestrator_parts.py`,
-  `integrations/nanoclaw/engines/anthropic-openai-bridge.test.mjs`.
+  `packages/worker-tools/engines/anthropic-openai-bridge.test.mjs`.
 
 ## Verification boundary
 
@@ -214,7 +214,7 @@ mkdir -p "$TMPDIR/opencode-smoke"
 docker run --rm --network none --entrypoint node -e TMPDIR=/smoke \
   -v "$PWD:/repo:ro" -v "$TMPDIR/opencode-smoke:/smoke" \
   argus-nanoclaw-agent:da636a6 \
-  /repo/integrations/nanoclaw/engines/opencode-custom-smoke.mjs
+  /repo/packages/worker-tools/engines/opencode-custom-smoke.mjs
 ```
 
 The reproducible dummy gateway serves the exact OpenRouter host through a local

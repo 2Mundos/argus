@@ -188,7 +188,7 @@ the worker to pass it.
   `IndependentReviewSetting`; `on_parent_complete` records
   `review.steward_repair_pushed`.
 - `packages/core/src/argus_core/decisions.py`: gate `pr_not_ready`.
-- `integrations/nanoclaw/argus-task.mjs`: `deliver --undo-note`; PR comment create in
+- `packages/worker-tools/argus-task.mjs`: `deliver --undo-note`; PR comment create in
   `github-api.mjs` and `gitea-api.mjs` if missing.
 - Dashboard: the Reviews section and the settings field; `make openapi` if the
   setting model is on the wire.
@@ -200,8 +200,8 @@ the worker to pass it.
 
 - Commands: `uv run pytest apps/api/tests/test_review_settle.py
   apps/api/tests/test_pre_merge_independent_review.py apps/api/tests/test_settings.py`;
-  `node --test integrations/nanoclaw/argus-task.test.mjs
-  integrations/nanoclaw/github-api.test.mjs integrations/nanoclaw/gitea-api.test.mjs`;
+  `node --test packages/worker-tools/argus-task.test.mjs
+  packages/worker-tools/github-api.test.mjs packages/worker-tools/gitea-api.test.mjs`;
   `make openapi-check`.
 - Tests: each row of the 3.1 table; one repair per approval and the total
   cap; a spent budget; a repair that pushes nothing; one open decision per stop; a

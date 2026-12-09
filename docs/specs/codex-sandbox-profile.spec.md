@@ -29,12 +29,12 @@ architecture cannot enforce it, and the evidence required before relying on it.
 In scope:
 
 - The candidate artifacts in
-  [`integrations/nanoclaw/security/`](../../integrations/nanoclaw/security/):
+  [`packages/worker-tools/security/`](../../packages/worker-tools/security/):
   an AppArmor profile and a seccomp profile, each a small delta over the Docker
   defaults, with sources and hashes in
-  [`PROVENANCE.md`](../../integrations/nanoclaw/security/PROVENANCE.md).
+  [`PROVENANCE.md`](../../packages/worker-tools/security/PROVENANCE.md).
 - The operator procedure that would prove them, in
-  [`RUNBOOK.md`](../../integrations/nanoclaw/security/RUNBOOK.md), and the
+  [`RUNBOOK.md`](../../packages/worker-tools/security/RUNBOOK.md), and the
   offline checks (`scripts/validate-offline.sh`).
 - The per-worker opt-in that applies them (decision 4): where it is configured, how
   it reaches the container, and what it refuses.
@@ -175,7 +175,7 @@ In scope:
 
 # 6. Implementation Consequences
 
-Ready in code (verified offline by `integrations/nanoclaw/security/scripts/verify-install.sh`:
+Ready in code (verified offline by `packages/worker-tools/security/scripts/verify-install.sh`:
 install twice into a disposable pristine checkout, `tsc --noEmit`, the real driver and
 composition tests; and `UPGRADE_FROM=` an already-installed v1 checkout, which must end
 byte-identical to the pristine install):
@@ -187,7 +187,7 @@ byte-identical to the pristine install):
    `probe.sh` now treats a sandbox that does not bootstrap as `BOOTSTRAP-FAILED` (exit 3,
    every dependent check `NOT_EXECUTED`) and cannot pass a negative check that failed
    before its command started.
-3. `integrations/nanoclaw/security/acceptance.py` (+ `tests/test_security_acceptance.py`):
+3. `packages/worker-tools/security/acceptance.py` (+ `tests/test_security_acceptance.py`):
    the unified operator acceptance runner. It wraps the existing offline validator and
    `probe.sh` (it does not reimplement them), measures isolation from `/proc` and PATH,
    and writes a bounded JSON receipt. `make codex-security-acceptance` is the entry point.
@@ -208,7 +208,7 @@ dated report; narrow the `/**` mount rules; keep `off` only where architecture r
 ## Verification boundary
 
 - **Operator entry point:** `make codex-security-acceptance` runs
-  `integrations/nanoclaw/security/acceptance.py`. One runner covers both the sandbox
+  `packages/worker-tools/security/acceptance.py`. One runner covers both the sandbox
   profile and the trusted-hook proof ([codex-hook-trust](codex-hook-trust.spec.md)).
   - **Deterministic layer** (CI-safe with `--offline`): bun unit suites, the patcher
     pytest, `scripts/validate-offline.sh` when `apparmor_parser` and `jq` exist,
@@ -231,10 +231,10 @@ dated report; narrow the `/**` mount rules; keep `off` only where architecture r
     provider and does **not** prove the sandbox profile. A denial failure is
     `failed`, not a warning; `--offline` or missing tools leave it `pending`.
 - Other commands (detail under the runner, still valid alone):
-  - `integrations/nanoclaw/security/scripts/verify-install.sh <nanoclaw-git-checkout>`
-  - `integrations/nanoclaw/security/scripts/validate-offline.sh`
-  - `integrations/nanoclaw/security/scripts/probe.sh` (see
-    [RUNBOOK](../../integrations/nanoclaw/security/RUNBOOK.md))
+  - `packages/worker-tools/security/scripts/verify-install.sh <nanoclaw-git-checkout>`
+  - `packages/worker-tools/security/scripts/validate-offline.sh`
+  - `packages/worker-tools/security/scripts/probe.sh` (see
+    [RUNBOOK](../../packages/worker-tools/security/RUNBOOK.md))
 - Verified: offline / deterministic only on the current worker. The profile switch, the
   patches and the generated Docker options are tested with a recording Docker CLI
   (`integrations/nanoclaw/argus-codex-sandbox.test.ts`, `argus-codex-sandbox-composition.test.ts`).

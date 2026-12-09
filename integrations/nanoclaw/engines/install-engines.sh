@@ -10,6 +10,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+tools="$here/../../../packages/worker-tools"
 target="${1:?usage: install-engines.sh /path/to/nanoclaw}"
 skill="$target/.claude/skills/add-codex/SKILL.md"
 [ -f "$skill" ] || { echo "no add-codex skill in $target" >&2; exit 1; }
@@ -86,7 +87,7 @@ fs.writeFileSync(file, `${JSON.stringify(tools, null, 2)}\n`);
 JS
 
 # 3. image: the Cursor agent, Copilot CLI, Antigravity CLI, argus-delegate, the opt-in dsh install (ARGUS_DSH_ENABLED build arg), and a version smoke that fails the build
-cp "$here/install-cursor-agent.sh" "$here/install-copilot-cli.sh" "$here/install-agy.sh" "$here/install-muse.sh" "$here/../install-dsh.sh" "$here/argus-delegate.mjs" "$here/account-settings.mjs" "$here/opencode-gateway.mjs" "$here/anthropic-redirect.mjs" "$here/model-policy.mjs" "$here/model-policy.defaults.json" "$here/milestones.mjs" "$here/livelog.mjs" "$here/changes.mjs" "$here/usage.mjs" "$target/container/"
+cp "$here/install-cursor-agent.sh" "$here/install-copilot-cli.sh" "$here/install-agy.sh" "$here/install-muse.sh" "$here/../install-dsh.sh" "$tools/engines/argus-delegate.mjs" "$tools/engines/account-settings.mjs" "$tools/engines/opencode-gateway.mjs" "$tools/engines/anthropic-redirect.mjs" "$tools/engines/model-policy.mjs" "$tools/engines/model-policy.defaults.json" "$tools/engines/milestones.mjs" "$tools/engines/livelog.mjs" "$tools/engines/changes.mjs" "$tools/engines/usage.mjs" "$target/container/"
 bash "$here/../install-gitea-api.sh" stage-engines "$target"
 python3 "$here/patch-engines-dockerfile.py" "$target/container/Dockerfile"
 echo "engines overlay applied to $target"

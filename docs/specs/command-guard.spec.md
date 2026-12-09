@@ -35,7 +35,7 @@ bypass. Background: draft (removed; in git history),
 
 # 3. Decisions Made
 
-- **One source of truth.** `integrations/nanoclaw/engines/command_guard.py` holds
+- **One source of truth.** `packages/worker-tools/engines/command_guard.py` holds
   the catastrophic-command rules (`REASONS`, `check()`); the hook and the tests
   use the same module. Co-author trailer detection lives in
   `commit_attribution.py`, imported by the guard for Bash `git commit` one-liners
@@ -175,7 +175,7 @@ None.
 # 6. Implementation Consequences
 
 - `integrations/nanoclaw/argus-guard.ts` (presence check),
-  `integrations/nanoclaw/engines/command_guard.py`, `commit_attribution.py`,
+  `packages/worker-tools/engines/command_guard.py`, `commit_attribution.py`,
   `claude-managed-settings.json`, `argus-git`, `git-hooks/commit-msg`
 - `engines/Dockerfile.tools-layer` and `engines/apply-tools-layer.sh` install them.
 - `integrations/nanoclaw/argus-command-blocked.ts` (detection and posting),

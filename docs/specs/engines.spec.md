@@ -333,7 +333,7 @@ In scope:
 
 - Commands:
   - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_engines.py apps/api/tests/test_local_harness_routing.py`
-  - `node --test integrations/nanoclaw/engines/argus-delegate.test.mjs`
+  - `node --test packages/worker-tools/engines/argus-delegate.test.mjs`
   - `pnpm --filter @argus/dashboard exec vitest run src/views/Engines.test.tsx`
   - `make test` runs the whole Python and Node suite.
 - Verified: unit and fake-API level. Engine and executor status, readiness records and

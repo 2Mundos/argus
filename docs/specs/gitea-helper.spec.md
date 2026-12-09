@@ -16,7 +16,7 @@ logs, post a comment, or tell which agentic review covers the current head SHA. 
 spec widens the command set to cover the whole delivery cycle. The auth model, the
 repository allowlist, and the six existing commands and their output stay as they are.
 
-The helper is one self-contained file, `integrations/nanoclaw/gitea-api.mjs` (types in
+The helper is one self-contained file, `packages/worker-tools/gitea-api.mjs` (types in
 `gitea-api.d.mts`), installed in agent images as `/usr/local/bin/argus-gitea-api`. Its
 only dependency is the pinned `undici`.
 
@@ -173,8 +173,8 @@ matches the head, or the matching comment has no count, `finding_count` is `null
   `getRepository` returns the repository JSON. Reconciliation after ambiguous mutator
   failures is an internal/CLI concern (mutate + readback; CLI re-GETs after `update`).
   The constructor only gained an optional fourth `options` argument.
-- Tests (`integrations/nanoclaw/gitea-api.test.mjs`, fixtures in
-  `integrations/nanoclaw/fixtures/gitea-api/`) are offline and use a mocked fetch or a
+- Tests (`packages/worker-tools/gitea-api.test.mjs`, fixtures in
+  `packages/worker-tools/fixtures/gitea-api/`) are offline and use a mocked fetch or a
   local proxy. They run in `pnpm test`.
 - Installer acceptance is
   `integrations/nanoclaw/tests/test_gitea_api_install.py`, collected by `uv run pytest`.
@@ -210,7 +210,7 @@ matches the head, or the matching comment has no count, `finding_count` is `null
 
 - Commands:
   - `uv run pytest -q -p no:cacheprovider integrations/nanoclaw/tests/test_gitea_api_install.py`
-  - `pnpm test` runs `integrations/nanoclaw/gitea-api.test.mjs` among others.
+  - `pnpm test` runs `packages/worker-tools/gitea-api.test.mjs` among others.
   - `make test` runs the whole Python and Node suite.
 - Verified: fixture level only: `gitea-api.test.mjs` uses a mocked fetch or a local proxy with recorded fixtures, and the installer pytest runs the real `install.sh` against a disposable NanoClaw stub with fake `docker`/`podman`.
 - Not verified: the helper against a real Gitea server and real credentials; the rollout in the spec (rebuilt agent image, recreated workers) on a real node; production.

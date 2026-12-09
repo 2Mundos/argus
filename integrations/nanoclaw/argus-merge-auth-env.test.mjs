@@ -14,7 +14,7 @@ import {
   scopeMergeAuthorization,
   taskMayMerge,
 } from "./argus-merge-auth.ts";
-import { main } from "./github-api.mjs";
+import { main } from "../../packages/worker-tools/github-api.mjs";
 
 const NAMES = [
   "ARGUS_MERGE_AUTH_KEY",

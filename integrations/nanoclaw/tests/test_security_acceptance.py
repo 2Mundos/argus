@@ -10,7 +10,7 @@ from unittest import mock
 
 import pytest
 
-ACCEPTANCE = Path(__file__).resolve().parents[1] / "security" / "acceptance.py"
+ACCEPTANCE = Path(__file__).resolve().parents[3] / "packages" / "worker-tools" / "security" / "acceptance.py"
 spec = importlib.util.spec_from_file_location("codex_security_acceptance", ACCEPTANCE)
 assert spec and spec.loader
 acc = importlib.util.module_from_spec(spec)

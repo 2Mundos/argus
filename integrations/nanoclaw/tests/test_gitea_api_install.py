@@ -20,8 +20,9 @@ from pathlib import Path
 import pytest
 
 NANOCLAW = Path(__file__).resolve().parents[1]
-SOURCE = NANOCLAW / "gitea-api.mjs"
-TYPES = NANOCLAW / "gitea-api.d.mts"
+TOOLS = Path(__file__).resolve().parents[3] / "packages" / "worker-tools"
+SOURCE = TOOLS / "gitea-api.mjs"
+TYPES = TOOLS / "gitea-api.d.mts"
 HELPER = NANOCLAW / "install-gitea-api.sh"
 INSTALL_SH = NANOCLAW / "install.sh"
 INSTALL_ENGINES = NANOCLAW / "engines" / "install-engines.sh"
@@ -136,7 +137,7 @@ def test_installer_scripts_still_wire_gitea_api() -> None:
 
     apply = APPLY_TOOLS.read_text(encoding="utf-8")
     assert 'bash "$here/../install-gitea-api.sh" stage-tools-ctx "$ctx"' in apply
-    assert 'gitea_src="$here/../gitea-api.mjs"' in apply
+    assert 'gitea_src="$tools/gitea-api.mjs"' in apply
 
 
 @pytest.mark.parametrize(
@@ -364,7 +365,7 @@ def test_github_helper_installs_beside_the_gitea_module(tmp_path: Path) -> None:
     """argus-github-api imports ./gitea-api.mjs: every install places both modules."""
     github_source = SOURCE.with_name("github-api.mjs")
     env = _strip_proxy(os.environ.copy())
-    script = SOURCE.with_name("install-gitea-api.sh")
+    script = HELPER
     assert (
         _run(["bash", str(script), "install-bin", str(tmp_path)], env=env).returncode
         == 0
@@ -393,7 +394,7 @@ def test_github_helper_installs_beside_the_gitea_module(tmp_path: Path) -> None:
     task_help = _run([str(task), "--help"], env=env)
     assert task_help.returncode == 0, task_help.stderr
     assert task_help.stdout.startswith("usage: argus-task ")
-    engines = SOURCE.parent / "engines"
+    engines = NANOCLAW / "engines"
     assert (
         "COPY --chmod=0755 argus-task.mjs /usr/local/bin/argus-task"
         in (engines / "Dockerfile.tools-layer").read_text()
@@ -422,7 +423,7 @@ def test_copy_nanoclaw_places_runtime_modules_in_dist_channels(tmp_path: Path) -
     dist = root / "dist" / "channels"
     for name, source in (
         ("gitea-api.mjs", SOURCE),
-        ("github-api.mjs", NANOCLAW / "github-api.mjs"),
+        ("github-api.mjs", TOOLS / "github-api.mjs"),
     ):
         assert filecmp.cmp(dist / name, source, shallow=False), name
     # Import the installed artifact the way the compiled channel does.

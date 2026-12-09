@@ -11,7 +11,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-nc="$(cd "$here/../.." && pwd)"
+nc="$(cd "$here/../../../../integrations/nanoclaw" && pwd)"
 src="${1:?usage: verify-install.sh /path/to/nanoclaw-git-checkout [fixture-dir]}"
 commit="$(sed -n 's/^NANOCLAW_COMMIT="${NANOCLAW_COMMIT:-\([0-9a-f]*\)}"$/\1/p' "$nc/provision.sh")"
 [ -n "$commit" ] || { echo "FAIL: pinned NANOCLAW_COMMIT not found in provision.sh" >&2; exit 1; }
@@ -54,7 +54,7 @@ done
 [ "$(grep -c "securityProfiles" "$fx/src/drivers/types.ts")" -ge 2 ] || { echo "FAIL: types.ts capability" >&2; exit 1; }
 ! grep -q "assertDaemonSupportsProfile" "$fx/src/drivers/docker-driver.ts" || { echo "FAIL: stale v1 hook left in docker-driver.ts" >&2; exit 1; }
 [ "$(grep -c "argus-codex-sandbox" "$fx/src/drivers/docker-driver.ts")" = 1 ] || { echo "FAIL: docker-driver.ts patch not applied exactly once" >&2; exit 1; }
-cmp "$nc/security/argus-codex-worker.seccomp.json" "$fx/security/argus-codex-worker.seccomp.json"
+cmp "$here/../argus-codex-worker.seccomp.json" "$fx/security/argus-codex-worker.seccomp.json"
 # No blanket session ceiling (patch-no-session-ceiling.py): only the stale-claim path kills.
 ! grep -rqE "ABSOLUTE_CEILING_MS|kill-ceiling|absolute-ceiling" "$fx/src/reconcile-session.ts" "$fx/src/host-sweep.ts" \
   || { echo "FAIL: session ceiling left in reconcile-session.ts/host-sweep.ts" >&2; exit 1; }
