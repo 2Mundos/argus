@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from argus_api.db import Database
@@ -54,6 +55,7 @@ async def agent(db: Database) -> None:
 CURSOR = "api2.cursor.sh"
 SENTINEL = "sentinel-not-a-secret"
 REAL = "real-cursor-access-token"
+REAL_TOKEN = jwt(datetime.now(UTC) + timedelta(hours=1)).replace("sig", REAL)
 
 
 # ---------------------------------------------------------------- the CA
@@ -159,7 +161,12 @@ def test_connect_credential_is_derived_and_domain_separated(tmp_path: Path) -> N
     password = minter.connect_password("agent-1")
     assert TokenMinter(tmp_path / "proxy-ca").verify_connect("agent-1", password)
     assert minter.verify_connect("agent-2", password) is None
-    assert minter.verify_connect("agent-1", password[:-1] + "A") is None
+    assert (
+        minter.verify_connect(
+            "agent-1", password[:-1] + ("B" if password[-1] == "A" else "A")
+        )
+        is None
+    )
     assert minter.verify_connect("agent-1", "") is None
     lease_mac = minter.mint("agent-1").rpartition(".")[2]
     assert minter.verify_connect("agent-1", lease_mac) is None  # not a lease token
@@ -328,6 +335,16 @@ class Rig:
         return base64.b64encode(raw).decode()
 
 
+class RecordingStats(ProxyStats):
+    def __init__(self) -> None:
+        super().__init__()
+        self.observed: list[Observation] = []
+
+    def observe(self, obs: Observation) -> None:
+        self.observed.append(obs)
+        super().observe(obs)
+
+
 @pytest.fixture
 async def make_rig(
     tmp_path: Path, db: Database
@@ -336,27 +353,25 @@ async def make_rig(
     rigs: list[Rig] = []
 
     async def build(
-        resolver: object,
-        opener: object,
-        tunnel: object | None = None,
+        resolver: Any,
+        opener: Any,
+        tunnel: Any = None,
         hosts: set[str] | None = None,
     ) -> Rig:
         tokens = TokenMinter(tmp_path / "proxy-ca")
         ca = ProxyCA(tmp_path / "proxy-ca")
         ca.ensure(hosts or set())
-        stats = ProxyStats()
-        observed: list[Observation] = []
-        real_observe = stats.observe
-        stats.observe = lambda o: (observed.append(o), real_observe(o))[1]  # type: ignore[method-assign]
-        kwargs = {"open_tunnel": tunnel} if tunnel else {}
+        stats = RecordingStats()
+        observed = stats.observed
+        kwargs: dict[str, Any] = {"open_tunnel": tunnel} if tunnel else {}
         handler = ConnectHandler(
             tokens,
             resolver,
             ca,
             CryptographyLeafIssuer(ca),
-            stats,  # type: ignore[arg-type]
+            stats,
             open_upstream=opener,
-            **kwargs,  # type: ignore[arg-type]
+            **kwargs,
         )
         server = ProxyServer("127.0.0.1", 0, connect=handler, stats=stats)
         await server.start()
@@ -449,10 +464,8 @@ def get(path: str, host: str = CURSOR, extra: str = "") -> bytes:
 @pytest.fixture
 async def cursor_lease(db: Database) -> MemorySecretStore:
     store = MemorySecretStore()
-    token = jwt(datetime.now(UTC) + timedelta(hours=1)).replace("sig", REAL)
-    acct = await add_account(db, store, "cur", "cursor", {"accessToken": token})
+    acct = await add_account(db, store, "cur", "cursor", {"accessToken": REAL_TOKEN})
     await add_lease(db, acct, "lease-cur")
-    store.token = token  # type: ignore[attr-defined]
     return store
 
 
@@ -480,7 +493,7 @@ async def test_credential_host_is_terminated_and_the_real_token_injected(
     )
     assert (status, body) == (200, b"ok")
     sent = up.seen.heads[0]
-    assert f"Authorization: Bearer {cursor_lease.token}" in sent  # type: ignore[attr-defined]
+    assert f"Authorization: Bearer {REAL_TOKEN}" in sent
     assert SENTINEL not in up.seen.everything
     assert "also-sentinel" not in up.seen.everything
     assert "Proxy-Authorization" not in sent
