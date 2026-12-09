@@ -51,6 +51,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
+from native_channel_host import NativeChannelHost
 from test_integration_delivery import TOKEN, account, deliver, make_task, start, status
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -84,6 +85,9 @@ MCP_HOST = "mcp.example.test"
 INTERNAL = "internal.example.test"  # resolves to loopback: the route refuses it
 KUBECTL = os.environ.get("ARGUS_TEST_KUBECTL") or shutil.which("kubectl")
 NODE = shutil.which("node")
+# ARGUS_ACCEPTANCE_WORKER=1: the channel is the native worker's (argus_worker), in this
+# process, instead of NanoClaw's in node (scripts/integrations_acceptance.py --worker).
+NATIVE = os.environ.get("ARGUS_ACCEPTANCE_WORKER") == "1"
 
 
 def _host_ipv4() -> str | None:
@@ -104,7 +108,7 @@ _MISSING = [
     why
     for why, missing in (
         ("no kubectl (set ARGUS_TEST_KUBECTL or put it on PATH)", KUBECTL is None),
-        ("node runs the channel and its route", NODE is None),
+        ("node runs the channel and its route", NODE is None and not NATIVE),
         ("the route refuses loopback; no other IPv4 to relay on", HOST_IP is None),
     )
     if missing
@@ -520,7 +524,7 @@ process.stdout.write("\\nenv " + JSON.stringify(out.env) + "\\n");
 """
 
 
-class ChannelHost:
+class NodeChannelHost:
     """One worker's channel: the installer and the route in node, its Argus calls
     answered by the API as `agent`. `overrides` changes what delivery returns, as a
     tampered or misconfigured integration would."""
@@ -544,7 +548,7 @@ class ChannelHost:
         self._answers: set[asyncio.Task] = set()
         self._seq = 0
 
-    async def __aenter__(self) -> "ChannelHost":
+    async def __aenter__(self) -> "NodeChannelHost":
         hosts = {HOST: [HOST_IP], HOST_B: [HOST_IP], UNNAMED: [HOST_IP]}
         hosts[INTERNAL] = ["127.0.0.1"]
         hosts[MCP_HOST] = [HOST_IP]
@@ -662,6 +666,20 @@ class ChannelHost:
         env = json.loads(out.decode().strip().splitlines()[-1].removeprefix("env "))
         assert env["NO_PROXY"] == env["no_proxy"]
         return [h for h in env["NO_PROXY"].split(",") if h not in _HOOK_BASE]
+
+
+class NativeHost(NativeChannelHost):
+    def __init__(self, db, store, agent, *, mcp_ca=None, session=None) -> None:
+        hosts = {HOST: [HOST_IP], HOST_B: [HOST_IP], UNNAMED: [HOST_IP]}
+        hosts[INTERNAL] = ["127.0.0.1"]
+        hosts[MCP_HOST] = [HOST_IP]
+        super().__init__(
+            db, store, agent, hosts=hosts, mcp_host=MCP_HOST, mcp_ca=mcp_ca,
+            session=session,
+        )  # fmt: skip
+
+
+ChannelHost = NativeHost if NATIVE else NodeChannelHost
 
 
 async def kubectl(

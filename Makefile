@@ -46,7 +46,7 @@ test-k8s: ## Kubernetes target integration test; needs ARGUS_K8S_CONTEXT (use an
 	ARGUS_DOCKER_TESTS=1 $(UV) run pytest -q -p no:cacheprovider apps/api/tests/test_docker_integration.py -k kubernetes
 
 .PHONY: integrations-acceptance
-integrations-acceptance: ## Integration delivery acceptance on disposable TLS K8s/MCP services; ARGS="--nanoclaw DIR [--codex-runner DIR] [--out F]" (docs/specs/integrations.spec.md 3.6).
+integrations-acceptance: ## Integration delivery acceptance on disposable TLS K8s/MCP services; ARGS="--nanoclaw DIR [--codex-runner DIR] | --worker [DIR] [--out F]" (docs/specs/integrations.spec.md 3.6).
 	$(UV) run python scripts/integrations_acceptance.py $(ARGS)
 
 .PHONY: codex-security-acceptance

@@ -10,6 +10,18 @@ import record_transcript
 from record_transcript import MAX_BYTES, STDERR_MAX_BYTES, main, render, scrub, trim
 
 
+@pytest.fixture(autouse=True)
+def derive_through_the_patched_deriver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests stub `derive`; the default (native) deriver forwards to it, so the
+    recorder's own writing is what they test. The native deriver has its own tests
+    (test_derive_transcript.py)."""
+    monkeypatch.setattr(
+        record_transcript,
+        "derive_native",
+        lambda *a, **k: record_transcript.derive(*a, **k),
+    )
+
+
 def make_db(path: Path, lines: list[tuple[str, int, str, str]]) -> Path:
     db = sqlite3.connect(path)
     db.execute(
@@ -351,6 +363,7 @@ def test_text_engine_writes_redacted_stdout_txt_not_parsed(
     err = tmp_path / "run.err"
     err.write_bytes(b"Error: boom for pedro@example.com\n")
     argv = ["t1", "1", "copilot", "success", "--source", "task t1, copilot 1.0.105"]
+    argv += ["--derive", "nanoclaw"]
     argv += ["--db", str(db), "--root", str(tmp_path / "root"), "--stderr", str(err)]
     assert main(argv) == 0
     rows = (case / "stdout.txt").read_text().splitlines()

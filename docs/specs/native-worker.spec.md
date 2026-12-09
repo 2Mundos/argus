@@ -340,6 +340,16 @@ functional until Phase 6:
    Operator steps and gate figures: the
    [Phase 4 runbook](../runbooks/2026-12-09.native-worker-phase4.ref.md). The
    50-task live run has not happened.
+   *Gate checks without NanoClaw:* `make integrations-acceptance ARGS="--worker
+   [DIR]"` ([integrations](integrations.spec.md) 3.6) runs the Kubernetes and MCP
+   end-to-end scenarios against `argus_worker.integrations` in process, and
+   `scripts/check_engine_transcripts.py` / `scripts/record_transcript.py` derive
+   claude, codex, cursor and agy transcripts with `argus_worker` parsers
+   (`--derive worker`, the default). Still NanoClaw-only: the installed Codex
+   provider consuming the MCP session (skipped natively), `sessionTail.failure`
+   (generic-failure classifier, no Python port), and Copilot transcripts
+   (`--derive nanoclaw`, needs bun; the parser is not ported). These are gaps in
+   the gate, not passes.
 6. **Phase 5 (Default Flip & Deprecation Release):** *Progress:* multi-arch
    `argus-worker-agent` images are published by `.github/workflows/release.yaml` and
    pulled by the launcher (§3.2); the first real publish is the next tagged release.
