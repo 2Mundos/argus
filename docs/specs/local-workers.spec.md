@@ -44,8 +44,12 @@ at the same version as Argus.
   the runbook) stays for it.
 - No remote Docker hosts or Kubernetes: `worker setup` prepares this machine.
 - Native worker setup (`argus worker setup --native`): sets
-  `ARGUS_CREDENTIAL_PROXY_BIND` (`bridge_ip()` on Linux, `127.0.0.1` on
-  Docker Desktop), omits all `argus-onecli*`/PostgreSQL resources and
+  `ARGUS_CREDENTIAL_PROXY_PORT` (the API binds its own container address on it;
+  `deploy/entrypoint.sh` resolves the address) and
+  `ARGUS_CREDENTIAL_PROXY_ADVERTISE=<bridge_ip()>:10256`, publishes the port on
+  `127.0.0.1` and the bridge address only, refuses Docker Desktop (no single
+  address works for the host worker and task containers; see the native worker
+  spec), omits all `argus-onecli*`/PostgreSQL resources and
   `onecli.env`, creates the `native` pool with `WorkerOptions`, and supervises
   `argus-worker` resolved from `PATH` (default `argus worker setup` keeps
   NanoClaw + OneCLI unchanged; packaging `argus-worker` onto the host remains

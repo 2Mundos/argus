@@ -272,9 +272,9 @@ functional until Phase 6:
    hosts) otherwise; Dashboard (`pools.ts`, `catalogFixture.ts`,
    `views/PoolEditor.tsx`, `views/GuidedWorker.tsx`, `views/Onboarding.tsx`)
    creates and edits `worker` pools with `WorkerOptions`; and `deploy/argus`
-   adds `argus worker setup --native`, `status`, and `remove`, enabling
-   `ARGUS_CREDENTIAL_PROXY_BIND` on `bridge_ip()` (or loopback on Docker
-   Desktop) without OneCLI or PostgreSQL and supervising `argus-worker` from
+   adds `argus worker setup --native`, `status`, and `remove`, opening
+   the Credential Proxy on the API container's own address, advertised as
+   `bridge_ip():10256` (Linux Engine only), without OneCLI or PostgreSQL and supervising `argus-worker` from
    `PATH` while `argus worker remove --purge` retains `argus-onecli*` cleanup.
    Remaining for Phases 4–6: Phase 4 parity dogfooding gate (50+ real tasks on
    preview), Phase 5 default flip / `argus worker migrate` / multi-arch
@@ -321,12 +321,15 @@ functional until Phase 6:
   `reconciler.py` starts a `TargetKind.DOCKER` container on `pool.image`
   whenever `desired_replicas > 0`, whereas `argus-worker` currently runs as a
   host process under the launcher rather than a published host container.
-- **Containerized API proxy bind vs advertise (3e gap):** `ProxyServer` binds
-  to `ARGUS_CREDENTIAL_PROXY_BIND` and `delivered()` also uses it as the URL
-  handed to containers; inside a bridge-networked `argus` container started by
-  `deploy/argus`, binding directly to the host `bridge_ip()` fails unless the
-  container uses host networking or `apps/api` separates bind address from
-  advertised URL.
+- **Docker Desktop proxy address (open):** the advertised address is also
+  written into task containers, where `127.0.0.1` is the container itself, so
+  loopback only suits host processes. `host.docker.internal:10256` may serve
+  both on Desktop, but this was not verified, so `argus worker setup --native`
+  refuses Desktop rather than advertise a dead address. Note for the worker
+  side: `needs_host_gateway` (`sessions/bridge.py`) adds the host-gateway alias
+  only for local leases whose URL names `host.docker.internal`, so task
+  containers on Linux Engine get no such alias for the proxy; the Engine path
+  advertises the bridge IP and does not need it.
 - Should the worker pool get its own policy settings (`ARGUS_WORKER_*`
   allowlists) before the launcher exists, or is the Credential Proxy readiness
   check enough for 3a? 3a adds none.

@@ -243,9 +243,11 @@ Forge requests are matched after normalization, never on the raw path:
 
 - **Off unless a native worker needs it:** Controlled by
   `ARGUS_CREDENTIAL_PROXY_BIND` (default unset = disabled). The launcher sets
-  it, to the Docker bridge address (e.g. `172.17.0.1:10256`) or loopback plus
-  bridge, whenever it sets up a native worker on the API host; installs without
-  native workers never open it. Never `0.0.0.0`.
+  it, whenever it sets up a native worker on the API host, as the container's
+  own address (resolved by `deploy/entrypoint.sh` from a port the launcher
+  passes) and sets `ARGUS_CREDENTIAL_PROXY_ADVERTISE` to the published bridge
+  address (e.g. `172.17.0.1:10256`); installs without native workers never open
+  it. Never `0.0.0.0`. Docker Desktop is refused (see native-worker.spec.md).
 - **Co-located workers only:** Because the bind address is a local bridge,
   task containers on a remote Docker host cannot reach the proxy. Remote
   native workers are unsupported for now (§3.6).

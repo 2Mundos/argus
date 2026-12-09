@@ -337,12 +337,25 @@ nc_src() { printf '%s/%s/src' "$(nc_root)" "$1"; }
 ws_root() { printf '%s/workspaces' "$ARGUS_DATA_HOME"; }
 native_worker_bin() { command -v argus-worker 2>/dev/null || true; }
 
-native_proxy_bind() {
+# The API binds its own container address on this port; deploy/entrypoint.sh
+# resolves the address (the launcher cannot know it before `docker run`, and the
+# API refuses wildcards). Workers and task containers reach the published port
+# at the advertise address instead (credential-proxy.spec.md 3.4).
+NATIVE_PROXY_PORT=10256
+
+# `host:port` handed to workers: the bridge address the port is published on.
+# Docker Desktop has no such address that host processes and task containers
+# share (open question in native-worker.spec.md), so it is refused, never guessed.
+native_proxy_advertise() {
 	if desktop_engine; then
-		printf '127.0.0.1:10256'
-	else
-		printf '%s:10256' "$(bridge_ip)"
+		return 1
 	fi
+	printf '%s:%s' "$(bridge_ip)" "$NATIVE_PROXY_PORT"
+}
+
+native_proxy_require_engine() {
+	native_proxy_advertise >/dev/null ||
+		die "native workers are not supported on Docker Desktop yet: no single address reaches the credential proxy from both the host worker and task containers (see docs/specs/native-worker.spec.md); use a Linux Docker Engine host"
 }
 
 prepare_native_workers() {
@@ -682,12 +695,14 @@ start_container() {
 		fi
 		if [ "$ARGUS_WORKERS" = 1 ]; then
 			if [ "$ARGUS_WORKER_MODE" = native ]; then
-				proxy_bind=$(native_proxy_bind)
+				native_proxy_require_engine
+				advertise=$(native_proxy_advertise)
 				ws=$(ws_root)
-				set -- "$@" -p "127.0.0.1:10256:10256"
-				desktop_engine || set -- "$@" -p "$proxy_bind:10256"
+				set -- "$@" -p "127.0.0.1:$NATIVE_PROXY_PORT:$NATIVE_PROXY_PORT" \
+					-p "$(bridge_ip):$NATIVE_PROXY_PORT:$NATIVE_PROXY_PORT"
 				set -- "$@" -v "$ws:$ws" \
-					-e "ARGUS_CREDENTIAL_PROXY_BIND=$proxy_bind" \
+					-e "ARGUS_CREDENTIAL_PROXY_PORT=$NATIVE_PROXY_PORT" \
+					-e "ARGUS_CREDENTIAL_PROXY_ADVERTISE=$advertise" \
 					-e "ARGUS_WORKER_WORKSPACES_ROOT=$ws" \
 					-e "ARGUS_WORKER_AGENT_IMAGE=$(native_agent_image)"
 			else
@@ -1163,6 +1178,7 @@ native_worker_setup() {
 	take_lock
 	load_config
 	[ "$HAVE_CONFIG" = 1 ] || die "no install found at $ARGUS_HOME; run \`argus up\` first"
+	native_proxy_require_engine
 	worker_bin=$(native_worker_bin)
 	[ -n "$worker_bin" ] ||
 		die "argus-worker was not found on PATH; install argus-worker on this host and rerun \`argus worker setup --native\`"
@@ -1196,7 +1212,8 @@ worker_status() {
 		say "Agent image:   $(native_agent_image)"
 		ws=$(ws_root)
 		[ -d "$ws" ] && say "Workspaces:    $ws" || say "Workspaces:    missing ($ws); run \`argus up\`"
-		say "Proxy bind:    $(native_proxy_bind)"
+		say "Proxy bind:    container address, port $NATIVE_PROXY_PORT (resolved at start)"
+		say "Proxy advertise: $(native_proxy_advertise || printf unsupported)"
 		if pid=$(native_worker_pid); then
 			say "Worker:        running (pid $pid)"
 		else

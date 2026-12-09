@@ -1536,7 +1536,12 @@ def _stop_fake_worker(env: Env) -> None:
 def test_non_native_install_never_opens_credential_proxy(env: Env) -> None:
     env.install("v0.8.0")
     e = arg_env(env.run_args())
-    assert "ARGUS_CREDENTIAL_PROXY_BIND" not in e
+    for name in (
+        "ARGUS_CREDENTIAL_PROXY_BIND",
+        "ARGUS_CREDENTIAL_PROXY_PORT",
+        "ARGUS_CREDENTIAL_PROXY_ADVERTISE",
+    ):
+        assert name not in e
     assert not any(":10256" in a for a in env.run_args())
 
 
@@ -1548,14 +1553,8 @@ def test_native_worker_setup_requires_argus_worker_on_path(env: Env) -> None:
     assert env.config().get("ARGUS_WORKER_MODE", "") == ""
 
 
-@pytest.mark.parametrize(
-    ("engine", "expected_bind"),
-    [("Ubuntu 24.04", "172.17.0.1:10256"), ("Docker Desktop", "127.0.0.1:10256")],
-)
-def test_native_worker_setup_configures_proxy_pool_and_process(
-    env: Env, engine: str, expected_bind: str
-) -> None:
-    env.state["engine"] = engine
+def test_native_worker_setup_configures_proxy_pool_and_process(env: Env) -> None:
+    env.state["engine"] = "Ubuntu 24.04"
     env.install("v0.8.0")
     captured = _install_fake_argus_worker(env)
     try:
@@ -1577,15 +1576,17 @@ def test_native_worker_setup_configures_proxy_pool_and_process(
         args = env.run_args()
         e = arg_env(args)
         ws_dir = env.data_home / "argus" / "workspaces"
-        assert e["ARGUS_CREDENTIAL_PROXY_BIND"] == expected_bind
+        # The API binds its own container address, resolved by the entrypoint; the
+        # launcher passes only the port and never a bridge, loopback or wildcard bind.
+        assert "ARGUS_CREDENTIAL_PROXY_BIND" not in e
+        assert e["ARGUS_CREDENTIAL_PROXY_PORT"] == "10256"
+        assert e["ARGUS_CREDENTIAL_PROXY_ADVERTISE"] == "172.17.0.1:10256"
+        assert not any("0.0.0.0" in a for a in args)
         assert e["ARGUS_WORKER_AGENT_IMAGE"] == f"{NATIVE_AGENT}:v0.8.0"
         assert e["ARGUS_WORKER_WORKSPACES_ROOT"] == str(ws_dir)
         assert "ARGUS_NANOCLAW_ONECLI_URL" not in e
         assert "127.0.0.1:10256:10256" in args
-        if engine == "Ubuntu 24.04":
-            assert f"{expected_bind}:10256" in args
-        else:
-            assert "172.17.0.1:10256:10256" not in args
+        assert "172.17.0.1:10256:10256" in args
 
         pool = env.state["pools"]["native"]
         assert pool["runtime"] == "worker"
@@ -1608,7 +1609,8 @@ def test_native_worker_setup_configures_proxy_pool_and_process(
 
         status = env.run("worker", "status")
         assert "Worker mode:   native" in status.stdout
-        assert f"Proxy bind:    {expected_bind}" in status.stdout
+        assert "Proxy bind:    container address, port 10256" in status.stdout
+        assert "Proxy advertise: 172.17.0.1:10256" in status.stdout
         assert f"Worker:        running (pid {pid})" in status.stdout
 
         _stop_fake_worker(env)
@@ -1616,6 +1618,16 @@ def test_native_worker_setup_configures_proxy_pool_and_process(
         assert "Worker:        stopped" in stopped_status.stdout
     finally:
         _stop_fake_worker(env)
+
+
+def test_native_worker_setup_refused_on_docker_desktop(env: Env) -> None:
+    env.state["engine"] = "Docker Desktop"
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    r = env.run("worker", "setup", "--native", "-y", ok=False)
+    assert "not supported on Docker Desktop" in r.stderr
+    assert env.config().get("ARGUS_WORKER_MODE", "") == ""
+    assert not any(":10256" in a for a in env.run_args())
 
 
 def test_native_worker_remove_and_purge_cleans_onecli_leftovers(env: Env) -> None:
