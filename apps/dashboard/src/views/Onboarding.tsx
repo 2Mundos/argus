@@ -72,17 +72,25 @@ export function OnboardingWizard({
   const [budget, setBudget] = useState("5");
   const [enabling, setEnabling] = useState(false);
 
-  // The starting step is chosen once per opening, when its status first arrives. A later
-  // status refresh must not undo a step the person picked since.
+  // The starting step is chosen once per opening. A requested step needs no status, so it is
+  // applied at once: waiting for the status would let it overwrite a step picked while the
+  // status was still loading. Otherwise the first incomplete step is chosen when the status
+  // first arrives. Later status refreshes never undo a step the person picked.
   const startChosen = useRef(false);
   useEffect(() => {
     if (!open) {
       startChosen.current = false;
       return;
     }
-    if (!status || startChosen.current) return;
+    if (startChosen.current) return;
+    if (initialStep !== undefined) {
+      startChosen.current = true;
+      setStep(initialStep);
+      return;
+    }
+    if (!status) return;
     startChosen.current = true;
-    setStep(initialStep ?? firstIncompleteStep(status));
+    setStep(firstIncompleteStep(status));
   }, [open, status, initialStep]);
 
   // Enabling ends when the refreshed status shows the orchestrator (or the request fails),
