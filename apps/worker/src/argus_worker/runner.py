@@ -8,7 +8,7 @@ stub. The container never gets the Docker socket and never gets a host-held secr
 
 import asyncio
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -23,6 +23,13 @@ _SECRET_NAME = re.compile(
 )
 _ALLOWED_TOKEN_PREFIX = "ARGUS_PROXY_TOKEN"  # noqa: S105 - an env name, not a secret
 _FORBIDDEN_NAMES = frozenset({"ARGUS_AGENT_TOKEN", "ARGUS_BOOTSTRAP_TOKEN"})
+_NON_SECRET_NAMES = frozenset(
+    {
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+        "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+        "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS",
+    }
+)
 
 
 class SpecError(ValueError):
@@ -55,23 +62,25 @@ class ContainerSpec:
     seccomp_profile: Path | None = None
     apparmor_profile: str | None = None
     codex_bwrap: bool = False
+    host_gateway: bool = False  # resolve host.docker.internal to the Docker host
 
 
 class DockerCli(Protocol):
-    async def run(self, *args: str) -> tuple[int, str, str]:
-        """Run `docker <args>`: (exit code, stdout, stderr)."""
+    async def run(self, *args: str, stdin: str | None = None) -> tuple[int, str, str]:
+        """Run `docker <args>`: (exit code, stdout, stderr). `stdin` is piped in."""
         ...
 
 
 class SubprocessDocker:
-    async def run(self, *args: str) -> tuple[int, str, str]:
+    async def run(self, *args: str, stdin: str | None = None) -> tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
             "docker",
             *args,
+            stdin=asyncio.subprocess.PIPE if stdin is not None else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, err = await proc.communicate()
+        out, err = await proc.communicate(stdin.encode() if stdin is not None else None)
         return proc.returncode or 0, out.decode(), err.decode()
 
 
@@ -85,17 +94,34 @@ class ExitInfo:
     oom_killed: bool = False
 
 
+def check_env(
+    env: Mapping[str, str],
+    forbidden_values: Sequence[str] = (),
+    opaque_values: Collection[str] = (),
+) -> None:
+    """Refuse an env that would hand a process a credential. A credential-shaped name
+    is allowed only as the proxy token prefix, or (`opaque_values`, for an engine's
+    own variable such as `ANTHROPIC_API_KEY`) carrying a proxy token or a sentinel."""
+    for name, value in env.items():
+        if name in _FORBIDDEN_NAMES:
+            raise SpecError(f"{name} never enters the container")
+        if value and value in forbidden_values:
+            raise SpecError(f"{name} carries a secret the host holds")
+        if (
+            name in _NON_SECRET_NAMES
+            or not _SECRET_NAME.search(name)
+            or name.startswith(_ALLOWED_TOKEN_PREFIX)
+        ):
+            continue
+        if value not in opaque_values:
+            raise SpecError(f"{name} looks like a credential; use a proxy lease")
+
+
 def validate_spec(spec: ContainerSpec, forbidden_values: Sequence[str] = ()) -> None:
     for mount in spec.mounts:
         if "docker.sock" in mount.source or "docker.sock" in mount.target:
             raise SpecError("the Docker socket is never mounted into the container")
-    for name, value in spec.env.items():
-        if name in _FORBIDDEN_NAMES:
-            raise SpecError(f"{name} never enters the container")
-        if _SECRET_NAME.search(name) and not name.startswith(_ALLOWED_TOKEN_PREFIX):
-            raise SpecError(f"{name} looks like a credential; use a proxy lease")
-        if value and value in forbidden_values:
-            raise SpecError(f"{name} carries a secret the host holds")
+    check_env(spec.env, forbidden_values)
     if spec.codex_bwrap and (spec.seccomp_profile is None or not spec.apparmor_profile):
         raise SpecError("the Codex bwrap hook needs the seccomp and AppArmor profiles")
 
@@ -128,6 +154,8 @@ def build_run_args(spec: ContainerSpec) -> list[str]:
         args += ["--security-opt", f"seccomp={spec.seccomp_profile}"]
     if spec.apparmor_profile:
         args += ["--security-opt", f"apparmor={spec.apparmor_profile}"]
+    if spec.host_gateway:
+        args += ["--add-host", "host.docker.internal:host-gateway"]
     env = dict(spec.env)
     if spec.codex_bwrap:
         env["ARGUS_CODEX_SANDBOX"] = "bwrap"

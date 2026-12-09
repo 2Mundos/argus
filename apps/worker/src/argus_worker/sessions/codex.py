@@ -1,0 +1,245 @@
+"""Codex (`codex exec --json`) as an `Engine`, with the bwrap sandbox and hook trust.
+
+The seccomp and AppArmor profiles are applied to the container at start (`runner`,
+`packages/worker-tools/security/`); a Codex turn refuses to run unless the container
+carries the bwrap marker. The command guard is a `PreToolUse` hook in
+`~/.codex/hooks.json` that Codex skips unless it is trusted, so the adapter trusts
+exactly that hook through `codex app-server` (`hooks/list`, `config/batchWrite`) and
+fails closed before the first turn (codex-hook-trust spec).
+"""
+
+import json
+import re
+from datetime import datetime
+from typing import Any
+
+from argus_core.accounts import AccountLease
+from argus_core.quota import QuotaHit, auth_expired_output, sanitize_notice
+
+from argus_worker.sessions import wiring
+from argus_worker.sessions.base import SessionContext
+from argus_worker.sessions.claude import tail
+from argus_worker.sessions.engine import ENVIRONMENT, Command, EngineError, Outcome, Run
+from argus_worker.sessions.exec import ExecResult
+from argus_worker.sessions.failures import codex_quota, derive_codex, json_objects
+from argus_worker.sessions.usage import parse_usage
+from argus_worker.sessions.wiring import HOME, File, Wiring
+
+GUARD_SCRIPT = "/usr/local/lib/argus/command_guard.py"
+GUARD_COMMAND = f"python3 {GUARD_SCRIPT}"
+GUARD_TIMEOUT_S = 10
+GUARD_MATCHER = "Bash"  # Codex names its shell tool "Bash" for hook matchers
+HOOKS_PATH = f"{HOME}/.codex/hooks.json"
+HASH = re.compile(r"sha256:[0-9a-f]{64}")
+AUTH_REJECTED = re.compile(r"unexpected status (?:401|403)\b|\b401 Unauthorized", re.I)
+
+
+def hooks_json() -> str:
+    return json.dumps(
+        {
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": GUARD_MATCHER,
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": GUARD_COMMAND,
+                                "timeout": GUARD_TIMEOUT_S,
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+    )
+
+
+def trust_error(text: str) -> EngineError:
+    return EngineError(ENVIRONMENT, f"env_guard_missing: Codex hook trust: {text}")
+
+
+def rpc_stdin(method: str, params: dict[str, Any]) -> str:
+    """One app-server session: the `initialize` handshake, then one request (id 2)."""
+    lines = [
+        {
+            "id": 1,
+            "method": "initialize",
+            "params": {"clientInfo": {"name": "argus-worker", "version": "0"}},
+        },
+        {"method": "initialized"},
+        {"id": 2, "method": method, "params": params},
+    ]
+    return "".join(json.dumps(m) + "\n" for m in lines)
+
+
+async def rpc(
+    ctx: SessionContext, env: dict[str, str], method: str, params: dict[str, Any]
+) -> Any:
+    result = await ctx.exec.run(
+        ["codex", "app-server", "--listen", "stdio://"],
+        env=env,
+        stdin=rpc_stdin(method, params),
+    )
+    for msg in json_objects(result.stdout):
+        if msg.get("id") == 2:
+            if "error" in msg:
+                err = msg["error"]
+                raise trust_error(
+                    f"{method} failed: {err.get('message') if isinstance(err, dict) else err}"
+                )
+            return msg.get("result")
+    raise trust_error(f"{method} returned no response (exit {result.code})")
+
+
+def _listed(result: Any, cwd: str) -> list[dict[str, Any]]:
+    data = result.get("data") if isinstance(result, dict) else None
+    if not isinstance(data, list):
+        raise trust_error("hooks/list returned no data")
+    entry = next((d for d in data if isinstance(d, dict) and d.get("cwd") == cwd), None)
+    entry = entry or (data[0] if data else None)
+    if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+        raise trust_error("hooks/list returned no hooks array")
+    if entry.get("errors"):
+        raise trust_error(
+            f"hooks/list reported errors: {json.dumps(entry['errors'])[:300]}"
+        )
+    return [h for h in entry["hooks"] if isinstance(h, dict)]
+
+
+def _is_guard(hook: dict[str, Any]) -> bool:
+    return (
+        hook.get("eventName") == "preToolUse"
+        and hook.get("command") == GUARD_COMMAND
+        and hook.get("matcher") == GUARD_MATCHER
+        and hook.get("source") == "user"
+        and hook.get("sourcePath") == HOOKS_PATH
+    )
+
+
+async def establish_hook_trust(
+    ctx: SessionContext, env: dict[str, str], cwd: str
+) -> None:
+    """Trust the guard hook by the hash Codex computed, then read it back. Raises
+    unless the hook is listed, enabled and `trusted` (no thread starts otherwise)."""
+    probe = await ctx.exec.run(["test", "-r", GUARD_SCRIPT])
+    if probe.code != 0:
+        raise trust_error(f"{GUARD_SCRIPT} is missing from this image")
+    hooks = _listed(await rpc(ctx, env, "hooks/list", {"cwds": [cwd]}), cwd)
+    guard = next((h for h in hooks if _is_guard(h)), None)
+    if guard is None:
+        raise trust_error(f"the guard hook is not registered in {HOOKS_PATH}")
+    if not guard.get("enabled"):
+        raise trust_error("the guard hook is disabled")
+    status = guard.get("trustStatus")
+    if status != "trusted":
+        if status not in ("untrusted", "modified"):
+            raise trust_error(f"the guard hook has trust status {status!r}")
+        digest = guard.get("currentHash")
+        if not isinstance(digest, str) or not HASH.fullmatch(digest):
+            raise trust_error("the guard hook has an unusable hash")
+        await rpc(
+            ctx,
+            env,
+            "config/batchWrite",
+            {
+                "edits": [
+                    {
+                        "keyPath": "hooks.state",
+                        "mergeStrategy": "upsert",
+                        "value": {guard["key"]: {"trusted_hash": digest}},
+                    }
+                ],
+                "reloadUserConfig": True,
+            },
+        )
+    after = next(
+        (
+            h
+            for h in _listed(await rpc(ctx, env, "hooks/list", {"cwds": [cwd]}), cwd)
+            if _is_guard(h)
+        ),
+        None,
+    )
+    if (
+        after is None
+        or not after.get("enabled")
+        or after.get("trustStatus") != "trusted"
+    ):
+        shown = after.get("trustStatus") if after else "not listed"
+        raise trust_error(
+            f"the guard hook is {shown} after trusting; refusing to start a thread"
+        )
+
+
+async def require_bwrap(ctx: SessionContext) -> None:
+    result = await ctx.exec.run(["sh", "-c", 'test "$ARGUS_CODEX_SANDBOX" = bwrap'])
+    if result.code != 0:
+        raise EngineError(
+            ENVIRONMENT,
+            "env_guard_missing: Codex needs the bwrap sandbox profile on the container "
+            "(set ARGUS_WORKER_CODEX_BWRAP=1 with the seccomp and AppArmor profiles)",
+        )
+
+
+class CodexEngine:
+    name = "codex"
+    resumable = True
+
+    def wiring(self, lease: AccountLease, ctx: SessionContext) -> Wiring:
+        w = wiring.codex(lease, ctx.proxy)
+        w.files.append(File(HOOKS_PATH, hooks_json()))
+        return w
+
+    async def prepare(self, ctx: SessionContext, env: dict[str, str]) -> None:
+        await require_bwrap(ctx)
+        await establish_hook_trust(ctx, env, ctx.workdir)
+
+    def command(self, run: Run) -> Command:
+        shared = ["--json", "--skip-git-repo-check"]
+        if run.model:
+            shared += ["-m", run.model]
+        if run.effort:
+            shared += ["-c", f'model_reasoning_effort="{run.effort}"']
+        if run.session_id:
+            return Command(
+                ("codex", "exec", "resume", *shared, run.session_id, "-"),
+                stdin=run.prompt,
+            )
+        return Command(
+            (
+                "codex",
+                "exec",
+                *shared,
+                "-C",
+                run.workdir,
+                "-s",
+                "workspace-write",
+                "-",
+            ),
+            stdin=run.prompt,
+        )
+
+    def parse(self, result: ExecResult, now: datetime) -> Outcome:
+        o = derive_codex(json_objects(result.stdout))
+        usage = parse_usage("codex", result.stdout)
+        hit = codex_quota(o, now)
+        if hit is not None:
+            return Outcome("quota", hit.reason, hit, o.thread_id, usage)
+        if o.turn_failed or (result.code != 0 and o.last_message is None):
+            text = (
+                o.error
+                or tail(result.stderr)
+                or f"codex exited with code {result.code}"
+            )
+            if auth_expired_output(text) is not None:
+                exp = QuotaHit(sanitize_notice(text), None, "auth_expired")
+                return Outcome("quota", exp.reason, exp, o.thread_id, usage)
+            kind = "auth" if AUTH_REJECTED.search(text) else "fail"
+            return Outcome(kind, text, session_id=o.thread_id, usage=usage)
+        return Outcome(
+            "complete", o.last_message or "", session_id=o.thread_id, usage=usage
+        )
+
+    async def close(self) -> None:
+        return None

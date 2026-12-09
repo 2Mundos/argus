@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-17
-updated: 2026-11-16
+updated: 2026-12-09
 ---
 
 # Cursor accounts: import, executor lease, delegated CLI
@@ -120,6 +120,11 @@ on create and replace, and deliver it to the **delegated** Cursor CLI
   `argus-cursor-stub.ts`, `argus.ts` (executor lease),
   `argus-delegate` (`prepareExecutorEnv`, `--trust`, private `CURSOR_CONFIG_DIR`),
   `install.sh` hooks into `onecli.ts`.
+- Native worker (`apps/worker`): `sessions/cursor.py` and `sessions/wiring.py`
+  write the non-secret sentinel `auth.json` and `cli-config.json` and wire
+  [credential proxy](credential-proxy.spec.md) Mode B (`HTTPS_PROXY` CONNECT
+  scoped to `api2.cursor.sh`) for subscription tokens; host-side `api_key`
+  exchange belongs in `apps/api/proxy/resolver.py` and remains open.
 - **Acceptance (automated)**: `make check`; channel/gateway tests after
   `install.sh` into a NanoClaw checkout; fake-credential delegate/proxy probes
   in the integration scripts (no live Cursor model in CI).

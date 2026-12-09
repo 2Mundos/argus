@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-19
-updated: 2026-11-27
+updated: 2026-12-09
 ---
 
 # Google (Antigravity) accounts: import, harness and executor lease, delegated CLI
@@ -32,7 +32,8 @@ Antigravity CLI (`argus-delegate agy`):
   the `executor` lease role may select one next to the engine's account.
 - **Delivery**: the NanoClaw channel (trusted host) writes the credential into
   the OneCLI vault using generic path-scoped secrets. The worker holds only a
-  **non-secret sentinel** (the native credential proxy's CONNECT mode can swap it, see [credential proxy](credential-proxy.spec.md) §3.2), and the gateway injects the real credential on the
+  **non-secret sentinel** (native worker: `apps/worker/src/argus_worker/sessions/agy.py`
+  writes the sentinel files and uses the native credential proxy's CONNECT mode, see [credential proxy](credential-proxy.spec.md) §3.2; `paired.py` forwards sentinel env for `argus-delegate agy`), and the gateway injects the real credential on the
   wire for the hosts and paths `agy` authenticates against (§3, delivery). The
   real key or OAuth token never enters the container, image, checkout or a log.
 - **Selection**: both engine and executor leases pick the best usable account across

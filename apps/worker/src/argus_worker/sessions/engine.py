@@ -1,0 +1,311 @@
+"""The engine session: one CLI run per turn inside the attempt's container.
+
+An `Engine` knows one CLI: its credential wiring, its command line and how to read
+its output. `EngineSession` is the `Session` the loop drives. A turn is one
+`docker exec` of the CLI; a steer or a lease swap starts the next turn, resumed on
+the engine's own session id where the CLI has one. The session derives only
+`complete`, `fail` and `quota`: asks, blocks and progress come with the relays
+(phase 3d), so the engine's final message is the result summary.
+"""
+
+import asyncio
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Literal, Protocol
+
+from argus_core.accounts import AccountLease
+from argus_core.quota import QuotaHit
+from argus_core.tasks import ClaimedTask, TaskResult
+
+from argus_worker.runner import DockerError
+from argus_worker.sessions.base import Directive, SessionContext
+from argus_worker.sessions.exec import ExecResult
+from argus_worker.sessions.usage import Usage
+from argus_worker.sessions.wiring import Wiring, WiringError
+
+log = logging.getLogger("argus_worker")
+
+COMMIT_ATTRIBUTION_RULE = (
+    "A commit message you create must not contain a Co-Authored-By: trailer, or any "
+    "other co-author or attribution trailer. Do not add one yourself, and do not ask a "
+    "delegated executor to add one. This covers new commits only: never rewrite history "
+    "or strip trailers from existing commits, and keep the project's configured git "
+    "author and committer unchanged."
+)
+
+# Fail reasons an adapter picks (task failure classes): a route the worker cannot
+# serve is a failed runtime switch; a missing prerequisite is the worker environment.
+UNSUPPORTED = "runtime_switch_failed"
+ENVIRONMENT = "worker_env"
+
+
+class EngineError(Exception):
+    """The attempt cannot run this engine. `reason` is the fail reason; the text names
+    the cause in a stable `code: detail` form."""
+
+    def __init__(self, reason: str, text: str) -> None:
+        super().__init__(text)
+        self.reason = reason
+        self.text = text
+
+
+@dataclass(frozen=True)
+class Run:
+    prompt: str
+    model: str | None
+    workdir: str
+    session_id: str | None = None
+    effort: str | None = None
+
+
+@dataclass(frozen=True)
+class Command:
+    argv: tuple[str, ...]
+    stdin: str | None = None
+    env: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Outcome:
+    kind: Literal["complete", "fail", "quota", "auth"]
+    text: str = ""
+    quota: QuotaHit | None = None
+    session_id: str | None = None
+    usage: Usage | None = None
+
+
+class Engine(Protocol):
+    name: str  # the engine in the usage vocabulary: claude, codex, agent, agy, muse
+    resumable: bool
+
+    def wiring(self, lease: AccountLease, ctx: SessionContext) -> Wiring: ...
+
+    async def prepare(self, ctx: SessionContext, env: dict[str, str]) -> None:
+        """Checks and files the engine needs before its first turn (raise `EngineError`)."""
+        ...
+
+    def command(self, run: Run) -> Command: ...
+
+    def parse(self, result: ExecResult, now: datetime) -> Outcome: ...
+
+    async def close(self) -> None: ...
+
+
+def task_env(task: ClaimedTask) -> dict[str, str]:
+    """The non-secret per-task env the in-image tools read (guard switch, git author)."""
+    env: dict[str, str] = {}
+    if not task.command_guard_enabled:
+        env["ARGUS_COMMAND_GUARD"] = "0"
+    if task.git_identity:
+        env["ARGUS_GIT_AUTHOR_NAME"] = task.git_identity.get("name", "")
+        env["ARGUS_GIT_AUTHOR_EMAIL"] = task.git_identity.get("email", "")
+    return {k: v for k, v in env.items() if v}
+
+
+def build_prompt(task: ClaimedTask) -> str:
+    parts = [COMMIT_ATTRIBUTION_RULE, f"# {task.title}", task.spec]
+    if task.acceptance:
+        parts.append("Acceptance:\n" + "\n".join(f"- {a}" for a in task.acceptance))
+    return "\n\n".join(p for p in parts if p)
+
+
+class EngineSession:
+    """A `Session` over one `Engine`. The extra wiring (an executor's env and files)
+    comes from `more`, called per lease change."""
+
+    def __init__(
+        self,
+        engine: Engine | None,
+        task: ClaimedTask,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+        more: Callable[[SessionContext], Wiring] | None = None,
+        resolve_engine: Callable[[AccountLease], tuple[Engine, str | None]]
+        | None = None,
+    ) -> None:
+        self.engine = engine
+        self.task = task
+        self.model = model
+        self.effort = effort
+        self.more = more
+        self._resolve_engine = resolve_engine
+        self.ctx: SessionContext | None = None
+        self.env: dict[str, str] = {}
+        self.session_id: str | None = None
+        self.usage: list[Usage] = []  # parsed per turn; the relays that send it are 3d
+        self._out: asyncio.Queue[Directive | None] = asyncio.Queue()
+        self._pending: list[str] = []
+        self._turn: asyncio.Task[None] | None = None
+        self._awaiting_lease = False
+        self._last_text = ""
+
+    def attach(self, ctx: SessionContext) -> None:
+        self.ctx = ctx
+
+    # -- Session -----------------------------------------------------------------
+
+    async def start(self, task: ClaimedTask, env: dict[str, str]) -> None:
+        try:
+            await self._wire()
+        except (EngineError, WiringError, DockerError) as err:
+            self._out.put_nowait(self._refusal(err))
+            return
+        self._launch(build_prompt(task))
+
+    async def next_directive(self) -> Directive | None:
+        return await self._out.get()
+
+    async def inject(self, message: str) -> None:
+        self._pending.append(message)
+        if self._awaiting_lease or (self._turn is not None and not self._turn.done()):
+            return  # the next turn takes it: after the lease swap, or the running turn
+        self._launch(self._take_pending())
+
+    async def apply_lease(self, lease: AccountLease) -> None:
+        ctx = self._ctx()
+        ctx.leases["engine"] = lease
+        try:
+            await self._wire()
+        except (EngineError, WiringError, DockerError) as err:
+            self._out.put_nowait(self._refusal(err))
+            return
+        self._awaiting_lease = False
+        self._launch(self._take_pending() if self._pending else "Continue the task.")
+
+    async def flush(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        if self._turn is not None and not self._turn.done():
+            self._turn.cancel()
+            await asyncio.gather(self._turn, return_exceptions=True)
+        if self.engine is not None:
+            await self.engine.close()
+
+    # -- turns -------------------------------------------------------------------
+
+    def _ctx(self) -> SessionContext:
+        if self.ctx is None:
+            raise EngineError(
+                ENVIRONMENT, "worker_env: the session has no container context"
+            )
+        return self.ctx
+
+    async def _wire(self) -> None:
+        ctx = self._ctx()
+        lease = ctx.leases.get("engine")
+        if lease is None:
+            raise EngineError(
+                ENVIRONMENT, "worker_env: the attempt has no engine lease"
+            )
+        if self._resolve_engine is not None:
+            next_engine, next_model = self._resolve_engine(lease)
+            if self.engine is not None and (
+                type(self.engine) is not type(next_engine)
+                or getattr(self.engine, "provider", None)
+                != getattr(next_engine, "provider", None)
+            ):
+                await self.engine.close()
+                self.session_id = None
+            self.engine = next_engine
+            self.model = next_model
+        if self.engine is None:
+            raise EngineError(
+                ENVIRONMENT, "worker_env: the session has no engine adapter"
+            )
+        w = self.engine.wiring(lease, ctx)
+        if self.more is not None:
+            w.merge(self.more(ctx))
+        ctx.exec.allow(w.opaque)
+        for f in w.files:
+            await ctx.exec.write_file(f.path, f.content, f.mode)
+        self.env = {**task_env(self.task), **w.env}
+        await self.engine.prepare(ctx, self.env)
+
+    def _take_pending(self) -> str:
+        text = "\n\n".join(self._pending)
+        self._pending.clear()
+        if self.engine is not None and self.engine.resumable and self.session_id:
+            return text
+        # No session to resume: carry the earlier output into the fresh run.
+        return (
+            f"{build_prompt(self.task)}\n\nEarlier output:\n{self._last_text}\n\n{text}"
+        )
+
+    def _launch(self, prompt: str) -> None:
+        self._turn = asyncio.create_task(self._run(prompt))
+
+    async def _run(self, prompt: str) -> None:
+        ctx = self._ctx()
+        try:
+            assert self.engine is not None
+            cmd = self.engine.command(
+                Run(prompt, self.model, ctx.workdir, self.session_id, self.effort)
+            )
+            result = await ctx.exec.run(
+                cmd.argv, env={**self.env, **cmd.env}, stdin=cmd.stdin, cwd=ctx.workdir
+            )
+            outcome = self.engine.parse(result, ctx.now())
+        except (EngineError, DockerError) as err:
+            self._out.put_nowait(self._refusal(err))
+            return
+        except Exception:
+            log.exception("engine turn crashed")
+            self._out.put_nowait(None)
+            return
+        await self._finish(outcome)
+
+    async def _finish(self, o: Outcome) -> None:
+        if o.session_id:
+            self.session_id = o.session_id
+        if o.usage is not None:
+            self.usage.append(o.usage)
+        self._last_text = o.text or self._last_text
+        if o.kind == "complete" and self._pending:
+            self._launch(self._take_pending())  # a steer landed mid-turn: keep going
+            return
+        if o.kind == "quota" and o.quota is not None:
+            self._awaiting_lease = True
+            self._out.put_nowait(
+                Directive("quota", o.quota.reason, until=o.quota.until, quota=o.quota)
+            )
+        elif o.kind == "auth":
+            await self._report_auth()
+            self._out.put_nowait(Directive("fail", o.text, reason="provider_failure"))
+        elif o.kind == "complete":
+            self._out.put_nowait(
+                Directive(
+                    "complete", o.text, result=TaskResult(summary=o.text or "done")
+                )
+            )
+        else:
+            self._out.put_nowait(Directive("fail", o.text, reason="worker_fail"))
+
+    async def _report_auth(self) -> None:
+        ctx = self._ctx()
+        lease = ctx.leases.get("engine")
+        if ctx.reporter is None or lease is None:
+            return
+        try:
+            await ctx.reporter.auth_rejected(
+                lease.account_id,
+                {
+                    "task_id": self.task.id,
+                    "attempt": self.task.attempt,
+                    "role": "engine",
+                    "source": "log",
+                },
+            )
+        except Exception:
+            log.exception("reporting the auth rejection failed")
+
+    @staticmethod
+    def _refusal(err: Exception) -> Directive:
+        if isinstance(err, EngineError):
+            return Directive("fail", err.text, reason=err.reason)
+        if isinstance(err, WiringError):
+            return Directive("fail", str(err), reason=err.reason)
+        return Directive("fail", f"container exec failed: {err}", reason="session_lost")

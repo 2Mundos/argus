@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-21
-updated: 2026-11-03
+updated: 2026-12-09
 ---
 
 # Custom OpenAI-compatible harness (NanoClaw engine)
@@ -160,6 +160,10 @@ account's configured `base_url` with the leased API key held only in host memory
 
 - `packages/worker-tools/engines/anthropic-openai-bridge.mjs` and tests.
 - `integrations/nanoclaw/argus-custom-harness.ts`, `argus-custom-bridge.ts`, tests.
+- Native worker (`apps/worker`): `sessions/bridge.py` (`BridgeClaudeEngine("custom")`)
+  runs `anthropic-openai-bridge.mjs` in the worker container against the
+  Credential Proxy's `/proxy/custom/<lease_id>` route with an opaque per-session
+  `ARGUS_BRIDGE_KEY` and no raw upstream secret.
 - `argus-accounts.ts` (`custom` mapping, `runtime_providers`, quota patterns),
   `argus.ts` (lease settings, bridge lifecycle, model-policy context),
   `argus-local-harness.ts` (combined runtime wrapper), `install.sh`.

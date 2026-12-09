@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-23
-updated: 2026-11-24
+updated: 2026-12-09
 ---
 
 # Muse accounts: import, harness and executor lease, delegated CLI
@@ -109,7 +109,7 @@ executor (`argus-delegate muse`):
   agent group (`argus-<group>-muse-api`) on the Meta API host, holding the
   picked credential (`api_key`, `oauth_token`, or the auth file's
   `access_token`). The worker holds only the non-secret sentinel
-  `META_API_KEY` (swappable by the native credential proxy's CONNECT mode, see [credential proxy](credential-proxy.spec.md) §3.2) (the variable the CLI documents as taking priority over
+  `META_API_KEY` (native worker: `apps/worker/src/argus_worker/sessions/muse.py` and `paired.py` wire `META_API_KEY` + `HTTPS_PROXY` CONNECT + `SSL_CERT_FILE` via [credential proxy](credential-proxy.spec.md) §3.2) (the variable the CLI documents as taking priority over
   the account login, so no other variable or login in the container can
   supply a different credential), and the gateway injects the real value on
   the wire. Muse 1.4.25 sends the key as `Authorization: Bearer`, reaches

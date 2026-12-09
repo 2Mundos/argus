@@ -26,7 +26,15 @@ from argus_worker.api_client import (
 )
 from argus_worker.config import WorkerSettings
 from argus_worker.runner import ContainerRunner, ContainerSpec, DockerError, Mount
-from argus_worker.sessions.base import Directive, Session, SessionFactory
+from argus_worker.sessions.base import (
+    Directive,
+    Session,
+    SessionContext,
+    SessionFactory,
+)
+from argus_worker.sessions.bridge import needs_host_gateway
+from argus_worker.sessions.exec import DockerExec
+from argus_worker.sessions.wiring import ProxySettings
 
 log = logging.getLogger("argus_worker")
 
@@ -248,6 +256,10 @@ class Worker:
 
         name = f"argus-{s.instance_id}-{task.id[:12]}-{task.attempt}"
         root = f"{s.options.workspaces_root}/{s.instance_id}"
+        is_codex = leases["engine"].provider == "openai" or (
+            task.execution is not None
+            and task.execution.harness.selector.adapter == "codex"
+        )
         spec = ContainerSpec(
             name=name,
             image=s.options.agent_image,
@@ -260,7 +272,8 @@ class Worker:
             pids_limit=s.pids_limit,
             seccomp_profile=s.seccomp_profile,
             apparmor_profile=s.apparmor_profile,
-            codex_bwrap=s.codex_bwrap,
+            codex_bwrap=s.codex_bwrap and is_codex,
+            host_gateway=needs_host_gateway(leases["engine"], leases.get("executor")),
         )
         try:
             await self.runner.start(spec)
@@ -268,9 +281,29 @@ class Worker:
             await self._deliver_fail(task, f"container start failed: {err}")
             return
 
+        forbidden = tuple(
+            v for v in (*self.runner.forbidden_values, self.client.token) if v
+        )
+        session = self.factory.create(task)
+        session.attach(
+            SessionContext(
+                exec=DockerExec(
+                    self.runner.docker,
+                    name,
+                    forbidden_values=forbidden,
+                ),
+                leases=dict(leases),
+                workdir=root,
+                proxy=ProxySettings(
+                    s.proxy_connect_url, s.proxy_ca_file, s.dsh_enabled
+                ),
+                reporter=self.client,
+                engines_dir=s.engines_dir,
+            )
+        )
         cur = Attempt(
             task=task,
-            session=self.factory.create(task),
+            session=session,
             container=name,
             engine_lease=leases["engine"],
         )
@@ -441,6 +474,18 @@ class Worker:
             return paused and not await self._wait_resumed(cur)
         return await self._quota(cur, d, attempt)
 
+    @staticmethod
+    def _provenance(d: Directive) -> dict[str, Any]:
+        """The classification an adapter made (`argus_core.quota`), reported as is."""
+        if d.quota is None:
+            return {}
+        return {
+            "source": "notice",
+            "reason_code": d.quota.code,
+            "reset_status": d.quota.reset_status,
+            "reset_text": d.quota.reset_text,
+        }
+
     async def _quota(self, cur: Attempt, d: Directive, attempt: int) -> bool:
         task = cur.task
         account_id = cur.engine_lease.account_id if cur.engine_lease else ""
@@ -452,6 +497,7 @@ class Worker:
             role="engine",
             task_id=task.id,
             attempt=attempt,
+            **self._provenance(d),
         )
         result = await self._send(
             cur, d, lambda: self.client.exhausted(account_id, report)
