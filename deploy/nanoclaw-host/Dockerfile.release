@@ -16,6 +16,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN corepack enable
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 ARGUS_NANOCLAW_STATE=/build ARGUS_NANOCLAW_ENGINES=1
 COPY integrations/nanoclaw /argus/integrations/nanoclaw
+# The Argus-owned tools install.sh and the tools layer read.
+COPY packages/worker-tools /argus/packages/worker-tools
 # install.sh also copies this shared fixture (read by argus-accounts.test.ts).
 COPY packages/core/tests/fixtures/quota-notices.json /argus/packages/core/tests/fixtures/
 # The same steps as `provision.sh check` on a host: pinned commit, Argus channel,
