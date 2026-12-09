@@ -26,6 +26,7 @@ Every spec in this directory with its status, kept in sync by
 | [Command guard](command-guard.spec.md) | `implemented` |
 | [Copilot accounts: import, executor lease, delegated CLI](copilot-accounts.spec.md) | `implemented` |
 | [Cost view](cost-view.spec.md) | `implemented` |
+| [Credential proxy (replacing OneCLI)](credential-proxy.spec.md) | `draft` |
 | [Cursor accounts: import, executor lease, delegated CLI](cursor-accounts.spec.md) | `implemented` |
 | [Custom OpenAI-compatible accounts](custom-accounts.spec.md) | `implemented` |
 | [Custom OpenAI-compatible harness (NanoClaw engine)](custom-harness.spec.md) | `implemented` |
@@ -57,6 +58,7 @@ Every spec in this directory with its status, kept in sync by
 | [Model observability](model-observability.spec.md) | `implemented` |
 | [Preferred models](model-selection.spec.md) | `implemented` |
 | [Muse accounts: import, harness and executor lease, delegated CLI](muse-accounts.spec.md) | `partial` |
+| [Native worker runtime and NanoClaw retirement](native-worker.spec.md) | `draft` |
 | [Onboarding](onboarding.spec.md) | `implemented` |
 | [OneCLI cleanup: vault entries of terminated NanoClaw instances](onecli-cleanup.spec.md) | `implemented` |
 | [Operations Spec](operations.spec.md) | `implemented` |

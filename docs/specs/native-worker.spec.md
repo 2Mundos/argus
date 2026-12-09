@@ -1,0 +1,321 @@
+---
+status: draft
+created: 2026-12-08
+updated: 2026-12-08
+---
+
+# Native worker runtime and NanoClaw retirement
+
+# 1. Purpose and Scope
+
+Argus currently runs workers through a source-level integration into a pinned
+third-party NanoClaw checkout (`qwibitai/nanoclaw@8fbacc91b6e2`) paired with a
+pinned OneCLI 1.42.0 gateway and PostgreSQL 18 container
+([local workers](local-workers.spec.md), [worker launch](worker-launch.spec.md)).
+That integration has grown to over 105k lines across `integrations/nanoclaw/`
+(including 17 patch scripts against upstream internals), forces a nested
+host-container topology (`nanoclaw-socket` mounting `/var/run/docker.sock` or
+`nanoclaw-sandbox` running an inner `sysbox` Docker daemon), enforces a
+56-character `instances_root` Unix-socket path limit, and pulls PostgreSQL into
+an otherwise single-node SQLite system ([single node](single-node.spec.md)).
+
+An import audit shows that Argus already owns over 90% of the worker behaviour:
+registration, heartbeats, claim and reply fencing, task workspaces, checkpoints,
+workspace recovery and cleanup, task inputs, MCP and Kubernetes task
+integrations, spool relays, delivery verification, `argus-task`, `argus-delegate`,
+and security hooks.
+
+This spec defines the replacement **first-party native worker runtime**
+(`apps/worker/`, Python 3.12 in the `uv` workspace) and the phased retirement of
+NanoClaw and OneCLI:
+
+- A **host-native Python 3.12 worker supervisor** (`apps/worker/`, entrypoint
+  `argus-worker`) running directly on the Docker host and spawning unprivileged,
+  ephemeral per-task containers (`argus-worker-agent`). No container ever mounts
+  `/var/run/docker.sock`.
+- A standalone, Argus-owned **worker agent image** (`deploy/worker-agent/`) and
+  first-party in-container toolset (`packages/worker-tools/`), built without
+  cloning or patching NanoClaw.
+- Lease-scoped credential isolation through the Argus
+  [Credential Proxy](credential-proxy.spec.md), retiring OneCLI 1.42, PostgreSQL,
+  `fleet/onecli_cleanup.py`, and the seven gateway sentinel stubs.
+- `RuntimeKind.WORKER`, `WorkerOptions`, control-plane/launcher/dashboard
+  support, and `execution.chains` compatibility (`runtime: "worker"`).
+- Retirement of `nanoclaw-orchestrator` in favour of the in-process
+  [built-in orchestrator](builtin-orchestrator.spec.md), and explicit pruning of
+  obsoleted or unused surfaces (`sysbox`, `TargetKind.KUBERNETES`, `copilot`).
+- A strangler-fig rollout in seven phases (0–6) and cleanup plan, preserving all historical
+  database rows (`tasks`, `instances`, `events`, `model_executions`).
+
+# 2. Non-Goals
+
+- **No in-process task execution.** Task code and coding CLIs always execute
+  inside an ephemeral Docker sandbox container with read-only root, CPU/memory/PID
+  limits, and seccomp/AppArmor profiles. Only the trusted supervisor runs on the
+  host.
+- **No relaxation of the credential boundary.** `ARGUS_AGENT_TOKEN`, raw provider
+  API keys, OAuth credentials, and raw forge tokens never enter the task
+  container environment, filesystem, or image.
+- **No `sysbox` or inner-Docker mode.** Host-native supervision removes the
+  nested Docker problem completely; `nanoclaw-sandbox` is retired without
+  replacement.
+- **No Kubernetes fleet target (`TargetKind.KUBERNETES`) for native workers.**
+  Running worker Pods on Kubernetes is deferred; single-node Docker hosts are the
+  supported worker target. (Task-level **Kubernetes integrations** — letting a
+  task inspect an opted-in cluster via `kubectl` and the scoped route/MCP broker
+  — are **retained**.)
+- **No Copilot engine in the native worker.** `copilot` is deferred and not
+  ported to `apps/worker/`.
+- **No big-bang cutover.** `RuntimeKind.NANOCLAW` remains operational until
+  `RuntimeKind.WORKER` passes parity dogfooding on real tasks and ships as the
+  default for one release cycle.
+- **No rewrite of in-container CLIs during Phase 1.** `argus-task.mjs`,
+  `argus-delegate.mjs`, `gitea-api.mjs`, and `github-api.mjs` move intact to
+  `packages/worker-tools/` first; porting them to Python is optional follow-up
+  work.
+
+# 3. Decisions Made
+
+## 3.1 Host-Native Python Supervisor (`apps/worker/`)
+
+`apps/worker/` is a first-party Python 3.12 package in the root `uv` workspace
+(`argus-worker`), sharing `packages/core` (`argus_core`) Pydantic models, quota
+classifiers, failure classes, model-policy resolution, and delivery-process rules
+directly with `apps/api`:
+
+- **No cross-language contract drift.** The worker imports `Task`,
+  `AccountLease`, `ExecutionSelection`, `QuotaHit`, `classify_quota`, `Delivery`,
+  and `ModelId` directly from `argus_core`, retiring the TypeScript copies the
+  NanoClaw host side keeps and their fixture JSON files. The in-container tools
+  (`argus-task.mjs` and the rest of `packages/worker-tools/`) stay JavaScript,
+  so their copy of the wire contract remains until they are ported.
+- **Single-process host supervision.** Each worker instance runs as an
+  unprivileged host process (`argus-worker`) supervised by the launcher
+  ([launcher](launcher.spec.md)) or `systemd`. It spawns ephemeral per-attempt
+  task containers on the local Docker daemon via `docker` CLI / Docker API,
+  eliminating Docker-socket bind mounts inside any container.
+- **Clean shutdown and liveness.** On `SIGTERM`/`SIGINT` or drain completion, the
+  supervisor stops the active task container cleanly, flushes relays, and calls
+  the agent deregistration endpoint before exiting, eliminating spurious
+  `heartbeat timeout` losses on one-task workers.
+- **Package structure** (`apps/worker/src/argus_worker/`):
+  - `cli.py`, `config.py` — CLI entrypoint, settings, signal/drain handling.
+  - `api_client.py` — typed `httpx.AsyncClient` for the existing Argus worker
+    REST API (register, heartbeat, claim, complete, fail, block, ask, steers,
+    leases, usage, milestones, attach, changes, command-blocked).
+  - `runner.py` — direct async Docker container lifecycle (read-only root,
+    tmpfs, CPU/memory/PID quotas, AppArmor/seccomp, Codex `bwrap` profile,
+    `argus.worker.instance` labels, deterministic SIGTERM→SIGKILL teardown).
+  - `loop.py` — one-task-at-a-time loop, attempt/reply fencing, `keep_alive`,
+    in-place pause/resume for `ask` and `awaiting_quota`, mid-task failover.
+  - `sessions/` — direct engine session adapters (`claude.py`, `codex.py`,
+    `paired.py`, `bridge.py`, `cursor.py`, `agy.py`, `muse.py`).
+  - `workspace/` — `checkout.py`, `checkpoint.py`, `recovery.py`, `inputs.py`,
+    `guard.py`.
+  - `relays/` — async spool relays (`changes`, `usage`, `provisional_usage`,
+    `milestones`, `attach`, `command_blocked`, `task_signals`, `stderr_tail`,
+    `pr_urls`).
+  - `integrations/` — scoped MCP broker and Kubernetes task integration route.
+  - `delivery.py` — forge review metadata parsing, delivery-process handoff,
+    merge-auth setup.
+
+## 3.2 Standalone Worker Agent Image (`deploy/worker-agent/`)
+
+Argus owns the task container image directly from `node:22-trixie-slim` with no
+upstream NanoClaw checkout:
+
+- `packages/worker-tools/` holds all Argus-owned in-container assets moved from
+  `integrations/nanoclaw/`: `argus-task.mjs`, `argus-delegate.mjs`,
+  `gitea-api.mjs`, `github-api.mjs`, `anthropic-redirect.mjs`,
+  `anthropic-openai-bridge.mjs`, `opencode-gateway.mjs`, `account-settings.mjs`,
+  `model-policy.*`, `livelog.mjs`, `milestones.mjs`, `changes.mjs`, `usage.mjs`,
+  `command_guard.py`, `commit_attribution.py`, `repeat_guard.py`, `argus-git`,
+  `claude-managed-settings.json`, `git-hooks/`, and `security/`
+  (`argus-codex-worker.apparmor`, `argus-codex-worker.seccomp.json`,
+  `acceptance.py`).
+- `deploy/worker-agent/Dockerfile` installs the OS toolchain (`openssh-client`,
+  `rsync`, `python3`, `uv`, `make`, `ripgrep`, `jq`, `wget`, `patch`, `kubectl`),
+  the pinned coding CLIs for supported engines, and `packages/worker-tools/`, and
+  verifies `command_guard`, `commit_attribution`, and managed settings at build
+  time.
+- Project runtime images ([project runtime](project-runtime.spec.md)) continue
+  layering on top of `argus-worker-agent` unchanged.
+
+## 3.3 Runtime Contract, Models, and Capabilities
+
+- Add `RuntimeKind.WORKER = "worker"` and `WorkerOptions` in
+  `packages/core/src/argus_core/fleet.py`:
+  - Fields: `agent_image`, `workspaces_root` (no 56-character limit),
+    `checkpoint_dir`, `workspace_recovery_dir`, `keep_alive`, `repositories`.
+  - Omitted by design: `install_dir`, `onecli_url`, `docker_socket`,
+    `agent_image_archive`.
+- Add `WORKER_CAPABILITIES = ("repository:write", "task-inputs")`.
+- Extend `execution.chains` and `review.chains`
+  ([execution chains](execution-chains.spec.md)) to accept `"runtime": "worker"`
+  alongside `"nanoclaw"` during coexistence, normalizing `"nanoclaw"` to
+  `"worker"` on final retirement.
+- Decouple execution capability prefixes (`worker:*` / runtime-neutral) from
+  `nanoclaw:*` while supporting both during Phases 3–5.
+- Entry points: REST (`GET /api/fleet/templates`, `POST /api/fleet/workers`,
+  `PUT /api/pools/{name}`, `PATCH /api/pools/{name}`), MCP (`list_worker_templates`,
+  `create_worker`, `update_pool`), dashboard (`PoolEditor`, `Onboarding`), and
+  launcher (`argus worker setup`, `status`, `remove`, `migrate`) all call the
+  same service functions.
+
+## 3.4 Engine Support Matrix
+
+Every existing engine has an explicit decision in the native worker:
+
+| Engine | Roles | Native Worker Decision |
+| --- | --- | --- |
+| **Claude** (`anthropic`) | Harness & Executor | **Supported.** Direct Claude Code headless CLI (`stream-json`), `command_guard.py`, `commit_attribution.py`, `repeat_guard.py`, Credential Proxy (`ANTHROPIC_BASE_URL` / CONNECT). |
+| **Codex** (`openai`) | Harness & Executor | **Supported.** Direct Codex CLI (`codex exec --json`), `bwrap` sandbox profile (`argus-codex-worker.seccomp.json` / `.apparmor`), hook trust, Credential Proxy (`OPENAI_BASE_URL` / CONNECT). |
+| **Custom** (OpenRouter / OpenAI-compat) | Harness (bridge) & Executor (`opencode`, `codex`, `dsh`) | **Supported.** Reuses `anthropic-openai-bridge.mjs` and Credential Proxy. |
+| **Local** (Ollama / llama.cpp / vLLM) | Harness (bridge) & Executor | **Supported.** Local forwarder + bridge; no secret injection needed. |
+| **Cursor** (`agent`) | Executor | **Supported.** Host-side API-key exchange + non-secret sentinel `auth.json` + Credential Proxy scoped to `api2.cursor.sh` (`/agent.v1.*`, `/aiserver.v1.*`). |
+| **Agy** (`google`) | Harness & Executor | **Supported.** Native Python `agy.py` session adapter + `argus-delegate agy` + Credential Proxy path-scoped injection. |
+| **Muse** (`muse`) | Harness & Executor | **Supported.** Native Python `muse.py` session adapter + `argus-delegate muse` + Credential Proxy scoped injection. |
+| **`dsh`** (opt-in) | Executor (`custom`/`local`) | **Supported** (opt-in behind `ARGUS_DSH_ENABLED=true`) via `argus-delegate dsh`. |
+| **Copilot** | Executor | **Deferred.** Not ported to `apps/worker/`; retired with NanoClaw. |
+
+## 3.5 Internal Orchestrator
+
+The internal orchestrator runs exclusively on the in-process
+[`builtin`](builtin-orchestrator.spec.md) runtime. `nanoclaw-orchestrator` is
+deprecated in Phase 5 (`orchestrator.runtime=auto` resolves strictly to
+`builtin`) and removed in Phase 6 along with `argus-chat.ts`.
+
+## 3.6 Phased Rollout, Migration, and Way Back
+
+Retirement proceeds in seven reversible phases (0–6); `RuntimeKind.NANOCLAW` stays
+functional until Phase 6:
+
+1. **Phase 0 (Spec Lock):** Land `native-worker.spec.md` and
+   `credential-proxy.spec.md` as `draft`.
+2. **Phase 1 (Owned Agent Image & Tools):** Move Argus-owned tools to
+   `packages/worker-tools/` and build `deploy/worker-agent/Dockerfile` standalone
+   in CI; keep `integrations/nanoclaw/install.sh` reading from the moved files
+   during transition.
+3. **Phase 2 (Argus Credential Proxy):** Implement
+   [credential-proxy.spec.md](credential-proxy.spec.md) in `apps/api/src/argus_api/proxy/`
+   and verify all eight kept engines plus GitHub/Gitea HTTPS without OneCLI or
+   PostgreSQL.
+4. **Phase 3 (Native Python Worker):** Build `apps/worker/`, wire
+   `RuntimeKind.WORKER` into core/API/dashboard/launcher (`argus worker setup
+   --native`), and ship passing unit/integration/security tests.
+5. **Phase 4 (Shadow Dogfooding & Parity Gate):** Run `argus-worker` on preview
+   for at least 50 real dogfooding tasks, with at least five on each kept
+   engine, alongside NanoClaw. Gate Phase 5 on equal or better first-claim
+   success rate and median time-to-done (p90 is reported, not gated, at this
+   sample size), 100% pass on
+   `security/acceptance.py` and `make integrations-acceptance`, zero orphan
+   containers, and zero spurious `heartbeat timeout` exits.
+6. **Phase 5 (Default Flip & Deprecation Release):** Make `argus-worker` +
+   Credential Proxy + `builtin` orchestrator the default for one release cycle,
+   publish multi-arch `argus-worker-agent` images in
+   `.github/workflows/release.yaml`, provide `argus worker migrate`, and emit
+   deprecation notices for remaining `nanoclaw` pools. Copilot gets its own
+   notice: the dashboard Accounts view, `GET /api/accounts`, and the
+   `execution.chains` validator flag every `copilot` account and chain entry as
+   ending with NanoClaw, and `copilot-accounts.spec.md` moves to `deferred`.
+7. **Phase 6 (Complete Removal):** Delete `integrations/nanoclaw/`,
+   `deploy/nanoclaw-host/`, `fleet/onecli_cleanup.py`, `RuntimeKind.NANOCLAW`,
+   `NanoclawOptions`, `ARGUS_NANOCLAW_*` and `ARGUS_ONECLI_CLEANUP_*` settings,
+   and legacy CI/release jobs. Apply a non-destructive SQLite migration
+   (`NNNN_retire_nanoclaw.sql`) that preserves all historical `tasks`,
+   `instances`, `events`, and `model_executions` rows, archives/zeroes legacy
+   `nanoclaw` pools, converts any `nanoclaw` orchestrator pool to `builtin`, and
+   normalizes stored `execution.chains` / `review.chains` `"runtime": "nanoclaw"`
+   entries to `"worker"`. `copilot` accounts stay stored (encrypted, listed,
+   deletable) but are never leased, and `copilot` chain entries are skipped
+   with a visible reason, so re-adding the engine later needs no re-import.
+   `argus worker remove --purge` retains cleanup of leftover `argus-onecli*`
+   containers and volumes from older installs.
+
+# 4. Open Questions
+
+- Should `deploy/argus` install `argus-worker` via a bundled `uv`/Python
+  virtualenv on the host, or ship a lightweight single-file/pex/PyInstaller
+  binary per release architecture so hosts without Python 3.12 can still run
+  `argus worker setup` with zero host toolchain setup?
+- Remote Docker hosts (non-local `docker.host`): running `argus-worker` on the
+  remote host against `ARGUS_URL` is the natural shape, but its task containers
+  cannot reach a Credential Proxy bound to the API host's bridge. Remote native
+  workers are unsupported until the proxy placement question in
+  [credential proxy](credential-proxy.spec.md) §4 is decided; NanoClaw keeps
+  serving remote hosts until then.
+- When Phase 6 runs `NNNN_retire_nanoclaw.sql`, should retired `nanoclaw` pool
+  rows remain visible read-only in the Pools archive view or be soft-archived
+  with a one-click "recreate as native worker" action?
+
+# 5. Constraints
+
+- **[Single node](single-node.spec.md):** Zero new required external services.
+  Retiring OneCLI 1.42 removes PostgreSQL 18 completely from the local-worker
+  stack, bringing the entire install (control plane + worker) under single-node
+  principles.
+- **Database writes:** All control-plane writes remain inside `Database.write()`
+  using `tx.now`, with zero network or Docker calls inside a write transaction.
+- **Security parity:** Every invariant in
+  [security hardening](security-hardening.spec.md),
+  [command guard](command-guard.spec.md),
+  [codex sandbox profile](codex-sandbox-profile.spec.md), and
+  [prompt-data isolation](prompt-data-isolation.spec.md) must hold on
+  `argus-worker` before Phase 5.
+- **Tool-token cost:** Any Phase 3 or Phase 6 change to MCP fleet/task tool
+  schemas must report `make tool-tokens` before/after in its PR description.
+- **English only & path gate:** All new packages (`apps/worker/`,
+  `packages/worker-tools/`, `deploy/worker-agent/`) must be registered in
+  `scripts/path_policy.json` in the same PR that creates them.
+
+# 6. Implementation Consequences
+
+- **New workspace members and directories (Phases 1–3):**
+  - `packages/worker-tools/` — Argus-owned in-container helpers, delegate,
+    hooks, and security profiles.
+  - `deploy/worker-agent/Dockerfile` — standalone worker agent image.
+  - `apps/worker/` — Python 3.12 host-native worker supervisor (`uv` workspace
+    member, `ruff`, `ty`, `pytest`).
+  - `apps/api/src/argus_api/proxy/` — Argus Credential Proxy
+    ([credential proxy](credential-proxy.spec.md)).
+- **Updated surfaces (Phases 3–6):**
+  - `packages/core/src/argus_core/{fleet.py,execution_chains.py}`
+  - `apps/api/src/argus_api/{config.py,main.py,onboarding.py,orchestrator.py}`,
+    `fleet/`, `engines/`, `runtime/service.py`, `tasks/`, `mcp_tools/`
+  - `apps/dashboard/src/{pools.ts,guided.ts,catalogFixture.ts,views/PoolEditor.tsx,views/Onboarding.tsx,views/TaskWorkspacePreservations.tsx}`
+  - `deploy/argus`, `.github/workflows/{quality.yaml,release.yaml}`, `Makefile`,
+    `scripts/{path_policy.json,check_tests.py}`
+  - New SQLite migration `apps/api/src/argus_api/db/migrations/NNNN_retire_nanoclaw.sql`
+    (Phase 6)
+- **Removed surfaces (Phase 6):**
+  - `integrations/nanoclaw/` (342 files, ~105k LOC)
+  - `deploy/nanoclaw-host/`
+  - `apps/api/src/argus_api/fleet/onecli_cleanup.py`
+  - `docs/specs/onecli-cleanup.spec.md` marked `superseded` by
+    [credential proxy](credential-proxy.spec.md).
+- **Specs updated across Phases 3–6:**
+  `worker-lifecycle.spec.md`, `worker-launch.spec.md`, `local-workers.spec.md`,
+  `engines.spec.md`, `execution-chains.spec.md`, `internal-orchestrator.spec.md`,
+  `builtin-orchestrator.spec.md`, `workspace-cleanup.spec.md`,
+  `task-workspace-recovery.spec.md`, `task-inputs.spec.md`,
+  `security-hardening.spec.md`, `account-selection.spec.md`, `onboarding.spec.md`,
+  `pool-editor.spec.md`, `releases.spec.md`, `copilot-accounts.spec.md`.
+
+## Verification boundary
+
+- Commands:
+  - Phase 0 (this draft): `python3 scripts/check_specs.py`,
+    `python3 scripts/validate_docs.py`, `python3 scripts/check_paths.py --all`,
+    `python3 scripts/validate_language.py`.
+  - Phases 1–6 (when built): `make check`, `pytest apps/worker/tests`,
+    `deploy/worker-agent` build + `probe-worker-tools.sh`,
+    `uv run python packages/worker-tools/security/acceptance.py`,
+    `make integrations-acceptance`, and `make openapi`.
+- Verified:
+  - Phase 0 verifies spec structure, frontmatter, index reachability, path
+    policy, and English-only prose.
+- Not verified:
+  - No Phase 1–6 code exists yet. Standalone image build, Credential Proxy
+    engine parity across all eight kept engines, Python worker dogfooding
+    parity (at least 50 real tasks), security acceptance, and launcher upgrade/migration
+    all remain to be verified as each phase ships.

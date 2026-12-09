@@ -75,6 +75,11 @@ why you are here.
   and the System widgets
 - [Worker launch and node capabilities](specs/worker-launch.spec.md) —
   request a worker from the dashboard or MCP; Argus reports what the node can run
+- [Native worker runtime and NanoClaw retirement](specs/native-worker.spec.md) —
+  draft architecture and phased plan (0–6) replacing NanoClaw with a host-native
+  Python 3.12 worker (`apps/worker/`)
+- [Credential proxy (replacing OneCLI)](specs/credential-proxy.spec.md) — draft
+  design for the lease-scoped credential proxy replacing OneCLI 1.42 and PostgreSQL
 - [Project runtime images](specs/project-runtime.spec.md) — per-project agent
   images, build cache, probes, disposable PostgreSQL/Valkey, and worker contract
 - [Execution route implementation handoff](2026-11-17.execution-routes-handoff.ref.md) — preserved prototype assessment and remaining dependency-ordered implementation.
