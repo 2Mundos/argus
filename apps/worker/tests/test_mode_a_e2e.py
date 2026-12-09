@@ -546,10 +546,8 @@ api_out = subprocess.run(
     ],
     capture_output=True,
     text=True,
+    check=True,
 )
-if api_out.returncode != 0:
-    sys.stderr.write("github-api failed: " + api_out.stderr + api_out.stdout + "\\n")
-    sys.exit(1)
 pr = json.loads(api_out.stdout)
 assert pr["number"] == 7, pr
 
