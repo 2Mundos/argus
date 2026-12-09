@@ -17,8 +17,8 @@ skill="$target/.claude/skills/add-codex/SKILL.md"
 
 # The commit of upstream's `providers` branch the payload was reviewed at.
 PROVIDERS_COMMIT="${PROVIDERS_COMMIT:-3959d1f055cba2320cf843b30834a278250346b8}"
-CODEX_VERSION="0.162.1"
-OPENCODE_VERSION="1.18.27"
+# shellcheck source=engine-pins.sh
+. "$here/engine-pins.sh"
 
 git -C "$target" cat-file -e "$PROVIDERS_COMMIT^{commit}" 2>/dev/null \
   || git -C "$target" fetch --quiet origin "$PROVIDERS_COMMIT"

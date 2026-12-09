@@ -200,8 +200,11 @@ functional until Phase 6:
    tools (the `.mjs` CLIs, `engines/*` guards and helpers, `security/*`) moved
    unchanged to `packages/worker-tools/` (layout in its README). NanoClaw's
    `install.sh`, `install-gitea-api.sh` and `engines/apply-tools-layer.sh` read
-   from there; the tools-layer image has the same in-image paths. Still open:
-   `deploy/worker-agent/Dockerfile` and its CI build.
+   from there; the tools-layer image has the same in-image paths. Step 1b is done: `deploy/worker-agent/Dockerfile`
+   (`argus-worker-agent`, `build.sh` stages the context) builds standalone in the
+   `worker-agent` CI job with its build-time checks and the offline worker-tools
+   probe; nothing uses the image yet. Its npm CLI pins live in
+   `integrations/nanoclaw/engines/engine-pins.sh`.
 3. **Phase 2 (Argus Credential Proxy):** Implement
    [credential-proxy.spec.md](credential-proxy.spec.md) in `apps/api/src/argus_api/proxy/`
    and verify all eight kept engines plus GitHub/Gitea HTTPS without OneCLI or
@@ -321,8 +324,12 @@ functional until Phase 6:
 - Verified:
   - Phase 0 verifies spec structure, frontmatter, index reachability, path
     policy, and English-only prose.
+  - Phase 1b: the `worker-agent` CI job builds `deploy/worker-agent/Dockerfile` as
+    `argus-worker-agent:ci` (build-time checks: command guard, commit attribution,
+    managed settings, required binaries, each CLI's `--version`) and runs
+    `probe-worker-tools.sh` against it. Nothing runs on the image.
 - Not verified:
-  - Only Phase 1a (the tool relocation) exists. Standalone image build, Credential Proxy
+  - Phases 1a (tool relocation) and 1b (standalone image in CI) exist; the image is unused. Credential Proxy
     engine parity across all eight kept engines, Python worker dogfooding
     parity (at least 50 real tasks), security acceptance, and launcher upgrade/migration
     all remain to be verified as each phase ships.
