@@ -205,7 +205,8 @@ describe("WorkersSidebar quiet and paused workers", () => {
     const link = screen.getByRole("link", { name: "Open Radar Web task graph" });
     expect(link.getAttribute("href")).toBe("#projects/radar-web/graph");
     const badge = card?.querySelector(".badge.model-chip");
-    expect(badge?.textContent).toContain("anthropic");
+    // Provider is icon-only; the visible text is the model name alone.
+    expect(badge?.textContent).not.toContain("anthropic");
     expect(badge?.textContent).toContain("Sonnet 4.5");
     expect(badge?.getAttribute("title")).toBe("anthropic · claude-sonnet-4-5");
     expect(card?.querySelector(".configured-icon")).toBeNull();
