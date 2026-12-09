@@ -6,6 +6,7 @@ Every method is one call the NanoClaw channel makes (`integrations/nanoclaw/argu
 transient failure.
 """
 
+import secrets
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -15,6 +16,7 @@ import httpx2 as httpx
 from argus_core.accounts import AccountLease, ExhaustedReport, FallbackResult
 from argus_core.agents import AgentRuntime, AgentState
 from argus_core.execution_chains import ExecutionReport, ExecutionReportResult
+from argus_core.logging import register_redacted_secret, unregister_redacted_secret
 from argus_core.tasks import ClaimedTask, TaskResult
 from pydantic import BaseModel
 
@@ -32,13 +34,21 @@ PROXY_UNAVAILABLE = frozenset(
 
 class ArgusError(Exception):
     def __init__(
-        self, status: int, code: str, message: str, details: list[str] | None = None
+        self,
+        status: int,
+        code: str,
+        message: str,
+        details: list[str] | None = None,
+        *,
+        request_id: str | None = None,
     ) -> None:
-        super().__init__(f"{status} {code}: {message}")
+        suffix = f" [req_id={request_id}]" if request_id else ""
+        super().__init__(f"{status} {code}: {message}{suffix}")
         self.status = status
         self.code = code
         self.message = message
         self.details = details or []
+        self.request_id = request_id
 
     @property
     def claim_lost(self) -> bool:
@@ -153,12 +163,17 @@ class ArgusClient:
         timeout_s: float = 60.0,
     ) -> None:
         self.token = token
+        if token:
+            register_redacted_secret(token)
         self.agent_id: str | None = None
         self._http = httpx.AsyncClient(
             base_url=url.rstrip("/") + "/api", transport=transport, timeout=timeout_s
         )
 
     async def aclose(self) -> None:
+        if self.token:
+            unregister_redacted_secret(self.token)
+            self.token = None
         await self._http.aclose()
 
     async def _call(
@@ -172,7 +187,8 @@ class ArgusClient:
         content_type: str | None = None,
         as_text: bool = False,
     ) -> Any:
-        headers: dict[str, str] = {}
+        req_id = secrets.token_hex(6)
+        headers: dict[str, str] = {"X-Request-ID": req_id}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         if content_type:
@@ -202,7 +218,7 @@ class ArgusClient:
             code, message, details = describe_error(
                 data, res.reason_phrase, res.text if data is None else ""
             )
-            raise ArgusError(res.status_code, code, message, details)
+            raise ArgusError(res.status_code, code, message, details, request_id=req_id)
         return data
 
     # -- identity ------------------------------------------------------------------
@@ -220,7 +236,10 @@ class ArgusClient:
             },
         )
         registration = Registration.model_validate(data)
+        if self.token:
+            unregister_redacted_secret(self.token)
         self.token = registration.token
+        register_redacted_secret(registration.token)
         self.agent_id = str(registration.agent.get("id") or "") or None
         return registration
 
@@ -536,7 +555,9 @@ class ArgusClient:
     ) -> AsyncGenerator[httpx.Response]:
         """GET /artifacts/{id}/content as an unbuffered stream. A status is not an
         error here: a Range answer and its headers reach the caller as they are."""
-        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        headers = {"X-Request-ID": secrets.token_hex(6)}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
         if range_header:
             headers["Range"] = range_header
         async with self._http.stream(

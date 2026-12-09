@@ -1134,13 +1134,18 @@ async def test_stop_closes_the_socket() -> None:
 
 
 async def test_observations_log_no_secrets(caplog: pytest.LogCaptureFixture) -> None:
+    from argus_core.logging import TextFormatter
+
     caplog.set_level(logging.INFO)
     stats = ProxyStats()
     stats.observe(Observation("lease-1", "anthropic", "reverse", "api.x", 429, 12))
     stats.observe(Observation("lease-1", "anthropic", "reverse", "api.x", 200, 3))
-    assert "lease=lease-1" in caplog.text
-    assert "status=429" in caplog.text
-    assert TOKEN_PREFIX not in caplog.text
+    proxy_records = [r for r in caplog.records if r.name == "argus_api.proxy.server"]
+    rendered = "\n".join(TextFormatter().format(r) for r in proxy_records)
+    assert "lease_id=lease-1" in rendered
+    assert "status_code=429" in rendered
+    assert [r.levelname for r in proxy_records] == ["WARNING", "INFO"]
+    assert TOKEN_PREFIX not in rendered
     assert stats.requests[("lease-1", "anthropic", "reverse", "api.x", 429)] == 1
     assert stats.upstream_rejections[("lease-1", 429)] == 1
     assert sum(stats.upstream_rejections.values()) == 1

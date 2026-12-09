@@ -107,15 +107,25 @@ class ProxyStats:
         if obs.from_upstream and obs.status_code in (401, 403, 429):
             _bounded(self.upstream_rejections)
             self.upstream_rejections[(obs.lease_id, obs.status_code)] += 1
-        log.info(
-            "credential proxy lease=%s provider=%s mode=%s upstream=%s status=%d"
-            " latency_ms=%d",
-            obs.lease_id,
-            obs.provider,
-            obs.mode,
-            obs.upstream_host,
-            obs.status_code,
-            obs.latency_ms,
+        level = (
+            logging.WARNING
+            if not obs.from_upstream or obs.status_code >= 400
+            else logging.INFO
+        )
+        log.log(
+            level,
+            "credential proxy request",
+            extra={
+                "fields": {
+                    "lease_id": obs.lease_id,
+                    "provider": obs.provider,
+                    "mode": obs.mode,
+                    "upstream_host": obs.upstream_host,
+                    "status_code": obs.status_code,
+                    "latency_ms": obs.latency_ms,
+                    "from_upstream": obs.from_upstream,
+                }
+            },
         )
 
 

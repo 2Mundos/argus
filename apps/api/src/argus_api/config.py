@@ -7,6 +7,12 @@ from pathlib import Path
 from typing import Literal
 
 from argus_core.difficulty import parse_difficulty_executors
+from argus_core.logging import (
+    DEFAULT_LOG_FORMAT,
+    DEFAULT_LOG_LEVEL,
+    parse_log_format,
+    parse_log_level,
+)
 
 # Defaults for the lost-spike rule (agent-hygiene.spec.md 3); the rule and its
 # configuration read them here so they cannot disagree.
@@ -149,6 +155,9 @@ class Settings:
     disk_guard_pause: bool = False
     disk_guard_shed_after_s: float = 30.0
     disk_guard_fail_pause_count: int = 2
+    # Operational logging (logging.spec.md 3.1).
+    log_level: str = DEFAULT_LOG_LEVEL
+    log_format: str = DEFAULT_LOG_FORMAT
 
     @property
     def db_path(self) -> Path:
@@ -384,6 +393,8 @@ class Settings:
             disk_guard_fail_pause_count=_env_number(
                 "ARGUS_DISK_GUARD_FAIL_PAUSE_COUNT", int, 2
             ),
+            log_level=parse_log_level(os.environ.get("ARGUS_LOG_LEVEL")),
+            log_format=parse_log_format(os.environ.get("ARGUS_LOG_FORMAT")),
         )
         settings._validate_disk_guard()
         return settings

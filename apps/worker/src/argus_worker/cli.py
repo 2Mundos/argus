@@ -2,11 +2,16 @@
 
 import argparse
 import asyncio
-import logging
 import os
 import signal
 import sys
 from collections.abc import Sequence
+
+from argus_core.logging import (
+    configure_logging,
+    register_redacted_secret,
+    unregister_redacted_secret,
+)
 
 from argus_worker.api_client import ArgusClient
 from argus_worker.config import ConfigError, WorkerSettings
@@ -71,17 +76,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="argus-worker", description=__doc__)
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
     try:
         settings = WorkerSettings.from_env()
     except ConfigError as err:
         print(f"argus-worker: {err}", file=sys.stderr)
         return 2
+    level = "DEBUG" if args.verbose else settings.log_level
+    configure_logging(level, settings.log_format)
+    register_redacted_secret(settings.bootstrap_token)
     try:
         asyncio.run(serve(settings, NativeSessionFactory()))
     except ProxyUnavailable as err:
         print(f"argus-worker: {err}", file=sys.stderr)
         return 2
+    finally:
+        unregister_redacted_secret(settings.bootstrap_token)
     return 0
 
 

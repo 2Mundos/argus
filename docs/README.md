@@ -73,6 +73,9 @@ why you are here.
   tasks, leases, agents, provisioning, accounts, decisions, outputs
 - [Operations](specs/operations.spec.md) — health, readiness, Prometheus metrics,
   and the System widgets
+- [Structured logging and request correlation](specs/logging.spec.md) — partial:
+  stdlib-only `text`/`json` logging, `contextvars` correlation, `X-Request-ID`,
+  proxy/DB/claim diagnostics, and worker attempt spans
 - [Worker launch and node capabilities](specs/worker-launch.spec.md) —
   request a worker from the dashboard or MCP; Argus reports what the node can run
 - [Native worker runtime and NanoClaw retirement](specs/native-worker.spec.md) —
