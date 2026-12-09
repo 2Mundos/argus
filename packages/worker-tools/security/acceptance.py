@@ -3,11 +3,14 @@
 
     acceptance.py [--runner-root DIR] [--image REF] [--image-digest SHA]
                   [--out FILE] [--offline] [--repo DIR]
+    acceptance.py --credential-isolation [credential_isolation.py options]
 
-Measures isolation from /proc and PATH, runs the existing deterministic suites, and
-(when the measured environment can prove the runtime boundary) the live probes.
+The first form measures isolation from /proc and PATH, runs the existing
+deterministic suites, and (when the measured environment can prove the runtime boundary) the live probes.
 Never takes an isolation fact from an environment flag; only ARGUS_IMAGE_DIGEST
-(or --image-digest) is provenance. Exit: 0 passed, 1 failed, 2 usage, 3 blocked.
+(or --image-digest) is provenance. The second form (opt-in) runs only the
+credential-proxy isolation checks of `credential_isolation.py`. Exit: 0 passed,
+1 failed, 2 usage, 3 blocked.
 """
 
 from __future__ import annotations
@@ -1344,6 +1347,13 @@ def build_receipt(
 
 
 def main(argv: list[str] | None = None, *, probe: Probe | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if "--credential-isolation" in argv:
+        # Imported here: it needs the argus_api package, these checks do not.
+        import credential_isolation
+
+        rest = [a for a in argv if a != "--credential-isolation"]
+        return credential_isolation.main(rest)
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--runner-root",

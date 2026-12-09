@@ -120,12 +120,19 @@ def _bounded(series: dict) -> None:
 
 
 async def respond(
-    writer: asyncio.StreamWriter, status: int, reason: str, code: str
+    writer: asyncio.StreamWriter,
+    status: int,
+    reason: str,
+    code: str,
+    *,
+    challenge: str | None = None,
 ) -> None:
-    """A small JSON error that closes the connection."""
+    """A small JSON error that closes the connection. `challenge` is a
+    `WWW-Authenticate` value for a 401."""
     body = f'{{"error":"{code}"}}'.encode()
+    extra = f"WWW-Authenticate: {challenge}\r\n" if challenge else ""
     writer.write(
-        f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n"
+        f"HTTP/1.1 {status} {reason}\r\n{extra}Content-Type: application/json\r\n"
         f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
         + body
     )
@@ -161,7 +168,10 @@ async def read_request(reader: asyncio.StreamReader) -> Request:
         method, target, version = lines[0].split(" ")
     except ValueError:
         raise MalformedRequest("bad request line") from None
-    if version != "HTTP/1.1" or not method.isalpha() or not method.isupper():
+    # Python up to 3.11 (urllib, pip, requests) sends CONNECT as HTTP/1.0; the
+    # requests inside the tunnel are parsed on their own.
+    allowed = ("HTTP/1.1", "HTTP/1.0") if method == "CONNECT" else ("HTTP/1.1",)
+    if version not in allowed or not method.isalpha() or not method.isupper():
         raise MalformedRequest("unsupported request line")
     headers = []
     for line in lines[1:]:

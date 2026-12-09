@@ -46,6 +46,8 @@ jobs:
           git config --global user.name "Argus CI"
           git config --global user.email "ci@example.invalid"
       - run: uv run pytest -n auto
+      - name: Credential isolation, local workload (each check also shown to fail when broken)
+        run: make credential-isolation ARGS=--self-test
       - name: OpenAPI contract drift
         run: uv run python scripts/export_openapi.py --check
 
@@ -267,8 +269,9 @@ jobs:
 
   # The standalone worker agent image (deploy/worker-agent/, native-worker.spec.md 3.2): built
   # from node:22-trixie-slim with no NanoClaw checkout, its build-time checks run inside the
-  # Dockerfile, then the same offline worker-tools probe as the tools layer. Nothing uses the
-  # image yet. On PRs, skips when its inputs did not change.
+  # Dockerfile, then the same offline worker-tools probe as the tools layer and the credential
+  # isolation self-test with the image as the workload. Nothing uses the image yet. On PRs,
+  # skips when its inputs (or the credential proxy) did not change.
   worker-agent:
     runs-on: ubuntu-latest
     steps:
@@ -285,7 +288,7 @@ jobs:
             exit 0
           fi
           git fetch --no-tags --depth=1 origin "$BASE"
-          if git diff --name-only "$BASE" HEAD | grep -E '^(deploy/worker-agent/|packages/worker-tools/|integrations/nanoclaw/(install-dsh\.sh|argus-oom-priority\.sh|argus-cpu-count[^/]*)$|integrations/nanoclaw/engines/(engine-pins|install-[^/]*|probe-managed-settings|probe-worker-tools|argus-worker-login-path)\.sh$|\.github/workflows/quality\.yaml$)' >/dev/null; then
+          if git diff --name-only "$BASE" HEAD | grep -E '^(deploy/worker-agent/|packages/worker-tools/|apps/api/src/argus_api/proxy/|integrations/nanoclaw/(install-dsh\.sh|argus-oom-priority\.sh|argus-cpu-count[^/]*)$|integrations/nanoclaw/engines/(engine-pins|install-[^/]*|probe-managed-settings|probe-worker-tools|argus-worker-login-path)\.sh$|\.github/workflows/quality\.yaml$)' >/dev/null; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           else
             echo "build=false" >> "$GITHUB_OUTPUT"
@@ -297,6 +300,15 @@ jobs:
       - name: Probe the worker tools offline as uid 1000
         if: steps.need.outputs.build == 'true'
         run: integrations/nanoclaw/engines/probe-worker-tools.sh argus-worker-agent:ci
+      - uses: astral-sh/setup-uv@v7
+        if: steps.need.outputs.build == 'true'
+        with:
+          enable-cache: true
+      - name: Credential isolation inside the worker image (credential-proxy.spec.md 4)
+        if: steps.need.outputs.build == 'true'
+        run: |
+          uv sync --all-packages --frozen
+          make credential-isolation ARGS="--self-test --image argus-worker-agent:ci"
       - name: Remove the CI image
         if: always() && steps.need.outputs.build == 'true'
         run: docker rmi -f argus-worker-agent:ci >/dev/null 2>&1 || true

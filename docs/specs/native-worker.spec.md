@@ -169,7 +169,7 @@ Every existing engine has an explicit decision in the native worker:
 | Engine | Roles | Native Worker Decision |
 | --- | --- | --- |
 | **Claude** (`anthropic`) | Harness & Executor | **Supported.** Direct Claude Code headless CLI (`stream-json`), `command_guard.py`, `commit_attribution.py`, `repeat_guard.py`, Credential Proxy (`ANTHROPIC_BASE_URL` / CONNECT). |
-| **Codex** (`openai`) | Harness & Executor | **Supported.** Direct Codex CLI (`codex exec --json`), `bwrap` sandbox profile (`argus-codex-worker.seccomp.json` / `.apparmor`), hook trust, Credential Proxy (`OPENAI_BASE_URL` / CONNECT). |
+| **Codex** (`openai`) | Harness & Executor | **Supported.** Direct Codex CLI (`codex exec --json`), `bwrap` sandbox profile (`argus-codex-worker.seccomp.json` / `.apparmor`), hook trust, Credential Proxy (`openai_base_url` in `~/.codex/config.toml`, since the CLI ignores `OPENAI_BASE_URL`; or CONNECT). |
 | **Custom** (OpenRouter / OpenAI-compat) | Harness (bridge) & Executor (`opencode`, `codex`, `dsh`) | **Supported.** Reuses `anthropic-openai-bridge.mjs` and Credential Proxy. |
 | **Local** (Ollama / llama.cpp / vLLM) | Harness (bridge) & Executor | **Supported.** Local forwarder + bridge; no secret injection needed. |
 | **Cursor** (`agent`) | Executor | **Supported.** Host-side API-key exchange + non-secret sentinel `auth.json` + Credential Proxy scoped to `api2.cursor.sh` (`/agent.v1.*`, `/aiserver.v1.*`). |
@@ -216,6 +216,12 @@ functional until Phase 6:
    token mint and revoke, `AccountLease` proxy fields) and 2c (per-install
    name-constrained CA, leaf issuer, CONNECT handler) are built; mounting the CA
    and the launcher change are not.
+   *Phase 2 progress (2026-12-09):* step 2d measured every kept engine CLI and
+   Git/GitHub through the proxy against fake upstreams (offline only; the live
+   check is an operator step) and added the credential isolation checks to CI
+   ([credential proxy](credential-proxy.spec.md) §4). Workers need
+   `NODE_USE_ENV_PROXY=1` and `GIT_HTTP_PROXY_AUTHMETHOD=basic` besides
+   `HTTPS_PROXY` and the CA variables.
 4. **Phase 3 (Native Python Worker):** Build `apps/worker/`, wire
    `RuntimeKind.WORKER` into core/API/dashboard/launcher (`argus worker setup
    --native`), and ship passing unit/integration/security tests.

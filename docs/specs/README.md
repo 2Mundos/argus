@@ -26,7 +26,7 @@ Every spec in this directory with its status, kept in sync by
 | [Command guard](command-guard.spec.md) | `implemented` |
 | [Copilot accounts: import, executor lease, delegated CLI](copilot-accounts.spec.md) | `implemented` |
 | [Cost view](cost-view.spec.md) | `implemented` |
-| [Credential proxy (replacing OneCLI)](credential-proxy.spec.md) | `draft` |
+| [Credential proxy (replacing OneCLI)](credential-proxy.spec.md) | `partial` |
 | [Cursor accounts: import, executor lease, delegated CLI](cursor-accounts.spec.md) | `implemented` |
 | [Custom OpenAI-compatible accounts](custom-accounts.spec.md) | `implemented` |
 | [Custom OpenAI-compatible harness (NanoClaw engine)](custom-harness.spec.md) | `implemented` |

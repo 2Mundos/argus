@@ -1090,9 +1090,15 @@ async def test_connect_and_reverse_dispatch_to_their_handlers() -> None:
         auth = "Authorization: Bearer secret-header"
         await exchange(srv.bound_port, request_head("GET /v1/x HTTP/1.1", auth))
         await exchange(srv.bound_port, request_head("CONNECT h:443 HTTP/1.1", auth))
+        # Python up to 3.11 (urllib, pip, requests) sends CONNECT as HTTP/1.0.
+        await exchange(srv.bound_port, request_head("CONNECT h:443 HTTP/1.0", auth))
     finally:
         await srv.stop()
-    assert seen == [("reverse", "GET", "/v1/x"), ("connect", "CONNECT", "h:443")]
+    assert seen == [
+        ("reverse", "GET", "/v1/x"),
+        ("connect", "CONNECT", "h:443"),
+        ("connect", "CONNECT", "h:443"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1529,6 +1535,8 @@ async def test_tampered_tokens_get_no_credential(
     assert not rig.upstream.requests
     res = await rig.call("/proxy/anthropic/v1/messages")  # no token at all
     assert status_of(res) == 401
+    # Git sends its URL credentials only after a challenge names a scheme.
+    assert b'\r\nWWW-Authenticate: Basic realm="argus"\r\n' in res
     assert not rig.upstream.requests
 
 

@@ -112,6 +112,11 @@ _REASONS = {
 }
 
 
+# Git (libcurl) sends the credentials in a remote URL only after a 401 names a
+# scheme it supports; without one, a Gitea clone through `/proxy/forge/` fails.
+_CHALLENGE = 'Basic realm="argus"'
+
+
 def _refuse(status: int, code: str) -> _Refused:
     return _Refused(status, _REASONS[status], code)
 
@@ -357,10 +362,18 @@ class ReverseProxy:
             seen["upstream"] = 1
         except _Refused as refused:
             seen["status"] = refused.status
-            await respond(writer, refused.status, refused.reason, refused.code)
+            await respond(
+                writer,
+                refused.status,
+                refused.reason,
+                refused.code,
+                challenge=_CHALLENGE if refused.status == 401 else None,
+            )
         except ProxyAuthError as exc:
             seen["status"] = exc.status
-            await respond(writer, exc.status, "Unauthorized", exc.code)
+            await respond(
+                writer, exc.status, "Unauthorized", exc.code, challenge=_CHALLENGE
+            )
         except (OSError, TimeoutError, ConnectionError):
             # Upstream trouble before the response began is a 502; after that the
             # client just sees the stream end.

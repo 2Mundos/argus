@@ -16,6 +16,8 @@ from argus_api.db import Database
 from argus_api.proxy.ca import (
     CA_CERT_FILE,
     CA_KEY_FILE,
+    CLOCK_SKEW,
+    LEAF_CACHE_SIZE,
     LEAF_VALID,
     STATIC_CREDENTIAL_HOSTS,
     CryptographyLeafIssuer,
@@ -30,6 +32,7 @@ from argus_api.proxy.resolver import (
     ProxyAuthError,
     UpstreamCredential,
 )
+from argus_api.proxy.reverse import ReverseProxy
 from argus_api.proxy.scopes import ForgeTarget, ScopeSpec
 from argus_api.proxy.server import Observation, ProxyServer, ProxyStats
 from argus_api.proxy.tokens import TokenMinter
@@ -41,9 +44,13 @@ from test_credential_proxy import (
     AGENT,
     add_account,
     add_lease,
+    error_of,
+    exchange,
     insert_agent,
     jwt,
     release_lease,
+    request_head,
+    status_of,
 )
 
 
@@ -130,7 +137,40 @@ def test_leaf_cache_and_renewal(tmp_path: Path) -> None:
     assert issuer.server_context(CURSOR) is first
     assert issuer.server_context("github.com") is not first
     clock[0] += LEAF_VALID - timedelta(minutes=30)  # inside the renewal window
-    assert issuer.server_context(CURSOR) is not first
+    renewed = issuer.server_context(CURSOR)
+    assert renewed is not first
+    for i in range(LEAF_CACHE_SIZE):  # least recently used goes first
+        issuer.server_context(f"h{i}.example")
+    assert issuer.server_context(CURSOR) is not renewed
+
+
+def test_leaf_names_one_host_and_tolerates_client_clock_skew(tmp_path: Path) -> None:
+    ca = ProxyCA(tmp_path / "proxy-ca")
+    ca.ensure()
+    now = datetime.now(UTC).replace(microsecond=0)
+    leaf_pem, _, not_after = ca.sign_leaf(CURSOR, now)
+    leaf = x509.load_pem_x509_certificate(leaf_pem)
+    san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    assert san.value.get_values_for_type(x509.DNSName) == [CURSOR]
+    assert not leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+    assert leaf.not_valid_before_utc == now - CLOCK_SKEW
+    assert leaf.not_valid_after_utc == not_after == now + LEAF_VALID
+    ca_cert = x509.load_pem_x509_certificate(ca.cert_pem)
+
+    def verify(at: datetime, host: str = CURSOR) -> None:
+        store = verification.Store([ca_cert])
+        builder = verification.PolicyBuilder().store(store).time(at)
+        builder.build_server_verifier(x509.DNSName(host)).verify(leaf, [])
+
+    verify(now - CLOCK_SKEW + timedelta(seconds=1))  # a client clock running behind
+    verify(not_after - timedelta(seconds=1))
+    for at, host in [
+        (now - CLOCK_SKEW - timedelta(seconds=1), CURSOR),
+        (not_after + timedelta(seconds=1), CURSOR),
+        (now, "api3.cursor.sh"),  # one name per leaf, no wildcard
+    ]:
+        with pytest.raises(verification.VerificationError):
+            verify(at, host)
 
 
 async def test_forge_hosts_come_from_active_forge_integrations(db: Database) -> None:
@@ -525,6 +565,27 @@ async def test_a_second_request_reuses_the_tunnel(
     await client.close()
 
 
+async def test_concurrent_handshakes_share_one_cached_leaf(
+    db: Database, cursor_lease: MemorySecretStore, upstream, make_rig
+) -> None:
+    up = await upstream()
+    rig = await make_rig(
+        cursor_resolver(db, cursor_lease), upstream_opener({CURSOR: up}, up.ca)
+    )
+    clients = await asyncio.gather(
+        *(connect(rig, CURSOR, trust=rig.ca) for _ in range(8))
+    )
+    leaves = {
+        c.writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
+        for c in clients
+    }
+    statuses = await asyncio.gather(*(c.request(get("/agent.v1.Run")) for c in clients))
+    assert len(leaves) == 1
+    assert [s[0] for s in statuses] == [200] * 8
+    for c in clients:
+        await c.close()
+
+
 async def test_google_api_key_lease_uses_its_header(
     db: Database, upstream, make_rig
 ) -> None:
@@ -710,6 +771,8 @@ async def test_refused_paths_never_reach_upstream(
     assert up.seen.heads == []
     assert REAL not in body.decode()
     assert rig.observed[-1].status_code == status
+    assert not rig.observed[-1].from_upstream  # the proxy refused, not the upstream
+    assert not rig.stats.upstream_rejections
     await client.close()
 
 
@@ -751,6 +814,39 @@ async def test_revoked_lease_fails_closed_on_the_next_request(
         in again.connect_head + ((await again.reader.read()).decode())
     )
     await again.close()
+
+
+async def test_one_listener_serves_both_modes_without_crossing_them(
+    db: Database, cursor_lease: MemorySecretStore, upstream, make_rig
+) -> None:
+    up = await upstream()
+    resolver = cursor_resolver(db, cursor_lease)
+    rig = await make_rig(resolver, upstream_opener({CURSOR: up}, up.ca))
+
+    async def no_upstream(*_: Any) -> Any:
+        raise AssertionError("Mode A must not reach an upstream for a cursor lease")
+
+    rig.server.reverse = ReverseProxy(
+        rig.tokens, resolver, connector=no_upstream
+    ).handle
+    port = rig.server.bound_port
+    assert port
+
+    async def mode_a() -> tuple[int, str]:
+        token = f"x-api-key: {rig.tokens.mint('lease-cur')}"
+        raw = await exchange(
+            port, request_head("GET /proxy/anthropic/v1/m HTTP/1.1", token)
+        )
+        return status_of(raw), error_of(raw)
+
+    client = await connect(rig, CURSOR, trust=rig.ca)
+    assert (await client.request(get("/agent.v1.Run")))[0] == 200
+    # The cursor lease's token on a Mode A route gets nothing, on the same port.
+    assert await mode_a() == (401, LEASE_INACTIVE)
+    await release_lease(db, "lease-cur")
+    resolver.evict("lease-cur")  # what the release event does
+    assert (await client.request(get("/agent.v1.Run")))[0] == 401
+    assert len(up.seen.heads) == 1
 
 
 async def test_connect_needs_the_derived_credential(
