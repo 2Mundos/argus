@@ -370,7 +370,9 @@ def test_the_api_reason_table_equals_the_hook_table() -> None:
 def test_the_channel_rule_table_equals_the_hook_table():
     """`COMMAND_GUARD_REASONS` in argus-command-blocked.ts is what maps a block message
     back to its rule; it must not drift from the hook."""
-    source = (Path(__file__).resolve().parents[1] / "argus-command-blocked.ts").read_text()
+    source = (
+        Path(__file__).resolve().parents[1] / "argus-command-blocked.ts"
+    ).read_text()
     body = source.split("COMMAND_GUARD_REASONS", 1)[1].split("};", 1)[0]
     table = {
         key: json.loads(text)

@@ -37,12 +37,7 @@ RULE_MARKERS = ("bwrap", "CapEff", "NoNewPrivs", "seccomp", "imageDigest", "uid"
 SECURITY = Path(__file__).resolve().parent
 DEFAULT_REPO = SECURITY.parent.parent.parent
 NANOCLAW = DEFAULT_REPO / "integrations" / "nanoclaw"
-PREFLIGHT_TS = (
-    NANOCLAW
-    / "tests"
-    / "e2e"
-    / "installed-provider-preflight.ts"
-)
+PREFLIGHT_TS = NANOCLAW / "tests" / "e2e" / "installed-provider-preflight.ts"
 SECRETS = [
     (re.compile(r"/mcp/[A-Za-z0-9_-]+"), "/mcp/<redacted>"),
     (re.compile(r"//[^/@\s]+@"), "//<redacted>@"),

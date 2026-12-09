@@ -167,7 +167,8 @@
     "apps/dashboard/public/",
     "assets/",
     "docs/",
-    "integrations/nanoclaw/fixtures/"
+    "integrations/nanoclaw/fixtures/",
+    "packages/worker-tools/fixtures/"
   ],
   "binary_message": "{path} is a binary file outside the directories that hold binaries (binary_dirs: {allowed}). Do not commit it; images belong in assets/ or docs/, anything else is generated and stays out of the repo"
 }

@@ -18,7 +18,14 @@ def _list(path: Path, opener: str) -> set[str]:
 
 def test_four_places_agree():
     core = {k.value for k in ProgressKind}
-    delegate = _list(Path(__file__).resolve().parents[3] / "packages" / "worker-tools" / "engines" / "milestones.mjs", "export const KINDS = [")
+    delegate = _list(
+        Path(__file__).resolve().parents[3]
+        / "packages"
+        / "worker-tools"
+        / "engines"
+        / "milestones.mjs",
+        "export const KINDS = [",
+    )
     relay = _list(NANOCLAW / "argus-milestone-relay.ts", "const KINDS = [")
     # The emitter never writes the host's own `waiting`; the host relay never accepts the
     # worker's own words (`waiting`, `waiting_input`).
