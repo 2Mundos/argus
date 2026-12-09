@@ -1,5 +1,5 @@
 ---
-status: draft
+status: partial
 created: 2026-12-08
 updated: 2026-12-09
 ---
@@ -126,8 +126,16 @@ credentials (`Authorization`, `x-api-key`, `Cookie`, `Proxy-Authorization`) and
 `Host`, and injects the leased secret. Request and response bodies, SSE and
 chunked included, stream in 64 KB pieces with no buffering. Upstream 401, 403
 and 429 pass through unchanged and are counted per lease; the proxy never
-refreshes OAuth. Providers without a direct base-URL route get an empty
-credential and a token with no `base_url` (fail closed).
+refreshes OAuth. A missing or rejected lease token gets `401` with
+`WWW-Authenticate: Basic realm="argus"`: git sends the credentials in its remote URL
+only after a challenge names a scheme. Websocket upgrades are not relayed (codex
+falls back to `POST /v1/responses`). Providers without a direct base-URL route get an
+empty credential and a token with no `base_url` (fail closed).
+
+Which CLIs honour a base URL, and for which endpoints, is measured in §4.1: `claude`
+honours `ANTHROPIC_BASE_URL` for `/v1/*` only; `codex` ignores `OPENAI_BASE_URL` and
+needs `openai_base_url` in `~/.codex/config.toml`; `opencode` honours the custom
+`base_url`.
 
 ### Mode B: Scoped HTTPS CONNECT Proxy (Sentinel Swap)
 
@@ -149,7 +157,7 @@ Used for CLIs and Git operations that pin upstream HTTPS origins:
 - Leaf certificates come from a `LeafIssuer` (`CryptographyLeafIssuer`): ECDSA
   P-256, SAN for the one host, `serverAuth`, 24 h validity, cached per hostname
   (LRU of 256, renewed an hour before expiry), TLS 1.2 minimum, ALPN `http/1.1`
-  only. These parameters are provisional until task 2d decides (§4).
+  only. Phase 2 kept these parameters (§4.3).
 - The CONNECT credential is stateless: the user is the agent id and the password
   is `base64url(HMAC-SHA256(token.key, "connect:" + agent_id))` under the same
   per-install key as lease tokens, with a domain-separating prefix so a lease
@@ -158,9 +166,11 @@ Used for CLIs and Git operations that pin upstream HTTPS origins:
   is valid only while the agent holds at least one active lease, read from the
   database on every `CONNECT` and on every request inside a tunnel; a revoked
   lease fails closed on the next request.
-- A CLI that ignores those variables (for example a Rust or Go binary that
-  bundles its own roots) cannot use Mode B; whether each Mode B CLI trusts the
-  mounted CA is a Phase 2 check (§4).
+- A CLI that ignores those variables cannot use Mode B. Every CLI measured in
+  §4.2 trusted the mounted CA. Workers also set `NODE_USE_ENV_PROXY=1` (Node's
+  built-in `fetch` ignores `HTTPS_PROXY` without it) and
+  `GIT_HTTP_PROXY_AUTHMETHOD=basic`. `CONNECT` is accepted as HTTP/1.1 or
+  HTTP/1.0 (Python up to 3.11 sends 1.0); requests inside a tunnel are HTTP/1.1.
 - Each task container receives `HTTPS_PROXY=http://<lease_proxy_user>:<lease_proxy_pass>@<proxy_host>:<proxy_port>`
   (scoped to that task container's active leases) plus non-secret **sentinel**
   files/env vars matching each CLI's expected shape (identical to today's
@@ -192,6 +202,14 @@ Used for CLIs and Git operations that pin upstream HTTPS origins:
 | **Google (`agy`)** | CONNECT (sentinel) | Exact Gemini / Antigravity API hosts & paths per [Google accounts](google-accounts.spec.md) | Gemini API key or refreshed OAuth `access_token`; `refresh_token` never leaves Argus. Rejects within 5-minute expiry margin. |
 | **Muse (`muse`)** | CONNECT (sentinel) | Meta Muse API host & paths per [Muse accounts](muse-accounts.spec.md) | `META_API_KEY` or `oauth_token`. |
 | **GitHub / Gitea (Forge)** | CONNECT (Git HTTPS & API) | Exact forge host + `/<owner>/<repo>.git/*` (and exact repo API paths for `argus-github-api` / `argus-gitea-api`) | Leased repository/forge token; requests to any other owner/repo receive `403 repo_scope_denied` without credential injection. |
+
+What each CLI sends beyond these scopes (§4.1, §4.2): `claude` also calls
+`api.anthropic.com/api/*` and `/mcp-registry/*`, which are refused and do not stop
+a run; `codex` with an API key calls `chatgpt.com /backend-api/codex/models`,
+which only a ChatGPT-login lease covers; the Muse scope is the whole of
+`api.meta.ai`, so `/muse-code/telemetry/logs` gets the credential; Cursor also
+uses `api3.cursor.sh`, which is not a credential host. The owner decisions are
+under Open items.
 
 ### Git path scoping
 
@@ -270,30 +288,105 @@ The proxy runs inside `apps/api` and serves workers on the API host only.
 
 # 4. Open Questions
 
-- Which Mode B CLIs (`cursor` `agent`, `agy`, `muse`, and `codex` if it needs
-  Mode B) honour `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS`? A CLI with bundled
-  roots needs Mode A or stays unsupported. (Verify in Phase 2.)
-- Should the HTTPS CONNECT leaf-cert generator use Python's `cryptography`
-  package (already a transitive dependency via `httpx`/TLS tooling or small
-  explicit dependency in `apps/api/pyproject.toml`) with an in-memory LRU cache
-  of short-lived (24 h) leaf certificates per hostname?
-- Does `claude` with a subscription `setup-token` / `claudeAiOauth` document
-  honour `ANTHROPIC_BASE_URL` cleanly for all endpoints (including telemetry /
-  oauth checks), or does it require Mode B (CONNECT) for subscription accounts
-  and Mode A (reverse proxy) for API-key accounts? (Must be verified in Phase 2
-  before Phase 3 starts.)
-- Does `codex` with a ChatGPT subscription login honour `OPENAI_BASE_URL` /
-  `chatgpt_base_url` for all `/backend-api/*` calls, or require Mode B (CONNECT)?
-  (Must be verified in Phase 2.)
+The Phase 2 questions are answered below per engine; what is still open is under
+Open items. Measured on 2026-12-09 with the offline harness (`make proxy-harness`, runbook
+`packages/worker-tools/security/CREDENTIAL-PROXY-RUNBOOK.md`): each installed CLI ran
+one bounded prompt (or one git or API call) with a clean HOME, the worker environment
+(`HTTPS_PROXY`, the CA through `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS` /
+`GIT_SSL_CAINFO`, `NODE_USE_ENV_PROXY=1`, `GIT_HTTP_PROXY_AUTHMETHOD=basic`) and a lease
+token or sentinel, through the real proxy. Credential hosts were answered by loopback
+fake upstreams with canned responses; every other host was a real opaque tunnel.
+Versions: `claude` 2.1.296, `codex` 0.162.1, `opencode` 1.18.27, Cursor `agent`
+2026.10.16, `agy` 1.5.12, `muse` 1.4.25, `git` 2.39.5. No run leaked a stand-in secret
+into its output, environment or files, and no CLI refused the proxy CA. Everything below
+is **offline only**: no engine has been verified against a real provider yet (the live
+step is `proxy-live-smoke.sh`, runbook step 3, an operator step).
+
+Reproduce one row with `make proxy-harness ARGS="--scenario <name> --out /tmp/h.json"`.
+"Injected" means the request reached the fake upstream carrying the leased secret;
+"refused" is the proxy's own `403 path_scope_denied`; "tunnelled" is an opaque CONNECT
+with no credential.
+
+## 4.1 Base URL coverage (Q1)
+
+| Engine (scenario) | Honoured for | Bypasses the base URL (what the proxy does) |
+| --- | --- | --- |
+| `claude`, API key and OAuth (`claude-api-key-mode-a`, `claude-oauth-mode-a`) | `POST /v1/messages` via `ANTHROPIC_BASE_URL`, injected; exit 0 | `api.anthropic.com` over CONNECT: `GET /api/claude_cli/bootstrap`, `GET /api/claude_code_penguin_mode`, `GET /mcp-registry/v0/servers`, `POST /api/eval/sdk-*`, `POST /api/event_logging/v2/batch`; all refused, the run still succeeds |
+| `claude`, OAuth Mode B (`claude-oauth-mode-b`) | none needed: `/v1/messages` injected over CONNECT; exit 0 | as above, plus `GET /api/claude_code/policy_limits` and `/api/claude_code/settings`, refused |
+| `codex`, API key (`codex-api-key-mode-a`) | **`OPENAI_BASE_URL` is ignored**; requests go to `api.openai.com` over CONNECT, where Mode B injects | `GET /backend-api/codex/models` to `chatgpt.com` through an opaque tunnel **carrying the lease token** as its bearer |
+| `codex`, API key with `openai_base_url` in `~/.codex/config.toml` (`codex-api-key-config-mode-a`) | `/v1/responses` through `/proxy/openai`, injected; exit 0; the `chatgpt.com` call is gone | websocket `GET /v1/responses` is tried first and falls back to `POST` |
+| `codex`, ChatGPT login Mode B (`codex-chatgpt-mode-b`) | every `chatgpt.com/backend-api/*` call injected (`codex/models`, `plugins/featured`, `ps/plugins/*`, `wham/accounts/check`, `wham/settings/user`, `codex/analytics-events/events`, `ps/mcp`) | the run stops at "selected workspace missing from routing discovery" (canned answer), so the model call is not reached offline |
+| `codex`, ChatGPT with `chatgpt_base_url` (`codex-chatgpt-base-url`) | every `/backend-api/*` call except one | `GET /backend-api/codex/models` still goes to `chatgpt.com` (Mode B injects it) |
+| `opencode`, custom account (`opencode-custom-mode-a`) | `POST /v1/chat/completions` through `/proxy/custom/<lease>/`, injected; exit 0 | `models.opencode.ai /api.json`, `registry.npmjs.org /@opencode-ai%2fplugin`, tunnelled |
+| `git`, Gitea over plain http (`git-gitea-mode-a`) | `info/refs` and `git-upload-pack` through `/proxy/forge/<lease>/`, injected; exit 0 | none |
+
+Every codex scenario also tunnels, with no credential: `ab.chatgpt.com POST
+/otlp/v1/metrics`, `api.github.com /repos/openai/plugins*`, `github.com
+/openai/plugins.git/info/refs` and `chatgpt.com /backend-api/plugins/*`.
+
+## 4.2 Mode B CA trust (Q2)
+
+Each run set all three trust variables, and every CLI below completed TLS through the
+proxy's leaves; which variable each one reads was not isolated (Node CLIs document
+`NODE_EXTRA_CA_CERTS`, `git` reads `GIT_SSL_CAINFO`).
+
+| Engine (scenario) | Runtime | Injected | Outcome |
+| --- | --- | --- | --- |
+| `claude` (`claude-oauth-mode-b`) | Node | `/v1/messages` | exit 0 |
+| `codex` (`codex-chatgpt-mode-b`) | Rust | `chatgpt.com /backend-api/*` | stops offline, see 4.1 |
+| Cursor `agent` (`cursor-mode-b`) | Node | `api2.cursor.sh /aiserver.v1.*`: `DashboardService` (`GetMe`, `GetTeam*`, `GetUserPrivacyMode`, `ListMarketplaces`), `ServerConfigService/GetServerConfig`, `AnalyticsService/BootstrapStatsig` | stops at "unsupported content type application/json" (canned answer), so `/agent.v1.*` is not reached offline |
+| `agy`, API key (`agy-api-key-mode-b`) | native | `generativelanguage.googleapis.com /v1beta/models/gemini-3.1-pro-preview:streamGenerateContent` | exits 3 on the canned stream |
+| `agy`, OAuth (`agy-oauth-mode-b`) | native | `www.googleapis.com /oauth2/v2/userinfo`; `daily-cloudcode-pa.googleapis.com /v1internal*` (`loadCodeAssist`, `onboardUser`, `fetchUserInfo`, `fetchAvailableModels`, `listExperiments`, `retrieveUserQuotaSummary`) | loops on the canned answers until the harness timeout |
+| `muse` (`muse-mode-b`) | native | `api.meta.ai`: `GET /muse-code/models`, `POST /muse-code/telemetry/logs`, `POST /v1/responses` | waits after the canned `/v1/responses` until the harness timeout |
+| `git` on GitHub (`git-github-mode-b`) | libcurl | `info/refs`, `git-upload-pack` of the leased repository | exit 0; another repository (`git-github-other-repo-mode-b`) gets `403` with no credential |
+| `argus-github-api` (`github-api-mode-b`) | Node, undici `ProxyAgent` | `api.github.com /repos/<owner>/<repo>/pulls` | exit 0 |
+
+Two egress paths go around the proxy:
+
+- **Node's built-in `fetch` ignores `HTTPS_PROXY`** unless `NODE_USE_ENV_PROXY=1`
+  (Node 24); without it Cursor's `agent` reached `api2.cursor.sh` directly. Workers
+  must keep setting it.
+- **Cursor's HTTP/2 client connects directly to `api3.cursor.sh:443`** even with the
+  variable set (seen as a direct socket of the CLI). Its credential never passes the
+  proxy, so with a sentinel it cannot authenticate; what `api3` serves is not
+  verifiable offline (live step).
+
+Git needs `GIT_HTTP_PROXY_AUTHMETHOD=basic`: with libcurl's default its first
+`CONNECT` goes out without credentials and gets `407`.
+
+## 4.3 Leaf issuer (Q3)
+
+`CryptographyLeafIssuer` is kept as built: ECDSA P-256, the one host as its only SAN
+(no wildcard), `serverAuth`, `notBefore` five minutes back so a client clock up to five
+minutes behind still accepts it, 24 h validity, renewed an hour before it lapses, LRU of
+256 hosts, and concurrent handshakes for one host share the cached leaf. Tests:
+`test_leaf_names_one_host_and_tolerates_client_clock_skew`,
+`test_leaf_cache_and_renewal`, `test_concurrent_handshakes_share_one_cached_leaf`. Every
+CLI in 4.2 accepted the leaves (no TLS refusal from any client).
+
+## 4.4 Credential isolation
+
+`make credential-isolation ARGS=--self-test` (also `acceptance.py
+--credential-isolation`) runs the proxy against a workload wired like a worker and
+checks: no secret in the given environment, in any `/proc/*/environ`, or in HOME and the
+CA mount (and no CA key there); an unleased host (CA-covered `api.openai.com` and an
+uncovered one) and another provider's Mode A route get no credential; another repository
+on the leased forge gets `403` and no credential; a revoked lease fails on the next
+request for a Mode A token (`401`) and inside an already open CONNECT tunnel. Each check
+has a positive control and a `--break` mode that must make it fail (for example `--break
+revoke` leaves the resolver's grant in place, and the revoked tunnel then still gets
+`200` and reaches the upstream). CI runs it with a local process tree (`python` job) and
+inside `argus-worker-agent:ci` (`worker-agent` job).
 
 # 5. Constraints
 
 - **[Single node](single-node.spec.md):** Runs as an optional in-process asyncio
   server in `apps/api` (off by default); zero external services or databases.
 - **Security parity:** Must pass every credential-isolation assertion in
-  `security/acceptance.py` (no raw secret in container env, `/proc`, or mounted
-  files; wrong-host and wrong-repo requests never receive injected credentials;
-  revoked lease tokens fail immediately).
+  `packages/worker-tools/security/credential_isolation.py` (§4.4; also
+  `acceptance.py --credential-isolation`): no raw secret in container env,
+  `/proc`, or mounted files; wrong-host and wrong-repo requests never receive
+  injected credentials; revoked lease tokens fail immediately.
 - **Streaming:** Must stream SSE and chunked HTTP/1.1 responses without full
   response buffering so live logs, long model turns, and large git packs do not
   stall or spike API memory.
@@ -326,15 +419,45 @@ The proxy runs inside `apps/api` and serves workers on the API host only.
   `ARGUS_ONECLI_CLEANUP_*`, `onecli_url_ok`, and all seven NanoClaw OneCLI
   sentinel adapters.
 
-## Progress and open items
+## Progress
 
 Phase 2a (tokens, scopes, config, lease resolver, listener skeleton), 2b
 (reverse handler, token mint and revoke on the lease paths, `AccountLease`
 proxy fields, per-lease metrics) and 2c (the CA, leaf issuer and CONNECT
-handler, `ca.py` and `connect.py`) are built. With the bind unset nothing is
-opened and `proxy-ca/` is never written. Still missing (phase 2d and the
-launcher): mounting the CA and the CONNECT credential into containers, the
-launcher change and the OneCLI removal.
+handler, `ca.py` and `connect.py`) are built. Phase 2d measured the installed
+CLIs through the proxy offline (§4, `proxy_harness.py`) and added the credential
+isolation checks (§4.4, `credential_isolation.py`, in CI); it fixed three proxy
+bugs it found: Mode A `401` without a challenge (git never retried), CONNECT
+refusals counted as upstream rejections in the metrics, and `CONNECT` over
+HTTP/1.0 rejected. With the bind unset nothing is opened and `proxy-ca/` is
+never written. Still missing: mounting the CA and the CONNECT credential into
+containers, the launcher change, the OneCLI removal, and the live check of each
+engine (below).
+
+### Open items
+
+- **Live verification.** Every engine in §4 was verified offline only, against
+  fake upstreams. The real answer, real OAuth refresh and the hosts a full model
+  turn reaches need the operator step in the runbook
+  (`packages/worker-tools/security/CREDENTIAL-PROXY-RUNBOOK.md`, layer 3).
+- **Claude extra paths (owner decision).** `api.anthropic.com/api/*` and
+  `/mcp-registry/*` are refused today; the run still succeeds. Allow them or
+  keep them refused.
+- **Codex base URL (owner decision).** `OPENAI_BASE_URL` is ignored; a Mode A
+  Codex worker sends its lease token to `chatgpt.com` through an opaque tunnel
+  (a token, not a secret, but out of scope). Recommended: write `openai_base_url`
+  into `~/.codex/config.toml`, or run API-key Codex in Mode B.
+- **Codex ChatGPT login.** `/backend-api/codex/models` ignores
+  `chatgpt_base_url`, so a ChatGPT-login worker needs Mode B on `chatgpt.com`.
+- **Cursor direct egress (owner decision).** `api3.cursor.sh` over HTTP/2 goes
+  around the proxy; only a network policy can stop it.
+- **Muse and Agy telemetry (owner decision).** The Muse scope `/` injects the
+  credential into `/muse-code/telemetry/logs`; narrowing it needs the full path
+  list from a live run. Agy sends `play.googleapis.com /log` through an opaque
+  tunnel (no credential).
+- **Websocket.** Mode A does not relay upgrades; codex falls back to `POST`.
+- **Which trust variable.** Each CLI got all three CA variables at once; which
+  one each reads was not isolated.
 
 - **Lease expiry.** No lease TTL exists, so a proxy lease lasts until one of
   its end paths. Open question: whether proxy leases need a maximum age.
@@ -371,20 +494,20 @@ launcher change and the OneCLI removal.
 ## Verification boundary
 
 - Commands:
-  - Phase 0 (this draft): `python3 scripts/check_specs.py`,
-    `python3 scripts/validate_docs.py`, `python3 scripts/check_paths.py --all`,
-    `python3 scripts/validate_language.py`.
-  - Phase 2 (when built): `pytest apps/api/tests/test_credential_proxy.py
-    apps/api/tests/test_credential_proxy_connect.py`,
-    `make check`, and bounded per-engine proxy smoke tests against real
-    container CLIs.
+  - `pytest apps/api/tests/test_credential_proxy.py
+    apps/api/tests/test_credential_proxy_connect.py`
+  - `make credential-isolation ARGS=--self-test` (CI `python` job), and with
+    `--image argus-worker-agent:ci` (CI `worker-agent` job)
+  - `make proxy-harness ARGS="--out /tmp/harness.json"` (installed CLIs)
+  - `python3 scripts/check_specs.py`, `python3 scripts/validate_docs.py`,
+    `python3 scripts/check_paths.py --all`, `python3 scripts/validate_language.py`
 - Verified:
-  - Phase 0 verifies spec structure, frontmatter, index reachability, path
-    policy, and English-only prose.
+  - Against fake local upstreams: reverse routes, secret injection and
+    stripping, revocation, scope refusals, streaming, metrics and logs without
+    secrets, each lease-ending path, CONNECT mode and the leaf issuer.
+  - The credential isolation properties of §4.4, each also shown to fail when
+    broken.
+  - Each CLI in §4 through the proxy against fake upstreams (offline).
 - Not verified:
-  - Against fake local upstreams only (no real provider): reverse routes,
-    secret injection and stripping, revocation, scope refusals, streaming,
-    metrics and logs without secrets, and each lease-ending path; CONNECT mode
-    likewise over loopback fake TLS upstreams. Reverse-proxy vs CONNECT behaviour
-    for Claude subscription OAuth, Codex ChatGPT login, Cursor, Agy, Muse, and
-    GitHub/Gitea HTTPS must be verified against the real CLIs in Phase 2.
+  - Any engine against its real provider (live smoke, operator step), real
+    OAuth refresh, and the container launcher wiring, which is not built.

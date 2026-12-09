@@ -440,7 +440,7 @@ class ConnectHandler:
         started = time.monotonic()
         grant: LeaseGrant | None = None
 
-        def observe(status: int) -> None:
+        def observe(status: int, *, from_upstream: bool = True) -> None:
             self._stats.observe(
                 Observation(
                     grant.lease_id if grant else "-",
@@ -449,12 +449,13 @@ class ConnectHandler:
                     authority,
                     status,
                     int((time.monotonic() - started) * 1000),
+                    from_upstream=from_upstream,
                 )
             )
 
         async def refuse(status: int, reason: str, code: str) -> bool:
             await respond(writer, status, reason, code)
-            observe(status)
+            observe(status, from_upstream=False)
             return False
 
         if not request.target.startswith("/"):
