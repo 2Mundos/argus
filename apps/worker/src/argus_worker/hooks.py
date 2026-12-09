@@ -191,6 +191,7 @@ class NativeAttemptHooks:
         self._claimed_at_ms: float = 0.0
         self._pr_relayed: set[str] = set()
         self._relays: list[PollingRelay] = []
+        self._session: object | None = None
         self._tail_uploaded: set[tuple[str, int]] = set()
         self._executor_agy_retried = False
         self._executor_recovery_pending = False
@@ -425,6 +426,10 @@ class NativeAttemptHooks:
 
     # -- running attempt (relays + heartbeat + failover) ------------------------
 
+    def bind_session(self, session: object) -> None:
+        """The loop hands over the attempt's session: its engine turns feed the usage relay."""
+        self._session = session
+
     async def on_started(
         self,
         task: ClaimedTask,
@@ -535,6 +540,7 @@ class NativeAttemptHooks:
             held,
             lambda acct, body: self.client.usage(acct, dict(body)),
             auth_rejected=handle_auth_rejected,
+            feed=lambda: getattr(self._session, "usage_records", ()),
             now=self.clock,
         )
 

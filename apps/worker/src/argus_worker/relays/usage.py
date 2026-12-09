@@ -18,7 +18,7 @@ import os
 import re
 import stat
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -216,6 +216,7 @@ class UsageRelay(PollingRelay):
         *,
         auth_rejected: Callable[[str], Awaitable[object]] | None = None,
         on_engine_model: Callable[[str | None, str], None] | None = None,
+        feed: Callable[[], Sequence[object]] | None = None,
         now: Clock | None = None,
     ) -> None:
         super().__init__(task_id, now)
@@ -225,6 +226,10 @@ class UsageRelay(PollingRelay):
         self._post = post
         self._auth_rejected = auth_rejected
         self._on_engine_model = on_engine_model
+        # Host-side records of a native worker's engine turns (append-only list). They
+        # take the same checks and the same queue as the spool lines.
+        self._feed = feed
+        self._fed = 0
         self._offset = 0
         self._tail = b""
         self._file_size = 0
@@ -248,9 +253,30 @@ class UsageRelay(PollingRelay):
             not self._pending
             and not self._reject_pending
             and self._file_size <= self._offset
+            and (self._feed is None or self._fed >= len(self._feed()))
         )
 
+    def _read_feed(self) -> None:
+        if self._feed is None:
+            return
+        records = self._feed()
+        while self._fed < len(records):
+            rec = records[self._fed]
+            self._fed += 1
+            # The host stamped the account the turn ran on; a later lease switch must
+            # not turn it into a mismatch, so the engine account is taken from the record.
+            held = self._held()
+            acct = rec.get("account_id") if isinstance(rec, dict) else None
+            self._take_record(
+                rec,
+                HeldAccountIds(
+                    engine=acct if isinstance(acct, str) else held.engine,
+                    executor=held.executor,
+                ),
+            )
+
     async def _read_new(self) -> None:
+        self._read_feed()
         try:
             got = await asyncio.to_thread(
                 read_spool_chunk, self.file, self._offset, READ_MAX
@@ -285,7 +311,9 @@ class UsageRelay(PollingRelay):
             rec = json.loads(line)
         except ValueError:
             return  # a torn line
-        held = self._held()
+        self._take_record(rec, self._held())
+
+    def _take_record(self, rec: object, held: HeldAccountIds) -> None:
         if isinstance(rec, dict) and rec.get("kind") == "auth_rejected":
             auth = check_auth_rejected_record(rec, self.task_id, self.attempt, held)
             if isinstance(auth, Refused):

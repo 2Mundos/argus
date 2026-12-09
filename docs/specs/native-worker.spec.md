@@ -275,7 +275,9 @@ functional until Phase 6:
    optional lifecycle hooks `on_startup`, `container_env`, `on_started`,
    `on_heartbeat`, `on_lease_changed`, `before_terminal` wired by
    `NativeAttemptHooks` in `hooks.py`); the after-attempt checkpoint step also
-   runs when the claim is already gone.
+   runs when the claim is already gone. Engine-role usage of every turn reaches
+   `POST /accounts/{id}/usage` through the usage relay (`EngineSession.usage_records`,
+   bound by `bind_session`; [account usage](account-usage.spec.md) 3.9).
    Step 3e is done across the control-plane, dashboard, and launcher surfaces.
    Launch is host-launcher-only (3.7, decision 2): the API, MCP and dashboard
    never start a `RuntimeKind.WORKER` pool and refuse every launch or scale-up
