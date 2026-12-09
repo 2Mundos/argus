@@ -204,12 +204,7 @@ def _toml(value: str) -> str:
 def cursor(lease: AccountLease, proxy: ProxySettings) -> Wiring:
     _need_connect(proxy, "a Cursor lease")
     _delivery(lease)
-    if lease.kind == AccountKind.API_KEY:
-        raise WiringError(
-            "proxy_credential_unavailable: Cursor api_key accounts stay off native "
-            "workers (host exchange is not implemented)",
-            reason="account_unavailable",
-        )
+    # An `api_key` account wires like a login: the proxy exchanges the key.
     auth = {"accessToken": CURSOR_SENTINEL_ACCESS, "refreshToken": REFRESH_SENTINEL}
     cfg = json.dumps({"version": 1, "network": {"useHttp1ForAgent": True}})
     return Wiring(
