@@ -322,7 +322,7 @@ function Shell({ onSignOut }: { onSignOut: () => void }) {
           </main>
         </div>
         <WorkersSidebar selectedId={selectedWorker} />
-        <LiveStatusBar />
+        <LiveStatusBar system={system} overview={overview} />
         <OnboardingHost
           status={onboarding}
           reload={reloadOnboarding}
