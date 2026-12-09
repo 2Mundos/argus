@@ -31,7 +31,7 @@ on create and replace, and deliver it to the **delegated** Cursor CLI
   `accessToken` on the host; `refreshToken` stays in Argus, is never sent to
   OneCLI or the container, and is **not** refreshed automatically by the channel
   (operators renew in Argus when access nears expiry).
-  The worker holds a **non-secret sentinel** only: a stub `auth.json` with a
+  The worker holds a **non-secret sentinel** only (the native credential proxy's CONNECT mode can swap it instead of the gateway, see [credential proxy](credential-proxy.spec.md) §3.2): a stub `auth.json` with a
   fake JWT-shaped `accessToken` and a placeholder `refreshToken` (never a real
   provider token). The gateway injects the real bearer token only for
   `api2.cursor.sh` on paths `/agent.v1.*` and `/aiserver.v1.*` (generic

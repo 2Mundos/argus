@@ -86,6 +86,7 @@ class UpstreamCredential:
     kind: Literal["api_key", "bearer"]
     value: str = field(repr=False)
     expires_at: datetime | None = None
+    username: str | None = field(default=None, repr=False)  # forge Basic auth
 
 
 @dataclass(frozen=True)
@@ -250,6 +251,19 @@ class LeaseResolver:
         if entry is None:
             self._cache[lease_id] = _Entry(grant, self._monotonic() + self._ttl_s)
         return grant
+
+    async def active_lease_ids(self, agent_id: str) -> list[str]:
+        """The ids of the agent's active leases, read from the database every time
+        so a released lease drops out at once, whatever the cache holds."""
+        async with (
+            self._db.read() as conn,
+            conn.execute(
+                "SELECT id FROM account_leases WHERE agent_id = ?"
+                " AND released_at IS NULL ORDER BY leased_at, id",
+                (agent_id,),
+            ) as cur,
+        ):
+            return [row["id"] async for row in cur]
 
     async def _load(self, lease_id: str) -> LeaseGrant:
         async with self._db.read() as conn:
