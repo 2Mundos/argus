@@ -19,7 +19,8 @@ In scope:
 - An **approved catalogue** of component ids (`python`, `psql`, `valkey`, …);
   projects reference ids and optional version pins, never Dockerfile text.
 - **Per-project recipes** rendered only by Argus (`render_dockerfile`), built
-  on top of the worker's reported **base image** (tools layer), tagged under a
+  on top of the worker's reported **base image** (tools layer; the standalone `argus-worker-agent` image of
+  [native worker](native-worker.spec.md) is a future base, unchanged here), tagged under a
   configurable repository (default `argus-project-runtime`).
 - **Build cache and deduplication** keyed by project, recipe digest, Docker host
   id, and `run_as` uid; states `preparing` → `building` → `verifying` → `ready`
