@@ -312,7 +312,9 @@ async def test_0104_keeps_pools_and_accepts_the_worker_runtime(tmp_path: Path) -
         " max_replicas, config, created_at, updated_at)"
         " VALUES (?, 'docker', ?, 'img', '[]', 1, '{}', ?, ?)"
     )
-    db = await Database.open(path, migrations=migrations[:-1])
+    db = await Database.open(
+        path, migrations=[m for m in migrations if m.version < 104]
+    )
     async with db.write() as tx:
         await tx.conn.execute(insert, ("nc", "nanoclaw", t0, t0))
     with pytest.raises(aiosqlite.IntegrityError):

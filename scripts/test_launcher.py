@@ -1549,7 +1549,34 @@ def test_native_worker_setup_requires_argus_worker_on_path(env: Env) -> None:
     env.install("v0.8.0")
     r = env.run("worker", "setup", "--native", "-y", ok=False)
     assert "argus-worker was not found on PATH" in r.stderr
+    assert "uv tool install ./apps/worker" in r.stderr
     assert env.config()["ARGUS_WORKERS"] == "0"
+    assert env.config().get("ARGUS_WORKER_MODE", "") == ""
+
+
+def test_native_worker_setup_uses_locally_built_image_without_pull(env: Env) -> None:
+    env.state["engine"] = "Ubuntu 24.04"
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    env.state["images"].append(f"{NATIVE_AGENT}:v0.8.0")
+    env.state["pull_fails"] = True
+    try:
+        r = env.run("worker", "setup", "--native", "-y")
+        assert "Native worker is set up" in r.stdout
+        pulls = [c for c in env.state["calls"] if c and c[0] == "pull"]
+        assert not any(c[1] == f"{NATIVE_AGENT}:v0.8.0" for c in pulls)
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_native_worker_setup_missing_image_names_build_command(env: Env) -> None:
+    env.state["engine"] = "Ubuntu 24.04"
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    env.state["missing_images"].append(NATIVE_AGENT)
+    r = env.run("worker", "setup", "--native", "-y", ok=False)
+    expected = f"deploy/worker-agent/build.sh {NATIVE_AGENT}:v0.8.0"
+    assert expected in r.stderr
     assert env.config().get("ARGUS_WORKER_MODE", "") == ""
 
 

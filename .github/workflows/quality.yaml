@@ -48,6 +48,12 @@ jobs:
       - run: uv run pytest -n auto
       - name: Credential isolation, local workload (each check also shown to fail when broken)
         run: make credential-isolation ARGS=--self-test
+      - name: Install argus-worker tool from checkout
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          UV_TOOL_DIR="$tmp/tools" UV_TOOL_BIN_DIR="$tmp/bin" uv tool install ./apps/worker
+          "$tmp/bin/argus-worker" --help
       - name: OpenAPI contract drift
         run: uv run python scripts/export_openapi.py --check
 

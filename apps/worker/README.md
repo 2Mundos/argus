@@ -20,6 +20,16 @@ and engines catalog (3e) are not part of this phase.
 | `sessions/base.py` | the `Session` protocol and `ScriptedSession`, a deterministic fake |
 | `sessions/claude.py`, `codex.py`, `bridge.py`, `cursor.py`, `agy.py`, `muse.py`, `paired.py` | engine adapters, Credential Proxy wiring (`wiring.py`), recorded-transcript failure/usage parsers (`failures.py`, `usage.py`), and opt-in `dsh` executor |
 
+## Install
+
+```bash
+uv tool install ./apps/worker   # puts `argus-worker` on PATH
+argus worker setup --native     # runs it; see the Phase 4 runbook
+```
+
+Steps and the local agent image build:
+[native worker Phase 4 runbook](../../docs/runbooks/2026-12-09.native-worker-phase4.ref.md).
+
 ## Configuration
 
 | Variable | Meaning |

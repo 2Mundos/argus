@@ -43,6 +43,7 @@ async def serve(settings: WorkerSettings, factory: SessionFactory) -> None:
         forbidden_values=[settings.bootstrap_token],
     )
     opts = settings.options
+    ca = ProxyCa(settings.proxy_ca_dir)
     route = kubernetes_route_from_env(os.environ)
     broker = mcp_broker_from_env(os.environ)
     hooks = NativeAttemptHooks(
@@ -54,6 +55,8 @@ async def serve(settings: WorkerSettings, factory: SessionFactory) -> None:
         transports=IntegrationTransports(transport=route, mcp=broker),
         runtime_providers=factory.runtime_providers,
         git_ca_path=CA_CONTAINER_PATH,
+        host_git_ca_path=str(ca.path),
+        probe_repository=True,
     )
     worker = Worker(
         settings,
@@ -61,7 +64,7 @@ async def serve(settings: WorkerSettings, factory: SessionFactory) -> None:
         factory,
         runner,
         hooks=hooks,
-        ca=ProxyCa(settings.proxy_ca_dir),
+        ca=ca,
     )
     install_signals(worker, asyncio.get_running_loop())
     try:

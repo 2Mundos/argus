@@ -46,12 +46,14 @@ class DockerExec:
         *,
         opaque_values: Collection[str] = (),
         forbidden_values: Sequence[str] = (),
+        proxy_urls: Collection[str] = (),
     ) -> None:
         self.docker = docker
         self.container = container
         self.opaque_values = set(opaque_values)
         self.forbidden_values = tuple(forbidden_values)
         self._ensured_tmpdirs: set[str] = set()
+        self.proxy_urls = set(proxy_urls)
 
     def allow(self, values: Collection[str]) -> None:
         """Accept more opaque values (the token of a lease applied mid-attempt)."""
@@ -66,7 +68,12 @@ class DockerExec:
         cwd: str | None = None,
     ) -> ExecResult:
         env = env or {}
-        check_env(env, self.forbidden_values, self.opaque_values)
+        check_env(
+            env,
+            self.forbidden_values,
+            self.opaque_values,
+            proxy_urls=self.proxy_urls,
+        )
         if (tmpdir := env.get("TMPDIR")) and tmpdir not in self._ensured_tmpdirs:
             self._ensured_tmpdirs.add(tmpdir)
             code, _out, err = await self.docker.run(

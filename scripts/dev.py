@@ -44,6 +44,7 @@ DROP_TABLES = (
     "routines",
     "tokens",
     "task_integrations",  # selections of the dropped integrations
+    "repository_leases",  # live leases of the dropped integrations
     "integrations",  # project connections and SOPS secret references stay isolated
     "account_leases",
     "task_execution_routes",  # live selection fences refer to the dropped leases

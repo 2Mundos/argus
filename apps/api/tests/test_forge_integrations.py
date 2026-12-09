@@ -395,3 +395,101 @@ async def test_without_a_matching_account_a_project_gets_nothing(
     assert await service.list_all(db) == []
     async with db.read() as conn, conn.execute("SELECT state FROM accounts") as cur:
         assert [r[0] for r in await cur.fetchall()] == ["disabled"]
+
+
+async def test_repository_credential_proxy_delivery_returns_lease_without_raw_token(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    from argus_api.main import app
+    from fastapi.testclient import TestClient
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    admin_token = "forge-proxy-admin-" + "f" * 32
+    secret_token = "ghp_forge_route_secret_never_exposed"
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", admin_token)
+    monkeypatch.setenv("ARGUS_CREDENTIAL_PROXY_BIND", f"127.0.0.1:{port}")
+    monkeypatch.delenv("ARGUS_CREDENTIAL_PROXY_CA_DIR", raising=False)
+
+    with TestClient(app) as client:
+        mem_store = MemorySecretStore()
+        app.state.secrets = mem_store
+        app.state.secrets_ok = True
+        app.state.credential_proxy.resolver._secrets = mem_store
+        ah = {"Authorization": f"Bearer {admin_token}"}
+        client.put(
+            "/api/projects/demo",
+            headers=ah,
+            json={"name": "Demo", "repository_url": "https://github.com/acme/repo"},
+        ).raise_for_status()
+        client.post(
+            "/api/projects/demo/integrations",
+            headers=ah,
+            json={
+                "kind": "forge",
+                "name": "forge",
+                "access": "read_write",
+                "config": {"host": "github.com"},
+                "secret": {"token": secret_token},
+            },
+        ).raise_for_status()
+        boot = client.post("/api/agents/bootstrap-tokens", headers=ah, json={}).json()[
+            "token"
+        ]
+        reg = client.post(
+            "/api/agents/register",
+            json={
+                "bootstrap_token": boot,
+                "name": "worker-1",
+                "capabilities": ["repository:write"],
+            },
+        ).json()
+        wh = {"Authorization": f"Bearer {reg['token']}"}
+        client.post(
+            "/api/tasks",
+            headers=ah,
+            json={
+                "project": "demo",
+                "title": "repo task",
+                "required_capabilities": ["repository:write"],
+            },
+        ).json()
+        claimed = client.post(
+            "/api/tasks/claim",
+            headers=wh,
+            json={
+                "capabilities": ["repository:write"],
+                "runtime_providers": ["anthropic"],
+                "wait_s": 0,
+                "credential_delivery": "proxy",
+            },
+        ).json()
+
+        # NanoClaw inline path stays unchanged.
+        inline_res = client.post(
+            f"/api/tasks/{claimed['id']}/repository/credential",
+            headers=wh,
+            json={"attempt": claimed["attempt"]},
+        )
+        assert inline_res.status_code == 200
+        assert inline_res.json()["kind"] == "forge"
+        assert inline_res.json()["token"] == secret_token
+
+        # Native worker proxy delivery returns a lease without any raw token.
+        proxy_res = client.post(
+            f"/api/tasks/{claimed['id']}/repository/credential",
+            headers=wh,
+            json={"attempt": claimed["attempt"], "credential_delivery": "proxy"},
+        )
+        assert proxy_res.status_code == 200
+        body = proxy_res.json()
+        assert body["kind"] == "forge_proxy"
+        assert "token" not in body
+        assert secret_token not in json.dumps(body)
+        assert body["proxy"]["token"].startswith("argus-lease-")
+        assert body["proxy"]["connect_url"].endswith(f"@127.0.0.1:{port}")

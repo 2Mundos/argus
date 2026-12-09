@@ -453,12 +453,13 @@ class Worker:
             task.execution is not None
             and task.execution.harness.selector.adapter == "codex"
         )
+        container_env = self._container_env(task, leases)
         spec = ContainerSpec(
             name=name,
             image=s.options.agent_image,
             instance_id=s.instance_id,
             task_id=task.id,
-            env=self._container_env(task, leases),
+            env=container_env,
             mounts=(Mount(root, root), *((self.ca.mount,) if self.ca else ())),
             cpus=s.cpus,
             memory=s.memory,
@@ -482,7 +483,7 @@ class Worker:
                 if x.proxy and x.proxy.connect_url
             ),
             None,
-        )
+        ) or container_env.get("HTTPS_PROXY")
         connect_secrets = _connect_secrets(connect_url)
         forbidden = tuple(
             v
@@ -500,6 +501,7 @@ class Worker:
                     self.runner.docker,
                     name,
                     forbidden_values=forbidden,
+                    proxy_urls=(connect_url,) if connect_url else (),
                 ),
                 leases=dict(leases),
                 workdir=root,

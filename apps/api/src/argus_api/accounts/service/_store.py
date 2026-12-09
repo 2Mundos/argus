@@ -40,6 +40,39 @@ def is_cursor_key_account(provider: str, kind: str) -> bool:
     return provider == "cursor" and kind == "api_key"
 
 
+async def release_repository_leases(
+    tx: Tx,
+    agent_id: str,
+    reason: str,
+    actor: str | None = None,
+) -> None:
+    """End any active proxy-delivered repository lease held by `agent_id` and emit
+    `account.lease_released` so the credential proxy evicts it at commit."""
+    async with tx.conn.execute(
+        "SELECT id, integration_id FROM repository_leases"
+        " WHERE agent_id = ? AND released_at IS NULL",
+        (agent_id,),
+    ) as found:
+        rows = list(await found.fetchall())
+    if not rows:
+        return
+    await tx.conn.execute(
+        "UPDATE repository_leases SET released_at = ?, release_reason = ?"
+        " WHERE agent_id = ? AND released_at IS NULL",
+        (ts(tx.now), reason, agent_id),
+    )
+    who = actor or f"agent:{agent_id}"
+    for row in rows:
+        await record(
+            tx,
+            who,
+            "integration",
+            row["integration_id"],
+            LEASE_RELEASED,
+            {"lease_id": row["id"], "agent_id": agent_id, "reason": reason},
+        )
+
+
 async def release(
     tx: Tx,
     agent_id: str,
@@ -75,6 +108,8 @@ async def release(
             LEASE_RELEASED,
             {"lease_id": row["id"], "agent_id": agent_id, "reason": reason},
         )
+    if role is None:
+        await release_repository_leases(tx, agent_id, reason)
     if cur.rowcount and reason != "replaced":
         await tasks.wake_waiting(tx)
 

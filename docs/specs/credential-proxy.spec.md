@@ -455,8 +455,11 @@ a disallowed path gets `403 path_scope_denied` with no injection, and another ho
 an opaque tunnel. An Agy `401` on the native path forces one `credential/refresh`
 (proxy delivery only) and one retry, then fails over. The Cursor `api_key` exchange
 stays unbuilt.
-Still missing: Phase 4–6 OneCLI removal, `argus-worker` packaging, and the
-live check of each engine (below).
+Repository leases back the forge routes: the proxy-delivered repository lease
+(`repository_leases`, migration `0105`) lets Mode A git and forge API calls
+reach the project's forge integration without the token leaving the API.
+Still missing: Phase 5–6 OneCLI removal, bundled `argus-worker` packaging, and
+the live check of each engine (below).
 
 ### Open items
 
@@ -487,8 +490,8 @@ live check of each engine (below).
 
 - **Lease expiry.** No lease TTL exists, so a proxy lease lasts until one of
   its end paths. Open question: whether proxy leases need a maximum age.
-- **Forge routes.** The handler serves `/proxy/forge/...`, but repository leases
-  are never issued yet, so the resolver cannot ground it until they are (2c).
+- **Forge routes.** Served from repository leases (see Repository leases). A
+  forge host outside the CA host set still needs a restart (below).
 - **Exhausted accounts.** The resolver keeps serving an active lease on an
   exhausted account; `exhausted()` ends proxy leases through `release`, which is
   what closes the route.
@@ -496,19 +499,26 @@ live check of each engine (below).
   route in 2b: the lease carries no `base_url` and an empty credential. ChatGPT
   login `openai` accounts reach `api.openai.com` only.
 - **Not resolvable yet.** A Cursor `api_key` account needs a network exchange
-  for an access token, and repository leases are never issued today, so the
-  resolver fails closed with `proxy_credential_unavailable` for both.
+  for an access token, so the
+  resolver fails closed with `proxy_credential_unavailable`.
   Decided 2026-12-09 ([native worker](native-worker.spec.md) 3.7, decision 4):
-  Cursor `api_key` accounts stay off native workers until Mode B lands; the
-  resolver does not perform the exchange before then.
+  Cursor `api_key` accounts stay off native workers, Mode B included; the
+  resolver does not perform the exchange.
 - **Forge host added at runtime.** The CA host set is fixed at start; a forge
   integration added while the API runs fails closed (opaque tunnel) until the
   next restart. Live reissue is not built.
-- **Repository leases.** No lease source exists for repository accounts, so
-  those leases fail closed (`proxy_credential_unavailable`); the forge
-  injection forms (Basic on Git, `Bearer` on the GitHub API, `token` on the Gitea
-  API) are exercised in tests with a stub resolver. Custom-account `base_url`
-  hosts are not in the CA and are served by Mode A.
+- **Repository leases.** `POST /api/tasks/{id}/integrations/{integration_id}/credential` with
+  `credential_delivery: "proxy"` records a `repository_leases` row (migration
+  `0105`: one active lease per agent, backed by the project's forge integration)
+  and returns a `ForgeProxyLease` with a proxy token, never the forge token. The
+  resolver loads it for `/proxy/forge/...` only while the integration is active,
+  the task is claimed by that agent on that attempt, and the task's repository
+  matches the integration host; a read-only integration is refused for
+  `repository:write` tasks. Release, rotate, revoke, update and delete evict it
+  (`release_repository_leases`, `integration.*` events). Inline delivery is
+  unchanged. The forge injection forms (Basic on Git, `Bearer` on the GitHub API,
+  `token` on the Gitea API) are tested through this path. Custom-account
+  `base_url` hosts are not in the CA and are served by Mode A.
 - **Opaque tunnel reach.** Mode B `CONNECT` tunnels only port `443` (unless the
   target matches an active lease's credential host) and refuses loopback,
   link-local/metadata, private, multicast, and reserved IP targets with

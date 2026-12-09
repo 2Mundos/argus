@@ -11,12 +11,14 @@ secret-free audit event. Nothing here is an MCP tool or an orchestrator surface.
 import json
 from datetime import datetime, timedelta
 from typing import Literal
+from uuid import uuid4
 
 import aiosqlite
-from argus_core.accounts import GITHUB_HOST
+from argus_core.accounts import GITHUB_HOST, ProxyDelivery
 from argus_core.tasks import Task, TaskState
 from pydantic import BaseModel, Field
 
+from argus_api.accounts.service._store import release_repository_leases
 from argus_api.db import Snapshot, Tx, ts
 from argus_api.errors import ConflictError, ForbiddenError
 from argus_api.events import record
@@ -28,6 +30,7 @@ from argus_api.integrations.service import (
     project_forge,
     tool_policy,
 )
+from argus_api.proxy.tokens import TokenMinter
 from argus_api.secrets import SecretStore, SecretStoreError, ref_name
 from argus_api.tasks import service as tasks
 
@@ -87,6 +90,10 @@ class DeliveryRequest(BaseModel):
     # The version the worker expects (from the status read); a mismatch is 409
     # `integration_changed`, never an older token.
     secret_version: int | None = None
+
+
+class RepositoryDeliveryRequest(DeliveryRequest):
+    credential_delivery: Literal["inline", "proxy"] = "inline"
 
 
 class IntegrationState(BaseModel):
@@ -162,6 +169,25 @@ class ForgeCredential(BaseModel):
     secret_version: int
     config_version: int
     expires_at: datetime | None
+
+
+class ForgeProxyLease(BaseModel):
+    """Proxy-delivered repository lease backed by the project's forge integration
+    (credential-proxy spec 3.3, native-worker spec 3.6). Never carries a raw token."""
+
+    kind: Literal["forge_proxy"] = "forge_proxy"
+    lease_id: str
+    integration_id: str
+    name: str
+    provider: Literal["gitea", "github"]
+    host: str
+    owner: str
+    repo: str
+    access: Literal["read_only", "read_write"]
+    secret_version: int
+    config_version: int
+    expires_at: datetime | None
+    proxy: ProxyDelivery
 
 
 # A claimed attempt keeps the selection it started with; a finished task has none.
@@ -445,19 +471,15 @@ def _refuse(row: aiosqlite.Row, readiness: Readiness) -> None:
         raise SecretStoreError("integration credential store unavailable")
 
 
-async def repository_credential(
+async def _prepare_forge_delivery(
     tx: Tx,
     task_id: str,
     body: DeliveryRequest,
     agent_id: str,
-    actor: str,
     store: SecretStore,
     *,
     store_available: bool,
-) -> ForgeCredential:
-    """The project's forge credential for the attempt `agent_id` holds (forge
-    integrations spec 3.4): no selection, the project's repository is the grant.
-    Inside the write, so it serializes with rotate and revoke."""
+) -> tuple[aiosqlite.Row, tuple[str, str, str], dict[str, object], dict[str, object]]:
     await _held(tx, task_id, body.attempt, agent_id)
     task = await tasks.get_task(tx.conn, task_id)
     repository = await project_forge(tx.conn, task.project)
@@ -491,6 +513,25 @@ async def repository_credential(
     ref = ref_name(row["secret_ref"])
     stored = store.get(ref) if ref else None
     assert stored is not None  # _readiness checked it, in this same transaction
+    return row, repository, config, stored
+
+
+async def repository_credential(
+    tx: Tx,
+    task_id: str,
+    body: DeliveryRequest,
+    agent_id: str,
+    actor: str,
+    store: SecretStore,
+    *,
+    store_available: bool,
+) -> ForgeCredential:
+    """The project's forge credential for the attempt `agent_id` holds (forge
+    integrations spec 3.4): no selection, the project's repository is the grant.
+    Inside the write, so it serializes with rotate and revoke."""
+    row, (host, _owner, _repo), config, stored = await _prepare_forge_delivery(
+        tx, task_id, body, agent_id, store, store_available=store_available
+    )
     await record(
         tx,
         actor,
@@ -510,10 +551,75 @@ async def repository_credential(
         name=row["name"],
         provider="github" if host == GITHUB_HOST else "gitea",
         host=host,
-        username=config.get("username"),
+        username=username
+        if isinstance(username := config.get("username"), str)
+        else None,
         access=row["access"],
-        token=stored["token"],
+        token=str(stored["token"]),
         secret_version=row["secret_version"],
         config_version=row["config_version"],
         expires_at=row["expires_at"],
+    )
+
+
+async def repository_proxy_lease(
+    tx: Tx,
+    task_id: str,
+    body: DeliveryRequest,
+    agent_id: str,
+    actor: str,
+    store: SecretStore,
+    *,
+    minter: TokenMinter,
+    proxy_base: str,
+    store_available: bool,
+) -> ForgeProxyLease:
+    """Issue a claim-scoped, proxy-delivered repository lease backed by the project's
+    forge integration. Never returns the raw forge token."""
+    row, (host, owner, repo), _config, _stored = await _prepare_forge_delivery(
+        tx, task_id, body, agent_id, store, store_available=store_available
+    )
+    await release_repository_leases(tx, agent_id, "replaced", actor=actor)
+    lease_id = str(uuid4())
+    await tx.conn.execute(
+        "INSERT INTO repository_leases"
+        " (id, integration_id, agent_id, task_id, attempt, leased_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (lease_id, row["id"], agent_id, task_id, body.attempt, ts(tx.now)),
+    )
+    await record(
+        tx,
+        actor,
+        "task",
+        task_id,
+        "task.integration_delivered",
+        {
+            "attempt": body.attempt,
+            "integration_id": row["id"],
+            "name": row["name"],
+            "secret_version": row["secret_version"],
+            "config_version": row["config_version"],
+            "delivery": "proxy",
+        },
+    )
+    connect_password = minter.connect_password(agent_id)
+    connect_url = f"http://{agent_id}:{connect_password}@{proxy_base}"
+    return ForgeProxyLease(
+        lease_id=lease_id,
+        integration_id=row["id"],
+        name=row["name"],
+        provider="github" if host == GITHUB_HOST else "gitea",
+        host=host,
+        owner=owner,
+        repo=repo,
+        access=row["access"],
+        secret_version=row["secret_version"],
+        config_version=row["config_version"],
+        expires_at=row["expires_at"],
+        proxy=ProxyDelivery(
+            token=minter.mint(lease_id),
+            base_url=None,
+            connect_url=connect_url,
+            connect_password=connect_password,
+        ),
     )
