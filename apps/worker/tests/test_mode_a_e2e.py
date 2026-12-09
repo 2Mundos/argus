@@ -71,8 +71,6 @@ OTHER_REPO_URL = "https://github.com/other/secret-repo"
 _CERT_START = datetime(2026, 1, 1, tzinfo=UTC)
 _CERT_END = datetime(2028, 1, 1, tzinfo=UTC)
 
-FE_JS = "const f=globalThis.fetch;globalThis.fetch=async(...a)=>{try{return await f(...a)}catch(e){console.error('FETCHERR',String(e),String(e.cause));throw e}};process.on('uncaughtException',e=>console.error('UNCAUGHT',e&&e.stack))"
-
 
 class _UpstreamCA:
     """Throwaway ECDSA CA issuing leaf certs for fake TLS upstreams."""
@@ -550,12 +548,7 @@ api_out = subprocess.run(
     text=True,
 )
 if api_out.returncode != 0:
-    Path("/tmp/fe.cjs").write_text({FE_JS!r})
-    d = subprocess.run(
-        ["node", "-r", "/tmp/fe.cjs", {str(github_api_mjs)!r}, "create", "--title", "t", "--head", branch, "--base", "main", "--body", "b"],
-        capture_output=True, text=True,
-    )
-    sys.stderr.write("DIAG " + " ".join(l for l in d.stderr.splitlines() if "FETCHERR" in l or "UNCAUGHT" in l)[:250] + "\\n")
+    sys.stderr.write(api_out.stdout + api_out.stderr)
     sys.exit(1)
 pr = json.loads(api_out.stdout)
 assert pr["number"] == 7, pr
