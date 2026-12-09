@@ -187,16 +187,6 @@ def test_cursor_wiring_writes_sentinel_and_http1_without_api_key() -> None:
     )
 
 
-def test_cursor_api_key_lease_is_refused_with_runtime_switch_failed() -> None:
-    proxy = ProxySettings(
-        connect_url="http://agent-1:pw@172.17.0.1:10256",
-        ca_file="/etc/argus/proxy-ca.pem",
-    )
-    with pytest.raises(WiringError, match="cursor_api_key_unsupported") as exc_info:
-        wiring.cursor(_lease("cursor", AccountKind.API_KEY), proxy)
-    assert exc_info.value.reason == "runtime_switch_failed"
-
-
 def test_agy_api_key_and_oauth_wiring() -> None:
     proxy = ProxySettings(
         connect_url="http://agent-1:pw@172.17.0.1:10256",

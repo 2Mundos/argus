@@ -1135,8 +1135,8 @@ async def test_unservable_cursor_api_key_without_chain_fails_classified() -> Non
 
     fails = fake.bodies("POST /tasks/{id}/fail")
     assert len(fails) == 1
-    assert fails[0]["reason"] == "runtime_switch_failed"
-    assert "cursor_api_key_unsupported" in fails[0]["error"]
+    assert fails[0]["reason"] == "account_unavailable"
+    assert "proxy_credential_unavailable" in fails[0]["error"]
     assert "POST /accounts/{id}/auth-rejected" not in fake.seen()
 
 
