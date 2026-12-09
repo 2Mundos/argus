@@ -60,6 +60,12 @@ log = logging.getLogger(__name__)
 TIMEOUT_S = 5.0
 OVERALL_BUDGET_S = 8.0
 CACHE_S = 15.0
+# A PR read that failed (`unknown`) is reused only briefly: enough to collapse a burst,
+# short enough that a transient timeout is not the answer for the whole CACHE_S.
+UNKNOWN_CACHE_S = 1.0
+# The first PR read gives up connecting early so a resolver stall (~5 s measured) leaves
+# time in OVERALL_BUDGET_S for one retry; the retry gets the full TIMEOUT_S.
+FIRST_CONNECT_S = 3.0
 TEXT_CAP = 20_000
 CHECK_CAP = 50
 REVIEW_CAP = 20
@@ -643,19 +649,26 @@ class PrChecker:
         snap = await self.snapshot(conn, ref)
         return snap.pr_state, snap.merged_at, snap.checked_at
 
-    async def snapshot(self, conn: aiosqlite.Connection, ref: PrRef) -> ForgeSnapshot:
+    def _fresh(self, ref: PrRef) -> ForgeSnapshot | None:
         hit = self._cache.get(ref)
-        if hit and time.monotonic() - hit[0] < CACHE_S:
-            return hit[1]
+        if hit is None:
+            return None
+        ttl = UNKNOWN_CACHE_S if hit[1].pr_state == PrState.UNKNOWN else CACHE_S
+        return hit[1] if time.monotonic() - hit[0] < ttl else None
+
+    async def snapshot(self, conn: aiosqlite.Connection, ref: PrRef) -> ForgeSnapshot:
+        hit = self._fresh(ref)
+        if hit is not None:
+            return hit
         login = await self.login(conn, ref)
         return await self.snapshot_resolved(ref, login)
 
     async def snapshot_resolved(
         self, ref: PrRef, login: tuple[str, str] | None
     ) -> ForgeSnapshot:
-        hit = self._cache.get(ref)
-        if hit and time.monotonic() - hit[0] < CACHE_S:
-            return hit[1]
+        hit = self._fresh(ref)
+        if hit is not None:
+            return hit
         flight = self._flight.get(ref)
         if flight is None:
             flight = asyncio.create_task(self._fly(ref, login))
@@ -847,11 +860,46 @@ class PrChecker:
         except (httpx.HTTPError, ValueError, TypeError):
             return None
 
+    async def _get_pr(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        headers: dict[str, str] | None,
+        auth: httpx.BasicAuth | None,
+        deadline: float,
+    ) -> tuple[httpx.Response | None, str | None]:
+        """The PR read: one retry after a timeout or connect error while budget
+        remains, never after a status. Returns the response or a failure reason class."""
+        reason: str | None = None
+        for attempt in (0, 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, reason or "timeout"
+            timeout = httpx.Timeout(min(TIMEOUT_S, remaining))
+            if attempt == 0:
+                timeout = httpx.Timeout(
+                    min(TIMEOUT_S, remaining),
+                    connect=min(FIRST_CONNECT_S, remaining),
+                )
+            try:
+                return (
+                    await client.get(url, headers=headers, auth=auth, timeout=timeout),
+                    None,
+                )
+            except (httpx.ConnectTimeout, httpx.ReadTimeout):
+                reason = "timeout"
+            except httpx.ConnectError:
+                reason = "connect_error"
+            except (httpx.HTTPError, ValueError, TypeError):
+                return None, "connect_error"
+        return None, reason
+
     async def _fetch_all(
         self, ref: PrRef, login: tuple[str, str] | None
     ) -> ForgeSnapshot:
         checked_at = utcnow()
         if login is None:
+            self._log_unknown(ref, "no_login")
             return ForgeSnapshot(
                 pr_state=PrState.UNKNOWN, merged_at=None, checked_at=checked_at
             )
@@ -862,10 +910,12 @@ class PrChecker:
             async with httpx.AsyncClient(
                 transport=self.transport, timeout=TIMEOUT_S, follow_redirects=False
             ) as client:
-                res = await self._get(
+                res, reason = await self._get_pr(
                     client, f"{base}/pulls/{ref.number}", headers, basic, deadline
                 )
                 if res is None or res.status_code != 200:
+                    status = f"status:{res.status_code}" if res is not None else None
+                    self._log_unknown(ref, status or reason or "timeout")
                     return ForgeSnapshot(
                         pr_state=PrState.UNKNOWN,
                         merged_at=None,
@@ -918,6 +968,17 @@ class PrChecker:
             return ForgeSnapshot(
                 pr_state=PrState.UNKNOWN, merged_at=None, checked_at=checked_at
             )
+
+    @staticmethod
+    def _log_unknown(ref: PrRef, reason: str) -> None:
+        log.warning(
+            "pr state unknown reason=%s host=%s pr=%s/%s#%s",
+            reason,
+            ref.host,
+            ref.owner,
+            ref.repo,
+            ref.number,
+        )
 
     async def list_since(
         self, conn: aiosqlite.Connection, repo: tuple[str, str, str], since: datetime

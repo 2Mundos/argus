@@ -1494,3 +1494,102 @@ async def test_changed_files_are_unknown_when_not_trustworthy(conn, why) -> None
         handler = forge_router({})
     got = await checker(handler).changed_files(conn, REF, HEAD)
     assert got.paths is None
+
+
+def _merged_pr() -> dict:
+    return {**open_pr(), "state": "closed", "merged": True, "merged_at": SOON}
+
+
+def _flaky(failures: list[Exception], seen: list[httpx.Request]):
+    """Raises each failure in turn on the PR read, then serves a merged PR."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/pulls/12"):
+            return httpx.Response(404, json={})
+        seen.append(request)
+        if failures:
+            raise failures.pop(0)
+        return httpx.Response(200, json=_merged_pr())
+
+    return handler
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ConnectTimeout("dns stall"),
+        httpx.ConnectError("reset"),
+        httpx.ReadTimeout("slow"),
+    ],
+)
+async def test_transient_failure_is_retried_once_and_reads_the_forge(
+    error, conn
+) -> None:
+    seen: list[httpx.Request] = []
+    state = (await checker(_flaky([error], seen)).check(conn, REF))[0]  # ty: ignore[invalid-argument-type]
+    assert state is PrState.MERGED
+    assert len(seen) == 2
+    first, second = (r.extensions["timeout"] for r in seen)
+    assert first["connect"] == delivery.FIRST_CONNECT_S
+    # Both attempts fit the overall budget.
+    assert first["connect"] + second["connect"] <= delivery.OVERALL_BUDGET_S
+
+
+async def test_persistent_timeout_is_unknown_logged_without_credentials(
+    conn, caplog
+) -> None:
+    seen: list[httpx.Request] = []
+    c = checker(_flaky([httpx.ConnectTimeout("a"), httpx.ReadTimeout("b")], seen))
+    with caplog.at_level("WARNING", logger=delivery.log.name):
+        snap = await c.snapshot(conn, REF)  # ty: ignore[invalid-argument-type]
+    assert snap.pr_state is PrState.UNKNOWN
+    assert len(seen) == 2
+    lines = [r.getMessage() for r in caplog.records if "unknown" in r.getMessage()]
+    assert lines == [
+        f"pr state unknown reason=timeout host={HOST} pr={OWNER}/{REPO}#12"
+    ]
+    assert "dummy-token" not in caplog.text
+
+
+async def test_unknown_reason_class_for_connect_error_and_status(conn, caplog) -> None:
+    def boom(request):
+        raise httpx.ConnectError("down")
+
+    with caplog.at_level("WARNING", logger=delivery.log.name):
+        await checker(boom).snapshot(conn, REF)  # ty: ignore[invalid-argument-type]
+        await checker(lambda r: httpx.Response(403, json={})).snapshot(conn, REF)  # ty: ignore[invalid-argument-type]
+    reasons = [r.getMessage().split()[3] for r in caplog.records]
+    assert reasons == ["reason=connect_error", "reason=status:403"]
+
+
+@pytest.mark.parametrize("status", [403, 404, 500])
+async def test_status_failures_are_not_retried(status, conn) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(status, json={})
+
+    assert (await checker(handler).check(conn, REF))[0] is PrState.UNKNOWN  # ty: ignore[invalid-argument-type]
+    assert len(seen) == 1
+
+
+async def test_timeout_unknown_is_not_cached_for_the_full_ttl(
+    conn, monkeypatch
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(delivery.time, "monotonic", lambda: clock[0])
+    seen: list[httpx.Request] = []
+    failures = [httpx.ConnectTimeout("a"), httpx.ConnectTimeout("b")]
+    c = checker(_flaky(failures, seen))
+    assert (await c.snapshot(conn, REF)).pr_state is PrState.UNKNOWN  # ty: ignore[invalid-argument-type]
+    # Inside the short window the unknown is reused; after it the forge is read again.
+    assert (await c.snapshot(conn, REF)).pr_state is PrState.UNKNOWN  # ty: ignore[invalid-argument-type]
+    assert len(seen) == 2
+    clock[0] += delivery.UNKNOWN_CACHE_S + 0.1
+    assert delivery.UNKNOWN_CACHE_S < delivery.CACHE_S
+    assert (await c.snapshot(conn, REF)).pr_state is PrState.MERGED  # ty: ignore[invalid-argument-type]
+    # A successful read keeps the full TTL.
+    clock[0] += delivery.CACHE_S - 1
+    assert (await c.snapshot(conn, REF)).pr_state is PrState.MERGED  # ty: ignore[invalid-argument-type]
+    assert len(seen) == 3
