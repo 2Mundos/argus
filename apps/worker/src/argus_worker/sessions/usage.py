@@ -2,8 +2,7 @@
 
 Port of `packages/worker-tools/engines/usage.mjs` `parseUsage`; the same field rule:
 `input_tokens` is fresh input plus cache-creation, `cached_input_tokens` is the
-cache read. No recognizable usage is `not_reported` with a reason, never zeros. The
-adapters only expose these parsed events; relaying them is phase 3d.
+cache read. No recognizable usage is `not_reported` with a reason, never zeros. `EngineSession` queues each turn as a spool-shaped record that the usage relay posts.
 """
 
 import math
@@ -238,4 +237,42 @@ def to_wire(usage: Usage) -> dict[str, Any] | None:
     return {k: usage[k] for k in keys}
 
 
-__all__ = ["Usage", "parse_usage", "to_wire"]
+def engine_usage_record(
+    task_id: str,
+    attempt: int,
+    account_id: str,
+    engine: str,
+    seq: int,
+    usage: Usage,
+    model: str | None,
+) -> dict[str, Any]:
+    """One turn's usage in the spool record shape `check_usage_record` reads.
+
+    The same record the container harness hook would append for the engine role, so one
+    checker builds the API body. `run_key` is stable per attempt and turn: a re-read of
+    the feed never double counts, and the API deduplicates on it.
+    """
+    payload: dict[str, Any] = {
+        "task_id": task_id,
+        "run_key": f"n1:{task_id}:{attempt}:engine:{seq}",
+        "engine": engine,
+        "model": usage.get("model") or model,
+        "measurement": usage.get("measurement"),
+    }
+    for k in ("input_tokens", "output_tokens", "cached_input_tokens", "cost_usd"):
+        if k in usage:
+            payload[k] = usage[k]
+    if usage.get("measurement") == "not_reported":
+        payload["reason"] = usage.get("reason")
+    return {
+        "v": 1,
+        "kind": "usage",
+        "task_id": task_id,
+        "attempt": attempt,
+        "role": "engine",
+        "account_id": account_id,
+        "payload": payload,
+    }
+
+
+__all__ = ["Usage", "engine_usage_record", "parse_usage", "to_wire"]

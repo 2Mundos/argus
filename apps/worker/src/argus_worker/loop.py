@@ -495,6 +495,8 @@ class Worker:
             if v
         )
         session = self.factory.create(task)
+        if bind_session := getattr(self.hooks, "bind_session", None):
+            bind_session(session)
         session.attach(
             SessionContext(
                 exec=DockerExec(

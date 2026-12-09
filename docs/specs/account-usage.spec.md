@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-18
-updated: 2026-11-24
+updated: 2026-12-09
 ---
 
 # Account usage
@@ -477,6 +477,12 @@ the file for the claimed task:
   failures with backoff and drains pending lines for up to 10 s after the task
   ends.
 - Posts `POST /api/accounts/{id}/usage` with the host's agent token.
+- A native worker (`apps/worker`) runs the engine CLI itself, so no harness hook
+  writes engine-role records. `EngineSession` queues one record of the same shape
+  per turn, stamped with the account the turn ran on (a mid-task lease switch bills
+  each turn to its own account), and the worker's usage relay reads that queue
+  through the same checks and post queue as the spool file. Its `run_key` is
+  `n1:<task id>:<attempt>:engine:<turn>`, so a turn is posted once.
 - Provisional records (§3.8) have their own relay,
   `argus-provisional-usage-relay.ts`, read with the shared fenced reader of
   [progress milestones](progress-milestones.spec.md) 3.3. It checks the task

@@ -26,6 +26,10 @@ class Hooks:
     def __init__(self, refusal: Refusal | None = None) -> None:
         self.refusal = refusal
         self.events: list[str] = []
+        self.sessions: list[object] = []
+
+    def bind_session(self, session: object) -> None:
+        self.sessions.append(session)
 
     async def before_start(self, task: ClaimedTask) -> Refusal | None:
         self.events.append("before")
@@ -52,6 +56,7 @@ async def test_hooks_wrap_the_container_and_see_the_completion() -> None:
     worker, docker = with_hooks(fake, hooks, [ScriptedSession([done()])])
     await worker.run()
     assert hooks.events == ["before", "after:True"]
+    assert len(hooks.sessions) == 1  # the usage relay reads this session's turns
     assert "run" in docker.verbs()
 
 

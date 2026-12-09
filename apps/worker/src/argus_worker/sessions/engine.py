@@ -13,7 +13,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from argus_core.accounts import AccountKind, AccountLease
 from argus_core.quota import QuotaHit
@@ -25,7 +25,7 @@ from argus_worker.runner import DockerError
 from argus_worker.sessions.base import Directive, Reporter, SessionContext
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.failures import STRUCTURED_AGY_AUTH_REASON
-from argus_worker.sessions.usage import Usage
+from argus_worker.sessions.usage import Usage, engine_usage_record
 from argus_worker.sessions.wiring import Wiring, WiringError
 
 log = logging.getLogger("argus_worker")
@@ -220,7 +220,11 @@ class EngineSession:
         self.ctx: SessionContext | None = None
         self.env: dict[str, str] = {}
         self.session_id: str | None = None
-        self.usage: list[Usage] = []  # parsed per turn; the relays that send it are 3d
+        self.usage: list[Usage] = []  # parsed per turn
+        # One spool-shaped record per turn, stamped with the account the turn ran on;
+        # the usage relay reads this list (hooks.py), nothing is ever removed from it.
+        self.usage_records: list[dict[str, Any]] = []
+        self._turn_account: str | None = None
         self._out: asyncio.Queue[Directive | None] = asyncio.Queue()
         self._pending: list[str] = []
         self._turn: asyncio.Task[None] | None = None
@@ -331,6 +335,8 @@ class EngineSession:
 
     async def _run(self, prompt: str) -> None:
         ctx = self._ctx()
+        lease = ctx.leases.get("engine")
+        self._turn_account = lease.account_id if lease else None
         try:
             assert self.engine is not None
             cmd = self.engine.command(
@@ -354,6 +360,18 @@ class EngineSession:
             self.session_id = o.session_id
         if o.usage is not None:
             self.usage.append(o.usage)
+            if self._turn_account and self.engine is not None:
+                self.usage_records.append(
+                    engine_usage_record(
+                        self.task.id,
+                        self.task.attempt,
+                        self._turn_account,
+                        self.engine.name,
+                        len(self.usage_records) + 1,
+                        o.usage,
+                        self.model,
+                    )
+                )
         self._last_text = o.text or self._last_text
         if o.kind == "complete" and self._pending:
             self._launch(self._take_pending())  # a steer landed mid-turn: keep going
