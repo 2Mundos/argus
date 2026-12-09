@@ -555,7 +555,7 @@ if api_out.returncode != 0:
         ["node", "-r", "/tmp/fe.cjs", {str(github_api_mjs)!r}, "create", "--title", "t", "--head", branch, "--base", "main", "--body", "b"],
         capture_output=True, text=True,
     )
-    sys.stderr.write("DIAG " + (d.stderr + d.stdout).replace(chr(10), " ")[:400] + "\\n")
+    sys.stderr.write("DIAG " + " ".join(l for l in d.stderr.splitlines() if "FETCHERR" in l or "UNCAUGHT" in l)[:250] + "\\n")
     sys.exit(1)
 pr = json.loads(api_out.stdout)
 assert pr["number"] == 7, pr
