@@ -3,7 +3,10 @@ import { describe, expect, it } from "vitest";
 import {
   forgeReviewLines,
   forgeReviewPolicy,
+  closingReference,
+  prBodyRefsOnlyLines,
   reviewBeforePrLines,
+  scopePrBodyRefsOnly,
   scopeForgeReview,
   scopeReviewBeforePr,
 } from "./argus-forge-review.js";
@@ -67,5 +70,31 @@ describe("forge review policy", () => {
     expect("ARGUS_REVIEW_BEFORE_PR" in env).toBe(false);
     expect(reviewBeforePrLines({ review_before_pr: true }).join("\n")).toContain("opens no PR");
     expect(reviewBeforePrLines({})).toEqual([]);
+  });
+
+  it("forbids closing keywords only for an explicit pr_body_refs_only and clears it between tasks", () => {
+    const env: NodeJS.ProcessEnv = {};
+    scopePrBodyRefsOnly(env, { pr_body_refs_only: true });
+    expect(env.ARGUS_PR_BODY_REFS_ONLY).toBe("on");
+    for (const value of [false, undefined, "true", 1]) {
+      scopePrBodyRefsOnly(env, { pr_body_refs_only: value });
+      expect(env.ARGUS_PR_BODY_REFS_ONLY).toBe("off");
+    }
+    scopePrBodyRefsOnly(env, undefined);
+    expect("ARGUS_PR_BODY_REFS_ONLY" in env).toBe(false);
+    expect(prBodyRefsOnlyLines({ pr_body_refs_only: true }).join("\n")).toContain("Refs-only");
+    expect(prBodyRefsOnlyLines({})).toEqual([]);
+  });
+
+  it("matches the shared closing-keyword fixture", () => {
+    const cases = JSON.parse(
+      readFileSync(
+        new URL("../../packages/worker-tools/fixtures/pr-body-refs/cases.json", import.meta.url),
+        "utf8",
+      ),
+    );
+    for (const c of cases.positive)
+      expect(closingReference(c.body)).toEqual({ keyword: c.keyword, ref: c.ref });
+    for (const body of cases.negative) expect(closingReference(body)).toBeNull();
   });
 });

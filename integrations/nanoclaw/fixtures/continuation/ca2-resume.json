@@ -169,6 +169,7 @@
   "requires_approval": false,
   "result": null,
   "review": "none",
+  "pr_body_refs_only": false,
   "review_before_pr": false,
   "review_disposition": null,
   "serving_account": null,

@@ -303,6 +303,10 @@ body the worker reports as `data.pr_body` (no network call; Argus holds no PR
 body) and, when the line is missing, sends a non-fatal advisory naming the
 issue. The completion is never rejected for it.
 
+`delivery.pr_body_refs_only` ([settings](settings.spec.md) 3.17) overrides this rule: when
+it is on, the briefing asks for `Refs #<n>` instead, the advisory becomes a notice about a
+closing keyword in the reported body, and the human closes the issue.
+
 ## 3.6 Editing
 
 `deliverable` is editable where the capabilities are (ready-like states) and

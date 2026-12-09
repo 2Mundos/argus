@@ -39,6 +39,7 @@ AUTO_MERGE_KEY = "delivery.auto_merge"
 FORGE_AGENTIC_KEY = "review.forge_agentic"
 ACCEPTANCE_KEY = "review.acceptance"
 REVIEW_BEFORE_PR_KEY = "review.before_pr"
+PR_BODY_REFS_ONLY_KEY = "delivery.pr_body_refs_only"
 POLICY_KEY = "review.policy"
 CHAIN_KEYS = frozenset({"execution.chains"})
 
@@ -389,6 +390,11 @@ async def forge_agentic_review_required(
 async def review_before_pr_enabled(conn: aiosqlite.Connection, project: str) -> bool:
     """Whether the PR waits for independent review approval (`review.before_pr`)."""
     return bool((await _setting(conn, Path(), project, REVIEW_BEFORE_PR_KEY)).value)
+
+
+async def pr_body_refs_only_enabled(conn: aiosqlite.Connection, project: str) -> bool:
+    """Whether PR bodies may not use closing keywords (`delivery.pr_body_refs_only`)."""
+    return bool((await _setting(conn, Path(), project, PR_BODY_REFS_ONLY_KEY)).value)
 
 
 async def acceptance_enabled(conn: aiosqlite.Connection, project: str) -> bool:

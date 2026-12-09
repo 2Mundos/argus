@@ -27,6 +27,7 @@ from argus_worker.delivery import (
     scope_git_identity,
     scope_git_proxy,
     scope_merge_authorization,
+    scope_pr_body_refs_only,
     scope_review_before_pr,
     task_denies_merge,
     task_may_merge,
@@ -296,6 +297,7 @@ class NativeAttemptHooks:
         self._leases = dict(leases)
         scope_forge_review(env, task)
         scope_review_before_pr(env, task)
+        scope_pr_body_refs_only(env, task)
         if task.delivery_process is not None:
             env[PROCESS_ENV] = json.dumps(task.delivery_process.model_dump(mode="json"))
         else:

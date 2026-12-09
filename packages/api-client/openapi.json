@@ -5608,6 +5608,11 @@
             ],
             "title": "Paused At"
           },
+          "pr_body_refs_only": {
+            "default": false,
+            "title": "Pr Body Refs Only",
+            "type": "boolean"
+          },
           "prior_workspaces": {
             "default": [],
             "items": {

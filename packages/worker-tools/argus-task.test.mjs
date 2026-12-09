@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import {
   ciSummary,
+  closingReference,
   digestLog,
   EXIT,
   main,
@@ -1543,6 +1544,86 @@ describe("deliver", () => {
     assert.deepEqual(created, [{ title: "Add b", head: "feature", base: "main", body: "" }]);
     assert.equal(git(["rev-parse", "refs/heads/feature"], origin), r.out.head_sha);
     git(["merge-base", "--is-ancestor", "main", "feature"], origin);
+  });
+
+  describe("delivery.pr_body_refs_only (ARGUS_PR_BODY_REFS_ONLY=on)", () => {
+    const cases = JSON.parse(
+      readFileSync(new URL("./fixtures/pr-body-refs/cases.json", import.meta.url), "utf8"),
+    );
+    const refsOnly = (g, value = "on") => ({
+      ...g.options,
+      env: { ...g.options.env, ARGUS_PR_BODY_REFS_ONLY: value },
+    });
+    const commitB = (work) => {
+      writeFileSync(join(work, "b.txt"), "new\n");
+      git(["add", "."], work);
+      git(["commit", "-qm", "Add b"], work);
+    };
+
+    it("matches the shared fixture", () => {
+      for (const c of cases.positive)
+        assert.deepEqual(closingReference(c.body), { keyword: c.keyword, ref: c.ref }, c.body);
+      for (const body of cases.negative) assert.equal(closingReference(body), null, body);
+    });
+
+    it("refuses before pushing or creating a PR", async () => {
+      const { origin, work } = setup();
+      commitB(work);
+      const bodyFile = join(scratch, "refs-body.md");
+      writeFileSync(bodyFile, "Summary\n\nCloses #614\n");
+      const created = [];
+      const g = gateFixture();
+      const r = await run(["deliver", "--body-file", bodyFile], {
+        routes: forgeRoutes(created),
+        cwd: work,
+        ...refsOnly(g),
+      });
+      assert.notEqual(r.code, EXIT.ok);
+      assert.match(r.err, /closing keyword 'Closes #614'.*Refs #614/);
+      assert.deepEqual(created, []);
+      assert.ok(!g.lines().some((l) => l.startsWith("push")));
+      assert.equal(git(["for-each-ref", "refs/heads/feature"], origin), "");
+    });
+
+    it("refuses an update of an open PR and leaves the forge untouched", async () => {
+      const { work } = setup();
+      commitB(work);
+      const bodyFile = join(scratch, "refs-body2.md");
+      writeFileSync(bodyFile, "fixes https://github.com/o/r/issues/3");
+      const routes = {
+        "GET /": { default_branch: "main" },
+        "GET /pulls": [{ number: 8, head: { ref: "feature" }, base: { ref: "main" } }],
+        "PATCH /pulls/8": () => {
+          throw new Error("must not update");
+        },
+      };
+      const r = await run(["deliver", "--body-file", bodyFile], {
+        routes,
+        cwd: work,
+        ...refsOnly(gateFixture()),
+      });
+      assert.notEqual(r.code, EXIT.ok);
+    });
+
+    it("accepts Refs bodies, and any body when off", async () => {
+      for (const [value, text] of [
+        ["on", "Refs #614"],
+        ["off", "Closes #614"],
+      ]) {
+        const { work } = setup();
+        commitB(work);
+        const bodyFile = join(scratch, `refs-body-${value}.md`);
+        writeFileSync(bodyFile, text);
+        const created = [];
+        const r = await run(["deliver", "--body-file", bodyFile], {
+          routes: forgeRoutes(created),
+          cwd: work,
+          ...refsOnly(gateFixture(), value),
+        });
+        assert.equal(r.code, EXIT.ok, r.err);
+        assert.equal(created[0].body, text);
+      }
+    });
   });
 
   describe("review.before_pr (ARGUS_REVIEW_BEFORE_PR=on)", () => {

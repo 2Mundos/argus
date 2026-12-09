@@ -499,6 +499,56 @@ def test_command_guard_enabled_claim_delivery(client: TestClient) -> None:
     assert claim("alpha") is False
 
 
+def test_pr_body_refs_only_setting_and_claim(client: TestClient) -> None:
+    for slug in ("alpha", "beta"):
+        client.put(
+            f"/api/projects/{slug}",
+            json={"name": slug, "description": "d"},
+            headers=ADMIN,
+        )
+    reg = next(
+        d
+        for d in client.get("/api/settings/registry", headers=ADMIN).json()
+        if d["key"] == "delivery.pr_body_refs_only"
+    )
+    assert reg["default"] is False
+    assert set(reg["scopes"]) == {"global", "project"}
+
+    def claim(project: str) -> bool:
+        client.post(
+            "/api/tasks",
+            json={"title": "t", "project": project, "spec": "do it"},
+            headers=ADMIN,
+        )
+        boot = client.post(
+            "/api/agents/bootstrap-tokens", json={"role": "worker"}, headers=ADMIN
+        ).json()
+        agent = client.post(
+            "/api/agents/register",
+            json={"bootstrap_token": boot["token"], "capabilities": []},
+        ).json()
+        res = client.post(
+            "/api/tasks/claim",
+            json={"capabilities": [], "wait_s": 0},
+            headers=bearer(agent["token"]),
+        )
+        assert res.status_code == 200, res.text
+        return res.json()["pr_body_refs_only"]
+
+    def put(url: str, value: bool) -> None:
+        res = client.put(url, json={"value": value}, headers=ADMIN)
+        assert res.status_code == 200, res.text
+
+    assert claim("alpha") is False
+    put("/api/projects/alpha/settings/delivery.pr_body_refs_only", True)
+    assert claim("alpha") is True
+    assert claim("beta") is False
+    put("/api/settings/delivery.pr_body_refs_only", True)
+    put("/api/projects/alpha/settings/delivery.pr_body_refs_only", False)
+    assert claim("alpha") is False  # project override beats global
+    assert claim("beta") is True
+
+
 @pytest.mark.parametrize(
     "value",
     [

@@ -558,6 +558,20 @@ describe("renderTask", () => {
     expect(plain).not.toContain("Closes #");
     expect(plain).not.toContain("Issue linkage");
   });
+  it("swaps the Closes briefing and advisory for Refs when pr_body_refs_only is on", () => {
+    const repo = {
+      repository_url: "https://github.com/acme/widget.git",
+      required_capabilities: ["repository:write"],
+      pr_body_refs_only: true,
+    };
+    const named = task({ ...repo, title: "Fix the crash", spec: "Crash reported in #1345." });
+    const text = renderTask(named as any, new Map());
+    expect(text).toContain("Refs #1345");
+    expect(text).toContain("Refs-only PR bodies");
+    expect(text).not.toContain("standalone line");
+    expect(issueClosureAdvisory(named as any, "Closes #1345")).toContain("Refs #1345");
+    expect(issueClosureAdvisory(named as any, "Refs #1345")).toBeNull();
+  });
   it("advises, never rejects, a COMPLETE whose PR body lacks a standalone Closes line", async () => {
     const named = task({ spec: "Crash reported in #1345." });
     expect(issueClosureAdvisory(named as any, "Fixes the crash, reported in #1345.")).toContain(

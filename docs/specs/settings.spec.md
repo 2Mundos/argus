@@ -508,6 +508,41 @@ terminal before its live workspace is removed by [task workspace](task-workspace
 3.8. It is separate from the preservation keys in 3.15. A change applies to the next
 hourly sweep.
 
+## 3.17 PR bodies say Refs
+
+Key `delivery.pr_body_refs_only`, scopes `global` and `project`, boolean, default
+`false`; a project value takes precedence. On, a PR body must not use a GitHub closing
+keyword, so a PR cannot close an issue or PR by accident. A closing keyword is
+`close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved`, case-insensitive, as a
+whole word, followed by an optional `:` and whitespace and then `#N`, `owner/repo#N`
+or an issue or PR URL (`/issues/N`, `/pull/N`, `/pulls/N`). It matches anywhere in the
+body, including list items, quotes and code fences; "Refs #N", a bare `#N`, "prefix #3"
+and "close the loop" do not match. One matcher per language
+(`closingReference` in `packages/worker-tools/argus-task.mjs`, `closing_reference` in
+`apps/api/src/argus_api/tasks/pr_body.py`) is tested against the shared
+`packages/worker-tools/fixtures/pr-body-refs/cases.json`.
+
+- The claim carries `pr_body_refs_only: true` only when on. Both workers set
+  `ARGUS_PR_BODY_REFS_ONLY=on|off` for the attempt and add one line to a repository
+  task's prompt telling the worker to write "Refs #N".
+- `argus-task deliver` refuses a `--body-file` that matches, before the fetch, push,
+  create or update, with the keyword, the reference and "replace it with 'Refs <ref>'".
+  A PR body that this call does not change is not read, so an existing body that
+  already matches stays as it is.
+- When Argus opens a held PR ([3.14](#314-review-before-the-pull-request)) and the
+  generated body (the result summary) matches, it opens nothing and blocks with
+  `pr_open_failed` and the keyword in the detail.
+- At COMPLETE Argus reads no forge PR body. Where the worker reported one as
+  `data.pr_body` (NanoClaw), a match sends a non-fatal notice; the merge is the
+  human's. NanoClaw's "Closes #<n>" briefing and advisory
+  ([task deliverable](task-deliverable.spec.md), Issue linkage) are replaced by "Refs #<n>"
+  while the setting is on. PR titles and commit messages are not scanned.
+
+Off changes nothing. Turn it on for a project with
+`PUT /api/projects/<slug>/settings/delivery.pr_body_refs_only` and body
+`{"value": true}` (admin token), or the project's Settings tab; `DELETE` on the same
+path returns to the global value. Argus does not set it itself.
+
 # 4. Open Questions
 
 - Should orchestrators be allowed to write project overrides? Phase 1 says admin
