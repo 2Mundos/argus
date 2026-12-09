@@ -202,6 +202,17 @@ def test_review_before_pr_only_for_explicit_true() -> None:
     assert env == {}
 
 
+def test_pr_body_refs_only_only_for_explicit_true() -> None:
+    env: dict[str, str] = {}
+    for value, want in ((True, "on"), (False, "off"), ("true", "off"), (None, "off")):
+        task = {"pr_body_refs_only": value}
+        d.scope_pr_body_refs_only(env, task)
+        assert env["ARGUS_PR_BODY_REFS_ONLY"] == want
+        assert bool(d.pr_body_refs_only_lines(task)) is (value is True)
+    d.scope_pr_body_refs_only(env, None)
+    assert env == {}
+
+
 # -- delivery process -------------------------------------------------------------------
 
 

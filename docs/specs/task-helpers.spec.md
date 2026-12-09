@@ -274,6 +274,12 @@ the branch, `deliver` runs the same checks and push but creates no PR: it prints
 opens the PR once independent review approves that head. An open PR for the branch is
 still updated.
 
+With `ARGUS_PR_BODY_REFS_ONLY=on` ([settings](settings.spec.md) 3.17) `deliver` reads
+`--body-file` before the fetch and push; a closing keyword before an issue or PR
+reference (`Closes #N`, `fixes owner/repo#N`, an issue URL) fails the call with code
+`pr_body_closing_keyword`, the matched text and the fix "Refs <ref>". Nothing is pushed,
+created or updated. A body this call does not change is not read.
+
 `--undo-note` (one line, at most 200 characters) is for pushes nobody reviewed first: a
 PR repair or a reviewer fix ([PR steward](pr-steward.spec.md) 3.4). When the push moves
 the head of an existing open PR, `deliver` then posts one PR comment with the reason,

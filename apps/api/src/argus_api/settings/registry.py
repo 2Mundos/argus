@@ -277,6 +277,17 @@ REGISTRY: dict[str, SettingDefinition] = {
             "tasks succeed only once the PR is merged."
         ),
     ),
+    "delivery.pr_body_refs_only": SettingDefinition(
+        key="delivery.pr_body_refs_only",
+        schema={"type": "boolean"},
+        default=False,
+        scopes=["global", "project"],
+        description=(
+            "PR bodies must say Refs and must not use closing keywords "
+            "(close/fix/resolve + #N or an issue URL); Argus and argus-task "
+            "deliver refuse such bodies."
+        ),
+    ),
     "review.forge_agentic": SettingDefinition(
         key="review.forge_agentic",
         schema={"type": "boolean"},

@@ -1,0 +1,124 @@
+{
+  "positive": [
+    {
+      "body": "close #12",
+      "keyword": "close",
+      "ref": "#12"
+    },
+    {
+      "body": "closes #12",
+      "keyword": "closes",
+      "ref": "#12"
+    },
+    {
+      "body": "closed #12",
+      "keyword": "closed",
+      "ref": "#12"
+    },
+    {
+      "body": "fix #12",
+      "keyword": "fix",
+      "ref": "#12"
+    },
+    {
+      "body": "fixes #12",
+      "keyword": "fixes",
+      "ref": "#12"
+    },
+    {
+      "body": "fixed #12",
+      "keyword": "fixed",
+      "ref": "#12"
+    },
+    {
+      "body": "resolve #12",
+      "keyword": "resolve",
+      "ref": "#12"
+    },
+    {
+      "body": "resolves #12",
+      "keyword": "resolves",
+      "ref": "#12"
+    },
+    {
+      "body": "resolved #12",
+      "keyword": "resolved",
+      "ref": "#12"
+    },
+    {
+      "body": "Closes #614",
+      "keyword": "Closes",
+      "ref": "#614"
+    },
+    {
+      "body": "CLOSES: #7",
+      "keyword": "CLOSES",
+      "ref": "#7"
+    },
+    {
+      "body": "fixes:   #7",
+      "keyword": "fixes",
+      "ref": "#7"
+    },
+    {
+      "body": "Summary\n\nResolves 2Mundos/argus#614\n",
+      "keyword": "Resolves",
+      "ref": "2Mundos/argus#614"
+    },
+    {
+      "body": "Fixes https://github.com/2Mundos/argus/issues/641",
+      "keyword": "Fixes",
+      "ref": "https://github.com/2Mundos/argus/issues/641"
+    },
+    {
+      "body": "closes https://github.com/2Mundos/argus/pull/614",
+      "keyword": "closes",
+      "ref": "https://github.com/2Mundos/argus/pull/614"
+    },
+    {
+      "body": "Closes https://git.example.com/team/project/pulls/9",
+      "keyword": "Closes",
+      "ref": "https://git.example.com/team/project/pulls/9"
+    },
+    {
+      "body": "- Closes #3",
+      "keyword": "Closes",
+      "ref": "#3"
+    },
+    {
+      "body": "* [ ] fixes #3",
+      "keyword": "fixes",
+      "ref": "#3"
+    },
+    {
+      "body": "> Resolved #3",
+      "keyword": "Resolved",
+      "ref": "#3"
+    },
+    {
+      "body": "```\nCloses #12\n```",
+      "keyword": "Closes",
+      "ref": "#12"
+    },
+    {
+      "body": "Refs #1\nand it also fixes #2",
+      "keyword": "fixes",
+      "ref": "#2"
+    }
+  ],
+  "negative": [
+    "Refs #12",
+    "Refs https://github.com/2Mundos/argus/issues/12",
+    "prefix #3",
+    "bare #12 in prose",
+    "close the loop",
+    "Closes the gap in #12",
+    "fixes the build, see #12",
+    "unclosed #5",
+    "Fix\n#5",
+    "Closes nothing",
+    "closes 12",
+    "Refs 2Mundos/argus#614",
+    ""
+  ]
+}

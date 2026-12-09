@@ -26,10 +26,12 @@ from argus_core.tasks import TaskResult
 
 from argus_api.db import Database, ts
 from argus_api.events import record
+from argus_api.settings import service as settings_svc
 from argus_api.tasks import continuation as cont
 from argus_api.tasks import deliverable, delivery
 from argus_api.tasks import independent_review as indep
 from argus_api.tasks import service as tasks
+from argus_api.tasks.pr_body import closing_reference
 
 ACTOR = "system:review-before-pr"
 RETRY = (indep.AWAITING_PR_OPEN, indep.PR_OPEN_FAILED)
@@ -91,17 +93,26 @@ async def _forge(
     base = base or await checker.default_branch(conn, repo)
     if base is None:
         return _Refused(indep.PR_OPEN_FAILED, "the forge did not show a base branch")
+    body = (
+        (result.summary + "\n\n" if result is not None else "")
+        + f"Opened by Argus for task {row['id']} after independent review"
+        f" approved {head}."
+    )
+    closing = closing_reference(body)
+    if closing and await settings_svc.pr_body_refs_only_enabled(conn, row["project"]):
+        return _Refused(
+            indep.PR_OPEN_FAILED,
+            f"the PR body uses the closing keyword '{closing.keyword} {closing.ref}'"
+            f" and delivery.pr_body_refs_only is on; the result summary must say"
+            f" 'Refs {closing.ref}'",
+        )
     made = await checker.create_pull_request(
         conn,
         repo,
         head=branch,
         base=base,
         title=row["title"][:200],
-        body=(
-            (result.summary + "\n\n" if result is not None else "")
-            + f"Opened by Argus for task {row['id']} after independent review"
-            f" approved {head}."
-        ),
+        body=body,
     )
     if made is None:
         # A duplicate refused, or a write that landed with a lost reply: bind what

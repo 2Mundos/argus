@@ -1149,6 +1149,20 @@ const GIT_OPERATIONS = [
   ["REVERT_HEAD", "revert"],
 ];
 
+const CLOSING_REF =
+  /\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b(?::[ \t]*|[ \t]+)((?:[\w.-]+\/[\w.-]+)?#\d+|https?:\/\/[^\s/]+\/[\w.-]+\/[\w.-]+\/(?:issues|pulls?)\/\d+)/i;
+
+/**
+ * The first GitHub closing keyword followed by an issue or PR reference in a PR body
+ * (`delivery.pr_body_refs_only`, settings 3.17), or null. Matches anywhere, including code
+ * fences. Keep in step with `argus_api.tasks.pr_body.closing_reference`; both read
+ * fixtures/pr-body-refs/cases.json.
+ */
+export function closingReference(body) {
+  const m = CLOSING_REF.exec(body);
+  return m ? { keyword: m[1], ref: m[2] } : null;
+}
+
 /** A GiteaError that carries the one command to run next, emitted as `action`. */
 function failure(code, message, action) {
   const error = new GiteaError(code, message);
@@ -1426,6 +1440,18 @@ async function deliver(api, o, ctx) {
       `the worktree has uncommitted or untracked changes; ${COMMIT_ACTION}`,
       COMMIT_ACTION,
     );
+  // `delivery.pr_body_refs_only` (settings 3.17): refuse a closing keyword before anything
+  // is pushed, created or updated. A PR body this call does not change is not read.
+  const body = o["body-file"] === undefined ? undefined : readFileSync(o["body-file"], "utf8");
+  const closing = ctx.env?.ARGUS_PR_BODY_REFS_ONLY === "on" ? closingReference(body ?? "") : null;
+  if (closing) {
+    const action = `replace it with 'Refs ${closing.ref}' in the body file and run argus-task deliver again`;
+    throw failure(
+      "pr_body_closing_keyword",
+      `PR body uses the closing keyword '${closing.keyword} ${closing.ref}'; this project requires Refs-only PR bodies. Replace it with 'Refs ${closing.ref}' and run argus-task deliver again. Nothing was pushed or changed.`,
+      action,
+    );
+  }
   const base =
     o.base === undefined
       ? (await api.getRepository()).default_branch
@@ -1511,7 +1537,6 @@ async function deliver(api, o, ctx) {
     cwd,
   );
   const head = gitStep(git, ["rev-parse", "HEAD"], cwd);
-  const body = o["body-file"] === undefined ? undefined : readFileSync(o["body-file"], "utf8");
   const existing = before ?? (await api.findOpenPullRequest(branch, base));
   // `review.before_pr` (settings 3.14): the branch is pushed and Argus opens the PR once
   // independent review approves this exact head. A PR that already exists is kept current.
@@ -2105,7 +2130,7 @@ const COMMANDS = {
   },
   deliver: {
     summary:
-      'the one delivery step after you commit: fetch the base, rebase onto it when behind, run the pre-push checks, push, create or update the PR (with ARGUS_REVIEW_BEFORE_PR=on and no open PR, only push: Argus opens it after review approves the head) (--undo-note "<reason>" leaves an undo comment when the push moves an open PR\'s head); exits 12 on a rebase conflict or failed check. Every error carries an `action`',
+      'the one delivery step after you commit: fetch the base, rebase onto it when behind, run the pre-push checks, push, create or update the PR (with ARGUS_REVIEW_BEFORE_PR=on and no open PR, only push: Argus opens it after review approves the head) (with ARGUS_PR_BODY_REFS_ONLY=on a --body-file with a closing keyword before an issue or PR reference is refused before the push: use Refs) (--undo-note "<reason>" leaves an undo comment when the push moves an open PR\'s head); exits 12 on a rebase conflict or failed check. Every error carries an `action`',
     options: { title: "string", "body-file": "string", base: "string", "undo-note": "string" },
     noPr: true,
     run: deliver,

@@ -122,9 +122,13 @@ import {
   writeProcessFile,
 } from "./argus-delivery-process.js";
 import {
+  closingReference,
   forgeReviewLines,
+  prBodyRefsOnly,
+  prBodyRefsOnlyLines,
   reviewBeforePrLines,
   scopeForgeReview,
+  scopePrBodyRefsOnly,
   scopeReviewBeforePr,
 } from "./argus-forge-review.js";
 import {
@@ -696,6 +700,7 @@ export interface ArgusTask {
   independent_review_approved_head?: string | null;
   /** Effective `review.before_pr` (settings 3.14): deliver pushes and Argus opens the PR after approval. */
   review_before_pr?: boolean;
+  pr_body_refs_only?: boolean;
   /** Persisted delivery process (task delivery process spec 3.7); null/missing when never read. */
   delivery_process?: Record<string, unknown> | null;
   /** Integration ids (Kubernetes or MCP) the task opted into (integrations spec 3.6); never a secret. */
@@ -892,7 +897,12 @@ function repositoryTaskLines(
         ]),
   ];
   if (!readOnly)
-    lines.push(...forgeReviewLines(task), ...reviewBeforePrLines(task), ...issueClosureLines(task));
+    lines.push(
+      ...forgeReviewLines(task),
+      ...reviewBeforePrLines(task),
+      ...prBodyRefsOnlyLines(task),
+      ...issueClosureLines(task),
+    );
   if (!readOnly && taskMayMerge(task)) {
     lines.push(
       "This task explicitly authorizes merge when every precondition below holds; otherwise stop after CI/review without merging.",
@@ -931,6 +941,11 @@ function closesLine(n: number): RegExp {
 export function issueClosureLines(task: ArgusTask): string[] {
   const issues = namedIssues(task);
   if (issues.length === 0) return [];
+  // `delivery.pr_body_refs_only`: the issue is closed by a human, never by the merge.
+  if (prBodyRefsOnly(task))
+    return [
+      `Issue linkage: this task names tracker issue ${issues.map((n) => `#${n}`).join(", ")}. The PR body must use \`Refs #<n>\` for each (for example \`Refs #${issues[0]}\`) and no closing keyword; a human closes the issue, not the merge.`,
+    ];
   return [
     `Issue linkage: this task names tracker issue ${issues.map((n) => `#${n}`).join(", ")}. The PR body must contain a standalone line \`Closes #<n>\` for each (for example \`Closes #${issues[0]}\`), on its own line, so the forge closes the issue on merge. Prose such as "reported in #${issues[0]}" does not link or close anything: Gitea and GitHub only honour the standalone form.`,
   ];
@@ -941,10 +956,16 @@ export function issueClosureLines(task: ArgusTask): string[] {
  * with a standalone `Closes #<n>` line. Null when nothing is missing or the body is unknown.
  */
 export function issueClosureAdvisory(
-  task: Pick<ArgusTask, "title" | "spec" | "acceptance">,
+  task: Pick<ArgusTask, "title" | "spec" | "acceptance"> & { pr_body_refs_only?: unknown },
   prBody: string | null | undefined,
 ): string | null {
   if (typeof prBody !== "string") return null;
+  if (prBodyRefsOnly(task)) {
+    const closing = closingReference(prBody);
+    return closing
+      ? `[Argus] Notice (your COMPLETE is accepted): the PR body uses the closing keyword '${closing.keyword} ${closing.ref}' and this project requires Refs-only PR bodies, so merging would close it. Replace it with 'Refs ${closing.ref}' through \`argus-task deliver --body-file\`.`
+      : null;
+  }
   const missing = namedIssues(task).filter((n) => !closesLine(n).test(prBody));
   if (missing.length === 0) return null;
   return `[Argus] Advisory (your COMPLETE is accepted): the PR body has no standalone \`Closes #<n>\` line for ${missing.map((n) => `#${n}`).join(", ")}, so merging will not close ${missing.length > 1 ? "them" : "it"}. Prose such as "reported in #${missing[0]}" does not link anything; add \`Closes #${missing[0]}\` on its own line with the \`update\` command.`;
@@ -2425,6 +2446,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
   function scopeTaskForgeReview(task: ArgusTask | undefined) {
     scopeForgeReview(process.env, task);
     scopeReviewBeforePr(process.env, task);
+    scopePrBodyRefsOnly(process.env, task);
     if (task?.delivery_process) process.env[PROCESS_ENV] = JSON.stringify(task.delivery_process);
     else delete process.env[PROCESS_ENV];
   }

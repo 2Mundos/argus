@@ -1635,7 +1635,12 @@ def _open_reviewed(client: TestClient, task_id: str) -> bool:
 
 
 def _held_approval(
-    client: TestClient, forge: HeldForge, *, before_pr: bool = True
+    client: TestClient,
+    forge: HeldForge,
+    *,
+    before_pr: bool = True,
+    summary: str = "pushed",
+    refs_only: bool = False,
 ) -> tuple[str, str]:
     """A pr_merged task delivered as a pushed branch at HEAD_1, then approved by its
     independent reviewer; returns (parent id, branch)."""
@@ -1645,6 +1650,7 @@ def _held_approval(
         ("delivery.auto_merge", True),
         ("review.acceptance", False),
         ("review.before_pr", before_pr),
+        ("delivery.pr_body_refs_only", refs_only),
     ):
         res = client.put(f"/api/settings/{key}", json={"value": value})
         assert res.status_code == 200, res.text
@@ -1665,6 +1671,7 @@ def _held_approval(
     impl = _claim(client, w_headers)
     assert impl["id"] == parent_id
     assert impl["review_before_pr"] is before_pr
+    assert impl["pr_body_refs_only"] is refs_only
     forge.branches[branch] = HEAD_1
     forge.set_ci(HEAD_1, "success")
     _record_model(
@@ -1688,7 +1695,7 @@ def _held_approval(
         json={
             "attempt": 1,
             "result": {
-                "summary": "pushed",
+                "summary": summary,
                 "data": {"head_sha": HEAD_1, "branch": branch, "base": "main"},
             },
         },
@@ -1856,6 +1863,23 @@ def test_review_before_pr_refuses_and_opens_nothing(
         # A refused head is not retried: it waits for a new review.
         assert _open_reviewed(api_client, parent_id) is False
         assert forge.created == []
+
+
+@pytest.mark.parametrize(("refs_only", "opened"), [(True, False), (False, True)])
+def test_pr_body_refs_only_refuses_a_closing_summary(
+    api_client: TestClient, refs_only: bool, opened: bool
+) -> None:
+    forge = HeldForge()
+    forge.install(api_client)
+    parent_id, _ = _held_approval(
+        api_client, forge, summary="Done.\n\nCloses #614", refs_only=refs_only
+    )
+    detail = api_client.get(f"/api/tasks/{parent_id}").json()
+    assert len(forge.created) == (1 if opened else 0)
+    if not opened:
+        assert detail["block_reason"] == "pr_open_failed"
+        blocked = _events(api_client, parent_id, "review.independent_blocked")
+        assert "Refs #614" in blocked[-1]["detail"]
 
 
 def test_review_before_pr_without_an_approval_opens_nothing(

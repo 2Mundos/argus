@@ -53,6 +53,7 @@ def _delivery_input(task: TaskLike) -> Mapping[str, Any] | None:
 
 FORGE_REVIEW_ENV = "ARGUS_FORGE_REVIEW"
 REVIEW_BEFORE_PR_ENV = "ARGUS_REVIEW_BEFORE_PR"
+PR_BODY_REFS_ONLY_ENV = "ARGUS_PR_BODY_REFS_ONLY"
 
 
 def forge_review_policy(task: TaskLike) -> str:
@@ -110,6 +111,28 @@ def scope_review_before_pr(env: Env, task: TaskLike | None) -> None:
         env.pop(REVIEW_BEFORE_PR_ENV, None)
     else:
         env[REVIEW_BEFORE_PR_ENV] = "on" if review_before_pr(task) else "off"
+
+
+def pr_body_refs_only(task: TaskLike) -> bool:
+    """Only an explicit `True` forbids closing keywords."""
+    return _get(task, "pr_body_refs_only") is True
+
+
+def scope_pr_body_refs_only(env: Env, task: TaskLike | None) -> None:
+    if task is None:
+        env.pop(PR_BODY_REFS_ONLY_ENV, None)
+    else:
+        env[PR_BODY_REFS_ONLY_ENV] = "on" if pr_body_refs_only(task) else "off"
+
+
+def pr_body_refs_only_lines(task: TaskLike) -> list[str]:
+    if not pr_body_refs_only(task):
+        return []
+    return [
+        "This project requires Refs-only PR bodies: write 'Refs #N' and never a "
+        "closing keyword (close/fix/resolve) before an issue or PR reference; "
+        "argus-task deliver refuses such bodies."
+    ]
 
 
 def review_before_pr_lines(task: TaskLike) -> list[str]:
@@ -495,6 +518,7 @@ def merge_contract_lines(task: TaskLike) -> list[str]:
         )
         lines.extend(forge_review_lines(task))
         lines.extend(review_before_pr_lines(task))
+        lines.extend(pr_body_refs_only_lines(task))
     if not read_only and task_may_merge(task):
         api_call = (
             "GitHub merge API call (PUT /pulls/N/merge with the head sha)"

@@ -1,10 +1,13 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
+  closingReference,
   forgeReviewLines,
   forgeReviewPolicy,
+  prBodyRefsOnlyLines,
   reviewBeforePrLines,
   scopeForgeReview,
+  scopePrBodyRefsOnly,
   scopeReviewBeforePr,
 } from "./argus-forge-review.js";
 
@@ -67,5 +70,43 @@ describe("forge review policy", () => {
     expect("ARGUS_REVIEW_BEFORE_PR" in env).toBe(false);
     expect(reviewBeforePrLines({ review_before_pr: true }).join("\n")).toContain("opens no PR");
     expect(reviewBeforePrLines({})).toEqual([]);
+  });
+
+  it("forbids closing keywords only for an explicit pr_body_refs_only and clears it between tasks", () => {
+    const env: NodeJS.ProcessEnv = {};
+    scopePrBodyRefsOnly(env, { pr_body_refs_only: true });
+    expect(env.ARGUS_PR_BODY_REFS_ONLY).toBe("on");
+    for (const value of [false, undefined, "true", 1]) {
+      scopePrBodyRefsOnly(env, { pr_body_refs_only: value });
+      expect(env.ARGUS_PR_BODY_REFS_ONLY).toBe("off");
+    }
+    scopePrBodyRefsOnly(env, undefined);
+    expect("ARGUS_PR_BODY_REFS_ONLY" in env).toBe(false);
+    expect(prBodyRefsOnlyLines({ pr_body_refs_only: true }).join("\n")).toContain("Refs-only");
+    expect(prBodyRefsOnlyLines({})).toEqual([]);
+  });
+
+  it("matches closing keywords like argus-task (shared fixture is tested there)", () => {
+    for (const kw of [
+      "close",
+      "closes",
+      "closed",
+      "fix",
+      "fixes",
+      "fixed",
+      "resolve",
+      "resolves",
+      "resolved",
+    ])
+      expect(closingReference(`${kw.toUpperCase()}: #12`)).toEqual({
+        keyword: kw.toUpperCase(),
+        ref: "#12",
+      });
+    expect(closingReference("- Fixes o/r#5")?.ref).toBe("o/r#5");
+    expect(closingReference("> closes https://github.com/o/r/pull/9")?.ref).toBe(
+      "https://github.com/o/r/pull/9",
+    );
+    for (const body of ["Refs #12", "prefix #3", "bare #12", "close the loop", ""])
+      expect(closingReference(body)).toBeNull();
   });
 });

@@ -5925,6 +5925,11 @@ export interface components {
             /** Paused At */
             paused_at?: string | null;
             /**
+             * Pr Body Refs Only
+             * @default false
+             */
+            pr_body_refs_only?: boolean;
+            /**
              * Prior Workspaces
              * @default []
              */

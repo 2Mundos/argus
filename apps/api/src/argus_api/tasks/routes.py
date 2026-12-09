@@ -497,6 +497,9 @@ async def claim_task(
                     ) and await settings_svc.review_before_pr_enabled(
                         conn, task.project
                     )
+                    refs_only = await settings_svc.pr_body_refs_only_enabled(
+                        conn, task.project
+                    )
                     approved_pr, approved_head = (
                         await independent_review.reviewed_approval_of(conn, task.id)
                         if indep_required
@@ -607,6 +610,7 @@ async def claim_task(
                     independent_review_approved_pr=approved_pr,
                     independent_review_approved_head=approved_head,
                     review_before_pr=before_pr,
+                    pr_body_refs_only=refs_only,
                 )
             remaining = deadline - loop.time()
             try:

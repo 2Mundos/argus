@@ -68,3 +68,37 @@ export function reviewBeforePrLines(task: { review_before_pr?: unknown }): strin
     "This project holds the pull request until independent review approves: argus-task deliver pushes your branch and opens no PR (it reports awaiting_review: true). Do not open one yourself. Reply COMPLETE with the head_sha deliver printed; Argus opens the PR once the review approves that exact head.",
   ];
 }
+
+/**
+ * `delivery.pr_body_refs_only` (settings 3.17), sent in the claim as `pr_body_refs_only`
+ * only when true. The channel puts it in `ARGUS_PR_BODY_REFS_ONLY=on|off` for the attempt;
+ * `argus-task deliver` then refuses a PR body with a closing keyword.
+ */
+const REFS_ONLY_ENV = "ARGUS_PR_BODY_REFS_ONLY";
+
+export function prBodyRefsOnly(task: { pr_body_refs_only?: unknown }): boolean {
+  return task.pr_body_refs_only === true;
+}
+
+/** Sets the flag for the attempt; `undefined` (between tasks) removes it. */
+export function scopePrBodyRefsOnly(env: NodeJS.ProcessEnv, task: object | undefined): void {
+  if (task) env[REFS_ONLY_ENV] = prBodyRefsOnly(task) ? "on" : "off";
+  else delete env[REFS_ONLY_ENV];
+}
+
+/** Trusted prompt line for a project that requires Refs-only PR bodies. */
+export function prBodyRefsOnlyLines(task: { pr_body_refs_only?: unknown }): string[] {
+  if (!prBodyRefsOnly(task)) return [];
+  return [
+    "This project requires Refs-only PR bodies: write 'Refs #N' and never a closing keyword (close/fix/resolve) before an issue or PR reference; argus-task deliver refuses such bodies.",
+  ];
+}
+
+const CLOSING_REF =
+  /\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b(?::[ \t]*|[ \t]+)((?:[\w.-]+\/[\w.-]+)?#\d+|https?:\/\/[^\s/]+\/[\w.-]+\/[\w.-]+\/(?:issues|pulls?)\/\d+)/i;
+
+/** Keep in step with `closingReference` in packages/worker-tools/argus-task.mjs (shared fixture). */
+export function closingReference(body: string): { keyword: string; ref: string } | null {
+  const m = CLOSING_REF.exec(body);
+  return m ? { keyword: m[1] as string, ref: m[2] as string } : null;
+}

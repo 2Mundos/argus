@@ -825,6 +825,9 @@ class ClaimedTask(Task):
     # deliver pushes the branch and leaves the PR to Argus, which opens it once the
     # review approves the branch's exact head.
     review_before_pr: bool = False
+    # Effective `delivery.pr_body_refs_only` (settings 3.17), sent only when true: PR
+    # bodies say Refs and never use a closing keyword.
+    pr_body_refs_only: bool = False
 
 
 def _rebuild_task_models() -> None:
