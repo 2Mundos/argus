@@ -546,8 +546,14 @@ api_out = subprocess.run(
     ],
     capture_output=True,
     text=True,
-    check=True,
 )
+if api_out.returncode != 0:
+    diag = subprocess.run(
+        ["node", "-e", "console.log(process.version, process.env.NODE_USE_ENV_PROXY, process.env.HTTPS_PROXY ? 'proxy' : 'noproxy'); fetch('https://api.github.com/repos/acme/widget').then(r => console.log(r.status)).catch(e => console.log(String(e), String(e.cause)))"],
+        capture_output=True, text=True,
+    )
+    sys.stderr.write("DIAG github-api: " + api_out.stderr + api_out.stdout + diag.stdout + diag.stderr + "\\n")
+    sys.exit(1)
 pr = json.loads(api_out.stdout)
 assert pr["number"] == 7, pr
 
