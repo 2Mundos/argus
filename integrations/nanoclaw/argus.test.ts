@@ -300,7 +300,24 @@ describe("deliverableLines", () => {
     it(`matches the shared merge contract fixture: ${c.name}`, () => {
       const t = { ...task(), ...c.task } as any;
       expect(deliverableLines(t)).toEqual(c.deliverable_lines);
-      const rendered = renderTask(t, new Map());
+      // The grant line is part of the continuation contract, so render with one.
+      const rendered = renderTask(
+        {
+          ...t,
+          continuation: {
+            revision: 1,
+            phase: "implement",
+            artifacts: [],
+            checklist: [],
+            checklist_state: "unstructured",
+            pending: [],
+            decisions: [],
+            environment: [],
+            reconciliation: [],
+          },
+        },
+        new Map(),
+      );
       for (const line of c.deliverable_lines) expect(rendered).toContain(line);
       expect(rendered).toContain(c.grant_line);
       expect(rendered).not.toContain("You must merge it yourself");
