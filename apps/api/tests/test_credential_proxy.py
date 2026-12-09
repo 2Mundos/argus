@@ -1474,7 +1474,7 @@ async def test_forge_route_injects_basic_auth_over_plain_http(
                 UpstreamCredential("bearer", SECRET),
             )
 
-    proxy = ReverseProxy(rig.minter, Forge(), connector=rig.upstream.connector)  # type: ignore[arg-type]
+    proxy = ReverseProxy(rig.minter, Forge(), connector=rig.upstream.connector)  # type: ignore[arg-type]  # a stub resolver  # a stub resolver
     server = ProxyServer("127.0.0.1", 0, reverse=proxy.handle)
     await server.start()
     try:
@@ -1547,7 +1547,7 @@ async def test_revoked_lease_token_stops_working(
 async def test_expired_credential_material_is_refused_not_refreshed(
     db: Database, store: MemorySecretStore, rig: Rig
 ) -> None:
-    expired = int((datetime.now(UTC) - timedelta(minutes=1)).timestamp() * 1000)
+    expired = 1000  # epoch + 1 s, in milliseconds
     doc = {
         "claudeAiOauth": {
             "accessToken": "at",
@@ -1703,7 +1703,7 @@ async def test_large_bodies_stream_in_bounded_pieces(
             peak = max(peak, len(data))
             orig(data)
 
-        writer.write = write  # type: ignore[method-assign]
+        writer.write = write  # type: ignore[method-assign]  # watch the sizes written
         del transport
         await real(reader, writer, length)
 
