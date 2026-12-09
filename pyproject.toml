@@ -9,6 +9,7 @@ dependencies = []
 dev = [
     "argus-api",
     "argus-core",
+    "argus-worker",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "ruff>=0.17.6",
@@ -22,11 +23,12 @@ dev = [
 package = false
 
 [tool.uv.workspace]
-members = ["apps/api", "packages/core"]
+members = ["apps/api", "apps/worker", "packages/core"]
 
 [tool.uv.sources]
 argus-api = { workspace = true }
 argus-core = { workspace = true }
+argus-worker = { workspace = true }
 
 [tool.ruff]
 line-length = 88
@@ -42,14 +44,14 @@ ignore = ["B008", "S101"]
 ".github/scripts/**" = ["S"]
 
 [tool.ty.src]
-include = ["apps/api/src", "packages/core/src", "evals"]
+include = ["apps/api/src", "apps/worker/src", "packages/core/src", "evals"]
 
 [tool.ty.environment]
 python-version = "3.12"
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
-pythonpath = [".", "apps/api/tests", "scripts"]
+pythonpath = [".", "apps/api/tests", "apps/worker/tests", "scripts"]
 asyncio_mode = "auto"
 # Live preview data under /data can contain agent-written *.py that is not a test.
 norecursedirs = ["data", ".*", "build", "dist", "node_modules", "__pycache__"]

@@ -1,0 +1,518 @@
+"""The supervisor loop: register, heartbeat, claim, run one attempt at a time, leave.
+
+One task at a time. Every report is fenced by the attempt the claim carried; a
+`stale_attempt`, `not_assignee` or `not_claimed` answer means the claim is gone, so
+the attempt ends without another report. An ask or quota pause keeps the attempt
+and the lease: the worker waits for the resume steer and continues in place.
+"""
+
+import asyncio
+import contextlib
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+
+from argus_core.accounts import AccountLease, ExhaustedReport
+from argus_core.agents import AgentRuntime, AgentState
+from argus_core.tasks import ClaimedTask, TaskResult
+
+from argus_worker.api_client import (
+    CLAIM_LOST,
+    ArgusClient,
+    ArgusError,
+    LeaseRef,
+    Role,
+    Steer,
+)
+from argus_worker.config import WorkerSettings
+from argus_worker.runner import ContainerRunner, ContainerSpec, DockerError, Mount
+from argus_worker.sessions.base import Directive, Session, SessionFactory
+
+log = logging.getLogger("argus_worker")
+
+MAX_TRANSIENT_RETRIES = 3
+
+
+class Nudged(Exception):
+    """The session was told why its report was rejected; it reports again."""
+
+
+class GaveUp(Exception):
+    """A report kept failing transiently; the lease expiry will release the claim."""
+
+
+@dataclass
+class Attempt:
+    task: ClaimedTask
+    session: Session
+    container: str
+    steers: asyncio.Queue[Steer] = field(default_factory=asyncio.Queue)
+    lost: asyncio.Event = field(default_factory=asyncio.Event)
+    resumed: asyncio.Event = field(default_factory=asyncio.Event)
+    exited: asyncio.Future[Any] | None = None
+    engine_lease: AccountLease | None = None
+    nudged: set[str] = field(default_factory=set)
+
+    @property
+    def number(self) -> int:
+        return self.task.attempt
+
+
+class Worker:
+    def __init__(
+        self,
+        settings: WorkerSettings,
+        client: ArgusClient,
+        factory: SessionFactory,
+        runner: ContainerRunner,
+    ) -> None:
+        self.settings = settings
+        self.client = client
+        self.factory = factory
+        self.runner = runner
+        self.stop = asyncio.Event()
+        self.drain = asyncio.Event()
+        self.current: Attempt | None = None
+        self.left = False
+        self.tasks_run = 0
+        self._acks: list[str] = []
+        self._heartbeat_task: asyncio.Task[None] | None = None
+        self.heartbeat_interval_s = 30
+
+    # -- lifecycle -----------------------------------------------------------------
+
+    async def run(self) -> None:
+        s = self.settings
+        reg = await self.client.register(
+            s.bootstrap_token, s.name, list(s.capabilities)
+        )
+        self.heartbeat_interval_s = reg.heartbeat_interval_s
+        # Anything a crashed predecessor of this instance left behind goes first.
+        await self.runner.reap_orphans()
+        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        try:
+            await self._claim_loop()
+        finally:
+            await self.shutdown()
+
+    async def shutdown(self) -> None:
+        """Stop the attempt, flush, stop heartbeats, then leave. No heartbeat can
+        follow the leave: the heartbeat task is gone before the call."""
+        cur = self.current
+        if cur is not None:
+            await self._teardown(cur)
+        task, self._heartbeat_task = self._heartbeat_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        if self._acks:  # the last steer acks go out before the leave, never after
+            with contextlib.suppress(ArgusError):
+                await self.beat()
+        if not self.left:
+            self.left = True
+            try:
+                await self.client.leave()
+            except ArgusError as err:
+                log.warning("leave failed: %s", err)
+
+    def request_stop(self) -> None:
+        self.stop.set()
+
+    def request_drain(self) -> None:
+        self.drain.set()
+
+    # -- heartbeat -----------------------------------------------------------------
+
+    def runtime(self) -> AgentRuntime:
+        s = self.settings
+        return AgentRuntime(
+            worker_version=s.version,
+            node_id=s.node_id,
+            features=list(s.features),
+        )
+
+    async def beat(self) -> None:
+        if self.left:
+            return
+        cur = self.current
+        leases = [LeaseRef(task_id=cur.task.id, attempt=cur.number)] if cur else []
+        acks, self._acks = self._acks, []
+        try:
+            res = await self.client.heartbeat(leases, self.runtime(), acks)
+        except ArgusError:
+            self._acks = acks + self._acks
+            raise
+        self.heartbeat_interval_s = res.heartbeat_interval_s
+        if res.state == AgentState.DRAINING:
+            self.drain.set()
+        elif res.state in (AgentState.LOST, AgentState.GONE):
+            self.stop.set()
+        if cur is None:
+            return
+        for rej in res.rejected:
+            mine = rej.task_id == cur.task.id and rej.attempt == cur.number
+            if mine and rej.code in CLAIM_LOST:
+                cur.lost.set()
+        for steer in res.steers:
+            if steer.task_id == cur.task.id and steer.attempt == cur.number:
+                cur.steers.put_nowait(steer)
+
+    async def _heartbeat_loop(self) -> None:
+        while not self.stop.is_set():
+            try:
+                await self.beat()
+            except ArgusError as err:
+                log.warning("heartbeat failed: %s", err)
+            except Exception:  # transport error: try again next beat
+                log.exception("heartbeat error")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.stop.wait(), self.heartbeat_interval_s)
+
+    # -- claiming ------------------------------------------------------------------
+
+    async def _claim_loop(self) -> None:
+        s = self.settings
+        while not self.stop.is_set() and not self.drain.is_set():
+            claim = asyncio.ensure_future(
+                self.client.claim(
+                    list(s.capabilities),
+                    self.factory.runtime_providers,
+                    s.claim_wait_s,
+                )
+            )
+            stopper = asyncio.ensure_future(self.stop.wait())
+            done, _ = await asyncio.wait(
+                {claim, stopper}, return_when=asyncio.FIRST_COMPLETED
+            )
+            stopper.cancel()
+            if claim not in done:
+                claim.cancel()  # leave releases a claim the server made meanwhile
+                return
+            try:
+                task = claim.result()
+            except ArgusError as err:
+                log.warning("claim failed: %s", err)
+                return await self._after_claim_error(err)
+            if task is None:
+                continue
+            await self._run_attempt(task)
+            self.tasks_run += 1
+            if not s.options.keep_alive:
+                return
+
+    async def _after_claim_error(self, err: ArgusError) -> None:
+        if not err.permanent:
+            return
+        self.stop.set()
+
+    # -- one attempt ---------------------------------------------------------------
+
+    async def _lease(
+        self, task: ClaimedTask, role: Role, providers: list[str]
+    ) -> AccountLease:
+        return await self.client.lease(
+            providers,
+            task_id=task.id,
+            attempt=task.attempt,
+            role=role,
+        )
+
+    def _container_env(
+        self, task: ClaimedTask, leases: dict[Role, AccountLease]
+    ) -> dict[str, str]:
+        env = {"ARGUS_TASK_ID": task.id, "ARGUS_ATTEMPT": str(task.attempt)}
+        for role, lease in leases.items():
+            if lease.proxy is None:
+                continue
+            tag = role.upper()
+            env[f"ARGUS_PROXY_TOKEN_{tag}"] = lease.proxy.token
+            if lease.proxy.base_url:
+                env[f"ARGUS_PROXY_URL_{tag}"] = lease.proxy.base_url
+        return env
+
+    async def _run_attempt(self, task: ClaimedTask) -> None:
+        s = self.settings
+        providers = self.factory.runtime_providers
+        leases: dict[Role, AccountLease] = {}
+        try:
+            # The claim's own lease may be inline: replace it with a proxy lease and
+            # never keep the raw credential.
+            leases["engine"] = await self._lease(task, "engine", providers)
+            if task.executor_lease is not None:
+                leases["executor"] = await self._lease(task, "executor", providers)
+        except ArgusError as err:
+            await self._preflight_failed(task, err)
+            return
+        task = task.model_copy(update={"engine_lease": None, "executor_lease": None})
+
+        name = f"argus-{s.instance_id}-{task.id[:12]}-{task.attempt}"
+        root = f"{s.options.workspaces_root}/{s.instance_id}"
+        spec = ContainerSpec(
+            name=name,
+            image=s.options.agent_image,
+            instance_id=s.instance_id,
+            task_id=task.id,
+            env=self._container_env(task, leases),
+            mounts=(Mount(root, root),),
+            cpus=s.cpus,
+            memory=s.memory,
+            pids_limit=s.pids_limit,
+            seccomp_profile=s.seccomp_profile,
+            apparmor_profile=s.apparmor_profile,
+            codex_bwrap=s.codex_bwrap,
+        )
+        try:
+            await self.runner.start(spec)
+        except (DockerError, ValueError) as err:
+            await self._deliver_fail(task, f"container start failed: {err}")
+            return
+
+        cur = Attempt(
+            task=task,
+            session=self.factory.create(task),
+            container=name,
+            engine_lease=leases["engine"],
+        )
+        cur.exited = asyncio.ensure_future(self.runner.wait(name))
+        self.current = cur
+        pump = asyncio.create_task(self._pump(cur))
+        pending: asyncio.Future[Directive | None] | None = None
+        try:
+            await cur.session.start(task, self._container_env(task, leases))
+            while True:
+                if pending is None:
+                    pending = asyncio.ensure_future(cur.session.next_directive())
+                kind, value = await self._race(cur, pending)
+                if kind in ("lost", "stop"):
+                    return
+                if kind == "exited":
+                    info = value
+                    await self._deliver_fail(
+                        task,
+                        f"container exited with code {info.code}",
+                        oom_kill=info.oom_killed,
+                    )
+                    return
+                pending = None
+                directive: Directive | None = value
+                if directive is None:
+                    await self._deliver_fail(
+                        task,
+                        "the engine session ended without a result",
+                        "session_lost",
+                    )
+                    return
+                try:
+                    if await self._handle(cur, directive):
+                        return
+                except ArgusError as err:
+                    if err.claim_lost:
+                        return
+                    raise
+                except Nudged:
+                    continue
+                except GaveUp:
+                    return
+        finally:
+            if pending is not None:
+                pending.cancel()
+            pump.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pump
+            await self._teardown(cur)
+            self.current = None
+            for role in leases:
+                with contextlib.suppress(ArgusError):
+                    await self.client.release(role)
+
+    async def _teardown(self, cur: Attempt) -> None:
+        with contextlib.suppress(Exception):
+            await cur.session.flush()
+        with contextlib.suppress(Exception):
+            await cur.session.stop()
+        with contextlib.suppress(Exception):
+            await self.runner.stop(cur.container, self.settings.stop_grace_s)
+        if cur.exited is not None:
+            cur.exited.cancel()
+        self.current = None if self.current is cur else self.current
+
+    async def _preflight_failed(self, task: ClaimedTask, err: ArgusError) -> None:
+        log.error("lease preflight failed: %s", err)
+        await self._deliver_fail(task, f"{err.code}: {err.message}")
+
+    async def _race(self, cur: Attempt, fut: asyncio.Future[Any]) -> tuple[str, Any]:
+        """Wait for `fut`, the claim being lost, a stop, or the container exiting.
+        `fut` is never cancelled here, so a later race can pick it up again."""
+        assert cur.exited is not None
+        waiters = {
+            asyncio.ensure_future(cur.lost.wait()): "lost",
+            asyncio.ensure_future(self.stop.wait()): "stop",
+        }
+        try:
+            await asyncio.wait(
+                {fut, cur.exited, *waiters}, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            for w in waiters:
+                w.cancel()
+        if cur.lost.is_set():
+            return "lost", None
+        if self.stop.is_set():
+            return "stop", None
+        if fut.done():
+            return "value", fut.result()
+        return "exited", cur.exited.result()
+
+    async def _pump(self, cur: Attempt) -> None:
+        """Inject each steer into the session and ack it on the next heartbeat. A
+        steer after a pause is the resume signal."""
+        while True:
+            steer = await cur.steers.get()
+            await cur.session.inject(steer.message)
+            self._acks.append(steer.id)
+            cur.resumed.set()
+
+    async def _wait_resumed(self, cur: Attempt) -> bool:
+        """Hold the attempt, lease renewed by heartbeat, until the resume steer.
+        False when the claim was lost or the worker is stopping."""
+        fut = asyncio.ensure_future(cur.resumed.wait())
+        try:
+            kind, _ = await self._race(cur, fut)
+        finally:
+            fut.cancel()
+        if kind != "value":
+            return False
+        cur.resumed.clear()
+        return True
+
+    # -- directives ----------------------------------------------------------------
+
+    async def _handle(self, cur: Attempt, d: Directive) -> bool:
+        """Deliver one directive. True ends the attempt."""
+        task = cur.task
+        attempt = d.attempt if d.attempt is not None else cur.number
+        if d.kind == "complete":
+            result = d.result or TaskResult(summary=d.text or "done")
+            await self._send(
+                cur, d, lambda: self.client.complete(task.id, attempt, result)
+            )
+            return True
+        if d.kind == "fail":
+            await self._send(
+                cur,
+                d,
+                lambda: self.client.fail(
+                    task.id, attempt, d.text, d.reason or "worker_fail"
+                ),
+            )
+            return True
+        if d.kind == "block":
+            await self._send(
+                cur,
+                d,
+                lambda: self.client.block(
+                    task.id, attempt, d.reason or "env_workspace_invalid", d.text
+                ),
+            )
+            return True
+        if d.kind == "ask":
+            cur.resumed.clear()
+            try:
+                res = await self._send(
+                    cur,
+                    d,
+                    lambda: self.client.ask(
+                        task.id,
+                        attempt,
+                        d.text,
+                        options=list(d.options) or None,
+                        category=d.category,
+                        resource=d.resource,
+                    ),
+                )
+                paused = res is not None and res.paused
+            except ArgusError as err:
+                # The claim is already paused on an earlier ask: stay in the attempt.
+                if err.status == 409 and err.code == "already_paused":
+                    paused = True
+                else:
+                    raise
+            return paused and not await self._wait_resumed(cur)
+        return await self._quota(cur, d, attempt)
+
+    async def _quota(self, cur: Attempt, d: Directive, attempt: int) -> bool:
+        task = cur.task
+        account_id = cur.engine_lease.account_id if cur.engine_lease else ""
+        providers = self.factory.runtime_providers
+        report = ExhaustedReport(
+            until=d.until,
+            reason=d.text,
+            runtime_providers=providers,
+            role="engine",
+            task_id=task.id,
+            attempt=attempt,
+        )
+        result = await self._send(
+            cur, d, lambda: self.client.exhausted(account_id, report)
+        )
+        if result.task_blocked:
+            return True
+        if result.paused and not await self._wait_resumed(cur):
+            return True
+        if not result.paused and result.next_account_id is None:
+            await self._deliver_fail(task, "no account left", "quota")
+            return True
+        lease = await self._lease(task, "engine", providers)
+        cur.engine_lease = lease
+        await cur.session.apply_lease(lease)
+        return False
+
+    async def _send(self, cur: Attempt, d: Directive, make: Any) -> Any:
+        """One report with the NanoClaw delivery rules. A transient failure is
+        retried; a rejected report nudges the session once and asks it again; a
+        permanent rejection fails the task with `channel_error`."""
+        for _ in range(MAX_TRANSIENT_RETRIES):
+            try:
+                return await make()
+            except ArgusError as err:
+                if err.claim_lost or (
+                    err.status == 409 and err.code == "already_paused"
+                ):
+                    raise
+                if err.status == 409:  # any other conflict: the claim is gone
+                    raise ArgusError(409, "not_claimed", err.message) from err
+                nudgeable = err.code in (
+                    "validation_failed",
+                    "checklist_mismatch",
+                    "acceptance_unmet",
+                )
+                if nudgeable and d.kind not in cur.nudged:
+                    cur.nudged.add(d.kind)
+                    await cur.session.inject(
+                        "Your report was rejected: "
+                        + "; ".join([err.message, *err.details])
+                    )
+                    raise Nudged from err
+                if err.permanent:
+                    await self._deliver_fail(cur.task, err.message, "channel_error")
+                    raise GaveUp from err
+        raise GaveUp
+
+    async def _deliver_fail(
+        self,
+        task: ClaimedTask,
+        error: str,
+        reason: str = "worker_fail",
+        *,
+        oom_kill: bool = False,
+    ) -> None:
+        for _ in range(MAX_TRANSIENT_RETRIES):
+            try:
+                await self.client.fail(
+                    task.id, task.attempt, error, reason, oom_kill=oom_kill
+                )
+                return
+            except ArgusError as err:
+                if err.status == 409 or err.permanent:
+                    return

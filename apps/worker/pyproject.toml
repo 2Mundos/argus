@@ -1,0 +1,22 @@
+[project]
+name = "argus-worker"
+version = "0.1.0"
+description = "Argus host-native worker supervisor"
+requires-python = ">=3.12"
+dependencies = [
+    "argus-core",
+    "httpx2>=2.18.0",
+]
+
+[project.scripts]
+argus-worker = "argus_worker.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "argus_worker"
+
+[tool.uv.sources]
+argus-core = { workspace = true }

@@ -56,6 +56,7 @@
     "apps/api/src/": [".json", ".md", ".py", ".sql"],
     "apps/dashboard/": [".html", ".ico", ".js", ".json", ".png", ".ts", ".webmanifest"],
     "apps/dashboard/src/": [".css", ".ts", ".tsx"],
+    "apps/worker/": [".md", ".py", ".toml"],
     "assets/": [".ico", ".png", ".svg", ".webmanifest"],
     "deploy/worker-agent/": [".md", ".sh", "Dockerfile"],
     "deploy/": [

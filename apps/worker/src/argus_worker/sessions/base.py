@@ -1,0 +1,138 @@
+"""The seam between the host supervisor and an engine session.
+
+Phase 3c adds the real adapters (Claude, Codex, ...). The loop only sees this
+protocol: a session turns the claimed task into a stream of `Directive`s, takes
+steers, and swaps accounts in place. `ScriptedSession` is the deterministic fake
+the loop tests drive.
+"""
+
+import inspect
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Literal, Protocol
+
+from argus_core.accounts import AccountLease
+from argus_core.tasks import ClaimedTask, TaskResult
+
+
+@dataclass(frozen=True)
+class Directive:
+    """One thing the session asks the worker to report.
+
+    `attempt` overrides the fenced attempt, for tests that deliver a reply from a
+    stale attempt; the loop sends it as given and relies on the server's fence.
+    """
+
+    kind: Literal["complete", "fail", "block", "ask", "quota"]
+    text: str = ""  # summary, error, question or quota reason
+    result: TaskResult | None = None
+    reason: str | None = None  # fail reason or block reason
+    options: tuple[str, ...] = ()
+    category: Literal["decision", "assistance"] = "decision"
+    resource: str | None = None
+    until: datetime | None = None
+    attempt: int | None = None
+
+
+@dataclass(frozen=True)
+class Wait:
+    """Scripted step: block until `event` is set."""
+
+    event: "EventLike"
+
+
+class EventLike(Protocol):
+    async def wait(self) -> object: ...
+
+
+@dataclass(frozen=True)
+class Call:
+    """Scripted step: run a side effect (sync or async) between directives."""
+
+    fn: Callable[[], object | Awaitable[object]]
+
+
+Step = Directive | Wait | Call | None  # None: the session ends without a directive
+
+
+class Session(Protocol):
+    async def start(self, task: ClaimedTask, env: dict[str, str]) -> None: ...
+
+    async def next_directive(self) -> Directive | None:
+        """The next report, or None when the engine ended without one."""
+        ...
+
+    async def inject(self, message: str) -> None:
+        """Deliver an operator steer or an answer into the running session."""
+        ...
+
+    async def apply_lease(self, lease: AccountLease) -> None:
+        """Switch the running session to another account without restarting it."""
+        ...
+
+    async def flush(self) -> None: ...
+
+    async def stop(self) -> None: ...
+
+
+class SessionFactory(Protocol):
+    runtime_providers: list[str]
+
+    def create(self, task: ClaimedTask) -> Session: ...
+
+
+@dataclass
+class ScriptedSession:
+    """A `Session` that plays a fixed script and records everything it was told."""
+
+    steps: list[Step]
+    started: list[ClaimedTask] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    injected: list[str] = field(default_factory=list)
+    leases: list[AccountLease] = field(default_factory=list)
+    flushed: int = 0
+    stopped: int = 0
+
+    async def start(self, task: ClaimedTask, env: dict[str, str]) -> None:
+        self.started.append(task)
+        self.env = env
+
+    async def next_directive(self) -> Directive | None:
+        while self.steps:
+            step = self.steps.pop(0)
+            if isinstance(step, Wait):
+                await step.event.wait()
+            elif isinstance(step, Call):
+                out = step.fn()
+                if inspect.isawaitable(out):
+                    await out
+            else:
+                return step
+        return None
+
+    async def inject(self, message: str) -> None:
+        self.injected.append(message)
+
+    async def apply_lease(self, lease: AccountLease) -> None:
+        self.leases.append(lease)
+
+    async def flush(self) -> None:
+        self.flushed += 1
+
+    async def stop(self) -> None:
+        self.stopped += 1
+
+
+@dataclass
+class ScriptedFactory:
+    """Hands out one `ScriptedSession` per claimed task, in order."""
+
+    sessions: list[ScriptedSession]
+    runtime_providers: list[str] = field(default_factory=lambda: ["anthropic"])
+    created: int = 0
+
+    def create(self, task: ClaimedTask) -> ScriptedSession:
+        session = self.sessions[self.created]
+        self.created += 1
+        return session

@@ -1123,6 +1123,17 @@ worker launch is not available in this build". Every NanoClaw-only branch
 disk-guard pause, retention, termination preserve) keeps its meaning for
 `nanoclaw` and takes no action for `worker` until the launcher exists.
 
+*Native worker (Phase 3b).* `apps/worker/` implements this lifecycle from the host
+side, over the REST API unchanged: register with a bootstrap token, heartbeat with
+`AgentRuntime` (`worker_version`, `node_id`, `features`), claim one task at a time,
+and report `complete`, `fail`, `block` and `ask` fenced by the claim's attempt. An
+answer of `stale_attempt`, `not_assignee` or `not_claimed` ends the attempt without
+another report; `409 already_paused` on a repeated ask keeps it, with the lease
+renewed by heartbeat, until the resume steer arrives. SIGTERM stops the container,
+flushes the session and calls `leave` last, so no heartbeat follows it; SIGUSR1
+drains. A restart removes containers still labelled for the instance. Engine
+sessions arrive in 3c.
+
 ## 3.9 Account pool and fallback
 
 *Built for NanoClaw* (`integrations/nanoclaw/argus-accounts.ts`): the channel

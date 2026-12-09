@@ -1,0 +1,462 @@
+"""Typed client for the existing Argus worker REST API (no server change).
+
+Every method is one call the NanoClaw channel makes (`integrations/nanoclaw/argus.ts`,
+`argus-accounts.ts`); the wire models come from `argus_core`. A 4xx/5xx answer is an
+`ArgusError` carrying the domain `code`, so the loop can tell a lost claim from a
+transient failure.
+"""
+
+from datetime import datetime
+from typing import Any, Literal
+
+import httpx2 as httpx
+from argus_core.accounts import AccountLease, ExhaustedReport, FallbackResult
+from argus_core.agents import AgentRuntime, AgentState
+from argus_core.execution_chains import ExecutionReport, ExecutionReportResult
+from argus_core.tasks import ClaimedTask, TaskResult
+from pydantic import BaseModel
+
+# 409 codes meaning the claim is no longer ours: released, superseded or reassigned.
+Role = Literal["engine", "executor"]
+
+CLAIM_LOST = frozenset({"stale_attempt", "not_assignee", "not_claimed"})
+
+
+class ArgusError(Exception):
+    def __init__(
+        self, status: int, code: str, message: str, details: list[str] | None = None
+    ) -> None:
+        super().__init__(f"{status} {code}: {message}")
+        self.status = status
+        self.code = code
+        self.message = message
+        self.details = details or []
+
+    @property
+    def claim_lost(self) -> bool:
+        return self.status == 409 and self.code in CLAIM_LOST
+
+    @property
+    def permanent(self) -> bool:
+        """A rejection retrying cannot fix: 4xx other than auth, timeout, conflict,
+        early and rate-limit answers."""
+        return 400 <= self.status < 500 and self.status not in (401, 408, 409, 425, 429)
+
+
+def describe_error(
+    data: object, status_text: str, raw: str = ""
+) -> tuple[str, str, list[str]]:
+    """The server's real error whatever its shape: `{detail:{code,message}}` (domain),
+    `{detail:[{loc,msg}]}` (request validation), `{detail:"text"}` or no JSON at all."""
+    detail = data.get("detail") if isinstance(data, dict) else None
+    if isinstance(detail, list):
+        parts = []
+        for item in detail:
+            loc = item.get("loc") if isinstance(item, dict) else None
+            msg = item.get("msg") if isinstance(item, dict) else str(item)
+            prefix = ".".join(str(x) for x in loc[1:]) + ": " if loc else ""
+            parts.append(f"{prefix}{msg}")
+        return "validation_failed", "; ".join(parts) or status_text, []
+    if isinstance(detail, dict):
+        raw_details = detail.get("details")
+        details = (
+            [d[:300] for d in raw_details if isinstance(d, str)][:20]
+            if isinstance(raw_details, list)
+            else []
+        )
+        code = detail.get("code")
+        message = detail.get("message")
+        return (
+            code if isinstance(code, str) else "error",
+            message if isinstance(message, str) else str(detail)[:300],
+            details,
+        )
+    if isinstance(detail, str):
+        return "error", detail, []
+    return "error", raw.strip()[:200] or status_text, []
+
+
+class Registration(BaseModel):
+    agent: dict[str, Any]
+    token: str
+    heartbeat_interval_s: int
+
+
+class LeaseRef(BaseModel):
+    task_id: str
+    attempt: int
+    activity_at: datetime | None = None
+
+
+class Steer(BaseModel):
+    id: str
+    task_id: str
+    attempt: int
+    message: str
+    actor: str = ""
+    created_at: datetime | None = None
+
+
+class Renewed(BaseModel):
+    task_id: str
+    attempt: int
+    lease_expires_at: datetime
+
+
+class Rejected(BaseModel):
+    task_id: str
+    attempt: int
+    code: str
+    message: str = ""
+
+
+class HeartbeatResult(BaseModel):
+    state: AgentState
+    renewed: list[Renewed] = []
+    rejected: list[Rejected] = []
+    heartbeat_interval_s: int
+    steers: list[Steer] = []
+
+
+class AskResult(BaseModel):
+    """POST /tasks/{id}/ask: the decision, plus whether the claim stayed held."""
+
+    id: str | None = None
+    paused: bool = False
+    pause_reason: str | None = None
+
+
+class NativeSession(BaseModel):
+    session_id: str
+    engine: str
+
+
+class ArgusClient:
+    def __init__(
+        self,
+        url: str,
+        token: str | None = None,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        timeout_s: float = 60.0,
+    ) -> None:
+        self.token = token
+        self._http = httpx.AsyncClient(
+            base_url=url.rstrip("/") + "/api", transport=transport, timeout=timeout_s
+        )
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    async def _call(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | BaseModel | None = None,
+        *,
+        params: dict[str, Any] | None = None,
+        content: bytes | None = None,
+        content_type: str | None = None,
+    ) -> Any:
+        headers: dict[str, str] = {}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if content_type:
+            headers["Content-Type"] = content_type
+        payload = (
+            body.model_dump(mode="json", exclude_none=True)
+            if isinstance(body, BaseModel)
+            else body
+        )
+        res = await self._http.request(
+            method,
+            path,
+            json=payload if content is None else None,
+            content=content,
+            params=params,
+            headers=headers,
+        )
+        data: Any = None
+        if res.content:
+            try:
+                data = res.json()
+            except ValueError:
+                data = None  # a proxy's HTML error page: handled by the status below
+        if res.status_code >= 400:
+            code, message, details = describe_error(
+                data, res.reason_phrase, res.text if data is None else ""
+            )
+            raise ArgusError(res.status_code, code, message, details)
+        return data
+
+    # -- identity ------------------------------------------------------------------
+
+    async def register(
+        self, bootstrap_token: str, name: str, capabilities: list[str]
+    ) -> Registration:
+        data = await self._call(
+            "POST",
+            "/agents/register",
+            {
+                "bootstrap_token": bootstrap_token,
+                "name": name,
+                "capabilities": capabilities,
+            },
+        )
+        registration = Registration.model_validate(data)
+        self.token = registration.token
+        return registration
+
+    async def heartbeat(
+        self,
+        leases: list[LeaseRef],
+        runtime: AgentRuntime,
+        steer_acks: list[str],
+    ) -> HeartbeatResult:
+        data = await self._call(
+            "POST",
+            "/agents/me/heartbeat",
+            {
+                "leases": [
+                    x.model_dump(mode="json", exclude_none=True) for x in leases
+                ],
+                "runtime": runtime.model_dump(mode="json", exclude_none=True),
+                "steer_acks": steer_acks,
+            },
+        )
+        return HeartbeatResult.model_validate(data)
+
+    async def leave(self) -> None:
+        await self._call("POST", "/agents/me/leave")
+
+    # -- claim and reports ---------------------------------------------------------
+
+    async def claim(
+        self, capabilities: list[str], runtime_providers: list[str], wait_s: float
+    ) -> ClaimedTask | None:
+        data = await self._call(
+            "POST",
+            "/tasks/claim",
+            {
+                "capabilities": capabilities,
+                "runtime_providers": runtime_providers,
+                "wait_s": wait_s,
+            },
+        )
+        return ClaimedTask.model_validate(data) if data else None
+
+    async def complete(
+        self,
+        task_id: str,
+        attempt: int,
+        result: TaskResult,
+        native_session: NativeSession | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "attempt": attempt,
+            "result": result.model_dump(mode="json", exclude_none=True),
+        }
+        if native_session:
+            body["native_session"] = native_session.model_dump()
+        return await self._call("POST", f"/tasks/{task_id}/complete", body)
+
+    async def fail(
+        self,
+        task_id: str,
+        attempt: int,
+        error: str,
+        reason: str = "worker_fail",
+        *,
+        details: list[str] | None = None,
+        native_session: NativeSession | None = None,
+        oom_kill: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "attempt": attempt,
+            "error": error[:2000],
+            "reason": reason,
+        }
+        if details:
+            body["details"] = details
+        if native_session:
+            body["native_session"] = native_session.model_dump()
+        if oom_kill:
+            body["oom_kill"] = True
+        return await self._call("POST", f"/tasks/{task_id}/fail", body)
+
+    async def block(
+        self,
+        task_id: str,
+        attempt: int,
+        reason: str,
+        error: str | None = None,
+        *,
+        workspace_refused: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"attempt": attempt, "reason": reason}
+        if error:
+            body["error"] = error[:1500]
+        if workspace_refused:
+            body["workspace_refused"] = True
+        return await self._call("POST", f"/tasks/{task_id}/block", body)
+
+    async def ask(
+        self,
+        task_id: str,
+        attempt: int,
+        question: str,
+        *,
+        options: list[str] | None = None,
+        category: Literal["decision", "assistance"] = "decision",
+        resource: str | None = None,
+    ) -> AskResult:
+        body: dict[str, Any] = {
+            "attempt": attempt,
+            "question": question,
+            "category": category,
+        }
+        if options:
+            body["options"] = options
+        if resource:
+            body["resource"] = resource
+        return AskResult.model_validate(
+            await self._call("POST", f"/tasks/{task_id}/ask", body)
+        )
+
+    async def report_execution(
+        self, task_id: str, report: ExecutionReport
+    ) -> ExecutionReportResult:
+        data = await self._call(
+            "POST", f"/tasks/{task_id}/execution", report.model_dump(mode="json")
+        )
+        return ExecutionReportResult.model_validate(data or {})
+
+    async def progress(
+        self,
+        task_id: str,
+        attempt: int,
+        message: str,
+        *,
+        percent: int | None = None,
+        kind: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        """A progress note, or a milestone when `kind` and `data` are given."""
+        body: dict[str, Any] = {"attempt": attempt, "message": message}
+        if percent is not None:
+            body["percent"] = percent
+        if kind:
+            body["kind"] = kind
+            body["data"] = data or {}
+        await self._call("POST", f"/tasks/{task_id}/progress", body)
+
+    async def log(
+        self, task_id: str, attempt: int, source: str, lines: list[str]
+    ) -> None:
+        await self._call(
+            "POST",
+            f"/tasks/{task_id}/log",
+            {"attempt": attempt, "source": source, "lines": lines},
+        )
+
+    async def put_changes(self, task_id: str, body: dict[str, Any]) -> None:
+        await self._call("PUT", f"/tasks/{task_id}/changes", body)
+
+    async def command_blocked(self, task_id: str, body: dict[str, Any]) -> None:
+        await self._call("POST", f"/tasks/{task_id}/command-blocked", body)
+
+    async def attach(
+        self,
+        task_id: str,
+        attempt: int,
+        name: str,
+        data: bytes,
+        media_type: str,
+        role: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"attempt": attempt, "name": name}
+        if role:
+            params["role"] = role
+        return await self._call(
+            "POST",
+            f"/tasks/{task_id}/artifacts",
+            params=params,
+            content=data,
+            content_type=media_type,
+        )
+
+    # -- account leases ------------------------------------------------------------
+
+    async def lease(
+        self,
+        runtime_providers: list[str],
+        *,
+        task_id: str,
+        attempt: int,
+        role: Role = "engine",
+        reuse_held: bool = False,
+    ) -> AccountLease:
+        """Always the credential-proxy delivery: the lease carries an opaque token
+        and base URLs, never the credential. `409 credential_proxy_disabled` means
+        the API has no proxy listener."""
+        data = await self._call(
+            "POST",
+            "/accounts/lease",
+            {
+                "runtime_providers": runtime_providers,
+                "role": role,
+                "reuse_held": reuse_held,
+                "task_id": task_id,
+                "attempt": attempt,
+                "credential_delivery": "proxy",
+            },
+        )
+        return AccountLease.model_validate(data)
+
+    async def release(self, role: Role | None = None) -> None:
+        await self._call(
+            "POST", "/accounts/release", params={"role": role} if role else None
+        )
+
+    async def awaiting_quota(
+        self, capabilities: list[str], runtime_providers: list[str]
+    ) -> dict[str, Any]:
+        return await self._call(
+            "POST",
+            "/accounts/awaiting-quota",
+            {"capabilities": capabilities, "runtime_providers": runtime_providers},
+        )
+
+    async def exhausted(
+        self, account_id: str, report: ExhaustedReport
+    ) -> FallbackResult:
+        data = await self._call(
+            "POST",
+            f"/accounts/{account_id}/exhausted",
+            report.model_dump(mode="json", exclude_none=True),
+        )
+        return FallbackResult.model_validate(data)
+
+    async def auth_rejected(self, account_id: str, body: dict[str, Any]) -> None:
+        await self._call("POST", f"/accounts/{account_id}/auth-rejected", body)
+
+    async def usage(self, account_id: str, body: dict[str, Any]) -> None:
+        await self._call("POST", f"/accounts/{account_id}/usage", body)
+
+    async def provisional_usage(self, account_id: str, body: dict[str, Any]) -> None:
+        await self._call("POST", f"/accounts/{account_id}/usage/provisional", body)
+
+
+__all__ = [
+    "CLAIM_LOST",
+    "ArgusClient",
+    "ArgusError",
+    "AskResult",
+    "HeartbeatResult",
+    "LeaseRef",
+    "NativeSession",
+    "Registration",
+    "Role",
+    "Steer",
+    "describe_error",
+]

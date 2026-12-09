@@ -1,0 +1,262 @@
+"""Shared fakes for the worker tests: an in-memory Argus API, a stub Docker CLI."""
+
+import asyncio
+import json
+from collections.abc import Callable
+from typing import Any
+
+import httpx2 as httpx
+from argus_worker.api_client import ArgusClient
+from argus_worker.config import WorkerSettings
+from argus_worker.loop import Worker
+from argus_worker.runner import ContainerRunner
+from argus_worker.sessions.base import ScriptedFactory, ScriptedSession
+
+AGENT_TOKEN = "agent-secret-token"
+BOOTSTRAP = "bootstrap-secret-token"
+PROXY_TOKEN = "pt-engine"
+
+
+def task_json(task_id: str = "t1", attempt: int = 1, **over: Any) -> dict[str, Any]:
+    now = "2026-12-09T10:00:00Z"
+    base: dict[str, Any] = {
+        "id": task_id,
+        "parent_id": None,
+        "kind": "code",
+        "title": "Do it",
+        "spec": "spec",
+        "acceptance": [],
+        "input": {},
+        "required_capabilities": [],
+        "priority": 0,
+        "state": "claimed",
+        "requires_approval": False,
+        "review": "none",
+        "prompt_trust": "orchestrator",
+        "assignee_agent_id": "agent-1",
+        "lease_expires_at": None,
+        "lease_ttl_s": 300,
+        "timeout_s": None,
+        "timeout_at": None,
+        "attempt": attempt,
+        "failures": 0,
+        "max_attempts": 3,
+        "result": None,
+        "error": None,
+        "block_reason": None,
+        "progress_message": None,
+        "progress_percent": None,
+        "progress_at": None,
+        "depends_on": [],
+        "project": "demo",
+        "knowledge": [],
+        "created_by": "admin",
+        "created_at": now,
+        "updated_at": now,
+        "archived_at": None,
+        "version": "v1",
+    }
+    return base | over
+
+
+def lease_json(role: str = "engine", account: str | None = None) -> dict[str, Any]:
+    return {
+        "lease_id": f"lease-{role}",
+        "account_id": account or f"acct-{role}",
+        "name": "main",
+        "provider": "anthropic",
+        "kind": "api_key",
+        "role": role,
+        "credential": {},
+        "proxy": {"token": f"pt-{role}", "base_url": "http://proxy.test/anthropic"},
+    }
+
+
+def err(
+    status: int, code: str, message: str = "nope", details: list[str] | None = None
+) -> httpx.Response:
+    detail: dict[str, Any] = {"code": code, "message": message}
+    if details:
+        detail["details"] = details
+    return httpx.Response(status, json={"detail": detail})
+
+
+Reply = httpx.Response | dict[str, Any] | Callable[[dict[str, Any]], Any]
+
+
+class FakeArgus:
+    """Scripted REST API. `on(key, *replies)` queues replies for `METHOD /path`; a
+    callable reply is persistent. Every request is recorded in `calls`."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.queue: dict[str, list[Reply]] = {}
+        self.on_idle: Callable[[], None] | None = None
+        self.hooks: dict[str, Callable[[], None]] = {}
+
+    def on(self, key: str, *replies: Reply) -> None:
+        self.queue.setdefault(key, []).extend(replies)
+
+    def seen(self) -> list[str]:
+        return [k for k, _ in self.calls]
+
+    def bodies(self, key: str) -> list[dict[str, Any]]:
+        return [b for k, b in self.calls if k == key]
+
+    def transport(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self._handle)
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        key = f"{request.method} {request.url.path.removeprefix('/api')}"
+        if key.startswith(("POST /tasks/t", "PUT /tasks/t")):
+            parts = key.split("/")
+            key = f"{parts[0]}/tasks/{{id}}/{parts[-1]}"
+        body = json.loads(request.content) if request.content else {}
+        self.calls.append((key, body))
+        reply = self._next(key, body)
+        hook = self.hooks.get(key)
+        if hook:
+            hook()
+        if isinstance(reply, httpx.Response):
+            return reply
+        return httpx.Response(200, json=reply)
+
+    def _next(self, key: str, body: dict[str, Any]) -> Reply:
+        queue = self.queue.get(key, [])
+        if queue:
+            head = queue[0]
+            if callable(head):
+                return head(body)
+            return queue.pop(0)
+        return self._default(key, body)
+
+    def _default(self, key: str, body: dict[str, Any]) -> Reply:
+        match key:
+            case "POST /agents/register":
+                return httpx.Response(
+                    201,
+                    json={
+                        "agent": {"id": "agent-1"},
+                        "token": AGENT_TOKEN,
+                        "heartbeat_interval_s": 30,
+                    },
+                )
+            case "POST /agents/me/heartbeat":
+                return {
+                    "state": "active",
+                    "renewed": [],
+                    "rejected": [],
+                    "heartbeat_interval_s": 30,
+                    "steers": [],
+                }
+            case "POST /tasks/claim":
+                if self.on_idle:
+                    self.on_idle()
+                return httpx.Response(204)
+            case "POST /accounts/lease":
+                return lease_json(body["role"])
+            case "POST /tasks/{id}/ask":
+                return {"id": "d1", "paused": True, "pause_reason": "ask"}
+            case _ if key.endswith("/exhausted"):
+                return {"paused": True, "pause_reason": "quota"}
+            case "POST /accounts/release" | "POST /agents/me/leave":
+                return httpx.Response(204)
+        return {}
+
+
+def steer_once(task_id: str, attempt: int, message: str) -> Callable[[dict], dict]:
+    """A heartbeat reply that delivers one steer to the first beat holding the lease."""
+    sent = False
+
+    def reply(body: dict[str, Any]) -> dict[str, Any]:
+        nonlocal sent
+        out: dict[str, Any] = {
+            "state": "active",
+            "renewed": [],
+            "rejected": [],
+            "heartbeat_interval_s": 30,
+            "steers": [],
+        }
+        held = [x for x in body.get("leases", []) if x["task_id"] == task_id]
+        if held and not sent:
+            sent = True
+            out["steers"] = [
+                {"id": "s1", "task_id": task_id, "attempt": attempt, "message": message}
+            ]
+        return out
+
+    return reply
+
+
+class StubDocker:
+    """Records every `docker` call. `wait` blocks until the container is killed
+    (SIGTERM only when `honors_sigterm`), or returns an exit code set in `exits`."""
+
+    def __init__(self, *, honors_sigterm: bool = True) -> None:
+        self.calls: list[tuple[str, ...]] = []
+        self.honors_sigterm = honors_sigterm
+        self.exits: dict[str, tuple[int, bool]] = {}
+        self.orphans: list[str] = []
+        self._released: dict[str, asyncio.Event] = {}
+
+    def _event(self, name: str) -> asyncio.Event:
+        return self._released.setdefault(name, asyncio.Event())
+
+    def verbs(self) -> list[str]:
+        return [c[0] for c in self.calls]
+
+    def run_args(self) -> list[str]:
+        return list(next(c for c in self.calls if c[0] == "run"))
+
+    async def run(self, *args: str) -> tuple[int, str, str]:
+        self.calls.append(args)
+        verb = args[0]
+        if verb == "run":
+            return 0, "cid123\n", ""
+        if verb == "wait":
+            name = args[1]
+            if name in self.exits:
+                return 0, str(self.exits[name][0]), ""
+            await self._event(name).wait()
+            return 0, "137", ""
+        if verb == "kill":
+            if args[2] == "SIGKILL" or self.honors_sigterm:
+                self._event(args[3]).set()
+            return 0, "", ""
+        if verb == "inspect":
+            oom = self.exits.get(args[-1], (0, False))[1]
+            return 0, "true" if oom else "false", ""
+        if verb == "ps":
+            return 0, "\n".join(self.orphans) + "\n", ""
+        return 0, "", ""
+
+
+def make_settings(**env: str) -> WorkerSettings:
+    base = {
+        "ARGUS_URL": "http://argus.test",
+        "ARGUS_BOOTSTRAP_TOKEN": BOOTSTRAP,
+        "ARGUS_WORKSPACES_ROOT": "/srv/argus/workspaces",
+        "ARGUS_AGENT_IMAGE": "argus-agent:test",
+        "ARGUS_WORKER_NAME": "w1",
+        "ARGUS_NODE_ID": "node-1",
+        "ARGUS_WORKER_INSTANCE": "inst-1",
+    }
+    return WorkerSettings.from_env(base | env)
+
+
+def make_worker(
+    fake: FakeArgus,
+    sessions: list[ScriptedSession],
+    docker: StubDocker | None = None,
+    **env: str,
+) -> tuple[Worker, StubDocker, ScriptedFactory]:
+    docker = docker or StubDocker()
+    settings = make_settings(**env)
+    client = ArgusClient(settings.api_url, transport=fake.transport())
+    runner = ContainerRunner(
+        docker, settings.instance_id, forbidden_values=[BOOTSTRAP, AGENT_TOKEN]
+    )
+    factory = ScriptedFactory(sessions)
+    worker = Worker(settings, client, factory, runner)
+    fake.on_idle = worker.request_stop
+    return worker, docker, factory
