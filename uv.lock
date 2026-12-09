@@ -11,6 +11,7 @@ members = [
     "argus",
     "argus-api",
     "argus-core",
+    "argus-worker",
 ]
 
 [[package]]
@@ -238,6 +239,7 @@ source = { virtual = "." }
 dev = [
     { name = "argus-api" },
     { name = "argus-core" },
+    { name = "argus-worker" },
     { name = "httpx2" },
     { name = "pip-audit" },
     { name = "pytest" },
@@ -253,6 +255,7 @@ dev = [
 dev = [
     { name = "argus-api", editable = "apps/api" },
     { name = "argus-core", editable = "packages/core" },
+    { name = "argus-worker", editable = "apps/worker" },
     { name = "httpx2", specifier = ">=2.18.0" },
     { name = "pip-audit", specifier = ">=2.7" },
     { name = "pytest", specifier = ">=9.2.0" },
@@ -309,6 +312,21 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "pydantic", specifier = ">=2.14.4" }]
+
+[[package]]
+name = "argus-worker"
+version = "0.1.0"
+source = { editable = "apps/worker" }
+dependencies = [
+    { name = "argus-core" },
+    { name = "httpx2" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "argus-core", editable = "packages/core" },
+    { name = "httpx2", specifier = ">=2.18.0" },
+]
 
 [[package]]
 name = "attrs"

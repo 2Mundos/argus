@@ -18,6 +18,8 @@ ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 COPY pyproject.toml uv.lock ./
 COPY apps/api apps/api
 COPY packages/core packages/core
+# A workspace member the API does not install: uv still reads its pyproject.
+COPY apps/worker/pyproject.toml apps/worker/
 RUN uv sync --frozen --no-dev --package argus-api
 
 # One stage per architecture so each download keeps its own pinned checksum;

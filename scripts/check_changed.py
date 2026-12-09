@@ -20,13 +20,19 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
-PY_SRC_ROOTS = ("apps/api/src/", "packages/core/src/")
+PY_SRC_ROOTS = ("apps/api/src/", "apps/worker/src/", "packages/core/src/")
 PY_TEST_ROOTS = (
     "apps/api/tests/",
+    "apps/worker/tests/",
     "scripts/",
 )  # on pytest's pythonpath: imported by stem
-PY_AREAS = ("apps/api/", "packages/core/")
-TEST_DIRS = ("apps/api/tests", "packages/core/tests", "scripts")
+PY_AREAS = ("apps/api/", "apps/worker/", "packages/core/")
+TEST_DIRS = (
+    "apps/api/tests",
+    "apps/worker/tests",
+    "packages/core/tests",
+    "scripts",
+)
 # Non-Python files whose behaviour a Python test covers.
 SHELL_TESTS = {
     "deploy/argus": "scripts/test_launcher.py",
@@ -294,7 +300,7 @@ def plan(
                 120,
             )
         )
-    # ty is configured for apps/api/src and packages/core/src and runs whole-project:
+    # ty is configured for apps/api/src, apps/worker/src and packages/core/src and runs whole-project:
     # it needs cross-package types, so per-package scoping is not worth the risk.
     if any(c.endswith(".py") and c.startswith(PY_SRC_ROOTS) for c in changed):
         steps.append(Step("ty", (*uv, "ty", "check"), 600))

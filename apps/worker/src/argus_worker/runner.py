@@ -1,0 +1,195 @@
+"""Async Docker lifecycle for the task container.
+
+The supervisor starts the agent container itself, with a hardened profile and a
+label that lets a restarted worker find and remove what a crash left behind. The
+Docker CLI sits behind `DockerCli` so tests assert the exact arguments against a
+stub. The container never gets the Docker socket and never gets a host-held secret.
+"""
+
+import asyncio
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Protocol
+
+INSTANCE_LABEL = "argus.worker.instance"
+TASK_LABEL = "argus.worker.task"
+
+# Env names that never belong in the container. The opaque proxy lease token is the
+# one credential-shaped name that does.
+_SECRET_NAME = re.compile(
+    r"(KEY|SECRET|PASSWORD|OAUTH|CREDENTIAL|TOKEN)", re.IGNORECASE
+)
+_ALLOWED_TOKEN_PREFIX = "ARGUS_PROXY_TOKEN"  # noqa: S105 - an env name, not a secret
+_FORBIDDEN_NAMES = frozenset({"ARGUS_AGENT_TOKEN", "ARGUS_BOOTSTRAP_TOKEN"})
+
+
+class SpecError(ValueError):
+    """The container spec would hand the task something it must never hold."""
+
+
+@dataclass(frozen=True)
+class Mount:
+    source: str
+    target: str
+    read_only: bool = False
+
+
+@dataclass(frozen=True)
+class ContainerSpec:
+    name: str
+    image: str
+    instance_id: str
+    task_id: str
+    env: dict[str, str] = field(default_factory=dict)
+    mounts: tuple[Mount, ...] = ()
+    command: tuple[str, ...] = ()
+    cpus: str = "2"
+    memory: str = "4g"
+    pids_limit: int = 512
+    tmpfs: tuple[str, ...] = (
+        "/tmp:rw,nosuid,size=512m",  # noqa: S108 - a container path
+        "/run:rw,nosuid,size=16m",
+    )
+    seccomp_profile: Path | None = None
+    apparmor_profile: str | None = None
+    codex_bwrap: bool = False
+
+
+class DockerCli(Protocol):
+    async def run(self, *args: str) -> tuple[int, str, str]:
+        """Run `docker <args>`: (exit code, stdout, stderr)."""
+        ...
+
+
+class SubprocessDocker:
+    async def run(self, *args: str) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            "docker",
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await proc.communicate()
+        return proc.returncode or 0, out.decode(), err.decode()
+
+
+class DockerError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class ExitInfo:
+    code: int
+    oom_killed: bool = False
+
+
+def validate_spec(spec: ContainerSpec, forbidden_values: Sequence[str] = ()) -> None:
+    for mount in spec.mounts:
+        if "docker.sock" in mount.source or "docker.sock" in mount.target:
+            raise SpecError("the Docker socket is never mounted into the container")
+    for name, value in spec.env.items():
+        if name in _FORBIDDEN_NAMES:
+            raise SpecError(f"{name} never enters the container")
+        if _SECRET_NAME.search(name) and not name.startswith(_ALLOWED_TOKEN_PREFIX):
+            raise SpecError(f"{name} looks like a credential; use a proxy lease")
+        if value and value in forbidden_values:
+            raise SpecError(f"{name} carries a secret the host holds")
+    if spec.codex_bwrap and (spec.seccomp_profile is None or not spec.apparmor_profile):
+        raise SpecError("the Codex bwrap hook needs the seccomp and AppArmor profiles")
+
+
+def build_run_args(spec: ContainerSpec) -> list[str]:
+    args = [
+        "run",
+        "-d",
+        "--name",
+        spec.name,
+        "--label",
+        f"{INSTANCE_LABEL}={spec.instance_id}",
+        "--label",
+        f"{TASK_LABEL}={spec.task_id}",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--cpus",
+        spec.cpus,
+        "--memory",
+        spec.memory,
+        "--pids-limit",
+        str(spec.pids_limit),
+    ]
+    for tmpfs in spec.tmpfs:
+        args += ["--tmpfs", tmpfs]
+    if spec.seccomp_profile is not None:
+        args += ["--security-opt", f"seccomp={spec.seccomp_profile}"]
+    if spec.apparmor_profile:
+        args += ["--security-opt", f"apparmor={spec.apparmor_profile}"]
+    env = dict(spec.env)
+    if spec.codex_bwrap:
+        env["ARGUS_CODEX_SANDBOX"] = "bwrap"
+    for mount in spec.mounts:
+        suffix = ":ro" if mount.read_only else ""
+        args += ["-v", f"{mount.source}:{mount.target}{suffix}"]
+    for name, value in sorted(env.items()):
+        args += ["-e", f"{name}={value}"]
+    return [*args, spec.image, *spec.command]
+
+
+class ContainerRunner:
+    def __init__(
+        self,
+        docker: DockerCli,
+        instance_id: str,
+        *,
+        forbidden_values: Sequence[str] = (),
+    ) -> None:
+        self.docker = docker
+        self.instance_id = instance_id
+        self.forbidden_values = tuple(forbidden_values)
+
+    async def _ok(self, *args: str) -> str:
+        code, out, err = await self.docker.run(*args)
+        if code != 0:
+            raise DockerError(f"docker {args[0]} failed: {err.strip()[:300]}")
+        return out
+
+    async def start(self, spec: ContainerSpec) -> str:
+        if spec.instance_id != self.instance_id:
+            raise SpecError("the container must carry this worker's instance label")
+        validate_spec(spec, self.forbidden_values)
+        return (await self._ok(*build_run_args(spec))).strip()
+
+    async def wait(self, name: str) -> ExitInfo:
+        out = await self._ok("wait", name)
+        code = int(out.strip() or "0")
+        oom = False
+        rc, state, _ = await self.docker.run(
+            "inspect", "-f", "{{.State.OOMKilled}}", name
+        )
+        if rc == 0:
+            oom = state.strip() == "true"
+        return ExitInfo(code, oom)
+
+    async def stop(self, name: str, grace_s: float) -> None:
+        """SIGTERM, wait up to `grace_s`, then SIGKILL, then remove."""
+        await self.docker.run("kill", "--signal", "SIGTERM", name)
+        try:
+            await asyncio.wait_for(self.docker.run("wait", name), grace_s)
+        except TimeoutError:
+            await self.docker.run("kill", "--signal", "SIGKILL", name)
+        await self.docker.run("rm", "-f", name)
+
+    async def reap_orphans(self) -> list[str]:
+        """Remove every container labelled for this instance: what a crashed
+        predecessor left behind. Returns the removed ids."""
+        out = await self._ok(
+            "ps", "-aq", "--filter", f"label={INSTANCE_LABEL}={self.instance_id}"
+        )
+        ids = out.split()
+        if ids:
+            await self._ok("rm", "-f", *ids)
+        return ids

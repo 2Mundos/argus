@@ -235,9 +235,18 @@ functional until Phase 6:
    option. Launching a worker pool is refused ("native worker launch is not
    available in this build") and the reconciler starts nothing for it.
    `review.chains` was removed by migration 0089; the reviewer walks
-   `execution.chains`, so 3.3 needs no second setting. Not done: `apps/worker/`,
-   the launcher, the dashboard source, and the engines catalog (NanoClaw ids
-   only until a worker can run).
+   `execution.chains`, so 3.3 needs no second setting.
+   Step 3b is done in `apps/worker/` (see its README): the host supervisor skeleton
+   with the CLI and settings, a typed API client over the existing REST API, the
+   async Docker runner (read-only root, tmpfs, CPU/memory/PID limits, seccomp and
+   AppArmor profiles, `argus.worker.instance` labels, SIGTERM then SIGKILL
+   teardown, orphan reaping at startup, no Docker socket), the one-task attempt
+   loop (attempt fencing, in-place pause and resume for ask and quota, leave on
+   SIGTERM) and the `Session` protocol with a scripted fake. Leases are always
+   requested with `credential_delivery="proxy"`; the container receives only the
+   opaque proxy token and base URLs. Not done: engine adapters (3c), workspace,
+   checkpoint, relay and delivery code (3d), the launcher, the dashboard source and
+   the engines catalog (3e; NanoClaw ids only until a worker can run).
 5. **Phase 4 (Shadow Dogfooding & Parity Gate):** Run `argus-worker` on preview
    for at least 50 real dogfooding tasks, with at least five on each kept
    engine, alongside NanoClaw. Gate Phase 5 on equal or better first-claim
@@ -276,6 +285,10 @@ functional until Phase 6:
 - Should the worker pool get its own policy settings (`ARGUS_WORKER_*`
   allowlists) before the launcher exists, or is the Credential Proxy readiness
   check enough for 3a? 3a adds none.
+- 3b starts one container per attempt and removes it afterwards, while
+  `keep_alive` here only decides whether the worker claims another task. Should 3d
+  keep the container (and its warm engine session) across tasks, as 3.3 says the
+  instance does, or is a fresh container per attempt the better isolation default?
 - When Phase 6 runs `NNNN_retire_nanoclaw.sql`, should retired `nanoclaw` pool
   rows remain visible read-only in the Pools archive view or be soft-archived
   with a one-click "recreate as native worker" action?
