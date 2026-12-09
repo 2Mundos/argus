@@ -869,7 +869,8 @@ def codex_api_key_config_a(h: Harness, leases, home, env) -> Prepared:
     return Prepared(_codex_args(home), env, PROMPT)
 
 
-def codex_auth_json(access_token: str) -> str:
+def codex_auth_json() -> str:
+    """A ChatGPT-login `auth.json` holding only sentinels."""
     claims = {
         "https://api.openai.com/auth": {
             "chatgpt_account_id": "argus-sentinel-account",
@@ -884,7 +885,7 @@ def codex_auth_json(access_token: str) -> str:
             "OPENAI_API_KEY": None,
             "tokens": {
                 "id_token": unsigned_jwt(claims),
-                "access_token": access_token,
+                "access_token": CODEX_SENTINEL_ACCESS,
                 "refresh_token": "onecli-managed-refresh-not-a-credential",
                 "account_id": "argus-sentinel-account",
             },
@@ -894,14 +895,14 @@ def codex_auth_json(access_token: str) -> str:
 
 
 def codex_chatgpt_b(h: Harness, leases, home, env) -> Prepared:
-    write(home / ".codex" / "auth.json", codex_auth_json(CODEX_SENTINEL_ACCESS))
+    write(home / ".codex" / "auth.json", codex_auth_json())
     return Prepared(_codex_args(home), env, PROMPT)
 
 
 def codex_chatgpt_base_url(h: Harness, leases, home, env) -> Prepared:
     """ChatGPT login with `chatgpt_base_url` on the plain recorder: which calls
     honour it and which still go to chatgpt.com (through the CONNECT proxy)."""
-    write(home / ".codex" / "auth.json", codex_auth_json(CODEX_SENTINEL_ACCESS))
+    write(home / ".codex" / "auth.json", codex_auth_json())
     base = f"http://127.0.0.1:{h.upstream.plain_port}/backend-api/"
     write(home / ".codex" / "config.toml", f'chatgpt_base_url = "{base}"\n')
     return Prepared(_codex_args(home), env, PROMPT)

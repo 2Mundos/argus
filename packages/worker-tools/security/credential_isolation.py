@@ -349,11 +349,10 @@ async def run_checks(image: str | None, broken: str | None, work: Path) -> list[
         home = work / "home"
         home.mkdir()
         write_sentinels(home)
-        if broken == "file":
-            ph.write(
-                home / ".config" / "leak.json", json.dumps({"key": anthropic.secret})
-            )
         trust = h.trust.parent
+        if broken == "file":
+            # The slip this guards against: mounting all of proxy-ca/, key included.
+            shutil.copy(h.work / "proxy-ca" / "ca.key", trust / "ca.key")
 
         if image:
             workload: Any = DockerWorkload(image, {}, home, trust)
@@ -380,9 +379,7 @@ async def run_checks(image: str | None, broken: str | None, work: Path) -> list[
 
 def write_sentinels(home: Path) -> None:
     """The non-secret files a Mode B worker gets (`proxy_harness` sentinels)."""
-    ph.write(
-        home / ".codex" / "auth.json", ph.codex_auth_json(ph.CODEX_SENTINEL_ACCESS)
-    )
+    ph.write(home / ".codex" / "auth.json", ph.codex_auth_json())
     auth = {
         "accessToken": ph.CURSOR_SENTINEL_ACCESS,
         "refreshToken": ph.CURSOR_SENTINEL_REFRESH,
