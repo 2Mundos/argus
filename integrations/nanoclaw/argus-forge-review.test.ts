@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   closingReference,
@@ -86,15 +85,27 @@ describe("forge review policy", () => {
     expect(prBodyRefsOnlyLines({})).toEqual([]);
   });
 
-  it("matches the shared closing-keyword fixture", () => {
-    const cases = JSON.parse(
-      readFileSync(
-        new URL("../../packages/worker-tools/fixtures/pr-body-refs/cases.json", import.meta.url),
-        "utf8",
-      ),
+  it("matches closing keywords like argus-task (shared fixture is tested there)", () => {
+    for (const kw of [
+      "close",
+      "closes",
+      "closed",
+      "fix",
+      "fixes",
+      "fixed",
+      "resolve",
+      "resolves",
+      "resolved",
+    ])
+      expect(closingReference(`${kw.toUpperCase()}: #12`)).toEqual({
+        keyword: kw.toUpperCase(),
+        ref: "#12",
+      });
+    expect(closingReference("- Fixes o/r#5")?.ref).toBe("o/r#5");
+    expect(closingReference("> closes https://github.com/o/r/pull/9")?.ref).toBe(
+      "https://github.com/o/r/pull/9",
     );
-    for (const c of cases.positive)
-      expect(closingReference(c.body)).toEqual({ keyword: c.keyword, ref: c.ref });
-    for (const body of cases.negative) expect(closingReference(body)).toBeNull();
+    for (const body of ["Refs #12", "prefix #3", "bare #12", "close the loop", ""])
+      expect(closingReference(body)).toBeNull();
   });
 });
