@@ -1,7 +1,7 @@
 ---
 status: draft
 created: 2026-12-08
-updated: 2026-12-08
+updated: 2026-12-09
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -199,7 +199,12 @@ functional until Phase 6:
 3. **Phase 2 (Argus Credential Proxy):** Implement
    [credential-proxy.spec.md](credential-proxy.spec.md) in `apps/api/src/argus_api/proxy/`
    and verify all eight kept engines plus GitHub/Gitea HTTPS without OneCLI or
-   PostgreSQL.
+   PostgreSQL. The proxy runs in the API and serves same-host workers only:
+   remote Docker hosts cannot reach it, so remote native workers are
+   unsupported for now and NanoClaw keeps serving them
+   ([credential proxy](credential-proxy.spec.md) §3.6). Progress: 2a (tokens,
+   scopes, config, lease resolver, listener skeleton) is built; token minting,
+   the reverse and CONNECT handlers and the launcher change are not.
 4. **Phase 3 (Native Python Worker):** Build `apps/worker/`, wire
    `RuntimeKind.WORKER` into core/API/dashboard/launcher (`argus worker setup
    --native`), and ship passing unit/integration/security tests.
@@ -238,12 +243,6 @@ functional until Phase 6:
   virtualenv on the host, or ship a lightweight single-file/pex/PyInstaller
   binary per release architecture so hosts without Python 3.12 can still run
   `argus worker setup` with zero host toolchain setup?
-- Remote Docker hosts (non-local `docker.host`): running `argus-worker` on the
-  remote host against `ARGUS_URL` is the natural shape, but its task containers
-  cannot reach a Credential Proxy bound to the API host's bridge. Remote native
-  workers are unsupported until the proxy placement question in
-  [credential proxy](credential-proxy.spec.md) §4 is decided; NanoClaw keeps
-  serving remote hosts until then.
 - When Phase 6 runs `NNNN_retire_nanoclaw.sql`, should retired `nanoclaw` pool
   rows remain visible read-only in the Pools archive view or be soft-archived
   with a one-click "recreate as native worker" action?

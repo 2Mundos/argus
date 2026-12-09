@@ -1,7 +1,7 @@
 ---
 status: draft
 created: 2026-12-08
-updated: 2026-12-08
+updated: 2026-12-09
 ---
 
 # Credential proxy (replacing OneCLI)
@@ -153,12 +153,18 @@ Used for CLIs and Git operations that pin upstream HTTPS origins:
 Forge requests are matched after normalization, never on the raw path:
 
 - Percent-decode once, then reject any path that still contains `%`, `..`,
-  `//`, or a backslash (`400 path_rejected`, no credential injected).
+  `//`, a backslash, a `?` or `#` (only a decoded `%3F` or `%23` can bring one
+  into a path), a control character or a non-ASCII character
+  (`400 path_rejected`, no credential injected). The proxy forwards the
+  normalized path, never the raw one. The same normalization applies to every
+  credential host in the table, not only forges.
 - Strip one trailing `.git` from the repository segment; GitHub serves smart
   HTTP with or without it (`/<owner>/<repo>.git/info/refs` and
   `/<owner>/<repo>/info/refs`).
-- Compare `owner/repo` case-insensitively for GitHub; Gitea uses its own
-  configured rule.
+- Compare `owner/repo` case-insensitively. Argus lowercases forge identities
+  for GitHub and Gitea alike everywhere else (`tasks.delivery.parse_repository`,
+  the forge check), so there is no separate Gitea rule today; the scope carries
+  a `fold_case` switch that a case-sensitive Gitea would turn off.
 - Allow only the smart-HTTP endpoints (`info/refs`, `git-upload-pack`,
   `git-receive-pack`) plus the exact repository API prefix
   (`/repos/<owner>/<repo>/`).
@@ -177,7 +183,7 @@ Forge requests are matched after normalization, never on the raw path:
   native workers never open it. Never `0.0.0.0`.
 - **Co-located workers only:** Because the bind address is a local bridge,
   task containers on a remote Docker host cannot reach the proxy. Remote
-  native workers wait on the placement question in §4.
+  native workers are unsupported for now (§3.6).
 - **Zero secret leakage in logs/metrics:** Structured logs and Prometheus
   metrics record `(lease_id, provider, mode, upstream_host, status_code,
   latency_ms)` only. Request/response headers, query strings, and bodies are
@@ -199,16 +205,26 @@ Forge requests are matched after normalization, never on the raw path:
 - In Phase 6, `fleet/onecli_cleanup.py` is deleted and
   [OneCLI cleanup](onecli-cleanup.spec.md) is marked `superseded` by this spec.
 
+## 3.6 Where the Proxy Runs
+
+The proxy runs inside `apps/api` and serves workers on the API host only.
+
+- Every worker's model streams, git packs and, in Mode B, its other egress
+  pass through the API event loop, and an API restart drops the streams in
+  flight. This is accepted: lease material stays in the process that already
+  holds the `SecretStore`, no lease-material endpoint exists, and no decrypted
+  secret leaves the API host.
+- Remote Docker hosts cannot reach the proxy, so remote native workers are
+  unsupported for now and NanoClaw keeps serving them (see
+  [native worker](native-worker.spec.md) §4).
+- A proxy inside each host-native `argus-worker` supervisor, fetching lease
+  material from the API over its `ARGUS_AGENT_TOKEN` channel, is rejected for
+  now: it would put decrypted secrets on the worker host and add a
+  lease-material endpoint. It serves remote hosts and isolates load, so revisit
+  it only if remote native workers become a requirement.
+
 # 4. Open Questions
 
-- **Where does the proxy run?** In `apps/api` (this draft), every worker's model
-  streams, git packs and, in Mode B, its other egress pass through the API
-  event loop, an API restart drops streams in flight, and remote Docker hosts
-  cannot reach it. The alternative is a proxy inside each host-native
-  `argus-worker` supervisor (already trusted and on the worker's host), which
-  fetches lease material from the API over its `ARGUS_AGENT_TOKEN` channel.
-  That moves decrypted secrets onto the worker host and adds a lease-material
-  endpoint, but serves remote hosts and isolates load. Decide before Phase 2.
 - Which Mode B CLIs (`cursor` `agent`, `agy`, `muse`, and `codex` if it needs
   Mode B) honour `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS`? A CLI with bundled
   roots needs Mode A or stays unsupported. (Verify in Phase 2.)
@@ -243,7 +259,8 @@ Forge requests are matched after normalization, never on the raw path:
 # 6. Implementation Consequences
 
 - **New package:** `apps/api/src/argus_api/proxy/` (`server.py`, `tokens.py`,
-  `ca.py`, `reverse.py`, `connect.py`, `scopes.py`).
+  `scopes.py`, `resolver.py`, `wiring.py`, then `ca.py`, `reverse.py`,
+  `connect.py`).
 - **Config & wiring:**
   - `apps/api/src/argus_api/config.py`: `credential_proxy_bind`,
     `credential_proxy_ca_dir`.
@@ -258,6 +275,32 @@ Forge requests are matched after normalization, never on the raw path:
 - **Retired in Phase 6:** `apps/api/src/argus_api/fleet/onecli_cleanup.py`,
   `ARGUS_ONECLI_CLEANUP_*`, `onecli_url_ok`, and all seven NanoClaw OneCLI
   sentinel adapters.
+
+## Progress and open items
+
+Phase 2a (tokens, scopes, config, lease resolver, listener skeleton) is built:
+`tokens.py`, `scopes.py`, `resolver.py`, `server.py`, `wiring.py` and the two
+settings. The listener answers `501 not_implemented` to both Mode A and Mode B
+requests; with the bind unset nothing is opened and `proxy-ca/` is never
+written. Still missing (phases 2b to 2d): token minting on lease grant and the
+`AccountLease` fields, the reverse handler, the CA and CONNECT handler, the
+launcher change and the OneCLI removal.
+
+- **Lease-ending paths with no event naming the lease.** The resolver evicts on
+  `data.lease_id` when an event has one, on the account for the `account.*`
+  kinds listed in `resolver.py`, and on the task for `task.run_ended`,
+  `task.worker_run_ended`, `task.released` and `task.archived`. No event names
+  `lease_id` today, and the `release` path in `accounts/service/_store.py`
+  (for example reason `replaced`) publishes no event at all. The 30 second
+  cache TTL bounds the staleness until the accounts module emits a release
+  event carrying `lease_id` (phase 2b).
+- **Not resolvable yet.** A Cursor `api_key` account needs a network exchange
+  for an access token, and repository leases are never issued today, so the
+  resolver fails closed with `proxy_credential_unavailable` for both.
+- **Inferred scope rules to confirm.** A Gitea repository API lives under
+  `/api/v1/repos/<owner>/<repo>[/...]` on the same host as Git; the GitHub and
+  Gitea API forms allow the bare `/repos/<owner>/<repo>` path. The `chatgpt.com`
+  scope applies only to a ChatGPT-login `openai` account.
 
 ## Verification boundary
 

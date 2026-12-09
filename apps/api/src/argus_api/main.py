@@ -63,6 +63,7 @@ from argus_api.ops import LoopStats, ReadinessCache, supervise_task
 from argus_api.ops_routes import probes as probes_router
 from argus_api.ops_routes import router as ops_router
 from argus_api.orchestrator_builtin import loop as builtin_loop
+from argus_api.proxy.wiring import CredentialProxy
 from argus_api.routines import runs as routine_runs
 from argus_api.routines.routes import router as routines_router
 from argus_api.runtime import service as runtime_service
@@ -177,6 +178,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         app.state.started_at = time.monotonic()
         app.state.readiness = ReadinessCache()
         app.state.quota = QuotaProber(db, secrets, settings)
+        if settings.credential_proxy_bind:
+            app.state.credential_proxy = CredentialProxy(settings, db, secrets)
         app.state.pr_checker = PrChecker(secrets)
         app.state.runtime = RuntimeManager(
             db,
@@ -223,6 +226,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         supervised["task_workspace_retention"] = LoopStats(
             "task_workspace_retention", task_workspace_retention.INTERVAL_S
         )
+        if settings.credential_proxy_bind:
+            supervised["credential_proxy"] = LoopStats(
+                "credential_proxy", 60.0, event_driven=True
+            )
         if settings.onecli_cleanup_url:
             supervised["onecli_cleanup"] = LoopStats(
                 "onecli_cleanup", settings.onecli_cleanup_interval_s
@@ -390,6 +397,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             *(
                 [start_loop(app.state.disk_guard.run(), disk_guard_stats)]
                 if settings.disk_guard_enabled
+                else []
+            ),
+            *(
+                [
+                    start_loop(
+                        app.state.credential_proxy.run(supervised["credential_proxy"]),
+                        supervised["credential_proxy"],
+                    )
+                ]
+                if settings.credential_proxy_bind
                 else []
             ),
             *(

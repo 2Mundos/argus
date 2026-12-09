@@ -1,0 +1,286 @@
+"""Lease resolver with an in-memory cache (credential-proxy spec 3.1, 3.4).
+
+A verified lease id becomes a `LeaseGrant` only while its `account_leases` row is
+active. The lookup is a database read plus an in-memory `SecretStore` read: it never
+makes a network call and never holds a SQLite lock across upstream I/O. Material
+that is expired (or inside the provider's margin) fails closed: refreshing is the
+control plane's job, never the proxy's.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from argus_core import (
+    claude_auth,
+    cursor_auth,
+    google_auth,
+)
+from argus_core.accounts import REPOSITORY_PROVIDERS
+from argus_core.custom_accounts import PROVIDER as CUSTOM_PROVIDER
+from argus_core.custom_accounts import CustomConfig
+
+from argus_api.db import Database
+from argus_api.events import Event, EventBus, OverflowedError
+from argus_api.proxy.scopes import ScopeSpec, hosts_for, is_fresh
+from argus_api.secrets import SecretStore, ref_name
+
+log = logging.getLogger(__name__)
+
+CACHE_TTL_S = 30.0
+LEASE_INACTIVE = "proxy_lease_inactive"
+CREDENTIAL_UNAVAILABLE = "proxy_credential_unavailable"
+CREDENTIAL_EXPIRED = "proxy_credential_expired"
+
+# Events that end or change a lease. Only `data.lease_id` names a lease directly;
+# the account and task kinds below name the account or task whose leases end.
+_ACCOUNT_KINDS = frozenset(
+    {
+        "account.exhausted",
+        "account.auth_rejected",
+        "account.auth_expired",
+        "account.disabled",
+        "account.deleted",
+        "account.credential_rotated",
+        "account.credential_renewed",
+    }
+)
+_TASK_KINDS = frozenset(
+    {"task.run_ended", "task.worker_run_ended", "task.released", "task.archived"}
+)
+
+
+class ProxyAuthError(Exception):
+    """A request the proxy refuses before any upstream call: `401 <code>`."""
+
+    status = 401
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class UpstreamCredential:
+    """Real upstream material. `value` never reaches a log or a repr."""
+
+    kind: Literal["api_key", "bearer"]
+    value: str = field(repr=False)
+    expires_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class LeaseGrant:
+    agent_id: str
+    task_id: str | None
+    lease_id: str
+    account_id: str
+    role: str
+    provider: str
+    scope: ScopeSpec
+    credential: UpstreamCredential = field(repr=False)
+
+    @property
+    def hosts(self) -> frozenset[str]:
+        return hosts_for(self.scope)
+
+
+def _text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _expiry(raw: Any) -> datetime | None:
+    try:
+        return google_auth.parse_expiry(raw) if raw is not None else None
+    except google_auth.GoogleAuthError:
+        return None
+
+
+def extract(
+    provider: str, doc: dict[str, Any]
+) -> tuple[UpstreamCredential, str | None] | None:
+    """The injectable token of a stored credential document and its auth mode
+    (`ScopeSpec.auth_mode`), or None when the document holds nothing the proxy may
+    inject. Refresh tokens are never read."""
+    if provider == "anthropic":
+        if token := _text(doc.get("api_key")):
+            return UpstreamCredential("api_key", token), "api_key"
+        if token := _text(doc.get("oauth_token")):
+            return UpstreamCredential("bearer", token), "oauth_token"
+        oauth = doc.get("claudeAiOauth")
+        if isinstance(oauth, dict) and (token := _text(oauth.get("accessToken"))):
+            expires = claude_auth.stored_expiry(doc)
+            return UpstreamCredential("bearer", token, expires), "claude_ai_oauth"
+    elif provider == "openai":
+        if doc.get("auth_mode") == "apikey" and (
+            token := _text(doc.get("OPENAI_API_KEY"))
+        ):
+            return UpstreamCredential("api_key", token), "apikey"
+        tokens = doc.get("tokens")
+        if isinstance(tokens, dict) and (token := _text(tokens.get("access_token"))):
+            return (
+                UpstreamCredential("bearer", token, cursor_auth.jwt_expiry(token)),
+                "chatgpt",
+            )
+    elif provider == CUSTOM_PROVIDER:
+        if token := _text(doc.get("api_key")):
+            return UpstreamCredential("bearer", token), "api_key"
+    elif provider == "cursor":
+        # An `api_key` account needs an exchange for a short-lived access token,
+        # which is a network call; it is not made here.
+        if token := _text(doc.get("accessToken")):
+            return UpstreamCredential(
+                "bearer", token, cursor_auth.jwt_expiry(token)
+            ), "oauth"
+    elif provider == "google":
+        if token := _text(doc.get("api_key")):
+            return UpstreamCredential("api_key", token), "api_key"
+        try:
+            fields = google_auth.extract_oauth_fields(doc)
+        except google_auth.GoogleAuthError:
+            return None
+        if token := _text(fields.get("access_token")):
+            return (
+                UpstreamCredential("bearer", token, _expiry(fields.get("expiry"))),
+                "oauth",
+            )
+    elif provider == "muse":
+        if token := _text(doc.get("api_key")):
+            return UpstreamCredential("api_key", token), "api_key"
+        native = (doc.get("providers") or {}).get("meta") if "providers" in doc else {}
+        token = _text(doc.get("oauth_token")) or (
+            _text(native.get("access_token")) if isinstance(native, dict) else None
+        )
+        if token:
+            return UpstreamCredential("bearer", token), "oauth_token"
+    return None
+
+
+@dataclass
+class _Entry:
+    grant: LeaseGrant
+    until: float
+
+
+class LeaseResolver:
+    def __init__(
+        self,
+        db: Database,
+        secrets: SecretStore,
+        *,
+        ttl_s: float = CACHE_TTL_S,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._db = db
+        self._secrets = secrets
+        self._ttl_s = ttl_s
+        self._monotonic = monotonic
+        self._cache: dict[str, _Entry] = {}
+
+    def __len__(self) -> int:
+        return len(self._cache)
+
+    def evict(self, lease_id: str) -> None:
+        self._cache.pop(lease_id, None)
+
+    def evict_where(self, **match: str) -> None:
+        """Drop every entry whose grant has all the given attributes."""
+        for lease_id, entry in list(self._cache.items()):
+            if all(getattr(entry.grant, k) == v for k, v in match.items()):
+                del self._cache[lease_id]
+
+    def apply_event(self, event: Event) -> None:
+        """Evict what a lease-ending event touches (published after the commit)."""
+        lease_id = event.data.get("lease_id")
+        if isinstance(lease_id, str):
+            self.evict(lease_id)
+        if event.kind in _ACCOUNT_KINDS:
+            self.evict_where(account_id=event.subject_id)
+        elif event.kind in _TASK_KINDS:
+            self.evict_where(task_id=event.subject_id)
+        agent_id = event.data.get("agent_id")
+        if event.kind in _ACCOUNT_KINDS and isinstance(agent_id, str):
+            self.evict_where(agent_id=agent_id, account_id=event.subject_id)
+
+    async def watch(self, bus: EventBus | None = None) -> None:
+        """Evict on bus events until cancelled. A subscriber that fell behind
+        re-reads state: the whole cache goes."""
+        bus = bus or self._db.bus
+        while True:
+            with bus.subscribe() as sub:
+                try:
+                    while True:
+                        self.apply_event(await sub.next_matching(lambda _e: True))
+                except OverflowedError:
+                    log.warning("proxy lease watcher overflowed; cache cleared")
+                    self._cache.clear()
+
+    async def resolve(
+        self, lease_id: str, *, now: datetime | None = None
+    ) -> LeaseGrant:
+        """The grant of an active lease, or `ProxyAuthError`."""
+        now = now or datetime.now(UTC)
+        entry = self._cache.get(lease_id)
+        if entry is not None and entry.until <= self._monotonic():
+            del self._cache[lease_id]
+            entry = None
+        grant = entry.grant if entry else await self._load(lease_id)
+        if not is_fresh(grant.provider, grant.credential.expires_at, now):
+            self.evict(lease_id)
+            raise ProxyAuthError(CREDENTIAL_EXPIRED)
+        if entry is None:
+            self._cache[lease_id] = _Entry(grant, self._monotonic() + self._ttl_s)
+        return grant
+
+    async def _load(self, lease_id: str) -> LeaseGrant:
+        async with self._db.read() as conn:
+            async with conn.execute(
+                "SELECT l.agent_id, l.account_id, l.role, a.provider, a.secret_ref,"
+                " a.state, a.config FROM account_leases l"
+                " JOIN accounts a ON a.id = l.account_id"
+                " WHERE l.id = ? AND l.released_at IS NULL",
+                (lease_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None or row["state"] == "disabled":
+                raise ProxyAuthError(LEASE_INACTIVE)
+            async with conn.execute(
+                "SELECT id FROM tasks WHERE assignee_agent_id = ? AND state = 'claimed'",
+                (row["agent_id"],),
+            ) as cur:
+                claim = await cur.fetchone()
+        provider = row["provider"]
+        if provider in REPOSITORY_PROVIDERS:
+            # Forge accounts are never leased today; repository leases arrive with
+            # the CONNECT mode.
+            raise ProxyAuthError(CREDENTIAL_UNAVAILABLE)
+        name = ref_name(row["secret_ref"])
+        doc = self._secrets.get(name) if name else None
+        found = extract(provider, doc) if doc else None
+        if found is None:
+            raise ProxyAuthError(CREDENTIAL_UNAVAILABLE)
+        credential, auth_mode = found
+        base_url = None
+        if provider == CUSTOM_PROVIDER and row["config"]:
+            base_url = CustomConfig.model_validate(json.loads(row["config"])).base_url
+        return LeaseGrant(
+            agent_id=row["agent_id"],
+            task_id=claim["id"] if claim else None,
+            lease_id=lease_id,
+            account_id=row["account_id"],
+            role=row["role"],
+            provider=provider,
+            scope=ScopeSpec(
+                role=row["role"],
+                provider=provider,
+                auth_mode=auth_mode,
+                base_url=base_url,
+            ),
+            credential=credential,
+        )
