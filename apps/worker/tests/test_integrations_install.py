@@ -854,6 +854,10 @@ async def test_kubernetes_route_end_to_end_tls_and_scoping(tmp_path: Path) -> No
             "2",
             "-subj",
             f"/CN={prefix} test CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
         )
         (tmp_path / f"{prefix}.ext").write_text(
             f"subjectAltName=DNS:{name},IP:{ip}\nbasicConstraints=CA:FALSE\n"

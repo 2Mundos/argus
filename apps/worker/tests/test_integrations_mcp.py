@@ -91,6 +91,10 @@ def _authority(directory: Path, name: str) -> tuple[Path, Path, Path]:
         "2",
         "-subj",
         f"/CN={name} test CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
     )
     (directory / f"{name}.ext").write_text(
         f"subjectAltName=DNS:{HOST}\nbasicConstraints=CA:FALSE\n"
