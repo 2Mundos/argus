@@ -109,7 +109,7 @@ def test_claude_mode_a_api_key_and_oauth() -> None:
 
 def test_claude_mode_b_connect_uses_sentinel_and_requires_connect_proxy() -> None:
     lease = _lease("anthropic", AccountKind.SUBSCRIPTION, base_url=None)
-    with pytest.raises(WiringError, match="ARGUS_PROXY_CONNECT_URL"):
+    with pytest.raises(WiringError, match="scoped CONNECT proxy"):
         wiring.claude(lease, ProxySettings())
 
     proxy = ProxySettings(

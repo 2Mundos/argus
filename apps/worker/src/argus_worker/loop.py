@@ -12,6 +12,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from argus_core.accounts import AccountLease, ExhaustedReport
 from argus_core.agents import AgentRuntime, AgentState
@@ -26,6 +27,7 @@ from argus_worker.api_client import (
     Steer,
 )
 from argus_worker.config import WorkerSettings
+from argus_worker.proxy_ca import PROXY_HINT, ProxyCa, ProxyUnavailable
 from argus_worker.runner import ContainerRunner, ContainerSpec, DockerError, Mount
 from argus_worker.sessions.base import (
     Directive,
@@ -35,11 +37,22 @@ from argus_worker.sessions.base import (
 )
 from argus_worker.sessions.bridge import needs_host_gateway
 from argus_worker.sessions.exec import DockerExec
-from argus_worker.sessions.wiring import ProxySettings
+from argus_worker.sessions.wiring import CA_CONTAINER_PATH, ProxySettings
 
 log = logging.getLogger("argus_worker")
 
 MAX_TRANSIENT_RETRIES = 3
+
+# Providers the credential proxy deliberately does not carry: a `local` lease holds no
+# secret and is used as delivered.
+UNPROXIED_PROVIDERS = frozenset({"local"})
+
+
+def _connect_secrets(connect_url: str | None) -> list[str]:
+    """The CONNECT URL and its password: values no engine output may carry."""
+    if not connect_url:
+        return []
+    return [connect_url, urlsplit(connect_url).password or ""]
 
 
 class Nudged(Exception):
@@ -99,8 +112,10 @@ class Worker:
         factory: SessionFactory,
         runner: ContainerRunner,
         hooks: AttemptHooks | None = None,
+        ca: ProxyCa | None = None,
     ) -> None:
         self.hooks = hooks
+        self.ca = ca
         self._completed: set[str] = set()
         self.settings = settings
         self.client = client
@@ -129,9 +144,21 @@ class Worker:
             await on_startup()
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         try:
+            if self.ca is not None:
+                await self._startup_ca(self.ca)
             await self._claim_loop()
         finally:
             await self.shutdown()
+
+    async def _startup_ca(self, ca: ProxyCa) -> None:
+        try:
+            await ca.refresh(self.client)
+        except ArgusError as err:
+            if err.proxy_unavailable:
+                raise ProxyUnavailable(
+                    f"the credential proxy is unavailable ({err.code}): {PROXY_HINT}"
+                ) from err
+            raise
 
     async def shutdown(self) -> None:
         """Stop the attempt, flush, stop heartbeats, then leave. No heartbeat can
@@ -236,6 +263,15 @@ class Worker:
             try:
                 task = claim.result()
             except ArgusError as err:
+                if err.proxy_unavailable:
+                    log.error(
+                        "claim refused: the credential proxy is unavailable (%s); %s",
+                        err.code,
+                        PROXY_HINT,
+                    )
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self.stop.wait(), s.config_backoff_s)
+                    continue
                 log.warning("claim failed: %s", err)
                 return await self._after_claim_error(err)
             if task is None:
@@ -277,17 +313,43 @@ class Worker:
             enrich(task, env, leases)
         return env
 
+    async def _claim_leases(self, task: ClaimedTask) -> dict[Role, AccountLease]:
+        """The leases the claim delivered through the credential proxy. A lease for a
+        provider the proxy carries that is inline, or has no proxy delivery, is
+        refused. When the agent already held an engine lease the claim returns none
+        (`reserve` off): that lease is read again, still proxy-delivered."""
+        leases: dict[Role, AccountLease] = {}
+        for role, lease in (
+            ("engine", task.engine_lease),
+            ("executor", task.executor_lease),
+        ):
+            if lease is None and role == "engine":
+                lease = await self._lease(task, role, self.factory.runtime_providers)
+            if lease is None:
+                continue
+            if lease.provider not in UNPROXIED_PROVIDERS and (
+                lease.credential or lease.proxy is None
+            ):
+                raise ArgusError(
+                    409,
+                    "lease_not_proxied",
+                    f"the {role} lease for {lease.provider} was not delivered "
+                    "through the credential proxy",
+                )
+            leases[role] = lease
+        return leases
+
     async def _run_attempt(self, task: ClaimedTask) -> None:
-        providers = self.factory.runtime_providers
         leases: dict[Role, AccountLease] = {}
         try:
-            # The claim's own lease may be inline: replace it with a proxy lease and
-            # never keep the raw credential.
-            leases["engine"] = await self._lease(task, "engine", providers)
-            if task.executor_lease is not None:
-                leases["executor"] = await self._lease(task, "executor", providers)
+            leases = await self._claim_leases(task)
+            if self.ca is not None:
+                await self.ca.refresh(self.client)
         except ArgusError as err:
             await self._preflight_failed(task, err)
+            for role in ("engine", "executor"):
+                with contextlib.suppress(ArgusError):
+                    await self.client.release(role)
             return
         task = task.model_copy(update={"engine_lease": None, "executor_lease": None})
         hooks = self.hooks
@@ -335,7 +397,7 @@ class Worker:
             instance_id=s.instance_id,
             task_id=task.id,
             env=self._container_env(task, leases),
-            mounts=(Mount(root, root),),
+            mounts=(Mount(root, root), *((self.ca.mount,) if self.ca else ())),
             cpus=s.cpus,
             memory=s.memory,
             pids_limit=s.pids_limit,
@@ -350,8 +412,22 @@ class Worker:
             await self._deliver_fail(task, f"container start failed: {err}")
             return
 
+        connect_url = next(
+            (
+                x.proxy.connect_url
+                for x in leases.values()
+                if x.proxy and x.proxy.connect_url
+            ),
+            None,
+        )
         forbidden = tuple(
-            v for v in (*self.runner.forbidden_values, self.client.token) if v
+            v
+            for v in (
+                *self.runner.forbidden_values,
+                self.client.token,
+                *_connect_secrets(connect_url),
+            )
+            if v
         )
         session = self.factory.create(task)
         session.attach(
@@ -364,7 +440,9 @@ class Worker:
                 leases=dict(leases),
                 workdir=root,
                 proxy=ProxySettings(
-                    s.proxy_connect_url, s.proxy_ca_file, s.dsh_enabled
+                    connect_url,
+                    CA_CONTAINER_PATH if self.ca else None,
+                    s.dsh_enabled,
                 ),
                 reporter=self.client,
                 engines_dir=s.engines_dir,

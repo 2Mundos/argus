@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import socket
 from collections.abc import Callable
 from typing import Any
 
@@ -10,12 +11,20 @@ import httpx2 as httpx
 from argus_worker.api_client import ArgusClient
 from argus_worker.config import WorkerSettings
 from argus_worker.loop import Worker
+from argus_worker.proxy_ca import ProxyCa
 from argus_worker.runner import ContainerRunner
 from argus_worker.sessions.base import ScriptedFactory, ScriptedSession
 
 AGENT_TOKEN = "agent-secret-token"
 BOOTSTRAP = "bootstrap-secret-token"
 PROXY_TOKEN = "pt-engine"
+CA_PEM = "-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n"
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 def task_json(task_id: str = "t1", attempt: int = 1, **over: Any) -> dict[str, Any]:
@@ -60,16 +69,28 @@ def task_json(task_id: str = "t1", attempt: int = 1, **over: Any) -> dict[str, A
     return base | over
 
 
-def lease_json(role: str = "engine", account: str | None = None) -> dict[str, Any]:
+def lease_json(
+    role: str = "engine",
+    account: str | None = None,
+    *,
+    provider: str = "anthropic",
+    connect_url: str | None = None,
+) -> dict[str, Any]:
+    proxy: dict[str, Any] = {
+        "token": f"pt-{role}",
+        "base_url": "http://proxy.test/anthropic",
+    }
+    if connect_url:
+        proxy |= {"connect_url": connect_url, "connect_password": "pw"}
     return {
         "lease_id": f"lease-{role}",
         "account_id": account or f"acct-{role}",
         "name": "main",
-        "provider": "anthropic",
+        "provider": provider,
         "kind": "api_key",
         "role": role,
         "credential": {},
-        "proxy": {"token": f"pt-{role}", "base_url": "http://proxy.test/anthropic"},
+        "proxy": proxy,
     }
 
 
@@ -157,6 +178,8 @@ class FakeArgus:
                 if self.on_idle:
                     self.on_idle()
                 return httpx.Response(204)
+            case "GET /proxy/ca.pem":
+                return httpx.Response(200, text=CA_PEM)
             case "POST /accounts/lease":
                 return lease_json(body["role"])
             case "POST /tasks/{id}/ask":
@@ -252,6 +275,7 @@ def make_worker(
     fake: FakeArgus,
     sessions: list[ScriptedSession],
     docker: StubDocker | None = None,
+    ca: ProxyCa | None = None,
     **env: str,
 ) -> tuple[Worker, StubDocker, ScriptedFactory]:
     docker = docker or StubDocker()
@@ -261,6 +285,6 @@ def make_worker(
         docker, settings.instance_id, forbidden_values=[BOOTSTRAP, AGENT_TOKEN]
     )
     factory = ScriptedFactory(sessions)
-    worker = Worker(settings, client, factory, runner)
+    worker = Worker(settings, client, factory, runner, ca=ca)
     fake.on_idle = worker.request_stop
     return worker, docker, factory

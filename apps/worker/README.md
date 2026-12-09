@@ -13,8 +13,9 @@ and engines catalog (3e) are not part of this phase.
 | Module | Role |
 | --- | --- |
 | `cli.py`, `config.py` | `argus-worker` entrypoint, environment settings, SIGTERM/SIGINT stop, SIGUSR1 drain |
-| `api_client.py` | typed `httpx2` client: register, heartbeat, leave, claim, complete, fail, block, ask, progress, accounts, artifacts |
+| `api_client.py` | typed `httpx2` client: register, heartbeat, leave, claim, proxy CA, complete, fail, block, ask, progress, accounts, artifacts |
 | `runner.py` | Docker lifecycle: run arguments, spec validation, teardown, orphan reaping |
+| `proxy_ca.py` | fetches the credential proxy CA, stores it 0644, and builds the read-only mount |
 | `loop.py` | the supervisor: attempt fencing, pause and resume, failover hooks |
 | `sessions/base.py` | the `Session` protocol and `ScriptedSession`, a deterministic fake |
 | `sessions/claude.py`, `codex.py`, `bridge.py`, `cursor.py`, `agy.py`, `muse.py`, `paired.py` | engine adapters, Credential Proxy wiring (`wiring.py`), recorded-transcript failure/usage parsers (`failures.py`, `usage.py`), and opt-in `dsh` executor |
@@ -27,6 +28,7 @@ and engines catalog (3e) are not part of this phase.
 | `ARGUS_WORKSPACES_ROOT`, `ARGUS_AGENT_IMAGE` | required; `WorkerOptions` of the pool |
 | `ARGUS_WORKER_NAME`, `ARGUS_NODE_ID`, `ARGUS_WORKER_INSTANCE` | identity; the instance id labels the containers |
 | `ARGUS_KEEP_ALIVE` | `0`: leave after one task |
+| `ARGUS_PROXY_CA_DIR` | worker-owned host directory for the proxy CA copy (default `~/.local/state/argus-worker/<instance>`) |
 | `ARGUS_WORKER_CPUS`, `_MEMORY`, `_PIDS` | container limits (2, 4g, 512) |
 | `ARGUS_WORKER_SECCOMP`, `_APPARMOR`, `_CODEX_BWRAP` | profiles from `packages/worker-tools/security/` and the Codex bwrap hook |
 
@@ -40,11 +42,26 @@ value the host holds as a secret.
 
 ## Credentials
 
-Leases are requested with `credential_delivery="proxy"`: the container gets only the
-opaque `ARGUS_PROXY_TOKEN_<ROLE>` and `ARGUS_PROXY_URL_<ROLE>`. A credential the claim
-carried inline is replaced by a proxy lease and dropped. If the API answers
-`409 credential_proxy_disabled`, the attempt fails with that code and no container
-starts.
+The claim is always `credential_delivery="proxy"`: the engine and executor leases it
+returns carry an opaque token and the agent's CONNECT URL, never a raw credential, and
+the worker uses them as delivered (no `/accounts/lease` call at attempt start; the
+engine switch after quota or failover still leases, with proxy delivery). A lease for
+a proxied provider that is inline or has no proxy delivery is refused before any
+container starts; `local` leases hold no secret and are used as delivered. The
+container gets `ARGUS_PROXY_TOKEN_<ROLE>` and `ARGUS_PROXY_URL_<ROLE>`; engines that
+need the CONNECT proxy (Mode B) and git get `HTTPS_PROXY` from the lease's
+`connect_url` per attempt. That URL carries the CONNECT password: it is scanned out
+of engine output and never logged.
+
+The worker fetches the proxy's public CA (`GET /api/proxy/ca.pem`) at startup and
+before each attempt, writes it atomically with mode 0644 to `ARGUS_PROXY_CA_DIR` and
+mounts that one file read-only at `/etc/argus/proxy-ca.pem` in every task container;
+`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and `GIT_SSL_CAINFO` point there.
+
+If the API answers `409 credential_proxy_disabled` (or `credential_proxy_not_ready`),
+a claim logs the reason, names `ARGUS_CREDENTIAL_PROXY_BIND` and
+`argus worker setup --native`, and backs off 60 seconds; the same answer at startup
+exits with status 2.
 
 ## Tests
 

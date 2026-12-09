@@ -15,9 +15,11 @@ from argus_worker.integrations.install import IntegrationTransports
 from argus_worker.integrations.mcp import mcp_broker_from_env
 from argus_worker.integrations.route import kubernetes_route_from_env
 from argus_worker.loop import Worker
+from argus_worker.proxy_ca import ProxyCa, ProxyUnavailable
 from argus_worker.runner import ContainerRunner, SubprocessDocker
 from argus_worker.sessions.base import SessionFactory
 from argus_worker.sessions.paired import NativeSessionFactory
+from argus_worker.sessions.wiring import CA_CONTAINER_PATH
 
 
 def install_signals(worker: Worker, loop: asyncio.AbstractEventLoop) -> None:
@@ -46,10 +48,16 @@ async def serve(settings: WorkerSettings, factory: SessionFactory) -> None:
         docker_run=docker_run_adapter(docker),
         transports=IntegrationTransports(transport=route, mcp=broker),
         runtime_providers=factory.runtime_providers,
-        git_proxy_url=settings.proxy_connect_url,
-        git_ca_path=settings.proxy_ca_file,
+        git_ca_path=CA_CONTAINER_PATH,
     )
-    worker = Worker(settings, client, factory, runner, hooks=hooks)
+    worker = Worker(
+        settings,
+        client,
+        factory,
+        runner,
+        hooks=hooks,
+        ca=ProxyCa(settings.proxy_ca_dir),
+    )
     install_signals(worker, asyncio.get_running_loop())
     try:
         await worker.run()
@@ -69,7 +77,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ConfigError as err:
         print(f"argus-worker: {err}", file=sys.stderr)
         return 2
-    asyncio.run(serve(settings, NativeSessionFactory()))
+    try:
+        asyncio.run(serve(settings, NativeSessionFactory()))
+    except ProxyUnavailable as err:
+        print(f"argus-worker: {err}", file=sys.stderr)
+        return 2
     return 0
 
 

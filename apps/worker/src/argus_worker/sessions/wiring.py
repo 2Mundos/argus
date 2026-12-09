@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 
 from argus_core.accounts import AccountKind, AccountLease
 
+# Where the worker mounts the credential proxy's public CA inside every task container.
+CA_CONTAINER_PATH = "/etc/argus/proxy-ca.pem"
 HOME = "/tmp/argus-home"  # noqa: S108 - a container tmpfs path
 
 CLAUDE_SENTINEL = "sk-ant-oat01-ARGUS-SENTINEL-not-a-credential"
@@ -41,8 +43,9 @@ class WiringError(ValueError):
 
 @dataclass(frozen=True)
 class ProxySettings:
-    """Worker-level proxy facts: the CONNECT URL and the CA file inside the image.
-    The CONNECT credential is not delivered by the API yet (open item)."""
+    """Per-attempt proxy facts: the agent's CONNECT URL (`lease.proxy.connect_url`, which
+    carries its CONNECT password and never reaches a log) and the in-container path
+    of the mounted CA."""
 
     connect_url: str | None = None
     ca_file: str | None = None
@@ -127,7 +130,7 @@ def _delivery(lease: AccountLease) -> tuple[str, str | None]:
 def _need_connect(proxy: ProxySettings, what: str) -> None:
     if not proxy.connect_url:
         raise WiringError(
-            f"{what} needs ARGUS_PROXY_CONNECT_URL (the scoped CONNECT proxy)"
+            f"{what} needs the scoped CONNECT proxy; the claim delivered no connect_url"
         )
 
 
