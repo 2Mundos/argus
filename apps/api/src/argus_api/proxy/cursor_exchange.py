@@ -152,7 +152,7 @@ class CursorExchanger:
             else None
         )
         # The refresh token in the answer is never read.
-        if expires is None:
+        if not isinstance(access, str) or expires is None:
             raise ExchangeError(BAD_ANSWER)
         token = ExchangedToken(access, expires)
         if not self._usable(token):
