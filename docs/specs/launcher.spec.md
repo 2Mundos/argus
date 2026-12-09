@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-03
-updated: 2026-12-03
+updated: 2026-12-09
 ---
 
 # Launcher
@@ -36,7 +36,7 @@ The commands:
 | `argus tray [--background\|--stop] [--url BASE_URL]` | Manually start or gracefully stop the desktop tray ([desktop tray](tray.spec.md)); normally started automatically by `up`, requires `uv` on the host. With `--url`, monitor a remote Argus instead of the local install. |
 | `argus token` · `argus logs [-f]` · `argus down` | Print the admin token · container logs · stop and remove the container (never the volume). |
 | `argus unlock` | Removes a stale lock left by a command that died (3.7). |
-| `argus worker setup [--native]\|status\|remove` | Workers on this machine: published worker images, the OneCLI gateway, Docker access ([local workers](local-workers.spec.md)), or native host-supervised `argus-worker` with the Credential Proxy (`--native`). The first `up` offers NanoClaw `setup`; these add or remove workers later. Mutating subcommands take the lock (3.7). | `worker setup` (NanoClaw) first checks the gateway: it calls `GET /api/agents` on 127.0.0.1:10254 with the token from `$ARGUS_HOME/onecli-api-key` (or `ONECLI_API_KEY` in the extra env) and starts no workers when that fails; a gateway with no users and no API keys gets the sign-up URL and the step to run, and a non-zero exit. `--native` requires `argus-worker` on `PATH`, skips OneCLI/PostgreSQL, and enables `ARGUS_CREDENTIAL_PROXY_BIND`.
+| `argus worker setup [--native]\|status\|remove` | Workers on this machine: published worker images, the OneCLI gateway, Docker access ([local workers](local-workers.spec.md)), or native host-supervised `argus-worker` with the Credential Proxy (`--native`). The first `up` offers NanoClaw `setup`; these add or remove workers later. Mutating subcommands take the lock (3.7). | `worker setup` (NanoClaw) first checks the gateway: it calls `GET /api/agents` on 127.0.0.1:10254 with the token from `$ARGUS_HOME/onecli-api-key` (or `ONECLI_API_KEY` in the extra env) and starts no workers when that fails; a gateway with no users and no API keys gets the sign-up URL and the step to run, and a non-zero exit. `--native` requires `argus-worker` on `PATH`, skips OneCLI/PostgreSQL, and opens the Credential Proxy: the launcher passes `ARGUS_CREDENTIAL_PROXY_PORT=10256` and `ARGUS_CREDENTIAL_PROXY_ADVERTISE=<bridge_ip()>:10256`, `deploy/entrypoint.sh` binds the container's own address (the launcher cannot know it before `docker run`, and the API keeps refusing wildcards, so no `apps/api` change); the port is published on `127.0.0.1` and the bridge address, never `0.0.0.0`. Docker Desktop is refused with a clear message. `worker status` prints the bind and the advertise value. Non-native installs, `remove` and upgrades set none of these variables.
 | `argus uninstall [--keep-data] [-y]` | Removes the containers, images, volumes, files and launcher this install created, after listing them and asking (3.9). |
 
 # 2. Non-Goals
@@ -305,7 +305,7 @@ Argus again; the tray's own Up and Restart suppress another tray launch.
   the lock is held, backup pruning, `uninstall` with and without
   `--keep-data` (only named objects removed, an image still in use left,
   refused without a terminal and `-y`),
-  `argus worker setup --native`, `status`, and `remove` (Credential Proxy bind,
+  `argus worker setup --native`, `status`, and `remove` (Credential Proxy bind and advertise on Engine, refusal on Docker Desktop,
   no OneCLI/PostgreSQL containers or volumes, `argus-worker` from `PATH`,
   `--purge` cleaning leftover `argus-onecli*`), and the first-run worker question
   (asked once; `--workers`, `--no-workers`, no terminal). `install.sh` runs against the same
