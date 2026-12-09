@@ -104,8 +104,10 @@ The sources are:
 - Collapsed it shows the event-stream status (`live` / `connecting` /
   `offline`) and the **latest** event from the shared SSE feed: relative time,
   kind, short subject id, and a one-line description. Worker activity and
-  general events both appear; transient `task.log` and `task.changes` are
-  ignored (same filter as the Events tab).
+  general events both appear; transient `task.log`, `task.changes`, and
+  `task.cost` are ignored (same filter as the Events tab). Cost updates refresh
+  the task's cost view without displacing useful activity in the strip or
+  adding empty cost rows to the expanded feed.
 - The strip also carries compact facts from the shell's existing
   `/api/system` and `/api/overview` loads (no new fetch or endpoint): the
   failing or degraded readiness check names, `claims refused` while disk-guard
