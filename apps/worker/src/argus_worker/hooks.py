@@ -1,0 +1,544 @@
+"""End-to-end attempt lifecycle hooks wiring workspace, inputs, integrations,
+delivery policy, and async relays into the 3b supervisor loop (native-worker 3d).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+from collections.abc import Awaitable, Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from argus_core.accounts import AccountLease
+from argus_core.tasks import ClaimedTask
+
+from argus_worker.api_client import ArgusClient, Role
+from argus_worker.delivery import (
+    PROCESS_ENV,
+    claimed_git_identity,
+    clear_process_file_async,
+    pool_git_identity,
+    scope_command_guard,
+    scope_forge_review,
+    scope_git_identity,
+    scope_git_proxy,
+    scope_merge_authorization,
+    scope_review_before_pr,
+    task_denies_merge,
+    task_may_merge,
+    write_process_file_async,
+)
+from argus_worker.integrations.install import ClientSource as ClientIntegrationsSource
+from argus_worker.integrations.install import (
+    Installed,
+    InstalledIntegrations,
+    IntegrationTransports,
+    install_task_integrations,
+    recheck_task_integrations,
+    remove_task_integrations,
+    sweep_task_integrations,
+)
+from argus_worker.integrations.types import Refused as IntegrationRefused
+from argus_worker.loop import Refusal
+from argus_worker.relays._common import (
+    POLL_INTERVAL_S,
+    Clock,
+    HeldAccountIds,
+    PollingRelay,
+    reset_relay_file,
+    wall_ms,
+)
+from argus_worker.relays.attach import (
+    ATTACH_RECEIPTS_FILE,
+    ATTACH_REQUESTS_FILE,
+    AttachRelay,
+    AttachStored,
+    reset_attach_spool,
+)
+from argus_worker.relays.changes import CHANGES_RELAY_FILE, ChangesRelay
+from argus_worker.relays.command_blocked import CommandBlockedRelay
+from argus_worker.relays.milestones import MILESTONE_RELAY_FILE, MilestoneRelay
+from argus_worker.relays.pr_urls import pull_requests_of
+from argus_worker.relays.provisional_usage import (
+    PROVISIONAL_RELAY_FILE,
+    ProvisionalUsageRelay,
+)
+from argus_worker.relays.stderr_tail import (
+    STDERR_TAIL_ARTIFACT,
+    STDERR_TAIL_POINTER,
+    DockerRun,
+    inline_excerpt,
+    read_session_evidence,
+    session_tail,
+    stderr_tail_media_type,
+)
+from argus_worker.relays.task_signals import TaskSignalsRelay
+from argus_worker.relays.usage import USAGE_RELAY_FILE, UsageRelay
+from argus_worker.runner import DockerCli, DockerError
+from argus_worker.workspace.git import GitRunner, default_git
+from argus_worker.workspace.inputs import (
+    HeldInputs,
+    InputsFailed,
+    inputs_after_attempt,
+    inputs_preflight,
+    is_canonical_task_id,
+)
+from argus_worker.workspace.lifecycle import PublishedHead, WorkspaceLifecycle
+
+log = logging.getLogger("argus_worker.hooks")
+
+
+def docker_run_adapter(docker: DockerCli) -> DockerRun:
+    """Adapt `DockerCli.run(*args)` to `stderr_tail.DockerRun`."""
+
+    async def _run(args: list[str]) -> tuple[str, str]:
+        code, out, err = await docker.run(*args)
+        if code != 0:
+            raise DockerError(f"docker {args[0]} failed: {err.strip()[:200]}")
+        return out, err
+
+    return _run
+
+
+class NativeAttemptHooks:
+    """Composes workspace lifecycle, task inputs, task integrations, delivery env,
+    and async spool relays around each attempt in `Worker`."""
+
+    def __init__(
+        self,
+        client: ArgusClient,
+        *,
+        group_dir: str,
+        checkpoint_dir: str | None = None,
+        recovery_dir: str | None = None,
+        node_id: str | None = None,
+        prior_recheck_s: float = 2.0,
+        published_head: PublishedHead | None = None,
+        git: GitRunner = default_git,
+        docker_run: DockerRun | None = None,
+        transports: IntegrationTransports | None = None,
+        runtime_providers: list[str] | None = None,
+        pool_git_identity_env: Mapping[str, str] | None = None,
+        pool_command_guard: str | None = None,
+        git_proxy_url: str | None = None,
+        git_ca_path: str | None = None,
+        claude_projects_dir: Callable[[], Awaitable[Path | str | None]] | None = None,
+        relay_interval_s: float = POLL_INTERVAL_S,
+        clock: Clock | None = None,
+    ) -> None:
+        self.client = client
+        self.group_dir = group_dir
+        self.workspace = WorkspaceLifecycle(
+            client,
+            group_dir=group_dir,
+            checkpoint_dir=checkpoint_dir,
+            recovery_dir=recovery_dir,
+            node_id=node_id,
+            prior_recheck_s=prior_recheck_s,
+            published_head=published_head,
+            git=git,
+        )
+        self.docker_run = docker_run
+        self.transports = transports or IntegrationTransports()
+        self.runtime_providers = list(runtime_providers or [])
+        self.pool_identity = pool_git_identity(pool_git_identity_env or {})
+        self.pool_command_guard = pool_command_guard
+        self.git_proxy_url = git_proxy_url
+        self.git_ca_path = git_ca_path
+        self.claude_projects_dir = claude_projects_dir
+        self.relay_interval_s = relay_interval_s
+        self.clock: Clock = clock or wall_ms
+
+        self._held_inputs: HeldInputs | None = None
+        self._installed: InstalledIntegrations | None = None
+        self._leases: dict[Role, AccountLease] = {}
+        self._active: tuple[str, int] | None = None
+        self._claimed_at_ms: float = 0.0
+        self._pr_relayed: set[str] = set()
+        self._relays: list[PollingRelay] = []
+        self._tail_uploaded: set[tuple[str, int]] = set()
+
+    # -- startup ----------------------------------------------------------------
+
+    async def on_startup(self) -> None:
+        with contextlib.suppress(Exception):
+            await sweep_task_integrations(self.group_dir)
+
+    # -- before_start -----------------------------------------------------------
+
+    async def before_start(self, task: ClaimedTask) -> Refusal | None:
+        self._held_inputs = None
+        self._installed = None
+        self._pr_relayed = set()
+        key = f"{task.id}:{task.attempt}"
+
+        refusal = await self.workspace.before_start(task)
+        if refusal is not None:
+            return refusal
+
+        wip_ref = (
+            task.continuation.wip.ref
+            if task.continuation and task.continuation.wip
+            else None
+        )
+        inp = await inputs_preflight(
+            self.client,
+            self.group_dir,
+            task.id,
+            task.attempt,
+            wip_ref,
+        )
+        if isinstance(inp, InputsFailed):
+            self.workspace._prepared.discard(key)
+            return Refusal(inp.reason, inp.error)
+        self._held_inputs = inp.held
+
+        engine_provider, executor_provider = self._providers(task)
+        if task.integrations or is_canonical_task_id(task.id):
+            inst = await install_task_integrations(
+                group_dir=self.group_dir,
+                task_id=task.id,
+                attempt=task.attempt,
+                selected=task.integrations,
+                engine_provider=engine_provider,
+                executor_provider=executor_provider,
+                source=ClientIntegrationsSource(self.client),
+                transports=self.transports,
+            )
+            if isinstance(inst, IntegrationRefused):
+                self.workspace._prepared.discard(key)
+                self._held_inputs = None
+                return Refusal(inst.reason, inst.error)
+            assert isinstance(inst, Installed)
+            self._installed = inst.installed
+
+        await self._sync_process_file(task)
+        await asyncio.to_thread(self._reset_spools)
+        return None
+
+    def _providers(self, task: ClaimedTask) -> tuple[str | None, str | None]:
+        engine_provider: str | None = None
+        executor_provider: str | None = None
+        if task.execution is not None:
+            engine_provider = task.execution.harness.selector.provider
+            if task.execution.executor is not None:
+                executor_provider = task.execution.executor.selector.provider
+        elif len(self.runtime_providers) == 1:
+            engine_provider = self.runtime_providers[0]
+        return engine_provider, executor_provider
+
+    async def _sync_process_file(self, task: ClaimedTask) -> None:
+        if not await asyncio.to_thread(os.path.isdir, self.group_dir):
+            return
+        root = Path(self.group_dir)
+        with contextlib.suppress(OSError):
+            if task.delivery_process is not None:
+                await write_process_file_async(
+                    root,
+                    task.id,
+                    task.attempt,
+                    task.delivery_process.model_dump(mode="json"),
+                )
+            else:
+                await clear_process_file_async(root)
+
+    def _reset_spools(self) -> None:
+        if not os.path.isdir(self.group_dir):
+            return
+        root = Path(self.group_dir)
+        for name in (
+            CHANGES_RELAY_FILE,
+            USAGE_RELAY_FILE,
+            PROVISIONAL_RELAY_FILE,
+            MILESTONE_RELAY_FILE,
+            ATTACH_REQUESTS_FILE,
+            ATTACH_RECEIPTS_FILE,
+        ):
+            with contextlib.suppress(OSError):
+                reset_relay_file(root / name)
+        with contextlib.suppress(OSError):
+            reset_attach_spool(root)
+
+    # -- container env ----------------------------------------------------------
+
+    def container_env(
+        self,
+        task: ClaimedTask,
+        env: dict[str, str],
+        leases: Mapping[Role, AccountLease],
+    ) -> None:
+        self._leases = dict(leases)
+        scope_forge_review(env, task)
+        scope_review_before_pr(env, task)
+        if task.delivery_process is not None:
+            env[PROCESS_ENV] = json.dumps(task.delivery_process.model_dump(mode="json"))
+        else:
+            env.pop(PROCESS_ENV, None)
+        scope_merge_authorization(
+            env, task, task_may_merge(task), task_denies_merge(task)
+        )
+        scope_git_identity(
+            env, self.pool_identity, claimed_git_identity(task.git_identity)
+        )
+        scope_command_guard(env, self.pool_command_guard, task.command_guard_enabled)
+        scope_git_proxy(
+            env,
+            proxy_url=self.git_proxy_url,
+            ca_path=self.git_ca_path,
+            repository=task.project_repository,
+        )
+        if self._installed and self._installed.kubeconfig:
+            env["KUBECONFIG"] = self._installed.kubeconfig
+        else:
+            env.pop("KUBECONFIG", None)
+
+    # -- running attempt (relays + heartbeat + failover) ------------------------
+
+    async def on_started(
+        self,
+        task: ClaimedTask,
+        _container: str,
+        leases: Mapping[Role, AccountLease],
+    ) -> None:
+        self._leases = dict(leases)
+        self._active = (task.id, task.attempt)
+        self._claimed_at_ms = self.clock()
+        if not await asyncio.to_thread(os.path.isdir, self.group_dir):
+            return
+        root = Path(self.group_dir)
+
+        def held() -> HeldAccountIds:
+            eng = self._leases.get("engine")
+            exe = self._leases.get("executor")
+            return HeldAccountIds(
+                engine=eng.account_id if eng else None,
+                executor=exe.account_id if exe else None,
+            )
+
+        async def store_attach(req: dict[str, Any]) -> AttachStored:
+            res = await self.client.attach(
+                task.id,
+                task.attempt,
+                str(req["name"]),
+                bytes(req["data"]),
+                "application/octet-stream",
+                role=str(req["role"]),
+            )
+            return AttachStored(
+                ok=True,
+                artifact_id=str(res.get("id") or ""),
+                name=str(res.get("name") or req["name"]),
+                role=str(res.get("role") or req["role"]),
+                bytes=int(res.get("size") or req["bytes"]),
+                sha256=str(res.get("sha256") or req["sha256"]),
+                duplicate=bool(res.get("duplicate", False)),
+                renamed=bool(res.get("renamed", False)),
+            )
+
+        attach = AttachRelay(
+            root,
+            task.id,
+            task.attempt,
+            lambda: self._active == (task.id, task.attempt),
+            store_attach,
+            now=self.clock,
+        )
+        with contextlib.suppress(OSError):
+            attach.open()
+
+        relays: list[PollingRelay] = [
+            ChangesRelay(
+                root / CHANGES_RELAY_FILE,
+                task.id,
+                task.attempt,
+                lambda body: self.client.put_changes(task.id, dict(body)),
+                now=self.clock,
+            ),
+            UsageRelay(
+                root / USAGE_RELAY_FILE,
+                task.id,
+                task.attempt,
+                held,
+                lambda acct, body: self.client.usage(acct, dict(body)),
+                auth_rejected=lambda acct: self.client.auth_rejected(
+                    acct, {"task_id": task.id, "attempt": task.attempt}
+                ),
+                now=self.clock,
+            ),
+            ProvisionalUsageRelay(
+                root / PROVISIONAL_RELAY_FILE,
+                task.id,
+                task.attempt,
+                held,
+                lambda acct, body: self.client.provisional_usage(acct, dict(body)),
+                now=self.clock,
+            ),
+            MilestoneRelay(
+                root / MILESTONE_RELAY_FILE,
+                task.id,
+                task.attempt,
+                task.project_repository,
+                lambda body: self.client.progress(
+                    task.id,
+                    int(body["attempt"]),
+                    str(body["message"]),
+                    kind=str(body["kind"]),
+                    data=dict(body["data"]),
+                ),
+                already_posted=lambda b: (
+                    b["kind"] == "pr_opened"
+                    and str(b["data"].get("url")) in self._pr_relayed
+                ),
+                on_posted=lambda b: (
+                    self._pr_relayed.add(str(b["data"].get("url")))
+                    if b["kind"] == "pr_opened"
+                    else None
+                ),
+                now=self.clock,
+            ),
+            attach,
+            TaskSignalsRelay(
+                root,
+                task.id,
+                task.attempt,
+                self._claimed_at_ms,
+                lambda body: self.client.progress(
+                    task.id,
+                    int(body["attempt"]),
+                    str(body["message"]),
+                    kind=str(body["kind"]),
+                    data=dict(body["data"]),
+                ),
+                now=self.clock,
+            ),
+        ]
+        if self.claude_projects_dir is not None:
+            relays.append(
+                CommandBlockedRelay(
+                    self.claude_projects_dir,
+                    lambda: self._claimed_at_ms,
+                    task.id,
+                    task.attempt,
+                    lambda body: self.client.command_blocked(task.id, dict(body)),
+                )
+            )
+        self._relays = relays
+        for relay in relays:
+            relay.start(self.relay_interval_s)
+
+    async def on_heartbeat(self, task: ClaimedTask) -> None:
+        inst = self._installed
+        if inst is None or inst.task_id != task.id or inst.attempt != task.attempt:
+            return
+        with contextlib.suppress(Exception):
+            res = await recheck_task_integrations(
+                self.group_dir,
+                inst,
+                ClientIntegrationsSource(self.client),
+                self.transports,
+            )
+            if res.state == "removed":
+                self._installed = None
+            elif res.state == "refreshed":
+                self._installed = res.installed
+
+    async def on_lease_changed(
+        self, _task: ClaimedTask, leases: Mapping[Role, AccountLease]
+    ) -> None:
+        self._leases.update(leases)
+
+    # -- before_terminal & after_attempt ----------------------------------------
+
+    async def before_terminal(
+        self, task: ClaimedTask, container: str, kind: str, text: str | None
+    ) -> str | None:
+        for relay in self._relays:
+            with contextlib.suppress(Exception):
+                await relay.drain(timeout_s=2.0)
+        if kind == "complete" and text:
+            await self._relay_pr_urls(task, text)
+        uploaded = await self._upload_stderr_tail(task, container)
+        if uploaded is not None and kind in ("fail", "exited", "session_lost") and text:
+            return inline_excerpt(
+                f"{text}; last output: ", uploaded, STDERR_TAIL_POINTER
+            )
+        return text
+
+    async def _relay_pr_urls(self, task: ClaimedTask, text: str) -> None:
+        for pr in pull_requests_of(task.project_repository, text):
+            url = str(pr["url"])
+            if url in self._pr_relayed:
+                continue
+            with contextlib.suppress(Exception):
+                await self.client.progress(
+                    task.id,
+                    task.attempt,
+                    f"Pull request opened: {url}",
+                    kind="pr_opened",
+                    data=pr,
+                )
+                self._pr_relayed.add(url)
+
+    async def _upload_stderr_tail(
+        self, task: ClaimedTask, container: str
+    ) -> str | None:
+        key = (task.id, task.attempt)
+        if self.docker_run is None or key in self._tail_uploaded:
+            return None
+        self._tail_uploaded.add(key)
+        try:
+            ev = await read_session_evidence(self.docker_run, container)
+            tail = session_tail(ev)
+            if not tail.text:
+                return None
+            await asyncio.wait_for(
+                self.client.attach(
+                    task.id,
+                    task.attempt,
+                    STDERR_TAIL_ARTIFACT,
+                    tail.text.encode("utf-8"),
+                    stderr_tail_media_type(tail),
+                    role="other",
+                ),
+                timeout=10.0,
+            )
+            return tail.text
+        except Exception as err:
+            log.warning("Could not store stderr-tail (%s): %s", task.id, str(err)[:200])
+            return None
+
+    async def after_attempt(self, task: ClaimedTask, *, completed: bool) -> None:
+        self._active = None
+        relays, self._relays = self._relays, []
+        for relay in relays:
+            with contextlib.suppress(Exception):
+                await relay.stop()
+        with contextlib.suppress(Exception):
+            await inputs_after_attempt(
+                self.client, self._held_inputs, task.id, task.attempt
+            )
+        self._held_inputs = None
+
+        await self._cleanup_integrations(task)
+        with contextlib.suppress(OSError):
+            await clear_process_file_async(Path(self.group_dir))
+        await self.workspace.after_attempt(task, completed=completed)
+
+    async def _cleanup_integrations(self, task: ClaimedTask) -> None:
+        self._installed = None
+        if self.transports.transport is not None:
+            with contextlib.suppress(Exception):
+                self.transports.transport.revoke(task.id, task.attempt)
+        if self.transports.mcp is not None:
+            with contextlib.suppress(Exception):
+                self.transports.mcp.revoke(task.id, task.attempt)
+        if self.transports.session_mcp is not None:
+            with contextlib.suppress(Exception):
+                await self.transports.session_mcp.set({})
+        if is_canonical_task_id(task.id):
+            with contextlib.suppress(Exception):
+                await remove_task_integrations(self.group_dir, task.id)

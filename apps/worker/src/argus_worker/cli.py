@@ -3,12 +3,17 @@
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 from collections.abc import Sequence
 
 from argus_worker.api_client import ArgusClient
 from argus_worker.config import ConfigError, WorkerSettings
+from argus_worker.hooks import NativeAttemptHooks, docker_run_adapter
+from argus_worker.integrations.install import IntegrationTransports
+from argus_worker.integrations.mcp import mcp_broker_from_env
+from argus_worker.integrations.route import kubernetes_route_from_env
 from argus_worker.loop import Worker
 from argus_worker.runner import ContainerRunner, SubprocessDocker
 from argus_worker.sessions.base import SessionFactory
@@ -24,16 +29,33 @@ def install_signals(worker: Worker, loop: asyncio.AbstractEventLoop) -> None:
 
 async def serve(settings: WorkerSettings, factory: SessionFactory) -> None:
     client = ArgusClient(settings.api_url)
+    docker = SubprocessDocker()
     runner = ContainerRunner(
-        SubprocessDocker(),
+        docker,
         settings.instance_id,
         forbidden_values=[settings.bootstrap_token],
     )
-    worker = Worker(settings, client, factory, runner)
+    opts = settings.options
+    route = kubernetes_route_from_env(os.environ)
+    broker = mcp_broker_from_env(os.environ)
+    hooks = NativeAttemptHooks(
+        client,
+        group_dir=f"{opts.workspaces_root}/{settings.instance_id}",
+        checkpoint_dir=opts.checkpoint_dir,
+        recovery_dir=opts.workspace_recovery_dir,
+        docker_run=docker_run_adapter(docker),
+        transports=IntegrationTransports(transport=route, mcp=broker),
+        runtime_providers=factory.runtime_providers,
+        git_proxy_url=settings.proxy_connect_url,
+        git_ca_path=settings.proxy_ca_file,
+    )
+    worker = Worker(settings, client, factory, runner, hooks=hooks)
     install_signals(worker, asyncio.get_running_loop())
     try:
         await worker.run()
     finally:
+        await broker.close()
+        await route.close()
         await client.aclose()
 
 

@@ -6,6 +6,8 @@ Every method is one call the NanoClaw channel makes (`integrations/nanoclaw/argu
 transient failure.
 """
 
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Literal
 
@@ -141,6 +143,7 @@ class ArgusClient:
         timeout_s: float = 60.0,
     ) -> None:
         self.token = token
+        self.agent_id: str | None = None
         self._http = httpx.AsyncClient(
             base_url=url.rstrip("/") + "/api", transport=transport, timeout=timeout_s
         )
@@ -205,6 +208,7 @@ class ArgusClient:
         )
         registration = Registration.model_validate(data)
         self.token = registration.token
+        self.agent_id = str(registration.agent.get("id") or "") or None
         return registration
 
     async def heartbeat(
@@ -445,6 +449,93 @@ class ArgusClient:
 
     async def provisional_usage(self, account_id: str, body: dict[str, Any]) -> None:
         await self._call("POST", f"/accounts/{account_id}/usage/provisional", body)
+
+    # -- workspace, checkpoint and task inputs -------------------------------------
+
+    async def report_checkpoint(
+        self, task_id: str, attempt: int, state: str, detail: str | None = None
+    ) -> dict[str, Any]:
+        """POST /tasks/{id}/attempts/{attempt}/checkpoint (task-finalization 3.3)."""
+        body: dict[str, Any] = {"state": state}
+        if detail:
+            body["detail"] = detail[:200]
+        return await self._call(
+            "POST", f"/tasks/{task_id}/attempts/{attempt}/checkpoint", body
+        )
+
+    async def attest_checkpoint(
+        self, task_id: str, attempt: int, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        """POST .../checkpoint/attest (admin token; task-finalization 3.3.1)."""
+        return await self._call(
+            "POST", f"/tasks/{task_id}/attempts/{attempt}/checkpoint/attest", body
+        )
+
+    async def prior_workspaces(self, task_id: str, attempt: int) -> list[Any]:
+        data = await self._call(
+            "GET", f"/tasks/{task_id}/prior-workspaces", params={"attempt": attempt}
+        )
+        return data if isinstance(data, list) else []
+
+    async def observe_wip(
+        self, task_id: str, attempt: int, summary: str, ref: str
+    ) -> dict[str, Any]:
+        """POST /tasks/{id}/observations with a WIP reference; the answer carries the
+        task's effective `continuation`."""
+        data = await self._call(
+            "POST",
+            f"/tasks/{task_id}/observations",
+            {"attempt": attempt, "wip": {"summary": summary, "ref": ref}},
+        )
+        return data if isinstance(data, dict) else {}
+
+    async def integrations_status(self, task_id: str, attempt: int) -> list[Any]:
+        """GET /tasks/{id}/integrations/status: the non-secret state of every
+        integration the task opted into (integrations spec 3.6)."""
+        data = await self._call(
+            "GET", f"/tasks/{task_id}/integrations/status", params={"attempt": attempt}
+        )
+        return data if isinstance(data, list) else []
+
+    async def integrations_credential(
+        self, task_id: str, integration_id: str, attempt: int, secret_version: int
+    ) -> dict[str, Any]:
+        """POST /tasks/{id}/integrations/{iid}/credential: the one answer with a token.
+        The caller never logs it."""
+        data = await self._call(
+            "POST",
+            f"/tasks/{task_id}/integrations/{integration_id}/credential",
+            {"attempt": attempt, "secret_version": secret_version},
+        )
+        return data if isinstance(data, dict) else {}
+
+    async def list_inputs(self, task_id: str) -> Any:
+        return await self._call("GET", f"/tasks/{task_id}/inputs")
+
+    @asynccontextmanager
+    async def input_content(
+        self, artifact_id: str, range_header: str | None = None
+    ) -> AsyncGenerator[httpx.Response]:
+        """GET /artifacts/{id}/content as an unbuffered stream. A status is not an
+        error here: a Range answer and its headers reach the caller as they are."""
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        if range_header:
+            headers["Range"] = range_header
+        async with self._http.stream(
+            "GET", f"/artifacts/{artifact_id}/content", headers=headers
+        ) as res:
+            yield res
+
+    async def input_receipt(
+        self, task_id: str, artifact_id: str, attempt: int, receipt: dict[str, Any]
+    ) -> None:
+        """POST /tasks/{id}/inputs/{artifact_id}/receipt; the caller treats it as best
+        effort."""
+        await self._call(
+            "POST",
+            f"/tasks/{task_id}/inputs/{artifact_id}/receipt",
+            {"attempt": attempt, **receipt},
+        )
 
 
 __all__ = [

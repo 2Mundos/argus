@@ -59,10 +59,14 @@ class WorkerSettings:
         node_id = env.get("ARGUS_NODE_ID", "").strip() or socket.gethostname()
         name = env.get("ARGUS_WORKER_NAME", "").strip() or f"worker-{node_id}"
         seccomp = env.get("ARGUS_WORKER_SECCOMP", "").strip()
+        checkpoint_dir = env.get("ARGUS_CHECKPOINT_DIR", "").strip() or None
+        recovery_dir = env.get("ARGUS_WORKSPACE_RECOVERY_DIR", "").strip() or None
         try:
             options = WorkerOptions(
                 workspaces_root=_required(env, "ARGUS_WORKSPACES_ROOT"),
                 agent_image=_required(env, "ARGUS_AGENT_IMAGE"),
+                checkpoint_dir=checkpoint_dir,
+                workspace_recovery_dir=recovery_dir,
                 keep_alive=env.get("ARGUS_KEEP_ALIVE", "1") != "0",
             )
         except ValueError as err:

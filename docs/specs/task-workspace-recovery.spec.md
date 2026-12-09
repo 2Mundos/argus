@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-28
-updated: 2026-12-03
+updated: 2026-12-09
 ---
 
 # Task workspace recovery: node-local preservation across NanoClaw instances
@@ -21,6 +21,8 @@ not replace them.
 The scope is the Argus API (preserve/list/verify routes and operator CLI), the
 shared pool mount and channel restore (`integrations/nanoclaw/argus-workspace-recovery.ts`),
 and the extension to [task workspace](task-workspace.spec.md) 3.7 fencing.
+
+**Native worker.** `apps/worker/` ports the checkpoint, restore, preservation restore, fence and attest-side calls (`argus_worker.workspace.checkpoint`, `.recovery`, `.checkout`) with the same server-visible calls, refusal reasons and fencing outcomes ([native worker](native-worker.spec.md), Phase 3d). Server-side readers and rules are unchanged.
 
 # 2. Non-Goals
 

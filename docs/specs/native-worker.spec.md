@@ -252,7 +252,18 @@ functional until Phase 6:
    Credential Proxy wiring (`wiring.py`), recorded-transcript failure/usage
    parsers (`failures.py`, `usage.py`), dynamic per-lease engine switching in
    `loop.py` / `runner.py`, and parity/unit suites in `apps/worker/tests/sessions/`.
-   Not done: workspace, checkpoint, relay and delivery code (3d), the launcher,
+   Step 3d is done in `apps/worker/`:
+   `workspace/` (checkout and repo preflight, checkpoint, recovery, task inputs,
+   guard), `relays/` (changes, usage, provisional usage, milestones, attach,
+   command blocked, task signals, stderr tail, PR URLs; claim-fenced, spooled,
+   replayed after a restart), `integrations/` (scoped MCP broker, Kubernetes task
+   route) and `delivery.py` (forge review metadata, delivery handoff, merge auth,
+   git identity), with parity tests ported from `integrations/nanoclaw/*.test.ts`.
+   The loop gained additive `AttemptHooks` (`before_start`, `after_attempt`, plus
+   optional lifecycle hooks `on_startup`, `container_env`, `on_started`,
+   `on_heartbeat`, `on_lease_changed`, `before_terminal` wired by
+   `NativeAttemptHooks` in `hooks.py`); the after-attempt checkpoint step also
+   runs when the claim is already gone. Not done: the launcher,
    the dashboard source and the engines catalog (3e; NanoClaw ids only until a
    worker can run).
 5. **Phase 4 (Shadow Dogfooding & Parity Gate):** Run `argus-worker` on preview

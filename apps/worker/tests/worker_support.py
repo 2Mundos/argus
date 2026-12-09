@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -108,10 +109,13 @@ class FakeArgus:
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
         key = f"{request.method} {request.url.path.removeprefix('/api')}"
-        if key.startswith(("POST /tasks/t", "PUT /tasks/t")):
+        if re.match(r"(POST|PUT) /tasks/(?!claim)[^/]+/", key):
             parts = key.split("/")
             key = f"{parts[0]}/tasks/{{id}}/{parts[-1]}"
-        body = json.loads(request.content) if request.content else {}
+        try:
+            body = json.loads(request.content) if request.content else {}
+        except ValueError:
+            body = {"raw": request.content.decode("utf-8", errors="replace")}
         self.calls.append((key, body))
         reply = self._next(key, body)
         hook = self.hooks.get(key)
