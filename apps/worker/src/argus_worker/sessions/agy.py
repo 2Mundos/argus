@@ -17,6 +17,8 @@ from argus_worker.sessions.engine import Command, Outcome, Run
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.failures import (
     agy_auth_rejected,
+    agy_quota_notice,
+    agy_stream_quota_notice,
     is_agy_auth_message,
     json_objects,
 )
@@ -56,19 +58,21 @@ class AgyEngine:
 
     def parse(self, result: ExecResult, now: datetime) -> Outcome:
         usage = parse_usage("agy", result.stdout)
-        final = next(
-            (
-                e
-                for e in reversed(json_objects(result.stdout))
-                if e.get("event") == "result"
-            ),
-            None,
-        )
+        events = json_objects(result.stdout)
+        final = next((e for e in reversed(events) if e.get("event") == "result"), None)
         body = final.get("result") if final else None
         if isinstance(body, dict) and body.get("status") == "SUCCESS":
             text = body.get("response")
             if isinstance(text, str) and is_agy_auth_message(text):
                 return Outcome("auth", text, usage=usage)
+            # agy ends a spent plan as a normal turn: the notice is the response, or the
+            # response is empty after the notice was streamed.
+            notice = agy_quota_notice(text)
+            if notice is None and not (isinstance(text, str) and text.strip()):
+                notice = agy_stream_quota_notice(events)
+            hit = classify_quota(notice, "google", now) if notice else None
+            if hit is not None:
+                return Outcome("quota", hit.reason, hit, usage=usage)
             return Outcome(
                 "complete", text if isinstance(text, str) else "", usage=usage
             )

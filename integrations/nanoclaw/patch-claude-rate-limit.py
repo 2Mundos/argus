@@ -163,6 +163,13 @@ AGY_AUTH_BLOCK = (
     "    return { provider: 'agy', kind: 'auth_expired' };\n"
     "  }\n"
 )
+# agy's quota notice: the overlay fails that turn with `agy_quota_exhausted: <bounded notice>`.
+AGY_QUOTA_BLOCK = (
+    "  if (providerName === 'agy' && error?.startsWith('agy_quota_exhausted:')) {\n"
+    "    const notice = error.slice('agy_quota_exhausted:'.length).trim().slice(0, 200);\n"
+    "    return { provider: 'agy', kind: 'rate_limit', ...(notice ? { notice } : {}) };\n"
+    "  }\n"
+)
 CLAUDE_IMPORT = "import { claudeRateLimitFailure, claudeAuthExpiredFailure } from './providers/claude-rate-limit.js';\n"
 CODEX_IMPORT = (
     "import { codexUsageLimitFailure } from './providers/codex-usage-limit.js';\n"
@@ -306,6 +313,11 @@ def main(root: Path) -> None:
                 "agy auth expired",
                 CODEX_USAGE_BLOCK,
                 CODEX_USAGE_BLOCK + AGY_AUTH_BLOCK,
+            ),
+            (
+                "agy quota exhausted",
+                AGY_AUTH_BLOCK,
+                AGY_AUTH_BLOCK + AGY_QUOTA_BLOCK,
             ),
         ],
     )

@@ -328,6 +328,9 @@ functional until Phase 6:
    Credential Proxy wiring (`wiring.py`), recorded-transcript failure/usage
    parsers (`failures.py`, `usage.py`), dynamic per-lease engine switching in
    `loop.py` / `runner.py`, and parity/unit suites in `apps/worker/tests/sessions/`.
+   `agy.py` classifies Agy's "Individual quota reached" turn (as the response, as
+   `result.error`, or as an empty response after the streamed notice) as `quota` with
+   its relative reset, so a spent Agy account requeues instead of stalling.
    Step 3d is done in `apps/worker/`:
    `workspace/` (checkout and repo preflight, checkpoint, recovery, task inputs,
    guard), `relays/` (changes, usage, provisional usage, milestones, attach,

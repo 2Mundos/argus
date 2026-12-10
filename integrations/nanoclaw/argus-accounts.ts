@@ -1745,11 +1745,12 @@ const QUOTA_NOTICES: Array<{ provider: string; pattern: RegExp }> = [
     pattern: /^(?:http\s*)?(?:402|429)\b|^(?:insufficient credits|payment required|rate limit)/i,
   },
   // Google / Antigravity (`agy`): HTTP 402 (prepayment credits depleted) and
-  // 429 / RESOURCE_EXHAUSTED (capacity / quota / rate limit).
+  // 429 / RESOURCE_EXHAUSTED (capacity / quota / rate limit), and agy's own
+  // "Individual quota reached. ... Resets in 74h28m41s."
   {
     provider: "google",
     pattern:
-      /^(?:http\s*)?(?:402|429)\b|^resource_exhausted\b|^(?:prepayment credits are depleted|out of credits|quota exceeded|you have exhausted your capacity|exhausted your capacity|rate limit)\b/i,
+      /^(?:http\s*)?(?:402|429)\b|^resource_exhausted\b|^individual quota reached\b|^(?:prepayment credits are depleted|out of credits|quota exceeded|you have exhausted your capacity|exhausted your capacity|rate limit)\b/i,
   },
 ];
 
@@ -1772,12 +1773,41 @@ function parseZonedIso(text: string): string | undefined {
   return Number.isNaN(when.getTime()) ? undefined : when.toISOString();
 }
 
+const MAX_RELATIVE_RESET_MS = 30 * 86_400_000;
+const RELATIVE_UNIT_MS: Record<string, number> = {
+  d: 86_400_000,
+  h: 3_600_000,
+  m: 60_000,
+  s: 1000,
+};
+
+/**
+ * "Resets in 74h28m41s" (any of d/h/m/s, each at most once): `now` plus the duration.
+ * Undefined for a zero or over-30-day duration or any other wording, never a guess.
+ */
+function parseRelativeReset(body: string, now: Date): string | undefined {
+  const m = /\bresets\s+in\s+((?:\d{1,6}\s*[dhms]\s*){1,4})(?!\w)/i.exec(body);
+  if (!m) return undefined;
+  const seen = new Set<string>();
+  let ms = 0;
+  for (const part of m[1]!.matchAll(/(\d+)\s*([dhms])/gi)) {
+    const unit = part[2]!.toLowerCase();
+    if (seen.has(unit)) return undefined;
+    seen.add(unit);
+    ms += Number(part[1]) * RELATIVE_UNIT_MS[unit]!;
+  }
+  if (ms <= 0 || ms > MAX_RELATIVE_RESET_MS) return undefined;
+  return new Date(now.getTime() + ms).toISOString();
+}
+
 /**
  * When a quota notice says the limit resets: "(resets <ISO with zone>)" or a UTC
  * clock time ("resets 11:50pm (UTC)", the next such time strictly after `now`).
  * Undefined when absent, zoneless or unparsable.
  */
 function parseResetTime(body: string, now: Date): string | undefined {
+  const relative = parseRelativeReset(body, now);
+  if (relative) return relative;
   const iso = /\(resets ([^()]{1,64})\)/i.exec(body);
   if (iso) {
     const when = parseZonedIso(iso[1]!);
@@ -1878,6 +1908,7 @@ export function describeLogTail(logTail: string, lines = 3, limit = 300): string
 const STRUCTURED_AUTH_EXPIRED_REASON = "OpenAI/Codex authentication expired";
 const STRUCTURED_CLAUDE_AUTH_REASON = "Claude authentication failed";
 const STRUCTURED_CODEX_LIMIT_REASON = "Codex usage limit reached";
+const STRUCTURED_AGY_LIMIT_REASON = "Antigravity (agy) individual quota reached";
 /** Fixed text for an agy 401 that survived the credential refresh; not account evidence. */
 export const STRUCTURED_AGY_AUTH_REASON =
   "Antigravity (agy) rejected the Google credential and the refreshed one";
@@ -1917,6 +1948,9 @@ function rateLimitReason(resetsAt: unknown): {
  * `{provider:"agy", kind:"auth_expired"}` against a held `google` account is a plain
  * `failed` with a fixed reason, never `auth_rejected` (overlays/agy-provider.ts; only
  * `409 credential_refresh_rejected` is permanent).
+ * `{provider:"agy", kind:"rate_limit", notice?, reset_text?}` against a held `google`
+ * account is agy's "Individual quota reached" notice: exhausted until the parsed reset
+ * (absolute or relative; else `ambiguous` with its words).
  * Anything else (unknown value, other account provider, bad shape) is not a decision: null. The
  * reason is the sanitized notice when given, else a fixed text; a reset counts only
  * with a zone.
@@ -1978,6 +2012,21 @@ export function classifyProviderFailure(
       ...reset,
     };
   }
+  if (accountProvider === "google" && provider === "agy" && kind === "rate_limit") {
+    const text = typeof notice === "string" ? sanitizeNotice(notice, 200) : "";
+    let reset: ResetInfo = text ? parseReset(noticeBody(text), now) : { resetStatus: "absent" };
+    if (!reset.resetText && typeof reset_text === "string") {
+      const words = sanitizeNotice(reset_text, 80);
+      if (words) reset = { ...reset, resetText: words, resetStatus: "ambiguous" };
+    }
+    return {
+      kind: "exhausted",
+      reason: text || STRUCTURED_AGY_LIMIT_REASON,
+      code: "quota_exhausted",
+      source: "structured",
+      ...reset,
+    };
+  }
   if (accountProvider === "anthropic" && provider === "claude" && kind === "rate_limit") {
     return {
       kind: "exhausted",
@@ -1992,11 +2041,13 @@ export function classifyProviderFailure(
 /** Timestamp and `[level]` tags a log line may open with, before the error text. */
 const LOG_LINE_LEAD = /^(?:\[[^\]]*\]\s*|\d{4}-\d\d-\d\d[T ]\S+\s+)+/;
 
+const AGY_QUOTA_LINE = /^individual quota reached(?:[.!]|$)/i;
+
 /**
  * The provider's own limit line in the agent log tail, for runs whose notice is
  * only the generic placeholder. Claude Code: `Rate limit [window] (resets <ISO>)` or
  * `You've hit your session|usage|weekly limit · resets 2am (UTC)` (the next such UTC
- * time after `now`). Codex: an error line (or structured error) carrying the usage-limit sentence or code. The last
+ * time after `now`). Codex: an error line (or structured error) carrying the usage-limit sentence or code. Google: agy's "Individual quota reached" line. The last
  * occurrence wins; only the held account's own provider is affected. The reason is
  * rebuilt from the parsed reset (Claude) or sanitized (Codex), never the raw log.
  */
@@ -2013,6 +2064,19 @@ export function classifyLogTail(
       const envelope = text.startsWith("{") && /^\{\s*"error"\s*:|"codexErrorInfo"/.test(text);
       if (!envelope && !NOTICE_PREFIX.test(text)) continue;
       const found = classifyFailure(text, "openai", now);
+      if (found.kind === "exhausted") return { ...found, source: "log" };
+    }
+    return null;
+  }
+  if (accountProvider === "google") {
+    // agy's own notice as a log line of its own (possibly in the runner's undelivered wrapper).
+    for (const line of logTail.split("\n").reverse()) {
+      const text = line
+        .trim()
+        .replace(LOG_LINE_LEAD, "")
+        .replace(/^<undelivered_(?:text|message)\b[^>]*>\s*/i, "");
+      if (!AGY_QUOTA_LINE.test(text)) continue;
+      const found = classifyFailure(text, "google", now);
       if (found.kind === "exhausted") return { ...found, source: "log" };
     }
     return null;

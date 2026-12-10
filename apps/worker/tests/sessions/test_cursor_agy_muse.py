@@ -1,7 +1,7 @@
 """CursorEngine, AgyEngine, and MuseEngine adapter tests."""
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -208,6 +208,62 @@ def test_agy_engine_api_key_and_oauth_modes_and_parse() -> None:
         NOW,
     )
     assert not_quota.kind == "fail"
+
+    # agy's spent plan is a normal SUCCESS turn: the notice as the response, wrapped in
+    # the runner's undelivered quote, or an empty response after the streamed notice.
+    notice = (
+        "Individual quota reached. Please upgrade your subscription to increase your "
+        "limits. Resets in 74h28m41s."
+    )
+
+    def success(response: str) -> dict:
+        return {
+            "event": "result",
+            "result": {"status": "SUCCESS", "response": response},
+        }
+
+    def streamed(text: str) -> dict:
+        return {
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "state": "DONE",
+                "text_delta": text,
+            },
+        }
+
+    def stdout(*events: dict) -> str:
+        return "\n".join(json.dumps(e) for e in events)
+
+    for out in (
+        stdout(success(notice)),
+        stdout(success(f"<undelivered_text>{notice}</undelivered_text>")),
+        stdout(streamed(notice), success("")),
+        stdout(streamed(notice), {"event": "result", "result": {"status": "SUCCESS"}}),
+        stdout({"event": "result", "result": {"status": "ERROR", "error": notice}}),
+    ):
+        spent = eng.parse(ExecResult(0, out, ""), NOW)
+        assert spent.kind == "quota", out
+        assert spent.quota is not None and spent.quota.code == "quota_exhausted"
+        assert spent.quota.until == NOW + timedelta(hours=74, minutes=28, seconds=41)
+        assert spent.quota.reset_status == "stated"
+
+    # Prose about the notice, a real answer after it, and a 401 are not quota.
+    for out, kind in (
+        (
+            stdout(
+                success("The docs say Individual quota reached when the plan is spent.")
+            ),
+            "complete",
+        ),
+        (stdout(streamed(notice), success("Done: all tests pass.")), "complete"),
+        (
+            stdout(streamed("I saw Individual quota reached in the log."), success("")),
+            "complete",
+        ),
+        (stdout(success("⚠ UNAUTHENTICATED: Expected OAuth 2 access token.")), "auth"),
+    ):
+        assert eng.parse(ExecResult(0, out, ""), NOW).kind == kind, out
 
 
 def test_muse_engine_requires_model_uses_prompt_file_and_detects_auth() -> None:

@@ -8,7 +8,9 @@ import {
   AGY_SENTINEL_API_KEY,
   AgyAcpError,
   AgyProvider,
+  agyQuotaError,
   isAgyAuthRejected,
+  isAgyQuotaNotice,
   stageAgyAuth,
 } from "./agent-runner/src/providers/agy.js";
 import type { AgentQuery, ProviderEvent } from "./agent-runner/src/providers/types.js";
@@ -78,6 +80,29 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   }
   if (scenario === "unauthenticated") {
     chunk(p.sessionId, "⚠ UNAUTHENTICATED: Request had invalid authentication credentials. Expected OAuth 2 access token.", "m1");
+    return send({ id: m.id, result: { stopReason: "end_turn" } });
+  }
+  const notice = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 74h28m41s.";
+  if (scenario === "quota") {
+    chunk(p.sessionId, notice, "m1");
+    return send({ id: m.id, result: { stopReason: "end_turn" } });
+  }
+  if (scenario === "quota-wrapped") {
+    chunk(p.sessionId, "<undelivered_text>" + notice + "</undelivered_text>", "m1");
+    return send({ id: m.id, result: { stopReason: "end_turn" } });
+  }
+  if (scenario === "quota-then-empty") {
+    chunk(p.sessionId, notice, "m1");
+    chunk(p.sessionId, "  ", "m2");
+    return send({ id: m.id, result: { stopReason: "end_turn" } });
+  }
+  if (scenario === "quota-then-answer") {
+    chunk(p.sessionId, notice, "m1");
+    chunk(p.sessionId, "Retried and finished.", "m2");
+    return send({ id: m.id, result: { stopReason: "end_turn" } });
+  }
+  if (scenario === "quota-prose") {
+    chunk(p.sessionId, "Individual quota reached is what agy prints when the plan is spent, so I reworded the docs.", "m1");
     return send({ id: m.id, result: { stopReason: "end_turn" } });
   }
   chunk(p.sessionId, "before the tool", "m1");
@@ -325,6 +350,64 @@ describe("Agy ACP provider", () => {
     expect(error).toBeUndefined();
     const ended = events.filter((event) => event.type === "result");
     expect(ended).toEqual([{ type: "result", text: null, isError: true, error: AGY_AUTH_EXPIRED }]);
+  });
+});
+
+describe("agy quota notice", () => {
+  const notice =
+    "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 74h28m41s.";
+  const marker = {
+    type: "result",
+    text: null,
+    isError: true,
+    error: `agy_quota_exhausted: ${notice}`,
+  };
+
+  it.each(["quota", "quota-wrapped", "quota-then-empty"])(
+    "fails a %s turn with the bounded quota marker, not as a result",
+    async (scenario) => {
+      const query = provider(scenario).query({ prompt: "hi", cwd: dir });
+      query.end();
+      const { events, error } = await collect(query);
+      expect(error).toBeUndefined();
+      expect(events.filter((event) => event.type === "result")).toEqual([marker]);
+    },
+  );
+
+  it("keeps a later real answer and prose about the notice as results", async () => {
+    for (const [scenario, text] of [
+      ["quota-then-answer", "Retried and finished."],
+      [
+        "quota-prose",
+        "Individual quota reached is what agy prints when the plan is spent, so I reworded the docs.",
+      ],
+    ] as const) {
+      const query = provider(scenario).query({ prompt: "hi", cwd: dir });
+      query.end();
+      const { events } = await collect(query);
+      expect(events.filter((event) => event.type === "result")).toEqual([{ type: "result", text }]);
+    }
+  });
+
+  it.each([
+    [notice, true],
+    [`  ${notice}\n`, true],
+    [`<undelivered_text>${notice}</undelivered_text>`, true],
+    ["Individual quota reached. Resets at 2026-12-13T10:00:00Z.", true],
+    ["Individual quota reached", true],
+    ["I saw 'Individual quota reached' in the log.", false],
+    ["Individual quota reached is what agy prints.\nSecond paragraph.", false],
+    ["Individual quotas reached by tenants are listed below.", false],
+    [`${notice} ${"x".repeat(700)}`, false],
+    ["", false],
+  ])("isAgyQuotaNotice %j -> %s", (text, expected) => {
+    expect(isAgyQuotaNotice(text)).toBe(expected);
+  });
+
+  it("bounds and sanitizes the marker copy", () => {
+    const error = agyQuotaError(`Individual quota reached.\u0007 ${"y".repeat(500)}`);
+    expect(error.startsWith("agy_quota_exhausted: Individual quota reached. yyy")).toBe(true);
+    expect(error.length).toBe("agy_quota_exhausted: ".length + 200);
   });
 });
 

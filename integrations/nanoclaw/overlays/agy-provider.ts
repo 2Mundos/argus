@@ -75,6 +75,45 @@ export function isAgyAuthRejected(message: string): boolean {
   );
 }
 
+/**
+ * The `error` prefix of a turn that agy answered with its quota notice. The text after
+ * the colon is a sanitized copy of the notice (at most 200 characters); the poll loop
+ * (patch-claude-rate-limit.py) turns it into `{provider:"agy", kind:"rate_limit", notice}`.
+ */
+export const AGY_QUOTA_EXHAUSTED = "agy_quota_exhausted";
+
+const AGY_QUOTA_NOTICE_CHARS = 200;
+
+/** The notice text of a message, unwrapped from the runner's `<undelivered_text>` quote. */
+function agyNoticeText(message: string): string {
+  return message
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/^\s*<undelivered_(?:text|message)\b[^>]*>/i, "")
+    .replace(/<\/undelivered_(?:text|message)>\s*$/i, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+/**
+ * Whether the whole assistant message is agy's quota notice ("Individual quota reached.
+ * Please upgrade your subscription to increase your limits. Resets in 74h28m41s.",
+ * recorded from agy 1.5.x). Like `isAgyAuthRejected` it must be the entire short
+ * single-line message and open with the sentence, so a model discussing quotas never
+ * matches.
+ */
+export function isAgyQuotaNotice(message: string): boolean {
+  const raw = message.trim();
+  if (raw.length > 600 || /\n\s*\S/.test(raw.replace(/<\/?undelivered_[a-z]+[^>]*>/gi, ""))) {
+    return false;
+  }
+  return /^individual quota reached(?:[.!]|$)/i.test(agyNoticeText(raw));
+}
+
+/** The turn `error` for a quota notice: the marker and a bounded copy of the notice. */
+export function agyQuotaError(message: string): string {
+  return `${AGY_QUOTA_EXHAUSTED}: ${agyNoticeText(message).slice(0, AGY_QUOTA_NOTICE_CHARS)}`;
+}
+
 type Json = Record<string, unknown>;
 
 export interface AgyRuntime {
@@ -475,6 +514,8 @@ export class AgyProvider implements AgentProvider {
     let message = "";
     let messageId: unknown;
     let afterTool = false;
+    // A quota notice seen earlier in the turn, when the turn then ends without final text.
+    let quotaError: string | null = null;
 
     connection.onUpdate = (update) => {
       buffer.push({ type: "activity" });
@@ -482,7 +523,10 @@ export class AgyProvider implements AgentProvider {
       if (update?.sessionUpdate === "agent_message_chunk") {
         const content = update.content as { type?: string; text?: string } | undefined;
         if (content?.type === "text" && content.text) {
-          if (afterTool || update.messageId !== messageId) message = "";
+          if (afterTool || update.messageId !== messageId) {
+            if (isAgyQuotaNotice(message)) quotaError = agyQuotaError(message);
+            message = "";
+          }
           afterTool = false;
           messageId = update.messageId;
           message += content.text;
@@ -528,6 +572,14 @@ export class AgyProvider implements AgentProvider {
     }
     if (isAgyAuthRejected(message)) {
       yield { type: "result", text: null, isError: true, error: AGY_AUTH_EXPIRED };
+      return;
+    }
+    if (isAgyQuotaNotice(message)) {
+      yield { type: "result", text: null, isError: true, error: agyQuotaError(message) };
+      return;
+    }
+    if (quotaError && !message.trim()) {
+      yield { type: "result", text: null, isError: true, error: quotaError };
       return;
     }
     yield { type: "result", text: message || null };

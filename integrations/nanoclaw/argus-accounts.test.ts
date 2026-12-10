@@ -2034,6 +2034,79 @@ describe("classifyProviderFailure for agy", () => {
   });
 });
 
+describe("classifyProviderFailure for an agy quota notice", () => {
+  const notice =
+    "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 74h28m41s.";
+  const now = new Date("2026-10-20T00:00:00Z");
+
+  it("exhausts a google account until the parsed relative reset", () => {
+    expect(
+      classifyProviderFailure({ provider: "agy", kind: "rate_limit", notice }, "google", now),
+    ).toEqual({
+      kind: "exhausted",
+      reason: notice,
+      until: "2026-10-23T02:28:41.000Z",
+      code: "quota_exhausted",
+      source: "structured",
+      resetStatus: "stated",
+      resetText: "in 74h28m41s",
+    });
+  });
+
+  it("keeps the provider's words for an unusable reset and is fixed-text when bare", () => {
+    const long = classifyProviderFailure(
+      { provider: "agy", kind: "rate_limit", notice: "Individual quota reached. Resets in 800h." },
+      "google",
+      now,
+    );
+    expect(long).toMatchObject({
+      kind: "exhausted",
+      resetStatus: "ambiguous",
+      resetText: "in 800h",
+    });
+    expect((long as { until?: string }).until).toBeUndefined();
+    expect(
+      classifyProviderFailure({ provider: "agy", kind: "rate_limit" }, "google"),
+    ).toMatchObject({
+      kind: "exhausted",
+      code: "quota_exhausted",
+      resetStatus: "absent",
+      reason: "Antigravity (agy) individual quota reached",
+    });
+  });
+
+  it("is no decision for another account provider, and a 401 never exhausts", () => {
+    expect(
+      classifyProviderFailure({ provider: "agy", kind: "rate_limit", notice }, "openai"),
+    ).toBeNull();
+    expect(classifyProviderFailure({ provider: "agy", kind: "auth_expired" }, "google")).toEqual({
+      kind: "failed",
+      reason: STRUCTURED_AGY_AUTH_REASON,
+    });
+  });
+
+  it("classifyLogTail reads the notice as a log line of its own, for a google account only", () => {
+    const tail = `[scratchpad] ${notice}\n`;
+    expect(classifyLogTail(tail, "google", now)).toMatchObject({
+      kind: "exhausted",
+      source: "log",
+      until: "2026-10-23T02:28:41.000Z",
+    });
+    expect(
+      classifyLogTail(
+        `2026-10-20T00:00:00Z <undelivered_text>${notice}</undelivered_text>`,
+        "google",
+        now,
+      ),
+    ).toMatchObject({ kind: "exhausted" });
+    expect(classifyLogTail(tail, "openai", now)).toBeNull();
+    expect(
+      classifyLogTail("prompt: the words Individual quota reached appear here\n", "google", now),
+    ).toBeNull();
+    expect(classifyLogTail("model said: Individual quota reached.\n", "google", now)).toBeNull();
+  });
+});
+
 describe("exchangeCursorApiKey", () => {
   it("refuses a response without a usable JWT accessToken", async () => {
     const bad = (body: unknown, status = 200) =>
