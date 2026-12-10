@@ -138,36 +138,6 @@ why you are here.
 - [Fleet health](specs/fleet-health.spec.md) — the Fleet tab: pool liveness, queue
   and run time, success rate, failures by reason, with `no data` when unknown
   Screenshot: [2026-10-20.fleet-health.screenshot.png](evidence/2026-10-20.fleet-health.screenshot.png)
-- [Native worker dogfood run, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-run.ref.md) — one
-  Phase 4 parity-gate task record
-- [Native worker dogfood run, claude Mode A, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-a.ref.md) — one
-  Phase 4 parity-gate task record for the claude engine
-- [Native worker dogfood run #2, claude Mode A, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-a-run2.ref.md) — one
-  Phase 4 parity-gate task record for the claude engine
-- [Native worker dogfood run #3, claude Mode A, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-a-run3.ref.md) — one
-  Phase 4 parity-gate task record for the claude engine
-- [Native worker dogfood run #4, claude Mode A, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-a-run4.ref.md) — one
-  Phase 4 parity-gate task record for the claude engine
-- [Native worker dogfood run #5, claude Mode A, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-a-run5.ref.md) — one
-  Phase 4 parity-gate task record for the claude engine
-- [Native worker dogfood run #6, claude Mode A, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-a-run6.ref.md) — one
-  Phase 4 parity-gate task record for the claude engine
-- [Native worker dogfood run #7, claude Mode A, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-a-run7.ref.md) — one
-  Phase 4 parity-gate task record for the claude engine
-- [Native worker dogfood run, claude Mode B, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-b.ref.md) — one
-  Phase 4 parity-gate task record for the claude engine in Mode B
-- [Native worker dogfood run #2, claude Mode B, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-b-run2.ref.md) — one
-  Phase 4 parity-gate task record for the claude engine in Mode B
-- [Native worker dogfood run #3, claude Mode B, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-b-run3.ref.md) — one
-  Phase 4 parity-gate task record for the claude engine in Mode B
-- [Native worker dogfood run #4, claude Mode B, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-b-run4.ref.md) — one
-  Phase 4 parity-gate task record for the claude engine in Mode B
-- [Native worker dogfood run #5, claude Mode B, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-b-run5.ref.md) — one
-  Phase 4 parity-gate task record for the claude engine in Mode B
-- [Native worker dogfood run #6, claude Mode B, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-b-run6.ref.md) — one
-  Phase 4 parity-gate task record for the claude engine in Mode B
-- [Native worker dogfood run #7, claude Mode B, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-b-run7.ref.md) — one
-  Phase 4 parity-gate task record for the claude engine in Mode B
 - [OneCLI cleanup](specs/onecli-cleanup.spec.md) — opt-in, dry-run-first deletion
   of the OneCLI agent and secrets of terminated NanoClaw instances
 - [Workspace cleanup](specs/workspace-cleanup.spec.md) — opt-in, dry-run-first
