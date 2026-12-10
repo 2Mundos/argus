@@ -314,7 +314,9 @@ Antigravity CLI (`argus-delegate agy`):
     `providerFailure {provider: "agy", kind: "rate_limit", notice}`, which exhausts
     the held `google` account (`quota_exhausted`, source `structured`) and advances
     the route through the usual quota path. A notice line in the agent log tail is
-    the fallback (`classifyLogTail`). The native worker's `agy.py` reads the same
+    the fallback (`classifyLogTail`); the host also reads it on every heartbeat of a claim
+    that holds a `google` account, so a turn that ended with no failure notice (the
+    reply only reached the log) still exhausts the account and moves the attempt on. The native worker's `agy.py` reads the same
     notice as the final `response`, as `result.error`, or as an empty response after
     an `agent_response` step carried it. A 401 is never an exhaustion.
   - **Relative reset.** `Resets in 74h28m41s` (any of `d`, `h`, `m`, `s`, each

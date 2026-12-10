@@ -5135,6 +5135,32 @@ describe("a Claude rate limit that only the structured field or the log shows", 
     expect(w.calls.some((c) => c.path.endsWith("/fail"))).toBe(false);
   });
 
+  it("an agy quota reply that never becomes a failure notice still exhausts the account and ends the attempt", async () => {
+    const G = googleApiKeyLease({ role: "engine" });
+    const w = world({ leases: [G, B], tasks: [task()] });
+    const h = harness(
+      w,
+      true,
+      {},
+      {
+        ...FAST_HEARTBEAT,
+        agentLogTail: async () =>
+          "agent output had no <message to=...> blocks\n[agy] Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 54h39m27s.\n",
+      },
+    );
+    live.push(h.adapter);
+    await h.adapter.setup(h.setup);
+    await until(() => w.calls.some((c) => /^\/accounts\/[^/]+\/exhausted$/.test(c.path)));
+    const report = w.calls.find((c) => /^\/accounts\/[^/]+\/exhausted$/.test(c.path))!;
+    expect(report.body).toMatchObject({
+      reason_code: "quota_exhausted",
+      reset_status: "stated",
+      attempt: 1,
+    });
+    expect(Date.parse(report.body.until)).toBeGreaterThan(Date.now() + 54 * 3600_000);
+    expect(w.calls.some((c) => c.path.endsWith("/fail"))).toBe(false);
+  });
+
   describe("a model FAIL directive after a harness-observed quota (spec 3.5)", () => {
     const directive = { kind: "chat", content: { text: "FAIL: stopped, the limit was hit" } };
 
