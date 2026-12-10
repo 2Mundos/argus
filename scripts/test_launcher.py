@@ -1835,7 +1835,9 @@ def _venv_env(env: Env, **extra: str) -> dict[str, str]:
 
 def _wait_for(path: Path) -> dict:
     deadline = time.monotonic() + 5.0
+    # check-tests: allow poll-loop — the detached fake worker has no completion signal
     while not path.is_file() and time.monotonic() < deadline:
+        # check-tests: allow sleep — same wait for the worker's capture file
         time.sleep(0.02)
     return json.loads(path.read_text())
 
