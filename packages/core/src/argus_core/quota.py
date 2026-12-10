@@ -148,9 +148,9 @@ _RESETS_CLOCK = re.compile(
     r"\bresets\s+(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?\s*\(UTC\)", re.I | re.A
 )
 _RESETS_IN = re.compile(
-    r"\bresets\s+in\s+((?:\d{1,6}\s*[dhms]\s*){1,4})(?!\w)", re.I | re.A
+    r"\bresets\s+in\s+((?:\d{1,6} ?[dhms] ?){1,4})(?!\w)", re.I | re.A
 )
-_DURATION_PART = re.compile(r"(\d+)\s*([dhms])", re.I | re.A)
+_DURATION_PART = re.compile(r"(\d{1,6}) ?([dhms])", re.I | re.A)
 _DURATION_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
 MAX_RELATIVE_RESET = timedelta(days=30)
 REASON_MAX = 500

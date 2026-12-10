@@ -1786,11 +1786,11 @@ const RELATIVE_UNIT_MS: Record<string, number> = {
  * Undefined for a zero or over-30-day duration or any other wording, never a guess.
  */
 function parseRelativeReset(body: string, now: Date): string | undefined {
-  const m = /\bresets\s+in\s+((?:\d{1,6}\s*[dhms]\s*){1,4})(?!\w)/i.exec(body);
+  const m = /\bresets\s+in\s+((?:\d{1,6} ?[dhms] ?){1,4})(?!\w)/i.exec(body);
   if (!m) return undefined;
   const seen = new Set<string>();
   let ms = 0;
-  for (const part of m[1]!.matchAll(/(\d+)\s*([dhms])/gi)) {
+  for (const part of m[1]!.matchAll(/(\d{1,6}) ?([dhms])/gi)) {
     const unit = part[2]!.toLowerCase();
     if (seen.has(unit)) return undefined;
     seen.add(unit);
