@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-03
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # Local workers
@@ -55,9 +55,10 @@ at the same version as Argus.
   (default `argus worker setup` keeps NanoClaw + OneCLI unchanged). This is the
   only way a native worker starts: the API, MCP and dashboard refuse to launch
   one (`409 worker_launch_host_only`) and only show status and remove the pool;
-  `argus worker remove` stops the host process. Phase 4 installs `argus-worker`
-  with `uv tool install` from the repository; Phase 5 ships it as a bundled `uv`
-  virtualenv ([native worker](native-worker.spec.md) 3.7, decisions 1 and 2).
+  `argus worker remove` stops the host process. Phase 5 installs the
+  released `argus-worker` into `$ARGUS_HOME/worker-venv` from release wheelhouse
+  artifacts; a source checkout falls back to `argus-worker` on `PATH`
+  ([native worker](native-worker.spec.md) 3.1 and 3.7).
 - No change to how the fleet starts, leases or isolates workers. The launcher
   produces the same settings `provision.sh` documents.
 

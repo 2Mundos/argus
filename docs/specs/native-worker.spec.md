@@ -1,7 +1,7 @@
 ---
 status: draft
 created: 2026-12-08
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -94,6 +94,25 @@ directly with `apps/api`:
   ([launcher](launcher.spec.md)) or `systemd`. It spawns ephemeral per-attempt
   task containers on the local Docker daemon via `docker` CLI / Docker API,
   eliminating Docker-socket bind mounts inside any container.
+- **Packaging: a bundled `uv` virtualenv.** A release carries one wheelhouse per
+  architecture, `argus-worker-wheelhouse-vX.Y.Z-{amd64,arm64}.tar.gz` with a `.sha256`
+  file: wheels of `argus-worker` and `argus-core` stamped with the release version, and
+  every third-party wheel `uv.lock` pins for `argus-worker` (hash-checked;
+  `scripts/build_worker_wheelhouse.py`, release job `worker-wheelhouse`). A package
+  with no wheel for the architecture is built from its sdist in CI, never on the host.
+  `argus worker setup --native` and `argus up` download the wheelhouse of
+  `ARGUS_VERSION` for the host architecture, verify the checksum, and run
+  `uv venv --python 3.12` plus `uv pip install --no-index --find-links` into
+  `$ARGUS_HOME/worker-venv`: offline except for the interpreter. A missing `uv`
+  stops with install instructions; nothing is installed silently. The venv version
+  must equal `ARGUS_VERSION` (`argus-worker --version`), else the launcher refuses and
+  names the fix. An upgrade builds the new venv beside the old one, checks it, and
+  swaps it in only after stopping the worker, then starts the worker from it; a failed
+  build changes nothing. `argus worker status` shows the venv version and
+  `argus worker remove --purge` deletes the venv. With no wheelhouse published for the
+  version (a source checkout) an `argus-worker` on `PATH`, installed with
+  `uv tool install ./apps/worker`, stays the fallback (3.7, decision 1); a bad checksum
+  or a venv of another version never falls back.
 - **Clean shutdown and liveness.** On `SIGTERM`/`SIGINT` or drain completion, the
   supervisor stops the active task container cleanly, flushes relays, and calls
   the agent deregistration endpoint before exiting, eliminating spurious
@@ -352,7 +371,9 @@ functional until Phase 6:
    the gate, not passes.
 6. **Phase 5 (Default Flip & Deprecation Release):** *Progress:* multi-arch
    `argus-worker-agent` images are published by `.github/workflows/release.yaml` and
-   pulled by the launcher (§3.2); the first real publish is the next tagged release.
+   pulled by the launcher (§3.2); the `argus-worker` wheelhouses and the venv install
+   (§3.1) are built; the first real publish is the next tagged release, and no
+   wheelhouse has been published or installed from a release yet.
    Make `argus-worker` +
    Credential Proxy + `builtin` orchestrator the default for one release cycle,
    provide `argus worker migrate`, and emit
@@ -376,9 +397,10 @@ functional until Phase 6:
 
 ## 3.7 Phase 4 decisions (2026-12-09)
 
-1. **Packaging.** Phase 4 installs `argus-worker` with `uv tool install` from
-   the repository and builds the agent image locally. Long term it ships as a
-   bundled `uv` virtualenv (Phase 5), not a single-file binary.
+1. **Packaging.** Releases ship `argus-worker` as a bundled `uv` virtualenv
+   built from the release wheelhouse (3.1), not a single-file binary. The Phase 4
+   `uv tool install ./apps/worker` from a checkout remains the fallback for
+   source/dev installs.
 2. **Host-launcher-only launch.** Worker pools are launched only by the host
    launcher (`argus worker setup --native`); the API, MCP and dashboard show
    their status and offer removal (3.3, Entry points). `argus worker remove`

@@ -13,6 +13,7 @@ from argus_core.logging import (
     unregister_redacted_secret,
 )
 
+from argus_worker import __version__
 from argus_worker.api_client import ArgusClient
 from argus_worker.config import ConfigError, WorkerSettings
 from argus_worker.hooks import NativeAttemptHooks, docker_run_adapter
@@ -78,6 +79,9 @@ async def serve(settings: WorkerSettings, factory: SessionFactory) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="argus-worker", description=__doc__)
     parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument(
+        "--version", action="version", version=f"argus-worker {__version__}"
+    )
     args = parser.parse_args(argv)
     try:
         settings = WorkerSettings.from_env()
