@@ -1592,11 +1592,12 @@ async function deliver(api, o, ctx) {
   };
 }
 
-// ---- attach ----
+// ---- attach and knowledge write ----
 // The worker holds no Argus credential. `attach` copies the file into the bridge's spool
 // directory, appends a request line, and waits for the receipt the Argus channel (host)
-// writes after it stored and verified the bytes (spec 3.10). Keep the file names and the
-// record shapes in step with argus-attach-relay.ts.
+// writes after it stored and verified the bytes (spec 3.10). `knowledge write` does the same
+// with a page body (spec 3.12). Keep the file names and the record shapes in step with
+// argus-attach-relay.ts and argus-knowledge-relay.ts.
 
 const ATTACH_PROTOCOL = 1;
 const ATTACH_CAPABILITY = "artifact-attach";
@@ -1605,6 +1606,33 @@ const ATTACH_RECEIPTS_FILE = "argus-task-attach-receipts.jsonl";
 const ATTACH_STATUS_FILE = "argus-task-attach-status.json";
 const ATTACH_SPOOL_DIR = "argus-task-attach-spool";
 const ATTACH_ROLES = ["report", "delegate_report", "policy_snapshot", "qa_receipt", "other"];
+const KNOWLEDGE_PROTOCOL = 1;
+const KNOWLEDGE_CAPABILITY = "knowledge-write";
+const KNOWLEDGE_REQUESTS_FILE = "argus-task-knowledge.jsonl";
+const KNOWLEDGE_RECEIPTS_FILE = "argus-task-knowledge-receipts.jsonl";
+const KNOWLEDGE_STATUS_FILE = "argus-task-knowledge-status.json";
+const KNOWLEDGE_SPOOL_DIR = "argus-task-knowledge-spool";
+const KNOWLEDGE_PROJECT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const ATTACH_BRIDGE = {
+  type: "attach",
+  capability: ATTACH_CAPABILITY,
+  protocol: ATTACH_PROTOCOL,
+  requests: ATTACH_REQUESTS_FILE,
+  receipts: ATTACH_RECEIPTS_FILE,
+  status: ATTACH_STATUS_FILE,
+  spool: ATTACH_SPOOL_DIR,
+  what: "file",
+};
+const KNOWLEDGE_BRIDGE = {
+  type: "knowledge",
+  capability: KNOWLEDGE_CAPABILITY,
+  protocol: KNOWLEDGE_PROTOCOL,
+  requests: KNOWLEDGE_REQUESTS_FILE,
+  receipts: KNOWLEDGE_RECEIPTS_FILE,
+  status: KNOWLEDGE_STATUS_FILE,
+  spool: KNOWLEDGE_SPOOL_DIR,
+  what: "page",
+};
 const ATTACH_DEFAULT_WAIT_S = 20;
 const ATTACH_POLL_MS = 500;
 const ATTACH_CHUNK = 1024 * 1024;
@@ -1612,8 +1640,9 @@ const ARTIFACT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 const ARTIFACT_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const HEX32 = /^[0-9a-f]{32}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
+const RECORD_ID = /^[A-Za-z0-9_-]{1,64}$/;
 /** Error codes that mean "refused by policy or state": exit 12, not worth retrying unchanged. */
-const ATTACH_REFUSED = new Set([
+const BRIDGE_REFUSED = new Set([
   "symlink",
   "not_regular",
   "outside_roots",
@@ -1630,7 +1659,7 @@ const ATTACH_REFUSED = new Set([
   "too_many",
 ]);
 
-class AttachError extends Error {
+class BridgeError extends Error {
   constructor(code, message, extra = {}) {
     super(message);
     this.code = code;
@@ -1679,20 +1708,20 @@ const inside = (root, file) => {
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 };
 
-function readBridgeStatus(dir) {
+function readBridgeStatus(dir, bridge) {
   const missing = (why) =>
-    new AttachError(
+    new BridgeError(
       "prerequisite_missing",
-      `capability ${ATTACH_CAPABILITY} is not available: ${why}. The Argus channel must offer it for the active attempt (${join(dir, ATTACH_STATUS_FILE)}); this image or channel may be too old, or no attempt is active. Nothing was stored; do not ask the orchestrator to read worker-local files.`,
-      { capability: ATTACH_CAPABILITY },
+      `capability ${bridge.capability} is not available: ${why}. The Argus channel must offer it for the active attempt (${join(dir, bridge.status)}); this image or channel may be too old, or no attempt is active. Nothing was stored; do not ask the orchestrator to read worker-local files.`,
+      { capability: bridge.capability },
     );
-  const status = readJson(join(dir, ATTACH_STATUS_FILE));
+  const status = readJson(join(dir, bridge.status));
   if (!status) throw missing("the channel's status file is absent or unreadable");
-  if (status.capability !== ATTACH_CAPABILITY)
+  if (status.capability !== bridge.capability)
     throw missing("the channel offers another capability");
-  if (status.v !== ATTACH_PROTOCOL)
+  if (status.v !== bridge.protocol)
     throw missing(
-      `attach protocol ${status.v} is not supported (this helper speaks ${ATTACH_PROTOCOL})`,
+      `${bridge.type} protocol ${status.v} is not supported (this helper speaks ${bridge.protocol})`,
     );
   if (
     typeof status.task_id !== "string" ||
@@ -1724,23 +1753,23 @@ function jsonLines(file) {
 }
 
 /** Open the file without following a final link, and check it is a plain file under a root. */
-function openSource(file, roots, dir, maxBytes) {
+function openSource(file, roots, dir, maxBytes, bridgeSpec) {
   let linkStat;
   try {
     linkStat = lstatSync(file);
   } catch {
-    throw new AttachError("not_found", `no such file: ${file}`);
+    throw new BridgeError("not_found", `no such file: ${file}`);
   }
   if (linkStat.isSymbolicLink())
-    throw new AttachError("symlink", "the path is a symbolic link; attach the real file");
+    throw new BridgeError("symlink", "the path is a symbolic link; use the real file");
   let real;
   try {
     real = realpathSync(file);
   } catch {
-    throw new AttachError("not_found", `no such file: ${file}`);
+    throw new BridgeError("not_found", `no such file: ${file}`);
   }
   if (!roots.some((root) => inside(root, real)))
-    throw new AttachError(
+    throw new BridgeError(
       "outside_roots",
       `the file is outside the allowed roots (${roots.join(", ") || "none"}); copy it under /workspace first`,
     );
@@ -1751,30 +1780,30 @@ function openSource(file, roots, dir, maxBytes) {
     bridge = dir;
   }
   if (
-    [ATTACH_REQUESTS_FILE, ATTACH_RECEIPTS_FILE, ATTACH_STATUS_FILE].some(
+    [bridgeSpec.requests, bridgeSpec.receipts, bridgeSpec.status].some(
       (n) => real === join(bridge, n),
     ) ||
-    inside(join(bridge, ATTACH_SPOOL_DIR), real)
+    inside(join(bridge, bridgeSpec.spool), real)
   )
-    throw new AttachError("bridge_file", "the attach bridge's own files cannot be attached");
+    throw new BridgeError("bridge_file", "the bridge's own files cannot be sent");
   let fd;
   try {
     fd = openSync(real, fsc.O_RDONLY | fsc.O_NOFOLLOW | fsc.O_NONBLOCK);
   } catch {
-    throw new AttachError("not_regular", "the file cannot be opened as a plain file");
+    throw new BridgeError("not_regular", "the file cannot be opened as a plain file");
   }
   const st = fstatSync(fd);
   if (!st.isFile()) {
     closeSync(fd);
-    throw new AttachError("not_regular", "the path is not a regular file");
+    throw new BridgeError("not_regular", "the path is not a regular file");
   }
   if (st.size === 0) {
     closeSync(fd);
-    throw new AttachError("empty_file", "the file is empty; nothing to attach");
+    throw new BridgeError("empty_file", "the file is empty; nothing to send");
   }
   if (st.size > maxBytes) {
     closeSync(fd);
-    throw new AttachError("too_large", `the file is ${st.size} bytes; the limit is ${maxBytes}`);
+    throw new BridgeError("too_large", `the file is ${st.size} bytes; the limit is ${maxBytes}`);
   }
   return { fd, st };
 }
@@ -1800,7 +1829,7 @@ function spoolCopy(fd, st, dest) {
   const after = fstatSync(fd);
   if (total !== st.size || after.size !== st.size || after.mtimeMs !== st.mtimeMs) {
     rmSync(dest, { force: true });
-    throw new AttachError(
+    throw new BridgeError(
       "file_changed",
       "the file changed while it was being read; retry once it is final",
     );
@@ -1808,23 +1837,32 @@ function spoolCopy(fd, st, dest) {
   return hash.digest("hex");
 }
 
-/** The worker-side check of a host receipt for this very request: nothing else is success. */
-function checkReceipt(rec, want) {
+/**
+ * The worker-side check of a host receipt for this very request: nothing else is success.
+ * Returns nothing for a valid success header; the caller checks its own fields.
+ */
+function checkReceiptHeader(rec, want, bridge) {
   const bad = (why) =>
-    new AttachError("invalid_receipt", `the channel's receipt is not valid: ${why}`);
-  if (rec.v !== ATTACH_PROTOCOL || rec.type !== "receipt") throw bad("wrong record type");
+    new BridgeError("invalid_receipt", `the channel's receipt is not valid: ${why}`);
+  if (rec.v !== bridge.protocol || rec.type !== "receipt") throw bad("wrong record type");
   if (rec.task_id !== want.task_id || rec.attempt !== want.attempt)
     throw bad("it is for another task or attempt");
   if (rec.request_id !== want.request_id) throw bad("it is for another request");
   if (rec.ok === false) {
     const e = rec.error ?? {};
     const code = typeof e.code === "string" && /^[a-z_]{1,40}$/.test(e.code) ? e.code : "refused";
-    throw new AttachError(code, String(e.message ?? "the channel refused the file").slice(0, 300), {
-      retryable: e.retryable === true,
-      request_id: want.request_id,
-    });
+    throw new BridgeError(
+      code,
+      String(e.message ?? `the channel refused the ${bridge.what}`).slice(0, 300),
+      { retryable: e.retryable === true, request_id: want.request_id },
+    );
   }
   if (rec.ok !== true) throw bad("ok is missing");
+  return bad;
+}
+
+function checkReceipt(rec, want) {
+  const bad = checkReceiptHeader(rec, want, ATTACH_BRIDGE);
   if (typeof rec.artifact_id !== "string" || !ARTIFACT_ID.test(rec.artifact_id))
     throw bad("artifact_id is missing");
   if (typeof rec.name !== "string" || !ARTIFACT_NAME.test(rec.name)) throw bad("name is invalid");
@@ -1845,59 +1883,66 @@ function checkReceipt(rec, want) {
   };
 }
 
-async function attach(_api, o, ctx) {
-  if (o.file === undefined) throw usage("attach requires --file ABSOLUTE_PATH");
-  if (!isAbsolute(o.file)) throw usage("--file must be an absolute path");
-  if (o.role !== undefined && !ATTACH_ROLES.includes(o.role))
-    throw usage(`--role must be one of ${ATTACH_ROLES.join(", ")}`);
-  const capS =
-    o.max === undefined
-      ? Math.min(ATTACH_DEFAULT_WAIT_S, waitCap(undefined, ctx.env))
-      : waitCap(o.max, ctx.env);
-  const dir = bridgeDir(ctx.env);
-  const status = readBridgeStatus(dir);
-  const name = artifactName(o.name ?? basename(o.file));
-  const role = o.role ?? null;
-  const start = ctx.now();
-  const { fd, st } = openSource(o.file, allowedRoots(ctx.env), dir, status.max_bytes);
-  const spool = join(dir, ATTACH_SPOOL_DIR);
-  const temp = join(spool, `.tmp-${randomBytes(8).toString("hex")}`);
-  let sha;
-  try {
-    sha = spoolCopy(fd, st, temp);
-  } catch (error) {
-    if (error instanceof AttachError) throw error;
-    rmSync(temp, { force: true });
-    throw new AttachError(
-      "prerequisite_missing",
-      `capability ${ATTACH_CAPABILITY} is not available: the spool directory ${spool} is not writable`,
-      { capability: ATTACH_CAPABILITY },
-    );
-  } finally {
-    closeSync(fd);
-  }
-  const want = {
-    task_id: status.task_id,
-    attempt: status.attempt,
-    request_id: createHash("sha256")
-      .update([status.task_id, status.attempt, name, role ?? "", sha].join("\n"))
-      .digest("hex")
-      .slice(0, 32),
-    bytes: st.size,
-    sha256: sha,
+function checkKnowledgeReceipt(rec, want) {
+  const bad = checkReceiptHeader(rec, want, KNOWLEDGE_BRIDGE);
+  const id = (v) => typeof v === "string" && RECORD_ID.test(v);
+  if (rec.status !== "published" && rec.status !== "proposed") throw bad("status is invalid");
+  if (rec.status === "published" ? !id(rec.page_id) : !id(rec.proposal_id))
+    throw bad(rec.status === "published" ? "page_id is missing" : "proposal_id is missing");
+  for (const key of ["project", "slug", "title"])
+    if (typeof rec[key] !== "string" || !rec[key]) throw bad(`${key} is missing`);
+  if (rec.bytes !== want.bytes) throw bad("bytes differ from the body");
+  if (rec.sha256 !== want.sha256) throw bad("sha256 differs from the body");
+  const published = rec.status === "published";
+  return {
+    stored: true,
+    status: rec.status,
+    task_id: rec.task_id,
+    attempt: rec.attempt,
+    page_id: published ? rec.page_id : null,
+    proposal_id: published ? null : rec.proposal_id,
+    revision: Number.isSafeInteger(rec.revision) ? rec.revision : null,
+    project: rec.project,
+    slug: rec.slug,
+    title: rec.title,
+    bytes: rec.bytes,
+    sha256: rec.sha256,
+    request_id: want.request_id,
+    ...(published
+      ? {}
+      : { note: "proposed: the page is published when a reviewer accepts the proposal" }),
   };
-  const receiptsFile = join(dir, ATTACH_RECEIPTS_FILE);
-  const requestsFile = join(dir, ATTACH_REQUESTS_FILE);
+}
+
+/** A bridge failure the caller can retry or fix: the capability or a bridge file is unusable. */
+const notAvailable = (bridge, why) =>
+  new BridgeError(
+    "prerequisite_missing",
+    `capability ${bridge.capability} is not available: ${why}`,
+    {
+      capability: bridge.capability,
+    },
+  );
+
+/**
+ * Hand one spooled payload to the host and wait for its receipt. `temp` is the spooled copy
+ * (already written, `want.sha256` its hash); `fields` ride in the request line; `check`
+ * validates the receipt; `pending` is what is printed when the wait runs out.
+ */
+async function exchange(ctx, dir, bridge, { temp, want, fields, check, pending, capS, start }) {
+  const spool = join(dir, bridge.spool);
+  const receiptsFile = join(dir, bridge.receipts);
+  const requestsFile = join(dir, bridge.requests);
   const receipts = () => jsonLines(receiptsFile).filter((r) => HEX32.test(r.request_id ?? ""));
   const done = receipts().find((r) => r.request_id === want.request_id && r.ok === true);
   if (done) {
     rmSync(temp, { force: true });
-    return { code: EXIT.ok, result: checkReceipt(done, want) };
+    return { code: EXIT.ok, result: check(done, want) };
   }
   // The same request already waiting for the host: wait for it, do not queue a second.
   const waiting = jsonLines(requestsFile).find(
     (r) =>
-      r.type === "attach" &&
+      r.type === bridge.type &&
       r.request_id === want.request_id &&
       HEX32.test(r.nonce ?? "") &&
       !receipts().some((x) => x.nonce === r.nonce),
@@ -1914,24 +1959,19 @@ async function attach(_api, o, ctx) {
       handle = openSync(requestsFile, fsc.O_WRONLY | fsc.O_APPEND | fsc.O_NOFOLLOW);
     } catch {
       rmSync(join(spool, nonce), { force: true });
-      throw new AttachError(
-        "prerequisite_missing",
-        `capability ${ATTACH_CAPABILITY} is not available: the request file ${requestsFile} cannot be appended to`,
-        { capability: ATTACH_CAPABILITY },
-      );
+      throw notAvailable(bridge, `the request file ${requestsFile} cannot be appended to`);
     }
     try {
       writeSync(
         handle,
         `${JSON.stringify({
-          v: ATTACH_PROTOCOL,
-          type: "attach",
+          v: bridge.protocol,
+          type: bridge.type,
           request_id: want.request_id,
           nonce,
           task_id: want.task_id,
           attempt: want.attempt,
-          name,
-          role,
+          ...fields,
           bytes: want.bytes,
           sha256: want.sha256,
           at: new Date(ctx.now()).toISOString(),
@@ -1945,15 +1985,13 @@ async function attach(_api, o, ctx) {
     const mine = receipts().find(
       (r) => r.nonce === nonce || (r.request_id === want.request_id && r.ok === true),
     );
-    if (mine) return { code: EXIT.ok, result: checkReceipt(mine, want) };
-    const current = readJson(join(dir, ATTACH_STATUS_FILE));
+    if (mine) return { code: EXIT.ok, result: check(mine, want) };
+    const current = readJson(join(dir, bridge.status));
     if (current?.task_id !== want.task_id || current?.attempt !== want.attempt) {
-      throw new AttachError(
+      throw new BridgeError(
         "attempt_ended",
-        "the attempt ended before the channel stored the file",
-        {
-          request_id: want.request_id,
-        },
+        `the attempt ended before the channel stored the ${bridge.what}`,
+        { request_id: want.request_id },
       );
     }
     if (ctx.now() - start >= capS * 1000) {
@@ -1964,7 +2002,7 @@ async function attach(_api, o, ctx) {
           pending: true,
           task_id: want.task_id,
           attempt: want.attempt,
-          name,
+          ...pending,
           bytes: want.bytes,
           sha256: want.sha256,
           request_id: want.request_id,
@@ -1975,6 +2013,173 @@ async function attach(_api, o, ctx) {
     }
     await ctx.sleep(ATTACH_POLL_MS);
   }
+}
+
+const requestId = (...parts) =>
+  createHash("sha256").update(parts.join("\n")).digest("hex").slice(0, 32);
+
+async function attach(_api, o, ctx) {
+  if (o.file === undefined) throw usage("attach requires --file ABSOLUTE_PATH");
+  if (!isAbsolute(o.file)) throw usage("--file must be an absolute path");
+  if (o.role !== undefined && !ATTACH_ROLES.includes(o.role))
+    throw usage(`--role must be one of ${ATTACH_ROLES.join(", ")}`);
+  const capS =
+    o.max === undefined
+      ? Math.min(ATTACH_DEFAULT_WAIT_S, waitCap(undefined, ctx.env))
+      : waitCap(o.max, ctx.env);
+  const dir = bridgeDir(ctx.env);
+  const status = readBridgeStatus(dir, ATTACH_BRIDGE);
+  const name = artifactName(o.name ?? basename(o.file));
+  const role = o.role ?? null;
+  const start = ctx.now();
+  const { fd, st } = openSource(
+    o.file,
+    allowedRoots(ctx.env),
+    dir,
+    status.max_bytes,
+    ATTACH_BRIDGE,
+  );
+  const spool = join(dir, ATTACH_SPOOL_DIR);
+  const temp = join(spool, `.tmp-${randomBytes(8).toString("hex")}`);
+  let sha;
+  try {
+    sha = spoolCopy(fd, st, temp);
+  } catch (error) {
+    if (error instanceof BridgeError) throw error;
+    rmSync(temp, { force: true });
+    throw notAvailable(ATTACH_BRIDGE, `the spool directory ${spool} is not writable`);
+  } finally {
+    closeSync(fd);
+  }
+  const want = {
+    task_id: status.task_id,
+    attempt: status.attempt,
+    request_id: requestId(status.task_id, status.attempt, name, role ?? "", sha),
+    bytes: st.size,
+    sha256: sha,
+  };
+  return exchange(ctx, dir, ATTACH_BRIDGE, {
+    temp,
+    want,
+    fields: { name, role },
+    check: checkReceipt,
+    pending: { name },
+    capS,
+    start,
+  });
+}
+
+/** The page body from stdin, at most `max` bytes (one more is read to tell it is too long). */
+function readStdinBody(ctx, max) {
+  if (ctx.readStdin) return Buffer.from(ctx.readStdin());
+  const chunks = [];
+  let total = 0;
+  const buf = Buffer.alloc(64 * 1024);
+  while (total <= max) {
+    let n;
+    try {
+      n = readSync(0, buf, 0, buf.length, null);
+    } catch (error) {
+      if (error.code === "EOF") break;
+      if (error.code === "EAGAIN") continue;
+      throw usage(`cannot read the body from stdin: ${error.code ?? error.message}`);
+    }
+    if (n === 0) break;
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+    total += n;
+  }
+  return Buffer.concat(chunks);
+}
+
+async function knowledge(_api, o, ctx) {
+  if (o.action !== "write")
+    throw usage("knowledge needs an action: write (argus-task knowledge write --help)");
+  const title = (o.title ?? "").trim();
+  if (!title || title.length > 200) throw usage("--title is required (1 to 200 characters)");
+  const summary = o.summary ?? "";
+  if (summary.length > 500) throw usage("--summary is at most 500 characters");
+  const reason = o.reason ?? "";
+  if (reason.length > 2000) throw usage("--reason is at most 2000 characters");
+  if (o.project !== undefined && !KNOWLEDGE_PROJECT.test(o.project))
+    throw usage("--project must be a project slug (lowercase letters, digits, - and _)");
+  if ((o["body-file"] === undefined) === (o["body-stdin"] !== true))
+    throw usage("pass exactly one of --body-file PATH and --body-stdin");
+  const capS =
+    o.max === undefined
+      ? Math.min(ATTACH_DEFAULT_WAIT_S, waitCap(undefined, ctx.env))
+      : waitCap(o.max, ctx.env);
+  const dir = bridgeDir(ctx.env);
+  const status = readBridgeStatus(dir, KNOWLEDGE_BRIDGE);
+  const tags = o.tag ?? [];
+  const maxTags = Number.isSafeInteger(status.max_tags) ? status.max_tags : 20;
+  const maxTag = Number.isSafeInteger(status.max_tag_length) ? status.max_tag_length : 64;
+  if (tags.length > maxTags || tags.some((t) => !t || t.length > maxTag))
+    throw usage(`--tag: at most ${maxTags} tags of 1 to ${maxTag} characters`);
+  const start = ctx.now();
+  const spool = join(dir, KNOWLEDGE_SPOOL_DIR);
+  const temp = join(spool, `.tmp-${randomBytes(8).toString("hex")}`);
+  let sha;
+  let size;
+  try {
+    if (o["body-file"] !== undefined) {
+      const { fd, st } = openSource(
+        resolve(ctx.cwd, o["body-file"]),
+        allowedRoots(ctx.env),
+        dir,
+        status.max_bytes,
+        KNOWLEDGE_BRIDGE,
+      );
+      try {
+        sha = spoolCopy(fd, st, temp);
+        size = st.size;
+      } finally {
+        closeSync(fd);
+      }
+    } else {
+      const body = readStdinBody(ctx, status.max_bytes);
+      if (body.length === 0)
+        throw new BridgeError("empty_file", "the body is empty; nothing to send");
+      if (body.length > status.max_bytes)
+        throw new BridgeError(
+          "too_large",
+          `the body is over ${status.max_bytes} bytes; the limit is ${status.max_bytes}`,
+        );
+      writeFileSync(temp, body, { flag: "wx", mode: 0o644 });
+      sha = createHash("sha256").update(body).digest("hex");
+      size = body.length;
+    }
+  } catch (error) {
+    if (error instanceof BridgeError) throw error;
+    rmSync(temp, { force: true });
+    throw notAvailable(KNOWLEDGE_BRIDGE, `the spool directory ${spool} is not writable`);
+  }
+  const project = o.project ?? null;
+  const want = {
+    task_id: status.task_id,
+    attempt: status.attempt,
+    request_id: requestId(
+      status.task_id,
+      status.attempt,
+      "knowledge",
+      title,
+      summary,
+      tags.join("\u0000"),
+      reason,
+      project ?? "",
+      sha,
+    ),
+    bytes: size,
+    sha256: sha,
+  };
+  return exchange(ctx, dir, KNOWLEDGE_BRIDGE, {
+    temp,
+    want,
+    fields: { title, summary, tags, reason, project },
+    check: checkKnowledgeReceipt,
+    pending: { title },
+    capS,
+    start,
+  });
 }
 
 // ---- CLI ----
@@ -2004,6 +2209,39 @@ Exit codes: 0 stored (receipt printed), 10 no receipt yet (run it again; nothing
 12 refused (symlink, not a regular file, outside /workspace, empty, too large, stale or ended
 attempt), 1 error (no channel support, file changed while read, storage failed, bad receipt;
 the error JSON on stderr says retryable), 2 usage.
+`;
+
+const KNOWLEDGE_HELP = `usage: argus-task knowledge write --title TITLE (--body-file PATH | --body-stdin)
+         [--summary S] [--tag TAG]... [--reason R] [--project SLUG] [--max SECONDS]
+
+Write a knowledge page as this agent. Do this BEFORE you reply COMPLETE when the task's
+deliverable is "knowledge": only a page (or proposal) you wrote counts, never one written by
+someone else.
+
+  --title       page title, 1 to 200 characters (required)
+  --body-file   file with the page body (Markdown), under /workspace, not a link, not empty,
+                at most the size the channel offers (200000 bytes); a relative path is
+                resolved from the current directory
+  --body-stdin  read the body from stdin instead
+  --summary     one line, at most 500 characters
+  --tag         a tag (repeat for more; at most 20, 64 characters each)
+  --reason      why the page is written, at most 2000 characters (default: names the task)
+  --project     project slug (default: the task's project)
+  --max         seconds to wait for the receipt (default ${ATTACH_DEFAULT_WAIT_S}, at most ARGUS_TASK_WAIT_MAX_S)
+
+The channel writes the page with your credentials and writes a receipt. Success is only the
+JSON line {"stored":true,"status":"published"|"proposed","page_id":...,"proposal_id":...,
+"title":...,"bytes":...,"sha256":...}; that is your proof. "proposed" means a reviewer must
+accept the page first. The same request again returns the same receipt (no duplicate page).
+
+Examples:
+  argus-task knowledge write --title "Retry policy" --summary "How retries work" --tag ops --body-file /workspace/agent/page.md
+  printf '%s\n' "# Notes" | argus-task knowledge write --title Notes --body-stdin
+
+Exit codes: 0 stored (receipt printed), 10 no receipt yet (run it again; nothing duplicates),
+12 refused (invalid title or tags, body empty or too large, stale or ended attempt), 1 error
+(no channel support, storage failed, bad receipt; the error JSON on stderr says retryable),
+2 usage.
 `;
 
 // One text rendering of a task's delivery process (docs/specs/task-delivery-process.spec.md).
@@ -2102,6 +2340,24 @@ const COMMANDS = {
     help: ATTACH_HELP,
     run: attach,
   },
+  knowledge: {
+    summary:
+      "knowledge write --title T (--body-file PATH | --body-stdin) [--summary S] [--tag X]... [--reason R] [--project P]: write a knowledge page as this agent before COMPLETE (the knowledge deliverable); exits 0 only with the channel's receipt",
+    options: {
+      title: "string",
+      summary: "string",
+      tag: "list",
+      "body-file": "string",
+      "body-stdin": "bool",
+      reason: "string",
+      project: "string",
+      max: "int",
+    },
+    positional: "action",
+    local: true,
+    help: KNOWLEDGE_HELP,
+    run: knowledge,
+  },
   wait: {
     summary:
       "wait ci|review|merge --pr N: block until CI on the head SHA finishes or its first check fails (--all: wait for every check), a new review/comment lands (a review already posted for the current head ends a review wait at once), or the PR is merged or closed; exits 10 at the cap, 11 on a steer. First checks are 3 s apart, settling on --interval (default 30 s)",
@@ -2162,8 +2418,9 @@ the argus destination (plain text, then the JSON object). On a task run the runn
 explicit tool sends, so a COMPLETE written as reply text stays in the run log. Do not run
 argus-task to complete, and do not wrap the reply in <message> blocks: a task run drops them.
 Output: one JSON line on stdout. Exit codes: 0 done/ready/stored, 10 still pending,
-11 interrupted by a steer, 12 not ready, rebase conflict or attach refused, 1 error, 2 usage.
+11 interrupted by a steer, 12 not ready, rebase conflict or attach/knowledge refused, 1 error, 2 usage.
 Run argus-task attach --help for storing a report or delegate output as an artifact.
+Run argus-task knowledge --help for writing a knowledge page (the knowledge deliverable).
 Wait cap: --max seconds, clamped to ARGUS_TASK_WAIT_MAX_S (default ${DEFAULT_MAX_S}).
 `;
 }
@@ -2189,7 +2446,11 @@ export async function main(argv, env = process.env, io = {}) {
     }
     const definition = Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : null;
     if (!definition) throw usage("unknown command; run argus-task --help");
-    if (definition.help && ["--help", "-h", "help"].includes(rest[0])) {
+    const helpWords = ["--help", "-h", "help"];
+    if (
+      definition.help &&
+      (helpWords.includes(rest[0]) || (definition.positional && helpWords.includes(rest[1])))
+    ) {
       stdout.write(definition.help);
       return EXIT.ok;
     }
@@ -2240,17 +2501,18 @@ export async function main(argv, env = process.env, io = {}) {
       runCheck: defaultRunCheck,
       dir: definition.local ? null : signalDir(git, cwd),
       now: io.now ?? Date.now,
+      readStdin: io.readStdin,
       sleep: io.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms))),
     };
     const { code, result } = await definition.run(api, options, ctx);
     stdout.write(`${JSON.stringify(result)}\n`);
     return code;
   } catch (error) {
-    if (error instanceof AttachError) {
+    if (error instanceof BridgeError) {
       stderr.write(
         `${JSON.stringify({ error: { code: error.code, message: error.message, ...error.extra } })}\n`,
       );
-      return ATTACH_REFUSED.has(error.code) ? EXIT.not_ready : EXIT.error;
+      return BRIDGE_REFUSED.has(error.code) ? EXIT.not_ready : EXIT.error;
     }
     stderr.write(
       `${JSON.stringify({ error: { ...errorPayload(error), action: defaultAction(error) } })}\n`,

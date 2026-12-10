@@ -16,7 +16,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import { artifactName, EXIT, main } from "../../packages/worker-tools/argus-task.mjs";
-import {
+
+await import("./ts-resolve.mjs");
+const {
   ATTACH_RECEIPTS_FILE,
   ATTACH_REQUESTS_FILE,
   ATTACH_ROLES,
@@ -25,7 +27,7 @@ import {
   createAttachRelay,
   parseAttachRequest,
   resetAttachSpool,
-} from "./argus-attach-relay.ts";
+} = await import("./argus-attach-relay.ts");
 
 const scratch = mkdtempSync(join(tmpdir(), "argus-attach-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));

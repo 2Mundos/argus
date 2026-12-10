@@ -63,6 +63,13 @@ from argus_worker.relays.attach import (
 )
 from argus_worker.relays.changes import CHANGES_RELAY_FILE, ChangesRelay
 from argus_worker.relays.command_blocked import CommandBlockedRelay
+from argus_worker.relays.knowledge import (
+    KNOWLEDGE_RECEIPTS_FILE,
+    KNOWLEDGE_REQUESTS_FILE,
+    KnowledgeRelay,
+    KnowledgeStored,
+    reset_knowledge_spool,
+)
 from argus_worker.relays.milestones import MILESTONE_RELAY_FILE, MilestoneRelay
 from argus_worker.relays.pr_urls import pull_requests_of
 from argus_worker.relays.provisional_usage import (
@@ -371,11 +378,15 @@ class NativeAttemptHooks:
             MILESTONE_RELAY_FILE,
             ATTACH_REQUESTS_FILE,
             ATTACH_RECEIPTS_FILE,
+            KNOWLEDGE_REQUESTS_FILE,
+            KNOWLEDGE_RECEIPTS_FILE,
         ):
             with contextlib.suppress(OSError):
                 reset_relay_file(root / name)
         with contextlib.suppress(OSError):
             reset_attach_spool(root)
+        with contextlib.suppress(OSError):
+            reset_knowledge_spool(root)
 
     # -- container env ----------------------------------------------------------
 
@@ -482,6 +493,54 @@ class NativeAttemptHooks:
         with contextlib.suppress(OSError):
             attach.open()
 
+        async def store_knowledge(req: dict[str, Any]) -> KnowledgeStored:
+            try:
+                res = await self.client.write_knowledge(
+                    {
+                        "title": req["title"],
+                        "summary": req["summary"],
+                        "tags": list(req["tags"]),
+                        "body": req["body"],
+                        "reason": req["reason"] or f"Written by task {task.id}",
+                        "project": req["project"] or task.project,
+                        "sources": [{"type": "task", "ref": task.id}],
+                    }
+                )
+            except ArgusError as err:
+                lost = err.claim_lost
+                return {
+                    "ok": False,
+                    "code": "stale_attempt" if lost else err.code,
+                    "message": f"{err.status} {err.code}: {err.message}",
+                    "retryable": not lost and not err.permanent,
+                }
+            page = res.get("page") or {}
+            proposal = res.get("proposal") or {}
+            record = page or proposal
+            return KnowledgeStored(
+                ok=True,
+                status=str(res.get("status")),
+                page_id=page.get("id"),
+                proposal_id=proposal.get("id"),
+                revision=page.get("revision_number"),
+                project=str(record.get("project") or ""),
+                slug=str(record.get("slug") or ""),
+                title=str(record.get("title") or req["title"]),
+                bytes=int(req["bytes"]),
+                sha256=str(req["sha256"]),
+            )
+
+        knowledge = KnowledgeRelay(
+            root,
+            task.id,
+            task.attempt,
+            lambda: self._active == (task.id, task.attempt),
+            store_knowledge,
+            now=self.clock,
+        )
+        with contextlib.suppress(OSError):
+            knowledge.open()
+
         usage_relay: UsageRelay | None = None
 
         async def handle_auth_rejected(acct: str) -> None:
@@ -585,6 +644,7 @@ class NativeAttemptHooks:
                 now=self.clock,
             ),
             attach,
+            knowledge,
             TaskSignalsRelay(
                 root,
                 task.id,

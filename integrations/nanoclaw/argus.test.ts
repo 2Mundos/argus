@@ -1258,7 +1258,13 @@ import { until } from "./argus-test-until.js";
 
 /** Like fakeArgus, with an artifact store and scriptable failures on /complete. */
 function resultArgus(
-  opts: { completeFailures?: Array<Response | "network">; uploadFailures?: Response[] } = {},
+  opts: {
+    completeFailures?: Array<Response | "network">;
+    uploadFailures?: Response[];
+    /** Answer a page create with a proposal (the worker-writes-propose policy). */
+    propose?: boolean;
+    knowledgeFailures?: Response[];
+  } = {},
 ) {
   const calls: Call[] = [];
   const artifacts: Array<{
@@ -1271,6 +1277,8 @@ function resultArgus(
   }> = [];
   const failures = [...(opts.completeFailures ?? [])];
   const uploadFailures = [...(opts.uploadFailures ?? [])];
+  const knowledgeFailures = [...(opts.knowledgeFailures ?? [])];
+  const pages: Array<Record<string, any>> = [];
   const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
   const fetchImpl = (async (url: string, init: RequestInit) => {
     const u = new URL(url);
@@ -1290,6 +1298,25 @@ function resultArgus(
           reject(new DOMException("aborted", "AbortError")),
         ),
       );
+    }
+    if (path === "/knowledge/pages" && init.method === "POST") {
+      if (knowledgeFailures.length) return knowledgeFailures.shift()!;
+      pages.push(body);
+      const slug = String(body.title)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-");
+      const content = { project: body.project, slug, title: body.title };
+      return opts.propose
+        ? json(202, {
+            status: "proposed",
+            page: null,
+            proposal: { id: `prop-${pages.length}`, page_id: null, ...content },
+          })
+        : json(201, {
+            status: "published",
+            page: { id: `page-${pages.length}`, revision_number: 1, ...content },
+            proposal: null,
+          });
     }
     if (isBytes) {
       if (uploadFailures.length) return uploadFailures.shift()!;
@@ -1343,7 +1370,7 @@ function resultArgus(
     }
     return json(200, {});
   }) as unknown as typeof fetch;
-  return { calls, fetchImpl, artifacts };
+  return { calls, fetchImpl, artifacts, pages };
 }
 
 async function inFlight(
@@ -1811,6 +1838,114 @@ describe("argus-task attach through the channel", () => {
     const { dir, h } = await open();
     await reply(h, "COMPLETE: done");
     await until(() => !fs.existsSync(path.join(dir, "argus-task-attach-status.json")));
+    fs.rmSync(dir, { recursive: true });
+  });
+});
+
+describe("argus-task knowledge write through the channel", () => {
+  const nonce = (c: string) => c.repeat(32);
+  const body = "# Retries\nbackoff is capped\n";
+  const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+  const open = async (fakeOpts: Parameters<typeof resultArgus>[0] = {}) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "argus-knowledge-"));
+    const fake = resultArgus(fakeOpts);
+    const h = await inFlight(
+      fake,
+      { deliverable: "knowledge" },
+      { delegateLogFile: async () => path.join(dir, "argus-task.log"), logPollMs: 20 },
+    );
+    await until(() => fs.existsSync(path.join(dir, "argus-task-knowledge-status.json")));
+    const request = async (id: string, text: string, over: Record<string, unknown> = {}) => {
+      fs.writeFileSync(path.join(dir, "argus-task-knowledge-spool", nonce(id)), text);
+      fs.appendFileSync(
+        path.join(dir, "argus-task-knowledge.jsonl"),
+        `${JSON.stringify({
+          v: 1,
+          type: "knowledge",
+          request_id: nonce(id),
+          nonce: nonce(id),
+          task_id: "t1",
+          attempt: 1,
+          title: "Retry policy",
+          summary: "How retries work",
+          tags: ["ops"],
+          bytes: Buffer.byteLength(text),
+          sha256: sha(text),
+          ...over,
+        })}\n`,
+      );
+      const receipts = path.join(dir, "argus-task-knowledge-receipts.jsonl");
+      await until(() => fs.readFileSync(receipts, "utf8").includes(nonce(id)));
+      return fs
+        .readFileSync(receipts, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+        .find((r) => r.nonce === nonce(id));
+    };
+    return { dir, fake, h, request };
+  };
+
+  it("creates the page through the knowledge API with the task as its source and receipts it", async () => {
+    const { dir, fake, request } = await open();
+    const r = await request("a", body);
+    expect(r).toMatchObject({
+      ok: true,
+      status: "published",
+      task_id: "t1",
+      attempt: 1,
+      page_id: "page-1",
+      proposal_id: null,
+      revision: 1,
+      title: "Retry policy",
+      bytes: Buffer.byteLength(body),
+      sha256: sha(body),
+    });
+    expect(fake.pages[0]).toEqual({
+      title: "Retry policy",
+      summary: "How retries work",
+      body,
+      tags: ["ops"],
+      reason: "Written by task t1",
+      project: "global",
+      sources: [{ type: "task", ref: "t1" }],
+    });
+    fs.rmSync(dir, { recursive: true });
+  });
+
+  it("receipts a proposal as proposed when the policy turns the write into one", async () => {
+    const { dir, request } = await open({ propose: true });
+    const r = await request("b", body, { reason: "why", project: "argus" });
+    expect(r).toMatchObject({ ok: true, status: "proposed", page_id: null, proposal_id: "prop-1" });
+    fs.rmSync(dir, { recursive: true });
+  });
+
+  it("refuses a stale attempt and a bytes mismatch and writes no page", async () => {
+    const { dir, fake, request } = await open();
+    expect((await request("c", body, { attempt: 0 })).error.code).toBe("stale_attempt");
+    expect((await request("d", body, { sha256: sha("other") })).error.code).toBe(
+      "integrity_mismatch",
+    );
+    expect(fake.pages).toHaveLength(0);
+    fs.rmSync(dir, { recursive: true });
+  });
+
+  it("reports an API failure as a retryable error receipt, then writes once on retry", async () => {
+    const { dir, fake, request } = await open({
+      knowledgeFailures: [new Response("oops", { status: 503 })],
+    });
+    expect(await request("e", body)).toMatchObject({ ok: false, error: { retryable: true } });
+    expect(fake.pages).toHaveLength(0);
+    expect(await request("f", body)).toMatchObject({ ok: true, page_id: "page-1" });
+    expect(fake.pages).toHaveLength(1);
+    fs.rmSync(dir, { recursive: true });
+  });
+
+  it("names the command in the task prompt for a knowledge task and withdraws the offer on completion", async () => {
+    const { dir, h } = await open();
+    expect(JSON.stringify(h.inbound[0])).toContain("argus-task knowledge write");
+    await reply(h, "COMPLETE: done");
+    await until(() => !fs.existsSync(path.join(dir, "argus-task-knowledge-status.json")));
     fs.rmSync(dir, { recursive: true });
   });
 });

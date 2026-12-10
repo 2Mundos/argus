@@ -164,6 +164,14 @@ import {
 } from "./argus-integrations.js";
 import { nanoclawMcpBroker } from "./argus-integrations-mcp.js";
 import { nanoclawKubernetesRoute } from "./argus-integrations-route.js";
+import {
+  createKnowledgeRelay,
+  KNOWLEDGE_RECEIPTS_FILE,
+  KNOWLEDGE_REQUESTS_FILE,
+  type KnowledgeRequest,
+  type KnowledgeStored,
+  resetKnowledgeSpool,
+} from "./argus-knowledge-relay.js";
 import { syncLocalStrataForward } from "./argus-local-forward.js";
 import {
   localHarnessFromCredential,
@@ -1469,6 +1477,18 @@ export const ATTACH_GUIDANCE = [
   "On COMPLETE the channel lists every artifact you attached in this attempt in the result; you do not paste artifact IDs. `send_file` is a chat attachment, not a receipt: use `argus-task attach` when you need the artifact ID.",
 ];
 
+/**
+ * How a worker writes a knowledge page when the task's deliverable is `knowledge` (task helpers
+ * spec 3.12). Keep the examples in step with `argus-task knowledge --help`.
+ */
+export const KNOWLEDGE_GUIDANCE = [
+  "Knowledge pages: write one with `argus-task knowledge write --title TITLE [--summary S] [--tag T]... (--body-file PATH | --body-stdin) [--reason R] [--project P]`,",
+  "BEFORE you reply COMPLETE. You hold no Argus credential; the channel writes the page for you and the page is recorded as yours. The command prints one JSON line and exits 0 only when the channel has",
+  "stored it; `status` is `published` (with `page_id`) or `proposed` (with `proposal_id`, awaiting review). Exit 10 means no receipt yet: run the same command again (it never duplicates).",
+  "Exit 12 means refused (bad title or tags, body over the size limit, or the attempt is no longer active): fix the cause, do not retry unchanged.",
+  "A knowledge task is not complete until you have that receipt; a page written by anyone else does not count.",
+];
+
 /** Rules that hold for every attempt. */
 export const OPERATING_RULES = [
   "Operating rules (mandatory):",
@@ -1501,7 +1521,8 @@ export const ROUTINE_FINDINGS_RULES = [
 
 /** What Argus checks before it accepts COMPLETE, from authenticated task metadata (task deliverable spec 3.4). */
 const DELIVERABLE_RULES: Record<string, string> = {
-  knowledge: "write a knowledge page with `write_knowledge`.",
+  knowledge:
+    "write a knowledge page with `argus-task knowledge write --title T --body-file F` (your own page counts; one written by someone else does not).",
   artifact:
     "store an artifact with `argus-task attach --file <absolute-path>` (attached artifacts are listed in the result for you).",
   subtasks: "create at least one subtask.",
@@ -1705,6 +1726,7 @@ export function renderTask(
     "(see the operating rules). A directive must be the first thing in your reply. `COMPLETE:` is the reply text itself, not a command;",
     'the channel also accepts it as exactly `<message to="argus">COMPLETE: ...</message>` with nothing else in the reply.',
     ...ATTACH_GUIDANCE,
+    ...(task.deliverable === "knowledge" ? KNOWLEDGE_GUIDANCE : []),
     ...(task.input?.routine ? ["", ...ROUTINE_FINDINGS_RULES] : []),
   ];
   const lines = [
@@ -2488,6 +2510,8 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
   let changesTimer: ReturnType<typeof setInterval> | null = null;
   let attachRelay: ReturnType<typeof createAttachRelay> | null = null;
   let attachTimer: ReturnType<typeof setInterval> | null = null;
+  let knowledgeRelay: ReturnType<typeof createKnowledgeRelay> | null = null;
+  let knowledgeTimer: ReturnType<typeof setInterval> | null = null;
   let milestoneRelay: ReturnType<typeof createMilestoneRelay> | null = null;
   let milestoneTimer: ReturnType<typeof setInterval> | null = null;
   let provisionalRelay: ReturnType<typeof createProvisionalUsageRelay> | null = null;
@@ -3168,6 +3192,97 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
     }
   }
 
+  async function startKnowledgeRelay(task: {
+    id: string;
+    attempt: number;
+    project?: string;
+  }): Promise<void> {
+    try {
+      const logFile = await cfg.delegateLogFile?.();
+      if (!logFile) return;
+      const dir = path.dirname(logFile);
+      await resetRelayFile(path.join(dir, KNOWLEDGE_REQUESTS_FILE));
+      await resetRelayFile(path.join(dir, KNOWLEDGE_RECEIPTS_FILE));
+      await resetKnowledgeSpool(dir);
+      const relay = createKnowledgeRelay({
+        dir,
+        task,
+        now: nowMs,
+        active: () => current?.id === task.id && current.attempt === task.attempt,
+        store: (req) => storeKnowledge(task, req),
+        warn: (message, fields) => log.warn(message, fields),
+      });
+      await relay.open();
+      knowledgeRelay = relay;
+      knowledgeTimer = setInterval(() => void relay.poll(), cfg.logPollMs ?? ATTACH_POLL_MS);
+      knowledgeTimer.unref?.();
+    } catch (err) {
+      log.warn("Could not start the knowledge relay", { err: String(err).slice(0, 200) });
+    }
+  }
+
+  /**
+   * Write one `argus-task knowledge write` page with the channel's own credentials, so the
+   * API records the worker's agent as its author (what the `knowledge` deliverable checks).
+   * The page cites the task as its source. Under a propose policy the API files a proposal
+   * instead, and the receipt says so.
+   */
+  async function storeKnowledge(
+    t: { id: string; attempt: number; project?: string },
+    req: KnowledgeRequest & { body: string },
+  ): Promise<KnowledgeStored> {
+    if (completedAttempt === `${t.id}:${t.attempt}`)
+      return {
+        ok: false,
+        code: "attempt_completed",
+        message: "the attempt already completed",
+        retryable: false,
+      };
+    try {
+      const { data } = await client.call("POST", "/knowledge/pages", {
+        title: req.title,
+        summary: req.summary,
+        body: req.body,
+        tags: req.tags,
+        reason: req.reason || `Written by task ${t.id}`,
+        project: req.project ?? t.project ?? "global",
+        sources: [{ type: "task", ref: t.id }],
+      });
+      const page = data?.page ?? null;
+      const proposal = data?.proposal ?? null;
+      const record = page ?? proposal;
+      if ((data?.status !== "published" && data?.status !== "proposed") || !record)
+        return {
+          ok: false,
+          code: "storage_mismatch",
+          message: "the knowledge API answered without a page or proposal; nothing was recorded",
+          retryable: false,
+        };
+      return {
+        ok: true,
+        status: data.status,
+        page_id: page?.id ?? null,
+        proposal_id: page ? null : (proposal?.id ?? null),
+        revision: page?.revision_number ?? null,
+        project: record.project,
+        slug: record.slug,
+        title: record.title,
+        bytes: req.bytes,
+        sha256: req.sha256,
+      };
+    } catch (err) {
+      if (!(err instanceof ArgusError))
+        return { ok: false, code: "upload_failed", message: "the write failed", retryable: true };
+      const lost = err.status === 409 && CLAIM_LOST.includes(err.code);
+      return {
+        ok: false,
+        code: lost ? "stale_attempt" : err.permanent ? err.code : "upload_failed",
+        message: `${err.status} ${err.code}: ${err.message}`,
+        retryable: !lost && !err.permanent,
+      };
+    }
+  }
+
   /**
    * Record one `argus-task attach` file as an artifact of the attempt: idempotent for the
    * same name and bytes, a hashed name for a taken name with other bytes, and the stored
@@ -3306,12 +3421,16 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
     changesRelay = null;
     attachRelay?.stop();
     attachRelay = null;
+    knowledgeRelay?.stop();
+    knowledgeRelay = null;
     void cfg
       .delegateLogFile?.()
       .then((file) => (file ? clearProcessFile(path.dirname(file)) : undefined))
       .catch(() => undefined);
     if (attachTimer) clearInterval(attachTimer);
     attachTimer = null;
+    if (knowledgeTimer) clearInterval(knowledgeTimer);
+    knowledgeTimer = null;
     if (changesTimer) clearInterval(changesTimer);
     changesTimer = null;
     milestoneRelay?.stop();
@@ -5020,6 +5139,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
       if (!milestoneRelay) await startMilestoneRelay(task);
       if (!provisionalRelay) await startProvisionalUsageRelay(task);
       if (!attachRelay) await startAttachRelay(task);
+      if (!knowledgeRelay) await startKnowledgeRelay(task);
       await syncProcessFile(task);
       if (!blockedRelay) startCommandBlockedRelay(task);
       resends = 0;
@@ -6294,6 +6414,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
           milestoneRelay?.drain(),
           provisionalRelay?.drain(),
           attachRelay?.drain(),
+          knowledgeRelay?.drain(),
           blockedRelay?.poll(),
         ]);
       // Usage first, on every way out (a failure notice may rotate the leases it is billed to).

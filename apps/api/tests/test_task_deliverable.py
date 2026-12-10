@@ -262,6 +262,21 @@ def test_completion_needs_the_evidence_of_the_level(
     )
 
 
+def test_a_knowledge_task_needs_the_workers_own_page_and_names_the_command(
+    client: TestClient,
+) -> None:
+    w, other = worker(client), worker(client)
+    create(client, "knowledge")
+    claimed = claim(client, w)
+    # A page by another agent is not this worker's evidence.
+    knowledge(client, other, claimed)
+    refused = complete(client, w, claimed)
+    assert (refused.status_code, code(refused)) == (422, "deliverable_missing")
+    assert "argus-task knowledge write" in refused.json()["detail"]["message"]
+    knowledge(client, w, claimed)
+    assert complete(client, w, claimed).status_code == 200
+
+
 def test_a_branch_task_is_not_met_by_a_closed_branch(client: TestClient) -> None:
     w = worker(client)
     create(client, "branch")

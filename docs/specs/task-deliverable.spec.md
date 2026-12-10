@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # Task deliverable
@@ -52,7 +52,7 @@ a task.
 | Value | Counts as done when | Needs at creation |
 | --- | --- | --- |
 | `response` | the result has a non-empty summary (the envelope already requires one) | nothing |
-| `knowledge` | the completing agent published or proposed a knowledge page or revision since this attempt was claimed | nothing |
+| `knowledge` | the completing agent published or proposed a knowledge page or revision since this attempt was claimed (a worker writes it with `argus-task knowledge write`, [task helpers 3.12](task-helpers.spec.md)) | nothing |
 | `artifact` | the result lists at least one artifact of this task | nothing |
 | `subtasks` | the task has at least one child task that is not cancelled | nothing |
 | `branch` | a branch artifact observed as pushed (state `open` or `merged`), or any open or merged PR artifact | `repository:write`, a project repository |
