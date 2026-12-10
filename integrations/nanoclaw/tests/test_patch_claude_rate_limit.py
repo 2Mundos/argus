@@ -99,6 +99,11 @@ def test_hooks_claude_and_the_poll_loop_once(tmp_path: Path) -> None:
     assert "from './providers/codex-usage-limit.js';" in poll
     assert "providerName === 'agy' && error === 'agy_auth_expired'" in poll
     assert "return { provider: 'agy', kind: 'auth_expired' };" in poll
+    assert "error?.startsWith('agy_quota_exhausted:')" in poll
+    assert (
+        "return { provider: 'agy', kind: 'rate_limit', ...(notice ? { notice } : {}) };"
+        in poll
+    )
     assert "reset_text?: string;" in (src / "formatter.ts").read_text()
 
     before = {p: p.read_text() for p in src.rglob("*.ts")}

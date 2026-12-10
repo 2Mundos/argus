@@ -1,6 +1,6 @@
 import json
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -214,3 +214,24 @@ def test_every_auth_expired_pattern_has_a_case() -> None:
 )
 def test_auth_expired_output_ignores_near_misses(output: str) -> None:
     assert auth_expired_output(output) is None
+
+
+@pytest.mark.parametrize(
+    ("body", "delta"),
+    [
+        ("Resets in 74h28m41s", timedelta(hours=74, minutes=28, seconds=41)),
+        ("resets in 2d", timedelta(days=2)),
+        ("Resets in 5m 10s.", timedelta(minutes=5, seconds=10)),
+        ("Resets in 30d", timedelta(days=30)),
+        ("Resets in 31d", None),
+        ("Resets in 0s", None),
+        ("Resets in 1h 2h", None),
+        ("Resets in 3 days", None),
+        ("Resets in soon", None),
+    ],
+)
+def test_relative_reset_is_now_plus_duration_or_unknown(
+    body: str, delta: timedelta | None
+) -> None:
+    now = datetime(2026, 10, 20, tzinfo=UTC)
+    assert _reset(body, now) == (now + delta if delta else None)

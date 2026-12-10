@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-19
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # Google (Antigravity) accounts: import, harness and executor lease, delegated CLI
@@ -304,6 +304,25 @@ Antigravity CLI (`argus-delegate agy`):
     `integrations/nanoclaw/argus-accounts.ts`) classifies Google `HTTP 402` /
     `HTTP 429` / `RESOURCE_EXHAUSTED` (including `"prepayment credits are
     depleted"` and `"exhausted your capacity"`) as `quota_exhausted`.
+  - **Agy quota notice.** A spent plan ends the turn normally: agy's assistant
+    message is `Individual quota reached. Please upgrade your subscription to
+    increase your limits. Resets in 74h28m41s.` (in the Agy transcript the runner
+    later quotes it in `<undelivered_text>`). The overlay recognises the whole short
+    single-line message (a model that merely mentions quotas never matches), also
+    when it was followed by an empty final message, and fails the turn with
+    `agy_quota_exhausted: <notice, 200 characters>`; the runner sends
+    `providerFailure {provider: "agy", kind: "rate_limit", notice}`, which exhausts
+    the held `google` account (`quota_exhausted`, source `structured`) and advances
+    the route through the usual quota path. A notice line in the agent log tail is
+    the fallback (`classifyLogTail`). The native worker's `agy.py` reads the same
+    notice as the final `response`, as `result.error`, or as an empty response after
+    an `agent_response` step carried it. A 401 is never an exhaustion.
+  - **Relative reset.** `Resets in 74h28m41s` (any of `d`, `h`, `m`, `s`, each
+    once) is read as now plus the duration: `until` with reset status `stated`. A
+    zero or over 30-day duration, or any other wording, stays `ambiguous` with the
+    provider's words (never a guessed time); no wording is `absent`.
+  - The delegated `agy` executor (`argus-delegate.mjs`) classifies no provider
+    quota today; a quota notice there is an ordinary executor result (open item).
 - **Quota** ([account usage](account-usage.spec.md) 3.3): no documented
   per-account quota endpoint is polled; a `google` account reads `unknown` with
   reason `no_provider_source`, never `0`.

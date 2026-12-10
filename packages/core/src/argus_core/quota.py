@@ -47,12 +47,14 @@ QUOTA_NOTICES: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     # Google / Antigravity (`agy`): HTTP 402 (prepayment credits depleted) and
-    # 429 / RESOURCE_EXHAUSTED (capacity / quota / rate limit).
+    # 429 / RESOURCE_EXHAUSTED (capacity / quota / rate limit), and agy's own
+    # "Individual quota reached. ... Resets in 74h28m41s."
     (
         "google",
         re.compile(
             r"^(?:http\s*)?(?:402|429)\b"
             r"|^resource_exhausted\b"
+            r"|^individual quota reached\b"
             r"|^(?:prepayment credits are depleted|out of credits|quota exceeded"
             r"|you have exhausted your capacity|exhausted your capacity|rate limit)\b",
             re.I,
@@ -145,6 +147,12 @@ _RESETS = re.compile(r"\(resets ([^()]{1,64})\)", re.I)
 _RESETS_CLOCK = re.compile(
     r"\bresets\s+(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?\s*\(UTC\)", re.I | re.A
 )
+_RESETS_IN = re.compile(
+    r"\bresets\s+in\s+((?:\d{1,6} ?[dhms] ?){1,4})(?!\w)", re.I | re.A
+)
+_DURATION_PART = re.compile(r"(\d{1,6}) ?([dhms])", re.I | re.A)
+_DURATION_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+MAX_RELATIVE_RESET = timedelta(days=30)
 REASON_MAX = 500
 
 ResetStatus = Literal["stated", "ambiguous", "absent"]
@@ -301,7 +309,11 @@ def reset_of(
 
 
 def _reset(body: str, now: datetime | None) -> datetime | None:
-    """`(resets <ISO>)`, or a UTC clock time: the next such time strictly after `now`."""
+    """`Resets in 74h28m41s` (now plus it, at most 30 days), `(resets <ISO>)`, or a UTC
+    clock time: the next such time strictly after `now`."""
+    relative = _relative_reset(body, now)
+    if relative is not None:
+        return relative
     m = _RESETS.search(body)
     if m is not None:
         try:
@@ -321,6 +333,21 @@ def _reset(body: str, now: datetime | None) -> datetime | None:
     base = (now or datetime.now(UTC)).astimezone(UTC)
     at = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
     return at if at > base else at + timedelta(days=1)
+
+
+def _relative_reset(body: str, now: datetime | None) -> datetime | None:
+    """`Resets in <d/h/m/s parts>` as now plus the duration; None for a repeated unit,
+    a zero or over-30-day duration, or other wording (never a guessed time)."""
+    m = _RESETS_IN.search(body)
+    if m is None:
+        return None
+    units = [(int(n), u.lower()) for n, u in _DURATION_PART.findall(m.group(1))]
+    if len({u for _, u in units}) != len(units):
+        return None
+    total = timedelta(seconds=sum(n * _DURATION_SECONDS[u] for n, u in units))
+    if total <= timedelta(0) or total > MAX_RELATIVE_RESET:
+        return None
+    return (now or datetime.now(UTC)).astimezone(UTC) + total
 
 
 def quota_notice_from_response(

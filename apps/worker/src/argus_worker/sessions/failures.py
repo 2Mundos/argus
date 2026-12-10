@@ -343,6 +343,37 @@ def is_agy_auth_message(message: object) -> bool:
     return len(text) <= 800 and bool(_AGY_AUTH_MESSAGE.search(text))
 
 
+_AGY_QUOTA_MESSAGE = re.compile(r"^individual quota reached(?:[.!]|$)", re.I)
+_UNDELIVERED_OPEN = re.compile(r"^\s*<undelivered_(?:text|message)\b[^>]*>", re.I)
+_UNDELIVERED_CLOSE = re.compile(r"</undelivered_(?:text|message)>\s*$", re.I)
+
+
+def agy_quota_notice(message: object) -> str | None:
+    """The notice when an `agy` response text is wholly its short single-line quota
+    notice ("Individual quota reached. ... Resets in 74h28m41s."), else None. Like
+    `is_agy_auth_message` the whole message must be the notice, so a model talking
+    about quotas never matches."""
+    if not isinstance(message, str) or len(message.strip()) > 600:
+        return None
+    text = _UNDELIVERED_CLOSE.sub("", _UNDELIVERED_OPEN.sub("", message.strip()))
+    text = text.strip()
+    if "\n" in text or not _AGY_QUOTA_MESSAGE.search(text):
+        return None
+    return text
+
+
+def agy_stream_quota_notice(events: list[dict]) -> str | None:
+    """The quota notice an `agy` stream emitted as an `agent_response` step."""
+    for event in events:
+        step = event.get("step_update")
+        if not isinstance(step, dict) or step.get("step_type") != "agent_response":
+            continue
+        notice = agy_quota_notice(step.get("text_delta"))
+        if notice is not None:
+            return notice
+    return None
+
+
 def _agy_error_line(line: str) -> bool:
     try:
         err = json.loads(line.removeprefix("AGY_ERROR:").strip())

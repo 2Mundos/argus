@@ -312,5 +312,75 @@
     "provider": "google",
     "notice": "The agent mentioned HTTP 402 RESOURCE_EXHAUSTED in its summary.",
     "exhausted": false
+  },
+  {
+    "provider": "google",
+    "notice": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 74h28m41s.",
+    "now": "2026-10-20T00:00:00Z",
+    "exhausted": true,
+    "until": "2026-10-23T02:28:41.000Z",
+    "reset_status": "stated"
+  },
+  {
+    "provider": "google",
+    "notice": "Error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3d 2h.",
+    "now": "2026-10-20T00:00:00Z",
+    "exhausted": true,
+    "until": "2026-10-23T02:00:00.000Z",
+    "reset_status": "stated"
+  },
+  {
+    "provider": "google",
+    "notice": "Individual quota reached. Resets in 45m.",
+    "now": "2026-10-20T00:00:00Z",
+    "exhausted": true,
+    "until": "2026-10-20T00:45:00.000Z",
+    "reset_status": "stated"
+  },
+  {
+    "provider": "google",
+    "notice": "Individual quota reached. (resets 2026-10-22T08:00:00Z)",
+    "now": "2026-10-20T00:00:00Z",
+    "exhausted": true,
+    "until": "2026-10-22T08:00:00.000Z",
+    "reset_status": "stated"
+  },
+  {
+    "provider": "google",
+    "notice": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 800h.",
+    "now": "2026-10-20T00:00:00Z",
+    "exhausted": true,
+    "until": null,
+    "reset_status": "ambiguous"
+  },
+  {
+    "provider": "google",
+    "notice": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 45 days.",
+    "now": "2026-10-20T00:00:00Z",
+    "exhausted": true,
+    "until": null,
+    "reset_status": "ambiguous"
+  },
+  {
+    "provider": "google",
+    "notice": "Individual quota reached.",
+    "exhausted": true,
+    "until": null,
+    "reset_status": "absent"
+  },
+  {
+    "provider": "google",
+    "notice": "The log said Individual quota reached earlier, so I retried.",
+    "exhausted": false
+  },
+  {
+    "provider": "google",
+    "notice": "401 UNAUTHENTICATED: Request had invalid authentication credentials.",
+    "exhausted": false
+  },
+  {
+    "provider": "anthropic",
+    "notice": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 74h28m41s.",
+    "exhausted": false
   }
 ]
