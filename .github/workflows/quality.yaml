@@ -366,38 +366,86 @@ jobs:
         run: docker rmi -f argus-nanoclaw-host:release-ci >/dev/null 2>&1 || true
 
   # Real Docker: Argus starts echo-worker containers that must reach it back via
-  # host.docker.internal. Manual until verified on GitHub-hosted runners.
+  # host.docker.internal. Merge gate on PRs that touch the fleet runtime, the
+  # echo worker, or the test itself: green on GitHub-hosted runners in every
+  # recent scheduled operational-assurance run. On other PRs the job still runs
+  # so a required "docker-integration" check gets a green status.
   docker-integration:
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v7
+      - name: Decide whether Docker runtime inputs changed
+        id: need
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          if git diff --name-only "$BASE" HEAD | grep -E '^(apps/api/tests/test_docker_integration\.py$|apps/api/src/argus_api/fleet/|packages/core/src/argus_core/fleet\.py$|apps/api/src/argus_api/config\.py$|examples/echo-worker/|deploy/compose\.yaml$|deploy/compose\.docker\.yaml$|\.github/workflows/quality\.yaml$)' >/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Docker integration: Docker runtime inputs unchanged"
+          fi
       - uses: astral-sh/setup-uv@v7
+        if: steps.need.outputs.run == 'true'
       - run: uv sync --all-packages --group dev --frozen
+        if: steps.need.outputs.run == 'true'
       - run: make test-docker
+        if: steps.need.outputs.run == 'true'
 
   # Real Kubernetes: a throwaway kind cluster, so the test never touches a shared
-  # cluster. Manual until verified on the runner (needs Docker and outbound
-  # network). Pods reach the test's Argus through the kind network's gateway.
+  # cluster. Merge gate on PRs that touch the fleet runtime (including the
+  # Kubernetes target) or the test itself: green on GitHub-hosted runners in
+  # every recent scheduled operational-assurance run. Pods reach the test's
+  # Argus through the kind network's gateway. On other PRs the job still runs
+  # so a required "kubernetes-integration" check gets a green status.
   kubernetes-integration:
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v7
+      - name: Decide whether Kubernetes target inputs changed
+        id: need
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          if git diff --name-only "$BASE" HEAD | grep -E '^(apps/api/tests/test_docker_integration\.py$|apps/api/src/argus_api/fleet/|packages/core/src/argus_core/fleet\.py$|apps/api/src/argus_api/config\.py$|\.github/workflows/quality\.yaml$)' >/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Kubernetes integration: Kubernetes target inputs unchanged"
+          fi
       - uses: astral-sh/setup-uv@v7
+        if: steps.need.outputs.run == 'true'
       - run: uv sync --all-packages --group dev --frozen
+        if: steps.need.outputs.run == 'true'
       - name: Install kind (checksum pinned)
+        if: steps.need.outputs.run == 'true'
         run: |
           curl -sSfL -o /tmp/kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
           echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  /tmp/kind" | sha256sum -c -
           sudo install -m 755 /tmp/kind /usr/local/bin/
       - run: kind create cluster --name argus-it --wait 180s
+        if: steps.need.outputs.run == 'true'
       - name: Run the Kubernetes integration test
+        if: steps.need.outputs.run == 'true'
         run: |
           gateway="$(docker network inspect kind --format '{{range .IPAM.Config}}{{println .Gateway}}{{end}}' | grep -E '^[0-9.]+$' | head -1)"
           ARGUS_IT_HOST="$gateway" ARGUS_K8S_CONTEXT=kind-argus-it ARGUS_KIND_CLUSTER=argus-it make test-k8s
       - name: Delete the cluster
-        if: always()
+        if: always() && steps.need.outputs.run == 'true'
         run: kind delete cluster --name argus-it
 
   docs:
