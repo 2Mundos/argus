@@ -335,13 +335,45 @@ native_host_image() { printf '%s/argus-worker:%s' "${ARGUS_IMAGE%/*}" "${1:-$ARG
 nc_root() { printf '%s/nanoclaw' "$ARGUS_DATA_HOME"; }
 nc_src() { printf '%s/%s/src' "$(nc_root)" "$1"; }
 ws_root() { printf '%s/workspaces' "$ARGUS_DATA_HOME"; }
-native_worker_bin() { command -v argus-worker 2>/dev/null || true; }
+native_venv() { printf '%s/worker-venv' "$ARGUS_HOME"; }
+# The private venv of a release (native-worker.spec.md 3.1) wins over a PATH install.
+native_worker_bin() {
+	if [ -x "$(native_venv)/bin/argus-worker" ]; then
+		printf '%s/bin/argus-worker' "$(native_venv)"
+	else
+		command -v argus-worker 2>/dev/null || true
+	fi
+}
+# The version a worker venv ($1) installs, without the `v`; empty when it does not answer.
+native_venv_version() {
+	out=$("$1/bin/argus-worker" --version 2>/dev/null) || return 0
+	printf '%s' "${out#argus-worker }"
+}
+native_wheelhouse_arch() {
+	[ "$(uname -s)" = Linux ] || return 1
+	case $(uname -m) in
+	x86_64 | amd64) printf amd64 ;;
+	aarch64 | arm64) printf arm64 ;;
+	*) return 1 ;;
+	esac
+}
+sha256_of() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | cut -d' ' -f1
+	else
+		shasum -a 256 "$1" | cut -d' ' -f1
+	fi
+}
 
 # The API binds its own container address on this port; deploy/entrypoint.sh
 # resolves the address (the launcher cannot know it before `docker run`, and the
 # API refuses wildcards). Workers and task containers reach the published port
 # at the advertise address instead (credential-proxy.spec.md 3.4).
 NATIVE_PROXY_PORT=10256
+
+# The interpreter of the worker venv: the wheelhouse is built for it
+# (scripts/build_worker_wheelhouse.py), so the two change together.
+WORKER_PYTHON=3.12
 
 # `host:port` handed to workers: the bridge address the port is published on.
 # Docker Desktop has no such address that host processes and task containers
@@ -375,10 +407,78 @@ ensure_native_agent_image() {
 	fi
 }
 
+# The worker venv of version V (native-worker.spec.md 3.1): built from the release's
+# wheelhouse for this architecture, offline except for the interpreter, in a staged
+# directory that `native_worker_venv_commit` swaps in while the worker is stopped. The
+# venv's version must equal V. With no wheelhouse published (a source checkout) an
+# `argus-worker` on PATH, installed with `uv tool install`, stays the fallback.
+ensure_native_worker_venv() {
+	v=$1
+	want=${v#v}
+	venv=$(native_venv)
+	staged=$venv.next-$v
+	rm -rf "$venv".next-* "$ARGUS_HOME"/worker-wheelhouse.*
+	[ -x "$venv/bin/argus-worker" ] && [ "$(native_venv_version "$venv")" = "$want" ] && return 0
+	arch=$(native_wheelhouse_arch) || arch=
+	asset=argus-worker-wheelhouse-$v-$arch.tar.gz
+	url=https://github.com/$REPO/releases/download/$v/$asset
+	tmp=$ARGUS_HOME/worker-wheelhouse.$$
+	mkdir -p "$tmp"
+	if [ -z "$arch" ] || ! curl -fsSL -o "$tmp/$asset" "$url" 2>/dev/null ||
+		! curl -fsSL -o "$tmp/$asset.sha256" "$url.sha256" 2>/dev/null; then
+		rm -rf "$tmp"
+		if [ -x "$venv/bin/argus-worker" ]; then
+			die "the worker venv $venv is version '$(native_venv_version "$venv")', not $want, and the wheelhouse of $v could not be downloaded ($url); check the network and retry, or remove the venv ($venv) to use argus-worker from PATH"
+		fi
+		[ -n "$(command -v argus-worker 2>/dev/null)" ] ||
+			die "argus-worker was not found on PATH and no worker wheelhouse of $v could be downloaded ($url); install it from an Argus checkout with \`uv tool install ./apps/worker\` and rerun \`argus worker setup --native\`"
+		say "Using argus-worker from PATH: no worker wheelhouse of $v for this machine."
+		return 0
+	fi
+	want_sum=$(cut -d' ' -f1 "$tmp/$asset.sha256")
+	if [ "$want_sum" != "$(sha256_of "$tmp/$asset")" ]; then
+		rm -rf "$tmp"
+		die "the worker wheelhouse of $v does not match its checksum; refusing it (retry later, or report it if it persists)"
+	fi
+	if ! command -v uv >/dev/null 2>&1; then
+		rm -rf "$tmp"
+		die "uv is needed to install the worker venv of $v and was not found; install it (https://docs.astral.sh/uv/getting-started/installation/) and rerun"
+	fi
+	if ! tar -xzf "$tmp/$asset" -C "$tmp" ||
+		! uv venv -q --relocatable --python "$WORKER_PYTHON" "$staged" ||
+		! uv pip install -q --python "$staged/bin/python" --no-index --find-links "$tmp/wheelhouse" "argus-worker==$want"; then
+		rm -rf "$tmp" "$staged"
+		die "could not install the worker venv of $v from its wheelhouse; the running worker is untouched"
+	fi
+	rm -rf "$tmp"
+	got=$(native_venv_version "$staged")
+	if [ "$got" != "$want" ]; then
+		rm -rf "$staged"
+		die "the worker venv built for $v reports version '$got', not $want; refusing it"
+	fi
+}
+
+# Swap the staged venv of the running version in. Only called with the worker stopped.
+native_worker_venv_commit() {
+	venv=$(native_venv)
+	staged=$venv.next-$ARGUS_VERSION
+	if [ -d "$staged" ]; then
+		rm -rf "$venv.old"
+		[ ! -e "$venv" ] || mv "$venv" "$venv.old"
+		if ! mv "$staged" "$venv"; then
+			[ ! -e "$venv.old" ] || mv "$venv.old" "$venv"
+			die "could not swap in the worker venv $staged"
+		fi
+		rm -rf "$venv.old"
+	fi
+	rm -rf "$venv".next-*
+}
+
 prepare_native_workers() {
 	v=$1
 	ref=$(native_agent_image "$v")
 	ensure_native_agent_image "$ref" "$v"
+	ensure_native_worker_venv "$v"
 	mkdir -p "$(ws_root)"
 }
 
@@ -437,10 +537,14 @@ native_provision_pool_and_token() {
 }
 
 native_worker_start() {
+	native_worker_stop
+	native_worker_venv_commit
 	worker_bin=$(native_worker_bin)
 	[ -n "$worker_bin" ] ||
 		die "argus-worker was not found on PATH; install it from an Argus checkout with \`uv tool install ./apps/worker\` and rerun \`argus worker setup --native\`"
-	native_worker_stop
+	if [ "$worker_bin" = "$(native_venv)/bin/argus-worker" ] && [ "$(native_venv_version "$(native_venv)")" != "${ARGUS_VERSION#v}" ]; then
+		die "the worker venv $(native_venv) is version '$(native_venv_version "$(native_venv)")', not ${ARGUS_VERSION#v}; run \`argus up\` to rebuild it from the ${ARGUS_VERSION} release"
+	fi
 	boot_tok=$(native_provision_pool_and_token)
 	wenv=$ARGUS_HOME/worker.env
 	wlog=$ARGUS_HOME/worker.log
@@ -472,7 +576,7 @@ EOF
 explain_native_workers() {
 	cat <<EOF
 Native workers run coding agents in ephemeral Docker containers on this machine:
-  - Runs argus-worker as a host process (no Docker socket inside any container).
+  - Runs argus-worker as a host process (no Docker socket inside any container), from a private venv ($(native_venv)) installed offline from the $ARGUS_VERSION release wheelhouse with uv.
   - Enables the Credential Proxy inside Argus (no OneCLI or PostgreSQL).
   - Uses the worker agent image $(native_agent_image) (pulled from the release registry, or built locally with \`deploy/worker-agent/build.sh $(native_agent_image)\` when it is not published).
 EOF
@@ -1195,9 +1299,6 @@ native_worker_setup() {
 	load_config
 	[ "$HAVE_CONFIG" = 1 ] || die "no install found at $ARGUS_HOME; run \`argus up\` first"
 	native_proxy_require_engine
-	worker_bin=$(native_worker_bin)
-	[ -n "$worker_bin" ] ||
-		die "argus-worker was not found on PATH; install it from an Argus checkout with \`uv tool install ./apps/worker\` and rerun \`argus worker setup --native\`"
 	if [ "$assume_yes" != 1 ]; then
 		have_tty || die "no terminal to confirm on; rerun with -y"
 		explain_native_workers
@@ -1205,9 +1306,9 @@ native_worker_setup() {
 		read -r ans <"$TTY"
 		case $ans in y | Y | yes) ;; *) die "cancelled" ;; esac
 	fi
+	prepare_native_workers "$ARGUS_VERSION"
 	native_worker_stop
 	gateway_down
-	prepare_native_workers "$ARGUS_VERSION"
 	ARGUS_DOCKER=1
 	ARGUS_WORKERS=1
 	ARGUS_WORKER_MODE=native
@@ -1226,6 +1327,11 @@ worker_status() {
 	if [ "$ARGUS_WORKER_MODE" = native ]; then
 		say "Worker mode:   native"
 		say "Agent image:   $(native_agent_image)"
+		if [ -x "$(native_venv)/bin/argus-worker" ]; then
+			say "Worker venv:   $(native_venv) (argus-worker $(native_venv_version "$(native_venv)"))"
+		else
+			say "Worker venv:   none (argus-worker from PATH: $(native_worker_bin))"
+		fi
 		ws=$(ws_root)
 		[ -d "$ws" ] && say "Workspaces:    $ws" || say "Workspaces:    missing ($ws); run \`argus up\`"
 		say "Proxy bind:    container address, port $NATIVE_PROXY_PORT (resolved at start)"
@@ -1267,7 +1373,8 @@ worker_remove() {
 			! docker volume inspect "$vol" >/dev/null 2>&1 || docker volume rm "$vol" >/dev/null
 		done
 		rm -rf "$(nc_root)" "$(ws_root)" "$ARGUS_HOME/onecli.env" \
-			"$ARGUS_HOME/worker.env" "$ARGUS_HOME/worker.pid" "$ARGUS_HOME/worker.log"
+			"$ARGUS_HOME/worker.env" "$ARGUS_HOME/worker.pid" "$ARGUS_HOME/worker.log" \
+			"$(native_venv)" "$(native_venv)".next-* "$(native_venv)".old
 		if [ "$was_native" = 1 ]; then
 			say "Removed the native worker, workspaces and leftover gateway data."
 		else

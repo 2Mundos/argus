@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-18
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # Releases
@@ -43,6 +43,12 @@ publishes everything else.
   ~6 GB agent image is impractical under QEMU) and pushes `vX.Y.Z-amd64` /
   `vX.Y.Z-arm64`; a manifest job joins them into the `vX.Y.Z` manifests and
   verifies them (3.9). The per-architecture tags remain in the registry.
+- A `worker-wheelhouse` job per architecture (amd64 and arm64, native runners) builds
+  `argus-worker-wheelhouse-vX.Y.Z-<arch>.tar.gz` and its `.sha256` with
+  `scripts/build_worker_wheelhouse.py` ([native worker](native-worker.spec.md) 3.1):
+  the `argus-worker` and `argus-core` wheels at the release version plus the locked
+  third-party wheels, proven by an offline install in a throwaway venv. `finalize`
+  attaches both pairs to the GitHub release.
 - The image carries the host launcher (`/app/bin/argus`) and every release's
   notes (`/app/releases/`), so `argus update` installs the matching launcher
   and shows the Upgrading sections it skips over ([launcher](launcher.spec.md)).
@@ -155,7 +161,8 @@ to an advanced workflow with the same ignore.
 A release is **ready** when `ghcr.io/<owner>/argus:vX.Y.Z` and
 `ghcr.io/<owner>/argus-nanoclaw-{host,agent}:vX.Y.Z` and
 `ghcr.io/<owner>/argus-worker-agent:vX.Y.Z` all exist with `linux/amd64`
-and `linux/arm64` variants labelled `org.opencontainers.image.version=vX.Y.Z`.
+and `linux/arm64` variants labelled `org.opencontainers.image.version=vX.Y.Z`, and
+the `argus-worker` wheelhouse tarball and checksum exist for both architectures.
 Only a ready release may get a public GitHub release or move `latest`, because
 `install.sh` and the launcher pick the newest GitHub release and then need the
 same version of every image ([local workers](local-workers.spec.md) 3.5).
@@ -167,15 +174,18 @@ The jobs run in this order, each `needs:` the one before:
    three worker images, one runner per architecture.
 3. `worker-manifests`: joins them into the `vX.Y.Z` manifests, then inspects all
    four images and fails unless both platforms and the version label are there.
-4. `finalize`: moves `latest` for all four images when the tag is the newest (3.7),
-   then creates the GitHub release (or re-attaches `install.sh` to an existing one).
-   It is the only job that does either.
+   In parallel with 2 and 3, `worker-wheelhouse` builds the wheelhouse per
+   architecture and hands it to `finalize`.
+4. `finalize`: first checks both wheelhouse tarballs against their checksums, then
+   moves `latest` for all four images when the tag is the newest (3.7), then creates
+   the GitHub release with `install.sh` and the wheelhouses (or re-attaches them to an
+   existing one). It is the only job that does either.
 
 If any build or the manifest job fails, `finalize` does not run: the versioned
 images may exist but no release is public and `latest` stays where it was. Re-run
 the workflow (or dispatch the tag): every step is repeatable. Images and
 manifests are rebuilt under the same tag, `latest` is set to the same manifests,
-`install.sh` is uploaded with `--clobber`, and an existing release keeps its
+`install.sh` and the wheelhouses are uploaded with `--clobber`, and an existing release keeps its
 notes. Every job takes the tag from `publish`, so one run never mixes versions.
 
 # 4. Open Questions

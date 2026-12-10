@@ -49,7 +49,13 @@ def validate(wf: dict[str, Any]) -> list[str]:
     for name, job in jobs.items():
         if "permissions" in job and job["permissions"] != PERMISSIONS:
             errs.append(f"{name}: permissions differ from the workflow's")
-    for name in ("publish", "worker-images", "worker-manifests", "finalize"):
+    for name in (
+        "publish",
+        "worker-images",
+        "worker-manifests",
+        "worker-wheelhouse",
+        "finalize",
+    ):
         if name not in jobs:
             return [*errs, f"missing job {name}"]
     if "publish" not in needs(jobs, "worker-images"):
@@ -58,10 +64,17 @@ def validate(wf: dict[str, Any]) -> list[str]:
         errs.append("worker-manifests must need publish and worker-images")
     if "worker-manifests" not in needs(jobs, "finalize"):
         errs.append("finalize must need worker-manifests")
-    if not {"publish", "worker-images", "worker-manifests"} <= ancestors(
-        jobs, "finalize"
-    ):
+    if not {
+        "publish",
+        "worker-images",
+        "worker-manifests",
+        "worker-wheelhouse",
+    } <= ancestors(jobs, "finalize"):
         errs.append("finalize must follow every build job")
+    if "publish" not in needs(jobs, "worker-wheelhouse"):
+        errs.append("worker-wheelhouse must need publish")
+    if "worker-wheelhouse" not in needs(jobs, "finalize"):
+        errs.append("finalize must need worker-wheelhouse")
     for name, job in jobs.items():
         if name != "finalize":
             if steps_with(job, "gh release create"):
@@ -103,6 +116,47 @@ def validate(wf: dict[str, Any]) -> list[str]:
         and "argus-worker-agent" in str(s.get("run", ""))
     ]:
         errs.append("finalize does not promote argus-worker-agent")
+    errs.extend(validate_wheelhouse(jobs))
+    return errs
+
+
+def validate_wheelhouse(jobs: dict[str, Any]) -> list[str]:
+    """Why a release could go public without the argus-worker wheelhouse per architecture."""
+    errs = []
+    job, fin = jobs["worker-wheelhouse"], jobs["finalize"]
+    matrix = job["strategy"]["matrix"]["include"]
+    if {m["arch"] for m in matrix} != {"amd64", "arm64"}:
+        errs.append("worker-wheelhouse must build amd64 and arm64")
+    if not steps_with(job, "scripts/build_worker_wheelhouse.py"):
+        errs.append("worker-wheelhouse does not run the wheelhouse script")
+    if not [s for s in job["steps"] if "upload-artifact" in str(s.get("uses", ""))]:
+        errs.append("worker-wheelhouse does not hand the tarball to finalize")
+    if not [s for s in fin["steps"] if "download-artifact" in str(s.get("uses", ""))]:
+        errs.append("finalize does not download the wheelhouses")
+    names = [s.get("name", "") for s in fin["steps"]]
+    check = [s for s in fin["steps"] if "sha256sum -c" in str(s.get("run", ""))]
+    if not check or "argus-worker-wheelhouse-" not in str(check[0]["run"]):
+        errs.append("finalize does not verify the wheelhouse checksums")
+    else:
+        # The check precedes every step that publishes: `latest` and the release.
+        publishing = [
+            n
+            for n, s in zip(names, fin["steps"], strict=True)
+            if ":latest" in str(s.get("run", ""))
+            or "gh release" in str(s.get("run", ""))
+        ]
+        if not publishing or fin["steps"].index(check[0]) > names.index(publishing[0]):
+            errs.append("finalize verifies the wheelhouses after publishing")
+    release = "\n".join(
+        str(s.get("run", ""))
+        for s in fin["steps"]
+        if "gh release" in str(s.get("run", ""))
+    )
+    errs.extend(
+        f"finalize does not attach the wheelhouse {asset} files"
+        for asset in ("tar.gz", ".sha256")
+        if asset not in release
+    )
     return errs
 
 
@@ -191,6 +245,45 @@ def mutate(wf: dict[str, Any], fn: Any) -> dict[str, Any]:
                 }
             ),
             "finalize: permissions differ from the workflow's",
+        ),
+        (
+            lambda j: j.pop("worker-wheelhouse"),
+            "missing job worker-wheelhouse",
+        ),
+        (
+            lambda j: j["finalize"].update(needs=["publish", "worker-manifests"]),
+            "finalize must need worker-wheelhouse",
+        ),
+        (
+            lambda j: j["worker-wheelhouse"]["strategy"]["matrix"].update(
+                include=[{"arch": "amd64", "runner": "ubuntu-latest"}]
+            ),
+            "worker-wheelhouse must build amd64 and arm64",
+        ),
+        (
+            lambda j: j["finalize"].update(
+                steps=[
+                    s
+                    for s in j["finalize"]["steps"]
+                    if "sha256sum -c" not in str(s.get("run", ""))
+                ]
+            ),
+            "finalize does not verify the wheelhouse checksums",
+        ),
+        (
+            lambda j: j["finalize"]["steps"].reverse(),
+            "finalize verifies the wheelhouses after publishing",
+        ),
+        (
+            lambda j: j["finalize"].update(
+                steps=[
+                    {**s, "run": str(s.get("run", "")).replace(".sha256", "")}
+                    if "gh release create" in str(s.get("run", ""))
+                    else s
+                    for s in j["finalize"]["steps"]
+                ]
+            ),
+            "finalize does not attach the wheelhouse .sha256 files",
         ),
     ],
 )

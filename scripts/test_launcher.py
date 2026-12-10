@@ -8,12 +8,14 @@ start. A version that fails exits at once, so readiness never waits.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -322,6 +324,15 @@ if "raw.githubusercontent.com" in url:
         sys.stdout.write(s.get("tray_source", '"--url"\n'))
         sys.exit(0)
     sys.exit(22)
+if "/releases/download/" in url:
+    # https://github.com/2Mundos/argus/releases/download/<ver>/<asset>
+    name = url.rsplit("/", 1)[1]
+    src = os.path.join(s.get("release_assets", ""), name)
+    if not os.path.isfile(src) or "-o" not in sys.argv:
+        sys.exit(22)
+    with open(src, "rb") as f, open(sys.argv[sys.argv.index("-o") + 1], "wb") as out:
+        out.write(f.read())
+    sys.exit(0)
 if url.endswith("/api/agents"):
     # The gateway's agents endpoint: open to a bearer token once a user exists.
     has_token = any(a.startswith("Authorization: Bearer ") for a in sys.argv)
@@ -1732,5 +1743,216 @@ def test_native_worker_remove_and_purge_cleans_onecli_leftovers(env: Env) -> Non
         assert cfg["ARGUS_WORKERS"] == "0"
         assert cfg.get("ARGUS_WORKER_MODE", "") == ""
         assert "ARGUS_CREDENTIAL_PROXY_BIND" not in arg_env(env.run_args())
+    finally:
+        _stop_fake_worker(env)
+
+
+# -- the worker venv from the release wheelhouse (native-worker.spec.md 3.1) ----
+
+WORKER_TEMPLATE = f"""#!{sys.executable}
+import json, os, signal, sys, time
+if "--version" in sys.argv:
+    print("argus-worker @VERSION@")
+    sys.exit(0)
+captured = os.environ["FAKE_WORKER_CAPTURE"]
+with open(captured + ".tmp", "w") as f:
+    json.dump({{k: v for k, v in os.environ.items() if k.startswith("ARGUS_")}} | {{"VENV_VERSION": "@VERSION@"}}, f)
+os.replace(captured + ".tmp", captured)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+while True:
+    time.sleep(0.1)
+"""
+
+FAKE_UV = r"""
+import os, shutil, stat, sys
+argv = sys.argv[1:]
+with open(os.environ["FAKE_UV_LOG"], "a") as f:
+    f.write(" ".join(argv) + "\n")
+args = [a for a in argv if a not in ("-q", "--relocatable")]
+if args[0] == "venv":
+    target = args[-1]
+    os.makedirs(target + "/bin")
+    open(target + "/bin/python", "w").close()
+    sys.exit(0)
+if args[:2] == ["pip", "install"] and "--no-index" in args:
+    venv = os.path.dirname(os.path.dirname(args[args.index("--python") + 1]))
+    wheels = args[args.index("--find-links") + 1]
+    spec = args[-1]
+    version = spec.split("==")[1]
+    if not any(n.startswith("argus_worker-" + version) for n in os.listdir(wheels)):
+        sys.exit("no matching wheel for " + spec)
+    version = os.environ.get("FAKE_UV_REPORTS", version)
+    body = open(os.environ["FAKE_WORKER_TEMPLATE"]).read().replace("@VERSION@", version)
+    dst = venv + "/bin/argus-worker"
+    open(dst, "w").write(body)
+    os.chmod(dst, 0o755)
+    sys.exit(0)
+sys.exit("fake uv: unexpected " + repr(argv))
+"""
+
+
+def _publish_wheelhouse(env: Env, version: str, *, corrupt: bool = False) -> None:
+    """A release asset tarball of one fake wheel, with its checksum, for this machine."""
+    assets = env.tmp / "release-assets"
+    assets.mkdir(exist_ok=True)
+    stage = env.tmp / f"stage-{version}"
+    (stage / "wheelhouse").mkdir(parents=True)
+    (
+        stage
+        / "wheelhouse"
+        / f"argus_worker-{version.removeprefix('v')}-py3-none-any.whl"
+    ).write_text("wheel")
+    arch = "arm64" if os.uname().machine in ("aarch64", "arm64") else "amd64"
+    name = f"argus-worker-wheelhouse-{version}-{arch}.tar.gz"
+    subprocess.run(
+        ["tar", "-czf", str(assets / name), "-C", str(stage), "wheelhouse"], check=True
+    )
+    digest = hashlib.sha256((assets / name).read_bytes()).hexdigest()
+    if corrupt:
+        digest = "0" * 64
+    (assets / f"{name}.sha256").write_text(f"{digest}  {name}\n")
+    env.state["release_assets"] = str(assets)
+
+
+def _install_fake_uv(env: Env) -> Path:
+    (env.tmp / "uv.py").write_text(FAKE_UV)
+    (env.tmp / "worker-template.py").write_text(WORKER_TEMPLATE)
+    log = env.tmp / "uv.log"
+    uv = env.bin / "uv"
+    uv.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{env.tmp / "uv.py"}" "$@"\n')
+    uv.chmod(0o755)
+    return log
+
+
+def _venv_env(env: Env, **extra: str) -> dict[str, str]:
+    return {
+        "FAKE_UV_LOG": str(env.tmp / "uv.log"),
+        "FAKE_WORKER_TEMPLATE": str(env.tmp / "worker-template.py"),
+        "FAKE_WORKER_CAPTURE": str(env.tmp / "venv-worker-env.json"),
+        **extra,
+    }
+
+
+def _wait_for(path: Path) -> dict:
+    deadline = time.monotonic() + 5.0
+    # check-tests: allow poll-loop — the detached fake worker has no completion signal
+    while not path.is_file() and time.monotonic() < deadline:
+        # check-tests: allow sleep — same wait for the worker's capture file
+        time.sleep(0.02)
+    return json.loads(path.read_text())
+
+
+def _venv_setup(env: Env, version: str = "v0.8.0") -> None:
+    """A native install at `version` whose worker runs from the wheelhouse venv."""
+    env.state["engine"] = "Ubuntu 24.04"
+    env.install(version)
+    _publish_wheelhouse(env, version)
+    _install_fake_uv(env)
+    env.run("worker", "setup", "--native", "-y", extra_env=_venv_env(env))
+
+
+def test_native_setup_installs_the_released_worker_into_a_private_venv(
+    env: Env,
+) -> None:
+    try:
+        _venv_setup(env)
+        venv = env.home / "worker-venv"
+        assert (venv / "bin" / "argus-worker").is_file()
+        assert not list(env.home.glob("worker-venv.*"))
+        assert not list(env.home.glob("worker-wheelhouse.*"))
+        log = (env.tmp / "uv.log").read_text()
+        assert "--python 3.12" in log
+        assert "--no-index" in log and "argus-worker==0.8.0" in log
+        # The supervisor runs from the venv, not from PATH.
+        assert _wait_for(env.tmp / "venv-worker-env.json")["VENV_VERSION"] == "0.8.0"
+        status = env.run("worker", "status").stdout
+        assert f"Worker venv:   {venv} (argus-worker 0.8.0)" in status
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_native_setup_refuses_a_wheelhouse_that_fails_its_checksum(env: Env) -> None:
+    env.state["engine"] = "Ubuntu 24.04"
+    env.install("v0.8.0")
+    _publish_wheelhouse(env, "v0.8.0", corrupt=True)
+    _install_fake_uv(env)
+    _install_fake_argus_worker(env)  # PATH is no way around a bad checksum
+    r = env.run("worker", "setup", "--native", "-y", ok=False, extra_env=_venv_env(env))
+    assert "does not match its checksum" in r.stderr
+    assert not (env.home / "worker-venv").exists()
+    assert not list(env.home.glob("worker-wheelhouse.*"))
+    assert env.config().get("ARGUS_WORKER_MODE", "") == ""
+
+
+def test_native_setup_without_uv_says_how_to_get_it(env: Env) -> None:
+    env.state["engine"] = "Ubuntu 24.04"
+    env.install("v0.8.0")
+    _publish_wheelhouse(env, "v0.8.0")
+    r = env.run("worker", "setup", "--native", "-y", ok=False)
+    assert "uv is needed to install the worker venv of v0.8.0" in r.stderr
+    assert "docs.astral.sh/uv" in r.stderr
+    assert not (env.home / "worker-venv").exists()
+
+
+def test_native_update_swaps_the_venv_with_the_worker_stopped(env: Env) -> None:
+    try:
+        _venv_setup(env, "v0.7.0")
+        old_pid = int((env.home / "worker.pid").read_text().strip())
+        assert _wait_for(env.tmp / "venv-worker-env.json")["VENV_VERSION"] == "0.7.0"
+        (env.tmp / "venv-worker-env.json").unlink()
+        _publish_wheelhouse(env, "v0.8.0")
+        env.run("update", "-y", extra_env=_venv_env(env))
+        assert env.config()["ARGUS_VERSION"] == "v0.8.0"
+        with pytest.raises(ProcessLookupError):
+            os.kill(old_pid, 0)
+        assert _wait_for(env.tmp / "venv-worker-env.json")["VENV_VERSION"] == "0.8.0"
+        assert not list(env.home.glob("worker-venv.*"))
+        status = env.run("worker", "status").stdout
+        assert "(argus-worker 0.8.0)" in status
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_native_update_with_a_venv_that_reports_another_version_changes_nothing(
+    env: Env,
+) -> None:
+    try:
+        _venv_setup(env, "v0.7.0")
+        _publish_wheelhouse(env, "v0.8.0")
+        r = env.run(
+            "update",
+            "-y",
+            ok=False,
+            extra_env=_venv_env(env, FAKE_UV_REPORTS="0.0.1"),
+        )
+        assert "reports version '0.0.1', not 0.8.0" in r.stderr
+        assert env.config()["ARGUS_VERSION"] == "v0.7.0"
+        assert not list(env.home.glob("worker-venv.*"))
+        assert (env.home / "worker-venv" / "bin" / "argus-worker").is_file()
+        assert "Worker:        running" in env.run("worker", "status").stdout
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_native_start_refuses_a_venv_of_another_version(env: Env) -> None:
+    try:
+        _venv_setup(env, "v0.7.0")
+        # No wheelhouse for the target: the old venv must not be reused silently.
+        r = env.run("update", "-y", ok=False, extra_env=_venv_env(env))
+        assert (
+            "not 0.8.0" in r.stderr
+            and "wheelhouse of v0.8.0 could not be downloaded" in r.stderr
+        )
+        assert env.config()["ARGUS_VERSION"] == "v0.7.0"
+    finally:
+        _stop_fake_worker(env)
+
+
+@pytest.mark.parametrize("purge", [False, True])
+def test_worker_remove_purge_deletes_the_venv(env: Env, purge: bool) -> None:
+    try:
+        _venv_setup(env)
+        env.run("worker", "remove", *(["--purge"] if purge else []))
+        assert (env.home / "worker-venv").exists() is not purge
     finally:
         _stop_fake_worker(env)
