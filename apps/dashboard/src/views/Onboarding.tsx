@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ActionButton } from "../ActionButton";
 import { COPILOT_PROVIDER } from "../accountProviders";
 import { api, call, type OnboardingStatus, type TemplateCatalog } from "../api";
+import { DeprecationNotice } from "../DeprecationNotice";
 import { useLiveData } from "../live";
 import { onboardingEvent } from "../liveEvents";
 import { AddAccountForm } from "./AccountDialogs";
@@ -399,6 +400,14 @@ function OrchestratorStep(props: {
         Chat with it becomes the main page. It spends against a daily USD budget; disable anytime in
         Settings.
       </p>
+      {!builtin && (
+        <DeprecationNotice
+          message={
+            props.catalog?.templates.find((t) => t.id === "nanoclaw-orchestrator")?.deprecation
+              ?.message
+          }
+        />
+      )}
       {!props.workerDone && !props.done && (
         <p className="muted small">Tasks it creates wait until a worker exists (step 2).</p>
       )}

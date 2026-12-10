@@ -196,6 +196,25 @@ upstream NanoClaw checkout:
   message names `argus worker setup --native`
   ([worker launch](worker-launch.spec.md)). All of them call the same service
   functions.
+- **`argus worker migrate [--apply] [-y]`** (opt-in, reversible, never deletes):
+  - Default is a dry run that changes nothing. It lists the `nanoclaw` pools
+    (`GET /api/pools`), per pool the engines (the provider of its
+    `nanoclaw:*` capabilities), the accounts of those providers, the projects
+    of `nanoclaw.repositories`, and the native pool it would register:
+    the legacy name plus `-native`, `desired_replicas: 0`, capabilities with
+    `nanoclaw:` rewritten to `worker:`, `repositories` and `keep_alive` copied.
+    It reports blockers (Docker Desktop is refused) and pools that cannot
+    migrate: a Copilot-only pool (Copilot has no native engine). It also notes
+    Cursor `api_key` accounts, a missing local agent image (apply pulls it),
+    and global `orchestrator.runtime` or `execution.chains` that still mention
+    NanoClaw; it never changes those or project settings.
+  - `--apply` (confirmation or `-y`) runs the native setup when the install is
+    not in native mode, registers every native pool at `desired_replicas: 0`,
+    makes sure the host worker runs, and only for a native pool whose status is
+    `ok` scales its old pool to 0 (`POST /api/pools/{name}/scale`). A second
+    run reports "already migrated". Any failure leaves the old pools as they
+    were and prints how to roll back: `argus worker remove`, then scale the old
+    pools back.
 
 ## 3.4 Engine Support Matrix
 
@@ -219,6 +238,21 @@ The internal orchestrator runs exclusively on the in-process
 [`builtin`](builtin-orchestrator.spec.md) runtime. `nanoclaw-orchestrator` is
 deprecated in Phase 5 (`orchestrator.runtime=auto` resolves strictly to
 `builtin`) and removed in Phase 6 along with `argus-chat.ts`.
+
+**Deprecation notice.** One definition (`argus_core.fleet.NANOCLAW_DEPRECATION`:
+a `code`, a message saying NanoClaw is deprecated and will be removed, and the
+action `argus worker migrate`) is shown wherever an operator meets a NanoClaw
+pool or the `nanoclaw` runtime. It changes no behaviour and blocks nothing:
+- `GET /api/pools`, `GET /api/pools/{name}` and `GET /api/fleet/templates`
+  carry an additive `deprecation` object for `nanoclaw` runtimes and `null`
+  otherwise; the MCP pool tools return the same field.
+- The `orchestrator.runtime` description marks `nanoclaw` deprecated, its
+  setting value carries the message as `notice` while set to `nanoclaw`, and
+  startup logs one warning when that value is set explicitly.
+- The dashboard shows it on Pools, the pool editor, the Onboarding worker step
+  and the orchestrator runtime setting.
+- `argus worker status` and `argus up` print it once per run when a NanoClaw
+  pool exists.
 
 ## 3.6 Phased Rollout, Migration, and Way Back
 
@@ -381,7 +415,7 @@ functional until Phase 6:
    Make `argus-worker` +
    Credential Proxy + `builtin` orchestrator the default for one release cycle,
    provide `argus worker migrate`, and emit
-   deprecation notices for remaining `nanoclaw` pools. Copilot gets its own
+   deprecation notices for remaining `nanoclaw` pools (built, 3.5). Copilot gets its own
    notice: the dashboard Accounts view, `GET /api/accounts`, and the
    `execution.chains` validator flag every `copilot` account and chain entry as
    ending with NanoClaw, and `copilot-accounts.spec.md` moves to `deferred`.
@@ -429,6 +463,14 @@ functional until Phase 6:
   only for local leases whose URL names `host.docker.internal`, so task
   containers on Linux Engine get no such alias for the proxy; the Engine path
   advertises the bridge IP and does not need it.
+- **Migration readiness (open):** a worker pool at 0 replicas has no instance
+  to observe, so `migrate` treats "pool status `ok` and the host worker process
+  alive" as ready, and the launcher runs one host process for all native pools.
+  Whether each pool needs its own process or a stronger readiness signal is
+  undecided; this is the conservative minimum and the owner may veto it.
+  Cursor `api_key` accounts are noted, not blocked, because the key exchange
+  exists (decision 4 of the 2026-12-09 owner decisions asked to keep them off
+  until Mode B lands).
 - Should the worker pool get its own policy settings (`ARGUS_WORKER_*`
   allowlists) before the launcher exists, or is the Credential Proxy readiness
   check enough for 3a? 3a adds none.

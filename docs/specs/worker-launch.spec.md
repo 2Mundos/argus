@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # Worker launch and node capabilities
@@ -310,7 +310,9 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
   it reserves, starts and counts nothing for it and winds down any leftover
   instance. Status (`GET /api/pools`, `GET /api/pools/{name}`, `inspect`) and
   `DELETE` work as for any pool; deleting removes only the definition, and
-  `argus worker remove` on the host stops the process. A `worker` object on a
+  `argus worker remove` on the host stops the process. `argus worker migrate
+  --apply` is the other launcher path that registers worker pools (at
+  `desired_replicas: 0`, from the NanoClaw pools; native-worker spec 3.3). A `worker` object on a
   pool of another runtime is refused. Removed: the API launch path with its
   `credential_proxy_disabled` and `same_host` gating, the
   `ARGUS_WORKER_WORKSPACES_ROOT`, `ARGUS_WORKER_AGENT_IMAGE` and

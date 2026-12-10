@@ -266,6 +266,8 @@ elif cmd == "volume" and rest[0] == "rm":
 elif cmd == "run":
     run(rest)
 elif cmd == "exec":
+    if rest[0] == "-i":
+        rest = rest[1:]
     name, tool = rest[0], rest[1:]
     c = s["containers"][name]
     if tool[:2] == ["cat", "/data/admin-token"]:
@@ -275,6 +277,11 @@ elif cmd == "exec":
             sys.exit(1)
     elif tool[0] == "psql":
         out("0 0\n" if s["gateway"] == "empty" else "1 1\n")
+    elif tool[0] == "python" and "suffix, host_img" in tool[2]:
+        import subprocess
+        r = subprocess.run([sys.executable, "-c", tool[2], *tool[3:]], stdin=sys.stdin, capture_output=True, text=True)
+        out(r.stdout)
+        sys.exit(r.returncode)
     elif tool[0] == "python":
         vol = c["mounts"][0].split(":")[1]
         if "FROM pools" in tool[2]:
@@ -338,8 +345,40 @@ if url.endswith("/api/agents"):
     has_token = any(a.startswith("Authorization: Bearer ") for a in sys.argv)
     print("200" if s["gateway"] == "open" or (s["gateway"] == "seeded" and has_token) else "401", end="")
     sys.exit(0)
+def pool_view(name, body):
+    return dict(body, name=name, status=s.get("pool_status", {}).get(name, "ok"))
+if "-X" not in sys.argv and "/api/" in url and "/api/agents" not in url:
+    if url.endswith("/api/pools"):
+        listed = list(s.get("legacy_pools", [])) + [pool_view(n, b) for n, b in s.get("pools", {}).items()]
+        print(json.dumps(listed, separators=(",", ":")))  # compact, like the API
+        sys.exit(0)
+    if url.endswith("/api/accounts"):
+        print(json.dumps(s.get("accounts", [])))
+        sys.exit(0)
+    if url.endswith("/api/settings"):
+        print(json.dumps(s.get("api_settings", {"settings": []})))
+        sys.exit(0)
+    if "/api/pools/" in url:
+        n = url.rsplit("/", 1)[1]
+        if n in s.get("pools", {}):
+            print(json.dumps(pool_view(n, s["pools"][n])))
+            sys.exit(0)
+        sys.exit(22)
+if url.endswith("/scale"):
+    n = url.rsplit("/", 2)[1]
+    if s.get("scale_fails"):
+        sys.exit(22)
+    for p in s.get("legacy_pools", []):
+        if p["name"] == n:
+            p["desired_replicas"] = json.loads(body_arg())["desired_replicas"]
+    s.setdefault("api_calls", []).append(["POST", f"/api/pools/{n}/scale", json.loads(body_arg())])
+    save()
+    print("{}")
+    sys.exit(0)
 if "/api/pools/" in url:
     name = url.rsplit("/api/pools/", 1)[1]
+    if s.get("put_fails") == "all" or (s.get("put_fails") and name.endswith("-native")):
+        sys.exit(22)
     s.setdefault("pools", {})[name] = json.loads(body_arg() or "{}")
     s.setdefault("api_calls", []).append(["PUT", f"/api/pools/{name}"])
     save()
@@ -1956,3 +1995,163 @@ def test_worker_remove_purge_deletes_the_venv(env: Env, purge: bool) -> None:
         assert (env.home / "worker-venv").exists() is not purge
     finally:
         _stop_fake_worker(env)
+
+
+# -- worker migrate ----------------------------------------------------------------
+
+
+def _legacy_pool(name: str, engines: list[str], desired: int = 1) -> dict:
+    return {
+        "name": name,
+        "runtime": "nanoclaw",
+        "capabilities": [f"nanoclaw:harness:cli:{e}" for e in engines],
+        "desired_replicas": desired,
+        "max_replicas": 2,
+        "nanoclaw": {"repositories": {"argus": "https://github.com/2Mundos/argus.git"}},
+    }
+
+
+def _migrate_env(env: Env, *pools: dict) -> None:
+    env.state["engine"] = "Ubuntu 24.04"
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    env.state["legacy_pools"] = list(pools)
+    env.state["accounts"] = [
+        {"name": "c1", "provider": "anthropic", "kind": "subscription"},
+        {"name": "cur", "provider": "cursor", "kind": "api_key"},
+    ]
+    env.state["calls"] = []
+
+
+def _writes(env: Env) -> list[list]:
+    return [c for c in env.state.get("api_calls", []) if c[0] != "GET"]
+
+
+def test_worker_migrate_dry_run_changes_nothing(env: Env) -> None:
+    _migrate_env(
+        env,
+        _legacy_pool("main", ["anthropic", "cursor"]),
+        _legacy_pool("gh", ["copilot"]),
+    )
+    env.state["api_calls"] = []
+    r = env.run("worker", "migrate")
+    assert "main -> main-native: engines anthropic,cursor" in r.stdout
+    assert "c1(subscription)" in r.stdout
+    assert "gh: not migratable: Copilot has no native engine" in r.stdout
+    assert "Cursor api_key" in r.stdout
+    assert "Dry run: nothing was changed" in r.stdout
+    assert _writes(env) == []
+    assert env.config()["ARGUS_WORKERS"] == "0"
+    assert not (env.home / "worker.pid").exists()
+
+
+NANOCLAW_NOTICE = (
+    "NanoClaw is deprecated and will be removed in Phase 6."
+    " Run `argus worker migrate` to move NanoClaw pools to native workers."
+)
+
+
+def test_nanoclaw_pools_print_the_deprecation_notice_once_per_run(env: Env) -> None:
+    # The API puts `deprecation` on a nanoclaw pool's view and not on a worker's.
+    deprecation = {
+        "code": "nanoclaw_deprecated",
+        "message": NANOCLAW_NOTICE,
+        "docs": "docs/specs/native-worker.spec.md",
+        "removal": "Phase 6",
+    }
+    legacy = [
+        dict(_legacy_pool("a", ["anthropic"]), deprecation=deprecation),
+        dict(_legacy_pool("b", ["anthropic"]), deprecation=deprecation),
+    ]
+    _migrate_env(env, *legacy)
+    status = env.run("worker", "status").stdout
+    assert status.count(f"Notice: {NANOCLAW_NOTICE}") == 1
+    assert env.run("up").stdout.count(f"Notice: {NANOCLAW_NOTICE}") == 1
+    env.state["legacy_pools"] = [
+        dict(_legacy_pool("w", ["anthropic"]), deprecation=None)
+    ]
+    assert "deprecated" not in env.run("worker", "status").stdout
+
+
+def test_worker_migrate_blocked_on_docker_desktop(env: Env) -> None:
+    _migrate_env(env, _legacy_pool("main", ["anthropic"]))
+    env.state["engine"] = "Docker Desktop"
+    r = env.run("worker", "migrate")
+    assert "Blocked: Docker Desktop" in r.stdout
+    r = env.run("worker", "migrate", "--apply", "-y", ok=False)
+    assert "cannot migrate" in r.stderr
+    assert _writes(env) == []
+
+
+def test_worker_migrate_apply_creates_native_first_then_zeroes_old(env: Env) -> None:
+    _migrate_env(env, _legacy_pool("main", ["anthropic"]))
+    env.state["api_calls"] = []
+    try:
+        r = env.run("worker", "migrate", "--apply", "-y")
+        assert "Migrated main -> main-native" in r.stdout
+        writes = [(c[0], c[1]) for c in _writes(env)]
+        put = writes.index(("PUT", "/api/pools/main-native"))
+        assert put < writes.index(("POST", "/api/pools/main/scale"))
+        pool = env.state["pools"]["main-native"]
+        assert pool["runtime"] == "worker"
+        assert pool["desired_replicas"] == 0
+        assert "worker:harness:cli:anthropic" in pool["capabilities"]
+        assert pool["worker"]["repositories"] == {
+            "argus": "https://github.com/2Mundos/argus.git"
+        }
+        assert env.state["legacy_pools"][0]["desired_replicas"] == 0
+        assert env.config()["ARGUS_WORKER_MODE"] == "native"
+        assert (env.home / "worker.pid").exists()
+
+        # A second run has nothing left to do and writes nothing.
+        before = len(_writes(env))
+        again = env.run("worker", "migrate", "--apply", "-y")
+        assert "already migrated" in again.stdout
+        assert "Nothing to migrate" in again.stdout
+        assert len(_writes(env)) == before
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_worker_migrate_failure_leaves_the_old_pool_and_prints_rollback(
+    env: Env,
+) -> None:
+    _migrate_env(env, _legacy_pool("main", ["anthropic"]))
+    env.state["put_fails"] = True
+    try:
+        r = env.run("worker", "migrate", "--apply", "-y", ok=False)
+        assert "could not register the native pool main-native" in r.stderr
+        assert "argus worker remove" in r.stderr
+        assert env.state["legacy_pools"][0]["desired_replicas"] == 1
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_worker_migrate_setup_failure_leaves_the_old_pool(env: Env) -> None:
+    _migrate_env(env, _legacy_pool("main", ["anthropic"]))
+    env.state["put_fails"] = "all"
+    try:
+        r = env.run("worker", "migrate", "--apply", "-y", ok=False)
+        assert "native setup failed; the old pools are unchanged" in r.stderr
+        assert "argus worker remove" in r.stderr
+        assert env.state["legacy_pools"][0]["desired_replicas"] == 1
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_worker_migrate_unready_native_pool_keeps_the_old_pool(env: Env) -> None:
+    _migrate_env(env, _legacy_pool("main", ["anthropic"]))
+    env.state["pool_status"] = {"main-native": "failing"}
+    try:
+        r = env.run("worker", "migrate", "--apply", "-y", ok=False)
+        assert "main-native is not ready" in r.stderr
+        assert "argus worker remove" in r.stderr
+        assert env.state["legacy_pools"][0]["desired_replicas"] == 1
+        assert not any(c[1].endswith("/scale") for c in _writes(env))
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_worker_migrate_appears_in_usage(env: Env) -> None:
+    r = env.run("worker", "bogus", ok=False)
+    assert "migrate [--apply]" in r.stderr

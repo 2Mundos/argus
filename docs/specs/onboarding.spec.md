@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-30
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # Onboarding
@@ -48,7 +48,9 @@ In scope:
    a launch: choosing it shows "run `argus worker setup --native` on the machine
    running Argus" and the `ARGUS_PUBLIC_URL` note, with no Create button (the
    host launcher owns native workers; [native worker](native-worker.spec.md)
-   3.7, decision 2).
+   3.7, decision 2). A `nanoclaw` template shows the shared deprecation notice
+   ([native worker](native-worker.spec.md) 3.5) and the `argus worker migrate`
+   hint; it stays selectable.
 3. **Start the internal orchestrator** (optional, skippable). Shows what it does
    and costs, an editable `orchestrator.daily_budget_usd`, and an Enable button
    that writes `orchestrator.enabled = true`. What it shows depends on

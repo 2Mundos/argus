@@ -7093,6 +7093,21 @@ export interface components {
             expected_version: string;
         };
         /**
+         * Deprecation
+         * @description A notice that something an operator uses is deprecated. Nothing blocks:
+         *     the notice goes away when the operator fixes it (native-worker spec 3.6).
+         */
+        Deprecation: {
+            /** Code */
+            code: string;
+            /** Docs */
+            docs: string;
+            /** Message */
+            message: string;
+            /** Removal */
+            removal: string;
+        };
+        /**
          * Difficulty
          * @enum {string}
          */
@@ -10614,6 +10629,7 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            readonly deprecation: components["schemas"]["Deprecation"] | null;
             /**
              * Desired Replicas
              * @default 0
@@ -15028,6 +15044,7 @@ export interface components {
         /** WorkerTemplate */
         WorkerTemplate: {
             defaults: components["schemas"]["TemplateDefaults"];
+            deprecation?: components["schemas"]["Deprecation"] | null;
             /** Description */
             description: string;
             /** Id */

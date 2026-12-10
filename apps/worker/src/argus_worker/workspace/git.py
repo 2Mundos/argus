@@ -1,7 +1,8 @@
 """Hardened host git for a workspace the worker does not trust.
 
 Port of `defaultGit` in `integrations/nanoclaw/argus-workspace.ts`: no hooks, no
-fsmonitor, no inherited `GIT_*` redirection, no discovery above the workspaces root.
+fsmonitor, no background maintenance, no inherited `GIT_*` redirection, no
+discovery above the workspaces root.
 """
 
 import asyncio
@@ -50,6 +51,10 @@ async def default_git(
         "core.fsmonitor=false",
         "-c",
         "core.hooksPath=/dev/null",
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "gc.auto=0",
         *args,
     ]
     try:

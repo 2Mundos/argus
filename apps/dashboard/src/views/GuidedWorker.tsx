@@ -7,6 +7,7 @@ import {
   type TemplateCatalog,
   type WorkerTemplate,
 } from "../api";
+import { DeprecationNotice } from "../DeprecationNotice";
 import {
   blockingReason,
   buildRequest,
@@ -94,6 +95,7 @@ export function GuidedWorkerForm(props: {
 
       {!template && <p className="small muted">Choose a worker type to continue.</p>}
       {hostOnly && <HostLauncherGuidance />}
+      <DeprecationNotice message={template?.deprecation?.message} />
       {template && !hostOnly && template.warning && (
         <div className="warning" role="alert">
           <strong>{template.warning}</strong>
@@ -306,6 +308,7 @@ function TemplateChoice(props: {
             {ready ? "ready" : "not ready"}
           </span>
           {t.warning && <span className="badge agent-lost">not sandboxed</span>}
+          {t.deprecation && <span className="badge agent-lost">deprecated</span>}
         </span>
         <span id={`${id}-desc`} className="small muted">
           {t.description}

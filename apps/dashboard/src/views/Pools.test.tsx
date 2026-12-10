@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool } from "../api";
+import { NANOCLAW_DEPRECATION } from "../catalogFixture";
 import { Pools } from "./Pools";
 
 const pool = (over: Partial<Pool> = {}): Pool =>
@@ -36,6 +37,7 @@ const pool = (over: Partial<Pool> = {}): Pool =>
     updated_at: "2026-01-01T00:00:00Z",
     version: "2026-01-01T00:00:00Z",
     system: null,
+    deprecation: null,
     ...over,
   }) as Pool;
 
@@ -92,6 +94,20 @@ beforeEach(() => {
   mock.list = [pool(), pool({ name: "orch", system: "orchestrator" })];
   mock.deletes = [];
   mock.failWith = undefined;
+});
+
+describe("Pools deprecation notice", () => {
+  it("shows the notice on a NanoClaw pool only", async () => {
+    mock.list = [
+      pool({ name: "nc", runtime: "nanoclaw", deprecation: NANOCLAW_DEPRECATION }),
+      pool({ name: "native", runtime: "worker" }),
+    ];
+    render(<Pools />);
+    const notices = await screen.findAllByRole("note");
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.textContent).toContain(NANOCLAW_DEPRECATION.message);
+    expect(notices[0]?.closest("article")?.textContent).toContain("nc");
+  });
 });
 
 describe("Pools delete", () => {
