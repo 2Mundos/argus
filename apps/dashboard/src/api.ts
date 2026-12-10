@@ -48,6 +48,8 @@ export type TemplateCatalog = components["schemas"]["TemplateCatalog"];
 export type WorkerTemplate = components["schemas"]["WorkerTemplate"];
 export type CreateWorkerRequest = components["schemas"]["CreateWorkerRequest"];
 export type PoolCapability = components["schemas"]["PoolCapability"];
+export type ImportReport = components["schemas"]["ImportReport"];
+export type ExportRequest = components["schemas"]["ExportRequest"];
 
 const TOKEN_KEY = "argus.token";
 
@@ -136,6 +138,59 @@ export async function call<T>(
     throw new ApiError(response.status, "error", String(detail ?? response.statusText));
   }
   return data as T;
+}
+
+/** A failed raw fetch (blob or multipart) becomes the same ApiError `call` throws. */
+async function rawFailure(response: Response): Promise<ApiError> {
+  if (response.status === 401) onUnauthorized();
+  const body = (await response.json().catch(() => ({}))) as ErrorBody;
+  const detail = body.detail;
+  if (typeof detail === "object" && detail !== null && !Array.isArray(detail)) {
+    return new ApiError(
+      response.status,
+      detail.code ?? "error",
+      detail.message ?? response.statusText,
+      detail.details,
+    );
+  }
+  return new ApiError(response.status, "error", response.statusText);
+}
+
+function authHeaders(): Record<string, string> {
+  return currentToken ? { Authorization: `Bearer ${currentToken}` } : {};
+}
+
+/** The export zip as a blob plus the file name the server chose. */
+export async function downloadInstanceExport(
+  body: ExportRequest,
+): Promise<{ blob: Blob; filename: string }> {
+  const response = await fetch("/api/admin/export", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw await rawFailure(response);
+  const disposition = response.headers.get("content-disposition") ?? "";
+  const filename = /filename="?([^";]+)"?/.exec(disposition)?.[1] ?? "argus-export.zip";
+  return { blob: await response.blob(), filename };
+}
+
+/** Upload an export zip; `dryRun` runs every check and writes nothing. */
+export async function uploadInstanceImport(
+  file: File,
+  passphrase: string,
+  dryRun: boolean,
+): Promise<ImportReport> {
+  const form = new FormData();
+  form.append("file", file);
+  if (passphrase) form.append("passphrase", passphrase);
+  const response = await fetch(`/api/admin/import?dry_run=${dryRun}`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: form,
+  });
+  if (!response.ok) throw await rawFailure(response);
+  return (await response.json()) as ImportReport;
 }
 
 /**

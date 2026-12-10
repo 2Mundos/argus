@@ -64,6 +64,7 @@ from argus_api.ops import LoopStats, ReadinessCache, supervise_task
 from argus_api.ops_routes import probes as probes_router
 from argus_api.ops_routes import router as ops_router
 from argus_api.orchestrator_builtin import loop as builtin_loop
+from argus_api.portability.routes import router as portability_router
 from argus_api.proxy.routes import router as proxy_router
 from argus_api.proxy.wiring import CredentialProxy
 from argus_api.request_logging import RequestLoggingMiddleware
@@ -507,6 +508,7 @@ for router in (
     model_trace_router,
     agents_router,
     admin_router,
+    portability_router,
     kinds_router,
     artifacts_router,
     decisions_router,

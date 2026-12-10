@@ -22,6 +22,7 @@ import {
 import { useHash } from "../unsaved";
 import { ExecutionChains } from "./ExecutionChains";
 import { GitIdentityEditor } from "./GitIdentityEditor";
+import { InstanceExport } from "./InstanceExport";
 import { ModelPreferences, ModelPreferencesEditor } from "./ModelPreferences";
 import { OrchestratorModelPicker } from "./OrchestratorModel";
 import { ReviewPolicySection } from "./ReviewPolicy";
@@ -41,6 +42,7 @@ const SETTINGS_SECTIONS = {
   tasks: "Tasks",
   execution: "Execution",
   review: "Review",
+  instance: "Instance",
 } as const;
 type SettingsSection = keyof typeof SETTINGS_SECTIONS;
 
@@ -65,10 +67,10 @@ export function Settings({
     project === null ? "orchestrator" : "tasks",
   );
   const sections = (Object.keys(SETTINGS_SECTIONS) as SettingsSection[]).filter(
-    (id) => id !== "orchestrator" || project === null,
+    (id) => (id !== "orchestrator" && id !== "instance") || project === null,
   );
   const active: SettingsSection =
-    section === "orchestrator" && project !== null ? "tasks" : section;
+    (section === "orchestrator" || section === "instance") && project !== null ? "tasks" : section;
 
   const byKey = new Map((data?.settings ?? []).map((s) => [s.key, s]));
   const review = byKey.get("review.independent");
@@ -308,6 +310,19 @@ export function Settings({
               />
             </div>
           </div>
+          {project === null && (
+            <div
+              className="settings-panel"
+              role="tabpanel"
+              id="settings-panel-instance"
+              aria-labelledby="settings-tab-instance"
+              hidden={active !== "instance"}
+            >
+              <div className="card">
+                <InstanceExport />
+              </div>
+            </div>
+          )}
         </>
       )}
     </section>

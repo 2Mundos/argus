@@ -1480,6 +1480,29 @@
         "title": "ActionableInboxPage",
         "type": "object"
       },
+      "ActivateItem": {
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "detail"
+        ],
+        "title": "ActivateItem",
+        "type": "object"
+      },
       "AdminKeyUpdate": {
         "description": "A Cursor team Admin API key, write-only (account usage 3.3).",
         "properties": {
@@ -11777,6 +11800,53 @@
         "title": "ExplicitModel",
         "type": "object"
       },
+      "ExportRequest": {
+        "properties": {
+          "bytes": {
+            "default": false,
+            "title": "Bytes",
+            "type": "boolean"
+          },
+          "history": {
+            "default": true,
+            "title": "History",
+            "type": "boolean"
+          },
+          "secrets": {
+            "$ref": "#/components/schemas/ExportSecrets",
+            "default": {
+              "mode": "passphrase"
+            }
+          }
+        },
+        "title": "ExportRequest",
+        "type": "object"
+      },
+      "ExportSecrets": {
+        "properties": {
+          "mode": {
+            "default": "passphrase",
+            "pattern": "^(passphrase|none)$",
+            "title": "Mode",
+            "type": "string"
+          },
+          "passphrase": {
+            "anyOf": [
+              {
+                "format": "password",
+                "type": "string",
+                "writeOnly": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Passphrase"
+          }
+        },
+        "title": "ExportSecrets",
+        "type": "object"
+      },
       "ExternalReads": {
         "properties": {
           "budget_s": {
@@ -13054,6 +13124,107 @@
           "omitted"
         ],
         "title": "ImpactList",
+        "type": "object"
+      },
+      "ImportReport": {
+        "properties": {
+          "activate": {
+            "items": {
+              "$ref": "#/components/schemas/ActivateItem"
+            },
+            "title": "Activate",
+            "type": "array"
+          },
+          "counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Counts",
+            "type": "object"
+          },
+          "dry_run": {
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "model_policy": {
+            "title": "Model Policy",
+            "type": "string"
+          },
+          "requeued_tasks": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Requeued Tasks",
+            "type": "array"
+          },
+          "restart_required": {
+            "title": "Restart Required",
+            "type": "boolean"
+          },
+          "secret_entries": {
+            "title": "Secret Entries",
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/ImportSource"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "dry_run",
+          "source",
+          "counts",
+          "secret_entries",
+          "warnings",
+          "requeued_tasks",
+          "activate",
+          "model_policy",
+          "restart_required"
+        ],
+        "title": "ImportReport",
+        "type": "object"
+      },
+      "ImportSource": {
+        "properties": {
+          "argus_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Argus Version"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "schema_version": {
+            "title": "Schema Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "argus_version",
+          "schema_version",
+          "created_at"
+        ],
+        "title": "ImportSource",
         "type": "object"
       },
       "InboxGroup": {
@@ -35023,6 +35194,98 @@
         "summary": "Report Provisional Usage",
         "tags": [
           "accounts"
+        ]
+      }
+    },
+    "/api/admin/export": {
+      "post": {
+        "description": "One versioned zip of this instance's state, for `POST /admin/import` on\nanother instance. Secrets are encrypted with the passphrase; the file is\nstreamed from a 0600 spool that is deleted after the response.",
+        "operationId": "export_instance_api_admin_export_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/zip": {}
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Export Instance",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/import": {
+      "post": {
+        "description": "Load an export zip into this empty instance (multipart `file`, optional\n`passphrase`). `dry_run=true` runs every check and writes nothing.",
+        "operationId": "import_instance_api_admin_import_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "dry_run",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Dry Run",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportReport"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Import Instance",
+        "tags": [
+          "admin"
         ]
       }
     },
