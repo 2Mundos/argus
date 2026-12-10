@@ -4,6 +4,7 @@ docs/specs/builtin-orchestrator.spec.md 3.1-3.2)."""
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +15,7 @@ import aiosqlite
 from argus_core.accounts import LOCAL_PROVIDER
 from argus_core.custom_accounts import CustomConfig, serves_role
 from argus_core.fleet import (
+    NANOCLAW_DEPRECATION,
     DockerOptions,
     Pool,
     PoolUpsert,
@@ -36,6 +38,7 @@ from argus_api.settings import service as settings_service
 SYSTEM_POOL = "orchestrator"
 SYSTEM_MARKER = "orchestrator"
 ORCHESTRATOR_ENABLED = "orchestrator.enabled"
+log = logging.getLogger("argus")
 ORCHESTRATOR_RUNTIME = "orchestrator.runtime"
 UPDATES_TITLE = "Updates"
 BUILTIN_IMAGE = "builtin"  # nothing is pulled
@@ -250,6 +253,18 @@ async def stored_runtime(conn: aiosqlite.Connection, path: Path) -> str:
             )
         ).value
     )
+
+
+async def warn_if_nanoclaw_runtime(conn: aiosqlite.Connection, path: Path) -> bool:
+    """Log the NanoClaw deprecation once at startup when `orchestrator.runtime` is
+    set to `nanoclaw` explicitly; `auto` and `builtin` stay quiet."""
+    value = await settings_service.get_setting(
+        conn, path, settings_service.GLOBAL, ORCHESTRATOR_RUNTIME
+    )
+    if value.source == "default" or value.value != "nanoclaw":
+        return False
+    log.warning("orchestrator.runtime = nanoclaw: %s", NANOCLAW_DEPRECATION.message)
+    return True
 
 
 async def is_enabled(conn: aiosqlite.Connection, path: Path) -> bool:

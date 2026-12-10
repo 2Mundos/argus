@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-30
-updated: 2026-11-24
+updated: 2026-12-10
 ---
 
 # Internal Orchestrator
@@ -326,6 +326,11 @@ Getting a first account, worker and orchestrator is the
 - Each thread header shows its estimated cost; the Cost tab gets an
   **Orchestrator** row next to the projects ([cost view](cost-view.spec.md)).
 
+`nanoclaw` is deprecated: its registry description says so, the setting carries
+the shared notice ([native worker](native-worker.spec.md) 3.5) while it is set,
+the Settings view shows it, and startup logs one warning when it is set
+explicitly. Behaviour is unchanged.
+
 ## 3.8 Dashboard
 
 - With `orchestrator.enabled`, the default route is **`#chat`**; otherwise
@@ -392,7 +397,7 @@ fails on a tool name that does not exist. It gains:
 | Key | Type | Default |
 | --- | --- | --- |
 | `orchestrator.enabled` | bool | `false` |
-| `orchestrator.runtime` | `auto` \| `builtin` \| `nanoclaw` | `auto` ([built-in orchestrator](builtin-orchestrator.spec.md) 3.1) |
+| `orchestrator.runtime` | `auto` \| `builtin` \| `nanoclaw` (deprecated) | `auto` ([built-in orchestrator](builtin-orchestrator.spec.md) 3.1) |
 | `orchestrator.model` | `<engine>/<model>`, `local[/<model>]`, `custom[/<model>]` or null | `null` (best-priority account) |
 | `orchestrator.daily_budget_usd` | number ≥ 0 | `5` |
 | `orchestrator.max_concurrent_turns` | int 1–4 | `2` |

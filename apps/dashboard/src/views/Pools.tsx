@@ -2,6 +2,7 @@ import { type FormEvent, useState } from "react";
 import { ActionButton, useAction } from "../ActionButton";
 import { api, call, type Instance, type Pool } from "../api";
 import { DateChip } from "../DateChip";
+import { DeprecationNotice } from "../DeprecationNotice";
 import { shortId } from "../format";
 import { useLiveData } from "../live";
 import { PageHeader } from "../PageHeader";
@@ -182,6 +183,7 @@ function PoolCard({
           </button>
         )}
       </header>
+      <DeprecationNotice message={pool.deprecation?.message} />
       {pool.last_error && <p className="error small">{pool.last_error}</p>}
       {error && <p className="error">{error}</p>}
       <table>

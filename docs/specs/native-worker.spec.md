@@ -196,6 +196,25 @@ upstream NanoClaw checkout:
   message names `argus worker setup --native`
   ([worker launch](worker-launch.spec.md)). All of them call the same service
   functions.
+- **`argus worker migrate [--apply] [-y]`** (opt-in, reversible, never deletes):
+  - Default is a dry run that changes nothing. It lists the `nanoclaw` pools
+    (`GET /api/pools`), per pool the engines (the provider of its
+    `nanoclaw:*` capabilities), the accounts of those providers, the projects
+    of `nanoclaw.repositories`, and the native pool it would register:
+    the legacy name plus `-native`, `desired_replicas: 0`, capabilities with
+    `nanoclaw:` rewritten to `worker:`, `repositories` and `keep_alive` copied.
+    It reports blockers (Docker Desktop is refused) and pools that cannot
+    migrate: a Copilot-only pool (Copilot has no native engine). It also notes
+    Cursor `api_key` accounts, a missing local agent image (apply pulls it),
+    and global `orchestrator.runtime` or `execution.chains` that still mention
+    NanoClaw; it never changes those or project settings.
+  - `--apply` (confirmation or `-y`) runs the native setup when the install is
+    not in native mode, registers every native pool at `desired_replicas: 0`,
+    makes sure the host worker runs, and only for a native pool whose status is
+    `ok` scales its old pool to 0 (`POST /api/pools/{name}/scale`). A second
+    run reports "already migrated". Any failure leaves the old pools as they
+    were and prints how to roll back: `argus worker remove`, then scale the old
+    pools back.
 
 ## 3.4 Engine Support Matrix
 
@@ -219,6 +238,21 @@ The internal orchestrator runs exclusively on the in-process
 [`builtin`](builtin-orchestrator.spec.md) runtime. `nanoclaw-orchestrator` is
 deprecated in Phase 5 (`orchestrator.runtime=auto` resolves strictly to
 `builtin`) and removed in Phase 6 along with `argus-chat.ts`.
+
+**Deprecation notice.** One definition (`argus_core.fleet.NANOCLAW_DEPRECATION`:
+a `code`, a message saying NanoClaw is deprecated and will be removed, and the
+action `argus worker migrate`) is shown wherever an operator meets a NanoClaw
+pool or the `nanoclaw` runtime. It changes no behaviour and blocks nothing:
+- `GET /api/pools`, `GET /api/pools/{name}` and `GET /api/fleet/templates`
+  carry an additive `deprecation` object for `nanoclaw` runtimes and `null`
+  otherwise; the MCP pool tools return the same field.
+- The `orchestrator.runtime` description marks `nanoclaw` deprecated, its
+  setting value carries the message as `notice` while set to `nanoclaw`, and
+  startup logs one warning when that value is set explicitly.
+- The dashboard shows it on Pools, the pool editor, the Onboarding worker step
+  and the orchestrator runtime setting.
+- `argus worker status` and `argus up` print it once per run when a NanoClaw
+  pool exists.
 
 ## 3.6 Phased Rollout, Migration, and Way Back
 
@@ -381,7 +415,7 @@ functional until Phase 6:
    Make `argus-worker` +
    Credential Proxy + `builtin` orchestrator the default for one release cycle,
    provide `argus worker migrate`, and emit
-   deprecation notices for remaining `nanoclaw` pools. Copilot gets its own
+   deprecation notices for remaining `nanoclaw` pools (built, 3.5). Copilot gets its own
    notice: the dashboard Accounts view, `GET /api/accounts`, and the
    `execution.chains` validator flag every `copilot` account and chain entry as
    ending with NanoClaw, and `copilot-accounts.spec.md` moves to `deferred`.
@@ -418,20 +452,30 @@ functional until Phase 6:
    only decides whether the worker claims another task. Revisit after measuring
    during dogfooding.
 
+## 3.8 Owner decisions (continued; Dec 9, 2026, decided by Pedro)
+
+Proxy-side decisions 1–8 are in [credential proxy](credential-proxy.spec.md) Open items.
+
+11. **`delivery.pr_body_refs_only`.** The project setting defaults to `false` and
+    is enforced when a PR is opened. Pedro or the operator may turn it on for Argus
+    after merge in a separate task; do not implement here.
+12. **Phase 4 gate and release-cycle wording.** Pedro (or the PR he merges) writes
+    the dated Phase 4 parity gate and release-cycle lines in this spec; this task
+    does not add either line.
+13. **`input.delivery.deny_merge`.** Not used by default on tasks; Pedro has not
+    decided otherwise.
+
 # 4. Open Questions
 
-- **Docker Desktop proxy address (open):** the advertised address is also
-  written into task containers, where `127.0.0.1` is the container itself, so
-  loopback only suits host processes. `host.docker.internal:10256` may serve
-  both on Desktop, but this was not verified, so `argus worker setup --native`
-  refuses Desktop rather than advertise a dead address. Note for the worker
-  side: `needs_host_gateway` (`sessions/bridge.py`) adds the host-gateway alias
-  only for local leases whose URL names `host.docker.internal`, so task
-  containers on Linux Engine get no such alias for the proxy; the Engine path
-  advertises the bridge IP and does not need it.
-- Should the worker pool get its own policy settings (`ARGUS_WORKER_*`
-  allowlists) before the launcher exists, or is the Credential Proxy readiness
-  check enough for 3a? 3a adds none.
+- **Decided Dec 9, 2026 (Pedro): Docker Desktop.** `argus worker setup --native`
+  remains refused until `host.docker.internal:10256` is verified on Docker Desktop
+  ([credential proxy](credential-proxy.spec.md) §3.4). On Linux Engine,
+  `ARGUS_CREDENTIAL_PROXY_ADVERTISE` uses the bridge IP; task containers need no
+  host-gateway alias for the proxy (`sessions/bridge.py` still adds host-gateway
+  only for local leases naming `host.docker.internal`).
+- **Decided Dec 9, 2026 (Pedro): Worker pool policy settings.** No
+  `ARGUS_WORKER_*` pool allowlists; Credential Proxy readiness and
+  `argus worker setup --native` are enough (Phase 3a added none).
 - When Phase 6 runs `NNNN_retire_nanoclaw.sql`, should retired `nanoclaw` pool
   rows remain visible read-only in the Pools archive view or be soft-archived
   with a one-click "recreate as native worker" action?

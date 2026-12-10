@@ -336,7 +336,8 @@ REGISTRY: dict[str, SettingDefinition] = {
         scopes=["global"],
         description=(
             "Where the internal orchestrator runs: builtin (inside Argus, on an"
-            " API-key, custom or local account), nanoclaw (a container), or auto."
+            " API-key, custom or local account), nanoclaw (a container; deprecated,"
+            " removed in Phase 6, run `argus worker migrate`), or auto."
             " Applied when it is enabled."
         ),
     ),

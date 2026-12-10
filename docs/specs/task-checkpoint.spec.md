@@ -105,7 +105,8 @@ was accepted never fences a later claim: the server marks that claim row `comple
 in `prior_workspaces` and records a `task.checkpoint_failed_after_completion` audit event
 (the row keeps `failed` as the audit record), because the completion already published the
 work. A `failed` step on an attempt that did not complete still blocks. It is read-only on the workspace (git is run with
-hooks and fsmonitor disabled).
+hooks, fsmonitor, background maintenance and auto-gc disabled, so no detached
+git process can mutate `.git` while the workspace is being read).
 
 Git runs on the host, but the workspace's `.git` is written by the worker, and
 flags such as `--no-ext-diff` do not stop `git diff` from running a

@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-08
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # Credential proxy (replacing OneCLI)
@@ -210,8 +210,9 @@ What each CLI sends beyond these scopes (§4.1, §4.2): `claude` also calls
 a run; `codex` with an API key calls `chatgpt.com /backend-api/codex/models`,
 which only a ChatGPT-login lease covers; the Muse scope is the whole of
 `api.meta.ai`, so `/muse-code/telemetry/logs` gets the credential; Cursor also
-uses `api3.cursor.sh`, which is not a credential host. The owner decisions are
-under Open items.
+uses `api3.cursor.sh`, which is not a credential host. Proxy-side owner decisions
+1–8 are recorded under Open items; decisions 9–13 are in
+[native worker](native-worker.spec.md) §4 and §3.8.
 
 ### Git path scoping
 
@@ -247,7 +248,7 @@ Forge requests are matched after normalization, never on the raw path:
   own address (resolved by `deploy/entrypoint.sh` from a port the launcher
   passes) and sets `ARGUS_CREDENTIAL_PROXY_ADVERTISE` to the published bridge
   address (e.g. `172.17.0.1:10256`); installs without native workers never open
-  it. Never `0.0.0.0`. Docker Desktop is refused (see native-worker.spec.md).
+  it. Never `0.0.0.0`. Docker Desktop is refused ([native worker](native-worker.spec.md) §4, decision 9).
 - **Co-located workers only:** Because the bind address is a local bridge,
   task containers on a remote Docker host cannot reach the proxy. Remote
   native workers are unsupported for now (§3.6).
@@ -436,8 +437,10 @@ bugs it found: Mode A `401` without a challenge (git never retried), CONNECT
 refusals counted as upstream rejections in the metrics, and `CONNECT` over
 HTTP/1.0 rejected. With the bind unset nothing is opened and `proxy-ca/` is
 never written. Phase 3e wired `deploy/argus worker setup --native` to set
-`ARGUS_CREDENTIAL_PROXY_BIND` to `bridge_ip()` (or `127.0.0.1` on Docker
-Desktop) and skip `argus-onecli*` / PostgreSQL / `onecli.env`, while leaving
+`ARGUS_CREDENTIAL_PROXY_BIND` to `bridge_ip()` on Linux Engine ([native worker](native-worker.spec.md)
+§4, decision 9 refuses Docker Desktop until `host.docker.internal:10256` is
+verified there) and skip
+`argus-onecli*` / PostgreSQL / `onecli.env`, while leaving
 the proxy disabled for non-native installs; `RuntimeKind.WORKER` preflight
 and reconciler paths fail closed with `credential_proxy_disabled` when unset.
 When the Credential Proxy is enabled and `ARGUS_GOOGLE_REFRESH_INTERVAL_S > 0`
@@ -466,32 +469,41 @@ the live check of each engine (below).
 - **Live verification.** Every engine in §4 was verified offline only, against
   fake upstreams, including end to end through the native worker wiring
   (`test_mode_b_e2e.py`); no real engine CLI has yet run in the agent image
-  through the proxy. The real answer, real OAuth refresh and the hosts a full model
-  turn reaches need the operator step in the runbook
+  through the proxy. The real answer, real OAuth refresh, the hosts a full model
+  turn reaches, and confirmation of the inferred scope rules (decision 8 below)
+  need the operator step in the runbook
   (`packages/worker-tools/security/CREDENTIAL-PROXY-RUNBOOK.md`, layer 3).
-- **Claude extra paths (owner decision).** `api.anthropic.com/api/*` and
-  `/mcp-registry/*` are refused today; the run still succeeds. Allow them or
-  keep them refused.
-- **Codex base URL (owner decision).** `OPENAI_BASE_URL` is ignored; a Mode A
-  Codex worker sends its lease token to `chatgpt.com` through an opaque tunnel
-  (a token, not a secret, but out of scope). Recommended: write `openai_base_url`
-  into `~/.codex/config.toml`, or run API-key Codex in Mode B.
-- **Codex ChatGPT login.** `/backend-api/codex/models` ignores
-  `chatgpt_base_url`, so a ChatGPT-login worker needs Mode B on `chatgpt.com`.
-- **Cursor direct egress (owner decision).** `api3.cursor.sh` over HTTP/2 goes
-  around the proxy; only a network policy can stop it.
-- **Muse and Agy telemetry (owner decision).** The Muse scope `/` injects the
-  credential into `/muse-code/telemetry/logs`; narrowing it needs the full path
-  list from a live run. Agy sends `play.googleapis.com /log` through an opaque
-  tunnel (no credential).
-- **Websocket.** Mode A does not relay upgrades; codex falls back to `POST`.
+- **Decided Dec 9, 2026 (Pedro): Claude extra paths.** Keep refusing
+  `api.anthropic.com/api/*` and `/mcp-registry/*`; `/v1/*` is enough and offline
+  runs succeed without the extra paths.
+- **Decided Dec 9, 2026 (Pedro): Codex base URL.** Write `openai_base_url` into
+  `~/.codex/config.toml` pointing at the leased `/proxy/openai` route ([native
+  worker](native-worker.spec.md) §3.4), or run API-key Codex in Mode B; do not rely
+  on `OPENAI_BASE_URL`. ChatGPT-login `openai` accounts on `chatgpt.com` only if
+  live verification shows it is needed.
+- **Decided Dec 9, 2026 (Pedro): Cursor direct egress.** Accept that
+  `api3.cursor.sh` connects over HTTP/2 outside the proxy (§4.2); it is not a
+  credential host and receives no injection — only network policy could stop it.
+- **Decided Dec 9, 2026 (Pedro): Muse and Agy telemetry.** Keep today's scope:
+  Muse at `api.meta.ai` `/` (including `/muse-code/telemetry/logs` as measured
+  offline); Agy may tunnel `play.googleapis.com /log` without a credential.
+  Narrow Muse after a live run yields the full path list.
+- **Decided Dec 9, 2026 (Pedro): Websocket.** Mode A does not relay websocket
+  upgrades; Codex falls back to `POST /v1/responses` and that is enough.
+- **Decided Dec 9, 2026 (Pedro): Lease expiry.** No separate maximum age for proxy
+  leases for now; they end only on the existing lease end paths (§3.1).
+- **Decided Dec 9, 2026 (Pedro): Forge host added at runtime.** Accepted: the CA
+  host set is fixed at API start; a forge integration added while the API runs is an
+  opaque tunnel until the next API restart (no live CA reissue).
+- **Decided Dec 9, 2026 (Pedro): Inferred scope rules.** Gitea repository API under
+  `/api/v1/repos/<owner>/<repo>[/...]` on the git host; GitHub and Gitea API forms
+  allow bare `/repos/<owner>/<repo>`; `chatgpt.com` `/backend-api/*` applies only
+  to ChatGPT-login `openai` accounts. Confirmation happens only during the live
+  verification operator step above, not before.
 - **Which trust variable.** Each CLI got all three CA variables at once; which
   one each reads was not isolated.
-
-- **Lease expiry.** No lease TTL exists, so a proxy lease lasts until one of
-  its end paths. Open question: whether proxy leases need a maximum age.
-- **Forge routes.** Served from repository leases (see Repository leases). A
-  forge host outside the CA host set still needs a restart (below).
+- **Forge routes.** Served from repository leases (see Repository leases); runtime
+  forge host restart behaviour is decision 7 above.
 - **Exhausted accounts.** The resolver keeps serving an active lease on an
   exhausted account; `exhausted()` ends proxy leases through `release`, which is
   what closes the route.
@@ -511,9 +523,6 @@ the live check of each engine (below).
   reason (`key_rejected`, `exchange_unavailable`, `no_usable_token`), never the
   key, the token or upstream text. The exchange path stays refused to the
   container (`path_scope_denied`).
-- **Forge host added at runtime.** The CA host set is fixed at start; a forge
-  integration added while the API runs fails closed (opaque tunnel) until the
-  next restart. Live reissue is not built.
 - **Repository leases.** `POST /api/tasks/{id}/integrations/{integration_id}/credential` with
   `credential_delivery: "proxy"` records a `repository_leases` row (migration
   `0105`: one active lease per agent, backed by the project's forge integration)
@@ -543,11 +552,6 @@ the live check of each engine (below).
 - **Unresolvable lease on CONNECT.** A lease that cannot resolve has unknown
   hosts, so a `CONNECT` to its host falls back to an opaque tunnel; inside an
   already terminated tunnel the request gets `401` with the resolver's code.
-- **Inferred scope rules to confirm.** A Gitea repository API lives under
-  `/api/v1/repos/<owner>/<repo>[/...]` on the same host as Git; the GitHub and
-  Gitea API forms allow the bare `/repos/<owner>/<repo>` path. The `chatgpt.com`
-  scope applies only to a ChatGPT-login `openai` account.
-
 ## Verification boundary
 
 - Commands:

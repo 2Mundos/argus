@@ -5,7 +5,14 @@ from enum import StrEnum
 from typing import Literal
 from urllib.parse import SplitResult, parse_qs, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 
 from argus_core.agents import AgentRuntime
 
@@ -407,6 +414,33 @@ class PoolUpsert(BaseModel):
         return self
 
 
+class Deprecation(BaseModel):
+    """A notice that something an operator uses is deprecated. Nothing blocks:
+    the notice goes away when the operator fixes it (native-worker spec 3.6)."""
+
+    code: str
+    message: str
+    docs: str  # repository path of the spec that explains the move
+    removal: str  # the roadmap phase that removes it
+
+
+# The one definition API, launcher text and dashboard share. The message holds no
+# quote or backslash, so the host launcher can lift it from JSON with sed.
+NANOCLAW_DEPRECATION = Deprecation(
+    code="nanoclaw_deprecated",
+    message=(
+        "NanoClaw is deprecated and will be removed in Phase 6."
+        " Run `argus worker migrate` to move NanoClaw pools to native workers."
+    ),
+    docs="docs/specs/native-worker.spec.md",
+    removal="Phase 6",
+)
+
+
+def runtime_deprecation(runtime: RuntimeKind | str) -> Deprecation | None:
+    return NANOCLAW_DEPRECATION if runtime == RuntimeKind.NANOCLAW else None
+
+
 class PoolStatus(StrEnum):
     OK = "ok"
     UNREACHABLE = "unreachable"  # the target could not be queried
@@ -427,6 +461,11 @@ class Pool(PoolUpsert):
     version: str  # updated_at as stored; PATCH takes it as expected_version
     # Set only by the server for the internal orchestrator pool; never via upsert.
     system: Literal["orchestrator"] | None = None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def deprecation(self) -> Deprecation | None:
+        return runtime_deprecation(self.runtime)
 
 
 REDACTED = "***"
@@ -669,6 +708,7 @@ class WorkerTemplate(BaseModel):
     defaults: TemplateDefaults
     readiness: list[Readiness]  # one per node
     ready: bool  # ready on at least one node
+    deprecation: Deprecation | None = None
 
 
 class TemplateCatalog(BaseModel):

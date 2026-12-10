@@ -479,6 +479,10 @@ async def _git_raw(
         "core.fsmonitor=false",
         "-c",
         "core.hooksPath=/dev/null",
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "gc.auto=0",
         *args,
     ]
     try:

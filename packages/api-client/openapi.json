@@ -9075,6 +9075,35 @@
         "title": "DependenciesRequest",
         "type": "object"
       },
+      "Deprecation": {
+        "description": "A notice that something an operator uses is deprecated. Nothing blocks:\nthe notice goes away when the operator fixes it (native-worker spec 3.6).",
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "docs": {
+            "title": "Docs",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "removal": {
+            "title": "Removal",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "docs",
+          "removal"
+        ],
+        "title": "Deprecation",
+        "type": "object"
+      },
       "Difficulty": {
         "enum": [
           "trivial",
@@ -17914,6 +17943,17 @@
             "title": "Created At",
             "type": "string"
           },
+          "deprecation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Deprecation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "readOnly": true
+          },
           "desired_replicas": {
             "default": 0,
             "minimum": 0.0,
@@ -18077,7 +18117,8 @@
           "created_at",
           "updated_at",
           "version",
-          "system"
+          "system",
+          "deprecation"
         ],
         "title": "Pool",
         "type": "object"
@@ -31282,6 +31323,16 @@
         "properties": {
           "defaults": {
             "$ref": "#/components/schemas/TemplateDefaults"
+          },
+          "deprecation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Deprecation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "description": {
             "title": "Description",
