@@ -419,7 +419,7 @@ async def _missing(
         case Deliverable.KNOWLEDGE:
             if await _wrote_knowledge(conn, row, f"agent:{agent_id}"):
                 return None
-            return "write a knowledge page (write_knowledge) before completing"
+            return "write a knowledge page with `argus-task knowledge write` before completing"
         case Deliverable.ARTIFACT:
             if result.artifacts:
                 return None

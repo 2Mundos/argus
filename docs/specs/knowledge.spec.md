@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-11-06
+updated: 2026-12-10
 ---
 
 # Knowledge Spec
@@ -199,6 +199,11 @@ sources.
   `/revisions`.
 - MCP tools (`search_knowledge`, `get_knowledge_page`, `write_knowledge`) map
   onto these when the MCP endpoint lands.
+- **Workers in containers** hold no Argus credential. They write a page with
+  `argus-task knowledge write`, which the host (NanoClaw channel or native worker)
+  turns into `POST /api/knowledge/pages` with the worker's own credentials, so the
+  author is `agent:<id>` and the write policy applies as for any agent
+  ([task helpers 3.12](task-helpers.spec.md)).
 
 ## 3.5 Freshness
 

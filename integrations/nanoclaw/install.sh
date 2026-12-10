@@ -46,8 +46,11 @@ cp "$here/argus-pr-relay.test.ts" "$target/src/channels/argus-pr-relay.test.ts"
 cp "$here/argus-provisional-usage-relay.ts" "$target/src/channels/argus-provisional-usage-relay.ts"
 cp "$here/argus-provisional-usage-relay.test.ts" "$target/src/channels/argus-provisional-usage-relay.test.ts"
 cp "$here/argus-changes-relay.ts" "$target/src/channels/argus-changes-relay.ts"
-# argus-task attach bridge (task-helpers spec 3.10): the host side of the worker's artifact upload.
+# argus-task attach and knowledge write bridges (task-helpers spec 3.10, 3.11): the host side of
+# the worker's artifact upload and page write, over one shared file-bridge engine.
+cp "$here/argus-spool-relay.ts" "$target/src/channels/argus-spool-relay.ts"
 cp "$here/argus-attach-relay.ts" "$target/src/channels/argus-attach-relay.ts"
+cp "$here/argus-knowledge-relay.ts" "$target/src/channels/argus-knowledge-relay.ts"
 cp "$here/argus-command-blocked.ts" "$target/src/channels/argus-command-blocked.ts"
 cp "$here/argus-changes-relay.test.ts" "$target/src/channels/argus-changes-relay.test.ts"
 cp "$here/argus-command-blocked.test.ts" "$target/src/channels/argus-command-blocked.test.ts"

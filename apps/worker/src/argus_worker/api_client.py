@@ -449,6 +449,11 @@ class ArgusClient:
             content_type=media_type,
         )
 
+    async def write_knowledge(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Create a knowledge page as this agent (`agent:<id>` is its author); the answer
+        says whether it was `published` or `proposed`."""
+        return await self._call("POST", "/knowledge/pages", body)
+
     # -- account leases ------------------------------------------------------------
 
     async def lease(

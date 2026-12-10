@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # Worker Lifecycle and Task Coordination Spec
@@ -1104,7 +1104,11 @@ Consequences for Argus:
   leaving the task claimed forever. **Attachments:** files the agent attaches to any
   reply while a task is held (NanoClaw's outbox) are uploaded the same way, under
   their own sanitized names, and listed in the completion's `result.artifacts`; one
-  that cannot be stored is named in the summary instead of vanishing. Error text is always the server's real message
+  that cannot be stored is named in the summary instead of vanishing. **Knowledge
+  pages:** a `knowledge` task's page is written by the worker with `argus-task
+  knowledge write`, served by the same host bridge as `argus-task attach` in both the
+  NanoClaw channel and the native worker, and recorded as the worker's own so the
+  deliverable gate is met ([task helpers 3.12](task-helpers.spec.md)). Error text is always the server's real message
   (validation errors included), never `[object Object]`.
 - **MCP is the alternative reply path**: the Argus MCP endpoint (3.7) can be added
   to an agent group as a user MCP server for richer tools (knowledge, accounts),

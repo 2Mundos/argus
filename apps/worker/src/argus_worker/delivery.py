@@ -360,7 +360,10 @@ def scope_merge_authorization(
 # -- deliverable and merge prompt contract (ports argus.ts) -----------------------------
 
 DELIVERABLE_RULES: dict[str, str] = {
-    "knowledge": "write a knowledge page with `write_knowledge`.",
+    "knowledge": (
+        "write a knowledge page with `argus-task knowledge write --title T "
+        "--body-file F` (your own page counts; one written by someone else does not)."
+    ),
     "artifact": (
         "store an artifact with `argus-task attach --file <absolute-path>` "
         "(attached artifacts are listed in the result for you)."

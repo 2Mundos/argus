@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-02
-updated: 2026-11-29
+updated: 2026-12-10
 ---
 
 # Task helpers (`argus-task`)
@@ -59,7 +59,7 @@ It picks the forge client from the repository URL (`repositoryClient`), reads th
 forge helpers, and adds no HTTP client of its own. It is on `PATH` for the harness and for
 every delegated executor.
 
-Commands: `wait`, `pr-ready`, `ci-digest`, `deliver`, `merge`, `attach`. `attach` talks to the Argus channel's files, not to the forge, and needs no repository (3.10). Every other command is stateless: it
+Commands: `wait`, `pr-ready`, `ci-digest`, `deliver`, `merge`, `attach`, `knowledge`. `attach` and `knowledge write` talk to the Argus channel's files, not to the forge, and need no repository (3.10, 3.12). Every other command is stateless: it
 derives everything from the forge, git and its arguments, so a call killed by an engine
 timeout loses nothing and the next call carries on.
 
@@ -515,6 +515,44 @@ is retried by the next poll, which sees the PR merged if the first request lande
 after a cap, a steer or an ambiguous response never merges twice. A steer ends the call with exit
 11 before any further request; the `waiting.json` record is `on: merge` while pending.
 
+## 3.12 `knowledge write`: publish a page as the worker
+
+`argus-task knowledge write --title T [--summary S] [--tag X]... (--body-file F | --body-stdin)
+[--reason R] [--project P] [--max SECONDS]` creates a knowledge page authored as the
+worker's own agent (`agent:<id>`), which is what the `knowledge` deliverable looks for
+([task deliverable](task-deliverable.spec.md)). A worker holds no Argus credential and the
+completion gate accepts no other author, so before this a `knowledge` task could not be
+completed from the container.
+
+**Transport.** The same file bridge as `attach` (3.10) with its own files: status
+`argus-task-knowledge-status.json` (capability `knowledge-write`, protocol 1, the body size
+limit of 200 000 bytes, tag limits), spool `argus-task-knowledge-spool/<nonce>`, requests
+`argus-task-knowledge.jsonl`, receipts `argus-task-knowledge-receipts.jsonl`. The body is
+the spooled file (from `--body-file`, under the allowed roots as for `attach`, or stdin);
+title, summary, tags, reason and project ride in the request line. The host (NanoClaw:
+`argus-knowledge-relay.ts` on the shared `argus-spool-relay.ts`; native worker:
+`relays/knowledge.py` on `relays/spool.py`) checks task, attempt, field bounds, UTF-8 and
+the SHA-256 of the spooled copy, then calls `POST /knowledge/pages` with the worker's own
+credentials, `sources: [{type: task, ref: <task id>}]`, `project` defaulting to the task's
+project and `reason` defaulting to a line naming the task. The write policy applies
+unchanged: the receipt says `status` `published` (with `page_id`, `revision`) or
+`proposed` (with `proposal_id`); a proposal by the worker also satisfies the gate.
+
+**Receipt, exit codes, ownership, idempotence.** As for `attach`: one line built by the host
+from what the API recorded, checked by the helper against its request; 0 stored, 10 no
+receipt yet (the rerun adopts the pending request), 12 refused (`invalid_request`,
+`empty_file`, `too_large`, `stale_attempt`, `wrong_task`, `no_active_attempt`, ...), 1 for
+`prerequisite_missing` and API failures (the error says `retryable`), 2 usage. The request
+id hashes the task, attempt, every field and the body, so the same request returns the
+same receipt and writes one page; at most 20 requests per attempt. A retryable API failure
+does not use up the allowance. No relaxation of the gate: a page written by another agent
+or before the claim does not count, and the refusal names this command.
+
+**Engines.** Every engine reaches it through `argus-task` on `PATH`; both hosts serve the
+bridge, so the native Python worker and NanoClaw behave alike. The `knowledge` deliverable
+rule in the task prompt (`argus.ts` and `delivery.py`) and the NanoClaw `KNOWLEDGE_GUIDANCE`
+name the command. No API, schema or MCP tool change: orchestrators keep `write_knowledge`.
+
 # 4. Open Questions
 
 - **Shell timeouts of Codex, Cursor and Copilot.** Not confirmed from this repository;
@@ -570,6 +608,11 @@ after a cap, a steer or an ambiguous response never merges twice. A steer ends t
 - `attach` (3.10): `argus-attach-relay.ts` (installed by `install.sh`), `startAttachRelay`
   and `storeAttachment` in `argus.ts`, and `ATTACH_GUIDANCE` in the task prompt. No Argus
   API, schema, MCP tool or tool-description change.
+- `knowledge write` (3.12): `argus-knowledge-relay.ts` and `argus-spool-relay.ts` (shared with
+  `argus-attach-relay.ts`, installed by `install.sh`), `startKnowledgeRelay` and `storeKnowledge`
+  in `argus.ts`; `relays/knowledge.py` and `relays/spool.py` wired in `hooks.py`;
+  `ArgusClient.write_knowledge`. Tests: `argus-task-knowledge.test.mjs`, `argus.test.ts`,
+  `test_relays_knowledge.py`, `test_task_deliverable.py`.
 - `claude-managed-settings.json` sets the Claude cap; `argus-delegate` drops it for
   other executors (`waitCapEnv`).
 - The repository section of the task prompt (3.9).
