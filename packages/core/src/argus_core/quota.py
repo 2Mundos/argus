@@ -86,6 +86,11 @@ AUTH_EXPIRED_OUTPUT: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"provided authentication token is expired", re.I),
     ),
     ("sign_in_again", re.compile(r"please try signing in again", re.I)),
+    (
+        "codex_workspace_routing_401",
+        re.compile(r"workspace routing discovery unauthorized \(401\)", re.I),
+    ),
+    ("codex_unauthorized_unknown", re.compile(r"\bunauthorized_unknown\b", re.I)),
     # Claude Code.
     ("claude_oauth_expired", re.compile(r"oauth token has expired", re.I)),
     ("claude_authentication_error", re.compile(r"\bauthentication_error\b", re.I)),

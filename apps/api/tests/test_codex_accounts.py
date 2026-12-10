@@ -907,7 +907,15 @@ def test_engine_selection_is_recorded_for_agents_only(client: TestClient) -> Non
         client.post("/api/engines/selected", json=body, headers=worker).status_code
         == 204
     )
-    bad = {**body, "engine": "opencode"}
+    for engine in ("agy", "opencode", "agent", "dsh", "muse"):
+        advertised = {**body, "engine": engine}
+        assert (
+            client.post(
+                "/api/engines/selected", json=advertised, headers=worker
+            ).status_code
+            == 204
+        )
+    bad = {**body, "engine": "no-such-engine"}
     assert (
         client.post("/api/engines/selected", json=bad, headers=worker).status_code
         == 422

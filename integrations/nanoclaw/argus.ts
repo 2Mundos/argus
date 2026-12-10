@@ -2852,10 +2852,29 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
     finishTask();
   }
 
+  /**
+   * agy answers an exhausted subscription as an ordinary reply ("Individual quota reached.
+   * ... Resets in 54h"), so no failure notice ever reaches `deliver` and the idle engine would
+   * keep the lease; a Codex 401 likewise only shows in the log. The log tail's own limit or
+   * rejection line is the evidence: report the account and move the attempt to the next one.
+   */
+  async function watchQuotaReply(): Promise<void> {
+    const task = current;
+    if (!task || (account?.provider !== "google" && account?.provider !== "openai")) return;
+    if (!cfg.agentLogTail) return;
+    const quota = await harnessQuotaEvidence();
+    if (!quota) return;
+    log.warn("The engine log shows its quota reached or its credential rejected; failing over", {
+      task: task.id,
+    });
+    await handleFailure(task, quota.reason, undefined, quota);
+  }
+
   async function heartbeat(): Promise<void> {
     try {
       const claim = current;
       await watchSession();
+      if (current) await watchQuotaReply();
       // Only the beat in which watchSession finished the task: an idle agent still beats.
       if (claim && !current) return;
       const acks = [...steerAcks];

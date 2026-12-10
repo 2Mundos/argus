@@ -10654,7 +10654,12 @@
           "engine": {
             "enum": [
               "codex",
-              "claude"
+              "claude",
+              "opencode",
+              "agent",
+              "agy",
+              "dsh",
+              "muse"
             ],
             "title": "Engine",
             "type": "string"

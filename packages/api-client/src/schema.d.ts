@@ -8096,7 +8096,7 @@ export interface components {
              * Engine
              * @enum {string}
              */
-            engine: "codex" | "claude";
+            engine: "codex" | "claude" | "opencode" | "agent" | "agy" | "dsh" | "muse";
             /** Execution Generation */
             execution_generation?: number | null;
             /** Provider */

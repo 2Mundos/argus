@@ -196,7 +196,7 @@ async def route_task(
 
 
 class EngineSelected(BaseModel):
-    engine: Literal["codex", "claude"]
+    engine: Literal["codex", "claude", "opencode", "agent", "agy", "dsh", "muse"]
     provider: str = Field(min_length=1, max_length=50)
     account_id: str = Field(min_length=1, max_length=64)
     reason: Literal["lease", "exhausted"] = "lease"

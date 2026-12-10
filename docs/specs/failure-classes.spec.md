@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-10-24
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # Failure classes
@@ -94,7 +94,8 @@ reasons and adds `failure_class` to each failure row and a count per class.
   (the `provider_failure` error, or the stderr tail of a `session_lost`) that
   matches one row of the `AUTH_EXPIRED_OUTPUT` table in `quota.py` (HTTP 401 with
   `token_expired`, "Provided authentication token is expired", "Please try signing
-  in again", "OAuth token has expired", `authentication_error`) while the agent
+  in again", Codex "workspace routing discovery unauthorized (401)" and
+  `unauthorized_unknown`, "OAuth token has expired", `authentication_error`) while the agent
   holds an engine lease is class `auth_expired`. This is the one place that
   searches the output instead of its first words (3.5): the patterns are specific
   to a provider's own wording. `POST /tasks/{id}/fail` then records

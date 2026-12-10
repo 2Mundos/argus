@@ -1763,6 +1763,21 @@ const AUTH_EXPIRED_NOTICES: Array<{ provider: string; pattern: RegExp }> = [
   { provider: "custom", pattern: AUTH_EXPIRED_PATTERN },
 ];
 
+/**
+ * A credential the engine's backend refused outright (the Codex 401 "Could not parse your
+ * authentication token", its `unauthorized_unknown` code, the routing discovery 401). Specific
+ * phrases, so the work's own words about auth never match; the account is recorded as
+ * rejected and the attempt moves on, never an implementation failure.
+ */
+const AUTH_REJECTED_PATTERN =
+  /could not parse your authentication token|\bunauthorized_unknown\b|workspace routing discovery unauthorized \(401\)/i;
+/** A Codex log line that is itself a 401 report, not text that merely quotes the words. */
+const CODEX_AUTH_LINE =
+  /^(?:unexpected status 401\b|workspace routing discovery unauthorized \(401\))/i;
+const AUTH_REJECTED_NOTICES: Array<{ provider: string; pattern: RegExp }> = [
+  { provider: "openai", pattern: AUTH_REJECTED_PATTERN },
+];
+
 const RESET_MARKER = /\(resets |\bresets? (?:at |on )?|try again (?:at|in) /i;
 
 /** An ISO time counts only with a zone (`Z` or an offset); a bare one is the provider's local time. */
@@ -1872,6 +1887,13 @@ export function classifyFailure(
       resetStatus: "absent",
       source: "notice",
     };
+  }
+  if (
+    AUTH_REJECTED_NOTICES.some(
+      (q) => q.pattern.test(body) && (!provider || q.provider === provider),
+    )
+  ) {
+    return { kind: "auth_rejected", reason: t, source: "notice" };
   }
   const hit = QUOTA_NOTICES.find(
     (q) => q.pattern.test(body) && (!provider || q.provider === provider),
@@ -2062,9 +2084,10 @@ export function classifyLogTail(
     for (const line of logTail.split("\n").reverse()) {
       const text = line.trim().replace(LOG_LINE_LEAD, "");
       const envelope = text.startsWith("{") && /^\{\s*"error"\s*:|"codexErrorInfo"/.test(text);
-      if (!envelope && !NOTICE_PREFIX.test(text)) continue;
+      if (!envelope && !NOTICE_PREFIX.test(text) && !CODEX_AUTH_LINE.test(text)) continue;
       const found = classifyFailure(text, "openai", now);
-      if (found.kind === "exhausted") return { ...found, source: "log" };
+      if (found.kind === "exhausted" || found.kind === "auth_rejected")
+        return { ...found, source: "log" };
     }
     return null;
   }
