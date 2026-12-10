@@ -65,13 +65,21 @@ def isolated_home(
 
 
 def _identity_config() -> str:
-    """Identity through a config file: the worker git hooks reject GIT_AUTHOR_* vars."""
+    """Identity through a config file: the worker git hooks reject GIT_AUTHOR_* vars.
+
+    Auto-maintenance and auto-gc stay off: a commit can spawn a detached git
+    that transiently holds `.git/objects/maintenance.lock`, which races the
+    snapshots that assert a workspace is left untouched.
+    """
     path = os.path.join(
         tempfile.gettempdir(), f"argus-test-gitconfig-{os.getuid()}-{os.getpid()}"
     )
-    if not os.path.exists(path):
-        with open(path, "w") as fh:
-            fh.write("[user]\n\tname = Argus Test\n\temail = test@example.invalid\n")
+    content = (
+        "[user]\n\tname = Argus Test\n\temail = test@example.invalid\n"
+        "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n"
+    )
+    if not os.path.exists(path) or Path(path).read_text() != content:
+        Path(path).write_text(content)
     return path
 
 
