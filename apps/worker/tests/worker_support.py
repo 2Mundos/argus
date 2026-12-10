@@ -241,6 +241,42 @@ def steer_once(task_id: str, attempt: int, message: str) -> Callable[[dict], dic
     return reply
 
 
+def heartbeat_reply(**over: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "state": "active",
+        "renewed": [],
+        "rejected": [],
+        "heartbeat_interval_s": 30,
+        "steers": [],
+    }
+    return base | over
+
+
+async def end_claim(worker: Worker, fake: FakeArgus, ending: str) -> None:
+    """End the held claim the way a worker learns of it: a stop signal, or a heartbeat
+    that rejects the lease (`claim_rejected`) or declares the agent lost."""
+    if ending == "stop":
+        worker.request_stop()
+        return
+
+    def reply(body: dict[str, Any]) -> dict[str, Any]:
+        if ending == "agent_lost":
+            return heartbeat_reply(state="lost")
+        return heartbeat_reply(
+            rejected=[
+                {
+                    "task_id": x["task_id"],
+                    "attempt": x["attempt"],
+                    "code": "stale_attempt",
+                }
+                for x in body.get("leases", [])
+            ]
+        )
+
+    fake.on("POST /agents/me/heartbeat", reply)
+    await worker.beat()
+
+
 class StubDocker:
     """Records every `docker` call. `wait` blocks until the container is killed
     (SIGTERM only when `honors_sigterm`), or returns an exit code set in `exits`."""

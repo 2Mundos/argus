@@ -508,11 +508,9 @@ else:
         assert r.status == 200
 
 # 2. Commit in the task workspace and push through CONNECT to the fake forge.
-# The engine starts in the group directory; the checkout is its only task workspace.
-(workspace,) = Path("task-workspaces").iterdir()
-os.chdir(workspace)
-subprocess.run(["git", "fetch", "origin", "main"], check=True)
-subprocess.run(["git", "reset", "--hard", "origin/main"], check=True)
+# The engine starts in the task checkout the host already populated.
+assert Path.cwd().parent.name == "task-workspaces", Path.cwd()
+subprocess.run(["git", "rev-parse", "--verify", "HEAD"], check=True)
 Path("feature.txt").write_text(f"implemented by {{mode}}\\n")
 subprocess.run(["git", "add", "feature.txt"], check=True)
 git_cfg = Path(os.environ["HOME"]) / ".agent-gitconfig"
@@ -1329,8 +1327,8 @@ async def test_docker_mode_a_git_and_github_api_in_real_container(
                 script = (
                     f"set -euo pipefail\n"
                     f"cd {shlex.quote(hooks.workspace.path)}\n"
+                    f"git rev-parse --verify HEAD\n"
                     f"git fetch origin main\n"
-                    f"git reset --hard origin/main\n"
                     f"echo 'docker mode a' > docker.txt\n"
                     f"git add docker.txt\n"
                     f"GIT_AUTHOR_NAME='Argus Bot' GIT_AUTHOR_EMAIL='bot@example.invalid' "

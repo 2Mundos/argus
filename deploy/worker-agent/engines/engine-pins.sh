@@ -3,6 +3,8 @@
 # worker image). The one place these pins live; bump here only.
 CODEX_VERSION="0.162.1"
 OPENCODE_VERSION="1.18.27"
-# Claude Code: NanoClaw's checkout pins its own copy in container/cli-tools.json; the standalone image
-# has no checkout, so this is the version that image installs (the version the fleet runs today).
-CLAUDE_CODE_VERSION="2.1.296"
+# Claude Code in both agent images (the overlay replaces the pin of NanoClaw's checkout). Not below
+# 2.1.341 without re-running packages/worker-tools/security/claude_project_settings.py: with 2.1.296 a
+# repository's settings `env` could switch the command guard off (native worker spec 3.1).
+# The API's login client has its own pin (argus_api/accounts/clients.py, login clients spec).
+CLAUDE_CODE_VERSION="2.1.341"

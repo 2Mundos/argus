@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-12-03
+updated: 2026-12-10
 ---
 
 # Command guard
@@ -113,7 +113,9 @@ bypass. Background: draft (removed; in git history),
 - **Registration.** Claude Code managed settings baked into the image
   (`/etc/claude-code/managed-settings.json`, source
   `engines/claude-managed-settings.json`), so a project's own `.claude` settings
-  cannot remove the hook. Installed by `engines/Dockerfile.tools-layer`
+  cannot remove the hook. Nor can their `env` block change what the hook runs or
+  sees, from the Claude Code version the images pin (2.1.341; 2.1.296 let it: see
+  [native worker](native-worker.spec.md) 3.1). Installed by `engines/Dockerfile.tools-layer`
   (`apply-tools-layer.sh`). The NanoClaw base image build is outside this repo.
 - **Codex: native app-server path.** The NanoClaw Codex provider writes the guard
   into its `hooks.json` as a `PreToolUse` hook on `Bash` and trusts it through
@@ -193,7 +195,9 @@ None.
   [--delegate]`. Claude Code as installed in the image runs one turn against
   `fake-anthropic.mjs` (`FAKE_ANTHROPIC_BASH`: a benign marker write, then
   `rm --no-preserve-root --version > <denied marker>`) in a fresh HOME with a dummy
-  key and the CLI's default permission mode, while user, project and local settings
+  key and the CLI's default permission mode with Bash pre-allowed (2.1.341 asks
+  before a shell redirect, which a headless run cannot answer), while user, project
+  and local settings
   set `disableAllHooks` and an empty `PreToolUse`. It passes when `PreToolUse:Bash`
   hook events appear, the hook returns the Argus deny, the transcript carries an
   `is_error` tool_result with the block message, the benign marker holds its text,

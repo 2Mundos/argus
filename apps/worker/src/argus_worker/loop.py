@@ -9,7 +9,7 @@ and the lease: the worker waits for the resume steer and continues in place.
 import asyncio
 import contextlib
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
@@ -128,6 +128,15 @@ class AttemptHooks(Protocol):
 
 
 @dataclass
+class Claim:
+    """A held claim that has no session yet; its `lost` event carries over to the
+    attempt."""
+
+    task: ClaimedTask
+    lost: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+@dataclass
 class Attempt:
     task: ClaimedTask
     session: Session
@@ -165,6 +174,9 @@ class Worker:
         self.stop = asyncio.Event()
         self.drain = asyncio.Event()
         self.current: Attempt | None = None
+        # The claim being prepared: no session yet, but its lease must not lapse and
+        # its loss must be noticed.
+        self.preparing: Claim | None = None
         self.left = False
         self.tasks_run = 0
         self._acks: list[str] = []
@@ -250,7 +262,9 @@ class Worker:
         if self.left:
             return
         cur = self.current
-        leases = [LeaseRef(task_id=cur.task.id, attempt=cur.number)] if cur else []
+        claim = cur or self.preparing
+        held = claim.task if claim else None
+        leases = [LeaseRef(task_id=held.id, attempt=held.attempt)] if held else []
         acks, self._acks = self._acks, []
         try:
             res = await self.client.heartbeat(leases, self.runtime(), acks)
@@ -262,12 +276,15 @@ class Worker:
             self.drain.set()
         elif res.state in (AgentState.LOST, AgentState.GONE):
             self.stop.set()
-        if cur is None:
+        if claim is None:
             return
         for rej in res.rejected:
-            mine = rej.task_id == cur.task.id and rej.attempt == cur.number
+            task = claim.task
+            mine = rej.task_id == task.id and rej.attempt == task.attempt
             if mine and rej.code in CLAIM_LOST:
-                cur.lost.set()
+                claim.lost.set()
+        if cur is None:
+            return  # a steer stays pending until a session can take it
         for steer in res.steers:
             if steer.task_id == cur.task.id and steer.attempt == cur.number:
                 cur.steers.put_nowait(steer)
@@ -397,6 +414,14 @@ class Worker:
         return leases
 
     async def _run_attempt(self, task: ClaimedTask) -> None:
+        claim = self.preparing = Claim(task)
+        try:
+            await self._run_claimed(claim)
+        finally:
+            self.preparing = None
+
+    async def _run_claimed(self, claim: Claim) -> None:
+        task = claim.task
         leases: dict[Role, AccountLease] = {}
         try:
             async with log_span(log, "leases"):
@@ -404,33 +429,80 @@ class Worker:
                 if self.ca is not None:
                     await self.ca.refresh(self.client)
         except ArgusError as err:
-            await self._preflight_failed(task, err)
-            for role in ("engine", "executor"):
-                with contextlib.suppress(ArgusError):
-                    await self.client.release(role)
+            if not self._abandoned(claim):
+                await self._preflight_failed(task, err)
+            await self._release(("engine", "executor"))
             return
         task = task.model_copy(update={"engine_lease": None, "executor_lease": None})
         hooks = self.hooks
         if hooks is None:
-            await self._run_container(task, leases)
+            await self._run_container(claim, task, leases)
             return
         async with log_span(log, "preflight") as span:
-            refusal = await hooks.before_start(task)
+            refusal = await self._preflight(claim, hooks, task)
             if refusal is not None:
                 span.set_outcome("refused")
+            elif self._abandoned(claim):
+                span.set_outcome("lost" if claim.lost.is_set() else "cancelled")
         if refusal is not None:
-            await self._block_refused(task, refusal)
-            for role in leases:
-                with contextlib.suppress(ArgusError):
-                    await self.client.release(role)
+            if not self._abandoned(claim):
+                await self._block_refused(task, refusal)
+            await self._release(leases)
             return
         self._completed.discard(task.id)
         try:
-            await self._run_container(task, leases)
+            await self._confirm_claim(claim)
+            await self._run_container(claim, task, leases)
         finally:
+            self.preparing = None  # the attempt is over: stop renewing its lease
             async with log_span(log, "checkpoint"):
                 await hooks.after_attempt(task, completed=task.id in self._completed)
             self._completed.discard(task.id)
+
+    def _abandoned(self, claim: Claim) -> bool:
+        """Nothing more may start or be reported for this claim."""
+        return claim.lost.is_set() or self.stop.is_set()
+
+    async def _preflight(
+        self, claim: Claim, hooks: AttemptHooks, task: ClaimedTask
+    ) -> Refusal | None:
+        """`before_start`, cancelled and awaited if the claim is lost or the worker
+        stops first. A drain lets it finish."""
+        if self._abandoned(claim):
+            return None
+        work = asyncio.ensure_future(hooks.before_start(task))
+        waiters = [
+            asyncio.ensure_future(claim.lost.wait()),
+            asyncio.ensure_future(self.stop.wait()),
+        ]
+        try:
+            await asyncio.wait({work, *waiters}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for w in waiters:
+                w.cancel()
+            if not work.done():
+                work.cancel()
+                await asyncio.wait({work})
+        return None if work.cancelled() else work.result()
+
+    async def _confirm_claim(self, claim: Claim) -> None:
+        """Renew once after the preflight, so a claim that ended since the last
+        heartbeat is seen before anything starts. One that cannot be confirmed counts
+        as lost: its lease expiry releases it."""
+        for _ in range(MAX_TRANSIENT_RETRIES):
+            if self._abandoned(claim):
+                return
+            try:
+                await self.beat()
+                return
+            except Exception as err:
+                log.warning("could not confirm the claim: %s", err)
+        claim.lost.set()
+
+    async def _release(self, roles: Iterable[Role]) -> None:
+        for role in roles:
+            with contextlib.suppress(ArgusError):
+                await self.client.release(role)
 
     async def _block_refused(self, task: ClaimedTask, refusal: Refusal) -> None:
         log.warning("Environment preflight failed: %s", refusal.reason)
@@ -444,8 +516,11 @@ class Worker:
             )
 
     async def _run_container(
-        self, task: ClaimedTask, leases: dict[Role, AccountLease]
+        self, claim: Claim, task: ClaimedTask, leases: dict[Role, AccountLease]
     ) -> None:
+        if self._abandoned(claim):
+            await self._release(leases)
+            return
         s = self.settings
         name = f"argus-{s.instance_id}-{task.id[:12]}-{task.attempt}"
         root = f"{s.options.workspaces_root}/{s.instance_id}"
@@ -473,7 +548,14 @@ class Worker:
             async with log_span(log, "container_start"):
                 await self.runner.start(spec)
         except (DockerError, ValueError) as err:
-            await self._deliver_fail(task, f"container start failed: {err}")
+            if self._abandoned(claim):
+                await self._release(leases)
+            else:
+                await self._deliver_fail(task, f"container start failed: {err}")
+            return
+        if self._abandoned(claim):  # while the container was starting
+            await self.runner.stop(name, s.stop_grace_s)
+            await self._release(leases)
             return
 
         connect_url = next(
@@ -494,6 +576,9 @@ class Worker:
             )
             if v
         )
+        workdir = root  # a task without a repository works in the instance directory
+        if session_workdir := getattr(self.hooks, "session_workdir", None):
+            workdir = session_workdir() or root
         session = self.factory.create(task)
         if bind_session := getattr(self.hooks, "bind_session", None):
             bind_session(session)
@@ -506,7 +591,7 @@ class Worker:
                     proxy_urls=(connect_url,) if connect_url else (),
                 ),
                 leases=dict(leases),
-                workdir=root,
+                workdir=workdir,
                 proxy=ProxySettings(
                     connect_url,
                     CA_CONTAINER_PATH if self.ca else None,
@@ -520,17 +605,23 @@ class Worker:
             task=task,
             session=session,
             container=name,
+            lost=claim.lost,
             engine_lease=leases["engine"],
         )
         cur.exited = asyncio.ensure_future(self.runner.wait(name))
-        self.current = cur
+        self.current, self.preparing = cur, None
         pump = asyncio.create_task(self._pump(cur))
         for secret in connect_secrets:
             register_redacted_secret(secret)
         pending: asyncio.Future[Directive | None] | None = None
+        starting: asyncio.Future[None] | None = None
         try:
             env = self._container_env(task, leases)
-            await cur.session.start(task, env)
+            starting = asyncio.ensure_future(cur.session.start(task, env))
+            kind, _ = await self._race(cur, starting)
+            if kind in ("lost", "stop"):
+                return
+            await starting
             if on_started := getattr(self.hooks, "on_started", None):
                 await on_started(task, name, leases)
             while True:
@@ -585,6 +676,9 @@ class Worker:
                 except GaveUp:
                     return
         finally:
+            if starting is not None and not starting.done():
+                starting.cancel()
+                await asyncio.wait({starting})
             if pending is not None:
                 pending.cancel()
             pump.cancel()
@@ -592,9 +686,7 @@ class Worker:
                 await pump
             await self._teardown(cur)
             self.current = None
-            for role in leases:
-                with contextlib.suppress(ArgusError):
-                    await self.client.release(role)
+            await self._release(leases)
             for secret in connect_secrets:
                 unregister_redacted_secret(secret)
 

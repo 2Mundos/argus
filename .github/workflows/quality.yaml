@@ -313,6 +313,9 @@ jobs:
       - name: Probe the worker tools offline as uid 1000
         if: steps.need.outputs.build == 'true'
         run: deploy/worker-agent/engines/probe-worker-tools.sh argus-worker-agent:ci
+      - name: Repository settings cannot switch off the command guard (native-worker.spec.md 3.1)
+        if: steps.need.outputs.build == 'true'
+        run: python3 packages/worker-tools/security/claude_project_settings.py --image argus-worker-agent:ci
       - uses: astral-sh/setup-uv@v7
         if: steps.need.outputs.build == 'true'
         with:

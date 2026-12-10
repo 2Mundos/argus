@@ -1,8 +1,9 @@
 """The stable per-task workspace (task workspace spec): a git repository at a fixed
 path under the agent group directory, keyed by task id, prepared and checked on the
-host before any model starts. It never fetches, pushes, repairs, resets or deletes: the
-session fetches and pushes inside the container through the gateway, and whatever is in
-an existing workspace is the task's work in progress.
+host before any model starts. It never pushes, repairs, resets or deletes, and
+whatever is in an existing workspace is the task's work in progress. The one fetch is
+`populate_unborn_workspace`, which gives a workspace that holds nothing its first
+checkout (native worker spec 3.1).
 
 Port of `integrations/nanoclaw/argus-workspace.ts`.
 """
@@ -50,6 +51,7 @@ WorkspaceFailureReason = Literal[
     "env_workspace_limit",
     "env_workspace_prior_unverified",
     "env_workspace_prior_unavailable",
+    "env_repository_unavailable",
 ]
 
 
@@ -968,3 +970,109 @@ async def prepare_task_workspace(
         if _is_permission(err):
             return _fail("env_workspace_permission", str(err))
         return _fail("env_workspace_invalid", str(err))
+
+
+_URL_USERINFO = re.compile(r"(://)[^/@\s'\"]+@")
+
+
+def _held_by_unborn(ws: str, refs: str, index: str) -> str | None:
+    """What an unborn workspace already holds, or None when it holds nothing but
+    remote-tracking refs."""
+    if any(name != ".git" for name in os.listdir(ws)):
+        return "files in its working tree"
+    if index:
+        return "staged changes"
+    if any(not r.startswith("refs/remotes/") for r in refs.split("\n") if r):
+        return "local refs"
+    return None
+
+
+async def populate_unborn_workspace(
+    ready: WorkspaceReady, repository_url: str, git: GitRunner = default_git
+) -> WorkspaceRefused | None:
+    """Give a prepared workspace whose task branch has no commit its first checkout:
+    the task branch as the forge has it, else the forge's default branch.
+
+    A workspace with a HEAD commit is left exactly as it is, without any fetch. An
+    unborn one is populated only when it holds no file, staged change or local ref;
+    otherwise it is refused untouched. `git` carries the attempt's proxy settings in
+    its environment, so nothing about the lease is written to the workspace."""
+    ws = _realpath(ready.path)
+    ceiling = os.path.dirname(ws)
+    branch = ready.branch
+    if await _git_ok(
+        git, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], ws, ceiling
+    ):
+        return None
+    try:
+        unsafe = await find_non_inert_git_config(ws, ceiling, git)
+        if unsafe:
+            return _fail("env_workspace_invalid", unsafe)
+        held = _held_by_unborn(
+            ws,
+            await git(["for-each-ref", "--format=%(refname)"], ws, ceiling),
+            await git(["ls-files", "-z"], ws, ceiling),
+        )
+    except Exception as err:
+        held = f"state git cannot read ({str(err)[:200]})"
+    if held:
+        return _fail(
+            "env_workspace_invalid",
+            f"branch {branch} has no commit but the workspace holds {held}. It was "
+            "left untouched; save that work and move the directory aside, then retry",
+        )
+    try:
+        # `ref: refs/heads/main\tHEAD`, then `<sha>\t<name>` per matching ref.
+        advertised = await git(
+            ["ls-remote", "--symref", repository_url, "HEAD", f"refs/heads/{branch}"],
+            ws,
+            ceiling,
+        )
+        heads = [line.split() for line in advertised.split("\n") if line]
+        source = next(
+            (branch for p in heads if p[-1] == f"refs/heads/{branch}"), None
+        ) or next(
+            (
+                p[1].removeprefix("refs/heads/")
+                for p in heads
+                if p[0] == "ref:" and p[-1] == "HEAD"
+            ),
+            None,
+        )
+        if source is None:
+            return _fail(
+                "env_repository_unavailable",
+                "the repository advertises no default branch to check out",
+            )
+        await git(
+            [
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-recurse-submodules",
+                repository_url,
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+            ws,
+            ceiling,
+        )
+        # No --force: git refuses to overwrite a file that appeared since the check.
+        await git(
+            [
+                "checkout",
+                "-q",
+                "--no-track",
+                "-B",
+                branch,
+                f"refs/remotes/origin/{source}",
+            ],
+            ws,
+            ceiling,
+        )
+    except Exception as err:
+        detail = _URL_USERINFO.sub(r"\1***@", str(err))[:300]
+        return _fail(
+            "env_repository_unavailable",
+            f"could not check out the repository into the task workspace: {detail}",
+        )
+    return None

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # Claude accounts: import, dedicated login, renewal
@@ -125,9 +125,9 @@ let the operator **renew** an existing one without recreating it:
 - **Auth rejection signal.** The Claude rejection signal is the SDK assistant
   message field `assistant.error === "authentication_failed"`. Other values
   (`rate_limit`, `billing_error`, `oauth_org_not_allowed`, `account_on_hold`)
-  are not credential rejections and are excluded. The pinned Claude Code is
-  2.1.296 (`engines/smoke.sh` expects `2.1.296 (Claude Code)`). The value is in
-  that binary's message schema but not in the shipped public typings, and live
+  are not credential rejections and are excluded. This was read from Claude Code
+  2.1.296; the agent images now pin 2.1.341 (`engine-pins.sh`), where it has not
+  been re-checked. The value is in the 2.1.296 binary's message schema but not in the shipped public typings, and live
   emission for an expired or revoked login in `-p` stream mode is **unverified**:
   no forced-failure run has been done, and one needs a credentialed run on a
   disposable credential. On such a rejection the channel records

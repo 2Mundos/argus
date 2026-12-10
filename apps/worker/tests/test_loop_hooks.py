@@ -1,5 +1,6 @@
 """The attempt hooks in the loop, and the workspace lifecycle plugged into them."""
 
+import asyncio
 import os
 import subprocess
 from pathlib import Path
@@ -11,7 +12,15 @@ from argus_worker.api_client import ArgusClient
 from argus_worker.loop import Refusal
 from argus_worker.sessions.base import Directive, ScriptedSession
 from argus_worker.workspace.lifecycle import WorkspaceLifecycle
-from worker_support import FakeArgus, err, make_worker, task_json
+from worker_support import (
+    FakeArgus,
+    StubDocker,
+    end_claim,
+    err,
+    heartbeat_reply,
+    make_worker,
+    task_json,
+)
 
 CLAIM = "POST /tasks/claim"
 COMPLETE = "POST /tasks/{id}/complete"
@@ -81,6 +90,190 @@ async def test_a_refusal_blocks_with_the_flag_and_never_starts_a_container() -> 
     assert "run" not in docker.verbs()
     assert hooks.events == ["before"]
     assert RELEASE in fake.seen()
+
+
+async def test_the_claim_is_renewed_while_the_preflight_runs() -> None:
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+
+    class SlowPreflight(Hooks):
+        async def before_start(self, task: ClaimedTask) -> Refusal | None:
+            await worker.beat()
+            return await super().before_start(task)
+
+    worker, _ = with_hooks(fake, SlowPreflight(), [ScriptedSession([done()])])
+    await worker.run()
+    held = [{"task_id": "t1", "attempt": 1}]
+    beats = [b["leases"] for b in fake.bodies("POST /agents/me/heartbeat")]
+    assert held in [[{k: x[k] for k in held[0]} for x in beat] for beat in beats]
+
+
+HEARTBEAT = "POST /agents/me/heartbeat"
+FAIL = "POST /tasks/{id}/fail"
+ENDINGS = ["claim_rejected", "agent_lost", "stop"]
+
+
+def assert_nothing_reported(fake: FakeArgus) -> None:
+    assert not {COMPLETE, FAIL, BLOCK} & set(fake.seen())
+    assert RELEASE in fake.seen()
+
+
+@pytest.mark.parametrize("ending", ENDINGS)
+async def test_a_claim_that_ends_during_the_preflight_interrupts_it(
+    ending: str,
+) -> None:
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+
+    class Suspended(Hooks):
+        async def before_start(self, task: ClaimedTask) -> Refusal | None:
+            self.events.append("before")
+            try:
+                await end_claim(worker, fake, ending)
+                await asyncio.Event().wait()  # only a cancellation gets out
+            finally:
+                self.events.append("interrupted")
+            return None
+
+    hooks = Suspended()
+    worker, docker, factory = make_worker(fake, [ScriptedSession([done()])])
+    worker.hooks = hooks
+    await worker.run()
+
+    assert hooks.events == ["before", "interrupted", "after:False"]
+    assert "run" not in docker.verbs()
+    assert factory.created == 0
+    assert_nothing_reported(fake)
+
+
+@pytest.mark.parametrize("ending", ["claim_rejected", "agent_lost", "unconfirmed"])
+async def test_the_claim_is_confirmed_after_the_preflight_before_anything_starts(
+    ending: str,
+) -> None:
+    """The claim ended, or cannot be confirmed, without any heartbeat noticing yet."""
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+
+    def rejects(body: dict[str, Any]) -> Any:
+        if ending == "agent_lost":
+            return heartbeat_reply(state="lost")
+        if ending == "unconfirmed":
+            return err(503, "unavailable") if body["leases"] else heartbeat_reply()
+        return heartbeat_reply(
+            rejected=[x | {"code": "not_claimed"} for x in body["leases"]]
+        )
+
+    class EndedQuietly(Hooks):
+        async def before_start(self, task: ClaimedTask) -> Refusal | None:
+            fake.on(HEARTBEAT, rejects)
+            return await super().before_start(task)
+
+    hooks = EndedQuietly()
+    worker, docker, factory = make_worker(fake, [ScriptedSession([done()])])
+    worker.hooks = hooks
+    await worker.run()
+
+    assert hooks.events == ["before", "after:False"]
+    assert "run" not in docker.verbs()
+    assert factory.created == 0
+    assert_nothing_reported(fake)
+
+
+async def test_a_refusal_after_the_claim_ended_is_not_reported() -> None:
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+
+    class RefusesLate(Hooks):
+        async def before_start(self, task: ClaimedTask) -> Refusal | None:
+            await end_claim(worker, fake, "claim_rejected")
+            return Refusal("env_workspace_invalid", "nope")
+
+    worker, _ = with_hooks(fake, RefusesLate(), [ScriptedSession([done()])])
+    await worker.run()
+
+    assert_nothing_reported(fake)
+
+
+@pytest.mark.parametrize("ending", ENDINGS)
+async def test_a_claim_that_ends_while_the_container_starts_gets_no_session(
+    ending: str,
+) -> None:
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+
+    class SlowStart(StubDocker):
+        async def run(self, *args: str) -> tuple[int, str, str]:
+            if args[0] == "run":
+                await end_claim(worker, fake, ending)
+            return await super().run(*args)
+
+    hooks = Hooks()
+    worker, docker, factory = make_worker(
+        fake, [ScriptedSession([done()])], docker=SlowStart()
+    )
+    worker.hooks = hooks
+    await worker.run()
+
+    assert "kill" in docker.verbs()  # the container that did start is stopped
+    assert factory.created == 0
+    assert hooks.events == ["before", "after:False"]
+    assert_nothing_reported(fake)
+
+
+@pytest.mark.parametrize("ending", ENDINGS)
+async def test_a_claim_that_ends_while_the_session_starts_interrupts_it(
+    ending: str,
+) -> None:
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+    events: list[str] = []
+
+    class Wiring(ScriptedSession):
+        async def start(self, task: ClaimedTask, env: dict[str, str]) -> None:
+            try:
+                await end_claim(worker, fake, ending)
+                await asyncio.Event().wait()  # the model would launch after this
+                events.append("launched")
+            finally:
+                events.append("interrupted")
+
+    worker, docker, _ = make_worker(fake, [Wiring([done()])])
+    worker.hooks = Hooks()
+    await worker.run()
+
+    assert events == ["interrupted"]
+    assert "kill" in docker.verbs()
+    assert_nothing_reported(fake)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        heartbeat_reply(state="draining"),
+        heartbeat_reply(
+            rejected=[{"task_id": "t1", "attempt": 99, "code": "stale_attempt"}]
+        ),
+    ],
+    ids=["drain", "another_attempt"],
+)
+async def test_a_drain_or_another_attempts_rejection_lets_the_held_task_run(
+    reply: dict[str, Any],
+) -> None:
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+
+    class Beats(Hooks):
+        async def before_start(self, task: ClaimedTask) -> Refusal | None:
+            fake.on(HEARTBEAT, reply)
+            await worker.beat()
+            return await super().before_start(task)
+
+    hooks = Beats()
+    worker, _ = with_hooks(fake, hooks, [ScriptedSession([done()])])
+    await worker.run()
+
+    assert hooks.events == ["before", "after:True"]
+    assert fake.bodies(COMPLETE)
 
 
 def git(cwd: Path, *args: str) -> str:

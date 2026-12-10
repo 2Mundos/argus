@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-27
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # Task workspace: a stable per-task git workspace, checked before the model
@@ -20,12 +20,15 @@ as the channel preflight in [failure classes](failure-classes.spec.md) 3.3 alrea
 does for the repository.
 
 The scope is the NanoClaw channel (`integrations/nanoclaw/argus-workspace.ts` and
-its call in `runTask`) and the new block reasons in Argus.
+its call in `runTask`) and the new block reasons in Argus. The native worker uses
+the same path, branch, validation and fences, but also fills an empty workspace
+from the forge and starts the engine in it
+([native worker](native-worker.spec.md) 3.1).
 
 # 2. Non-Goals
 
-- No fetch, clone or push on the host, and no credential on the host side. The
-  host only runs `git init` and `git remote add`. The worker fetches and pushes
+- No fetch, clone or push on the NanoClaw host, and no credential on the host
+  side. The host only runs `git init` and `git remote add`. The worker fetches and pushes
   inside the session container, through the OneCLI gateway.
 - No repair. An existing workspace is never reset, cleaned, re-pointed, and is
   deleted only by the TTL in 3.8 or by instance cleanup. Whatever it holds is the task's work in progress.

@@ -53,6 +53,10 @@ integrations-acceptance: ## Integration delivery acceptance on disposable TLS K8
 codex-security-acceptance: ## Codex provider security acceptance (sandbox profile + trusted hook); ARGS="[--runner-root DIR] [--image REF] [--image-digest SHA] [--offline] [--out F]" (docs/specs/codex-hook-trust.spec.md 6).
 	$(UV) run python packages/worker-tools/security/acceptance.py $(ARGS)
 
+.PHONY: claude-guard-acceptance
+claude-guard-acceptance: ## Repository settings cannot switch off the command guard in an agent image; ARGS="--image REF [--out F]" (docs/specs/native-worker.spec.md 3.1).
+	$(UV) run python packages/worker-tools/security/claude_project_settings.py $(ARGS)
+
 .PHONY: credential-isolation proxy-harness
 credential-isolation: ## Credential-proxy isolation checks; ARGS="[--self-test] [--break NAME] [--image REF] [--out F]" (docs/specs/credential-proxy.spec.md 4).
 	$(UV) run python packages/worker-tools/security/credential_isolation.py $(ARGS)

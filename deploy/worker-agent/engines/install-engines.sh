@@ -3,7 +3,7 @@
 #   deploy/worker-agent/engines/install-engines.sh /path/to/nanoclaw
 # 1. the upstream Codex provider payload, unmodified, through the seams of the
 #    checkout's own `add-codex` skill (copy list, barrels);
-# 2. the pinned CLIs: codex and opencode in container/cli-tools.json, the Cursor
+# 2. the pinned CLIs: claude, codex and opencode in container/cli-tools.json, the Cursor
 #    agent through its checksummed install step;
 # 3. argus-delegate in the agent image.
 # Idempotent. It builds nothing and touches no running container.
@@ -71,12 +71,13 @@ for barrel in src/providers/index.ts container/agent-runner/src/providers/index.
   grep -q "import './agy.js';" "$target/$barrel" || printf "import './agy.js';\n" >> "$target/$barrel"
 done
 
-# 2. CLI manifest (exact versions; claude-code stays as the checkout pins it)
-node - "$target/container/cli-tools.json" "$CODEX_VERSION" "$OPENCODE_VERSION" <<'JS'
+# 2. CLI manifest (exact versions from engine-pins.sh)
+node - "$target/container/cli-tools.json" "$CLAUDE_CODE_VERSION" "$CODEX_VERSION" "$OPENCODE_VERSION" <<'JS'
 const fs = require("fs");
-const [file, codex, opencode] = process.argv.slice(2);
+const [file, claude, codex, opencode] = process.argv.slice(2);
 const tools = JSON.parse(fs.readFileSync(file, "utf8"));
 const want = [
+  { name: "@anthropic-ai/claude-code", version: claude, onlyBuilt: true },
   { name: "@openai/codex", version: codex },
   { name: "opencode-ai", version: opencode, onlyBuilt: true },
 ];
