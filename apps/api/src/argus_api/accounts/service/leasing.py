@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 import aiosqlite
 from argus_core.accounts import (
     LOCAL_PROVIDER,
+    AccountKind,
     AccountLease,
     LeaseRole,
     ProxyDelivery,
@@ -354,7 +355,9 @@ async def delivered(
 ) -> AccountLease:
     """`leased` as the worker receives it: for a proxy lease the opaque token and the
     proxy base URL replace the credential (and a `custom` account's own `base_url`),
-    so no raw secret leaves Argus. Any other lease is returned unchanged."""
+    so no raw secret leaves Argus. An Anthropic subscription lease gets no base URL:
+    it is CONNECT only (credential-proxy spec 3.2). Any other lease is returned
+    unchanged."""
     async with conn.execute(
         "SELECT proxy, agent_id FROM account_leases WHERE id = ?", (leased.lease_id,)
     ) as cur:
@@ -366,6 +369,10 @@ async def delivered(
     route = {"anthropic": f"{base}/anthropic", "openai": f"{base}/openai"}.get(
         leased.provider
     )
+    if leased.provider == "anthropic" and leased.kind == AccountKind.SUBSCRIPTION:
+        # With HTTPS_PROXY also set, Claude Code sends an http base URL to the proxy
+        # in absolute form, which the reverse routes answer 404.
+        route = None
     if leased.provider == CUSTOM_PROVIDER and settings is not None:
         # The proxy forwards the path after the lease id to the account's origin,
         # so the account's own base path stays part of the client's base URL.
