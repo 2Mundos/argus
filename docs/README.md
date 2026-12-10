@@ -152,6 +152,8 @@ why you are here.
   Phase 4 parity-gate task record for the claude engine
 - [Native worker dogfood run #6, claude Mode A, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-a-run6.ref.md) — one
   Phase 4 parity-gate task record for the claude engine
+- [Native worker dogfood run #7, claude Mode A, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-a-run7.ref.md) — one
+  Phase 4 parity-gate task record for the claude engine
 - [Native worker dogfood run, claude Mode B, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-b.ref.md) — one
   Phase 4 parity-gate task record for the claude engine in Mode B
 - [Native worker dogfood run #2, claude Mode B, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-b-run2.ref.md) — one
