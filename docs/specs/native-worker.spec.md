@@ -196,6 +196,25 @@ upstream NanoClaw checkout:
   message names `argus worker setup --native`
   ([worker launch](worker-launch.spec.md)). All of them call the same service
   functions.
+- **`argus worker migrate [--apply] [-y]`** (opt-in, reversible, never deletes):
+  - Default is a dry run that changes nothing. It lists the `nanoclaw` pools
+    (`GET /api/pools`), per pool the engines (the provider of its
+    `nanoclaw:*` capabilities), the accounts of those providers, the projects
+    of `nanoclaw.repositories`, and the native pool it would register:
+    the legacy name plus `-native`, `desired_replicas: 0`, capabilities with
+    `nanoclaw:` rewritten to `worker:`, `repositories` and `keep_alive` copied.
+    It reports blockers (Docker Desktop is refused) and pools that cannot
+    migrate: a Copilot-only pool (Copilot has no native engine). It also notes
+    Cursor `api_key` accounts, a missing local agent image (apply pulls it),
+    and global `orchestrator.runtime` or `execution.chains` that still mention
+    NanoClaw; it never changes those or project settings.
+  - `--apply` (confirmation or `-y`) runs the native setup when the install is
+    not in native mode, registers every native pool at `desired_replicas: 0`,
+    makes sure the host worker runs, and only for a native pool whose status is
+    `ok` scales its old pool to 0 (`POST /api/pools/{name}/scale`). A second
+    run reports "already migrated". Any failure leaves the old pools as they
+    were and prints how to roll back: `argus worker remove`, then scale the old
+    pools back.
 
 ## 3.4 Engine Support Matrix
 
@@ -429,6 +448,14 @@ functional until Phase 6:
   only for local leases whose URL names `host.docker.internal`, so task
   containers on Linux Engine get no such alias for the proxy; the Engine path
   advertises the bridge IP and does not need it.
+- **Migration readiness (open):** a worker pool at 0 replicas has no instance
+  to observe, so `migrate` treats "pool status `ok` and the host worker process
+  alive" as ready, and the launcher runs one host process for all native pools.
+  Whether each pool needs its own process or a stronger readiness signal is
+  undecided; this is the conservative minimum and the owner may veto it.
+  Cursor `api_key` accounts are noted, not blocked, because the key exchange
+  exists (decision 4 of the 2026-12-09 owner decisions asked to keep them off
+  until Mode B lands).
 - Should the worker pool get its own policy settings (`ARGUS_WORKER_*`
   allowlists) before the launcher exists, or is the Credential Proxy readiness
   check enough for 3a? 3a adds none.
