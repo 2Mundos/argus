@@ -5161,6 +5161,36 @@ describe("a Claude rate limit that only the structured field or the log shows", 
     expect(w.calls.some((c) => c.path.endsWith("/fail"))).toBe(false);
   });
 
+  it("a Codex 401 that only the log shows is an auth rejection, reported and failed over, never a plain failure", async () => {
+    const CODEX_401 =
+      "Error: unexpected status 401 Unauthorized: Could not parse your authentication token. Please try signing in again. code: unauthorized_unknown";
+    expect(classifyFailure(CODEX_401, "openai").kind).toBe("auth_rejected");
+    expect(classifyFailure(CODEX_401, "anthropic").kind).toBe("failed");
+    expect(
+      classifyLogTail(
+        "workspace routing discovery unauthorized (401) (retryable: false, auth)\n",
+        "openai",
+      )?.kind,
+    ).toBe("auth_rejected");
+    expect(
+      classifyLogTail("the user said: Could not parse your authentication token", "openai"),
+    ).toBeNull();
+    const w = world({ leases: [codexLease(), B], tasks: [task()] });
+    const h = harness(
+      w,
+      true,
+      {},
+      { ...FAST_HEARTBEAT, agentLogTail: async () => `[codex] ${CODEX_401}\n` },
+    );
+    live.push(h.adapter);
+    await h.adapter.setup(h.setup);
+    await until(() => w.calls.some((c) => c.path === "/tasks/t1/fail"));
+    expect(w.calls.some((c) => /^\/accounts\/[^/]+\/auth-rejected$/.test(c.path))).toBe(true);
+    const fail = w.calls.find((c) => c.path === "/tasks/t1/fail")!;
+    expect(fail.body).toMatchObject({ reason: "provider_failure", attempt: 1 });
+    expect(w.calls.some((c) => c.path === "/tasks/t1/block")).toBe(false);
+  });
+
   describe("a model FAIL directive after a harness-observed quota (spec 3.5)", () => {
     const directive = { kind: "chat", content: { text: "FAIL: stopped, the limit was hit" } };
 

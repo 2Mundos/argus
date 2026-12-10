@@ -176,6 +176,11 @@ def test_unclosed_resets_markers_do_not_backtrack() -> None:
             "codex_token_is_expired",
         ),
         ("Please try signing in again.", "sign_in_again"),
+        (
+            "workspace routing discovery unauthorized (401) (retryable: false, auth)",
+            "codex_workspace_routing_401",
+        ),
+        ("code: unauthorized_unknown", "codex_unauthorized_unknown"),
         ("API Error: OAuth token has expired", "claude_oauth_expired"),
         (
             '{"type":"authentication_error","message":"x"}',
@@ -193,6 +198,8 @@ def test_every_auth_expired_pattern_has_a_case() -> None:
         "codex_token_expired_401",
         "codex_token_is_expired",
         "sign_in_again",
+        "codex_workspace_routing_401",
+        "codex_unauthorized_unknown",
         "claude_oauth_expired",
         "claude_authentication_error",
     }
