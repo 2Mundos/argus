@@ -19,7 +19,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import Response
 from starlette.types import Scope
 
-from argus_api import mcp_server, reaper
+from argus_api import mcp_server, orchestrator, reaper
 from argus_api.accounts import local_health, pricing, quota_probe
 from argus_api.accounts import service as accounts
 from argus_api.accounts.claude_login import ClaudeLoginManager
@@ -178,6 +178,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             launcher=settings.launcher,
             project_runtime=settings.project_runtime,
         )
+        async with db.read() as conn:
+            await orchestrator.warn_if_nanoclaw_runtime(
+                conn, settings.model_policy_path
+            )
         app.state.secrets_ok = secrets_error is None
         app.state.started_at = time.monotonic()
         app.state.readiness = ReadinessCache()

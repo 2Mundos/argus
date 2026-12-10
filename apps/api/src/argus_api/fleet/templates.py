@@ -31,6 +31,7 @@ from argus_core.fleet import (
     TemplateCatalog,
     TemplateDefaults,
     WorkerTemplate,
+    runtime_deprecation,
 )
 from pydantic import ValidationError
 
@@ -703,6 +704,7 @@ async def catalog(
                 ),
                 readiness=readiness,
                 ready=any(x.ready for x in readiness),
+                deprecation=runtime_deprecation(tpl.runtime),
             )
         )
     return TemplateCatalog(

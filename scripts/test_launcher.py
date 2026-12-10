@@ -350,7 +350,7 @@ def pool_view(name, body):
 if "-X" not in sys.argv and "/api/" in url and "/api/agents" not in url:
     if url.endswith("/api/pools"):
         listed = list(s.get("legacy_pools", [])) + [pool_view(n, b) for n, b in s.get("pools", {}).items()]
-        print(json.dumps(listed))
+        print(json.dumps(listed, separators=(",", ":")))  # compact, like the API
         sys.exit(0)
     if url.endswith("/api/accounts"):
         print(json.dumps(s.get("accounts", [])))
@@ -2043,6 +2043,34 @@ def test_worker_migrate_dry_run_changes_nothing(env: Env) -> None:
     assert _writes(env) == []
     assert env.config()["ARGUS_WORKERS"] == "0"
     assert not (env.home / "worker.pid").exists()
+
+
+NANOCLAW_NOTICE = (
+    "NanoClaw is deprecated and will be removed in Phase 6."
+    " Run `argus worker migrate` to move NanoClaw pools to native workers."
+)
+
+
+def test_nanoclaw_pools_print_the_deprecation_notice_once_per_run(env: Env) -> None:
+    # The API puts `deprecation` on a nanoclaw pool's view and not on a worker's.
+    deprecation = {
+        "code": "nanoclaw_deprecated",
+        "message": NANOCLAW_NOTICE,
+        "docs": "docs/specs/native-worker.spec.md",
+        "removal": "Phase 6",
+    }
+    legacy = [
+        dict(_legacy_pool("a", ["anthropic"]), deprecation=deprecation),
+        dict(_legacy_pool("b", ["anthropic"]), deprecation=deprecation),
+    ]
+    _migrate_env(env, *legacy)
+    status = env.run("worker", "status").stdout
+    assert status.count(f"Notice: {NANOCLAW_NOTICE}") == 1
+    assert env.run("up").stdout.count(f"Notice: {NANOCLAW_NOTICE}") == 1
+    env.state["legacy_pools"] = [
+        dict(_legacy_pool("w", ["anthropic"]), deprecation=None)
+    ]
+    assert "deprecated" not in env.run("worker", "status").stdout
 
 
 def test_worker_migrate_blocked_on_docker_desktop(env: Env) -> None:
