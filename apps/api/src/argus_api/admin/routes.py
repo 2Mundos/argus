@@ -1,11 +1,13 @@
 from datetime import datetime
 
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, FastAPI, Request, status
 from pydantic import BaseModel, Field
 
 from argus_api import auth
 from argus_api.accounts import service as accounts
+from argus_api.db import Database
 from argus_api.deps import AdminDep, DbDep, SecretsDep
+from argus_api.secrets import SecretStore
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -53,16 +55,21 @@ class SecretsReloaded(BaseModel):
     secrets: int
 
 
+async def reload_secret_store(app: FastAPI, db: Database, secrets: SecretStore) -> int:
+    """Re-read the store, drop proxy-cached values, re-check every account."""
+    await secrets.reload()
+    proxy_svc = getattr(app.state, "credential_proxy", None)
+    if proxy_svc is not None:
+        proxy_svc.resolver.evict_all()
+    async with db.write() as tx:
+        await accounts.reconcile_secrets(tx, secrets)
+    return len(secrets.names())
+
+
 @router.post("/secrets/reload")
 async def reload_secrets(
     request: Request, db: DbDep, _: AdminDep, secrets: SecretsDep
 ) -> SecretsReloaded:
     """Re-read the SOPS file after editing it by hand (`sops secrets.sops.yaml`),
     then re-check every account's secret reference."""
-    await secrets.reload()
-    proxy_svc = getattr(request.app.state, "credential_proxy", None)
-    if proxy_svc is not None:
-        proxy_svc.resolver.evict_all()
-    async with db.write() as tx:
-        await accounts.reconcile_secrets(tx, secrets)
-    return SecretsReloaded(secrets=len(secrets.names()))
+    return SecretsReloaded(secrets=await reload_secret_store(request.app, db, secrets))

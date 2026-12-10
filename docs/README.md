@@ -285,6 +285,8 @@ why you are here.
 - [Settings](specs/settings.spec.md) — typed global settings with per-project
   overrides; model preferences move there; optional review by a different model
   before a code task succeeds
+- [Instance export and import](specs/instance-export.spec.md) — admin zip export
+  and import to move config, history and optional bytes to a fresh instance
 - [Pre-merge independent review workflow](specs/pre-merge-independent-review.spec.md) —
   non-circular pre-merge independent review gate bound to exact PR identity and full
   head SHA, reviewer selection and voiding, merge authorization, settle and merge

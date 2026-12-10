@@ -50,7 +50,9 @@ another process holds it. A second Argus on the same data is always a bug.
 - **Litestream** continuously replicates the WAL to a replica (S3-compatible
   bucket, SFTP, or a local path). On boot, if the database is missing and a
   replica is configured, Argus restores from it before opening. Litestream is
-  optional: without it Argus runs fine, just without off-node backups.
+  optional: without it Argus runs fine, just without off-node backups. Moving
+  instance state across hosts or keys uses logical export/import, not Litestream
+  ([instance export](instance-export.spec.md)).
 - Migrations are plain numbered `.sql` files applied by a small runner that
   tracks `PRAGMA user_version`. No ORM is required.
 - Time comes from one clock: the Argus process, in UTC, read **after** the

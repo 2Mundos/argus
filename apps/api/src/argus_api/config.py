@@ -26,6 +26,8 @@ class Settings:
     data_dir: Path
     admin_token: str | None = None
     artifact_max_bytes: int = 100 * 1024 * 1024
+    # Largest instance-export zip an import accepts (instance-export.spec.md).
+    import_max_bytes: int = 10 * 1024 * 1024 * 1024
     # Sum of artifact sizes one agent may own; default 2 GiB.
     artifact_agent_quota_bytes: int = 2 * 1024 * 1024 * 1024
     # Orchestrator attachments one task may hold (no worker lease, no agent quota).
@@ -198,6 +200,9 @@ class Settings:
             admin_token=os.environ.get("ARGUS_ADMIN_TOKEN") or None,
             artifact_max_bytes=int(
                 os.environ.get("ARGUS_ARTIFACT_MAX_BYTES", 100 * 1024 * 1024)
+            ),
+            import_max_bytes=int(
+                os.environ.get("ARGUS_IMPORT_MAX_BYTES", 10 * 1024 * 1024 * 1024)
             ),
             artifact_agent_quota_bytes=int(
                 os.environ.get(

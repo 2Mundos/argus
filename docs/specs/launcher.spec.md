@@ -169,6 +169,8 @@ and starts the image whose version the backup name records (pulling it if
 needed), then sets `ARGUS_VERSION` to it. Backups cover the database only; the
 artifact files in the volume are not rolled back. With Litestream configured,
 the replica keeps working (Litestream starts a new generation after a restore).
+For a portable move to another host, data dir or age key, use admin instance
+export/import instead ([instance export](instance-export.spec.md)).
 
 ## 3.6 What the launcher never touches
 

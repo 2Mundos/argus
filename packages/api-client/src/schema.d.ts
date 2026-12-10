@@ -580,6 +580,49 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Export Instance
+         * @description One versioned zip of this instance's state, for `POST /admin/import` on
+         *     another instance. Secrets are encrypted with the passphrase; the file is
+         *     streamed from a 0600 spool that is deleted after the response.
+         */
+        post: operations["export_instance_api_admin_export_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import Instance
+         * @description Load an export zip into this empty instance (multipart `file`, optional
+         *     `passphrase`). `dry_run=true` runs every check and writes nothing.
+         */
+        post: operations["import_instance_api_admin_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/secrets/reload": {
         parameters: {
             query?: never;
@@ -4569,6 +4612,15 @@ export interface components {
                 [key: string]: number;
             };
         };
+        /** ActivateItem */
+        ActivateItem: {
+            /** Detail */
+            detail: string;
+            /** Id */
+            id: string;
+            /** Kind */
+            kind: string;
+        };
         /**
          * AdminKeyUpdate
          * @description A Cursor team Admin API key, write-only (account usage 3.3).
@@ -8434,6 +8486,35 @@ export interface components {
              */
             source: "explicit";
         };
+        /** ExportRequest */
+        ExportRequest: {
+            /**
+             * Bytes
+             * @default false
+             */
+            bytes?: boolean;
+            /**
+             * History
+             * @default true
+             */
+            history?: boolean;
+            /**
+             * @default {
+             *       "mode": "passphrase"
+             *     }
+             */
+            secrets?: components["schemas"]["ExportSecrets"];
+        };
+        /** ExportSecrets */
+        ExportSecrets: {
+            /**
+             * Mode
+             * @default passphrase
+             */
+            mode?: string;
+            /** Passphrase */
+            passphrase?: string | null;
+        };
         /** ExternalReads */
         ExternalReads: {
             /** Budget S */
@@ -8898,6 +8979,37 @@ export interface components {
             items: components["schemas"]["BlockedTask"][];
             /** Omitted */
             omitted: number;
+        };
+        /** ImportReport */
+        ImportReport: {
+            /** Activate */
+            activate: components["schemas"]["ActivateItem"][];
+            /** Counts */
+            counts: {
+                [key: string]: number;
+            };
+            /** Dry Run */
+            dry_run: boolean;
+            /** Model Policy */
+            model_policy: string;
+            /** Requeued Tasks */
+            requeued_tasks: string[];
+            /** Restart Required */
+            restart_required: boolean;
+            /** Secret Entries */
+            secret_entries: number;
+            source: components["schemas"]["ImportSource"];
+            /** Warnings */
+            warnings: string[];
+        };
+        /** ImportSource */
+        ImportSource: {
+            /** Argus Version */
+            argus_version: string | null;
+            /** Created At */
+            created_at: string | null;
+            /** Schema Version */
+            schema_version: number;
         };
         /** InboxGroup */
         InboxGroup: {
@@ -16722,6 +16834,70 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_instance_api_admin_export_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExportRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/zip": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    import_instance_api_admin_import_post: {
+        parameters: {
+            query?: {
+                dry_run?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportReport"];
+                };
             };
             /** @description Validation Error */
             422: {

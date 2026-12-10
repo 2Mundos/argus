@@ -44,6 +44,7 @@ Every spec in this directory with its status, kept in sync by
 | [GitHub repositories](github-repositories.spec.md) | `implemented` |
 | [Google (Antigravity) accounts: import, harness and executor lease, delegated CLI](google-accounts.spec.md) | `implemented` |
 | [Home](home.spec.md) | `implemented` |
+| [Instance export and import](instance-export.spec.md) | `implemented` |
 | [Integrations: MCP connections and Kubernetes clusters](integrations.spec.md) | `partial` |
 | [Internal Orchestrator](internal-orchestrator.spec.md) | `implemented` |
 | [Knowledge Spec](knowledge.spec.md) | `implemented` |
