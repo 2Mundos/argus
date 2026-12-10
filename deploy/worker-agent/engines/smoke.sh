@@ -9,6 +9,8 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=engine-pins.sh
+. "$here/engine-pins.sh"
 image="${1:?usage: smoke.sh IMAGE [LEDGER]}"
 ledger="${2:-${ARGUS_DATA_DIR:-data}/engines-ledger.json}"
 expect() { # id binary pinned-substring
@@ -29,7 +31,7 @@ auth() { # id executor
   fi
 }
 rows=(
-  "$(expect claude claude '2.1.296 (Claude Code)')"
+  "$(expect claude claude "$CLAUDE_CODE_VERSION (Claude Code)")"
   "$(expect codex codex 'codex-cli 0.162.1')"
   "$(expect opencode opencode '1.18.27')"
   "$(expect cursor-agent agent '2026.10.16-e3cb207')"

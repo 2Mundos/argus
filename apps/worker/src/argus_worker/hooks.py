@@ -388,6 +388,12 @@ class NativeAttemptHooks:
         with contextlib.suppress(OSError):
             reset_knowledge_spool(root)
 
+    def session_workdir(self) -> str | None:
+        """The prepared task checkout the engine runs in; None for a task without a
+        repository. The path is the same inside the container's workspace mount."""
+        ready = self.workspace.workspace
+        return ready.path if ready else None
+
     # -- container env ----------------------------------------------------------
 
     def container_env(

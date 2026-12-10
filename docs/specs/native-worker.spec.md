@@ -139,6 +139,57 @@ directly with `apps/api`:
   - `integrations/` — scoped MCP broker and Kubernetes task integration route.
   - `delivery.py` — forge review metadata parsing, delivery-process handoff,
     merge-auth setup.
+- **Task checkout and working directory.** A task with a project repository
+  (read-only or `repository:write`) starts its engine, whichever adapter, inside
+  its [task workspace](task-workspace.spec.md) with a commit checked out. A task
+  without one starts in the instance directory. The workspace is mounted at the
+  same path on the host and in the container.
+  - After the repository credential, checkpoint or preservation restore, the
+    prior-workspace fence and workspace validation, a workspace whose task branch
+    has no commit is populated by the host: it fetches the repository's branches
+    through the attempt's Credential Proxy lease and checks out the task branch as
+    the forge has it, else the forge's default branch. The proxy settings are
+    passed in git's environment only; nothing about the lease is written to the
+    workspace, and nothing is pushed. This differs from the NanoClaw channel,
+    where the agent runs the first `git fetch`.
+  - A workspace that already has a HEAD commit is not fetched, moved or cleaned.
+  - An unborn workspace is populated only when it holds nothing: no file beside
+    `.git`, nothing staged, no ref outside `refs/remotes/`, and an inert git
+    config. An empty one left by an earlier worker version therefore recovers by
+    itself. Anything else blocks with `env_workspace_invalid`, untouched; an
+    operator saves the work and moves the directory aside. This includes an
+    interrupted first checkout and a restored checkpoint of work that never had a
+    commit.
+  - A failed fetch or checkout, or a repository with no default branch to check
+    out, blocks with `env_repository_unavailable`. No container or model starts on
+    any of these.
+  - `fetch` and `checkout` have a 600 s limit (other host git commands keep 30 s).
+- **Claim ownership before the session.** The heartbeat renews the claim from the
+  moment it is held, including the preflight and container start.
+  - A rejected lease, an agent declared lost, or a stop cancels the preflight (or
+    the session start) and waits for it to end. A drain lets the held task run.
+  - After the preflight the worker renews once more before starting the container;
+    a claim it cannot confirm after three tries counts as lost.
+  - A claim lost or stopped this way gets no container, session or model call, and
+    no `block`, `fail` or `complete`. The worker still releases its account leases
+    and runs the after-attempt cleanup and checkpoint step.
+  - Cancelling or timing out a host `git` or `tar` command kills its whole process
+    group, transport helpers included, and reaps it before the worker goes on.
+    Interrupting a first checkout can leave an unborn workspace with files, which
+    the next attempt refuses as above.
+- **Repository settings and the command guard** (decided Dec 10, 2026 by the
+  owner). Running in the checkout means Claude Code loads the repository's
+  `.claude/settings.json`, `settings.local.json`, `CLAUDE.md` and its imports. They
+  keep loading, with the permission mode unchanged. The agent images pin Claude
+  Code 2.1.341 (`engine-pins.sh`, both the standalone and the NanoClaw image):
+  with 2.1.296 a repository's `env` block reached the managed hook, so
+  `ARGUS_COMMAND_GUARD=0`, or a `PATH` or `PYTHONPATH` replacing what `python3`
+  runs, disabled the [command guard](command-guard.spec.md). With 2.1.341 it does
+  not, while the repository's own hooks, `env` and instructions still work.
+  `packages/worker-tools/security/claude_project_settings.py` checks this against a
+  built image (`make claude-guard-acceptance`, and the `worker-agent` CI job);
+  re-run it on every Claude Code pin change. This covers the guard only: a
+  repository's hooks and settings still run code of its choosing in the container.
 
 ## 3.2 Standalone Worker Agent Image (`deploy/worker-agent/`)
 
@@ -472,6 +523,13 @@ Proxy-side decisions 1–8 are in [credential proxy](credential-proxy.spec.md) O
 
 # 4. Open Questions
 
+- **Open: a repository can redirect the model API.** `ANTHROPIC_BASE_URL` in the
+  repository's settings `env` wins over the worker's, with Claude Code 2.1.296 and
+  2.1.341: the CLI sends its requests, with the credential it was given (in Mode A,
+  the attempt's proxy lease token), to the repository's address, which then also
+  answers as the model. Observed offline with a second loopback listener; whether a
+  deployed worker's network would let such a request leave was not tested. No
+  mitigation is chosen. Other engines were not probed.
 - **Decided Dec 9, 2026 (Pedro): Docker Desktop.** `argus worker setup --native`
   remains refused until `host.docker.internal:10256` is verified on Docker Desktop
   ([credential proxy](credential-proxy.spec.md) §3.4). On Linux Engine,
@@ -560,6 +618,20 @@ Proxy-side decisions 1–8 are in [credential proxy](credential-proxy.spec.md) O
     arguments, guard/sandbox/hook-trust enforcement, Copilot refusal, `dsh`
     gating, and quota/auth/usage parity against the recorded fixtures in
     `packages/worker-tools/fixtures/`.
+  - Task checkout (3.1): `apps/worker/tests/test_native_checkout.py` runs the
+    loop, hooks, session factory, Claude adapter and real host git against a local
+    bare repository, with a fake API and Docker; `test_mode_a_e2e.py` pushes from
+    the host-populated checkout through the real Credential Proxy to a fake forge.
+    No real container, forge, provider or deployed worker was run by these tests,
+    and only the Claude adapter's working directory is asserted at the `docker exec`
+    boundary. They run with the command guard off and a fake CLI, so they say nothing
+    about the guard. Claim loss and git cancellation are
+    covered by `test_loop_hooks.py` and `test_native_checkout.py`, the latter with a
+    real hanging `git fetch` helper.
+  - Repository settings (3.1): offline, with a fake model, in a locally built
+    `argus-worker-agent` with Claude Code 2.1.341, all eight cases of
+    `claude_project_settings.py` pass; in the released v0.32.3 image (2.1.296) the
+    four `env` cases fail. This is not a live provider turn or a deployed worker.
 - Not verified:
   - Phase 1a/1b image in a live container; Phases 3d/3e; Credential Proxy
     engine parity across live providers and real Docker, Python worker dogfooding

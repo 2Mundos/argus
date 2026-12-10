@@ -25,7 +25,7 @@ from argus_worker.workspace.checkout import (
     task_branch,
     task_workspace_path,
 )
-from argus_worker.workspace.git import GitRunner, default_git
+from argus_worker.workspace.git import GitRunner, default_git, run_in_group
 from argus_worker.workspace.repository import same_repository_remote
 
 if TYPE_CHECKING:
@@ -156,22 +156,12 @@ def _artifact_map(repo: Manifest) -> dict[str, str]:
 
 async def _tar(args: list[str]) -> str:
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "tar",
-            *args,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        code, out, _ = await run_in_group(["tar", *args], _TAR_TIMEOUT_S)
+    except TimeoutError:
+        raise
     except OSError as err:
         raise RuntimeError("tar unavailable") from err
-    try:
-        out, _ = await asyncio.wait_for(proc.communicate(), _TAR_TIMEOUT_S)
-    except TimeoutError:
-        proc.kill()
-        await proc.wait()
-        raise
-    if proc.returncode:
+    if code:
         raise RuntimeError("untracked archive unreadable")
     return out.decode(errors="replace")
 

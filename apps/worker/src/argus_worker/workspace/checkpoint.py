@@ -38,7 +38,7 @@ from .checkout import (
     task_branch,
     task_workspace_path,
 )
-from .git import GitError, GitRunner, default_git, git_env
+from .git import GitError, GitRunner, default_git, git_env, run_in_group
 from .repository import has_credentials, same_repository_remote
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -486,27 +486,18 @@ async def _git_raw(
         *args,
     ]
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=cwd,
-            env=git_env(ceiling),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        code, out, err_out = await run_in_group(
+            argv, timeout_s, cwd=cwd, env=git_env(ceiling)
         )
+    except TimeoutError as err:
+        raise GitError("git timed out") from err
     except OSError as err:
         raise GitError(f"git failed to start: {err}") from err
-    try:
-        out, err_out = await asyncio.wait_for(proc.communicate(), timeout_s)
-    except TimeoutError as err:
-        proc.kill()
-        await proc.wait()
-        raise GitError("git timed out") from err
-    if proc.returncode:
+    if code:
         stderr = err_out.decode(errors="replace")
         raise GitError(
-            f"git {args[0] if args else ''} exited {proc.returncode}: {stderr.strip()}",
-            code=proc.returncode,
+            f"git {args[0] if args else ''} exited {code}: {stderr.strip()}",
+            code=code,
             stderr=stderr,
         )
     if len(out) > _MAX_GIT_OUTPUT:

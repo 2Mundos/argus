@@ -23,6 +23,7 @@ from argus_worker.workspace.checkout import (
     WorkspaceReady,
     check_workspace_clean,
     fence_prior_workspaces,
+    populate_unborn_workspace,
     prepare_task_workspace,
     review_head_published,
     task_branch,
@@ -176,9 +177,14 @@ class WorkspaceLifecycle:
             repository_url=repository_url,
             git=self.git,
         )
-        if isinstance(prepared, WorkspaceReady):
-            return None, False, prepared
-        return Refusal(prepared.reason, prepared.error), False, None
+        if not isinstance(prepared, WorkspaceReady):
+            return Refusal(prepared.reason, prepared.error), False, None
+        # After every restore and fence: only a workspace nothing else filled is
+        # still unborn here.
+        unfilled = await populate_unborn_workspace(prepared, repository_url, self.git)
+        if unfilled is not None:
+            return Refusal(unfilled.reason, unfilled.error), False, None
+        return None, False, prepared
 
     async def _restore(
         self,

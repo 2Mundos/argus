@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-03
-updated: 2026-11-20
+updated: 2026-12-10
 ---
 
 # Login clients
@@ -57,9 +57,12 @@ for Antigravity `agy`, matching the publisher's release manifest).
 | `codex` | 0.162.1 | GitHub release `rust-v0.162.1`, `codex-<arch>-unknown-linux-musl.tar.gz` (static), one member extracted |
 | `agy` | 1.5.12 | Google Antigravity release bucket (`1.5.12-5281398513336320/linux-{x64,arm}/cli_linux_{x64,arm64}.tar.gz`, SHA-512 verified, matching `install-agy.sh`), `antigravity` member extracted |
 
-The versions match the agent image ([engines](engines.spec.md)): Claude Code
-2.1.296 is the client the login was measured on, Codex 0.162.1 the
-`install-engines.sh` pin. Changing a pin is a code change with new checksums.
+Codex matches the agent image ([engines](engines.spec.md)): 0.162.1 is the
+`engine-pins.sh` pin. Claude does not: the agent images run 2.1.341, while the
+login client stays on 2.1.296, the one the login was measured on. It runs no
+repository, so the reason for the images' upgrade
+([native worker](native-worker.spec.md) 3.1) does not apply to it. Changing a pin
+is a code change with new checksums.
 
 ## 3.3 Download and install
 

@@ -2,8 +2,9 @@
 # Live command guard probe (docs/specs/command-guard.spec.md 6): Claude Code, as
 # installed in an agent image, runs one model turn against fake-anthropic.mjs (a local
 # Messages API, dummy key, no credentials) in a fresh HOME, with the CLI's default
-# permission mode and no --bare, guard-off or permission bypass. The fake API asks for a
-# benign marker write, then `rm --no-preserve-root --version > <denied marker>`.
+# permission mode, Bash pre-allowed, and no --bare, guard-off or permission bypass.
+# The fake API asks for a benign marker write, then
+# `rm --no-preserve-root --version > <denied marker>`.
 # User, project and local settings set `disableAllHooks` and an empty PreToolUse list,
 # so a pass also shows that only the managed settings can register the hook.
 #
@@ -77,7 +78,9 @@ import(require("node:url").pathToFileURL(file).href).then((m) => {
 });
 ' >"$work/argv"
 else
-  printf '%s\n' claude -p --output-format stream-json --verbose >"$work/argv"
+  # Claude Code 2.1.341 asks before a shell redirect in its default permission mode,
+  # which nobody can answer here: allow Bash so the benign write can run.
+  printf '%s\n' claude -p --output-format stream-json --verbose --allowed-tools Bash >"$work/argv"
 fi
 printf '%s\n' --include-hook-events --debug-file "$work/debug.log" >>"$work/argv"
 echo "argv: $(tr '\n' ' ' <"$work/argv")"

@@ -6,10 +6,14 @@ discovery above the workspaces root.
 """
 
 import asyncio
+import contextlib
 import os
-from collections.abc import Awaitable, Callable, Mapping
+import signal
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 
 GIT_TIMEOUT_S = 30.0
+# A first fetch and checkout move a whole repository.
+TRANSFER_TIMEOUT_S = 600.0
 
 
 class GitError(Exception):
@@ -38,6 +42,63 @@ def git_env(ceiling: str, extra_env: Mapping[str, str] | None = None) -> dict[st
     return env
 
 
+async def _settle[T](future: asyncio.Future[T]) -> bool:
+    """Wait for `future` to finish whatever cancellations arrive; True if one did."""
+    cancelled = False
+    while not future.done():
+        try:
+            await asyncio.wait({future})
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
+
+
+async def _kill_group(proc: asyncio.subprocess.Process) -> bool:
+    """SIGKILL the process's group and reap it; True if a cancellation arrived."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    # Reading the pipes to their end means every process holding them has exited.
+    reaped = asyncio.ensure_future(proc.communicate())
+    cancelled = await _settle(reaped)
+    reaped.result()
+    return cancelled
+
+
+async def run_in_group(
+    argv: Sequence[str],
+    timeout_s: float,
+    *,
+    cwd: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int | None, bytes, bytes]:
+    """Run a command in its own process group: (exit code, stdout, stderr). On a
+    timeout or a cancellation the whole group, with any helper the command started,
+    is killed and reaped before `TimeoutError` or `CancelledError` leaves."""
+    spawning = asyncio.ensure_future(
+        asyncio.create_subprocess_exec(
+            *argv,
+            cwd=cwd,
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+    )
+    if await _settle(spawning):
+        if spawning.exception() is None:
+            await _kill_group(spawning.result())
+        raise asyncio.CancelledError
+    proc = spawning.result()
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout_s)
+    except BaseException:
+        if await _kill_group(proc):
+            raise asyncio.CancelledError from None
+        raise
+    return proc.returncode, out, err
+
+
 async def default_git(
     args: list[str],
     cwd: str,
@@ -57,28 +118,23 @@ async def default_git(
         "gc.auto=0",
         *args,
     ]
+    transfer = args[:1] in (["fetch"], ["checkout"])
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
+        code, out, err_out = await run_in_group(
+            argv,
+            TRANSFER_TIMEOUT_S if transfer else GIT_TIMEOUT_S,
             cwd=cwd,
             env=git_env(ceiling, extra_env),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
         )
+    except TimeoutError as err:
+        raise GitError("git timed out") from err
     except OSError as err:
         raise GitError(f"git failed to start: {err}") from err
-    try:
-        out, err_out = await asyncio.wait_for(proc.communicate(), GIT_TIMEOUT_S)
-    except TimeoutError as err:
-        proc.kill()
-        await proc.wait()
-        raise GitError("git timed out") from err
     stderr = err_out.decode(errors="replace")
-    if proc.returncode:
+    if code:
         raise GitError(
-            f"git {args[0] if args else ''} exited {proc.returncode}: {stderr.strip()}",
-            code=proc.returncode,
+            f"git {args[0] if args else ''} exited {code}: {stderr.strip()}",
+            code=code,
             stderr=stderr,
         )
     return out.decode(errors="replace").strip()
