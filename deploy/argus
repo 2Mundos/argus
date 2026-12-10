@@ -575,6 +575,20 @@ admin_token() {
 	fi
 }
 
+# Print the NanoClaw deprecation notice once per run when a NanoClaw pool exists
+# (native-worker.spec.md 3.6). The text is the API's shared definition, lifted from
+# the pool views; a stopped Argus or an unreadable pool list prints nothing.
+nanoclaw_notice() {
+	[ -z "${NANOCLAW_NOTICED:-}" ] || return 0
+	[ "${HAVE_CONFIG:-0}" = 1 ] || return 0
+	tok=$(admin_token) && [ -n "$tok" ] || return 0
+	pools=$(curl -fsS -H "Authorization: Bearer $tok" "http://127.0.0.1:$ARGUS_PORT/api/pools" 2>/dev/null) || return 0
+	msg=$(printf '%s' "$pools" | sed -n 's/.*"code":"nanoclaw_deprecated","message":"\([^"]*\)".*/\1/p' | head -n 1)
+	[ -n "$msg" ] || return 0
+	NANOCLAW_NOTICED=1
+	say "Notice: $msg"
+}
+
 # Create/update the native pool and mint a one-time bootstrap token via the API.
 native_provision_pool_and_token() {
 	tok=$(admin_token)
@@ -1136,6 +1150,7 @@ cmd_up() {
 	if newest=$(latest_version 2>/dev/null) && version_lt "$ARGUS_VERSION" "$newest"; then
 		say "Argus $newest is available: run \`argus update\`."
 	fi
+	nanoclaw_notice
 	if [ "$workers_failed" = 1 ]; then
 		REPORTED=1
 		say "Argus runs without workers because their setup failed (above); fix that and run \`argus worker setup\`." >&2
@@ -1537,6 +1552,7 @@ EOF
 
 worker_status() {
 	load_config
+	nanoclaw_notice
 	if [ "$ARGUS_WORKERS" != 1 ]; then
 		say "Workers are not set up; run \`argus worker setup\`."
 		return 0

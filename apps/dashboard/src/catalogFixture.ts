@@ -14,6 +14,15 @@ const defaults = (name: string, capabilities: string[] = []) => ({
   extra_hosts: ["host.docker.internal:host-gateway"],
 });
 
+// The shared notice the API attaches to every nanoclaw template and pool.
+export const NANOCLAW_DEPRECATION = {
+  code: "nanoclaw_deprecated",
+  message:
+    "NanoClaw is deprecated and will be removed in Phase 6. Run `argus worker migrate` to move NanoClaw pools to native workers.",
+  docs: "docs/specs/native-worker.spec.md",
+  removal: "Phase 6",
+};
+
 const HOST_ONLY =
   "worker pools are launched only by the host launcher: run `argus worker setup --native` on the machine running Argus";
 
@@ -49,6 +58,7 @@ export function catalog(
     templates: [
       {
         id: "nanoclaw-sandbox",
+        deprecation: NANOCLAW_DEPRECATION,
         name: "NanoClaw, sandboxed",
         description: "Sandboxed NanoClaw host",
         runtime: "nanoclaw",
@@ -75,6 +85,7 @@ export function catalog(
       },
       {
         id: "nanoclaw-socket",
+        deprecation: NANOCLAW_DEPRECATION,
         name: "NanoClaw, host Docker socket",
         description: "NanoClaw host with the Docker socket",
         runtime: "nanoclaw",

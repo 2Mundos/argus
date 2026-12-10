@@ -239,6 +239,21 @@ The internal orchestrator runs exclusively on the in-process
 deprecated in Phase 5 (`orchestrator.runtime=auto` resolves strictly to
 `builtin`) and removed in Phase 6 along with `argus-chat.ts`.
 
+**Deprecation notice.** One definition (`argus_core.fleet.NANOCLAW_DEPRECATION`:
+a `code`, a message saying NanoClaw is deprecated and will be removed, and the
+action `argus worker migrate`) is shown wherever an operator meets a NanoClaw
+pool or the `nanoclaw` runtime. It changes no behaviour and blocks nothing:
+- `GET /api/pools`, `GET /api/pools/{name}` and `GET /api/fleet/templates`
+  carry an additive `deprecation` object for `nanoclaw` runtimes and `null`
+  otherwise; the MCP pool tools return the same field.
+- The `orchestrator.runtime` description marks `nanoclaw` deprecated, its
+  setting value carries the message as `notice` while set to `nanoclaw`, and
+  startup logs one warning when that value is set explicitly.
+- The dashboard shows it on Pools, the pool editor, the Onboarding worker step
+  and the orchestrator runtime setting.
+- `argus worker status` and `argus up` print it once per run when a NanoClaw
+  pool exists.
+
 ## 3.6 Phased Rollout, Migration, and Way Back
 
 Retirement proceeds in seven reversible phases (0–6); `RuntimeKind.NANOCLAW` stays
@@ -400,7 +415,7 @@ functional until Phase 6:
    Make `argus-worker` +
    Credential Proxy + `builtin` orchestrator the default for one release cycle,
    provide `argus worker migrate`, and emit
-   deprecation notices for remaining `nanoclaw` pools. Copilot gets its own
+   deprecation notices for remaining `nanoclaw` pools (built, 3.5). Copilot gets its own
    notice: the dashboard Accounts view, `GET /api/accounts`, and the
    `execution.chains` validator flag every `copilot` account and chain entry as
    ending with NanoClaw, and `copilot-accounts.spec.md` moves to `deferred`.

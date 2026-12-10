@@ -8,6 +8,7 @@ import {
   type PoolUpsert,
   type TemplateCatalog,
 } from "../api";
+import { DeprecationNotice } from "../DeprecationNotice";
 import {
   buildPool,
   type FieldErrors,
@@ -319,6 +320,7 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
             {errors.form}
           </p>
         )}
+        <DeprecationNotice message={base?.deprecation?.message} />
         {!base && (
           <p className="hint">
             This form creates a plain worker pool. NanoClaw pools are created with New worker, which

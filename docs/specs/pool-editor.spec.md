@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-29
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # Pool editor
@@ -120,6 +120,14 @@ Edit sends **only changed fields** plus `expected_version`.
 Create supports `plain` pools only, building the full `PUT` body from the same
 fields.
 
+## 3.7 Deprecation notice
+
+A pool whose runtime is `nanoclaw`, and a `nanoclaw` template in the catalog,
+show the shared deprecation notice ([native worker](native-worker.spec.md) 3.5)
+as a banner in the editor and a badge in the template list. Worker pools show
+none. The notice is read from the `deprecation` field of the pool and template
+responses; it does not block saving.
+
 # 4. Open Questions
 
 - Should the API expose the agent images other pools already use as choices?
@@ -136,7 +144,7 @@ fields.
 - `argus_core.fleet`: `RuntimeImage`, `Readiness.host_image`, `.agent_image`;
   `fleet/templates.py` fills them; OpenAPI and the TS client are regenerated.
 - Dashboard: `pools.ts` (form model, validation, `buildPool`, `imageChoices`,
-  `poolErrors`), `views/PoolEditor.tsx`, `api.ts` (FastAPI 422 detail arrays).
+  `poolErrors`), `views/PoolEditor.tsx`, `DeprecationNotice.tsx`, `api.ts` (FastAPI 422 detail arrays).
 - Tests: `pools.test.ts`, `views/PoolEditor.test.tsx`, `test_templates.py`.
 
 ## Verification boundary

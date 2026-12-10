@@ -178,6 +178,14 @@ describe("the two NanoClaw choices", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("shows the deprecation notice for a NanoClaw template and none for the others", async () => {
+    render(<GuidedWorkerForm catalog={catalog({ nanoclaw: true })} onCreate={vi.fn()} />);
+    await userEvent.click(screen.getByLabelText(/NanoClaw, sandboxed/));
+    expect(screen.getByRole("note").textContent).toMatch(/argus worker migrate/);
+    await userEvent.click(screen.getByLabelText(/Argus API worker/));
+    expect(screen.queryByRole("note")).toBeNull();
+  });
+
   it("shows a NanoClaw worker's default capabilities and sends none unless edited", async () => {
     const onCreate = vi.fn(async (_: CreateWorkerRequest) => {});
     render(
