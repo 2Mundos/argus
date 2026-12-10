@@ -452,28 +452,30 @@ functional until Phase 6:
    only decides whether the worker claims another task. Revisit after measuring
    during dogfooding.
 
+## 3.8 Owner decisions (continued; Dec 9, 2026, decided by Pedro)
+
+Proxy-side decisions 1–8 are in [credential proxy](credential-proxy.spec.md) Open items.
+
+11. **`delivery.pr_body_refs_only`.** The project setting defaults to `false` and
+    is enforced when a PR is opened. Pedro or the operator may turn it on for Argus
+    after merge in a separate task; do not implement here.
+12. **Phase 4 gate and release-cycle wording.** Pedro (or the PR he merges) writes
+    the dated Phase 4 parity gate and release-cycle lines in this spec; this task
+    does not add either line.
+13. **`input.delivery.deny_merge`.** Not used by default on tasks; Pedro has not
+    decided otherwise.
+
 # 4. Open Questions
 
-- **Docker Desktop proxy address (open):** the advertised address is also
-  written into task containers, where `127.0.0.1` is the container itself, so
-  loopback only suits host processes. `host.docker.internal:10256` may serve
-  both on Desktop, but this was not verified, so `argus worker setup --native`
-  refuses Desktop rather than advertise a dead address. Note for the worker
-  side: `needs_host_gateway` (`sessions/bridge.py`) adds the host-gateway alias
-  only for local leases whose URL names `host.docker.internal`, so task
-  containers on Linux Engine get no such alias for the proxy; the Engine path
-  advertises the bridge IP and does not need it.
-- **Migration readiness (open):** a worker pool at 0 replicas has no instance
-  to observe, so `migrate` treats "pool status `ok` and the host worker process
-  alive" as ready, and the launcher runs one host process for all native pools.
-  Whether each pool needs its own process or a stronger readiness signal is
-  undecided; this is the conservative minimum and the owner may veto it.
-  Cursor `api_key` accounts are noted, not blocked, because the key exchange
-  exists (decision 4 of the 2026-12-09 owner decisions asked to keep them off
-  until Mode B lands).
-- Should the worker pool get its own policy settings (`ARGUS_WORKER_*`
-  allowlists) before the launcher exists, or is the Credential Proxy readiness
-  check enough for 3a? 3a adds none.
+- **Decided Dec 9, 2026 (Pedro): Docker Desktop.** `argus worker setup --native`
+  remains refused until `host.docker.internal:10256` is verified on Docker Desktop
+  ([credential proxy](credential-proxy.spec.md) §3.4). On Linux Engine,
+  `ARGUS_CREDENTIAL_PROXY_ADVERTISE` uses the bridge IP; task containers need no
+  host-gateway alias for the proxy (`sessions/bridge.py` still adds host-gateway
+  only for local leases naming `host.docker.internal`).
+- **Decided Dec 9, 2026 (Pedro): Worker pool policy settings.** No
+  `ARGUS_WORKER_*` pool allowlists; Credential Proxy readiness and
+  `argus worker setup --native` are enough (Phase 3a added none).
 - When Phase 6 runs `NNNN_retire_nanoclaw.sql`, should retired `nanoclaw` pool
   rows remain visible read-only in the Pools archive view or be soft-archived
   with a one-click "recreate as native worker" action?
