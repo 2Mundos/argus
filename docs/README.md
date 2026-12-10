@@ -158,6 +158,8 @@ why you are here.
   Phase 4 parity-gate task record for the claude engine in Mode B
 - [Native worker dogfood run #4, claude Mode B, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-claude-mode-b-run4.ref.md) — one
   Phase 4 parity-gate task record for the claude engine in Mode B
+- [Native worker dogfood run #5, codex Mode A, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-codex-mode-a-run5.ref.md) — one
+  Phase 4 parity-gate task record for the codex engine in Mode A
 - [OneCLI cleanup](specs/onecli-cleanup.spec.md) — opt-in, dry-run-first deletion
   of the OneCLI agent and secrets of terminated NanoClaw instances
 - [Workspace cleanup](specs/workspace-cleanup.spec.md) — opt-in, dry-run-first
