@@ -8,7 +8,7 @@ dependencies = [
     "argus-core",
     "cryptography>=50.0.2",
     "docker>=7.1",
-    "fastapi>=0.165.1",
+    "fastapi>=0.165.2",
     "jsonschema>=4.26.0",
     "kubernetes>=37.0.2,<38",
     "mcp>=1.20",
