@@ -102,6 +102,67 @@ else:
             )
 '
 
+# Plans `argus worker migrate` from the API's own JSON (stdin: pools, accounts,
+# settings), one tab-separated line per fact:
+#   pool NAME NATIVE STATE ENGINES ACCOUNTS PROJECTS REPLICAS REASON
+#   put NATIVE JSON      (the PUT body of the native pool; only for STATE=migrate)
+#   note TEXT
+# STATE: migrate | done (native pool exists and the old one is at 0) | skip.
+PY_MIGRATE='
+import json, sys
+suffix, host_img, agent_img, ws = sys.argv[1:5]
+d = json.load(sys.stdin)
+pools = {p["name"]: p for p in d.get("pools", [])}
+accounts = d.get("accounts", [])
+def tab(*f):
+    print("\t".join(str(x) for x in f))
+for name, p in sorted(pools.items()):
+    if p.get("runtime") != "nanoclaw":
+        continue
+    caps = p.get("capabilities") or []
+    engines = sorted({c.rsplit(":", 1)[1] for c in caps if c.startswith("nanoclaw:") and c.count(":") >= 3})
+    accts = [a for a in accounts if a.get("provider") in engines]
+    names = ",".join("%s(%s)" % (a["name"], a.get("kind", "?")) for a in accts) or "-"
+    nc = p.get("nanoclaw") or {}
+    repos = nc.get("repositories") or {}
+    projects = ",".join(sorted(repos)) or "any"
+    native = name + suffix
+    want = p.get("desired_replicas", 0)
+    eng = ",".join(engines) or "-"
+    if engines and set(engines) <= {"copilot"}:
+        tab("pool", name, native, "skip", eng, names, projects, want, "Copilot has no native engine (native-worker.spec.md non-goals)")
+        continue
+    if native in pools and want == 0:
+        tab("pool", name, native, "done", eng, names, projects, want, "already migrated")
+        continue
+    if "copilot" in engines:
+        tab("note", "pool %s also serves Copilot, which has no native engine; the native pool leaves it out" % name)
+    if any(a.get("provider") == "cursor" and a.get("kind") == "api_key" for a in accts):
+        tab("note", "pool %s serves Cursor api_key accounts; they lease to native workers through the key exchange (native-worker.spec.md 3.6)" % name)
+    ncaps = [("worker:" + c[len("nanoclaw:"):]) if c.startswith("nanoclaw:") else c for c in caps if not c.endswith(":copilot")]
+    for c in ("repository:write", "task-inputs"):
+        if c not in ncaps:
+            ncaps.append(c)
+    wopt = {"workspaces_root": ws, "agent_image": agent_img, "keep_alive": nc.get("keep_alive", True)}
+    if repos:
+        wopt["repositories"] = repos
+    body = {"target": "docker", "runtime": "worker", "image": host_img, "capabilities": ncaps, "agents_per_instance": 1, "desired_replicas": 0, "max_replicas": max(1, p.get("max_replicas", 1)), "template": "native-worker", "worker": wopt}
+    tab("pool", name, native, "migrate", eng, names, projects, want, "")
+    tab("put", native, json.dumps(body, separators=(",", ":")))
+def walk(x):
+    if isinstance(x, dict):
+        if "key" in x and "value" in x:
+            yield x["key"], x["value"]
+        for v in x.values():
+            yield from walk(v)
+    elif isinstance(x, list):
+        for v in x:
+            yield from walk(v)
+for k, v in walk(d.get("settings", {})):
+    if k in ("orchestrator.runtime", "execution.chains") and "nanoclaw" in json.dumps(v):
+        tab("note", "global setting %s still mentions nanoclaw; migrate does not change it" % k)
+'
+
 say() { printf '%s\n' "$*"; }
 have_tty() { (: <"$TTY") 2>/dev/null; }
 self_path() { case $0 in */*) printf '%s' "$0" ;; *) command -v "$0" ;; esac; }
@@ -170,6 +231,9 @@ Usage: argus <command>
                      run workers on this machine (NanoClaw by default, or --native
                      for host argus-worker with the Credential Proxy)
   worker status      what `worker setup` set up
+  worker migrate [--apply] [-y]
+                     plan moving NanoClaw pools to native worker pools (dry run);
+                     --apply does it, then scales the old pools to 0 (nothing is deleted)
   worker remove [--purge]
                      undo `worker setup` (--purge also deletes workspaces, gateway data, and checkouts)
   uninstall [--keep-data] [-y]
@@ -1254,8 +1318,9 @@ cmd_worker() {
 	case $sub in
 	setup) worker_setup "$@" ;;
 	status) worker_status ;;
+	migrate) worker_migrate "$@" ;;
 	remove) worker_remove "$@" ;;
-	*) die "usage: argus worker setup [--native] [-y] | status | remove [--purge]" ;;
+	*) die "usage: argus worker setup [--native] [-y] | status | migrate [--apply] [-y] | remove [--purge]" ;;
 	esac
 }
 
@@ -1316,6 +1381,158 @@ native_worker_setup() {
 	restart_argus
 	native_worker_start
 	say "Native worker is set up (argus-worker running on this host; pool: native)."
+}
+
+# -- worker migrate (native-worker.spec.md 3.3) ---------------------------------
+
+# A native pool serves the same work as the NanoClaw pool it replaces; the old
+# name plus this suffix lets both exist during the cycle.
+MIGRATE_SUFFIX=-native
+
+# migrate_api METHOD PATH [JSON]: the response body, failing on a non-2xx answer.
+migrate_api() {
+	m=$1
+	path=$2
+	if [ $# -ge 3 ]; then
+		curl -fsS -X "$m" -H "Authorization: Bearer $MIGRATE_TOKEN" -H "Content-Type: application/json" \
+			-d "$3" "http://127.0.0.1:$ARGUS_PORT$path"
+	else
+		curl -fsS -H "Authorization: Bearer $MIGRATE_TOKEN" "http://127.0.0.1:$ARGUS_PORT$path"
+	fi
+}
+
+# The plan lines of PY_MIGRATE for this install, or a failure with nothing changed.
+migrate_plan() {
+	pools=$(migrate_api GET /api/pools) || return 1
+	accts=$(migrate_api GET /api/accounts) || accts='[]'
+	sett=$(migrate_api GET /api/settings) || sett='{}'
+	printf '{"pools":%s,"accounts":%s,"settings":%s}' "$pools" "$accts" "$sett" |
+		docker exec -i "$ARGUS_CONTAINER" python -c "$PY_MIGRATE" "$MIGRATE_SUFFIX" \
+			"$(native_host_image)" "$(native_agent_image)" "$(ws_root)"
+}
+
+migrate_native_setup() {
+	native_proxy_require_engine
+	prepare_native_workers "$ARGUS_VERSION"
+	native_worker_stop
+	gateway_down
+	ARGUS_DOCKER=1
+	ARGUS_WORKERS=1
+	ARGUS_WORKER_MODE=native
+	save_config
+	restart_argus
+	native_worker_start
+}
+
+migrate_rollback_hint() {
+	say "To roll back: \`argus worker remove\` stops the native worker, then scale each old pool back (dashboard Pools, or POST /api/pools/<name>/scale). Nothing was deleted." >&2
+}
+
+worker_migrate() {
+	apply=0
+	assume_yes=0
+	for a in "$@"; do
+		case $a in
+		--apply) apply=1 ;;
+		-y | --yes) assume_yes=1 ;;
+		*) die "worker migrate: unknown argument $a" ;;
+		esac
+	done
+	[ "$apply" != 1 ] || take_lock
+	load_config
+	[ "$HAVE_CONFIG" = 1 ] || die "no install found at $ARGUS_HOME; run \`argus up\` first"
+	MIGRATE_TOKEN=$(admin_token)
+	[ -n "$MIGRATE_TOKEN" ] || die "no admin token found to read the pools"
+	plan=$(migrate_plan) || die "could not read the pools from Argus; nothing was changed"
+
+	blocked=
+	if desktop_engine; then
+		blocked="Docker Desktop: no single address reaches the Credential Proxy from the host worker and task containers (native-worker.spec.md 4)"
+	fi
+	agent_img=$(native_agent_image)
+
+	say "NanoClaw pools and their native equivalents (name suffix $MIGRATE_SUFFIX):"
+	n_migrate=0
+	n_pools=0
+	TAB=$(printf '\t')
+	while IFS=$TAB read -r kind a1 a2 a3 a4 a5 a6 a7 a8; do
+		case $kind in
+		pool)
+			n_pools=$((n_pools + 1))
+			case $a3 in
+			migrate) say "  $a1 -> $a2: engines $a4; accounts $a5; projects $a6; replicas $a7, native pool starts at 0" ;;
+			done) say "  $a1 -> $a2: already migrated" ;;
+			*) say "  $a1: not migratable: $a8 (engines $a4)" ;;
+			esac
+			;;
+		note) say "  note: $a1" ;;
+		esac
+	done <<EOF
+$plan
+EOF
+	[ "$n_pools" -gt 0 ] || say "  no NanoClaw pools"
+	docker image inspect "$agent_img" >/dev/null 2>&1 ||
+		say "  note: the agent image $agent_img is not on this host; apply pulls it, or build it with deploy/worker-agent/build.sh $agent_img"
+	say "Execution chains, project settings and orchestrator.runtime are not changed (only global settings are scanned for NanoClaw)."
+	if [ -n "$blocked" ]; then
+		say "Blocked: $blocked"
+		[ "$apply" != 1 ] || die "cannot migrate; nothing was changed"
+	fi
+	if [ "$apply" != 1 ]; then
+		say "Dry run: nothing was changed. \`argus worker migrate --apply\` does it."
+		return 0
+	fi
+	n_migrate=$(printf '%s\n' "$plan" | awk -F'\t' '$1 == "pool" && $4 == "migrate"' | wc -l | tr -d ' ')
+	if [ "$n_migrate" = 0 ]; then
+		say "Nothing to migrate."
+		return 0
+	fi
+	if [ "$assume_yes" != 1 ]; then
+		have_tty || die "no terminal to confirm on; rerun with -y"
+		say "Applying runs the native worker setup if needed (which stops the OneCLI gateway NanoClaw pools use), registers the native pools, then scales the old pools to 0."
+		printf 'Continue? [y/N] '
+		read -r ans <"$TTY"
+		case $ans in y | Y | yes) ;; *) die "cancelled" ;; esac
+	fi
+
+	if [ "$ARGUS_WORKER_MODE" != native ]; then
+		run_step "set up the native worker" migrate_native_setup
+		if [ "$STEP_OK" != 1 ]; then
+			migrate_rollback_hint
+			die "native setup failed; the old pools are unchanged"
+		fi
+		load_config
+		MIGRATE_TOKEN=$(admin_token)
+	fi
+	native_worker_pid >/dev/null || native_worker_start
+
+	# Native pools first, at 0 replicas; every old pool is untouched so far.
+	while IFS=$TAB read -r kind a1 a2; do
+		[ "$kind" = put ] || continue
+		migrate_api PUT "/api/pools/$a1" "$a2" >/dev/null || {
+			migrate_rollback_hint
+			die "could not register the native pool $a1; the old pools are unchanged"
+		}
+	done <<EOF
+$plan
+EOF
+	# Only a ready native pool lets its old pool go to 0.
+	while IFS=$TAB read -r kind a1 a2 a3 a4 a5 a6 a7; do
+		[ "$kind" = pool ] && [ "$a3" = migrate ] || continue
+		st=$(migrate_api GET "/api/pools/$a2" 2>/dev/null | sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' | head -n 1)
+		if [ "$st" != ok ] || ! native_worker_pid >/dev/null; then
+			migrate_rollback_hint
+			die "the native pool $a2 is not ready (status '${st:-unknown}'); $a1 was left as it was"
+		fi
+		migrate_api POST "/api/pools/$a1/scale" '{"desired_replicas":0}' >/dev/null || {
+			migrate_rollback_hint
+			die "could not scale $a1 to 0; it keeps running next to $a2"
+		}
+		say "Migrated $a1 -> $a2 ($a1 scaled to 0, was $a7; nothing deleted)."
+	done <<EOF
+$plan
+EOF
+	migrate_rollback_hint
 }
 
 worker_status() {

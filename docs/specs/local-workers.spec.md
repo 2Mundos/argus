@@ -24,6 +24,7 @@ images (3.7). The steps it runs are also commands of their own:
 ```bash
 argus worker setup            # pull the worker images, start the gateway, reconfigure Argus
 argus worker setup --native   # configure Credential Proxy (no OneCLI/Postgres), native pool, host argus-worker
+argus worker migrate          # dry run: plan NanoClaw pools -> native pools (--apply does it, deletes nothing)
 argus worker status           # what is set up, versions, gateway or native worker health
 argus worker remove           # undo it (keeps data unless --purge; --purge also cleans leftover argus-onecli*)
 ```
