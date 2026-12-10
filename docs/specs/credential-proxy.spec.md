@@ -31,7 +31,8 @@ completely for the [native worker](native-worker.spec.md):
   2. **Scoped HTTPS CONNECT proxy (per-install ephemeral CA)** for CLIs and Git
      clients that talk HTTPS directly to fixed upstream origins using a
      non-secret sentinel credential (`cursor`, `agy`, `muse`, `github`, `gitea`,
-     and subscription CLIs where base-URL override is unavailable).
+     Claude subscriptions, and subscription CLIs where base-URL override is
+     unavailable).
 - **Strict host, path, and repository scoping** enforced on the wire for every
   request.
 - **Zero external database, zero vault state, zero stale agent cleanup.**
@@ -95,11 +96,13 @@ to a `RuntimeKind.WORKER` agent:
 
 ### Mode A: Direct Reverse Proxy (No TLS Interception)
 
-Used whenever the CLI/bridge supports an explicit base URL:
+Used when the CLI/bridge supports an explicit base URL, except for Anthropic
+subscription leases (Mode B):
 
 - `/proxy/anthropic/...` → `https://api.anthropic.com/...` (replaces opaque
   `x-api-key` or `Authorization: Bearer` with the leased Anthropic API key or
-  OAuth access token; preserves SSE streaming).
+  OAuth access token; preserves SSE streaming). Only `api_key` leases are
+  delivered with this base URL.
 - `/proxy/openai/...` → `https://api.openai.com/...` (replaces opaque bearer
   with the leased OpenAI API key or ChatGPT token; preserves streaming
   `/v1/responses` and `/v1/chat/completions`).
@@ -131,8 +134,17 @@ and 429 pass through unchanged and are counted per lease; the proxy never
 refreshes OAuth. A missing or rejected lease token gets `401` with
 `WWW-Authenticate: Basic realm="argus"`: git sends the credentials in its remote URL
 only after a challenge names a scheme. Websocket upgrades are not relayed (codex
-falls back to `POST /v1/responses`). Providers without a direct base-URL route get an
-empty credential and a token with no `base_url` (fail closed).
+falls back to `POST /v1/responses`). Reverse routes take origin-form targets only; an
+absolute-form target gets `404 proxy_route_not_found`. Providers without a direct
+base-URL route, and Anthropic subscription leases, get an empty credential and a token
+with no `base_url`.
+
+**Anthropic subscriptions are Mode B only.** A task container always has `HTTPS_PROXY`
+set, and Claude Code 2.1.296 with an `http://` `ANTHROPIC_BASE_URL` on the proxy then
+sends `POST http://<proxy>/proxy/anthropic/v1/messages` in absolute form. The reverse
+handler answers `404` before authentication or any upstream call, and the CLI reports it
+as a model that was not found. So `delivered()` gives an `anthropic` `subscription`
+lease no `base_url`, and the worker wires the sentinel login through CONNECT.
 
 Which CLIs honour a base URL, and for which endpoints, is measured in §4.1: `claude`
 honours `ANTHROPIC_BASE_URL` for `/v1/*` only; `codex` ignores `OPENAI_BASE_URL` and
@@ -196,7 +208,7 @@ Used for CLIs and Git operations that pin upstream HTTPS origins:
 
 | Provider / Engine | Mode | Allowed Host & Path Scope | Secret Material Injected |
 | --- | --- | --- | --- |
-| **Anthropic (`claude`)** | Reverse proxy (preferred) or CONNECT | `api.anthropic.com` (`/v1/*`) | API key (`x-api-key`) or OAuth bearer (`Authorization`); refresh token never leaves `SecretStore`. |
+| **Anthropic (`claude`)** | Reverse proxy (`api_key`); CONNECT (`subscription`) | `api.anthropic.com` (`/v1/*`) | API key (`x-api-key`) or OAuth bearer (`Authorization`); refresh token never leaves `SecretStore`. |
 | **OpenAI (`codex`)** | Reverse proxy (preferred) or CONNECT | `api.openai.com` (`/v1/*`), `chatgpt.com` (`/backend-api/*` for subscription logins) | API key or ChatGPT access token; refresh token never leaves `SecretStore`. |
 | **Custom (`opencode`, `codex`, `dsh`, bridge)** | Reverse proxy | Account's validated `base_url` only | API key (`Authorization: Bearer`). |
 | **Local** | Direct / bridge | Validated local `base_url` | None (no secret). |
@@ -329,6 +341,10 @@ Every codex scenario also tunnels, with no credential: `ab.chatgpt.com POST
 /otlp/v1/metrics`, `api.github.com /repos/openai/plugins*`, `github.com
 /openai/plugins.git/info/refs` and `chatgpt.com /backend-api/plugins/*`.
 
+The harness serves the proxy on `127.0.0.1`, which its `NO_PROXY` lists, so the Mode A
+rows do not cover a client that reaches the reverse routes through `HTTPS_PROXY`
+(§3.2, Anthropic subscriptions).
+
 ## 4.2 Mode B CA trust (Q2)
 
 Each run set all three trust variables, and every CLI below completed TLS through the
@@ -455,7 +471,10 @@ Mode B engines on native workers: offline end-to-end tests
 in-process proxy and fake TLS upstreams. They assert the real credential reaches the
 fake upstream only on the allowed host and path, the container holds sentinels only,
 a disallowed path gets `403 path_scope_denied` with no injection, and another host is
-an opaque tunnel. An Agy `401` on the native path forces one `credential/refresh`
+an opaque tunnel. One of them takes its Anthropic lease from a real task claim on the
+in-process API: `setup-token` and Claude login subscriptions wire to CONNECT and stop
+working when the lease is released, and an API key keeps the reverse base URL. An Agy
+`401` on the native path forces one `credential/refresh`
 (proxy delivery only) and one retry, then fails over. The Cursor `api_key` exchange
 is covered by `test_credential_proxy.py` against a fake endpoint; no live call.
 Repository leases back the forge routes: the proxy-delivered repository lease
@@ -473,6 +492,18 @@ the live check of each engine (below).
   turn reaches, and confirmation of the inferred scope rules (decision 8 below)
   need the operator step in the runbook
   (`packages/worker-tools/security/CREDENTIAL-PROXY-RUNBOOK.md`, layer 3).
+  One operator diagnostic on a native worker (2026-12-10, one Claude subscription,
+  one model) compared both modes on the same lease: the reverse base URL got the
+  proxy's own `404`, CONNECT got a `200` from Anthropic with the expected reply. It
+  ran before `delivered()` selected CONNECT itself, so that selection has no live
+  run, and it says nothing about tool use, long turns or the other engines.
+- **API-key Claude through `HTTPS_PROXY`.** `api_key` leases still use the reverse
+  base URL, and the proxy address is not in the worker's `NO_PROXY`, so the
+  absolute-form `404` of §3.2 may apply to them too. Not measured.
+- **Two Anthropic leases on one agent.** CONNECT picks a lease by host and path; the
+  sentinel does not name one. When an agent holds two active leases for
+  `api.anthropic.com` (an Anthropic harness with a Claude executor), every tunnelled
+  request gets the first by lease time and id, which may be the executor's account.
 - **Decided Dec 9, 2026 (Pedro): Claude extra paths.** Keep refusing
   `api.anthropic.com/api/*` and `/mcp-registry/*`; `/v1/*` is enough and offline
   runs succeed without the extra paths.
