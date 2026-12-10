@@ -138,6 +138,8 @@ why you are here.
 - [Fleet health](specs/fleet-health.spec.md) — the Fleet tab: pool liveness, queue
   and run time, success rate, failures by reason, with `no data` when unknown
   Screenshot: [2026-10-20.fleet-health.screenshot.png](evidence/2026-10-20.fleet-health.screenshot.png)
+- [Native worker dogfood run, 2026-12-10](evidence/2026-12-10.native-worker-dogfood-run.ref.md) — one
+  Phase 4 parity-gate task record
 - [OneCLI cleanup](specs/onecli-cleanup.spec.md) — opt-in, dry-run-first deletion
   of the OneCLI agent and secrets of terminated NanoClaw instances
 - [Workspace cleanup](specs/workspace-cleanup.spec.md) — opt-in, dry-run-first
