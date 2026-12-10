@@ -7,6 +7,9 @@
  * key, task and attempt variables, so a bare or stale `ARGUS_MERGE_AUTHORIZED` is refused.
  * The variables share the session environment with the worker shell: this refuses bare or
  * stale values; it is not a secrecy boundary.
+ *
+ * The decision functions here are a copy of Python `decide_merge` (apps/api tasks/readiness.py),
+ * which is authoritative; both run packages/worker-tools/fixtures/merge-decision/cases.json.
  */
 import { createHmac, randomBytes } from "node:crypto";
 import type { ArgusTask } from "./argus.js";

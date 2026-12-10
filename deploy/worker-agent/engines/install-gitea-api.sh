@@ -13,7 +13,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-tools="$here/../../packages/worker-tools"
+tools="$here/../../../packages/worker-tools"
 src="$tools/gitea-api.mjs"
 types="$tools/gitea-api.d.mts"
 gh_src="$tools/github-api.mjs"

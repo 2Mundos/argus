@@ -21,7 +21,7 @@ TASK_ENV = {
 }
 
 ENGINES = Path(__file__).resolve().parents[3] / "packages" / "worker-tools" / "engines"
-LAYER = Path(__file__).resolve().parents[1] / "engines"
+LAYER = Path(__file__).resolve().parents[3] / "deploy" / "worker-agent" / "engines"
 spec = importlib.util.spec_from_file_location(
     "repeat_guard", ENGINES / "repeat_guard.py"
 )

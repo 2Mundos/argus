@@ -30,7 +30,7 @@ In scope:
 - `POST /api/engines/local/run` and MCP `run_local`: one bounded, side-effect
   free completion on the local model, checked against caller-supplied
   criteria; the response says `accepted` or `escalate` and where to.
-- The NanoClaw side (`integrations/nanoclaw/engines/`): the pinned Codex
+- The NanoClaw side (`deploy/worker-agent/engines/`): the pinned Codex
   provider payload, the four CLIs in the agent image, `argus-delegate` (the
   non-interactive delegation entry) and the smoke that writes the readiness
   ledger.
@@ -89,7 +89,7 @@ In scope:
   or `INVALID_CREDENTIAL` (78). `installed` is the `dsh --version` result and never
   sets `authenticated`: with the key unset, `authenticated` is `false` with the
   `ARGUS_ACCOUNT_API_KEY` reason. dsh needs **Node >= 24.9**; the agent image keeps
-  Node 22, so `integrations/nanoclaw/install-dsh.sh` unpacks a pinned Node 24 (sha256
+  Node 22, so `deploy/worker-agent/engines/install-dsh.sh` unpacks a pinned Node 24 (sha256
   per arch) and a pinned dsh (npm sha512 integrity) into their own prefixes with
   a `dsh` wrapper, failing closed before extracting on any mismatch or unsupported
   arch. The image build runs it only as an opt-in, off by default: the Dockerfile
@@ -147,7 +147,7 @@ In scope:
   `code_executor`. Routing by [task difficulty](task-difficulty.spec.md) reads the
   executor layer only.
 - **The ledger is a file** (`<data_dir>/engines-ledger.json`), written by
-  `integrations/nanoclaw/engines/smoke.sh` and read by the API. It holds facts
+  `deploy/worker-agent/engines/smoke.sh` and read by the API. It holds facts
   with evidence, never secrets. Absent file or absent entry means `null`. For
   cloud engines, `validated` in the ledger is authoritative when present. For
   the **local** entry, `validated` in the catalogue is **not** taken from a
@@ -319,7 +319,7 @@ and in claims and will be exposed in the catalog when Phases 3d–3e complete.
   **restricted** `json_schema` subset (no `$ref`, `pattern`, or remote resolution).
   Legacy `must_match` (regex) is rejected with 422. Empty criteria are rejected
   with 422; answers are never `accepted` without an effective check.
-- `integrations/nanoclaw/engines/`: installer for the Codex payload and the
+- `deploy/worker-agent/engines/`: installer for the Codex payload and the
   CLI manifest, the image steps for opencode, the Cursor agent (checksum
   pinned), Copilot CLI, and Antigravity CLI (`install-agy.sh`, SHA-512 pinned),
   `install-dsh.sh` (and its test), `argus-delegate.mjs` and its tests, `smoke.sh`, and the tools layer
@@ -334,7 +334,7 @@ and in claims and will be exposed in the catalog when Phases 3d–3e complete.
   specialist CLIs block into NanoClaw's Dockerfile and upgrades blocks earlier
   installs left: each module gets its install step, then the COPY line lists
   every file the RUN step reads from `/tmp/argus-engines/`. Its tests run on
-  real Dockerfile states (`integrations/nanoclaw/fixtures/engines-dockerfile/`).
+  real Dockerfile states (`packages/worker-tools/fixtures/engines-dockerfile/`).
 - The dashboard combo reads `GET /api/engines` (a later increment); the
   catalogue already carries everything it needs.
 
@@ -349,6 +349,6 @@ and in claims and will be exposed in the catalog when Phases 3d–3e complete.
   local routing run against an in-memory database and recorded readiness files; the
   delegate runs with fake CLIs.
 - Not verified: the real harness and executor CLIs (Claude, Codex, opencode, Cursor
-  `agent`, `dsh`) and `integrations/nanoclaw/engines/smoke.sh` against a real agent image; local
+  `agent`, `dsh`) and `deploy/worker-agent/engines/smoke.sh` against a real agent image; local
   validation runs against a real local model; the dashboard in a real browser; any
   production node.

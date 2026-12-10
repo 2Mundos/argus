@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-ENGINES = Path(__file__).resolve().parents[1] / "engines"
+ENGINES = Path(__file__).resolve().parents[3] / "deploy" / "worker-agent" / "engines"
 DOCKERFILE = ENGINES / "Dockerfile.tools-layer"
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -84,7 +84,7 @@ def test_built_layer_uid_1000_runs_guard_hook_and_reads_managed_settings() -> No
             check=True,
             capture_output=True,
         )
-        apply = ROOT / "integrations" / "nanoclaw" / "engines" / "apply-tools-layer.sh"
+        apply = ENGINES / "apply-tools-layer.sh"
         subprocess.run(
             ["bash", str(apply), base_tag, layer_tag], check=True, capture_output=True
         )

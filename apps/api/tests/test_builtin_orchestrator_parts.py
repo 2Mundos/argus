@@ -47,7 +47,7 @@ from fastapi import FastAPI
 
 REPO = Path(__file__).resolve().parents[3]
 FRAMING = json.loads(
-    (REPO / "integrations/nanoclaw/fixtures/chat-framing/cases.json").read_text()
+    (REPO / "packages/worker-tools/fixtures/chat-framing/cases.json").read_text()
 )
 NO_URL = FleetSettings(argus_url=None, max_starts_in_flight=8)
 

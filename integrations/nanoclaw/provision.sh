@@ -121,7 +121,7 @@ install_gateway_adapter
 # The adapter above replaces onecli.ts: apply the channel's gateway hook again,
 # then (optionally) the engines overlay, before building.
 "$here/install.sh" "$SRC" >/dev/null
-if [ "$ENGINES" = 1 ]; then "$here/engines/install-engines.sh" "$SRC"; fi
+if [ "$ENGINES" = 1 ]; then "$here/../../deploy/worker-agent/engines/install-engines.sh" "$SRC"; fi
 (
   cd "$SRC"
   pnpm rebuild better-sqlite3   # pnpm skips native builds by default
@@ -144,7 +144,7 @@ fi
 built="$(cd "$SRC" && PROJECT_ROOT="$SRC" bash -c 'source setup/lib/install-slug.sh && container_image_base'):latest"
 # ssh and rsync are not in NanoClaw's image: the Argus tools layer goes on top of
 # the fresh build, so AGENT_TAG (what the fleet runs and what is saved) has them.
-"$here/engines/apply-tools-layer.sh" "$built" "$AGENT_TAG"
+"$here/../../deploy/worker-agent/engines/apply-tools-layer.sh" "$built" "$AGENT_TAG"
 docker save -o "$ARCHIVE" "$AGENT_TAG"
 
 docker build -t "$HOST_IMAGE" "$repo/deploy/nanoclaw-host"

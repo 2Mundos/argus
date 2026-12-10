@@ -1,12 +1,12 @@
 """What will decide whether a task can finish, as facts on the task read
 (worker lifecycle spec 3.7).
 
-These are DECISIONS, not hints. `decide_merge` is the Python twin of
-`taskAuthorizesMerge` / `taskDeniesMerge` / `taskMayMerge` (integrations/nanoclaw/argus-merge-auth.ts, which
-stays authoritative) and `forge_review_policy` of `forgeReviewPolicy`
-(argus-forge-review.ts). Both sides run the cases in
-integrations/nanoclaw/fixtures/merge-decision/cases.json, so a parity break fails in both
-languages. The claim delivers the same two inputs (`auto_merge`,
+These are DECISIONS, not hints. `decide_merge` is authoritative; the NanoClaw
+TypeScript copies `taskAuthorizesMerge` / `taskDeniesMerge` / `taskMayMerge`
+(integrations/nanoclaw/argus-merge-auth.ts) are checked against it, as is
+`forgeReviewPolicy` (argus-forge-review.ts) against `forge_review_policy`. Both sides
+run the cases in packages/worker-tools/fixtures/merge-decision/cases.json, so a parity
+break fails in both languages. The claim delivers the same two inputs (`auto_merge`,
 `forge_agentic_review_required`), resolved by the same settings functions.
 """
 

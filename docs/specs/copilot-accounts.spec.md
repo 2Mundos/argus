@@ -136,7 +136,7 @@ on create and replace, and deliver it to the **delegated** GitHub Copilot CLI
 # 4. Open Questions
 
 - **Resolved (probe, `@github/copilot` 1.0.105, fake-credential fixture
-  `integrations/nanoclaw/fixtures/copilot-cli/probe-1.0.105.json`)**: individual-seat
+  `packages/worker-tools/fixtures/copilot-cli/probe-1.0.105.json`)**: individual-seat
   hosts and exact path families for token validation and model calls; the CLI checks
   token prefix client-side (`github_pat_`, `gho_`, `ghu_`; rejects `ghp_`). Sentinel
   shape is in §3. Business and Enterprise model-call hosts (`api.business.` /

@@ -44,7 +44,7 @@
   ],
   "deny_dirs": ["__pycache__/", "node_modules/", ".venv/", ".pytest_cache/"],
   "deny_exceptions": [
-    "integrations/nanoclaw/fixtures/cursor-gateway/scratch-agent-secret-ids.json"
+    "packages/worker-tools/fixtures/cursor-gateway/scratch-agent-secret-ids.json"
   ],
   "deny_message": "{path} is a scratch, log or generated file and does not belong in a change. Remove it from the commit (git rm --cached {path}) and keep such files under /tmp",
   "extension_message": "{path} has a type that {where} does not hold (allowed: {allowed}). Put the file in the directory for its type, or delete it; if the type is intended there, add it to extensions in scripts/path_policy.json in this PR",
@@ -59,6 +59,15 @@
     "apps/worker/": [".md", ".py", ".toml"],
     "assets/": [".ico", ".png", ".svg", ".webmanifest"],
     "deploy/worker-agent/": [".md", ".sh", "Dockerfile"],
+    "deploy/worker-agent/engines/": [
+      ".Dockerfile",
+      ".cjs",
+      ".engines2-layer",
+      ".mjs",
+      ".py",
+      ".sh",
+      ".tools-layer"
+    ],
     "deploy/": [
       ".api",
       ".json",
@@ -99,7 +108,7 @@
     "packages/worker-tools/": [".mjs", ".mts", ".md", ".py", ".sh"],
     "packages/worker-tools/engines/": [".json", ".mjs", ".mts", ".py", "argus-git", "commit-msg"],
     "packages/worker-tools/engines/fixtures/": [".README.md", ".json", ".jsonl", ".md", ".txt"],
-    "packages/worker-tools/fixtures/": [".bin", ".json", ".jsonl", ".md", ".txt"],
+    "packages/worker-tools/fixtures/": [".Dockerfile", ".bin", ".json", ".jsonl", ".md", ".txt"],
     "packages/worker-tools/security/": [".apparmor", ".json", ".md", ".py", ".sh"],
     "packages/core/": [".json", ".py", ".toml"],
     "packages/core/src/": [".py", "argus-test-services"],
@@ -162,7 +171,6 @@
     "apps/dashboard/public/",
     "assets/",
     "docs/",
-    "integrations/nanoclaw/fixtures/",
     "packages/worker-tools/fixtures/"
   ],
   "binary_message": "{path} is a binary file outside the directories that hold binaries (binary_dirs: {allowed}). Do not commit it; images belong in assets/ or docs/, anything else is generated and stays out of the repo"

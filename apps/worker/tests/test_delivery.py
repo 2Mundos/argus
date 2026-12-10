@@ -14,16 +14,16 @@ from worker_support import task_json
 
 ROOT = Path(__file__).resolve().parents[3]
 CASES = json.loads(
-    (ROOT / "integrations/nanoclaw/fixtures/merge-decision/cases.json").read_text()
+    (ROOT / "packages/worker-tools/fixtures/merge-decision/cases.json").read_text()
 )
 PROCESS = json.loads(
     (
-        ROOT / "integrations/nanoclaw/fixtures/delivery-process/ci-waiting.json"
+        ROOT / "packages/worker-tools/fixtures/delivery-process/ci-waiting.json"
     ).read_text()
 )
 CONTRACT = json.loads(
     (
-        ROOT / "integrations/nanoclaw/fixtures/delivery-process/merge-contract.json"
+        ROOT / "packages/worker-tools/fixtures/delivery-process/merge-contract.json"
     ).read_text()
 )
 SHA = "a" * 40

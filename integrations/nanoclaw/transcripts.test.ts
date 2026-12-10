@@ -12,7 +12,15 @@ import {
   type StallRow,
 } from "./transcripts-derive.js";
 
-const ROOT = join(import.meta.dir, "fixtures", "transcripts");
+const ROOT = join(
+  import.meta.dir,
+  "..",
+  "..",
+  "packages",
+  "worker-tools",
+  "fixtures",
+  "transcripts",
+);
 
 // Copilot recordings are plain text (stdout.txt), not events.jsonl; they are replayed below.
 const TEXT_ONLY = new Set(["copilot"]);
@@ -177,7 +185,19 @@ describe("session tail replay on authentic recordings", () => {
 });
 
 const probe = JSON.parse(
-  readFileSync(join(import.meta.dir, "fixtures", "copilot-cli", "probe-1.0.105.json"), "utf8"),
+  readFileSync(
+    join(
+      import.meta.dir,
+      "..",
+      "..",
+      "packages",
+      "worker-tools",
+      "fixtures",
+      "copilot-cli",
+      "probe-1.0.105.json",
+    ),
+    "utf8",
+  ),
 );
 
 describe("copilot 1.0.105 failure signals", () => {

@@ -23,8 +23,8 @@ cp -p "$tools/engines/argus-git" "$here/argus-worker-login-path.sh" "$ctx/"
 mkdir -p "$ctx/git-hooks"
 cp -p "$tools/engines/git-hooks/commit-msg" "$ctx/git-hooks/"
 # Resource-hygiene shims (agent-resource-hygiene.spec.md) live one level up, next to their patch.
-cp -p "$here"/../argus-oom-priority.sh "$here"/../argus-cpu-count.sh "$here"/../argus-cpu-count.cjs \
-  "$here"/../argus-cpu-count-sitecustomize.py "$ctx/"
+cp -p "$here"/argus-oom-priority.sh "$here"/argus-cpu-count.sh "$here"/argus-cpu-count.cjs \
+  "$here"/argus-cpu-count-sitecustomize.py "$ctx/"
 # Shared helper (also exercised by offline installer tests).
-bash "$here/../install-gitea-api.sh" stage-tools-ctx "$ctx"
+bash "$here/install-gitea-api.sh" stage-tools-ctx "$ctx"
 docker build --build-arg "BASE=$base" -f "$here/Dockerfile.tools-layer" -t "$tag" "$ctx"

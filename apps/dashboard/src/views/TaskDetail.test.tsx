@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import fixture from "../../../../integrations/nanoclaw/fixtures/delivery-process/ci-waiting.json";
+import fixture from "../../../../packages/worker-tools/fixtures/delivery-process/ci-waiting.json";
 import { download } from "../api";
 import { processLines } from "../deliveryProcess";
 import { TaskDetail, taskShareUrl } from "./TaskDetail";

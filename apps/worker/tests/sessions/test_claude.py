@@ -28,7 +28,7 @@ MANAGED_SETTINGS_FILE = (
     ROOT / "packages" / "worker-tools" / "engines" / "claude-managed-settings.json"
 )
 COMMAND_GUARD = ROOT / "packages" / "worker-tools" / "engines" / "command_guard.py"
-TRANSCRIPTS = ROOT / "integrations" / "nanoclaw" / "fixtures" / "transcripts" / "claude"
+TRANSCRIPTS = ROOT / "packages" / "worker-tools" / "fixtures" / "transcripts" / "claude"
 NOW = datetime(2026, 10, 20, 22, 6, 0, tzinfo=UTC)
 
 

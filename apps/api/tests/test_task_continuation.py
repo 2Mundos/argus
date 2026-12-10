@@ -44,7 +44,7 @@ A, B = "agent-a", "agent-b"
 ADMIN = Identity("t-admin", Scope.ADMIN, None, "test")
 ORCH = Identity("t-orch", Scope.ORCHESTRATOR, "orch", None)
 REPO_ROOT = Path(__file__).resolve().parents[3]
-FIXTURES = REPO_ROOT / "integrations/nanoclaw/fixtures/continuation"
+FIXTURES = REPO_ROOT / "packages/worker-tools/fixtures/continuation"
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 

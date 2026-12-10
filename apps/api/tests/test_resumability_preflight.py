@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 AVAILABILITY_FIXTURE = (
-    REPO_ROOT / "integrations/nanoclaw/fixtures/resumability/availability.json"
+    REPO_ROOT / "packages/worker-tools/fixtures/resumability/availability.json"
 )
 
 ADMIN_TOKEN = "test-admin-token-" + "r" * 32
@@ -1103,7 +1103,7 @@ def _write_availability_fixture(path: Path, payload: dict[str, Any]) -> None:
 
 
 def test_availability_fixture_matches_classify_artifact() -> None:
-    """Producer for integrations/nanoclaw/fixtures/resumability/availability.json.
+    """Producer for packages/worker-tools/fixtures/resumability/availability.json.
 
     Regenerated with ARGUS_UPDATE_FIXTURES=1; otherwise CI fails on drift.
     """

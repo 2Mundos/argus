@@ -28,8 +28,8 @@ SECCOMP = (
 )
 CODEX_UNAUTH = (
     ROOT
-    / "integrations"
-    / "nanoclaw"
+    / "packages"
+    / "worker-tools"
     / "fixtures"
     / "transcripts"
     / "codex"

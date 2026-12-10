@@ -39,7 +39,7 @@ docker rm "$cid" >/dev/null
 (cd "$work/src" && ./container/build.sh build)
 built="$(cd "$work/src" && PROJECT_ROOT="$work/src" bash -c \
   'source setup/lib/install-slug.sh && container_image_base'):latest"
-"$repo/integrations/nanoclaw/engines/apply-tools-layer.sh" "$built" "$agent_ref"
+"$repo/deploy/worker-agent/engines/apply-tools-layer.sh" "$built" "$agent_ref"
 docker rmi "$built" >/dev/null
 docker image inspect -f '{{.Size}}' "$agent_ref" >/dev/null
 

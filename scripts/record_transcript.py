@@ -40,7 +40,7 @@ from argus_core.redact import redact as redact_credentials
 from derive_transcript import NATIVE_ENGINES, derive_case
 
 REPO = Path(__file__).resolve().parents[1]
-ROOT = REPO / "integrations/nanoclaw/fixtures/transcripts"
+ROOT = REPO / "packages/worker-tools/fixtures/transcripts"
 NANOCLAW = REPO / "integrations/nanoclaw"
 TOOLS = REPO / "packages/worker-tools"
 DERIVE = NANOCLAW / "transcripts-derive.ts"

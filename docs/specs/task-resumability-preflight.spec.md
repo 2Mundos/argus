@@ -298,7 +298,7 @@ exactly as before.
 - `apps/api/src/argus_api/mcp_server.py`: `task_resumability_preflight`.
 - Tests: `apps/api/tests/test_resumability_preflight.py`,
   `integrations/nanoclaw/argus-resumability.test.ts`,
-  fixture `integrations/nanoclaw/fixtures/resumability/availability.json`
+  fixture `packages/worker-tools/fixtures/resumability/availability.json`
   (regenerated with `ARGUS_UPDATE_FIXTURES=1`; CI fails if stale).
 - `make openapi` regenerates the client schema.
 

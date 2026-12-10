@@ -20,13 +20,16 @@ from pathlib import Path
 import pytest
 
 NANOCLAW = Path(__file__).resolve().parents[1]
+WORKER_ENGINES = (
+    Path(__file__).resolve().parents[3] / "deploy" / "worker-agent" / "engines"
+)
 TOOLS = Path(__file__).resolve().parents[3] / "packages" / "worker-tools"
 SOURCE = TOOLS / "gitea-api.mjs"
 TYPES = TOOLS / "gitea-api.d.mts"
-HELPER = NANOCLAW / "install-gitea-api.sh"
+HELPER = WORKER_ENGINES / "install-gitea-api.sh"
 INSTALL_SH = NANOCLAW / "install.sh"
-INSTALL_ENGINES = NANOCLAW / "engines" / "install-engines.sh"
-APPLY_TOOLS = NANOCLAW / "engines" / "apply-tools-layer.sh"
+INSTALL_ENGINES = WORKER_ENGINES / "install-engines.sh"
+APPLY_TOOLS = WORKER_ENGINES / "apply-tools-layer.sh"
 POLICY_DENIED = 13
 
 
@@ -106,9 +109,9 @@ def test_installer_scripts_still_wire_gitea_api() -> None:
     assert "argus-gitea-api" in helper
 
     install_sh = INSTALL_SH.read_text(encoding="utf-8")
-    assert 'bash "$here/install-gitea-api.sh" copy-nanoclaw "$target"' in install_sh
+    assert 'bash "$engines/install-gitea-api.sh" copy-nanoclaw "$target"' in install_sh
     assert (
-        'bash "$here/install-gitea-api.sh" patch-nanoclaw-dockerfile "$target"'
+        'bash "$engines/install-gitea-api.sh" patch-nanoclaw-dockerfile "$target"'
         in install_sh
     )
     # Dockerfile install -m block lives in the shared helper (install.sh no longer inlines it).
@@ -119,24 +122,20 @@ def test_installer_scripts_still_wire_gitea_api() -> None:
     )
 
     engines = INSTALL_ENGINES.read_text(encoding="utf-8")
-    assert 'bash "$here/../install-gitea-api.sh" stage-engines "$target"' in engines
+    assert 'bash "$here/install-gitea-api.sh" stage-engines "$target"' in engines
 
-    patch = (NANOCLAW / "engines" / "patch-engines-dockerfile.py").read_text(
-        encoding="utf-8"
-    )
+    patch = (WORKER_ENGINES / "patch-engines-dockerfile.py").read_text(encoding="utf-8")
     assert (
         "install -m 0755 /tmp/argus-engines/gitea-api.mjs /usr/local/bin/argus-gitea-api"
         in patch
     )
 
-    tools = (NANOCLAW / "engines" / "Dockerfile.tools-layer").read_text(
-        encoding="utf-8"
-    )
+    tools = (WORKER_ENGINES / "Dockerfile.tools-layer").read_text(encoding="utf-8")
     assert "COPY --chmod=0755 gitea-api.mjs /usr/local/bin/argus-gitea-api" in tools
     assert "gitea-api.mjs /usr/local/bin/" in tools
 
     apply = APPLY_TOOLS.read_text(encoding="utf-8")
-    assert 'bash "$here/../install-gitea-api.sh" stage-tools-ctx "$ctx"' in apply
+    assert 'bash "$here/install-gitea-api.sh" stage-tools-ctx "$ctx"' in apply
     assert 'gitea_src="$tools/gitea-api.mjs"' in apply
 
 
@@ -275,12 +274,13 @@ def test_real_install_sh_gitea_path_into_disposable_nanoclaw(tmp_path: Path) -> 
             f'''
 set -euo pipefail
 here="{NANOCLAW}"
+engines="{WORKER_ENGINES}"
 target="{root_a}"
-bash "$here/install-gitea-api.sh" copy-nanoclaw "$target"
-bash "$here/install-gitea-api.sh" patch-nanoclaw-dockerfile "$target"
+bash "$engines/install-gitea-api.sh" copy-nanoclaw "$target"
+bash "$engines/install-gitea-api.sh" patch-nanoclaw-dockerfile "$target"
 # Confirm install.sh text still contains these exact invocations (drift already tested).
-grep -F \'bash "$here/install-gitea-api.sh" copy-nanoclaw "$target"\' "$here/install.sh"
-grep -F \'bash "$here/install-gitea-api.sh" patch-nanoclaw-dockerfile "$target"\' "$here/install.sh"
+grep -F \'bash "$engines/install-gitea-api.sh" copy-nanoclaw "$target"\' "$here/install.sh"
+grep -F \'bash "$engines/install-gitea-api.sh" patch-nanoclaw-dockerfile "$target"\' "$here/install.sh"
 ''',
         ],
         env=env,
@@ -310,7 +310,7 @@ def test_real_stage_engines_and_tools_ctx(tmp_path: Path) -> None:
     patch = _run(
         [
             "python3",
-            str(NANOCLAW / "engines" / "patch-engines-dockerfile.py"),
+            str(WORKER_ENGINES / "patch-engines-dockerfile.py"),
             str(engines_target / "container" / "Dockerfile"),
         ],
         env=env,
@@ -394,7 +394,7 @@ def test_github_helper_installs_beside_the_gitea_module(tmp_path: Path) -> None:
     task_help = _run([str(task), "--help"], env=env)
     assert task_help.returncode == 0, task_help.stderr
     assert task_help.stdout.startswith("usage: argus-task ")
-    engines = NANOCLAW / "engines"
+    engines = WORKER_ENGINES
     assert (
         "COPY --chmod=0755 argus-task.mjs /usr/local/bin/argus-task"
         in (engines / "Dockerfile.tools-layer").read_text()
@@ -480,7 +480,7 @@ def test_install_sh_wires_copilot_delegate_runtime() -> None:
     ):
         assert needle in script, needle
     assert (NANOCLAW / "argus-copilot-stub.ts").is_file()
-    assert (NANOCLAW / "engines" / "install-copilot-cli.sh").is_file()
+    assert (WORKER_ENGINES / "install-copilot-cli.sh").is_file()
     engines = INSTALL_ENGINES.read_text(encoding="utf-8")
     assert "install-copilot-cli.sh" in engines
 
@@ -496,7 +496,7 @@ def test_install_sh_wires_agy_delegate_runtime() -> None:
     ):
         assert needle in script, needle
     assert (NANOCLAW / "argus-agy-stub.ts").is_file()
-    assert (NANOCLAW / "engines" / "install-agy.sh").is_file()
+    assert (WORKER_ENGINES / "install-agy.sh").is_file()
     engines = INSTALL_ENGINES.read_text(encoding="utf-8")
     assert "install-agy.sh" in engines
 
