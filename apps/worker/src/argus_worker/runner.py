@@ -31,6 +31,9 @@ _NON_SECRET_NAMES = frozenset(
     }
 )
 _PROXY_ENV_NAMES = frozenset({"HTTPS_PROXY", "https_proxy"})
+# The session drives the container through `docker exec`, so it must outlive the
+# image's own CMD (`node` in the worker-agent image exits at once without a TTY).
+KEEPALIVE_COMMAND = ("sleep", "infinity")
 
 
 class SpecError(ValueError):
@@ -52,7 +55,7 @@ class ContainerSpec:
     task_id: str
     env: dict[str, str] = field(default_factory=dict)
     mounts: tuple[Mount, ...] = ()
-    command: tuple[str, ...] = ()
+    command: tuple[str, ...] = KEEPALIVE_COMMAND
     cpus: str = "2"
     memory: str = "4g"
     pids_limit: int = 512
@@ -136,6 +139,9 @@ def build_run_args(spec: ContainerSpec) -> list[str]:
     args = [
         "run",
         "-d",
+        # docker-init as PID 1 forwards SIGTERM (a bare `sleep` as PID 1 ignores
+        # it, so teardown would wait for SIGKILL) and reaps orphaned processes.
+        "--init",
         "--name",
         spec.name,
         "--label",

@@ -51,7 +51,8 @@ def test_run_args_are_locked_down() -> None:
     assert ("--label", "argus.worker.task=t1") in pairs(args)
     assert "--privileged" not in args
     assert not any("docker.sock" in a for a in args)
-    assert args[-1] == "agent:1"
+    assert "--init" in args
+    assert args[-3:] == ["agent:1", "sleep", "infinity"]
 
 
 @pytest.mark.parametrize(
@@ -128,8 +129,11 @@ async def test_orphan_sweep_with_nothing_to_remove_runs_no_rm() -> None:
     reason="set ARGUS_DOCKER_TESTS=1 (needs a Docker daemon)",
 )
 async def test_real_docker_lifecycle_and_sweep() -> None:
+    # busybox's CMD is `sh`, which exits at once without stdin, like the worker-agent
+    # image's `node`: the spec's default command must keep the container up.
     image = os.environ.get("ARGUS_WORKER_TEST_IMAGE", "busybox:stable")
-    runner = ContainerRunner(SubprocessDocker(), "argus-worker-test")
+    docker = SubprocessDocker()
+    runner = ContainerRunner(docker, "argus-worker-test")
     await runner.reap_orphans()
     s = spec(
         name="argus-worker-test-1",
@@ -139,14 +143,19 @@ async def test_real_docker_lifecycle_and_sweep() -> None:
         mounts=(),
         seccomp_profile=None,
         apparmor_profile=None,
-        command=("sleep", "300"),
     )
     await runner.start(s)
     try:
-        _, out, _ = await SubprocessDocker().run(
+        _, out, _ = await docker.run(
             "inspect", "-f", "{{.HostConfig.ReadonlyRootfs}}", s.name
         )
         assert out.strip() == "true"
+        code, _, err = await docker.run("exec", s.name, "true")
+        assert code == 0, err
+        # SIGTERM ends it (143) instead of waiting out the grace for SIGKILL (137)
+        await docker.run("stop", "--time", "60", s.name)
+        _, out, _ = await docker.run("inspect", "-f", "{{.State.ExitCode}}", s.name)
+        assert out.strip() == "143"
     finally:
         await runner.stop(s.name, 5)
     assert await runner.reap_orphans() == []

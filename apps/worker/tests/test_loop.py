@@ -60,7 +60,10 @@ async def test_complete_lifecycle_registers_claims_completes_and_leaves() -> Non
     assert "steer" in beat["features"]
     assert session.stopped == 1
     assert docker.verbs()[0] == "ps"  # orphan sweep runs before anything starts
-    assert "run" in docker.verbs()
+    # the container outlives the image's CMD so the session can `docker exec` into it
+    args = docker.run_args()
+    assert "--init" in args
+    assert args[-3:] == ["argus-agent:test", "sleep", "infinity"]
 
 
 @pytest.mark.parametrize("claim_busy", [False, True])

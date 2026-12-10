@@ -125,6 +125,8 @@ directly with `apps/api`:
   - `runner.py` — direct async Docker container lifecycle (read-only root,
     tmpfs, CPU/memory/PID quotas, AppArmor/seccomp, Codex `bwrap` profile,
     `argus.worker.instance` labels, deterministic SIGTERM→SIGKILL teardown).
+    The container runs `sleep infinity` under `--init` whatever the image's CMD,
+    so the session can `docker exec` into it and SIGTERM stops it at once.
   - `loop.py` — one-task-at-a-time loop, attempt/reply fencing, `keep_alive`,
     in-place pause/resume for `ask` and `awaiting_quota`, mid-task failover.
   - `sessions/` — direct engine session adapters (`claude.py`, `codex.py`,
