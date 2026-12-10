@@ -1907,7 +1907,7 @@ describe("argus-task knowledge write through the channel", () => {
       body,
       tags: ["ops"],
       reason: "Written by task t1",
-      project: "global",
+      project: "web",
       sources: [{ type: "task", ref: "t1" }],
     });
     fs.rmSync(dir, { recursive: true });
