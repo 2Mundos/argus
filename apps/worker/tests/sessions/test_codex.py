@@ -7,11 +7,13 @@ import sys
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 import pytest
 from argus_core.accounts import AccountKind, AccountLease, ProxyDelivery
 from argus_worker.runner import (
     ContainerSpec,
+    DockerCli,
     Mount,
     SubprocessDockerProcess,
     build_run_args,
@@ -416,7 +418,7 @@ class LocalDocker:
 
 def _local(tmp_path: Path, mode: str, hooks: list[dict] | None = None, stick=True):
     docker = LocalDocker(tmp_path, mode, hooks if hooks is not None else [], stick)
-    return docker, _ctx(DockerExec(docker, "ctr"))  # type: ignore[arg-type]
+    return docker, _ctx(DockerExec(cast(DockerCli, docker), "ctr"))
 
 
 async def test_rpc_keeps_stdin_open_and_skips_interleaved_messages(
