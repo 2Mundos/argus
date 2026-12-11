@@ -1799,7 +1799,7 @@ def test_proxy_openai_subscription_lease_exposes_workspace_id_only(
             "credential": {
                 "auth_mode": "chatgpt",
                 "tokens": {
-                    "id_token": "id.eyJzdWIiOiJ4In0.sig",
+                    "id_token": SYNTHETIC_CHATGPT_ID_TOKEN,
                     "access_token": secret_access,
                     "refresh_token": "refresh-token-MUST-NOT-LEAK",
                     "account_id": workspace,
@@ -1835,7 +1835,7 @@ def test_proxy_openai_subscription_without_workspace_id_refuses_proxy_lease(
             "credential": {
                 "auth_mode": "chatgpt",
                 "tokens": {
-                    "id_token": "id.eyJzdWIiOiJ4In0.sig",
+                    "id_token": SYNTHETIC_CHATGPT_ID_TOKEN,
                     "access_token": "access-token-MUST-NOT-LEAK",
                     "refresh_token": "refresh-token-MUST-NOT-LEAK",
                 },
@@ -1881,7 +1881,7 @@ def test_proxy_openai_claim_without_workspace_id_voids_claim_and_leaves_no_lease
             "credential": {
                 "auth_mode": "chatgpt",
                 "tokens": {
-                    "id_token": "id.eyJzdWIiOiJ4In0.sig",
+                    "id_token": SYNTHETIC_CHATGPT_ID_TOKEN,
                     "access_token": "access-token-MUST-NOT-LEAK",
                     "refresh_token": "refresh-token-MUST-NOT-LEAK",
                 },
@@ -1980,10 +1980,12 @@ def proxy_minter(tmp_path: Path):
 
 
 PROXY_CLIENT_ADDR = "127.0.0.1:9"
+# Placeholder ChatGPT id_token for proxy/routing tests (not a JWT; must stay low-entropy).
+SYNTHETIC_CHATGPT_ID_TOKEN = "id-token-TEST-FIXTURE-0"
 OPENAI_CHATGPT_BAD = {
     "auth_mode": "chatgpt",
     "tokens": {
-        "id_token": "id.eyJzdWIiOiJ4In0.sig",
+        "id_token": SYNTHETIC_CHATGPT_ID_TOKEN,
         "access_token": "access-token",
         "refresh_token": "refresh-token",
     },
