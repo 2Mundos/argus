@@ -5098,6 +5098,11 @@
             "title": "Acceptance",
             "type": "array"
           },
+          "acceptance_enabled": {
+            "default": false,
+            "title": "Acceptance Enabled",
+            "type": "boolean"
+          },
           "account_providers": {
             "anyOf": [
               {

@@ -419,6 +419,7 @@ def test_auto_merge_follows_the_project_override_and_off_keeps_the_review_path(
     create(client, "pr_merged")
     claimed = claim(client, w)
     assert claimed["auto_merge"] is False  # default off: unchanged behaviour
+    assert claimed["acceptance_enabled"] is True  # review.acceptance default
     pr_opened(client, w, claimed)
     forge(client, full_forge(merged_pr(), statuses=[]))
     assert complete(client, w, claimed).json()["state"] == "in_review"
@@ -2044,3 +2045,13 @@ def test_the_noop_marker_means_nothing_to_other_levels(client: TestClient) -> No
     assert res.status_code == 200, res.text
     assert res.json()["delivery_outcome"] is None
     assert not events(client, task_id, "task.noop_completed")
+
+
+def test_claim_carries_review_acceptance_off(client: TestClient) -> None:
+    assert (
+        client.put("/api/settings/review.acceptance", json={"value": False}).status_code
+        == 200
+    )
+    w = worker(client)
+    create(client, "pr_green")
+    assert claim(client, w)["acceptance_enabled"] is False

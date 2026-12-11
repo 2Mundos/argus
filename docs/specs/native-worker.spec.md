@@ -628,6 +628,19 @@ after merge on a host that has the profile loaded.
   `security-hardening.spec.md`, `account-selection.spec.md`, `onboarding.spec.md`,
   `pool-editor.spec.md`, `releases.spec.md`, `copilot-accounts.spec.md`.
 
+## 3.10 Structured checklist completion (2026-12-11)
+
+The claim carries `acceptance_enabled` (effective `review.acceptance`; false from a
+server that predates it). With acceptance listed and enabled, the native prompt states the
+checklist contract: the final reply ends with
+`{"summary", "checklist": [{id, status, evidence}]}`, one entry per acceptance id.
+The worker reads a checklist only from a JSON object in the final text whose
+`checklist` array validates; prose or malformed JSON is no checklist and never
+satisfies an item. When acceptance is on, the claim holds a structured checklist
+with open items and the completion carries none, the session sends one guidance turn
+per attempt naming the open ids and the exact JSON form; the next completion goes
+through unchanged. With acceptance off nothing extra runs.
+
 ## Verification boundary
 
 - Commands:

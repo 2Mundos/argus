@@ -5835,6 +5835,11 @@ export interface components {
         ClaimedTask: {
             /** Acceptance */
             acceptance: string[];
+            /**
+             * Acceptance Enabled
+             * @default false
+             */
+            acceptance_enabled?: boolean;
             /** Account Providers */
             account_providers?: string[] | null;
             /**

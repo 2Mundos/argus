@@ -1,0 +1,264 @@
+"""The native worker's structured checklist: prompt contract, parsing of the final
+reply, and a one-time guidance for a COMPLETE that omits the checklist while
+acceptance is on (mirrors the NanoClaw `missingChecklistNudge`)."""
+
+import json
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from argus_core.accounts import AccountKind, AccountLease, ProxyDelivery
+from argus_core.continuation import item_id
+from argus_core.tasks import ClaimedTask
+from argus_worker.sessions.base import Directive, SessionContext
+from argus_worker.sessions.engine import (
+    Command,
+    EngineSession,
+    Outcome,
+    Run,
+    build_prompt,
+)
+from argus_worker.sessions.exec import ExecResult
+from argus_worker.sessions.wiring import ProxySettings, Wiring
+from worker_support import task_json
+
+NOW = datetime(2026, 12, 11, 10, 0, 0, tzinfo=UTC)
+A1, A2 = "first criterion", "second criterion"
+ID1, ID2 = item_id(A1), item_id(A2)
+
+
+def _item(text: str, status: str = "pending") -> dict[str, Any]:
+    return {"id": item_id(text), "text": text, "status": status}
+
+
+def _continuation(items: list[dict[str, Any]], state: str = "structured") -> dict:
+    return {
+        "revision": 1,
+        "phase": "implement",
+        "phase_source": "derived",
+        "objective": None,
+        "artifacts": [],
+        "wip": None,
+        "interruption": None,
+        "checklist": items,
+        "checklist_state": state,
+        "pending": [i["id"] for i in items if i["status"] != "done"],
+        "decisions": [],
+        "environment": [],
+        "reconciliation": [],
+        "gaps": [],
+    }
+
+
+def _task(
+    *,
+    enabled: bool,
+    acceptance: list[str] | None = None,
+    items: list[dict[str, Any]] | None = None,
+    state: str = "structured",
+) -> ClaimedTask:
+    acceptance = [A1, A2] if acceptance is None else acceptance
+    items = [_item(A1), _item(A2)] if items is None else items
+    return ClaimedTask.model_validate(
+        task_json(
+            acceptance=acceptance,
+            continuation=_continuation(items, state),
+            acceptance_enabled=enabled,
+        )
+    )
+
+
+class _Engine:
+    name = "claude"
+    resumable = True
+
+    def __init__(self, replies: list[str | None]) -> None:
+        self.replies = list(replies)
+        self.prompts: list[str] = []
+
+    def wiring(self, lease: AccountLease, ctx: SessionContext) -> Wiring:
+        return Wiring()
+
+    async def prepare(self, ctx: SessionContext, env: dict[str, str]) -> None:
+        pass
+
+    def command(self, run: Run) -> Command:
+        self.prompts.append(run.prompt)
+        return Command(("engine",))
+
+    def parse(self, result: ExecResult, now: datetime) -> Outcome:
+        reply = self.replies.pop(0)
+        if reply is None:
+            raise RuntimeError("the engine never answered")
+        return Outcome("complete", reply, session_id="s-1")
+
+    async def close(self) -> None:
+        pass
+
+
+class _Exec:
+    def allow(self, values: Any) -> None:
+        pass
+
+    async def write_file(self, path: str, content: str, mode: str = "600") -> None:
+        pass
+
+    async def run(self, argv: Any, **kw: Any) -> ExecResult:
+        return ExecResult(0, "", "")
+
+
+def _lease() -> AccountLease:
+    return AccountLease(
+        lease_id="l-1",
+        account_id="acct-1",
+        name="main",
+        provider="anthropic",
+        kind=AccountKind.API_KEY,
+        role="engine",
+        credential={},
+        proxy=ProxyDelivery(token="pt", base_url="http://127.0.0.1:1/proxy/x"),
+    )
+
+
+async def _drive(task: ClaimedTask, replies: list[str | None]):
+    engine = _Engine(replies)
+    session = EngineSession(engine, task, model="m")
+    session.attach(
+        SessionContext(
+            exec=_Exec(),
+            leases={"engine": _lease()},
+            workdir="/ws",
+            proxy=ProxySettings(),
+            now=lambda: NOW,
+        )
+    )
+    await session.start(task, {})
+    return engine, session, await session.next_directive()
+
+
+def _payload(*entries: dict[str, str], summary: str = "all good") -> str:
+    return json.dumps({"summary": summary, "checklist": list(entries)})
+
+
+def _done(item: str, evidence: str = "$ pytest -q -> 3 passed") -> dict[str, str]:
+    return {"id": item, "status": "done", "evidence": evidence}
+
+
+def _complete(d: Directive | None) -> Directive:
+    assert d is not None and d.kind == "complete" and d.result is not None
+    return d
+
+
+def test_prompt_states_the_checklist_contract_only_with_acceptance() -> None:
+    prompt = build_prompt(_task(enabled=True))
+    assert '"checklist"' in prompt and "evidence" in prompt
+    assert "done|pending|verification_missing" in prompt
+    plain = build_prompt(
+        _task(enabled=True, acceptance=[], items=[], state="unstructured")
+    )
+    assert "checklist" not in plain
+
+
+async def test_structured_checklist_in_the_final_text_is_reported() -> None:
+    text = "Finished.\n" + _payload(_done(ID1), _done(ID2), summary="shipped")
+    engine, _, d = await _drive(_task(enabled=True), [text])
+    d = _complete(d)
+    assert [(c.id, c.status.value) for c in d.result.checklist] == [
+        (ID1, "done"),
+        (ID2, "done"),
+    ]
+    assert d.result.checklist[0].evidence == "$ pytest -q -> 3 passed"
+    assert d.result.summary == "shipped"
+    assert len(engine.prompts) == 1  # nothing to nudge
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "All criteria are done, tests pass.",
+        '{"summary": "x", "checklist": [{"id": ',  # truncated
+        '{"summary": "x", "checklist": [{"id": "a", "status": "bogus"}]}',
+        '{"summary": "x", "checklist": "done"}',
+        '{"summary": "x"}',
+    ],
+)
+async def test_prose_or_malformed_json_is_never_satisfaction(
+    enabled: bool, text: str
+) -> None:
+    # The second reply is the same prose: it goes through unchanged either way.
+    engine, _, d = await _drive(_task(enabled=enabled), [text, text])
+    d = _complete(d)
+    assert d.result.checklist == []
+    assert d.result.summary  # the final text still becomes the summary
+    assert len(engine.prompts) == (2 if enabled else 1)
+
+
+async def test_acceptance_off_sends_the_complete_without_an_extra_turn() -> None:
+    engine, _, d = await _drive(_task(enabled=False), ["done, no json"])
+    d = _complete(d)
+    assert d.result.checklist == [] and d.result.summary == "done, no json"
+    assert len(engine.prompts) == 1
+
+
+async def test_missing_checklist_gets_one_guidance_then_goes_through() -> None:
+    good = _payload(_done(ID1), {"id": ID2, "status": "pending"})
+    engine, _, d = await _drive(_task(enabled=True), ["done, trust me", good])
+    assert len(engine.prompts) == 2
+    guidance = engine.prompts[1]
+    assert ID1 in guidance and ID2 in guidance
+    assert (
+        '"checklist":[{"id":"<id>","status":"done|pending|verification_missing"'
+        in guidance
+    )
+    assert "prose" in guidance
+    assert [c.id for c in _complete(d).result.checklist] == [ID1, ID2]
+
+
+async def test_repeated_omission_is_guided_once_and_then_sent_unchanged() -> None:
+    engine, session, d = await _drive(_task(enabled=True), ["no json", "still no json"])
+    d = _complete(d)
+    assert len(engine.prompts) == 2  # one guidance turn, never a second
+    assert d.result.checklist == [] and d.result.summary == "still no json"
+    assert session._out.empty()
+
+
+async def test_only_open_ids_are_listed_and_done_ones_are_not() -> None:
+    task = _task(enabled=True, items=[_item(A1, "done"), _item(A2)])
+    engine, _, d = await _drive(task, ["no json", "no json again"])
+    assert ID2 in engine.prompts[1] and ID1 not in engine.prompts[1]
+    _complete(d)
+
+
+@pytest.mark.parametrize(
+    ("items", "state"),
+    [
+        ([_item(A1, "done"), _item(A2, "done")], "structured"),  # nothing open
+        ([], "unstructured"),  # no criteria held
+    ],
+)
+async def test_no_open_criteria_means_no_guidance(items: list, state: str) -> None:
+    task = _task(enabled=True, items=items, state=state)
+    engine, _, d = await _drive(task, ["finished"])
+    _complete(d)
+    assert len(engine.prompts) == 1
+
+
+async def test_a_checklist_of_ids_not_held_is_still_a_checklist_entry() -> None:
+    # Whether those ids match is the server's call (checklist_mismatch nudge); the
+    # worker only distinguishes "carried a checklist" from "carried none".
+    foreign = _payload(_done("ac-notheld"))
+    engine, _, d = await _drive(_task(enabled=True), [foreign])
+    d = _complete(d)
+    assert [c.id for c in d.result.checklist] == ["ac-notheld"]
+    assert len(engine.prompts) == 1
+
+
+async def test_an_agent_that_never_answers_ends_without_a_directive() -> None:
+    engine, _, d = await _drive(_task(enabled=True), [None])
+    assert d is None and len(engine.prompts) == 1
+
+
+async def test_agent_silent_after_the_guidance_ends_without_a_directive() -> None:
+    engine, _, d = await _drive(_task(enabled=True), ["no json", None])
+    assert d is None and len(engine.prompts) == 2
