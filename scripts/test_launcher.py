@@ -1740,6 +1740,105 @@ def test_native_worker_setup_configures_proxy_pool_and_process(env: Env) -> None
         _stop_fake_worker(env)
 
 
+def _native_seccomp_path(env: Env) -> Path:
+    return (
+        env.data_home
+        / "argus"
+        / "nanoclaw"
+        / "v0.8.0"
+        / "src"
+        / "security"
+        / "argus-codex-worker.seccomp.json"
+    )
+
+
+def _native_worker_env_file(env: Env, seccomp: str | None) -> tuple[str, str]:
+    """Run native setup (with the given seccomp file content, or none); return worker.env and status."""
+    env.state["engine"] = "Ubuntu 24.04"
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    target = _native_seccomp_path(env)
+    if seccomp is not None:
+        target.parent.mkdir(parents=True)
+        target.write_text(seccomp)
+    try:
+        env.run("worker", "setup", "--native", "-y")
+        text = (env.home / "worker.env").read_text()
+        assert oct((env.home / "worker.env").stat().st_mode & 0o777) == "0o600"
+        return text, env.run("worker", "status").stdout
+    finally:
+        _stop_fake_worker(env)
+
+
+VALID_SECCOMP = json.dumps(
+    {
+        "defaultAction": "SCMP_ACT_ERRNO",
+        "syscalls": [{"names": ["unshare"], "action": "SCMP_ACT_ALLOW"}],
+    }
+)
+CLAUDE_ONLY_KEYS = [
+    "ARGUS_URL",
+    "ARGUS_BOOTSTRAP_TOKEN",
+    "ARGUS_WORKSPACES_ROOT",
+    "ARGUS_AGENT_IMAGE",
+    "ARGUS_WORKER_NAME",
+    "ARGUS_WORKER_INSTANCE",
+    "ARGUS_KEEP_ALIVE",
+]
+
+
+def _keys(text: str) -> list[str]:
+    return [line.split("=", 1)[0] for line in text.splitlines() if line]
+
+
+def test_native_worker_env_enables_codex_bwrap_with_a_valid_seccomp_file(
+    env: Env,
+) -> None:
+    text, status = _native_worker_env_file(env, VALID_SECCOMP)
+    path = _native_seccomp_path(env)
+    assert path.is_absolute()
+    assert "ARGUS_WORKER_CODEX_BWRAP='1'\n" in text
+    assert f"ARGUS_WORKER_SECCOMP='{path}'\n" in text
+    assert _keys(text) == [
+        *CLAUDE_ONLY_KEYS,
+        "ARGUS_WORKER_CODEX_BWRAP",
+        "ARGUS_WORKER_SECCOMP",
+    ]
+    assert "Codex sandbox: enabled" in status
+    assert not (env.home / "worker.codex-refusal").exists()
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        (None, "missing or unreadable"),
+        ("{not json", "not valid JSON"),
+        ("[1]", "not a JSON object"),
+        (
+            json.dumps({"defaultAction": "SCMP_ACT_ERRNO", "syscalls": []}),
+            "no syscall rules",
+        ),
+        (
+            json.dumps(
+                {"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [{"names": ["x"]}]}
+            ),
+            "defaultAction does not deny",
+        ),
+    ],
+)
+def test_native_worker_env_refuses_codex_when_seccomp_is_missing_or_invalid(
+    env: Env, content: str | None, reason: str
+) -> None:
+    text, status = _native_worker_env_file(env, content)
+    assert "CODEX_BWRAP" not in text
+    assert "SECCOMP" not in text
+    # Claude-only generation is unchanged: exactly the pre-existing keys.
+    assert _keys(text) == CLAUDE_ONLY_KEYS
+    assert "Codex sandbox: refused" in status
+    assert reason in status
+    assert reason in (env.home / "worker.codex-refusal").read_text()
+
+
 def test_native_worker_setup_refused_on_docker_desktop(env: Env) -> None:
     env.state["engine"] = "Docker Desktop"
     env.install("v0.8.0")

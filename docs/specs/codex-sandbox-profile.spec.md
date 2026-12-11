@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-10-20
-updated: 2026-11-29
+updated: 2026-12-11
 ---
 
 # Codex worker sandbox profile (default on; profiles candidate)
@@ -14,6 +14,13 @@ first real probe (profile v1, enforce mode, Docker) failed on the positive check
 profile. Profile v2 corrects the cause but is not loaded yet. Nothing here approves a
 deploy, and the contract as a whole is **not met** until the probe passes. Pools that
 cannot enforce the profile must set `ARGUS_CODEX_SANDBOX_PROFILE=off` explicitly.
+
+The **host-native worker** (`argus-worker`) is a separate path: it applies the profile
+only when its launcher writes `ARGUS_WORKER_CODEX_BWRAP=1` and an absolute
+`ARGUS_WORKER_SECCOMP` into `worker.env`, which happens only when the installed
+release's seccomp file validates; otherwise Codex is refused (fail closed). See
+[native worker](native-worker.spec.md) 3.9. No live Codex run under this wiring has
+been observed; `native-codex-proof.sh` is committed, not run.
 
 # 1. Purpose and Scope
 

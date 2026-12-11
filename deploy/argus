@@ -614,6 +614,42 @@ native_provision_pool_and_token() {
 	printf '%s' "$boot"
 }
 
+# Codex needs the bwrap sandbox profile on the agent container (native-worker.spec.md 3.9).
+# Prints the absolute seccomp path of the running release when the installed checkout's
+# file validates; otherwise prints the reason and fails. Never a partial profile.
+native_codex_seccomp() {
+	f=$(nc_src "$ARGUS_VERSION")/security/argus-codex-worker.seccomp.json
+	if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+		printf 'seccomp profile missing or unreadable: %s' "$f"
+		return 1
+	fi
+	py=$(native_venv)/bin/python
+	[ -x "$py" ] || py=$(command -v python3 2>/dev/null || true)
+	if [ -z "$py" ]; then
+		printf 'no python available to validate %s' "$f"
+		return 1
+	fi
+	if ! why=$("$py" -I -c '
+import json, sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        d = json.load(fh)
+except (OSError, ValueError) as e:
+    sys.exit("not valid JSON: %s" % e)
+if not isinstance(d, dict):
+    sys.exit("not a JSON object")
+if not isinstance(d.get("syscalls"), list) or not d["syscalls"]:
+    sys.exit("no syscall rules")
+if d.get("defaultAction") not in ("SCMP_ACT_ERRNO", "SCMP_ACT_KILL", "SCMP_ACT_KILL_PROCESS", "SCMP_ACT_KILL_THREAD", "SCMP_ACT_TRAP"):
+    sys.exit("defaultAction does not deny")
+' "$f" 2>&1); then
+		printf 'seccomp profile invalid (%s): %s' "$f" "$why"
+		return 1
+	fi
+	case $f in /*) printf '%s' "$f" ;; *) printf '%s/%s' "$PWD" "$f" ;; esac
+}
+
 native_worker_start() {
 	native_worker_stop
 	native_worker_venv_commit
@@ -627,6 +663,15 @@ native_worker_start() {
 	wenv=$ARGUS_HOME/worker.env
 	wlog=$ARGUS_HOME/worker.log
 	part=$wenv.part.$$
+	codex_env=
+	if seccomp=$(native_codex_seccomp); then
+		codex_env="ARGUS_WORKER_CODEX_BWRAP='1'
+ARGUS_WORKER_SECCOMP='$seccomp'"
+		rm -f "$ARGUS_HOME/worker.codex-refusal"
+	else
+		(umask 077 && printf '%s\n' "$seccomp" >"$ARGUS_HOME/worker.codex-refusal")
+		say "Codex stays refused on the native worker: $seccomp"
+	fi
 	(
 		umask 077
 		cat >"$part" <<EOF
@@ -638,6 +683,7 @@ ARGUS_WORKER_NAME='native-worker'
 ARGUS_WORKER_INSTANCE='native'
 ARGUS_KEEP_ALIVE='1'
 EOF
+		[ -z "$codex_env" ] || printf '%s\n' "$codex_env" >>"$part"
 	)
 	mv "$part" "$wenv"
 	touch "$wlog" && chmod 600 "$wlog"
@@ -656,6 +702,7 @@ explain_native_workers() {
 Native workers run coding agents in ephemeral Docker containers on this machine:
   - Runs argus-worker as a host process (no Docker socket inside any container), from a private venv ($(native_venv)) installed offline from the $ARGUS_VERSION release wheelhouse with uv.
   - Enables the Credential Proxy inside Argus (no OneCLI or PostgreSQL).
+  - Enables Codex only when the release's seccomp profile ($(nc_src "$ARGUS_VERSION")/security/argus-codex-worker.seccomp.json) validates; otherwise Codex stays refused (see \`argus worker status\`).
   - Uses the worker agent image $(native_agent_image) (pulled from the release registry, or built locally with \`deploy/worker-agent/build.sh $(native_agent_image)\` when it is not published).
 EOF
 }
@@ -1569,6 +1616,11 @@ worker_status() {
 		[ -d "$ws" ] && say "Workspaces:    $ws" || say "Workspaces:    missing ($ws); run \`argus up\`"
 		say "Proxy bind:    container address, port $NATIVE_PROXY_PORT (resolved at start)"
 		say "Proxy advertise: $(native_proxy_advertise || printf unsupported)"
+		if cs=$(native_codex_seccomp); then
+			say "Codex sandbox: enabled (bwrap profile; seccomp $cs)"
+		else
+			say "Codex sandbox: refused ($cs); Codex attempts fail closed"
+		fi
 		if pid=$(native_worker_pid); then
 			say "Worker:        running (pid $pid)"
 		else
