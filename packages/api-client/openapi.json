@@ -24938,6 +24938,23 @@
       },
       "ServingAccount": {
         "properties": {
+          "attempt": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt"
+          },
+          "evidence": {
+            "const": "leased",
+            "default": "leased",
+            "title": "Evidence",
+            "type": "string"
+          },
           "host": {
             "anyOf": [
               {
@@ -24952,6 +24969,18 @@
           "id": {
             "title": "Id",
             "type": "string"
+          },
+          "leased_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Leased At"
           },
           "model": {
             "anyOf": [
@@ -24968,8 +24997,62 @@
             "title": "Name",
             "type": "string"
           },
+          "observed_evidence": {
+            "default": "not_reported",
+            "enum": [
+              "reported_by_runtime",
+              "cli_output",
+              "provider_response",
+              "not_reported"
+            ],
+            "title": "Observed Evidence",
+            "type": "string"
+          },
+          "observed_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed Model"
+          },
           "provider": {
             "title": "Provider",
+            "type": "string"
+          },
+          "release_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Reason"
+          },
+          "released_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Released At"
+          },
+          "source": {
+            "default": "lease",
+            "enum": [
+              "lease",
+              "attempt"
+            ],
+            "title": "Source",
             "type": "string"
           }
         },

@@ -365,7 +365,7 @@ why you are here.
   ordered work to restore Python test collection, automate operational evidence,
   validate the Codex sandbox, and strengthen documentation navigation and checks
 - [Premises review](drafts/2026-11-11.premises-review.draft.md) — which premises
-- [Serving account evidence](drafts/2026-12-11.serving-account-evidence.draft.md) — which account and model served a finished attempt; proposal for a durable record at claim.
+- [Serving account evidence](drafts/2026-12-11.serving-account-evidence.draft.md) — which account and model served a finished attempt; superseded by the model observability spec.
   hold in the preview data, and an ordered list: run the single-layer A/B, then yield before features
 - [Tool description rules](drafts/2026-11-04.tool-description-rules.draft.md) —
   writing rules for MCP tool text and a per-role token difference on every change

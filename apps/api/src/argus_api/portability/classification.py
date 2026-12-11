@@ -35,6 +35,7 @@ HISTORY_TABLES = (
     "task_attempts",
     "model_executions",
     "model_selections",
+    "attempt_accounts",
     "events",
     "account_usage",
     "usage_provisional",

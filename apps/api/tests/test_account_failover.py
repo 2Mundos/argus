@@ -11,17 +11,20 @@ import pytest
 from api_support import FakeClock, insert_agent
 from argus_api.accounts import routes as account_routes
 from argus_api.accounts import service as accounts
+from argus_api.accounts import usage
 from argus_api.accounts.service import NoAccountError
 from argus_api.db import Database
 from argus_api.errors import ConflictError, LeaseConflictError
 from argus_api.main import app
+from argus_api.modeltrace import service as modeltrace
 from argus_api.reaper import reap
 from argus_api.secrets import MemorySecretStore
 from argus_api.tasks import quota_resume
 from argus_api.tasks import service as tasks
 from argus_api.tasks.quota_resume import QuotaResumeTaken
 from argus_core.accounts import AccountCreate, ExhaustedReport, NativeSessionReport
-from argus_core.tasks import TaskCreate
+from argus_core.model_trace import ExecutionReport
+from argus_core.tasks import TaskCreate, TaskResult
 from argus_core.tasks import TaskState as S
 from fastapi.testclient import TestClient
 
@@ -438,6 +441,180 @@ async def test_quota_fail_fails_over_without_consuming_an_attempt(
         }.items()
     )
     assert "key-acct" not in json.dumps(event) + caplog.text
+
+
+async def records(db: Database, task_id: str) -> list[dict]:
+    async with (
+        db.read() as conn,
+        conn.execute(
+            "SELECT * FROM attempt_accounts WHERE task_id = ? ORDER BY id", (task_id,)
+        ) as cur,
+    ):
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def pin(db: Database, task_id: str) -> None:
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE tasks SET harness_model = ? WHERE id = ?",
+            ('{"engine": "claude", "model": "m-1"}', task_id),
+        )
+
+
+async def test_claim_records_the_selected_account_and_it_outlives_the_lease(
+    db: Database, store: MemorySecretStore
+) -> None:
+    await add(db, store, "acct-a", priority=100)
+    await add(db, store, "acct-b", priority=90)
+    task = await new_task(db)
+    await pin(db, task.id)
+    # Claim took no lease (account selection runs on the lease call): unknown, not None-by-accident.
+    assert (await get(db, task.id)).serving_account is None
+    assert (await lease(db, store, task=task)).name == "acct-a"
+
+    live = (await get(db, task.id)).serving_account
+    assert live is not None
+    assert (live.name, live.source, live.attempt, live.evidence) == (
+        "acct-a",
+        "lease",
+        1,
+        "leased",
+    )
+    [first] = await records(db, task.id)
+    assert (first["account_name"], first["configured_model"], first["role"]) == (
+        "acct-a",
+        "m-1",
+        "engine",
+    )
+    assert first["released_at"] is None
+
+    async with db.write() as tx:
+        await tasks.complete(tx, A, task.id, 1, TaskResult(summary="done"))
+        await accounts.release(tx, A, "task_done")
+    done = await get(db, task.id)
+    assert done.state is S.SUCCEEDED
+    kept = done.serving_account
+    assert kept is not None
+    assert (kept.name, kept.source, kept.attempt, kept.model) == (
+        "acct-a",
+        "attempt",
+        1,
+        "m-1",
+    )
+    assert kept.released_at is not None and kept.release_reason == "task_done"
+    # Release closed the record; it did not rewrite what was selected.
+    [after] = await records(db, task.id)
+    assert {k: v for k, v in after.items() if not k.startswith("releas")} == {
+        k: v for k, v in first.items() if not k.startswith("releas")
+    }
+    # Nothing provider-reported yet: explicit, never inferred from the selection.
+    assert (kept.observed_model, kept.observed_evidence) == (None, "not_reported")
+
+
+async def test_failed_attempt_and_failover_keep_each_attempts_own_record(
+    db: Database, store: MemorySecretStore
+) -> None:
+    await add(db, store, "acct-a", priority=100)
+    await add(db, store, "acct-b", priority=90)
+    task = await new_task(db)
+    await lease(db, store, task=task)
+    after = await fail(db, store, task)
+    assert after.state is S.READY
+    # Ready again: the record of the attempt that ended still names its account.
+    ended = after.serving_account
+    assert ended is not None and (ended.name, ended.source) == ("acct-a", "attempt")
+
+    async with db.write() as tx:
+        again = await tasks.claim(tx, A, [])
+    assert again is not None and again.attempt == 2
+    # The new attempt has no lease yet: unknown, not the previous attempt's account.
+    assert again.serving_account is None
+    await lease(db, store, task=again)
+    first, second = await records(db, task.id)
+    assert (first["attempt"], first["account_name"]) == (1, "acct-a")
+    assert (second["attempt"], second["account_name"]) == (2, "acct-b")
+    assert first["released_at"] is not None  # closed by the failover, not rewritten
+    assert second["released_at"] is None
+    assert first["lease_id"] != second["lease_id"]
+
+
+async def test_a_second_lease_in_one_attempt_appends_a_record(
+    db: Database, store: MemorySecretStore
+) -> None:
+    await add(db, store, "acct-a", priority=100)
+    await add(db, store, "acct-b", priority=90)
+    task = await new_task(db)
+    await lease(db, store, task=task)
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE accounts SET state = 'exhausted', exhausted_until = ?"
+            " WHERE name = 'acct-a'",
+            ((tx.now + timedelta(hours=1)).isoformat(),),
+        )
+    await lease(db, store, task=task)
+    first, second = await records(db, task.id)
+    assert (first["account_name"], second["account_name"]) == ("acct-a", "acct-b")
+    assert first["released_at"] is not None and first["release_reason"] == "replaced"
+    latest = (await get(db, task.id)).serving_account
+    assert latest is not None and latest.name == "acct-b"
+
+
+async def test_no_lease_and_pre_record_attempts_read_as_unknown(
+    db: Database, store: MemorySecretStore
+) -> None:
+    await add(db, store, "acct-a")
+    task = await new_task(db)
+    assert (await get(db, task.id)).serving_account is None
+    # A later lease by the agent for another task never names itself on this one.
+    other = await new_task(db, B)
+    await lease(db, store, B, task=other)
+    assert (await get(db, task.id)).serving_account is None
+    # An attempt claimed before the record existed: usage and the live lease of the
+    # same agent do not fill it in.
+    await lease(db, store, task=task)
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "DELETE FROM attempt_accounts WHERE task_id = ?", (task.id,)
+        )
+        await tasks.complete(tx, A, task.id, 1, TaskResult(summary="done"))
+        await accounts.release(tx, A, "task_done")
+    assert (await get(db, task.id)).serving_account is None
+
+
+async def test_usage_and_observed_model_never_overwrite_the_selection(
+    db: Database, store: MemorySecretStore
+) -> None:
+    acct = await add(db, store, "acct-a")
+    task = await new_task(db)
+    await pin(db, task.id)
+    await lease(db, store, task=task)
+    async with db.write() as tx:
+        await usage.insert_usage(
+            tx, acct, A, task.id, attempt=1, model="substituted-model"
+        )
+        await modeltrace.record_execution(
+            tx,
+            A,
+            task.id,
+            1,
+            ExecutionReport(
+                key="h1",
+                layer="harness",
+                state="running",
+                observed_model="served-model",
+                evidence="provider_response",
+                account_id=acct,
+            ),
+        )
+        await accounts.release(tx, A, "task_done")
+    serving = (await get(db, task.id)).serving_account
+    assert serving is not None
+    assert serving.model == "m-1"  # configuration, not usage
+    assert (serving.observed_model, serving.observed_evidence) == (
+        "served-model",
+        "provider_response",
+    )
+    assert serving.evidence == "leased"
 
 
 async def test_quota_never_reaches_failed_however_often_it_repeats(
@@ -1232,3 +1409,50 @@ async def test_credential_kinds_narrow_without_reordering(
     assert await leased(None) == "sub"
     assert await leased(["api_key"]) == "high"  # the same order without `sub`
     assert await leased(["api_key", "subscription"]) == "sub"
+
+
+def test_serving_account_is_named_only_to_a_reader_of_the_task(
+    client: TestClient,
+) -> None:
+    worker, stranger = register(client), register(client)
+    client.post(
+        "/api/accounts",
+        json={
+            "name": "acct-a",
+            "provider": "anthropic",
+            "priority": 100,
+            "credential": {"api_key": "sk-ant-api03-secret-value"},
+        },
+    )
+    client.post("/api/tasks", json={"project": "demo", "title": "x"})
+    task = client.post("/api/tasks/claim", json={}, headers=worker).json()
+    client.post(
+        "/api/accounts/lease",
+        json={
+            "runtime_providers": ["anthropic"],
+            "task_id": task["id"],
+            "attempt": task["attempt"],
+        },
+        headers=worker,
+    )
+    client.post(
+        f"/api/tasks/{task['id']}/complete",
+        json={"attempt": task["attempt"], "result": {"summary": "done"}},
+        headers=worker,
+    )
+    for headers in (worker, None):
+        res = client.get(f"/api/tasks/{task['id']}", headers=headers or {})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["state"] == "succeeded"
+        assert body["serving_account"]["name"] == "acct-a"
+        assert body["serving_account"]["source"] == "attempt"
+        assert body["serving_account"]["evidence"] == "leased"
+        assert "sk-ant" not in res.text and "secret_ref" not in res.text
+    denied = client.get(f"/api/tasks/{task['id']}", headers=stranger)
+    assert denied.status_code == 403
+    assert denied.json()["detail"]["code"] == "not_leased"
+    assert "acct-a" not in denied.text
+    anonymous = TestClient(app).get(f"/api/tasks/{task['id']}")
+    assert anonymous.status_code in (401, 403)
+    assert "acct-a" not in anonymous.text

@@ -13,6 +13,7 @@ from argus_core.accounts import (
     QuotaWindow,
     Usage,
 )
+from argus_core.custom_accounts import CustomConfig
 
 from argus_api.accounts import usage
 from argus_api.accounts.eligibility import LEASE_BLOCK_SQL
@@ -112,6 +113,47 @@ async def release(
         await release_repository_leases(tx, agent_id, reason)
     if cur.rowcount and reason != "replaced":
         await tasks.wake_waiting(tx)
+
+
+async def note_attempt_account(
+    tx: Tx, task_id: str, attempt: int, agent_id: str
+) -> None:
+    """Record the engine account `agent_id` holds as the one selected for this attempt
+    (model observability spec 3.7), in the caller's write transaction. Idempotent per
+    lease; a later lease of the same attempt (failover) appends a row. Selection
+    evidence only: ids, names and provider; the configured model is the task's pin or
+    the custom account's engine model, never a worker report."""
+    async with tx.conn.execute(
+        "SELECT l.id, l.leased_at, a.id AS account_id, a.name, a.provider, a.config,"
+        " (SELECT id FROM task_attempts WHERE task_id = ? AND attempt = ?"
+        "  ORDER BY id DESC LIMIT 1) AS task_attempt_id,"
+        " (SELECT harness_model FROM tasks WHERE id = ?) AS pin"
+        " FROM account_leases l JOIN accounts a ON a.id = l.account_id"
+        " WHERE l.agent_id = ? AND l.role = 'engine' AND l.released_at IS NULL",
+        (task_id, attempt, task_id, agent_id),
+    ) as cur:
+        held = await cur.fetchone()
+    if held is None or held["task_attempt_id"] is None:
+        return
+    model = json.loads(held["pin"])["model"] if held["pin"] else None
+    if model is None and held["config"]:
+        model = CustomConfig.model_validate_json(held["config"]).engine.model
+    await tx.conn.execute(
+        "INSERT OR IGNORE INTO attempt_accounts (task_id, task_attempt_id, attempt,"
+        " lease_id, account_id, account_name, provider, role, configured_model,"
+        " leased_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'engine', ?, ?)",
+        (
+            task_id,
+            held["task_attempt_id"],
+            attempt,
+            held["id"],
+            held["account_id"],
+            held["name"],
+            held["provider"],
+            model,
+            held["leased_at"],
+        ),
+    )
 
 
 async def release_waiting_tasks(tx: Tx) -> list[str]:

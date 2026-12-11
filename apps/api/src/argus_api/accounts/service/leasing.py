@@ -20,7 +20,11 @@ from argus_core.custom_accounts import (
 )
 from argus_core.tasks import Task
 
-from argus_api.accounts.service._store import NoAccountError, release
+from argus_api.accounts.service._store import (
+    NoAccountError,
+    note_attempt_account,
+    release,
+)
 from argus_api.accounts.service.selection import (
     OrchestratorPreference,
     _local_model_eligible,
@@ -254,6 +258,8 @@ async def lease(
             scope,
             {"id": result.account_id, "name": result.name, "provider": result.provider},
         )
+    if role == "engine" and task_id is not None and attempt is not None:
+        await note_attempt_account(tx, task_id, attempt, agent_id)
     _require_openai_proxy_routing(result, proxy=proxy)
     return result
 
@@ -408,6 +414,8 @@ async def claim(
             local_served_models=local_served_models,
             proxy=proxy,
         )
+    # Chain and held leases are not taken by `lease`; the claim records them too.
+    await note_attempt_account(tx, task.id, task.attempt, agent_id)
     if proxy and proxy_minter is not None and proxy_base is not None:
         engine_lease, executor_lease = await finish_proxy_claim_leases(
             tx,

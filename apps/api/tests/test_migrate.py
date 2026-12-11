@@ -106,6 +106,12 @@ async def test_0057_marks_pending_steers_dispatched(tmp_path: Path) -> None:
             "ALTER TABLE tasks ADD COLUMN allow_noop INTEGER NOT NULL DEFAULT 0"
         )
         await tx.conn.execute("ALTER TABLE instances ADD COLUMN agent_image TEXT")
+        # task reads join a table a later migration adds; borrow it for the setup
+        await tx.conn.execute(
+            "CREATE TABLE attempt_accounts (id, task_attempt_id, lease_id, attempt,"
+            " account_id, account_name, provider, configured_model, leased_at,"
+            " released_at, release_reason)"
+        )
         await tx.conn.execute(
             "CREATE TABLE task_integrations (task_id TEXT, integration_id TEXT)"
         )
@@ -126,6 +132,7 @@ async def test_0057_marks_pending_steers_dispatched(tmp_path: Path) -> None:
         await tx.conn.execute("ALTER TABLE tasks DROP COLUMN allow_noop")
         await tx.conn.execute("ALTER TABLE instances DROP COLUMN agent_image")
         await tx.conn.execute("DROP TABLE task_integrations")
+        await tx.conn.execute("DROP TABLE attempt_accounts")
         await tx.conn.execute(
             "UPDATE agents SET runtime = '{\"features\": [\"steer\"]}' WHERE id = 'a'"
         )

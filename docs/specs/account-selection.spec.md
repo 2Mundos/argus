@@ -327,7 +327,7 @@ isolation or sandbox/TLS restrictions.
   - *Visibility.* Every switch logs `account_failover {from,to,reason,task_id,
     attempt}` on the API and the channel and records an `account.failover` event
     (subject: the task; data `from`, `to`, `reason`, `attempt`). The Task view
-    adds `serving_account` (id, name, provider), `failover` (`from_account`,
+    adds `serving_account` (id, name, provider; kept after the lease is released, see [model observability](model-observability.spec.md) 3.8), `failover` (`from_account`,
     `to_account`, `reason`, `at`, `attempt`) and `refill_at`, all derived from
     accounts, leases and events; the dashboard task detail shows them with the
     literal reason. Names only, never credentials.

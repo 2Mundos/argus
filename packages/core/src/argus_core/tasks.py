@@ -26,7 +26,7 @@ from argus_core.continuation import ChecklistReport, EffectiveContinuation
 from argus_core.difficulty import Difficulty, DifficultySource
 from argus_core.execution_chains import ExecutionSelection
 from argus_core.knowledge import KnowledgeRef
-from argus_core.model_trace import ModelsSummary
+from argus_core.model_trace import Evidence, ModelsSummary
 from argus_core.quota import FailureClass
 
 if TYPE_CHECKING:  # a cycle: delivery_process reads this module's enums
@@ -625,6 +625,18 @@ class ServingAccount(BaseModel):
     # the host calls go to. Not provider-observed: the model actually served may differ.
     model: str | None = None
     host: str | None = None
+    # Which attempt this describes and where it was read: the live engine lease
+    # (`lease`) or the record kept for the latest attempt (`attempt`).
+    attempt: int | None = None
+    source: Literal["lease", "attempt"] = "lease"
+    # Argus selected this account for the attempt. It is not proof the provider used
+    # it; the model the provider reported is `observed_model`, separately.
+    evidence: Literal["leased"] = "leased"
+    leased_at: datetime | None = None
+    released_at: datetime | None = None
+    release_reason: str | None = None
+    observed_model: str | None = None
+    observed_evidence: Evidence = "not_reported"
 
 
 class Task(BaseModel):
