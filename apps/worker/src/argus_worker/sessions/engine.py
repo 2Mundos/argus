@@ -9,6 +9,7 @@ the engine's own session id where the CLI has one. The session derives only
 """
 
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -20,8 +21,10 @@ from argus_core.accounts import (
     AccountLease,
     proxy_lease_has_raw_credential,
 )
+from argus_core.continuation import ChecklistReport, ItemStatus
 from argus_core.quota import QuotaHit
 from argus_core.tasks import ClaimedTask, TaskResult
+from pydantic import ValidationError
 
 from argus_worker.api_client import ArgusError, Role
 from argus_worker.delivery import delivery_contract_lines
@@ -178,6 +181,54 @@ def task_env(task: ClaimedTask) -> dict[str, str]:
     return {k: v for k, v in env.items() if v}
 
 
+CHECKLIST_CONTRACT = (
+    "Your final reply must end with one JSON object "
+    '`{"summary": "...", "checklist": [{"id": "<acceptance id>", '
+    '"status": "done|pending|verification_missing", "evidence": "..."}]}` with one '
+    "entry per acceptance id (only those ids); `status: done` requires non-empty "
+    "`evidence` naming the command and its real output; prose in the summary is not "
+    "evidence. A reply without a checklist leaves every item unverified."
+)
+
+
+def parse_checklist(text: str) -> tuple[str, list[ChecklistReport]]:
+    """The summary and structured checklist of a final reply: the last JSON object in
+    `text` whose `checklist` is a list that validates. Anything else (prose, broken
+    JSON, an invalid entry) is no checklist: status is never inferred from prose."""
+    dec = json.JSONDecoder()
+    found: dict[str, Any] | None = None
+    i = text.find("{")
+    while i != -1:
+        try:
+            obj, end = dec.raw_decode(text, i)
+        except ValueError:
+            i = text.find("{", i + 1)
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("checklist"), list):
+            found = obj
+        i = text.find("{", end)
+    if found is None:
+        return text, []
+    try:
+        reports = [ChecklistReport.model_validate(r) for r in found["checklist"]]
+    except ValidationError:
+        return text, []
+    summary = found.get("summary")
+    return (summary if isinstance(summary, str) and summary else text), reports
+
+
+def missing_checklist_guidance(open_ids: list[str]) -> str:
+    return (
+        "[Argus] Your completion carried no checklist, so every acceptance item is "
+        "still unverified (prose in the summary is not evidence). Open acceptance "
+        f"ids: {', '.join(open_ids)}. Reply again in this same attempt ending with "
+        '{"summary":"...","checklist":[{"id":"<id>","status":"done|pending|'
+        'verification_missing","evidence":"..."}]}, one entry per open id; `done` '
+        "needs non-empty `evidence` with the command and its real output. Use "
+        "`pending` or `verification_missing` for what you could not prove."
+    )
+
+
 def build_prompt(task: ClaimedTask) -> str:
     parts = [
         COMMIT_ATTRIBUTION_RULE,
@@ -187,6 +238,8 @@ def build_prompt(task: ClaimedTask) -> str:
     ]
     if task.acceptance:
         parts.append("Acceptance:\n" + "\n".join(f"- {a}" for a in task.acceptance))
+        if task.acceptance_enabled:  # acceptance off: the prompt is unchanged
+            parts.append(CHECKLIST_CONTRACT)
     return "\n\n".join(p for p in parts if p)
 
 
@@ -237,6 +290,7 @@ class EngineSession:
         self._last_text = ""
         self._last_prompt = ""
         self._agy_auth_retried = False
+        self._checklist_guided = False
 
     def attach(self, ctx: SessionContext) -> None:
         self.ctx = ctx
@@ -398,15 +452,36 @@ class EngineSession:
             await self._report_auth()
             self._out.put_nowait(Directive("fail", o.text, reason="provider_failure"))
         elif o.kind == "complete":
+            summary, checklist = parse_checklist(o.text)
+            if not checklist and (open_ids := self._unguided_open_ids()):
+                self._checklist_guided = True
+                self._launch(missing_checklist_guidance(open_ids))
+                return
             self._out.put_nowait(
                 Directive(
-                    "complete", o.text, result=TaskResult(summary=o.text or "done")
+                    "complete",
+                    o.text,
+                    result=TaskResult(summary=summary or "done", checklist=checklist),
                 )
             )
         else:
             self._out.put_nowait(
                 Directive("fail", o.text, reason=o.reason or "worker_fail")
             )
+
+    def _unguided_open_ids(self) -> list[str]:
+        """Open acceptance ids to name in the one-time guidance for a completion
+        without a checklist; empty when acceptance is off, nothing is structured or
+        open, or the guidance already went out this attempt."""
+        c = self.task.continuation
+        if (
+            self._checklist_guided
+            or not self.task.acceptance_enabled
+            or c is None
+            or c.checklist_state != "structured"
+        ):
+            return []
+        return [i.id for i in c.checklist if i.status != ItemStatus.DONE]
 
     async def _recover_agy_auth(self, lease: AccountLease) -> None:
         """Retry an Agy OAuth turn once after a forced credential refresh; never
