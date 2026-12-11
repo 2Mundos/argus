@@ -2140,7 +2140,7 @@ def test_claim_proxy_delivery_carries_codex_workspace_id_on_engine_lease(
                 "credential": {
                     "auth_mode": "chatgpt",
                     "tokens": {
-                        "id_token": "id.eyJzdWIiOiJ4In0.sig",
+                        "id_token": "id-token-TEST-FIXTURE-0",
                         "access_token": secret_access,
                         "refresh_token": "refresh-token-MUST-NOT-LEAK",
                         "account_id": workspace,
