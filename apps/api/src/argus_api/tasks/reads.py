@@ -9,6 +9,7 @@ from argus_core.agents import AgentState
 from argus_core.continuation import effective
 from argus_core.custom_accounts import CustomConfig
 from argus_core.delivery_process import DeliveryProcess
+from argus_core.model_trace import Evidence
 from argus_core.quota import failure_class
 from argus_core.task_edit import editable_fields
 from argus_core.tasks import Failover, ServingAccount, Task, TaskState
@@ -162,26 +163,85 @@ async def _refill_at(conn: aiosqlite.Connection, row: aiosqlite.Row) -> datetime
 async def _serving_account(
     conn: aiosqlite.Connection, row: aiosqlite.Row
 ) -> ServingAccount | None:
-    """The account the claiming agent's harness runs on (name only, no secret)."""
-    if row["state"] != S.CLAIMED:
-        return None
+    """The engine account Argus selected for the task's latest attempt (name only, no
+    secret): the live lease while claimed, else the record kept at lease time. None
+    is unknown (no lease was taken, or the attempt predates the record); nothing is
+    inferred from usage, later leases or the current account."""
     async with conn.execute(
-        "SELECT a.id, a.name, a.provider, a.config FROM account_leases l"
-        " JOIN accounts a ON a.id = l.account_id WHERE l.agent_id = ?"
-        " AND l.role = 'engine' AND l.released_at IS NULL",
-        (row["assignee_agent_id"],),
+        "SELECT t.attempt AS ta, r.* FROM task_attempts t"
+        " LEFT JOIN attempt_accounts r ON r.task_attempt_id = t.id"
+        " WHERE t.task_id = ? AND t.id = (SELECT max(id) FROM task_attempts"
+        "  WHERE task_id = ?) ORDER BY r.id DESC LIMIT 1",
+        (row["id"], row["id"]),
     ) as cur:
-        acc = await cur.fetchone()
-    if acc is None:
+        rec = await cur.fetchone()
+    if rec is not None and row["state"] == S.CLAIMED and rec["ta"] != row["attempt"]:
+        rec = None  # the claim response is read before its attempt row exists
+    if row["state"] == S.CLAIMED:
+        async with conn.execute(
+            "SELECT l.id AS lease_id, l.leased_at, a.id, a.name, a.provider, a.config"
+            " FROM account_leases l JOIN accounts a ON a.id = l.account_id"
+            " WHERE l.agent_id = ? AND l.role = 'engine' AND l.released_at IS NULL",
+            (row["assignee_agent_id"],),
+        ) as cur:
+            acc = await cur.fetchone()
+        if acc is not None:
+            config = (
+                CustomConfig.model_validate_json(acc["config"])
+                if acc["config"]
+                else None
+            )
+            seen = await _observed(conn, row["id"], row["attempt"], acc["leased_at"])
+            recorded = rec is not None and rec["lease_id"] == acc["lease_id"]
+            return ServingAccount(
+                id=acc["id"],
+                name=acc["name"],
+                provider=acc["provider"],
+                model=config.engine.model
+                if config
+                else (rec["configured_model"] if recorded else None),
+                host=config.host if config else None,
+                attempt=row["attempt"],
+                source="lease",
+                leased_at=datetime.fromisoformat(acc["leased_at"]),
+                observed_model=seen[0],
+                observed_evidence=seen[1],
+            )
+    if rec is None or rec["lease_id"] is None:
         return None
-    config = CustomConfig.model_validate_json(acc["config"]) if acc["config"] else None
+    seen = await _observed(conn, row["id"], rec["attempt"], rec["leased_at"])
     return ServingAccount(
-        id=acc["id"],
-        name=acc["name"],
-        provider=acc["provider"],
-        model=config.engine.model if config else None,
-        host=config.host if config else None,
+        id=rec["account_id"],
+        name=rec["account_name"],
+        provider=rec["provider"],
+        model=rec["configured_model"],
+        attempt=rec["attempt"],
+        source="attempt",
+        leased_at=datetime.fromisoformat(rec["leased_at"]),
+        released_at=(
+            datetime.fromisoformat(rec["released_at"]) if rec["released_at"] else None
+        ),
+        release_reason=rec["release_reason"],
+        observed_model=seen[0],
+        observed_evidence=seen[1],
     )
+
+
+async def _observed(
+    conn: aiosqlite.Connection, task_id: str, attempt: int, since: str
+) -> tuple[str | None, Evidence]:
+    """What the provider side reported for that attempt's harness run (model
+    observability), apart from the selection; `not_reported` when nothing was."""
+    async with conn.execute(
+        "SELECT observed_model, evidence FROM model_executions WHERE task_id = ?"
+        " AND attempt = ? AND layer = 'harness' AND recorded_at >= ?"
+        " ORDER BY recorded_at DESC, rowid DESC LIMIT 1",
+        (task_id, attempt, since),
+    ) as cur:
+        found = await cur.fetchone()
+    if found is None:
+        return None, "not_reported"
+    return found["observed_model"], found["evidence"]
 
 
 async def _last_failover(

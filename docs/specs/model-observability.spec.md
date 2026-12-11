@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-21
-updated: 2026-12-03
+updated: 2026-12-11
 ---
 
 # Model observability
@@ -204,6 +204,37 @@ best effort (a refused or failed report never fails the task).
 - The dashboard token is a manager token: these reads are global (the worker
   read scope does not apply).
 
+## 3.8 Serving account (selection evidence)
+
+`Task.serving_account` names the engine account **Argus selected** for the latest
+attempt. It is selection evidence (`evidence: "leased"`), not proof the provider
+served the run: what the provider reported stays separate, in `observed_model` and
+`observed_evidence` (the harness execution of that attempt, `not_reported` when
+none; see 3.1). Usage rows (`account_usage`) are self-reported and never feed it.
+
+- **Record.** `attempt_accounts` (migration `0106`) is append-only: one row per
+  engine lease taken for an attempt, written in the write transaction that takes
+  the lease (`accounts.lease`) or claims with a held or chain lease. It holds
+  task, attempt, lease id, account id and name, provider, `role`, `leased_at`,
+  `released_at`, `release_reason` and `configured_model` (the task's harness pin,
+  else the custom account's engine model; never a worker report). Ids, names and
+  provider only: no config, host or credential. A failover or re-lease appends a
+  row; a database trigger closes only the matching row when its lease ends
+  (release, replacement, route advance), so no release path can erase or rewrite it.
+- **Why a table, not `model_selections`.** That timeline is written by the lease
+  holder or on switches, models are optional there, and it has no lease key or
+  release. A lease-keyed row is exact, cannot be forged by a worker report, and
+  survives account deletion (no foreign key to `accounts`).
+- **Read.** While the task is `claimed` and the agent holds the lease: the live
+  lease (`source: "lease"`). Otherwise the latest record of the latest attempt
+  (`source: "attempt"`, with `attempt`, `leased_at`, `released_at`,
+  `release_reason`). `null` means unknown: no lease was taken for that attempt,
+  or it predates the record. Nothing is backfilled or inferred from usage, later
+  leases or the current account, and a new attempt does not show the previous
+  one's account.
+- **Scope.** The field is part of the task read, so it has the task read's scope
+  (a worker reads only tasks it leased).
+
 # 4. Open Questions
 
 - Codex, Cursor and OpenCode: once a real output sample shows a model field,
@@ -221,7 +252,8 @@ best effort (a refused or failed report never fails the task).
 
 # 6. Implementation Consequences
 
-- Migration `0029_model_trace.sql` (`model_executions`, `model_selections`).
+- Migration `0029_model_trace.sql` (`model_executions`, `model_selections`);
+  `0106_attempt_accounts.sql` (`attempt_accounts`, 3.8).
 - Core `argus_core/model_trace.py`; API `argus_api/modeltrace/` (service and
   routes), `Task.models`, `GET /api/agents/{id}/models`, the account failover
   hook and three MCP tools. Regenerated `openapi.json` and `schema.d.ts`.

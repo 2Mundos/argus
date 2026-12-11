@@ -70,6 +70,7 @@ ACCOUNT_TABLES = (
 # gets a decision when it is added (test_every_table_is_classified).
 KEEP_TABLES = (
     "agents",
+    "attempt_accounts",
     "conversation_usage",
     "conversations",
     "decisions",

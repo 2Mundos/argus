@@ -13090,16 +13090,44 @@ export interface components {
         };
         /** ServingAccount */
         ServingAccount: {
+            /** Attempt */
+            attempt?: number | null;
+            /**
+             * Evidence
+             * @default leased
+             * @constant
+             */
+            evidence?: "leased";
             /** Host */
             host?: string | null;
             /** Id */
             id: string;
+            /** Leased At */
+            leased_at?: string | null;
             /** Model */
             model?: string | null;
             /** Name */
             name: string;
+            /**
+             * Observed Evidence
+             * @default not_reported
+             * @enum {string}
+             */
+            observed_evidence?: "reported_by_runtime" | "cli_output" | "provider_response" | "not_reported";
+            /** Observed Model */
+            observed_model?: string | null;
             /** Provider */
             provider: string;
+            /** Release Reason */
+            release_reason?: string | null;
+            /** Released At */
+            released_at?: string | null;
+            /**
+             * Source
+             * @default lease
+             * @enum {string}
+             */
+            source?: "lease" | "attempt";
         };
         /** SettingDefinition */
         SettingDefinition: {
