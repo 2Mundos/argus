@@ -8,6 +8,7 @@ exactly that hook through `codex app-server` (`hooks/list`, `config/batchWrite`)
 fails closed before the first turn (codex-hook-trust spec).
 """
 
+import asyncio
 import json
 import re
 from datetime import datetime
@@ -16,6 +17,7 @@ from typing import Any
 from argus_core.accounts import AccountLease
 from argus_core.quota import QuotaHit, auth_expired_output, sanitize_notice
 
+from argus_worker.runner import DockerProcess
 from argus_worker.sessions import wiring
 from argus_worker.sessions.base import SessionContext
 from argus_worker.sessions.claude import tail
@@ -59,37 +61,85 @@ def trust_error(text: str) -> EngineError:
     return EngineError(ENVIRONMENT, f"env_guard_missing: Codex hook trust: {text}")
 
 
-def rpc_stdin(method: str, params: dict[str, Any]) -> str:
-    """One app-server session: the `initialize` handshake, then one request (id 2)."""
-    lines = [
-        {
-            "id": 1,
-            "method": "initialize",
-            "params": {"clientInfo": {"name": "argus-worker", "version": "0"}},
-        },
-        {"method": "initialized"},
-        {"id": 2, "method": method, "params": params},
-    ]
-    return "".join(json.dumps(m) + "\n" for m in lines)
+INITIALIZE = {
+    "id": 1,
+    "method": "initialize",
+    "params": {"clientInfo": {"name": "argus-worker", "version": "0"}},
+}
+RPC_TIMEOUT_S = 60.0  # the whole exchange: handshake and one request
+EXIT_GRACE_S = 2.0  # how long a finished app-server gets to exit after stdin closes
+
+
+async def _response(proc: DockerProcess, want: int, method: str) -> dict[str, Any]:
+    """The JSON-RPC result object for id `want`. Blank lines, other ids and
+    notifications are skipped; non-JSON lines are skipped and counted."""
+    noise = 0
+    while (line := await proc.read_line()) is not None:
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            msg = json.loads(text)
+        except ValueError:
+            if re.search(rf'"id"\s*:\s*{want}\b', text):
+                raise trust_error(f"{method} returned a malformed response") from None
+            noise += 1
+            continue
+        if not isinstance(msg, dict):
+            noise += 1
+            continue
+        mid = msg.get("id")
+        if type(mid) is not int or mid != want or "method" in msg:
+            continue
+        if "error" in msg:
+            err = msg["error"]
+            detail = err.get("message") if isinstance(err, dict) else err
+            raise trust_error(f"{method} failed: {tail(str(detail), 200)}")
+        result = msg.get("result")
+        if not isinstance(result, dict):
+            raise trust_error(f"{method} returned a result that is not an object")
+        return result
+    code = await proc.wait()
+    stderr = tail(proc.stderr_tail())
+    raise trust_error(
+        f"{method} returned no response (exit {code}"
+        + (f", {noise} non-JSON lines ignored" if noise else "")
+        + (f", stderr: {stderr}" if stderr else "")
+        + ")"
+    )
 
 
 async def rpc(
     ctx: SessionContext, env: dict[str, str], method: str, params: dict[str, Any]
 ) -> Any:
-    result = await ctx.exec.run(
-        ["codex", "app-server", "--listen", "stdio://"],
-        env=env,
-        stdin=rpc_stdin(method, params),
+    """One app-server session, stdin held open until the answer: `initialize` (id 1),
+    wait for its response, `initialized`, the request (id 2), wait for its response.
+    Codex exits when stdin closes, so closing it early loses the answer. Bounded by
+    `RPC_TIMEOUT_S`; the child is always stopped and reaped, also on cancellation."""
+    proc = await ctx.exec.start(
+        ["codex", "app-server", "--listen", "stdio://"], env=env
     )
-    for msg in json_objects(result.stdout):
-        if msg.get("id") == 2:
-            if "error" in msg:
-                err = msg["error"]
-                raise trust_error(
-                    f"{method} failed: {err.get('message') if isinstance(err, dict) else err}"
+    clean = False
+    try:
+        try:
+            async with asyncio.timeout(RPC_TIMEOUT_S):
+                await proc.send(json.dumps(INITIALIZE))
+                await _response(proc, 1, "initialize")
+                await proc.send(json.dumps({"method": "initialized"}))
+                await proc.send(
+                    json.dumps({"id": 2, "method": method, "params": params})
                 )
-            return msg.get("result")
-    raise trust_error(f"{method} returned no response (exit {result.code})")
+                result = await _response(proc, 2, method)
+                clean = True
+                return result
+        except TimeoutError:
+            stderr = tail(proc.stderr_tail())
+            raise trust_error(
+                f"{method} timed out after {RPC_TIMEOUT_S:g}s"
+                + (f" (stderr: {stderr})" if stderr else "")
+            ) from None
+    finally:
+        await proc.stop(grace=EXIT_GRACE_S if clean else 0.0)
 
 
 def _listed(result: Any, cwd: str) -> list[dict[str, Any]]:

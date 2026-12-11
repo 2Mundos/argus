@@ -11,7 +11,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from argus_worker.runner import DockerCli, DockerError, check_env
+from argus_worker.runner import DockerCli, DockerError, DockerProcess, check_env
 
 
 @dataclass(frozen=True)
@@ -30,6 +30,16 @@ class Exec(Protocol):
         stdin: str | None = None,
         cwd: str | None = None,
     ) -> ExecResult: ...
+
+    async def start(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+    ) -> DockerProcess:
+        """Start a command with stdin open; the caller must `stop()` it."""
+        ...
 
     async def write_file(self, path: str, content: str, mode: str = "600") -> None: ...
 
@@ -59,14 +69,9 @@ class DockerExec:
         """Accept more opaque values (the token of a lease applied mid-attempt)."""
         self.opaque_values |= set(values)
 
-    async def run(
-        self,
-        argv: Sequence[str],
-        *,
-        env: Mapping[str, str] | None = None,
-        stdin: str | None = None,
-        cwd: str | None = None,
-    ) -> ExecResult:
+    async def _exec_args(
+        self, argv: Sequence[str], env: Mapping[str, str] | None, cwd: str | None
+    ) -> list[str]:
         env = env or {}
         check_env(
             env,
@@ -86,10 +91,30 @@ class DockerExec:
             args += ["-w", cwd]
         for name, value in sorted(env.items()):
             args += ["-e", f"{name}={value}"]
+        return [*args, self.container, *argv]
+
+    async def run(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        stdin: str | None = None,
+        cwd: str | None = None,
+    ) -> ExecResult:
+        args = await self._exec_args(argv, env, cwd)
         code, out, err = await self.docker.run(
-            *args, self.container, *argv, stdin=stdin if stdin is not None else ""
+            *args, stdin=stdin if stdin is not None else ""
         )
         return ExecResult(code, out, err)
+
+    async def start(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+    ) -> DockerProcess:
+        return await self.docker.start(*await self._exec_args(argv, env, cwd))
 
     async def write_file(self, path: str, content: str, mode: str = "600") -> None:
         """Write a file inside the container (its tmpfs), never on the host."""
