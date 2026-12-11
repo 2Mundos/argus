@@ -4366,13 +4366,17 @@ export interface components {
         AccountKind: "api_key" | "subscription";
         /**
          * AccountLease
-         * @description What a leasing agent receives, including the credential to use. A lease
-         *     delivered through the credential proxy has an empty `credential` and `proxy`.
+         * @description What a leasing agent receives, including the credential to use. A proxy lease
+         *     strips secret material; an OpenAI subscription lease may carry only
+         *     `chatgpt_workspace_id` (a non-secret routing id) in `credential`.
          */
         AccountLease: {
             /** Account Id */
             account_id: string;
-            /** Credential */
+            /**
+             * Credential
+             * @description Inline delivery: the credential document or key material. Proxy delivery: secrets are omitted; an OpenAI ChatGPT subscription lease may include only `chatgpt_workspace_id` (non-secret routing id).
+             */
             credential: {
                 [key: string]: unknown;
             };

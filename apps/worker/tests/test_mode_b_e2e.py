@@ -196,6 +196,9 @@ async def _through_connect(
 
 
 def _lease(case: Case, token: str) -> AccountLease:
+    credential: dict[str, str] = {}
+    if case.engine == "codex-chatgpt":
+        credential["chatgpt_workspace_id"] = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
     return AccountLease(
         lease_id="lease-e2e",
         account_id="acct-e2e",
@@ -203,7 +206,7 @@ def _lease(case: Case, token: str) -> AccountLease:
         provider=case.provider,
         kind=case.account_kind,
         role="engine",
-        credential={},
+        credential=credential,
         proxy=ProxyDelivery(token=token),
     )
 

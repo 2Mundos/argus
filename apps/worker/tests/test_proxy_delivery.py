@@ -59,6 +59,22 @@ async def test_no_lease_call_at_attempt_start_and_the_claim_asks_for_proxy() -> 
     assert session.started[0].executor_lease is None
 
 
+async def test_proxy_codex_lease_may_carry_only_chatgpt_workspace_id() -> None:
+    lease = lease_json(connect_url=CONNECT) | {
+        "provider": "openai",
+        "kind": "subscription",
+        "credential": {"chatgpt_workspace_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"},
+    }
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json(engine_lease=lease))
+    session = ScriptedSession([done()])
+    worker, docker, _ = make_worker(fake, [session])
+    await worker.run()
+
+    assert FAIL not in fake.seen()
+    assert "run" in docker.verbs()
+
+
 @pytest.mark.parametrize(
     "bad",
     [

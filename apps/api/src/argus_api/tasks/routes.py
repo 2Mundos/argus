@@ -427,8 +427,9 @@ async def claim_task(
             # Re-checked every pass (not only before the poll): a guard that
             # refuses while the caller waits gets `disk_low`, not a timeout.
             disk_guard.require_admission()
+            minter = request.app.state.credential_proxy.tokens if proxy else None
             async with db.write() as tx:
-                task, engine_lease = await accounts.claim(
+                task, engine_lease, executor_lease = await accounts.claim(
                     tx,
                     agent_id,
                     body.capabilities,
@@ -439,6 +440,8 @@ async def claim_task(
                     local_served_models=local_served_models,
                     dsh_enabled=settings.dsh_enabled,
                     proxy=proxy,
+                    proxy_minter=minter,
+                    proxy_base=proxy_base if proxy else None,
                 )
                 project_repository = (
                     await delivery.project_repository_url(tx.conn, task.project)
@@ -519,6 +522,7 @@ async def claim_task(
                 if (
                     engine_lease is not None
                     and engine_lease.provider == google_auth.PROVIDER
+                    and engine_lease.proxy is None
                 ):
                     await google_refresh.refresher_for(
                         request.app.state
@@ -552,24 +556,17 @@ async def claim_task(
                     await google_refresh.refresher_for(
                         request.app.state
                     ).refresh_account(db, secrets, execution.executor.account_id)
-                executor_lease = None
-                if execution is not None:
+                if execution is not None and executor_lease is None:
                     async with db.read() as conn:
                         executor_lease = await execution_routes.executor_delivery(
                             conn, execution, agent_id, secrets
                         )
-                if proxy:
-                    assert proxy_base is not None
-                    minter = request.app.state.credential_proxy.tokens
-                    async with db.read() as conn:
-                        if engine_lease is not None:
-                            engine_lease = await accounts.delivered(
-                                conn, engine_lease, minter, proxy_base
-                            )
-                        if executor_lease is not None:
-                            executor_lease = await accounts.delivered(
-                                conn, executor_lease, minter, proxy_base
-                            )
+                async with db.read() as conn:
+                    forge = await task_process.read_forge(
+                        conn, request.app.state.pr_checker, task
+                    )
+                async with db.write() as tx:
+                    process = await task_process.refresh(tx, task.id, forge)
                 if engine_lease is not None:
                     # A claim is never in-process: the worker endpoint.
                     engine_lease = await local_health.deliver(
@@ -579,13 +576,6 @@ async def claim_task(
                     executor_lease = await local_health.deliver(
                         request.app.state.local_health, executor_lease, "worker"
                     )
-                async with db.read() as conn:
-                    forge = await task_process.read_forge(
-                        conn, request.app.state.pr_checker, task
-                    )
-                # The worker's guidance carries the same projection the dashboard shows.
-                async with db.write() as tx:
-                    process = await task_process.refresh(tx, task.id, forge)
                 return ClaimedTask(
                     **task.model_copy(
                         update={"delivery_process": process}

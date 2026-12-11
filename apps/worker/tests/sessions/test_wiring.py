@@ -1,5 +1,6 @@
 """Credential-proxy wiring tests across every engine and executor (spec 3.4 & 5)."""
 
+import base64
 import importlib.util
 import json
 import re
@@ -148,14 +149,42 @@ def test_codex_api_key_writes_config_toml_and_chatgpt_uses_sentinel_auth_json() 
     toml = next(f for f in w_key.files if f.path.endswith("/.codex/config.toml"))
     assert toml.content == 'openai_base_url = "http://127.0.0.1:10256/proxy/openai"\n'
 
-    w_sub = wiring.codex(_lease("openai", AccountKind.SUBSCRIPTION), proxy)
-    _assert_safe_wiring(w_sub)
-    assert "OPENAI_API_KEY" not in w_sub.env
-    auth_file = next(f for f in w_sub.files if f.path.endswith("/.codex/auth.json"))
+    with pytest.raises(WiringError, match="chatgpt_workspace_id"):
+        wiring.codex(_lease("openai", AccountKind.SUBSCRIPTION), proxy)
+
+    workspace = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+    mirrored = wiring.codex(
+        _lease(
+            "openai",
+            AccountKind.SUBSCRIPTION,
+            credential={"chatgpt_workspace_id": workspace},
+        ),
+        proxy,
+    )
+    _assert_safe_wiring(mirrored)
+    assert "OPENAI_API_KEY" not in mirrored.env
+    auth_file = next(f for f in mirrored.files if f.path.endswith("/.codex/auth.json"))
     doc = json.loads(auth_file.content)
     assert doc["auth_mode"] == "chatgpt"
     assert doc["tokens"]["access_token"] == wiring.CODEX_SENTINEL_ACCESS
     assert doc["tokens"]["refresh_token"] == wiring.REFRESH_SENTINEL
+    assert doc["tokens"]["account_id"] == workspace
+    id_payload = json.loads(
+        base64.urlsafe_b64decode(
+            doc["tokens"]["id_token"].split(".")[1] + "=="
+        ).decode()
+    )
+    assert id_payload["https://api.openai.com/auth"]["chatgpt_account_id"] == workspace
+
+    with pytest.raises(WiringError, match="sentinel placeholder"):
+        wiring.codex(
+            _lease(
+                "openai",
+                AccountKind.SUBSCRIPTION,
+                credential={"chatgpt_workspace_id": "argus-sentinel-account"},
+            ),
+            proxy,
+        )
 
     with pytest.raises(WiringError, match="no proxy delivery"):
         wiring.codex(
@@ -338,10 +367,11 @@ def test_codex_auth_json_last_refresh_is_fresh_and_cursor_api_key_wires_sentinel
 ):
     from datetime import UTC, datetime
 
+    ws = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
     fixed = datetime(2026, 12, 9, 18, 30, 0, tzinfo=UTC)
-    auth = json.loads(wiring.codex_auth_json(now=fixed))
+    auth = json.loads(wiring.codex_auth_json(now=fixed, chatgpt_workspace_id=ws))
     assert auth["last_refresh"] == fixed.isoformat()
-    default_auth = json.loads(wiring.codex_auth_json())
+    default_auth = json.loads(wiring.codex_auth_json(chatgpt_workspace_id=ws))
     parsed = datetime.fromisoformat(default_auth["last_refresh"])
     assert parsed >= fixed and parsed.tzinfo is not None
 

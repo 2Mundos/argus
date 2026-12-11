@@ -127,7 +127,8 @@ async def make_task(db, **kw):
 
 async def claim(db, store, caps=CAPS):
     async with db.write() as tx:
-        return await accounts.claim(tx, A, caps, PROVIDERS, store)
+        task, engine, _executor = await accounts.claim(tx, A, caps, PROVIDERS, store)
+    return task, engine
 
 
 async def state(db, id):
@@ -739,7 +740,7 @@ async def test_unpinned_selector_skips_account_not_serving_a_model(db, fleet):
     # local-b ranks first but names no model and serves two; local serves its own.
     served = {"local-b": ("m1", "m2"), "local": ("served-model",)}
     async with db.write() as tx:
-        claimed, engine = await accounts.claim(
+        claimed, engine, _ = await accounts.claim(
             tx, A, CAPS, PROVIDERS, fleet, local_served_models=served
         )
     assert claimed.id == task.id and engine.account_id == "local"
@@ -2302,7 +2303,7 @@ async def test_account_failover_busy_compatible_account_waits_not_exhausted(db, 
     c1, e1 = await claim(db, fleet)
     assert c1 is not None and e1.account_id == "anth-a"
     async with db.write() as tx:
-        c2, e2 = await accounts.claim(tx, "agent-b", CAPS, PROVIDERS, fleet)
+        c2, e2, _ = await accounts.claim(tx, "agent-b", CAPS, PROVIDERS, fleet)
     assert c2 is not None and e2.account_id == "anth-b"
 
     # task1 hits quota on anth-a while anth-b is busy.

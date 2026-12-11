@@ -18,6 +18,7 @@ from argus_core.accounts import (
     ExhaustedReport,
     FallbackResult,
     ProxyDelivery,
+    proxy_lease_has_raw_credential,
 )
 from argus_core.agents import AgentRuntime, AgentState
 from argus_core.execution_chains import ExecutionReport, ExecutionReportResult
@@ -531,7 +532,8 @@ class ArgusClient:
         )
         refreshed = AccountLease.model_validate(data)
         if refreshed.provider != "local" and (
-            refreshed.credential or refreshed.proxy is None
+            proxy_lease_has_raw_credential(refreshed.credential)
+            or refreshed.proxy is None
         ):
             raise ArgusError(
                 409,

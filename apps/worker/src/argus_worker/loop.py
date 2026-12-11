@@ -14,7 +14,11 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
-from argus_core.accounts import AccountLease, ExhaustedReport
+from argus_core.accounts import (
+    AccountLease,
+    ExhaustedReport,
+    proxy_lease_has_raw_credential,
+)
 from argus_core.agents import AgentRuntime, AgentState
 from argus_core.execution_chains import ExecutionReport
 from argus_core.logging import (
@@ -402,7 +406,7 @@ class Worker:
             if lease is None:
                 continue
             if lease.provider not in UNPROXIED_PROVIDERS and (
-                lease.credential or lease.proxy is None
+                proxy_lease_has_raw_credential(lease.credential) or lease.proxy is None
             ):
                 raise ArgusError(
                     409,

@@ -13,8 +13,14 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import cast
 
 from argus_core.accounts import AccountKind, AccountLease
+from argus_core.codex_auth import (
+    CodexAuthError,
+    patch_id_token_workspace,
+    validate_chatgpt_workspace_id,
+)
 
 # Where the worker mounts the credential proxy's public CA inside every task container.
 CA_CONTAINER_PATH = "/etc/argus/proxy-ca.pem"
@@ -153,9 +159,13 @@ def claude(lease: AccountLease, proxy: ProxySettings) -> Wiring:
     return w
 
 
-def codex_auth_json(now: datetime | None = None) -> str:
-    """A ChatGPT-login `auth.json` holding only sentinels."""
-    claims = {
+def codex_auth_json(now: datetime | None = None, *, chatgpt_workspace_id: str) -> str:
+    """A ChatGPT-login `auth.json` holding only sentinels for the given workspace.
+
+    The stub id_token claim is patched from a template so `account_id` and
+    `chatgpt_account_id` always match (Codex routing discovery)."""
+    workspace = validate_chatgpt_workspace_id(chatgpt_workspace_id)
+    template_claims = {
         "https://api.openai.com/auth": {
             "chatgpt_account_id": "argus-sentinel-account",
             "chatgpt_plan_type": "plus",
@@ -163,15 +173,18 @@ def codex_auth_json(now: datetime | None = None) -> str:
         "email": "sentinel@argus.invalid",
         "exp": 4102444800,
     }
+    id_token = patch_id_token_workspace(
+        unsigned_jwt(cast(dict[str, object], template_claims)), workspace
+    )
     return json.dumps(
         {
             "auth_mode": "chatgpt",
             "OPENAI_API_KEY": None,
             "tokens": {
-                "id_token": unsigned_jwt(claims),
+                "id_token": id_token,
                 "access_token": CODEX_SENTINEL_ACCESS,
                 "refresh_token": REFRESH_SENTINEL,
-                "account_id": "argus-sentinel-account",
+                "account_id": workspace,
             },
             "last_refresh": (now or datetime.now(UTC)).isoformat(),
         }
@@ -183,7 +196,21 @@ def codex(lease: AccountLease, proxy: ProxySettings) -> Wiring:
     if lease.kind == AccountKind.SUBSCRIPTION:
         _delivery(lease)
         _need_connect(proxy, "a ChatGPT login lease")
-        w.files.append(File(f"{HOME}/.codex/auth.json", codex_auth_json()))
+        wid = lease.credential.get("chatgpt_workspace_id") if lease.credential else None
+        if not isinstance(wid, str) or not wid.strip():
+            raise WiringError(
+                "the ChatGPT lease has no chatgpt_workspace_id for Codex routing"
+            )
+        try:
+            workspace = validate_chatgpt_workspace_id(wid)
+        except CodexAuthError as exc:
+            raise WiringError(str(exc)) from exc
+        w.files.append(
+            File(
+                f"{HOME}/.codex/auth.json",
+                codex_auth_json(chatgpt_workspace_id=workspace),
+            )
+        )
         return w
     token, base = _delivery(lease)
     if not base:

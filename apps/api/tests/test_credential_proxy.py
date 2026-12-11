@@ -2114,6 +2114,82 @@ def test_claim_proxy_delivery_and_ca_endpoint_and_advertise_addr(
         )
 
 
+def test_claim_proxy_delivery_carries_codex_workspace_id_on_engine_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    port = free_port()
+    admin_tok = "t" * 32
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", admin_tok)
+    monkeypatch.setenv("ARGUS_CREDENTIAL_PROXY_BIND", f"127.0.0.1:{port}")
+    monkeypatch.setenv("ARGUS_CREDENTIAL_PROXY_ADVERTISE", f"172.17.0.1:{port}")
+    monkeypatch.delenv("ARGUS_CREDENTIAL_PROXY_CA_DIR", raising=False)
+    workspace = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+    secret_access = "access-token-MUST-NOT-LEAK"
+    with TestClient(app) as client:
+        mem_secrets = MemorySecretStore()
+        app.state.secrets = mem_secrets
+        app.state.credential_proxy.resolver._secrets = mem_secrets
+        adm = {"Authorization": f"Bearer {admin_tok}"}
+        acc = client.post(
+            "/api/accounts",
+            headers=adm,
+            json={
+                "name": "codex-claim",
+                "provider": "openai",
+                "credential": {
+                    "auth_mode": "chatgpt",
+                    "tokens": {
+                        "id_token": "id.eyJzdWIiOiJ4In0.sig",
+                        "access_token": secret_access,
+                        "refresh_token": "refresh-token-MUST-NOT-LEAK",
+                        "account_id": workspace,
+                    },
+                },
+            },
+        )
+        assert acc.status_code == 201, acc.text
+        tok = client.post(
+            "/api/agents/bootstrap-tokens",
+            headers=adm,
+            json={"role": "worker", "capabilities": ["repository:write"]},
+        )
+        assert tok.status_code == 201, tok.text
+        reg = client.post(
+            "/api/agents/register",
+            json={
+                "bootstrap_token": tok.json()["token"],
+                "name": "native-codex",
+                "capabilities": ["repository:write"],
+            },
+        )
+        assert reg.status_code == 201, reg.text
+        w_hdr = {"Authorization": f"Bearer {reg.json()['token']}"}
+        t_res = client.post(
+            "/api/tasks",
+            headers=adm,
+            json={"project": "demo", "title": "codex proxy claim", "spec": "do it"},
+        )
+        assert t_res.status_code == 201, t_res.text
+        claim = client.post(
+            "/api/tasks/claim",
+            headers=w_hdr,
+            json={
+                "capabilities": ["repository:write"],
+                "runtime_providers": ["openai"],
+                "credential_delivery": "proxy",
+            },
+        )
+        assert claim.status_code == 200, claim.text
+        engine = claim.json()["engine_lease"]
+        assert engine is not None
+        assert secret_access not in claim.text
+        assert engine["credential"] == {"chatgpt_workspace_id": workspace}
+        assert engine["proxy"]["connect_url"].startswith(
+            f"http://{reg.json()['agent']['id']}:"
+        )
+
+
 # ------------------------------------------------- Cursor api_key exchange
 
 CURSOR_KEY = "key_cursor_exchange_secret"

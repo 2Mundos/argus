@@ -263,7 +263,7 @@ async def test_a_held_fallback_account_is_recorded_for_the_claim(
     await exhaust(db, "claude")
     pinned = await make(db, harness_model=OPUS)
     async with db.write() as tx:
-        claimed, reserved = await accounts.claim(tx, A, [], RUNTIME, store)
+        claimed, reserved, _ = await accounts.claim(tx, A, [], RUNTIME, store)
     assert claimed is not None and claimed.id == pinned and reserved is None
     async with db.read() as conn:
         switch = await tasks.attempt_model_switch(conn, pinned, claimed.attempt)

@@ -1277,7 +1277,7 @@ async def test_claim_reserves_the_engine_account_in_the_same_transaction(
     await add(db, store, "main", "anthropic")
     task_id = await _make_ready(db)
     async with db.write() as tx:
-        task, held = await accounts.claim(tx, A, [], ["anthropic"], store)
+        task, held, _ = await accounts.claim(tx, A, [], ["anthropic"], store)
     assert task is not None and task.id == task_id
     assert held is not None and held.name == "main" and held.role == "engine"
     async with (
@@ -1298,7 +1298,7 @@ async def test_claim_does_not_take_a_task_no_account_can_lease(
     await store.delete("main")
     task_id = await _make_ready(db)
     async with db.write() as tx:
-        task, held = await accounts.claim(tx, A, [], ["anthropic"], store)
+        task, held, _ = await accounts.claim(tx, A, [], ["anthropic"], store)
     assert task is None and held is None
     after = await _task(db, task_id)
     assert (after.state, after.attempt, after.failures) == (S.READY, 0, 0)
@@ -1310,11 +1310,11 @@ async def test_claim_keeps_the_engine_lease_an_agent_already_holds(
     await add(db, store, "main", "anthropic")
     await _make_ready(db)
     async with db.write() as tx:
-        _, first = await accounts.claim(tx, A, [], ["anthropic"], store)
+        _, first, _ = await accounts.claim(tx, A, [], ["anthropic"], store)
     assert first is not None
     await _make_ready(db)
     async with db.write() as tx:
-        task, second = await accounts.claim(tx, A, [], ["anthropic"], store)
+        task, second, _ = await accounts.claim(tx, A, [], ["anthropic"], store)
     assert task is not None and second is None
 
 
@@ -1783,6 +1783,315 @@ def test_inline_lease_is_unchanged_and_proxy_lease_carries_no_secret(
         headers=worker,
     )
     assert secret not in refreshed.text
+
+
+def test_proxy_openai_subscription_lease_exposes_workspace_id_only(
+    proxy_client: TestClient,
+) -> None:
+    client = proxy_client
+    workspace = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+    secret_access = "access-token-MUST-NOT-LEAK"
+    res = client.post(
+        "/api/accounts",
+        json={
+            "name": "codex-sub",
+            "provider": "openai",
+            "credential": {
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "id_token": "id.eyJzdWIiOiJ4In0.sig",
+                    "access_token": secret_access,
+                    "refresh_token": "refresh-token-MUST-NOT-LEAK",
+                    "account_id": workspace,
+                },
+            },
+        },
+        headers=ADMIN,
+    )
+    assert res.status_code == 201
+    worker = register(client)
+    task = claimed_task(client, worker)
+    leased = client.post(
+        "/api/accounts/lease",
+        json=lease_payload(task, ["openai"], credential_delivery="proxy"),
+        headers=worker,
+    )
+    assert leased.status_code == 200, leased.text
+    body = leased.json()
+    assert secret_access not in leased.text
+    assert body["credential"] == {"chatgpt_workspace_id": workspace}
+    assert body["proxy"]["connect_url"]
+
+
+def test_proxy_openai_subscription_without_workspace_id_refuses_proxy_lease(
+    proxy_client: TestClient,
+) -> None:
+    client = proxy_client
+    res = client.post(
+        "/api/accounts",
+        json={
+            "name": "codex-bad",
+            "provider": "openai",
+            "credential": {
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "id_token": "id.eyJzdWIiOiJ4In0.sig",
+                    "access_token": "access-token-MUST-NOT-LEAK",
+                    "refresh_token": "refresh-token-MUST-NOT-LEAK",
+                },
+            },
+        },
+        headers=ADMIN,
+    )
+    assert res.status_code == 201
+    worker = register(client)
+    task = claimed_task(client, worker)
+    leased = client.post(
+        "/api/accounts/lease",
+        json=lease_payload(task, ["openai"], credential_delivery="proxy"),
+        headers=worker,
+    )
+    assert leased.status_code == 409
+    assert leased.json()["detail"]["code"] == "codex_workspace_routing"
+    assert "access-token-MUST-NOT-LEAK" not in leased.text
+
+    async def active_for(agent_id: str) -> int:
+        async with (
+            app.state.db.read() as conn,
+            conn.execute(
+                "SELECT count(*) FROM account_leases"
+                " WHERE agent_id = ? AND released_at IS NULL",
+                (agent_id,),
+            ) as cur,
+        ):
+            return (await cur.fetchone())[0]
+
+    assert asyncio.run(active_for(task["assignee_agent_id"])) == 0
+
+
+def test_proxy_openai_claim_without_workspace_id_voids_claim_and_leaves_no_leases(
+    proxy_client: TestClient,
+) -> None:
+    client = proxy_client
+    res = client.post(
+        "/api/accounts",
+        json={
+            "name": "codex-claim-bad",
+            "provider": "openai",
+            "credential": {
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "id_token": "id.eyJzdWIiOiJ4In0.sig",
+                    "access_token": "access-token-MUST-NOT-LEAK",
+                    "refresh_token": "refresh-token-MUST-NOT-LEAK",
+                },
+            },
+        },
+        headers=ADMIN,
+    )
+    assert res.status_code == 201
+    boot = client.post("/api/agents/bootstrap-tokens", json={}, headers=ADMIN).json()
+    reg = client.post(
+        "/api/agents/register", json={"bootstrap_token": boot["token"]}
+    ).json()
+    worker = {"Authorization": f"Bearer {reg['token']}"}
+    agent_id = reg["agent"]["id"]
+    created = client.post(
+        "/api/tasks",
+        json={"project": "demo", "title": "proxy codex claim"},
+        headers=ADMIN,
+    )
+    assert created.status_code == 201
+    task_id = created.json()["id"]
+    claim = client.post(
+        "/api/tasks/claim",
+        json={
+            "capabilities": ["repository:write"],
+            "runtime_providers": ["openai"],
+            "credential_delivery": "proxy",
+        },
+        headers=worker,
+    )
+    assert claim.status_code == 409
+    assert claim.json()["detail"]["code"] == "codex_workspace_routing"
+    assert "access-token-MUST-NOT-LEAK" not in claim.text
+    task = client.get(f"/api/tasks/{task_id}", headers=ADMIN).json()
+    assert task["state"] == "ready"
+    assert task.get("assignee_agent_id") is None
+
+    async def active_for(holder: str) -> int:
+        async with (
+            app.state.db.read() as conn,
+            conn.execute(
+                "SELECT count(*) FROM account_leases"
+                " WHERE agent_id = ? AND released_at IS NULL",
+                (holder,),
+            ) as cur,
+        ):
+            return (await cur.fetchone())[0]
+
+    assert asyncio.run(active_for(agent_id)) == 0
+
+
+def test_proxy_anthropic_claim_still_succeeds_alongside_openai_routing_gate(
+    proxy_client: TestClient,
+) -> None:
+    client = proxy_client
+    assert (
+        client.post(
+            "/api/accounts",
+            json={
+                "name": "anthropic-neighbor",
+                "provider": "anthropic",
+                "credential": {"api_key": "sk-ant-api03-neighbor-test-key"},
+            },
+            headers=ADMIN,
+        ).status_code
+        == 201
+    )
+    worker = register(client)
+    created = client.post(
+        "/api/tasks",
+        json={"project": "demo", "title": "anthropic proxy claim"},
+        headers=ADMIN,
+    )
+    assert created.status_code == 201
+    claim = client.post(
+        "/api/tasks/claim",
+        json={
+            "capabilities": ["repository:write"],
+            "runtime_providers": ["anthropic"],
+            "credential_delivery": "proxy",
+        },
+        headers=worker,
+    )
+    assert claim.status_code == 200, claim.text
+    engine = claim.json()["engine_lease"]
+    assert engine is not None
+    assert engine["credential"] == {}
+    assert engine["proxy"]["token"]
+
+
+@pytest.fixture
+def proxy_minter(tmp_path: Path):
+    from argus_api.proxy.tokens import TokenMinter
+
+    return TokenMinter(tmp_path / "proxy-ca")
+
+
+PROXY_CLIENT_ADDR = "127.0.0.1:9"
+OPENAI_CHATGPT_BAD = {
+    "auth_mode": "chatgpt",
+    "tokens": {
+        "id_token": "id.eyJzdWIiOiJ4In0.sig",
+        "access_token": "access-token",
+        "refresh_token": "refresh-token",
+    },
+}
+OPENAI_CHATGPT_GOOD = {
+    **OPENAI_CHATGPT_BAD,
+    "tokens": {
+        **OPENAI_CHATGPT_BAD["tokens"],
+        "account_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+    },
+}
+
+
+async def _add_openai_chatgpt(
+    db: Database, store: MemorySecretStore, name: str, credential: dict
+) -> str:
+    await store.put(name, credential)
+    async with db.write() as tx:
+        account = await accounts.create_account(
+            tx,
+            name,
+            AccountCreate(
+                name=name,
+                provider="openai",
+                kind="subscription",
+                secret_ref=f"sops:{name}",
+            ),
+            f"sops:{name}",
+            "admin:test",
+            store,
+        )
+    return account.id
+
+
+async def test_proxy_claim_rejects_held_inline_openai_before_claiming_another_task(
+    db: Database,
+    store: MemorySecretStore,
+    proxy_minter,
+) -> None:
+    await _add_openai_chatgpt(db, store, "codex-held", OPENAI_CHATGPT_BAD)
+    await _make_ready(db)
+    async with db.write() as tx:
+        first, lease, _ = await accounts.claim(tx, A, [], ["openai"], store)
+        assert first is not None and lease is not None
+    task2_id = await _make_ready(db)
+    with pytest.raises(ConflictError) as exc:
+        async with db.write() as tx:
+            await accounts.claim(
+                tx,
+                A,
+                [],
+                ["openai"],
+                store,
+                proxy=True,
+                proxy_minter=proxy_minter,
+                proxy_base=PROXY_CLIENT_ADDR,
+            )
+    assert exc.value.code == "codex_workspace_routing"
+    assert await active(db, A) == [("engine", "codex-held")]
+    assert (await _task(db, task2_id)).state == S.READY
+
+
+async def test_proxy_claim_delivers_held_engine_in_the_claim_transaction(
+    db: Database,
+    store: MemorySecretStore,
+    proxy_minter,
+) -> None:
+    workspace = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+    await _add_openai_chatgpt(db, store, "codex-good", OPENAI_CHATGPT_GOOD)
+    await _make_ready(db)
+    async with db.write() as tx:
+        first, lease, _ = await accounts.claim(
+            tx,
+            A,
+            [],
+            ["openai"],
+            store,
+            proxy=True,
+            proxy_minter=proxy_minter,
+            proxy_base=PROXY_CLIENT_ADDR,
+        )
+    assert first is not None and lease is not None and lease.proxy is not None
+    assert lease.credential.get("chatgpt_workspace_id") == workspace
+    await _make_ready(db)
+    async with db.write() as tx:
+        second, held, _ = await accounts.claim(
+            tx,
+            A,
+            [],
+            ["openai"],
+            store,
+            proxy=True,
+            proxy_minter=proxy_minter,
+            proxy_base=PROXY_CLIENT_ADDR,
+        )
+    assert second is not None and held is not None and held.proxy is not None
+    assert held.credential.get("chatgpt_workspace_id") == workspace
+
+
+async def test_try_lease_proxy_refuses_openai_chatgpt_without_workspace(
+    db: Database, store: MemorySecretStore
+) -> None:
+    await _add_openai_chatgpt(db, store, "codex-exec", OPENAI_CHATGPT_BAD)
+    with pytest.raises(ConflictError) as exc:
+        async with db.write() as tx:
+            await accounts._try_lease(tx, A, store, "engine", ["openai"], proxy=True)
+    assert exc.value.code == "codex_workspace_routing"
+    assert await active(db) == []
 
 
 def test_proxy_lease_is_refused_while_the_proxy_is_off(
