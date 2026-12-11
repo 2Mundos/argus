@@ -1,7 +1,7 @@
 ---
 status: draft
 created: 2026-12-08
-updated: 2026-12-10
+updated: 2026-12-11
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -520,6 +520,38 @@ Proxy-side decisions 1–8 are in [credential proxy](credential-proxy.spec.md) O
     does not add either line.
 13. **`input.delivery.deny_merge`.** Not used by default on tasks; Pedro has not
     decided otherwise.
+
+## 3.9 Native Codex sandbox wiring (2026-12-11)
+
+The worker enables the Codex bwrap profile only when `ARGUS_WORKER_CODEX_BWRAP=1`
+(`apps/worker/src/argus_worker/config.py`, `runner.py`), and the launcher is what
+sets it:
+
+1. `native_worker_start` (`deploy/argus`) resolves the seccomp file from the
+   installed checkout of the running release,
+   `$ARGUS_DATA_HOME/nanoclaw/<version>/src/security/argus-codex-worker.seccomp.json`.
+   The path is never hardcoded or repository-relative.
+2. It validates the file: readable, a JSON object, non-empty `syscalls`, and a
+   denying `defaultAction`. Only then does the generated `worker.env` (mode 0600)
+   gain `ARGUS_WORKER_CODEX_BWRAP='1'` and `ARGUS_WORKER_SECCOMP='<absolute path>'`,
+   after the unchanged keys.
+3. **Fail closed.** When the file is missing or invalid, neither variable is written,
+   so the worker keeps refusing Codex (`env_guard_missing`). The reason is printed at
+   start, kept in `$ARGUS_HOME/worker.codex-refusal`, and shown by
+   `argus worker status` (`Codex sandbox: refused (...)`) and noted in the
+   `argus worker setup --native` explanation. There is no fallback that weakens the guard.
+4. Claude, the Credential Proxy, pool config, execution chains and the command guard
+   are unchanged; a Claude-only `worker.env` has exactly its previous keys.
+
+The AppArmor profile (`argus-codex-worker`) is loaded by the operator, never by the
+launcher ([Codex sandbox profile](codex-sandbox-profile.spec.md)).
+
+Verified: `scripts/test_launcher.py` builds `worker.env` against a fake Docker with a
+valid, missing and several invalid seccomp files. Not verified: a live Codex session.
+`packages/worker-tools/security/scripts/native-codex-proof.sh` prints the exact
+`docker run` flags and expected enforcement labels (`--run` executes a disposable
+probe); it is committed and has not been run by the author. The orchestrator runs it
+after merge on a host that has the profile loaded.
 
 # 4. Open Questions
 
