@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-12-09
+updated: 2026-12-11
 ---
 
 # Codex accounts: import, dedicated login, engine selection
@@ -191,7 +191,11 @@ equal paths that end in the same record, and let the pool choose the engine:
   deliver non-secret sentinel `auth.json` + [credential proxy](credential-proxy.spec.md)
   Mode A (`OPENAI_BASE_URL` / `chatgpt_base_url` + opaque `OPENAI_API_KEY`) or
   Mode B (`HTTPS_PROXY` CONNECT), mount the `bwrap` seccomp/AppArmor profiles, and
-  enforce Codex hook trust.
+  enforce Codex hook trust. For a ChatGPT login the proxy lease carries only
+  `chatgpt_workspace_id` (from the stored document); wiring mirrors that id into
+  the sentinel `auth.json` and its `id_token` claim so Codex routing discovery
+  matches the workspace the proxy token resolves to (same rule as NanoClaw's
+  `argus-codex-stub.ts`).
 - Dashboard: the Accounts view gets the Codex wizard: import a file, or
   generate a login (code and link on the page), with the resulting account
   shown by id and name only.

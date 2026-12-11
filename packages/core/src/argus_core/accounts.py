@@ -692,8 +692,9 @@ class ProxyDelivery(BaseModel):
 
 
 class AccountLease(BaseModel):
-    """What a leasing agent receives, including the credential to use. A lease
-    delivered through the credential proxy has an empty `credential` and `proxy`."""
+    """What a leasing agent receives, including the credential to use. A proxy lease
+    strips secret material; an OpenAI subscription lease may carry only
+    `chatgpt_workspace_id` (a non-secret routing id) in `credential`."""
 
     lease_id: str
     account_id: str
@@ -701,13 +702,29 @@ class AccountLease(BaseModel):
     provider: str
     kind: AccountKind
     role: LeaseRole = "engine"
-    credential: dict[str, Any]
+    credential: dict[str, Any] = Field(
+        description=(
+            "Inline delivery: the credential document or key material. Proxy "
+            "delivery: secrets are omitted; an OpenAI ChatGPT subscription lease "
+            "may include only `chatgpt_workspace_id` (non-secret routing id)."
+        )
+    )
     # `custom` accounts: base URL, model and `provider` block for this role.
     settings: LeaseSettings | None = None
     # Internal orchestrator only: the harness model `orchestrator.model` names, set
     # when this lease is on that model's provider (internal orchestrator spec 3.1).
     model: str | None = None
     proxy: ProxyDelivery | None = None
+
+
+_PROXY_LEASE_PUBLIC_CREDENTIAL_KEYS = frozenset({"chatgpt_workspace_id"})
+
+
+def proxy_lease_has_raw_credential(credential: dict[str, Any]) -> bool:
+    """True when `credential` still carries secret material on a proxy-delivered lease."""
+    if not credential:
+        return False
+    return not set(credential.keys()) <= _PROXY_LEASE_PUBLIC_CREDENTIAL_KEYS
 
 
 class NativeSessionReport(BaseModel):

@@ -15,7 +15,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Protocol
 
-from argus_core.accounts import AccountKind, AccountLease
+from argus_core.accounts import (
+    AccountKind,
+    AccountLease,
+    proxy_lease_has_raw_credential,
+)
 from argus_core.quota import QuotaHit
 from argus_core.tasks import ClaimedTask, TaskResult
 
@@ -135,7 +139,8 @@ async def refresh_google_lease(
                 continue
             return RefreshOutcome("unavailable", error=STRUCTURED_AGY_AUTH_REASON)
         if refreshed.provider != "local" and (
-            refreshed.credential or refreshed.proxy is None
+            proxy_lease_has_raw_credential(refreshed.credential)
+            or refreshed.proxy is None
         ):
             return RefreshOutcome(
                 "unavailable",

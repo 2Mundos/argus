@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import Any
 from urllib.parse import urlsplit
 
 import aiosqlite
@@ -13,6 +14,7 @@ from argus_core.accounts import (
     LeaseRole,
     ProxyDelivery,
 )
+from argus_core.codex_auth import CodexAuthError, resolve_chatgpt_workspace_id
 from argus_core.custom_accounts import (
     PROVIDER as CUSTOM_PROVIDER,
 )
@@ -28,6 +30,7 @@ from argus_api.accounts.service.selection import (
     _ranked,
     _Scope,
     _scope,
+    _settings,
     _try_lease,
     earliest_reset,
 )
@@ -41,6 +44,77 @@ from argus_api.errors import (
 from argus_api.proxy.tokens import TokenMinter
 from argus_api.secrets import SecretStore, ref_name
 from argus_api.tasks import service as tasks
+
+
+def _codex_workspace_for_proxy(credential: dict[str, Any]) -> str:
+    try:
+        return resolve_chatgpt_workspace_id(credential)
+    except CodexAuthError as exc:
+        raise ConflictError(str(exc), code="codex_workspace_routing") from exc
+
+
+async def held_engine_account_lease(
+    tx: Tx, agent_id: str, store: SecretStore
+) -> AccountLease | None:
+    """The agent's active engine lease as an `AccountLease`, if any."""
+    async with tx.conn.execute(
+        "SELECT l.id AS lease_id, a.* FROM account_leases l"
+        " JOIN accounts a ON a.id = l.account_id"
+        " WHERE l.agent_id = ? AND l.role = 'engine' AND l.released_at IS NULL"
+        " LIMIT 1",
+        (agent_id,),
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None:
+        return None
+    name = ref_name(row["secret_ref"])
+    credential = store.get(name) if name else None
+    if credential is None:
+        return None
+    return AccountLease(
+        lease_id=row["lease_id"],
+        account_id=row["id"],
+        name=row["name"],
+        provider=row["provider"],
+        kind=row["kind"],
+        role="engine",
+        credential=credential,
+        settings=_settings(row, "engine", credential),
+    )
+
+
+async def finish_proxy_claim_leases(
+    tx: Tx,
+    agent_id: str,
+    store: SecretStore,
+    engine_lease: AccountLease | None,
+    executor_lease: AccountLease | None,
+    minter: TokenMinter,
+    proxy_base: str,
+) -> tuple[AccountLease | None, AccountLease | None]:
+    """Proxy-deliver engine and executor leases for a claim in the caller's write tx."""
+    engine = engine_lease
+    if engine is None:
+        engine = await held_engine_account_lease(tx, agent_id, store)
+
+    async def one(lease: AccountLease | None) -> AccountLease | None:
+        if lease is None or lease.provider == LOCAL_PROVIDER:
+            return lease
+        await tx.conn.execute(
+            "UPDATE account_leases SET proxy = 1 WHERE id = ? AND released_at IS NULL",
+            (lease.lease_id,),
+        )
+        return await delivered(tx.conn, lease, minter, proxy_base)
+
+    return await one(engine), await one(executor_lease)
+
+
+def _require_openai_proxy_routing(leased: AccountLease, *, proxy: bool) -> None:
+    """Fail before committing a proxy lease when Codex routing cannot be resolved."""
+    if not proxy:
+        return
+    if leased.provider == "openai" and leased.kind == AccountKind.SUBSCRIPTION:
+        _codex_workspace_for_proxy(leased.credential)
 
 
 async def lease(
@@ -180,6 +254,7 @@ async def lease(
             scope,
             {"id": result.account_id, "name": result.name, "provider": result.provider},
         )
+    _require_openai_proxy_routing(result, proxy=proxy)
     return result
 
 
@@ -254,16 +329,25 @@ async def claim(
     local_served_models: Mapping[str, tuple[str, ...] | None] | None = None,
     dsh_enabled: bool | None = None,
     proxy: bool = False,
-) -> tuple[Task | None, AccountLease | None]:
+    proxy_minter: TokenMinter | None = None,
+    proxy_base: str | None = None,
+) -> tuple[Task | None, AccountLease | None, AccountLease | None]:
     """Claim a task and, when the agent holds no engine lease, reserve its account
     in the same transaction: a task is only claimed when an account leases for it
     now, so a claim never ends in a lease failure. An agent that already holds an
-    engine lease keeps it (the worker re-checks the fit)."""
+    engine lease keeps it (the worker re-checks the fit).
+
+    With `proxy_minter` and `proxy_base`, proxy delivery runs in the same write
+    transaction (reserved, held, and execution-chain leases)."""
     manages_accounts = await tasks.manages_accounts(tx.conn)
     held_eligible = await _held_engine_eligible(
         tx, agent_id, store, local_served_models
     )
     reserve = bool(runtime_providers) and manages_accounts and not held_eligible
+    if proxy:
+        held = await held_engine_account_lease(tx, agent_id, store)
+        if held is not None:
+            _require_openai_proxy_routing(held, proxy=True)
     from argus_api.tasks import execution_routes
 
     selected = None
@@ -303,26 +387,38 @@ async def claim(
         disk_guard=disk_guard,
     )
     if task is None:
-        return task, None
+        return task, None, None
+    engine_lease: AccountLease | None
+    executor_lease: AccountLease | None = None
     if selected is not None:
-        selection, engine, _executor = selected
+        selection, engine_lease, executor_lease = selected
         await execution_routes.snapshot(tx, task.id, task.attempt, selection)
-        return task, engine
-    if not reserve:
+    elif not reserve:
         await _note_held(tx, agent_id, task, runtime_providers)
-        return task, None
-    leased = await lease(
-        tx,
-        agent_id,
-        runtime_providers or [],
-        store,
-        task_id=task.id,
-        attempt=task.attempt,
-        runtime="worker",
-        local_served_models=local_served_models,
-        proxy=proxy,
-    )
-    return task, leased
+        engine_lease = None
+    else:
+        engine_lease = await lease(
+            tx,
+            agent_id,
+            runtime_providers or [],
+            store,
+            task_id=task.id,
+            attempt=task.attempt,
+            runtime="worker",
+            local_served_models=local_served_models,
+            proxy=proxy,
+        )
+    if proxy and proxy_minter is not None and proxy_base is not None:
+        engine_lease, executor_lease = await finish_proxy_claim_leases(
+            tx,
+            agent_id,
+            store,
+            engine_lease,
+            executor_lease,
+            proxy_minter,
+            proxy_base,
+        )
+    return task, engine_lease, executor_lease
 
 
 async def _note_held(
@@ -383,9 +479,14 @@ async def delivered(
     agent_id = row["agent_id"]
     connect_password = minter.connect_password(agent_id)
     connect_url = f"http://{agent_id}:{connect_password}@{proxy_base}"
+    public_cred: dict = {}
+    if leased.provider == "openai" and leased.kind == AccountKind.SUBSCRIPTION:
+        public_cred["chatgpt_workspace_id"] = _codex_workspace_for_proxy(
+            leased.credential
+        )
     return leased.model_copy(
         update={
-            "credential": {},
+            "credential": public_cred,
             "settings": settings,
             "proxy": ProxyDelivery(
                 token=minter.mint(leased.lease_id),

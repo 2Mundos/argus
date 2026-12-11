@@ -235,7 +235,7 @@ async def _try_lease(
         ):
             continue
         if reuse and row["mine"] is not None:
-            return AccountLease(
+            held = AccountLease(
                 lease_id=row["mine"],
                 account_id=row["id"],
                 name=row["name"],
@@ -245,6 +245,13 @@ async def _try_lease(
                 credential=credential,
                 settings=_settings(row, "engine", credential),
             )
+            if proxy:
+                from argus_api.accounts.service.leasing import (
+                    _require_openai_proxy_routing,
+                )
+
+                _require_openai_proxy_routing(held, proxy=True)
+            return held
         if row["state"] == "exhausted":  # reset time passed; recover() has not run yet
             await tx.conn.execute(
                 "UPDATE accounts SET state = 'available', exhausted_until = NULL,"
@@ -273,7 +280,7 @@ async def _try_lease(
             "account.leased",
             {"agent_id": agent_id, "role": role},
         )
-        return AccountLease(
+        leased = AccountLease(
             lease_id=lease_id,
             account_id=row["id"],
             name=row["name"],
@@ -285,6 +292,11 @@ async def _try_lease(
                 row, role, credential, fallback_to_engine=fallback_to_engine
             ),
         )
+        if proxy:
+            from argus_api.accounts.service.leasing import _require_openai_proxy_routing
+
+            _require_openai_proxy_routing(leased, proxy=True)
+        return leased
     return None
 
 

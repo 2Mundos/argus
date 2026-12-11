@@ -652,7 +652,7 @@
         "type": "string"
       },
       "AccountLease": {
-        "description": "What a leasing agent receives, including the credential to use. A lease\ndelivered through the credential proxy has an empty `credential` and `proxy`.",
+        "description": "What a leasing agent receives, including the credential to use. A proxy lease\nstrips secret material; an OpenAI subscription lease may carry only\n`chatgpt_workspace_id` (a non-secret routing id) in `credential`.",
         "properties": {
           "account_id": {
             "title": "Account Id",
@@ -660,6 +660,7 @@
           },
           "credential": {
             "additionalProperties": true,
+            "description": "Inline delivery: the credential document or key material. Proxy delivery: secrets are omitted; an OpenAI ChatGPT subscription lease may include only `chatgpt_workspace_id` (non-secret routing id).",
             "title": "Credential",
             "type": "object"
           },

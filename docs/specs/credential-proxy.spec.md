@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-08
-updated: 2026-12-10
+updated: 2026-12-11
 ---
 
 # Credential proxy (replacing OneCLI)
@@ -137,7 +137,15 @@ only after a challenge names a scheme. Websocket upgrades are not relayed (codex
 falls back to `POST /v1/responses`). Reverse routes take origin-form targets only; an
 absolute-form target gets `404 proxy_route_not_found`. Providers without a direct
 base-URL route, and Anthropic subscription leases, get an empty credential and a token
-with no `base_url`.
+with no `base_url`. OpenAI ChatGPT (`subscription`) proxy leases are the exception:
+`delivered()` strips secrets but must carry only `chatgpt_workspace_id` (validated
+non-secret routing id from the stored `auth.json`; `tokens.account_id` and the
+`id_token` claim must agree). Missing, blank, sentinel, or mismatched ids refuse the
+lease with `409 codex_workspace_routing` in the same write transaction as `lease()`
+and `POST /api/tasks/claim` proxy delivery (reserved, held engine, and execution
+chain tuples). The native worker mirrors that id into the
+sentinel `~/.codex/auth.json` so Codex routing discovery matches the injected token
+([Codex accounts](codex-accounts.spec.md)).
 
 **Anthropic subscriptions are Mode B only.** A task container always has `HTTPS_PROXY`
 set, and Claude Code 2.1.296 with an `http://` `ANTHROPIC_BASE_URL` on the proxy then
@@ -332,7 +340,7 @@ with no credential.
 | `claude`, OAuth Mode B (`claude-oauth-mode-b`) | none needed: `/v1/messages` injected over CONNECT; exit 0 | as above, plus `GET /api/claude_code/policy_limits` and `/api/claude_code/settings`, refused |
 | `codex`, API key (`codex-api-key-mode-a`) | **`OPENAI_BASE_URL` is ignored**; requests go to `api.openai.com` over CONNECT, where Mode B injects | `GET /backend-api/codex/models` to `chatgpt.com` through an opaque tunnel **carrying the lease token** as its bearer |
 | `codex`, API key with `openai_base_url` in `~/.codex/config.toml` (`codex-api-key-config-mode-a`) | `/v1/responses` through `/proxy/openai`, injected; exit 0; the `chatgpt.com` call is gone | websocket `GET /v1/responses` is tried first and falls back to `POST` |
-| `codex`, ChatGPT login Mode B (`codex-chatgpt-mode-b`) | every `chatgpt.com/backend-api/*` call injected (`codex/models`, `plugins/featured`, `ps/plugins/*`, `wham/accounts/check`, `wham/settings/user`, `codex/analytics-events/events`, `ps/mcp`) | the run stops at "selected workspace missing from routing discovery" (canned answer), so the model call is not reached offline |
+| `codex`, ChatGPT login Mode B (`codex-chatgpt-mode-b`) | every `chatgpt.com/backend-api/*` call injected (`codex/models`, `plugins/featured`, `ps/plugins/*`, `wham/accounts/check`, `wham/settings/user`, `codex/analytics-events/events`, `ps/mcp`) | the offline harness still writes a sentinel `auth.json` without a real workspace id, so the run stops at "selected workspace missing from routing discovery" (canned answer) and the model call is not reached; production native delivery requires `chatgpt_workspace_id` on the proxy lease |
 | `codex`, ChatGPT with `chatgpt_base_url` (`codex-chatgpt-base-url`) | every `/backend-api/*` call except one | `GET /backend-api/codex/models` still goes to `chatgpt.com` (Mode B injects it) |
 | `opencode`, custom account (`opencode-custom-mode-a`) | `POST /v1/chat/completions` through `/proxy/custom/<lease>/`, injected; exit 0 | `models.opencode.ai /api.json`, `registry.npmjs.org /@opencode-ai%2fplugin`, tunnelled |
 | `git`, Gitea over plain http (`git-gitea-mode-a`) | `info/refs` and `git-upload-pack` through `/proxy/forge/<lease>/`, injected; exit 0 | none |
@@ -573,7 +581,8 @@ the live check of each engine (below).
 - **Proxy delivery on claim & CA distribution.** `POST /api/tasks/claim` accepts
   `credential_delivery: "proxy"` so reserved engine and executor leases (including
   `execution.chains` tuples) carry opaque proxy tokens, `connect_url` /
-  `connect_password`, and empty `credential` dicts. `GET /api/proxy/ca.pem`
+  `connect_password`, and credential dicts stripped of secrets (OpenAI ChatGPT
+  subscriptions include only `chatgpt_workspace_id`). `GET /api/proxy/ca.pem`
   serves the public CA certificate to authenticated callers. `apps/worker`
   claims with this delivery, fetches the CA and mounts it read-only into every
   task container.
