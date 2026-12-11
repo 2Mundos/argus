@@ -405,6 +405,43 @@ async def test_legacy_task_is_an_explicitly_incomplete_contract(
 # -- acceptance is evidence, never silence ----------------------------------------------
 
 
+async def test_complete_without_checklist_leaves_every_item_unverified(
+    db: Database,
+) -> None:
+    """A prose COMPLETE (no checklist) never marks anything done; the channel nudges."""
+    task_id = await new_task(db, acceptance=["unit tests pass", "browser QA passes"])
+    t = await claim(db)
+    async with db.write() as tx:
+        out = await tasks.complete(
+            tx, A, task_id, t.attempt, TaskResult(summary="all done, tests pass")
+        )
+    assert out.state is S.IN_REVIEW  # not succeeded
+    assert {i.status.value for i in out.continuation.checklist} == {"pending"}
+    assert not any(i.status.value == "done" for i in out.continuation.checklist)
+
+
+async def test_complete_without_checklist_succeeds_when_acceptance_is_off(
+    db: Database,
+) -> None:
+    async with db.write() as tx:
+        await settings_service.put_setting(
+            tx,
+            Path(),
+            "global",
+            settings_service.ACCEPTANCE_KEY,
+            False,
+            "human:test",
+        )
+    task_id = await new_task(db, acceptance=["unit tests pass"])
+    t = await claim(db)
+    async with db.write() as tx:
+        out = await tasks.complete(
+            tx, A, task_id, t.attempt, TaskResult(summary="done")
+        )
+    assert out.state is S.SUCCEEDED
+    assert not any(i.status.value == "done" for i in out.continuation.checklist)
+
+
 async def test_missing_acceptance_is_not_success(db: Database) -> None:
     task_id = await new_task(db, acceptance=["unit tests pass", "browser QA passes"])
     t = await claim(db)

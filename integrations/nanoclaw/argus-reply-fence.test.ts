@@ -246,7 +246,7 @@ describe("B's own replies after the switch", () => {
     live.push(h.adapter);
     await h.adapter.setup(h.setup);
     await until(() => h.inbound.length === 1);
-    await h.adapter.deliver("local", h.thread(), reply('COMPLETE: {"summary":"x"}'));
+    await h.adapter.deliver("local", h.thread(), reply('COMPLETE: {"summary":"x","checklist":[{"id":"ac-a1","status":"done","evidence":"e"}]}'));
     expect(paths(fake)).toContain("/tasks/task-a/complete");
     expect(paths(fake)).not.toContain("/tasks/task-a/fail");
   });
@@ -264,7 +264,7 @@ describe("a rejected COMPLETE nudges the worker", () => {
     live.push(h.adapter);
     await h.adapter.setup(h.setup);
     await until(() => h.inbound.length === 1);
-    await h.adapter.deliver("local", h.thread(), reply('COMPLETE: {"summary":"x"}'));
+    await h.adapter.deliver("local", h.thread(), reply('COMPLETE: {"summary":"x","checklist":[{"id":"ac-a1","status":"done","evidence":"e"}]}'));
     expect(paths(fake)).not.toContain("/tasks/task-a/fail");
     return h.inbound.at(-1).content.text as string;
   }
@@ -307,7 +307,7 @@ describe("a COMPLETE that a domain 422 validation_failed refuses", () => {
 
   it("shows the worker the fields, keeps the result, and allows one corrected delivery", async () => {
     const { fake, h } = await schemaRejected();
-    await h.adapter.deliver("local", h.thread(), reply('COMPLETE: {"summary":"verdict"}'));
+    await h.adapter.deliver("local", h.thread(), reply('COMPLETE: {"summary":"verdict","checklist":[{"id":"ac-a1","status":"done","evidence":"e"}]}'));
     const nudge = h.inbound.at(-1).content.text as string;
     expect(nudge).toContain(field);
     expect(nudge).toContain("artifact art-1");
@@ -323,7 +323,7 @@ describe("a COMPLETE that a domain 422 validation_failed refuses", () => {
       "result lists artifacts that were not uploaded for this task",
       [missing],
     );
-    await h.adapter.deliver("local", h.thread(), reply('COMPLETE: {"summary":"verdict"}'));
+    await h.adapter.deliver("local", h.thread(), reply('COMPLETE: {"summary":"verdict","checklist":[{"id":"ac-a1","status":"done","evidence":"e"}]}'));
     const nudge = h.inbound.at(-1).content.text as string;
     expect(nudge).toContain(missing);
     expect(nudge).toContain("artifact art-1");
@@ -332,8 +332,8 @@ describe("a COMPLETE that a domain 422 validation_failed refuses", () => {
 
   it("fails the attempt with the details when the second delivery is rejected too", async () => {
     const { fake, h } = await schemaRejected();
-    await h.adapter.deliver("local", h.thread(), reply('COMPLETE: {"summary":"verdict"}'));
-    await h.adapter.deliver("local", h.thread(), reply('COMPLETE: {"summary":"verdict"}'));
+    await h.adapter.deliver("local", h.thread(), reply('COMPLETE: {"summary":"verdict","checklist":[{"id":"ac-a1","status":"done","evidence":"e"}]}'));
+    await h.adapter.deliver("local", h.thread(), reply('COMPLETE: {"summary":"verdict","checklist":[{"id":"ac-a1","status":"done","evidence":"e"}]}'));
     const fail = fake.calls.find((c) => c.path === "/tasks/task-a/fail")!;
     expect(fail.body.reason).toBe("channel_error");
     expect(fail.body.details).toEqual([field]);

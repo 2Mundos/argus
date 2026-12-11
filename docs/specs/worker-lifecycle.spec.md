@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-12-10
+updated: 2026-12-11
 ---
 
 # Worker Lifecycle and Task Coordination Spec
@@ -1071,6 +1071,12 @@ Consequences for Argus:
      no ids are invented. A `COMPLETE` the server rejects as `acceptance_unmet` gets an
      `[Argus]` message listing the ids still open (all ids when none is known) and
      the same shape, to complete again in the same attempt.
+     A `COMPLETE` that carries no usable checklist entries (prose, or JSON without a
+     `checklist`) while a structured checklist has open items is not sent: the
+     channel replies once per attempt (and only below the resend limit) with the
+     open ids and the exact `COMPLETE:` JSON form. It never reads prose as
+     satisfaction. If the worker repeats it, or the limit is hit, the `COMPLETE`
+     goes through and the server leaves every item unverified.
   4. Turns replies into Argus calls: a plain reply is a progress note;
      `COMPLETE:`/`FAIL:`/`ASK:` prefixes complete, fail, or ask. The directive
      is read at the start of the first non-blank line (a reply that is exactly

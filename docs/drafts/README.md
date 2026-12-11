@@ -24,3 +24,4 @@ Every draft in this directory with its status, kept in sync by
 | [Tool description rules](2026-11-04.tool-description-rules.draft.md) | `superseded` |
 | [Project review recommendations](2026-11-06.project-review-recommendations.draft.md) | `draft` |
 | [Premises review: yield before features](2026-11-11.premises-review.draft.md) | `draft` |
+| [Serving account evidence](2026-12-11.serving-account-evidence.draft.md) | `draft` |
