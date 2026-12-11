@@ -1,13 +1,24 @@
 """CodexEngine adapter, bwrap sandbox profile, hook trust, and failure/resume tests."""
 
+import asyncio
 import json
+import os
+import sys
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 import pytest
 from argus_core.accounts import AccountKind, AccountLease, ProxyDelivery
-from argus_worker.runner import ContainerSpec, Mount, build_run_args, check_env
+from argus_worker.runner import (
+    ContainerSpec,
+    DockerCli,
+    Mount,
+    SubprocessDockerProcess,
+    build_run_args,
+    check_env,
+)
 from argus_worker.sessions.base import SessionContext
 from argus_worker.sessions.codex import (
     GUARD_COMMAND,
@@ -17,10 +28,12 @@ from argus_worker.sessions.codex import (
     establish_hook_trust,
     hooks_json,
     require_bwrap,
+    rpc,
 )
 from argus_worker.sessions.engine import ENVIRONMENT, EngineError, Run
-from argus_worker.sessions.exec import ExecResult
+from argus_worker.sessions.exec import DockerExec, ExecResult
 from argus_worker.sessions.wiring import ProxySettings
+from worker_support import ScriptedAppServer
 
 ROOT = Path(__file__).resolve().parents[4]
 SECCOMP = (
@@ -53,6 +66,23 @@ class FakeExec:
 
     async def write_file(self, path: str, content: str, mode: str = "600") -> None:
         self.files[path] = (content, mode)
+
+    async def start(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+    ) -> ScriptedAppServer:
+        env_dict = dict(env or {})
+        check_env(env_dict, (), self.opaque)
+
+        def respond(stdin: str) -> tuple[int, str, str]:
+            self.calls.append((tuple(argv), env_dict, stdin))
+            r = self.handler(tuple(argv), env_dict, stdin)
+            return r.code, r.stdout, r.stderr
+
+        return ScriptedAppServer(respond)
 
     async def run(
         self,
@@ -283,6 +313,195 @@ async def test_establish_hook_trust_fails_closed(
 
     with pytest.raises(EngineError, match=expected_msg):
         await establish_hook_trust(_ctx(FakeExec(handler)), {}, "/ws/inst-1")
+
+
+APP_SERVER = r"""
+import json, os, queue, sys, threading
+
+mode, state_path = sys.argv[1], sys.argv[2]
+lines, eof = queue.Queue(), threading.Event()
+
+def read():
+    for raw in sys.stdin:
+        lines.put(raw)
+    eof.set()
+    lines.put(None)
+
+threading.Thread(target=read, daemon=True).start()
+
+def out(obj):
+    print(obj if isinstance(obj, str) else json.dumps(obj), flush=True)
+
+def state():
+    with open(state_path) as f:
+        return json.load(f)
+
+while (raw := lines.get()) is not None:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    method, mid = msg.get("method"), msg.get("id")
+    st = state()
+    st["calls"].append(method)
+    with open(state_path, "w") as f:
+        json.dump(st, f)
+    if method == "initialize":
+        out({"id": 1, "result": {"userAgent": "inert"}})
+        if eof.is_set():  # like Codex: stdin closed before the request, nothing more
+            sys.exit(0)
+    elif mid == 2:
+        if mode == "hang":
+            threading.Event().wait()
+        if mode == "silent":
+            sys.exit(0)
+        out({"method": "thread/status", "params": {}})
+        out("")
+        out("not json at all")
+        out({"id": 99, "result": {"other": True}})
+        if mode == "error":
+            out({"id": 2, "error": {"code": -32600, "message": "boom"}})
+        elif mode == "malformed":
+            out('{"id": 2, "result": {"data": ')
+        elif mode == "list":
+            out({"id": 2, "result": []})
+        elif method == "hooks/list":
+            out({"id": 2, "result": {"data": [{"cwd": msg["params"]["cwds"][0], "hooks": st["hooks"]}]}})
+        else:
+            edit = msg["params"]["edits"][0]["value"]
+            if st["stick"]:
+                for h in st["hooks"]:
+                    if h["key"] in edit:
+                        h["trustStatus"] = "trusted"
+            with open(state_path, "w") as f:
+                json.dump(st, f)
+            out({"id": 2, "result": {"status": "ok"}})
+        sys.exit(0) if mode == "once" else None
+"""
+
+
+class LocalDocker:
+    """A `DockerCli` that runs the inert app-server script locally instead of
+    `docker exec`, through the production `SubprocessDockerProcess`."""
+
+    def __init__(self, tmp_path: Path, mode: str, hooks: list[dict], stick=True):
+        self.script = tmp_path / "app_server.py"
+        self.script.write_text(APP_SERVER)
+        self.state = tmp_path / "state.json"
+        self.state.write_text(json.dumps({"calls": [], "hooks": hooks, "stick": stick}))
+        self.mode = mode
+        self.starts: list[tuple[str, ...]] = []
+        self.procs: list[asyncio.subprocess.Process] = []
+        self.started = asyncio.Event()
+
+    def calls(self) -> list[str]:
+        return json.loads(self.state.read_text())["calls"]
+
+    async def run(self, *args: str, stdin: str | None = None) -> tuple[int, str, str]:
+        return 0, "", ""
+
+    async def start(self, *args: str) -> SubprocessDockerProcess:
+        self.starts.append(args)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            str(self.script),
+            self.mode,
+            str(self.state),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        self.procs.append(proc)
+        self.started.set()
+        return SubprocessDockerProcess(proc)
+
+
+def _local(tmp_path: Path, mode: str, hooks: list[dict] | None = None, stick=True):
+    docker = LocalDocker(tmp_path, mode, hooks if hooks is not None else [], stick)
+    return docker, _ctx(DockerExec(cast(DockerCli, docker), "ctr"))
+
+
+async def test_rpc_keeps_stdin_open_and_skips_interleaved_messages(
+    tmp_path: Path,
+) -> None:
+    docker, ctx = _local(tmp_path, "once", [_guard_hook()])
+    result = await rpc(ctx, {}, "hooks/list", {"cwds": ["/ws/inst-1"]})
+    assert result["data"][0]["cwd"] == "/ws/inst-1"
+    assert docker.calls() == ["initialize", "initialized", "hooks/list"]
+    assert docker.starts[0] == (
+        "exec",
+        "-i",
+        "ctr",
+        "codex",
+        "app-server",
+        "--listen",
+        "stdio://",
+    )
+    assert docker.procs[0].returncode is not None
+
+
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    [
+        ("error", "hooks/list failed: boom"),
+        ("silent", r"hooks/list returned no response \(exit 0\)"),
+        ("malformed", "malformed response"),
+        ("list", "not an object"),
+    ],
+)
+async def test_rpc_fails_closed(tmp_path: Path, mode: str, message: str) -> None:
+    _docker, ctx = _local(tmp_path, mode)
+    with pytest.raises(EngineError, match=message) as exc:
+        await rpc(ctx, {}, "hooks/list", {"cwds": ["/ws/inst-1"]})
+    assert exc.value.reason == ENVIRONMENT
+    assert str(exc.value).startswith("env_guard_missing: Codex hook trust: ")
+
+
+async def test_rpc_timeout_kills_a_child_that_stays_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("argus_worker.sessions.codex.RPC_TIMEOUT_S", 0.5)
+    docker, ctx = _local(tmp_path, "hang")
+    with pytest.raises(EngineError, match="timed out"):
+        await rpc(ctx, {}, "hooks/list", {"cwds": ["/ws/inst-1"]})
+    assert docker.procs[0].returncode is not None
+    with pytest.raises(ProcessLookupError):
+        os.kill(docker.procs[0].pid, 0)
+
+
+async def test_rpc_cancellation_kills_and_reaps_the_child(tmp_path: Path) -> None:
+    docker, ctx = _local(tmp_path, "hang")
+    task = asyncio.create_task(rpc(ctx, {}, "hooks/list", {"cwds": ["/ws/inst-1"]}))
+    await docker.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert docker.procs[0].returncode is not None
+    with pytest.raises(ProcessLookupError):
+        os.kill(docker.procs[0].pid, 0)
+
+
+async def test_establish_hook_trust_over_held_open_stdin(tmp_path: Path) -> None:
+    docker, ctx = _local(tmp_path, "loop", [_foreign_hook(), _guard_hook()])
+    await establish_hook_trust(ctx, {}, "/ws/inst-1")
+    methods = [c for c in docker.calls() if c not in ("initialize", "initialized")]
+    assert methods == ["hooks/list", "config/batchWrite", "hooks/list"]
+    assert len(docker.starts) == 3
+
+
+@pytest.mark.parametrize(
+    ("hooks", "stick", "message"),
+    [
+        ([_guard_hook()], False, "untrusted after trusting"),
+        ([], True, "not registered"),
+    ],
+)
+async def test_establish_hook_trust_over_stdin_fails_closed(
+    tmp_path: Path, hooks: list[dict], stick: bool, message: str
+) -> None:
+    _docker, ctx = _local(tmp_path, "loop", hooks, stick)
+    with pytest.raises(EngineError, match=message):
+        await establish_hook_trust(ctx, {}, "/ws/inst-1")
 
 
 def test_codex_parse_quota_auth_expired_and_unauth() -> None:

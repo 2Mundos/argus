@@ -277,6 +277,45 @@ async def end_claim(worker: Worker, fake: FakeArgus, ending: str) -> None:
     await worker.beat()
 
 
+class ScriptedAppServer:
+    """An in-memory `DockerProcess` for a Codex app-server. It answers `initialize`
+    (id 1) itself and calls `respond(stdin_text)` -> (code, stdout, stderr) when the
+    request (id 2) arrives; the stdout lines follow, then EOF."""
+
+    def __init__(self, respond) -> None:
+        self.respond = respond
+        self.sent: list[str] = []
+        self.code = 0
+        self.stopped = False
+        self._err = ""
+        self._out: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def send(self, line: str) -> None:
+        self.sent.append(line)
+        msg = json.loads(line)
+        if msg.get("method") == "initialize":
+            self._out.put_nowait(json.dumps({"id": 1, "result": {}}))
+        elif msg.get("id") == 2:
+            self.code, out, self._err = self.respond(
+                "".join(m + "\n" for m in self.sent)
+            )
+            for out_line in out.splitlines():
+                self._out.put_nowait(out_line)
+            self._out.put_nowait(None)
+
+    async def read_line(self) -> str | None:
+        return await self._out.get()
+
+    def stderr_tail(self) -> str:
+        return self._err
+
+    async def wait(self) -> int:
+        return self.code
+
+    async def stop(self, *, grace: float = 0.0) -> None:
+        self.stopped = True
+
+
 class StubDocker:
     """Records every `docker` call. `wait` blocks until the container is killed
     (SIGTERM only when `honors_sigterm`), or returns an exit code set in `exits`."""

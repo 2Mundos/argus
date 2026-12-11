@@ -7,6 +7,7 @@ stub. The container never gets the Docker socket and never gets a host-held secr
 """
 
 import asyncio
+import contextlib
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -69,10 +70,92 @@ class ContainerSpec:
     host_gateway: bool = False  # resolve host.docker.internal to the Docker host
 
 
+class DockerProcess(Protocol):
+    """A started `docker <args>` with stdin open: line-oriented, bounded, killable."""
+
+    async def send(self, line: str) -> None:
+        """Write one line (a newline is added) to stdin; a closed pipe is ignored."""
+        ...
+
+    async def read_line(self) -> str | None:
+        """The next stdout line, or None once stdout is closed."""
+        ...
+
+    def stderr_tail(self) -> str:
+        """The last bytes of stderr read so far (bounded)."""
+        ...
+
+    async def wait(self) -> int:
+        """The exit code, once the process has exited."""
+        ...
+
+    async def stop(self, *, grace: float = 0.0) -> None:
+        """Close stdin, give the process `grace` seconds to exit, then kill and reap."""
+        ...
+
+
 class DockerCli(Protocol):
     async def run(self, *args: str, stdin: str | None = None) -> tuple[int, str, str]:
         """Run `docker <args>`: (exit code, stdout, stderr). `stdin` is piped in."""
         ...
+
+    async def start(self, *args: str) -> DockerProcess:
+        """Spawn `docker <args>` with stdin open, for a request/response exchange."""
+        ...
+
+
+STDERR_KEEP = 4096
+STDOUT_LINE_LIMIT = 16 * 1024 * 1024
+
+
+class SubprocessDockerProcess:
+    def __init__(self, proc: asyncio.subprocess.Process) -> None:
+        self._proc = proc
+        self._err = bytearray()
+        self._drain = asyncio.create_task(self._drain_stderr())
+
+    async def _drain_stderr(self) -> None:
+        stream = self._proc.stderr
+        assert stream is not None
+        while chunk := await stream.read(4096):
+            self._err += chunk
+            del self._err[:-STDERR_KEEP]
+
+    async def send(self, line: str) -> None:
+        stdin = self._proc.stdin
+        assert stdin is not None
+        # a gone process is reported by the reader as its exit
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            stdin.write(line.encode() + b"\n")
+            await stdin.drain()
+
+    async def read_line(self) -> str | None:
+        stdout = self._proc.stdout
+        assert stdout is not None
+        line = await stdout.readline()
+        return line.decode(errors="replace") if line else None
+
+    def stderr_tail(self) -> str:
+        return bytes(self._err).decode(errors="replace")
+
+    async def wait(self) -> int:
+        return await self._proc.wait()
+
+    async def stop(self, *, grace: float = 0.0) -> None:
+        stdin = self._proc.stdin
+        if stdin is not None:
+            with contextlib.suppress(OSError):
+                stdin.close()
+        try:
+            if grace > 0 and self._proc.returncode is None:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._proc.wait(), grace)
+        finally:
+            if self._proc.returncode is None:
+                self._proc.kill()
+            await self._proc.wait()
+            self._drain.cancel()
+            await asyncio.gather(self._drain, return_exceptions=True)
 
 
 class SubprocessDocker:
@@ -86,6 +169,17 @@ class SubprocessDocker:
         )
         out, err = await proc.communicate(stdin.encode() if stdin is not None else None)
         return proc.returncode or 0, out.decode(), err.decode()
+
+    async def start(self, *args: str) -> DockerProcess:
+        proc = await asyncio.create_subprocess_exec(
+            "docker",
+            *args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=STDOUT_LINE_LIMIT,
+        )
+        return SubprocessDockerProcess(proc)
 
 
 class DockerError(RuntimeError):

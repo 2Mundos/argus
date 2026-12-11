@@ -473,6 +473,8 @@ if mode == "codex" and sys.argv[1:2] == ["app-server"]:
                 }}]
             }}
             print(json.dumps({{"id": mid, "result": res}}), flush=True)
+        elif method == "initialize":
+            print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
         elif method == "config/batchWrite":
             state_file.parent.mkdir(parents=True, exist_ok=True)
             state_file.write_text("trusted")
@@ -580,6 +582,36 @@ else:
         p.chmod(0o755)
 
 
+class _LocalProcess:
+    """A local subprocess as a `DockerProcess` (stdin held open until `stop`)."""
+
+    def __init__(self, proc: asyncio.subprocess.Process) -> None:
+        self.proc = proc
+
+    async def send(self, line: str) -> None:
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(line.encode() + b"\n")
+        await self.proc.stdin.drain()
+
+    async def read_line(self) -> str | None:
+        assert self.proc.stdout is not None
+        raw = await self.proc.stdout.readline()
+        return raw.decode(errors="replace") if raw else None
+
+    def stderr_tail(self) -> str:
+        return ""
+
+    async def wait(self) -> int:
+        return await self.proc.wait()
+
+    async def stop(self, *, grace: float = 0.0) -> None:
+        assert self.proc.stdin is not None
+        self.proc.stdin.close()
+        if self.proc.returncode is None:
+            self.proc.kill()
+        await self.proc.wait()
+
+
 class _LocalExecDocker:
     """`DockerCli` stub running `docker exec` locally against a mapped container root."""
 
@@ -607,6 +639,44 @@ class _LocalExecDocker:
             )
         )
 
+    def _local_exec(self, args: tuple[str, ...]):
+        """Parse a `docker exec` into (argv, cwd, env) mapped to the local root."""
+        exec_env: dict[str, str] = {}
+        cwd: str | None = None
+        i = 1
+        while i < len(args):
+            a = args[i]
+            if a == "-i":
+                i += 1
+            elif a == "-w" and i + 1 < len(args):
+                cwd = args[i + 1]
+                i += 2
+            elif a == "-e" and i + 1 < len(args):
+                k, _, v = args[i + 1].partition("=")
+                exec_env[k] = v
+                i += 2
+            else:
+                break
+        argv = [self._remap(x) for x in args[i + 1 :]]
+        merged = dict(self._base_env)
+        merged.update(exec_env)
+        remapped_env = {k: self._remap(v) for k, v in merged.items()}
+        self.exec_envs.append(dict(remapped_env))
+        remapped_env["PATH"] = f"{self.shim_bin}:{os.environ.get('PATH', '')}"
+        return argv, cwd, remapped_env
+
+    async def start(self, *args: str) -> _LocalProcess:
+        argv, cwd, env = self._local_exec(args)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=cwd,
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        return _LocalProcess(proc)
+
     async def run(self, *args: str, stdin: str | None = None) -> tuple[int, str, str]:
         verb = args[0]
         if verb == "ps":
@@ -633,28 +703,7 @@ class _LocalExecDocker:
         if verb == "inspect":
             return 0, "false\n", ""
         if verb == "exec":
-            exec_env: dict[str, str] = {}
-            cwd: str | None = None
-            i = 1
-            while i < len(args):
-                a = args[i]
-                if a == "-i":
-                    i += 1
-                elif a == "-w" and i + 1 < len(args):
-                    cwd = args[i + 1]
-                    i += 2
-                elif a == "-e" and i + 1 < len(args):
-                    k, _, v = args[i + 1].partition("=")
-                    exec_env[k] = v
-                    i += 2
-                else:
-                    break
-            argv = [self._remap(x) for x in args[i + 1 :]]
-            merged = dict(self._base_env)
-            merged.update(exec_env)
-            remapped_env = {k: self._remap(v) for k, v in merged.items()}
-            self.exec_envs.append(dict(remapped_env))
-            remapped_env["PATH"] = f"{self.shim_bin}:{os.environ.get('PATH', '')}"
+            argv, cwd, remapped_env = self._local_exec(args)
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 cwd=cwd,

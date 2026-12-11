@@ -30,6 +30,7 @@ from worker_support import (
     AGENT_TOKEN,
     BOOTSTRAP,
     FakeArgus,
+    ScriptedAppServer,
     StubDocker,
     task_json,
 )
@@ -403,6 +404,10 @@ class _ScriptedExecDocker(StubDocker):
             self.exec_calls.append(args)
             return self.exec_handler(args, stdin)
         return await super().run(*args)
+
+    async def start(self, *args: str) -> ScriptedAppServer:
+        self.exec_calls.append(args)
+        return ScriptedAppServer(lambda stdin: self.exec_handler(args, stdin))
 
 
 async def test_worker_loop_drives_native_codex_with_bwrap_and_no_secret_leak() -> None:

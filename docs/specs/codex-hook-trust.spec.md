@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-13
-updated: 2026-11-29
+updated: 2026-12-11
 ---
 
 # Codex hook trust
@@ -48,6 +48,18 @@ memory `SessionStart` hooks it registers.
   expected hook is not listed, is disabled, has an unknown trust status or hash, or is
   not `trusted` after the write. Hooks that are not ours are reported and left
   untrusted.
+- **Native worker RPC.** The native worker (`apps/worker`, `sessions/codex.py`)
+  runs the same trust step through `docker exec -i ... codex app-server --listen
+  stdio://`, one process per call. Codex exits when stdin closes, so the exchange
+  holds stdin open: send `initialize` (id 1), wait for its response, send
+  `initialized`, send the request (id 2), and close stdin and reap the process only
+  after the id 2 response (or a failure). Output is newline-delimited JSON; blank
+  lines, non-JSON lines, notifications and other ids are skipped. The whole exchange
+  is bounded by `RPC_TIMEOUT_S`, stderr is drained concurrently and only a bounded,
+  sanitized tail appears in errors, and cancellation kills and reaps the child. It
+  fails closed (`env_guard_missing`) on: exit or EOF before the response (including
+  exit 0), a JSON-RPC error, a malformed or non-object response for the id, and a
+  timeout. The same trust validation applies as above.
 - **Opt-out.** `ARGUS_COMMAND_GUARD=0|off` still turns the guard off: the hook stays
   trusted and the script allows every command. `install.sh` adds the variable to the
   Codex environment allowlist so it reaches the hook.
@@ -70,6 +82,10 @@ memory `SessionStart` hooks it registers.
   the current execution pool: no `bwrap` on PATH, and `unshare -U` is denied. It needs a
   node that provides the `codex-bwrap` profile and an image digest; until it exits 0
   there, the installed provider is unproven.
+
+- The native worker's held-open exchange is proven only against an inert local
+  stand-in for the app-server. The operator-run probe against the released agent image
+  is unverified, and no live Codex session has been proven.
 
 # 5. Constraints
 
