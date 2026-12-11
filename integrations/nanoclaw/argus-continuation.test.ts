@@ -16,6 +16,8 @@ import {
   type ArgusTask,
   completionPayload,
   createArgusAdapter,
+  foreignChecklistIds,
+  missingChecklistNudge,
   OPERATING_RULES,
   parseFramedUntrustedTaskData,
   parseReply,
@@ -138,6 +140,50 @@ describe("renderTask: effective contract versus history", () => {
     const broken = completionPayload('{"summary": "ok", "data": {');
     expect(broken.malformed).toBe(true);
     expect(completionPayload("all done")).toEqual({ summary: "all done" });
+  });
+
+  it("a COMPLETE without usable checklist entries is nudged with the open ids, never inferred done", () => {
+    const base = fixture("ca2-resume");
+    const claim = (state: "structured" | "unstructured", statuses: string[]) =>
+      ({
+        ...base,
+        continuation: {
+          ...base.continuation,
+          checklist_state: state,
+          checklist: statuses.map((status, n) => ({ id: `it${n}`, text: `t${n}`, status })),
+        },
+      }) as unknown as ArgusTask;
+    const open = claim("structured", ["done", "pending", "verification_missing"]);
+    // Prose, JSON without a checklist, and only-invalid entries all carry no report.
+    const bad = completionPayload(
+      '{"summary":"x","checklist":[{"id":"it1","status":"finished"},{"status":"done"},{"id":"it2"}]}',
+    );
+    for (const r of [completionPayload("all done, tests pass").checklist, bad.checklist]) {
+      expect(r).toBeUndefined();
+      const text = missingChecklistNudge(open, r) ?? "";
+      expect(text).toContain("it1, it2");
+      expect(text).not.toContain("it0,");
+      expect(text).toContain(
+        '"checklist":[{"id":"<id>","status":"done|pending|verification_missing"',
+      );
+    }
+    // A valid report (done with evidence) passes; a done without evidence is the server's call.
+    const ok = completionPayload(
+      '{"summary":"x","checklist":[{"id":"it1","status":"done","evidence":"pytest: 3 passed"}]}',
+    );
+    expect(ok.checklist).toEqual([{ id: "it1", status: "done", evidence: "pytest: 3 passed" }]);
+    expect(missingChecklistNudge(open, ok.checklist)).toBeNull();
+    const bare = completionPayload('{"summary":"x","checklist":[{"id":"it1","status":"done"}]}');
+    expect(bare.checklist).toEqual([{ id: "it1", status: "done" }]);
+    // Foreign ids are caught separately and never counted as a report for held items.
+    expect(foreignChecklistIds(open, [{ id: "zzz", status: "done", evidence: "e" }])).toEqual([
+      "zzz",
+    ]);
+    // Nothing open, unstructured, or no contract: unchanged behaviour.
+    expect(missingChecklistNudge(claim("structured", ["done"]), undefined)).toBeNull();
+    expect(missingChecklistNudge(claim("structured", []), undefined)).toBeNull();
+    expect(missingChecklistNudge(claim("unstructured", ["pending"]), undefined)).toBeNull();
+    expect(missingChecklistNudge(null, undefined)).toBeNull();
   });
 
   it("an older server without a contract is told to check for existing work, not to implement blindly", () => {
@@ -484,7 +530,15 @@ describe("Argus channel: claim -> preflight -> render -> reply", () => {
     expect(h.inbound[1].content.text).toContain("already answered");
     expect(h.inbound[1].content.text).toContain("Yes, QA on Stage");
     expect(fake.calls.some((c) => c.path === `/tasks/${task.id}/fail`)).toBe(false);
-    // the task is still in flight: a COMPLETE still reaches Argus
+    // the task is still in flight: a prose COMPLETE is nudged once (open structured items),
+    // the repeat goes through and Argus records the items as unverified
+    await h.adapter.deliver("local", h.thread(), {
+      kind: "chat",
+      content: { text: "COMPLETE: qa done" },
+    });
+    await until(() => h.inbound.length === 3);
+    expect(h.inbound[2].content.text).toContain("carried no checklist");
+    expect(fake.calls.some((c) => c.path === `/tasks/${task.id}/complete`)).toBe(false);
     await h.adapter.deliver("local", h.thread(), {
       kind: "chat",
       content: { text: "COMPLETE: qa done" },

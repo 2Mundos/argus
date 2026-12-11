@@ -1597,7 +1597,7 @@ function environmentLine(c: ContinuationContract | null | undefined): string[] {
 }
 
 const CHECKLIST_CONTRACT =
-  "Your COMPLETE payload must carry `checklist: [{id, status, evidence}]` with one entry per acceptance id above (only those ids); `status: done` requires non-empty `evidence` naming the command and its real output; prose in the summary is not evidence.";
+  "Your COMPLETE payload must carry `checklist: [{id, status, evidence}]` with one entry per acceptance id above (only those ids); `status: done` requires non-empty `evidence` naming the command and its real output; prose in the summary is not evidence. A COMPLETE without a checklist leaves every item unverified.";
 
 /** The nudge for a COMPLETE the server rejected as `acceptance_unmet`: names the ids still open. */
 export function acceptanceUnmetNudge(message: string, claim: ArgusTask | null): string {
@@ -1607,6 +1607,22 @@ export function acceptanceUnmetNudge(message: string, claim: ArgusTask | null): 
   return `[Argus] Your COMPLETE was rejected: ${message}. ${
     ids.length > 0 ? `Open acceptance ids: ${ids.join(", ")}. ` : ""
   }Complete again in this same attempt with \`checklist: [{id, status, evidence}]\`, one entry per id; \`status: done\` needs non-empty \`evidence\` with the command and its real output.`;
+}
+
+/**
+ * The nudge for a COMPLETE that carries no usable checklist while a structured one is open.
+ * Prose is never read as satisfaction: without entries every open item stays unverified, so the
+ * worker is told the exact form once instead of finding out from the review.
+ */
+export function missingChecklistNudge(
+  claim: Pick<ArgusTask, "continuation"> | null,
+  reports: ChecklistReport[] | undefined,
+): string | null {
+  const c = claim?.continuation;
+  if (!c || c.checklist_state !== "structured" || reports?.length) return null;
+  const open = c.checklist.filter((i) => i.status !== "done").map((i) => i.id);
+  if (open.length === 0) return null;
+  return `[Argus] Your COMPLETE carried no checklist, so every acceptance item is still unverified (prose in the summary is not evidence). Open acceptance ids: ${open.join(", ")}. Send it again in this same attempt as \`COMPLETE:\` followed by {"summary":"...","checklist":[{"id":"<id>","status":"done|pending|verification_missing","evidence":"..."}]}, one entry per open id; \`done\` needs non-empty \`evidence\` with the command and its real output. Use \`pending\` or \`verification_missing\` for what you could not prove.`;
 }
 
 function contractLines(task: ArgusTask): string[] {
@@ -2383,6 +2399,7 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
   let attached = new Map<string, { name: string; sha: string; role?: string | null }>();
   let attachFailures: string[] = [];
   let resends = 0;
+  const checklistNudged = new Set<string>();
   let account: { id: string; name: string; provider: string } | null = null;
   let executor: { id: string; name: string; provider: string } | null = null;
   /** The attempt's one forced credential refresh after an agy 401 was spent. */
@@ -6488,6 +6505,16 @@ export function createArgusAdapter(cfg: ArgusConfig): ChannelAdapter {
               task.attempt,
               `[Argus] Your COMPLETE was not sent: checklist ids ${foreign.join(", ")} do not belong to task ${task.id}. Report only its own ids (${(currentClaim?.continuation?.checklist ?? []).map((i) => i.id).join(", ")}) with evidence gathered for this task.`,
             );
+            return undefined;
+          }
+          const nudgeKey = `${task.id}:${task.attempt}`;
+          const missing = missingChecklistNudge(claim, result.checklist);
+          if (missing && resends < MAX_RESENDS && !checklistNudged.has(nudgeKey)) {
+            // Once per attempt and bounded: the next COMPLETE goes through and the server
+            // records the open items as verification_missing, so the task is never stuck.
+            checklistNudged.add(nudgeKey);
+            resends += 1;
+            await injectTask(task.id, task.attempt, missing);
             return undefined;
           }
           await completeWithResult(
