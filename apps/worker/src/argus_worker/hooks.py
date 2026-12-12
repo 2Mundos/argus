@@ -713,6 +713,11 @@ class NativeAttemptHooks:
         self._executor_recovery_pending = False
         return pending
 
+    def on_deliverable_missing(self) -> None:
+        """Argus refused a COMPLETE for a missing deliverable: forget the PR URLs
+        relayed so far so the next mention is relayed and verified again."""
+        self._pr_relayed = set()
+
     async def before_terminal(
         self, task: ClaimedTask, container: str, kind: str, text: str | None
     ) -> str | None:

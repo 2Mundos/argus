@@ -224,13 +224,76 @@ async def test_a_rejected_report_nudges_the_session_once_then_retries() -> None:
     ]
 
 
+async def test_a_complete_without_the_deliverable_nudges_the_session_to_deliver() -> (
+    None
+):
+    # A pr_green task whose COMPLETE names no PR: Argus answers 422 deliverable_missing.
+    # The session is told what is missing and completes again in the same attempt,
+    # even after an earlier nudge; it is never failed as a channel_error.
+    fake = fake_with_task()
+    missing = err(
+        422,
+        "deliverable_missing",
+        "deliverable pr_green is not met: open a pull request and report it",
+    )
+    fake.on(
+        COMPLETE,
+        err(422, "validation_failed", "bad", ["checklist missing"]),
+        missing,
+        missing,
+    )
+    session = ScriptedSession([done("a"), done("b"), done("c"), done("d")])
+    worker, _, _ = make_worker(fake, [session])
+    await worker.run()
+
+    assert FAIL not in fake.seen()
+    assert [b["result"]["summary"] for b in fake.bodies(COMPLETE)] == list("abcd")
+    nudge = session.injected[1]
+    assert "deliverable pr_green is not met" in nudge
+    assert "complete again in this attempt" in nudge
+
+
+async def test_a_deliverable_that_stays_missing_fails_the_task_with_the_reason() -> (
+    None
+):
+    fake = fake_with_task()
+    missing = err(422, "deliverable_missing", "deliverable pr_green is not met: x")
+    fake.on(COMPLETE, *([missing] * 6))
+    session = ScriptedSession([done(str(i)) for i in range(6)])
+    worker, _, _ = make_worker(fake, [session])
+    await worker.run()
+
+    assert len(session.injected) == 3
+    body = fake.bodies(FAIL)[0]
+    assert body["reason"] == "channel_error"
+    assert body["error"].startswith("The worker's reply could not be delivered")
+    assert "(422 deliverable_missing)" in body["error"]
+    assert "deliverable pr_green is not met" in body["error"]
+
+
 async def test_a_permanent_rejection_fails_the_task_as_channel_error() -> None:
     fake = fake_with_task()
     fake.on(COMPLETE, err(400, "bad_request", "malformed"))
     worker, _, _ = make_worker(fake, [ScriptedSession([done()])])
     await worker.run()
 
-    assert fake.bodies(FAIL)[0]["reason"] == "channel_error"
+    body = fake.bodies(FAIL)[0]
+    assert body["reason"] == "channel_error"
+    assert body["error"] == (
+        "The worker's reply could not be delivered (400 bad_request): malformed"
+    )
+
+
+async def test_native_hooks_clear_pr_relay_memory_on_deliverable_missing() -> None:
+    from unittest.mock import MagicMock
+
+    from argus_worker.hooks import NativeAttemptHooks
+
+    hooks = NativeAttemptHooks(MagicMock(), group_dir="/tmp/unused")
+    url = "https://github.com/acme/widget/pull/7"
+    hooks._pr_relayed.add(url)
+    hooks.on_deliverable_missing()
+    assert hooks._pr_relayed == set()
 
 
 async def test_a_session_that_ends_without_a_directive_is_session_lost() -> None:
