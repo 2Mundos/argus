@@ -212,26 +212,39 @@ served the run: what the provider reported stays separate, in `observed_model` a
 `observed_evidence` (the harness execution of that attempt, `not_reported` when
 none; see 3.1). Usage rows (`account_usage`) are self-reported and never feed it.
 
-- **Record.** `attempt_accounts` (migration `0106`) is append-only: one row per
-  engine lease taken for an attempt, written in the write transaction that takes
-  the lease (`accounts.lease`) or claims with a held or chain lease. It holds
-  task, attempt, lease id, account id and name, provider, `role`, `leased_at`,
-  `released_at`, `release_reason` and `configured_model` (the task's harness pin,
-  else the custom account's engine model; never a worker report). Ids, names and
-  provider only: no config, host or credential. A failover or re-lease appends a
-  row; a database trigger closes only the matching row when its lease ends
-  (release, replacement, route advance), so no release path can erase or rewrite it.
+- **Record.** `attempt_accounts` (migrations `0106`, `0107`) is append-only: one row
+  per engine lease taken for an attempt, written in the write transaction that takes
+  the lease (`accounts.lease`) or claims with a held or chain lease. It is unique per
+  attempt snapshot and lease, so an agent's held lease serving a second task, or a
+  second attempt of one task, records a row for each; a record is never found through
+  another attempt's. It holds task, attempt, lease id, account id and name, provider,
+  `role`, `leased_at`, `released_at`, `release_reason` and `configured_model` (the
+  task's harness pin, else the custom account's engine model; never a worker report).
+  Ids, names and provider only: no config, host or credential. A failover or re-lease
+  appends a row; a database trigger closes the open rows of a lease when it ends
+  (release, replacement, route advance), so `released_at` is when the lease ended, not
+  when one task stopped using it, and no release path can erase or rewrite a row.
+- **Voided claims.** A claim voided by the runtime prepare step (no executor started,
+  the attempt number is handed back) drops its attempt snapshot. Its records stay as
+  selection evidence of what Argus leased, detached from any attempt
+  (`task_attempt_id` NULL, `ON DELETE SET NULL`), so no read shows them and the
+  re-claim of that attempt number records its own lease afresh. They are not proof the
+  provider served anything.
 - **Why a table, not `model_selections`.** That timeline is written by the lease
   holder or on switches, models are optional there, and it has no lease key or
   release. A lease-keyed row is exact, cannot be forged by a worker report, and
   survives account deletion (no foreign key to `accounts`).
 - **Read.** While the task is `claimed` and the agent holds the lease: the live
-  lease (`source: "lease"`). Otherwise the latest record of the latest attempt
-  (`source: "attempt"`, with `attempt`, `leased_at`, `released_at`,
-  `release_reason`). `null` means unknown: no lease was taken for that attempt,
-  or it predates the record. Nothing is backfilled or inferred from usage, later
-  leases or the current account, and a new attempt does not show the previous
-  one's account.
+  lease (`source: "lease"`) when the attempt's own latest record names it, or in the
+  claim response, before the attempt row exists. An agent shares one engine lease
+  across its claims, so a lease replaced while it worked on another claim, or an
+  attempt with no record (the `0106` schema could suppress one for a held lease, and
+  `0107` cannot rebuild it), is not read as the live lease. Otherwise the latest
+  record of the latest attempt (`source: "attempt"`, with `attempt`, `leased_at`,
+  `released_at`, `release_reason`). `null` means unknown: no lease was taken for that
+  attempt, or no record attributes one. Nothing is backfilled or inferred from usage,
+  the task's pin, later leases or the current account, and a new attempt does not
+  show the previous one's account.
 - **Scope.** The field is part of the task read, so it has the task read's scope
   (a worker reads only tasks it leased).
 
@@ -245,8 +258,8 @@ none; see 3.1). Usage rows (`account_usage`) are self-reported and never feed it
 
 - Single node, SQLite, no new service. Writes go through `Database.write()`,
   time is `tx.now`, no network inside the transaction.
-- Additive migration only; tasks created before it keep working with unknown
-  values.
+- Migrations keep every existing row (`0107` rebuilds `attempt_accounts` copying them
+  unchanged); tasks created before them keep working with unknown values.
 - Authorization matches existing endpoints: reads for any token, writes for the
   lease holder.
 

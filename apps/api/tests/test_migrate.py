@@ -579,3 +579,66 @@ async def test_claim_selects_pause_decision_id_on_hand_repaired_database(
         claimed = await tasks.claim(tx, "a", [])
     await db.close()
     assert claimed is not None
+
+
+async def test_0107_keeps_attempt_accounts_and_detaches_them_with_a_dropped_snapshot(
+    tmp_path: Path,
+) -> None:
+    path, migrations = tmp_path / "argus.db", load_migrations()
+    db = await Database.open(path, migrations=migrations[:106])
+    await insert_project(db)
+    await insert_agent(db, "a")
+    async with db.write() as tx:
+        task = await tasks.create_task(
+            tx, TaskCreate(project="demo", title="t"), "admin:test"
+        )
+        await tasks.claim(tx, "a", [])
+        await tx.conn.execute(
+            "INSERT INTO attempt_accounts (id, task_id, task_attempt_id, attempt,"
+            " lease_id, account_id, account_name, provider, role, configured_model,"
+            " leased_at, released_at, release_reason) SELECT 41, ?, id, 1, 'lease-1',"
+            " 'acc-1', 'acct', 'anthropic', 'engine', 'm', 'T1', 'T2', 'replaced'"
+            " FROM task_attempts WHERE task_id = ?",
+            (task.id, task.id),
+        )
+        async with tx.conn.execute("SELECT * FROM attempt_accounts") as cur:
+            before = [tuple(r) for r in await cur.fetchall()]
+    await db.close()
+
+    db = await Database.open(path, migrations=migrations)
+    async with db.write() as tx:
+        async with tx.conn.execute("SELECT * FROM attempt_accounts") as cur:
+            assert [tuple(r) for r in await cur.fetchall()] == before
+        [snap] = await (
+            await tx.conn.execute(
+                "SELECT id FROM task_attempts WHERE task_id = ?", (task.id,)
+            )
+        ).fetchall()
+        # The same lease may serve another attempt; one record per attempt and lease.
+        await tx.conn.execute(
+            "INSERT INTO task_attempts (task_id, attempt, agent_id, claimed_at, definition)"
+            " VALUES (?, 2, 'a', 'T3', '{}')",
+            (task.id,),
+        )
+        insert = (
+            "INSERT INTO attempt_accounts (task_id, task_attempt_id, attempt, lease_id,"
+            " account_id, account_name, provider, role, leased_at)"
+            " VALUES (?, ?, ?, 'lease-1', 'acc-1', 'acct', 'anthropic', 'engine', 'T3')"
+        )
+        await tx.conn.execute(insert, (task.id, snap[0] + 1, 2))
+        with pytest.raises(aiosqlite.IntegrityError):
+            await tx.conn.execute(insert, (task.id, snap[0] + 1, 2))
+        # Dropping a snapshot detaches its records instead of failing or deleting.
+        await tx.conn.execute("DELETE FROM task_attempts WHERE id = ?", (snap[0] + 1,))
+        async with tx.conn.execute(
+            "SELECT task_attempt_id, lease_id, account_name FROM attempt_accounts"
+            " WHERE attempt = 2"
+        ) as cur:
+            assert [tuple(r) for r in await cur.fetchall()] == [
+                (None, "lease-1", "acct")
+            ]
+        async with tx.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'attempt_accounts_released'"
+        ) as cur:
+            assert await cur.fetchone() is not None
+    await db.close()

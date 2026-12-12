@@ -164,7 +164,8 @@ async def _serving_account(
     conn: aiosqlite.Connection, row: aiosqlite.Row
 ) -> ServingAccount | None:
     """The engine account Argus selected for the task's latest attempt (name only, no
-    secret): the live lease while claimed, else the record kept at lease time. None
+    secret): the live lease while claimed (only when this attempt's record names it),
+    else the record kept at lease time. None
     is unknown (no lease was taken, or the attempt predates the record); nothing is
     inferred from usage, later leases or the current account."""
     async with conn.execute(
@@ -175,8 +176,10 @@ async def _serving_account(
         (row["id"], row["id"]),
     ) as cur:
         rec = await cur.fetchone()
-    if rec is not None and row["state"] == S.CLAIMED and rec["ta"] != row["attempt"]:
-        rec = None  # the claim response is read before its attempt row exists
+    # The claim response is read before its attempt row exists: no snapshot yet.
+    snapshot = rec is not None and rec["ta"] == row["attempt"]
+    if rec is not None and row["state"] == S.CLAIMED and not snapshot:
+        rec = None
     if row["state"] == S.CLAIMED:
         async with conn.execute(
             "SELECT l.id AS lease_id, l.leased_at, a.id, a.name, a.provider, a.config"
@@ -185,7 +188,14 @@ async def _serving_account(
             (row["assignee_agent_id"],),
         ) as cur:
             acc = await cur.fetchone()
-        if acc is not None:
+        # An agent shares one engine lease across its claims, and a replacement taken
+        # for one claim is not another's. Once the attempt exists, the live lease is
+        # shown only when this attempt's own latest record names it; any other case
+        # (replaced, or no record: the 0106 schema could drop one, and 0107 cannot
+        # rebuild it) reads the record, else unknown. Nothing is inferred from pins.
+        if acc is not None and (
+            not snapshot or (rec is not None and rec["lease_id"] == acc["lease_id"])
+        ):
             config = (
                 CustomConfig.model_validate_json(acc["config"])
                 if acc["config"]
