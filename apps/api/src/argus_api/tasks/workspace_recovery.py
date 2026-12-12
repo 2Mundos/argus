@@ -72,8 +72,8 @@ _ATTEMPT_SQL = (
     " a.runtime, p.name AS pool_name"
     " FROM task_attempts ta"
     " JOIN agents a ON a.id = ta.agent_id"
-    " JOIN instances i ON i.id = a.instance_id"
-    " JOIN pools p ON p.name = i.pool"
+    " LEFT JOIN instances i ON i.id = a.instance_id"
+    " LEFT JOIN pools p ON p.name = i.pool"
     " WHERE ta.task_id = ? AND ta.attempt = ?"
 )
 
@@ -97,21 +97,70 @@ async def _attempt_row(
     return row
 
 
-async def _pool_nanoclaw(conn: aiosqlite.Connection, pool_name: str) -> dict:
+async def _pool_store(
+    conn: aiosqlite.Connection, pool_name: str | None
+) -> tuple[str, dict]:
+    """The runtime (`nanoclaw` or `worker`) and its options for an attempt's pool.
+
+    A native worker registers without an instance row (native-worker spec 3.6), so
+    its attempts carry no pool: they resolve to the `worker` pools the host launcher
+    registered, which share one workspaces root and one recovery store."""
+    if pool_name is None:
+        return "worker", await _native_worker_options(conn)
     async with conn.execute(
-        "SELECT config FROM pools WHERE name = ?", (pool_name,)
+        "SELECT runtime, config FROM pools WHERE name = ?", (pool_name,)
+    ) as cur:
+        row = await cur.fetchone()
+    runtime = row["runtime"] if row else None
+    opts = json.loads(row["config"]).get(runtime) if row else None
+    if runtime not in ("nanoclaw", "worker") or not isinstance(opts, dict):
+        raise ValidationFailedError("task worker is not on a nanoclaw or worker pool")
+    return runtime, opts
+
+
+async def _native_worker_options(conn: aiosqlite.Connection) -> dict:
+    """The options of the `worker` pools that configure a recovery store, when they
+    all name the same store; an empty dict when none does."""
+    async with conn.execute(
+        "SELECT config FROM pools WHERE runtime = 'worker' ORDER BY name"
+    ) as cur:
+        configs = [json.loads(r["config"]).get("worker") or {} async for r in cur]
+    stores = {
+        (_recovery_root(w), w.get("workspaces_root"))
+        for w in configs
+        if _recovery_root(w)
+    }
+    if len(stores) > 1:
+        raise ValidationFailedError(
+            "native worker pools name different workspace recovery stores"
+        )
+    return next((w for w in configs if _recovery_root(w)), {})
+
+
+async def recovery_root_for_task(conn: aiosqlite.Connection, task_id: str) -> str:
+    """The recovery store of the pool that ran the task's newest attempt."""
+    async with conn.execute(
+        "SELECT p.name AS pool_name FROM task_attempts ta"
+        " JOIN agents a ON a.id = ta.agent_id"
+        " LEFT JOIN instances i ON i.id = a.instance_id"
+        " LEFT JOIN pools p ON p.name = i.pool"
+        " WHERE ta.task_id = ? ORDER BY ta.id DESC LIMIT 1",
+        (task_id,),
     ) as cur:
         row = await cur.fetchone()
     if row is None:
-        raise ValidationFailedError("task worker is not on a nanoclaw pool")
-    nc = json.loads(row["config"]).get("nanoclaw")
-    if not isinstance(nc, dict):
-        raise ValidationFailedError("task worker is not on a nanoclaw pool")
-    return nc
+        raise NotFoundError(f"task not found: {task_id}")
+    _runtime, opts = await _pool_store(conn, row["pool_name"])
+    root = _recovery_root(opts)
+    if not root:
+        raise ValidationFailedError(
+            "workspace recovery is not configured for this pool"
+        )
+    return root
 
 
-def _recovery_root(nc: dict) -> str | None:
-    root = nc.get("workspace_recovery_dir")
+def _recovery_root(opts: dict) -> str | None:
+    root = opts.get("workspace_recovery_dir")
     return root if isinstance(root, str) and root else None
 
 
@@ -166,6 +215,43 @@ def resolve_paths(
     return base, workspace
 
 
+def resolve_worker_paths(
+    workspaces_root: str, instance: str | None, task_id: str
+) -> tuple[Path, Path]:
+    """The native worker's group directory (`<workspaces_root>/<instance>`) and the
+    task workspace under it. Without `instance`, the one group holding the task
+    workspace; paths are built from listing entries, as in `resolve_paths`."""
+    task = _segment(task_id, "task id", UUID)
+    if not os.path.isabs(workspaces_root):
+        raise ValidationFailedError("pool has no absolute workspaces_root")
+    root = Path(os.path.abspath(workspaces_root))
+    if instance is not None:
+        names = [_segment(instance, "instance", GROUP_NAME)]
+    else:
+        try:
+            names = sorted(n for n in os.listdir(root) if GROUP_NAME.match(n))
+        except OSError as exc:
+            raise ValidationFailedError("workspaces root missing") from exc
+    found: list[tuple[Path, Path]] = []
+    for name in names:
+        base = _listed_entry(root, name)
+        try:
+            workspace = _listed_entry(base / "task-workspaces", task)
+        except ValidationFailedError:
+            if instance is not None:
+                raise
+            continue
+        if base.is_dir() and workspace.is_dir():
+            found.append((base, workspace))
+    if len(found) != 1:
+        raise ValidationFailedError(
+            "source task workspace missing"
+            if not found
+            else "source task workspace ambiguous: name source_instance_id"
+        )
+    return found[0]
+
+
 async def list_for_task(
     conn: aiosqlite.Connection, task_id: str, recovery_root: str
 ) -> list[WorkspacePreservationSummary]:
@@ -216,20 +302,32 @@ async def preserve(
         row = await _attempt_row(
             conn, task_id, body.attempt, body.source_instance_id if trigger else None
         )
-        instance_id = body.source_instance_id or row["instance_id"]
-        if not instance_id:
-            raise ValidationFailedError("source instance unknown")
-        nc = await _pool_nanoclaw(conn, row["pool_name"])
-        recovery_root = _recovery_root(nc)
+        runtime, opts = await _pool_store(conn, row["pool_name"])
+        recovery_root = _recovery_root(opts)
         if not recovery_root:
             raise ValidationFailedError("pool has no workspace_recovery_dir")
 
-        instances_root = nc["instances_root"]
-        # resolve_paths returns real directories or raises; `preserve_task_workspace`
+        # resolve_*paths return real directories or raise; `preserve_task_workspace`
         # re-derives the task workspace under the scanned base.
-        group_dir, _workspace = await asyncio.to_thread(
-            resolve_paths, instances_root, row["pool_name"], instance_id, task_id
-        )
+        if runtime == "worker":
+            group_dir, _workspace = await asyncio.to_thread(
+                resolve_worker_paths,
+                opts.get("workspaces_root") or "",
+                body.source_instance_id,
+                task_id,
+            )
+            instance_id = group_dir.name
+        else:
+            instance_id = body.source_instance_id or row["instance_id"]
+            if not instance_id:
+                raise ValidationFailedError("source instance unknown")
+            group_dir, _workspace = await asyncio.to_thread(
+                resolve_paths,
+                opts["instances_root"],
+                row["pool_name"],
+                instance_id,
+                task_id,
+            )
 
         owner_node: str | None = None
         async with conn.execute(

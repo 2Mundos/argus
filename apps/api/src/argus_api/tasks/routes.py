@@ -1,5 +1,4 @@
 import asyncio
-import json
 from datetime import timedelta
 from typing import Annotated, Any, Literal
 
@@ -66,7 +65,6 @@ from argus_api.engines.router import DEFAULT_EXECUTORS
 from argus_api.errors import (
     ConflictError,
     ForbiddenError,
-    NotFoundError,
     ValidationFailedError,
 )
 from argus_api.events import Event, OverflowedError
@@ -1273,29 +1271,6 @@ async def get_task_recovery(
         )
 
 
-async def _workspace_recovery_root(conn, task_id: str) -> str:
-    async with conn.execute(
-        "SELECT p.config FROM task_attempts ta"
-        " JOIN agents a ON a.id = ta.agent_id"
-        " JOIN instances i ON i.id = a.instance_id"
-        " JOIN pools p ON p.name = i.pool"
-        " WHERE ta.task_id = ? ORDER BY ta.id DESC LIMIT 1",
-        (task_id,),
-    ) as cur:
-        pool = await cur.fetchone()
-    if pool is None:
-        raise NotFoundError(f"task not found: {task_id}")
-    nc = json.loads(pool["config"]).get("nanoclaw")
-    if not isinstance(nc, dict):
-        raise ValidationFailedError("task has no nanoclaw pool")
-    root = nc.get("workspace_recovery_dir")
-    if not root:
-        raise ValidationFailedError(
-            "workspace recovery is not configured for this pool"
-        )
-    return root
-
-
 @router.get("/{task_id}/workspace-preservations")
 async def list_workspace_preservations(
     task_id: str, db: DbDep, caller: ManagerDep
@@ -1303,7 +1278,7 @@ async def list_workspace_preservations(
     """Verified task workspace preservations on this node's recovery store (metadata)."""
     async with db.read() as conn:
         await require_task_readable(conn, caller, task_id)
-        root = await _workspace_recovery_root(conn, task_id)
+        root = await workspace_recovery.recovery_root_for_task(conn, task_id)
         return await workspace_recovery.list_for_task(conn, task_id, root)
 
 

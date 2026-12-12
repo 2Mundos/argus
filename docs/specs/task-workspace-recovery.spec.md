@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-28
-updated: 2026-12-09
+updated: 2026-12-12
 ---
 
 # Task workspace recovery: node-local preservation across NanoClaw instances
@@ -22,7 +22,7 @@ The scope is the Argus API (preserve/list/verify routes and operator CLI), the
 shared pool mount and channel restore (`integrations/nanoclaw/argus-workspace-recovery.ts`),
 and the extension to [task workspace](task-workspace.spec.md) 3.7 fencing.
 
-**Native worker.** `apps/worker/` ports the checkpoint, restore, preservation restore, fence and attest-side calls (`argus_worker.workspace.checkpoint`, `.recovery`, `.checkout`) with the same server-visible calls, refusal reasons and fencing outcomes ([native worker](native-worker.spec.md), Phase 3d). Server-side readers and rules are unchanged.
+**Native worker.** `apps/worker/` ports the checkpoint, restore, preservation restore, fence and attest-side calls (`argus_worker.workspace.checkpoint`, `.recovery`, `.checkout`) with the same server-visible calls, refusal reasons and fencing outcomes ([native worker](native-worker.spec.md), Phase 3d). The store of a native worker is the `worker` pool's `workspace_recovery_dir`, which the host launcher sets to `<Argus home>/workspace-recovery`. Native agents register without an instance, so the API resolves their attempts to the `worker` pools' single recovery store (distinct stores across `worker` pools are refused) and finds the source workspace under `<workspaces_root>/<instance>/task-workspaces/<task>`; `source_instance_id` is then that directory name (`native` from the launcher). Retention sweeps the `worker` pools' stores too.
 
 # 2. Non-Goals
 
@@ -40,7 +40,7 @@ and the extension to [task workspace](task-workspace.spec.md) 3.7 fencing.
 ## 3.1 Store layout and pool mount
 
 - Store: an absolute directory on the Docker host, configured as
-  `nanoclaw.workspace_recovery_dir` on a pool (optional). Every instance of the
+  `nanoclaw.workspace_recovery_dir` or `worker.workspace_recovery_dir` on a pool (optional). Every instance of the
   pool mounts it read-write at the same path and receives
   `ARGUS_WORKSPACE_RECOVERY_DIR`.
 - Layout: `<recovery_dir>/<task id>/<preservation id>/`, where `preservation id`
@@ -70,7 +70,7 @@ Provenance fields:
 | `claim_id` | `task_attempts.id` row when known |
 | `agent_id` | Holder of the source workspace |
 | `owner_node_id` | Last reported node id, or null |
-| `source_instance_id` | NanoClaw instance directory name |
+| `source_instance_id` | Instance directory name (NanoClaw instance, or `native`) |
 | `repository_url` | Normalized URL, no credentials |
 | `branch` | Task branch at preservation time |
 | `preserved_at` | ISO timestamp |

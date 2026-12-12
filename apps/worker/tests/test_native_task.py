@@ -144,6 +144,90 @@ async def test_failed_attempt_checkpoints_after_the_claim_ended_on_the_real_api(
         await client.aclose()
 
 
+async def test_native_retry_restores_the_checkpoint_from_argus_checkpoint_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: Path
+) -> None:
+    """The launcher's ARGUS_CHECKPOINT_DIR: attempt 1 saves, attempt 2 restores."""
+    # One host: the agent registration and the checkpoint name the same node.
+    monkeypatch.setenv("ARGUS_NODE_ID", "node-1")
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("ARGUS_CREDENTIAL_PROXY_BIND", f"127.0.0.1:{free_port()}")
+    async with app.router.lifespan_context(app):
+        asgi = httpx.ASGITransport(app=app)
+        admin = ArgusClient("http://argus.test", ADMIN_TOKEN, transport=asgi)
+        await admin._call(
+            "PUT", "/projects/demo", {"name": "Demo", "repository_url": URL}
+        )
+        created = await admin._call(
+            "POST",
+            "/tasks",
+            {
+                "project": "demo",
+                "title": "t",
+                "required_capabilities": ["repository:write"],
+                "max_attempts": 2,
+            },
+        )
+        task_id = created["id"]
+        store = tmp_path / "checkpoints"
+        seen: list[str] = []
+
+        async def attempt(steps: list[object]) -> str:
+            boot = await admin._call("POST", "/agents/bootstrap-tokens", {})
+            settings = make_settings(
+                ARGUS_WORKSPACES_ROOT=str(tmp_path / "ws"),
+                ARGUS_CHECKPOINT_DIR=str(store),
+                ARGUS_WORKER_INSTANCE="native",
+                ARGUS_BOOTSTRAP_TOKEN=boot["token"],
+                ARGUS_KEEP_ALIVE="0",
+            )
+            group = f"{settings.options.workspaces_root}/{settings.instance_id}"
+            Path(group).mkdir(parents=True, exist_ok=True)
+            client = ArgusClient(settings.api_url, transport=LeaseLocally(asgi))
+            hooks = WorkspaceLifecycle(
+                client,
+                group_dir=group,
+                checkpoint_dir=settings.options.checkpoint_dir,
+                prior_recheck_s=0,
+            )
+            runner = ContainerRunner(StubDocker(), settings.instance_id)
+            session = ScriptedSession(steps)  # type: ignore[arg-type]
+            worker = Worker(
+                settings, client, ScriptedFactory([session]), runner, hooks=hooks
+            )
+            await worker.run()
+            await client.aclose()
+            return group
+
+        def write_wip() -> None:
+            ws = task_workspace_path(f"{tmp_path}/ws/native", task_id)
+            Path(ws, "wip.txt").write_text("wip\n")
+
+        def read_wip() -> None:
+            ws = task_workspace_path(f"{tmp_path}/ws/native", task_id)
+            seen.append(Path(ws, "wip.txt").read_text())
+
+        group = await attempt(
+            [Call(write_wip), Directive("fail", "boom", reason="verification_failed")]
+        )
+        state = await admin._call("GET", f"/tasks/{task_id}")
+        checkpoint = state["finalization"]["checkpoint"]
+        assert checkpoint["state"] == "saved", checkpoint
+        assert checkpoint["detail"] != "env_checkpoint_store_missing"
+        assert any((store / task_id).iterdir())
+
+        # The next attempt starts from a fresh workspace and restores the work.
+        import shutil
+
+        shutil.rmtree(task_workspace_path(group, task_id))
+        await attempt(
+            [Call(read_wip), Directive("fail", "boom", reason="verification_failed")]
+        )
+        assert seen == ["wip\n"]
+        await admin.aclose()
+
+
 async def test_a_paused_ask_that_ends_without_an_answer_still_checkpoints(
     tmp_path: Path, home: Path
 ) -> None:

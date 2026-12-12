@@ -65,15 +65,17 @@ async def prune_task(db: Database, task_id: str, recovery_root: str) -> list[str
 
 
 async def _recovery_roots(db: Database) -> list[str]:
-    """Each distinct absolute `workspace_recovery_dir` of a nanoclaw pool, leaving out
-    one that is, or contains or sits inside, the pool's `checkpoint_dir`."""
+    """Each distinct absolute `workspace_recovery_dir` of a nanoclaw or native worker
+    pool, leaving out one that is, or contains or sits inside, the pool's
+    `checkpoint_dir`."""
     async with (
         db.read() as conn,
         conn.execute(
-            "SELECT config FROM pools WHERE runtime = 'nanoclaw' ORDER BY name"
+            "SELECT runtime, config FROM pools"
+            " WHERE runtime IN ('nanoclaw', 'worker') ORDER BY name"
         ) as cur,
     ):
-        configs = [json.loads(r["config"]).get("nanoclaw") or {} async for r in cur]
+        configs = [json.loads(r["config"]).get(r["runtime"]) or {} async for r in cur]
     return _usable_roots(configs)
 
 
