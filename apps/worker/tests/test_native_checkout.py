@@ -18,6 +18,8 @@ import pytest
 from argus_worker.hooks import NativeAttemptHooks
 from argus_worker.loop import Worker
 from argus_worker.sessions.paired import NativeSessionFactory
+from argus_worker.workspace import checkout
+from argus_worker.workspace.checkout import WorkspaceReady
 from argus_worker.workspace.git import GitError, default_git
 from worker_support import (
     FakeArgus,
@@ -449,3 +451,153 @@ async def test_a_claim_that_ends_during_the_fetch_stops_git_and_starts_nothing(
     assert native.docker.turns == []
     assert not {BLOCK, COMPLETE, "POST /tasks/{id}/fail"} & set(native.fake.seen())
     assert "POST /accounts/release" in native.fake.seen()
+
+
+class FlakyFetch:
+    """Makes the forge's pack transport fail (git's `uploadpack.packObjectsHook`): the
+    first `failures` packs are cut off, the rest are the real pack. Each
+    run is appended to `runs`."""
+
+    def __init__(self, tmp_path: Path, failures: int) -> None:
+        self.runs = tmp_path / "pack-runs"
+        hook = tmp_path / "flaky-hook"
+        hook.write_text(
+            "#!/bin/sh\n"
+            f'echo run >> "{self.runs}"\n'
+            f'if [ "$(wc -l < "{self.runs}")" -le {failures} ]; then\n'
+            '  "$@" | head -c 40\n'  # the real pack, cut off after its header
+            "  exit 0\n"
+            "fi\n"
+            'exec "$@"\n'
+        )
+        hook.chmod(0o755)
+        with (tmp_path / "home" / ".gitconfig").open("a") as config:
+            config.write(f"[uploadpack]\n\tpackObjectsHook = {hook}\n")
+
+    @property
+    def attempts(self) -> int:
+        return len(self.runs.read_text().split()) if self.runs.exists() else 0
+
+
+@pytest.mark.parametrize(
+    ("failures", "attempts", "recovers"),
+    [(0, 1, True), (1, 2, True), (2, 3, True), (3, 3, False)],
+    ids=["clean", "once", "twice", "every_time"],
+)
+async def test_a_first_checkout_survives_an_interrupted_transfer_within_its_bounds(
+    tmp_path: Path,
+    forge: Forge,
+    monkeypatch: pytest.MonkeyPatch,
+    failures: int,
+    attempts: int,
+    recovers: bool,
+) -> None:
+    flaky = FlakyFetch(tmp_path, failures)
+    monkeypatch.setattr(checkout, "FETCH_BACKOFF_S", (0.0, 0.0))  # no waiting
+
+    run = await run_native(tmp_path)
+
+    assert flaky.attempts == attempts
+    if recovers:
+        assert [t["head"] for t in run.docker.turns] == [forge.main]
+        assert BLOCK not in run.fake.seen()
+        return
+    reason, error = run.refusal()
+    assert reason == "env_repository_unavailable"
+    assert "after 3 attempts" in error
+    assert PASSWORD not in error
+    assert run.docker.turns == []
+
+
+class ScriptedGit:
+    """A GitRunner that answers `ls-remote` with a default branch, fails `fetch` with
+    `stderr` each time and counts the fetches; other commands run for real."""
+
+    def __init__(self, stderr: str) -> None:
+        self.stderr = stderr
+        self.fetches = 0
+        self.failed = asyncio.Event()
+
+    async def __call__(self, args: list[str], cwd: str, ceiling: str) -> str:
+        if args[0] == "ls-remote":
+            return "ref: refs/heads/main\tHEAD"
+        if args[0] != "fetch":
+            return await default_git(args, cwd, ceiling)
+        self.fetches += 1
+        self.failed.set()
+        raise GitError("git fetch failed", code=128, stderr=self.stderr)
+
+
+@pytest.mark.parametrize(
+    ("stderr", "fetches"),
+    [
+        ("error: RPC failed; curl 56 OpenSSL SSL_read: unexpected eof", 3),
+        ("fatal: early EOF\nfatal: index-pack failed", 3),
+        ("fatal: unable to access 'x': Could not resolve host: git.example", 3),
+        ("fatal: Authentication failed for 'https://git.example/'", 1),
+        ("remote: Repository not found.", 1),
+        ("fatal: could not read Username for 'https://git.example'", 1),
+        ("fatal: unable to access 'x': The requested URL returned error: 403", 1),
+        ("fatal: couldn't find remote ref refs/heads/x", 1),
+        ("fatal: something nobody has classified", 1),
+        ("fatal: RPC failed but Permission denied", 1),
+    ],
+)
+async def test_only_a_transient_transfer_failure_is_retried(
+    tmp_path: Path, stderr: str, fetches: int
+) -> None:
+    ws = unborn_workspace(tmp_path)
+    scripted = ScriptedGit(stderr)
+    ready = WorkspaceReady(str(ws), str(ws), BRANCH, False)
+
+    refused = await checkout.populate_unborn_workspace(
+        ready, f"https://user:{PASSWORD}@git.example/r.git", scripted, backoff_s=(0, 0)
+    )
+
+    assert scripted.fetches == fetches
+    assert refused is not None
+    assert refused.reason == "env_repository_unavailable"
+    assert PASSWORD not in refused.error
+    assert ("after 3 attempts" in refused.error) == (fetches == 3)
+
+
+async def test_a_cancel_during_the_backoff_is_not_retried(tmp_path: Path) -> None:
+    ws = unborn_workspace(tmp_path)
+    scripted = ScriptedGit("fatal: early EOF")
+    ready = WorkspaceReady(str(ws), str(ws), BRANCH, False)
+
+    populating = asyncio.ensure_future(
+        checkout.populate_unborn_workspace(
+            ready, REPOSITORY, scripted, backoff_s=(3600, 3600)
+        )
+    )
+    await scripted.failed.wait()  # the first fetch failed; the task waits to retry
+    populating.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await populating
+    assert scripted.fetches == 1
+
+
+async def test_a_retry_never_overwrites_what_appeared_in_the_workspace(
+    tmp_path: Path, forge: Forge
+) -> None:
+    ws = unborn_workspace(tmp_path)
+
+    async def git_that_drops_a_file(args: list[str], cwd: str, ceiling: str) -> str:
+        if args[0] == "fetch" and not (ws / "README.md").exists():
+            (ws / "README.md").write_text("only copy\n")  # during the first attempt
+            raise GitError("fetch", code=128, stderr="fatal: early EOF")
+        return await default_git(args, cwd, ceiling)
+
+    refused = await checkout.populate_unborn_workspace(
+        WorkspaceReady(str(ws), str(ws), BRANCH, False),
+        f"file://{forge.bare}",
+        git_that_drops_a_file,
+        backoff_s=(0, 0),
+    )
+
+    assert refused is not None
+    assert refused.reason == "env_repository_unavailable"
+    assert (ws / "README.md").read_text() == "only copy\n"
+    assert refs(ws) == f"refs/remotes/origin/main {forge.main}"

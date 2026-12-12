@@ -1,7 +1,7 @@
 ---
 status: draft
 created: 2026-12-08
-updated: 2026-12-11
+updated: 2026-12-12
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -160,9 +160,16 @@ directly with `apps/api`:
     operator saves the work and moves the directory aside. This includes an
     interrupted first checkout and a restored checkpoint of work that never had a
     commit.
-  - A failed fetch or checkout, or a repository with no default branch to check
-    out, blocks with `env_repository_unavailable`. No container or model starts on
-    any of these.
+  - The branch lookup and fetch are retried in process when git reports an
+    interrupted transfer (`RPC failed`, `early EOF`, `index-pack failed`,
+    `unpack-objects abnormal exit`, a reset, hang-up or timeout, a failed host
+    lookup): up to 3 attempts, waiting 1 s then 2 s. It is safe because a fetch
+    writes only remote-tracking refs, which leave the workspace unborn. Anything
+    else (authentication, permission, `not found`, a missing ref, an unclassified
+    message) fails at once, and a cancellation is never retried.
+  - A failed fetch or checkout, exhausted retries, or a repository with no default
+    branch to check out, blocks with `env_repository_unavailable`. No container or
+    model starts on any of these. The checkout never overwrites a file.
   - `fetch` and `checkout` have a 600 s limit (other host git commands keep 30 s).
 - **Claim ownership before the session.** The heartbeat renews the claim from the
   moment it is held, including the preflight and container start.

@@ -8,6 +8,7 @@ checkout (native worker spec 3.1).
 Port of `integrations/nanoclaw/argus-workspace.ts`.
 """
 
+import asyncio
 import errno
 import os
 import re
@@ -974,6 +975,116 @@ async def prepare_task_workspace(
 
 _URL_USERINFO = re.compile(r"(://)[^/@\s'\"]+@")
 
+# git stderr of an interrupted transfer; a retry can succeed. A message that also
+# matches `_PERMANENT`, or neither, is never retried.
+_TRANSIENT = re.compile(
+    "|".join(
+        (
+            "RPC failed",
+            "early EOF",
+            "unexpected disconnect",
+            "transfer closed",
+            "curl (18|56)",
+            "Connection reset",
+            "Connection timed out",
+            "Could not resolve host",
+            "invalid index-pack output",
+            "index-pack failed",
+            "unpack-objects abnormal exit",
+            "The remote end hung up unexpectedly",
+        )
+    ),
+    re.IGNORECASE,
+)
+_PERMANENT = re.compile(
+    "|".join(
+        (
+            "Authentication failed",
+            "could not read Username",
+            "Permission denied",
+            "Repository not found",
+            "does not appear to be a git repository",
+            "not found",
+            r"\b(401|403|404)\b",
+            "Invalid username or password",
+            "couldn't find remote ref",
+            "unknown revision",
+        )
+    ),
+    re.IGNORECASE,
+)
+FETCH_BACKOFF_S: tuple[float, ...] = (1.0, 2.0)  # waits between the attempts
+
+
+def _is_transient(err: Exception) -> bool:
+    text = f"{err}\n{getattr(err, 'stderr', '')}"
+    return bool(_TRANSIENT.search(text)) and not _PERMANENT.search(text)
+
+
+async def _fetch_branches(
+    repository_url: str,
+    branch: str,
+    ws: str,
+    ceiling: str,
+    git: GitRunner,
+    backoff_s: Sequence[float] | None,
+) -> str | None:
+    """Ask the forge for the branch to check out and fetch every branch into
+    `refs/remotes/origin/`; return that branch, or None when the forge has no default.
+
+    Retrying after a cut-off fetch is safe: it writes only remote-tracking refs and
+    objects, which `_held_by_unborn` ignores, so the workspace stays unborn and empty.
+    A cancellation is not an `Exception`: it ends the wait or the git call at once."""
+    delays = FETCH_BACKOFF_S if backoff_s is None else backoff_s
+    for attempt in range(len(delays) + 1):
+        try:
+            # `ref: refs/heads/main\tHEAD`, then `<sha>\t<name>` per matching ref.
+            advertised = await git(
+                [
+                    "ls-remote",
+                    "--symref",
+                    repository_url,
+                    "HEAD",
+                    f"refs/heads/{branch}",
+                ],
+                ws,
+                ceiling,
+            )
+            heads = [line.split() for line in advertised.split("\n") if line]
+            source = next(
+                (branch for p in heads if p[-1] == f"refs/heads/{branch}"), None
+            ) or next(
+                (
+                    p[1].removeprefix("refs/heads/")
+                    for p in heads
+                    if p[0] == "ref:" and p[-1] == "HEAD"
+                ),
+                None,
+            )
+            if source is not None:
+                await git(
+                    [
+                        "fetch",
+                        "-q",
+                        "--no-tags",
+                        "--no-recurse-submodules",
+                        repository_url,
+                        "+refs/heads/*:refs/remotes/origin/*",
+                    ],
+                    ws,
+                    ceiling,
+                )
+            return source
+        except Exception as err:
+            if not _is_transient(err):
+                raise
+            if attempt == len(delays):
+                raise RuntimeError(
+                    f"gave up after {attempt + 1} attempts: {err}"
+                ) from err
+            await asyncio.sleep(delays[attempt])
+    raise AssertionError("unreachable")
+
 
 def _held_by_unborn(ws: str, refs: str, index: str) -> str | None:
     """What an unborn workspace already holds, or None when it holds nothing but
@@ -988,7 +1099,10 @@ def _held_by_unborn(ws: str, refs: str, index: str) -> str | None:
 
 
 async def populate_unborn_workspace(
-    ready: WorkspaceReady, repository_url: str, git: GitRunner = default_git
+    ready: WorkspaceReady,
+    repository_url: str,
+    git: GitRunner = default_git,
+    backoff_s: Sequence[float] | None = None,
 ) -> WorkspaceRefused | None:
     """Give a prepared workspace whose task branch has no commit its first checkout:
     the task branch as the forge has it, else the forge's default branch.
@@ -996,7 +1110,10 @@ async def populate_unborn_workspace(
     A workspace with a HEAD commit is left exactly as it is, without any fetch. An
     unborn one is populated only when it holds no file, staged change or local ref;
     otherwise it is refused untouched. `git` carries the attempt's proxy settings in
-    its environment, so nothing about the lease is written to the workspace."""
+    its environment, so nothing about the lease is written to the workspace.
+
+    The lookup and fetch are retried when git reports an interrupted transfer
+    (`_TRANSIENT`), up to one attempt more than `backoff_s` has delays."""
     ws = _realpath(ready.path)
     ceiling = os.path.dirname(ws)
     branch = ready.branch
@@ -1022,40 +1139,14 @@ async def populate_unborn_workspace(
             "left untouched; save that work and move the directory aside, then retry",
         )
     try:
-        # `ref: refs/heads/main\tHEAD`, then `<sha>\t<name>` per matching ref.
-        advertised = await git(
-            ["ls-remote", "--symref", repository_url, "HEAD", f"refs/heads/{branch}"],
-            ws,
-            ceiling,
-        )
-        heads = [line.split() for line in advertised.split("\n") if line]
-        source = next(
-            (branch for p in heads if p[-1] == f"refs/heads/{branch}"), None
-        ) or next(
-            (
-                p[1].removeprefix("refs/heads/")
-                for p in heads
-                if p[0] == "ref:" and p[-1] == "HEAD"
-            ),
-            None,
+        source = await _fetch_branches(
+            repository_url, branch, ws, ceiling, git, backoff_s
         )
         if source is None:
             return _fail(
                 "env_repository_unavailable",
                 "the repository advertises no default branch to check out",
             )
-        await git(
-            [
-                "fetch",
-                "-q",
-                "--no-tags",
-                "--no-recurse-submodules",
-                repository_url,
-                "+refs/heads/*:refs/remotes/origin/*",
-            ],
-            ws,
-            ceiling,
-        )
         # No --force: git refuses to overwrite a file that appeared since the check.
         await git(
             [
