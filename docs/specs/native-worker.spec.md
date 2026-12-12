@@ -160,13 +160,54 @@ directly with `apps/api`:
     operator saves the work and moves the directory aside. This includes an
     interrupted first checkout and a restored checkpoint of work that never had a
     commit.
-  - The branch lookup and fetch are retried in process when git reports an
-    interrupted transfer (`RPC failed`, `early EOF`, `index-pack failed`,
-    `unpack-objects abnormal exit`, a reset, hang-up or timeout, a failed host
-    lookup): up to 3 attempts, waiting 1 s then 2 s. It is safe because a fetch
-    writes only remote-tracking refs, which leave the workspace unborn. Anything
-    else (authentication, permission, `not found`, a missing ref, an unclassified
-    message) fails at once, and a cancellation is never retried.
+  - The branch lookup and fetch are retried in process when git reports the
+    connection ending mid-transfer: `RPC failed; curl 18|52|55|56`, `early EOF`,
+    `unexpected disconnect while reading sideband packet`, or a git command that
+    outran its limit (its process group is killed first; a hang is retried once).
+    Up to 3 attempts, waiting 1 s then 2 s. `index-pack failed` and `unpack-objects`
+    errors alone are not evidence: a full disk or a corrupt pack produces them too.
+    Anything else fails at once: authentication, permission, `not found`, HTTP
+    4xx (including proxy 407), a bare `RPC failed`, a failed host lookup, a local
+    cause (no space, quota, read-only, corrupt or bad pack), a missing ref, an
+    unclassified message. A cancellation is never retried.
+  - The workspace can change while a fetch runs or waits, so it is looked at again
+    afterwards, and the checkout is one `git checkout -b` (not `-B`). With a commit
+    on HEAD, a workspace is left as it is only on the task branch; any other branch
+    or a detached HEAD blocks with `env_workspace_branch_mismatch`. Without one, a
+    file, staged change, local ref or `index.lock` (in the git dir git reports for
+    the worktree; never removed) blocks with `env_workspace_invalid`. The checkout
+    asks git not to reset or overwrite what it can see at that moment: `-b`
+    refuses an existing branch, and with no `--force` and `--no-overwrite-ignore`
+    (git's default replaces an ignored file) it refuses a file, tracked or not,
+    ignored or not, at a path it writes. That is git's own check just before it
+    writes, not a lock held across the write.
+  - What is and is not checked at the moment of the checkout. The look and the
+    checkout are two steps, so something that appears between them is not
+    prevented. A branch or a conflicting file (ignored ones included) that appears
+    there makes git refuse, and the result is `env_workspace_invalid`. An
+    unrelated staged or untracked file that appears there is not blocked:
+    `checkout -b` carries it along, it stays staged or untracked and is not
+    committed. The check is not atomic, so none of this is a promise that a writer
+    racing git cannot lose a file: a file created after git's own check and before
+    it writes that path is not covered.
+  - Interruption. A checkout that is cancelled, times out or loses its lease has
+    its process group killed and reaped before anything else happens, and no model
+    starts. With git 2.51 (the pinned toolchain) git writes the files and the index
+    before it creates the branch, so a checkout killed while writing leaves the
+    workspace unborn, possibly with written files or a stale `.git/index.lock`; the
+    next attempt then blocks with `env_workspace_invalid` until an operator saves
+    or removes them. A cancel that lands after git created the branch leaves a
+    complete checkout, which the next attempt accepts like any workspace with a
+    commit. That ordering is git's behaviour, not a documented contract, and no
+    test kills git inside its final ref update.
+  - Guarantee scope. Against cooperating writers (Argus workers and git commands,
+    which take git's ref and index locks) the retry adds no reset of a ref and no
+    overwrite of a file that exists when git checks, beyond the limits above.
+    Against an arbitrary writer it narrows the window from the whole fetch to
+    the moment between the last look and the checkout; it cannot close it, because
+    git has no compare-and-swap over HEAD, index and files together. Closing it
+    needs every actor to share one workspace lock. A workspace whose `.git` is a
+    file (a linked worktree) is refused by the config check before any of this.
   - A failed fetch or checkout, exhausted retries, or a repository with no default
     branch to check out, blocks with `env_repository_unavailable`. No container or
     model starts on any of these. The checkout never overwrites a file.

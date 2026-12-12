@@ -10,6 +10,7 @@ import contextlib
 import json
 import os
 import subprocess
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,8 @@ from argus_worker.hooks import NativeAttemptHooks
 from argus_worker.loop import Worker
 from argus_worker.sessions.paired import NativeSessionFactory
 from argus_worker.workspace import checkout
-from argus_worker.workspace.checkout import WorkspaceReady
+from argus_worker.workspace import git as git_module
+from argus_worker.workspace.checkout import WorkspaceReady, WorkspaceRefused
 from argus_worker.workspace.git import GitError, default_git
 from worker_support import (
     FakeArgus,
@@ -358,7 +360,7 @@ class HungFetch:
     `uploadpack.packObjectsHook`). The hook holds `alive` open while it lives, and
     writes `marker` if it is ever allowed to continue."""
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, *, hook_config: bool = True) -> None:
         self.alive = tmp_path / "alive"
         self.go = tmp_path / "go"
         self.marker = tmp_path / "written-after-interrupt"
@@ -373,8 +375,9 @@ class HungFetch:
             f'echo late > "{self.marker}"\n'
         )
         hook.chmod(0o755)
-        with (tmp_path / "home" / ".gitconfig").open("a") as config:
-            config.write(f"[uploadpack]\n\tpackObjectsHook = {hook}\n")
+        if hook_config:
+            with (tmp_path / "home" / ".gitconfig").open("a") as config:
+                config.write(f"[uploadpack]\n\tpackObjectsHook = {hook}\n")
 
     async def started(self) -> None:
         self.stream = await asyncio.to_thread(self.alive.open, "rb")
@@ -532,15 +535,49 @@ class ScriptedGit:
     ("stderr", "fetches"),
     [
         ("error: RPC failed; curl 56 OpenSSL SSL_read: unexpected eof", 3),
+        (
+            "error: RPC failed; curl 18 transfer closed with outstanding read data "
+            "remaining\nfetch-pack: unexpected disconnect while reading sideband "
+            "packet\nfatal: early EOF\nfatal: fetch-pack: invalid index-pack output",
+            3,
+        ),
+        ("fatal: early EOF\nfatal: unpack-objects failed", 3),  # a real cut-off pack
         ("fatal: early EOF\nfatal: index-pack failed", 3),
-        ("fatal: unable to access 'x': Could not resolve host: git.example", 3),
+        # Pack tools alone, a full disk and a corrupt pack are local, not transport.
+        ("fatal: index-pack failed", 1),
+        ("error: unpack-objects abnormal exit", 1),
+        ("fatal: fetch-pack: invalid index-pack output", 1),
+        ("fatal: write error: No space left on device\nfatal: index-pack failed", 1),
+        ("fatal: early EOF\nerror: unable to write file x: No space left on device", 1),
+        (
+            "error: inflate: data stream error (incorrect header check)\nfatal: index-pack failed",
+            1,
+        ),
+        ("fatal: pack has bad object at offset 12: inflate returned -3", 1),
+        ("error: object file x is empty\nfatal: loose object is corrupt", 1),
+        ("fatal: unable to create temporary file: Disk quota exceeded", 1),
+        # Unverified or permanent: a bare "RPC failed" also carries these.
+        (
+            "error: RPC failed; HTTP 400 curl 22 The requested URL returned error: 400",
+            1,
+        ),
+        (
+            "error: RPC failed; HTTP 407 curl 22 The requested URL returned error: 407",
+            1,
+        ),
+        ("error: RPC failed; HTTP 400 curl 22 error: 400\nfatal: early EOF", 1),
+        ("error: RPC failed; curl 22 The requested URL returned error: 502", 1),
+        ("fatal: RPC failed; the remote end hung up unexpectedly", 1),
+        ("fatal: unable to access 'x': Could not resolve host: git.example", 1),
+        ("fatal: unable to access 'x': Connection timed out after 30000 ms", 1),
+        ("fatal: unable to access 'x': Proxy Authentication Required", 1),
         ("fatal: Authentication failed for 'https://git.example/'", 1),
         ("remote: Repository not found.", 1),
         ("fatal: could not read Username for 'https://git.example'", 1),
         ("fatal: unable to access 'x': The requested URL returned error: 403", 1),
         ("fatal: couldn't find remote ref refs/heads/x", 1),
         ("fatal: something nobody has classified", 1),
-        ("fatal: RPC failed but Permission denied", 1),
+        ("fatal: RPC failed; curl 56 but Permission denied", 1),
     ],
 )
 async def test_only_a_transient_transfer_failure_is_retried(
@@ -598,6 +635,385 @@ async def test_a_retry_never_overwrites_what_appeared_in_the_workspace(
     )
 
     assert refused is not None
-    assert refused.reason == "env_repository_unavailable"
+    assert refused.reason == "env_workspace_invalid"
+    assert "files in its working tree" in refused.error
     assert (ws / "README.md").read_text() == "only copy\n"
     assert refs(ws) == f"refs/remotes/origin/main {forge.main}"
+
+
+def commit_on_task_branch(ws: Path) -> str:
+    git(
+        ws,
+        "-c", "user.name=Agent", "-c", "user.email=agent@example.invalid",
+        "commit", "--allow-empty", "-q", "-m", "work in progress",
+    )  # fmt: skip
+    return git(ws, "rev-parse", "HEAD")
+
+
+def racing(
+    before: Callable[[list[str]], bool], act: Callable[[], None]
+) -> Callable[[list[str], str, str], Awaitable[str]]:
+    """A GitRunner that runs `act` once, just before the first git command `before`
+    accepts: the barrier at which another actor changes the workspace."""
+    done = False
+
+    async def run(args: list[str], cwd: str, ceiling: str) -> str:
+        nonlocal done
+        if not done and before(args):
+            done = True
+            act()
+        return await default_git(args, cwd, ceiling)
+
+    return run
+
+
+async def populate_during(
+    ws: Path, forge: Forge, before: Callable[[list[str]], bool], act: Callable[[], None]
+) -> WorkspaceRefused | None:
+    return await checkout.populate_unborn_workspace(
+        WorkspaceReady(str(ws), str(ws), BRANCH, False),
+        f"file://{forge.bare}",
+        racing(before, act),
+        backoff_s=(0, 0),
+    )
+
+
+def on(*prefix: str) -> Callable[[list[str]], bool]:
+    return lambda args: args[: len(prefix)] == list(prefix)
+
+
+def checked_out_other_branch(ws: Path, forge: Forge) -> None:
+    """Another actor moves HEAD to a born branch `other` with a clean README.md."""
+    git(ws, "fetch", "-q", f"file://{forge.bare}", "refs/heads/main")
+    git(ws, "checkout", "-q", "-b", "other", "FETCH_HEAD")
+
+
+async def test_a_task_commit_that_appears_during_the_fetch_is_kept(
+    tmp_path: Path, forge: Forge
+) -> None:
+    ws = unborn_workspace(tmp_path)
+    mine: list[str] = []
+
+    refused = await populate_during(
+        ws, forge, on("fetch"), lambda: mine.append(commit_on_task_branch(ws))
+    )
+
+    assert refused is None  # a workspace with a commit is left as it is
+    assert git(ws, "rev-parse", f"refs/heads/{BRANCH}") == mine[0] != forge.main
+
+
+async def test_another_local_ref_that_appears_during_the_fetch_blocks_the_checkout(
+    tmp_path: Path, forge: Forge
+) -> None:
+    ws = unborn_workspace(tmp_path)
+
+    def other_ref() -> None:
+        git(ws, "fetch", "-q", f"file://{forge.bare}", "refs/heads/main")
+        git(ws, "update-ref", "refs/heads/other", "FETCH_HEAD")
+
+    refused = await populate_during(ws, forge, on("fetch"), other_ref)
+
+    assert refused is not None
+    assert refused.reason == "env_workspace_invalid"
+    assert "local refs" in refused.error
+    assert git(ws, "rev-parse", "refs/heads/other") == forge.main
+    assert f"refs/heads/{BRANCH}" not in refs(ws)
+
+
+async def test_a_hung_fetch_is_killed_with_its_helpers_and_retried_once(
+    tmp_path: Path, forge: Forge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real timeout: the forge's pack hook hangs on a descendant of its own."""
+    runs, pids = tmp_path / "pack-runs", tmp_path / "pack-pids"
+    hook = tmp_path / "hang-hook"
+    hook.write_text(
+        f'#!/bin/sh\necho run >> "{runs}"\nsleep 300 & echo $! >> "{pids}"\nwait\n'
+    )
+    hook.chmod(0o755)
+    with (tmp_path / "home" / ".gitconfig").open("a") as config:
+        config.write(f"[uploadpack]\n\tpackObjectsHook = {hook}\n")
+    monkeypatch.setattr(git_module, "TRANSFER_TIMEOUT_S", 2.0)
+    ws = unborn_workspace(tmp_path)
+
+    refused = await checkout.populate_unborn_workspace(
+        WorkspaceReady(str(ws), str(ws), BRANCH, False),
+        f"file://{forge.bare}",
+        backoff_s=(0, 0),
+    )
+
+    assert refused is not None
+    assert refused.reason == "env_repository_unavailable"
+    assert "after 2 attempts" in refused.error  # a hang is retried once, not twice
+    assert len(runs.read_text().split()) == 2
+    for pid in map(int, pids.read_text().split()):
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)  # reaped with the group, not left behind
+    assert refs(ws) == ""
+
+
+async def test_a_task_branch_created_just_before_the_checkout_is_never_reset(
+    tmp_path: Path, forge: Forge
+) -> None:
+    ws = unborn_workspace(tmp_path)
+    mine: list[str] = []
+
+    # Past the second look: only git's create-if-absent can protect the ref now.
+    refused = await populate_during(
+        ws, forge, on("checkout"), lambda: mine.append(commit_on_task_branch(ws))
+    )
+
+    assert refused is not None
+    assert refused.reason == "env_workspace_invalid"  # not a forge problem
+    assert git(ws, "rev-parse", f"refs/heads/{BRANCH}") == mine[0] != forge.main
+
+
+async def test_a_file_that_appears_just_before_the_checkout_is_a_workspace_problem(
+    tmp_path: Path, forge: Forge
+) -> None:
+    ws = unborn_workspace(tmp_path)
+
+    refused = await populate_during(
+        ws, forge, on("checkout"), lambda: (ws / "README.md").write_text("only copy\n")
+    )
+
+    assert refused is not None
+    assert refused.reason == "env_workspace_invalid"
+    assert "files in its working tree" in refused.error
+    assert (ws / "README.md").read_text() == "only copy\n"
+    assert f"refs/heads/{BRANCH}" not in refs(ws)  # still unborn: a retry can recover
+
+
+async def test_an_ignored_file_that_appears_just_before_the_checkout_is_not_overwritten(
+    tmp_path: Path, forge: Forge
+) -> None:
+    """git's default replaces an ignored file silently; `--no-overwrite-ignore` makes
+    it refuse like any other file."""
+    ws = unborn_workspace(tmp_path)
+    (ws / ".git" / "info").mkdir(exist_ok=True)
+    (ws / ".git" / "info" / "exclude").write_text("README.md\n")
+
+    refused = await populate_during(
+        ws, forge, on("checkout"), lambda: (ws / "README.md").write_text("mine\n")
+    )
+
+    assert refused is not None
+    assert refused.reason == "env_workspace_invalid"
+    assert "files in its working tree" in refused.error
+    assert (ws / "README.md").read_text() == "mine\n"
+    assert f"refs/heads/{BRANCH}" not in refs(ws)  # still unborn: a retry can recover
+
+
+async def test_staged_work_that_appears_just_before_the_checkout_is_carried_not_lost(
+    tmp_path: Path, forge: Forge
+) -> None:
+    """Not a block: the last look and git's own checkout are two steps, and `checkout
+    -b` carries an unrelated staged file along. What is guaranteed is that it is
+    neither committed, reset nor deleted."""
+    ws = unborn_workspace(tmp_path)
+
+    def stage_wip() -> None:
+        (ws / "wip.txt").write_text("unsaved\n")
+        (ws / "notes.txt").write_text("untracked\n")
+        git(ws, "add", "wip.txt")
+
+    refused = await populate_during(ws, forge, on("checkout"), stage_wip)
+
+    assert refused is None
+    assert git(ws, "rev-parse", "HEAD") == forge.main
+    assert "wip.txt" not in git(ws, "ls-tree", "-r", "--name-only", "HEAD")
+    assert git(ws, "status", "--porcelain").splitlines() == [
+        "A  wip.txt",
+        "?? notes.txt",
+    ]
+    assert (ws / "wip.txt").read_text() == "unsaved\n"
+    assert (ws / "notes.txt").read_text() == "untracked\n"
+
+
+async def test_an_index_lock_alone_blocks_and_is_left_for_its_owner(
+    tmp_path: Path, forge: Forge
+) -> None:
+    ws = unborn_workspace(tmp_path)
+    (ws / ".git" / "index.lock").write_text("theirs")
+
+    refused = await populate_during(ws, forge, lambda _: False, lambda: None)
+
+    assert refused is not None
+    assert refused.reason == "env_workspace_invalid"
+    assert "index.lock" in refused.error
+    assert (ws / ".git" / "index.lock").read_text() == "theirs"
+    assert refs(ws) == ""  # nothing fetched: the look came before the network
+
+
+async def test_a_linked_worktree_is_blocked_and_its_own_index_lock_is_found(
+    tmp_path: Path, forge: Forge
+) -> None:
+    main = tmp_path / "main"
+    git(tmp_path, "init", "-q", "-b", "trunk", str(main))
+    ws = tmp_path / "ws" / "inst-1" / "task-workspaces" / TASK_ID
+    ws.parent.mkdir(parents=True, mode=0o700)
+    git(main, "worktree", "add", "-q", "--orphan", "-b", BRANCH, str(ws))
+    git(ws, "remote", "add", "origin", REPOSITORY)
+    assert (ws / ".git").is_file()  # a gitfile: the real git dir is elsewhere
+    git_dir = git(ws, "rev-parse", "--absolute-git-dir")
+    lock = Path(git_dir) / "index.lock"
+    lock.write_text("theirs")
+
+    # The helper looks where git keeps this worktree's index, not at `<ws>/.git`.
+    held = checkout._held_by_unborn(str(ws), "", "", git_dir)
+    assert held is not None and "index.lock" in held
+    assert checkout._held_by_unborn(str(ws), "", "", str(ws / ".git")) is None
+    # A gitfile workspace never gets that far: the config gate refuses it first.
+    refused = await populate_during(ws, forge, lambda _: False, lambda: None)
+    assert refused is not None
+    assert refused.reason == "env_workspace_invalid"
+    assert lock.read_text() == "theirs"
+
+
+async def test_a_cancel_that_lands_after_the_checkout_finished_leaves_a_whole_checkout(
+    tmp_path: Path, forge: Forge
+) -> None:
+    """The latest a cancel can land short of killing git inside its last step: the
+    process has exited, the await has not returned. What is left is a complete
+    checkout, never a branch without its files."""
+    ws = unborn_workspace(tmp_path)
+
+    async def cancelled_as_checkout_returns(
+        args: list[str], cwd: str, ceiling: str
+    ) -> str:
+        out = await default_git(args, cwd, ceiling)
+        if args[0] == "checkout":
+            raise asyncio.CancelledError
+        return out
+
+    with pytest.raises(asyncio.CancelledError):
+        await checkout.populate_unborn_workspace(
+            WorkspaceReady(str(ws), str(ws), BRANCH, False),
+            f"file://{forge.bare}",
+            cancelled_as_checkout_returns,
+            backoff_s=(0, 0),
+        )
+
+    assert git(ws, "rev-parse", f"refs/heads/{BRANCH}") == forge.main
+    assert (ws / "README.md").exists()
+    assert git(ws, "status", "--porcelain") == ""
+    again = await checkout.populate_unborn_workspace(
+        WorkspaceReady(str(ws), str(ws), BRANCH, False), f"file://{forge.bare}"
+    )
+    assert again is None  # an ordinary workspace with a commit, left as it is
+
+
+@pytest.mark.parametrize("detached", [False, True], ids=["other_branch", "detached"])
+@pytest.mark.parametrize("when", ["fetch", "first_look"])
+async def test_a_head_that_leaves_the_task_branch_never_reaches_a_model(
+    tmp_path: Path, forge: Forge, detached: bool, when: str
+) -> None:
+    """Through the real worker: the barrier moves HEAD off the task branch either
+    before the first look at it or while the fetch runs."""
+    ws = tmp_path / "ws" / "inst-1" / "task-workspaces" / TASK_ID
+    unborn_workspace(tmp_path)
+    worker, native = native_worker(tmp_path)
+
+    def move() -> None:
+        checked_out_other_branch(ws, forge)
+        if detached:
+            git(ws, "checkout", "-q", "--detach")
+
+    before = (
+        on("fetch")
+        if when == "fetch"
+        else lambda a: a[-1] == "HEAD^{commit}"  # populate's first look
+    )
+    worker.hooks._base_git = worker.hooks.workspace.git = racing(before, move)
+
+    await worker.run()
+
+    assert native.docker.turns == []
+    assert "run" not in native.docker.verbs()
+    assert native.refusal()[0] == "env_workspace_branch_mismatch"
+    assert git(ws, "rev-parse", "HEAD") == forge.main
+    assert git(ws, "status", "--porcelain") == ""
+    assert f"refs/heads/{BRANCH}" not in refs(ws)
+
+
+class HungCheckout(HungFetch):
+    """Makes the checkout hang while it writes a file, in the real helper process git
+    starts for it (a `smudge` filter), which holds `alive` open while it lives."""
+
+    def __init__(self, tmp_path: Path, forge: Forge) -> None:
+        super().__init__(tmp_path, hook_config=False)
+        script = tmp_path / "smudge"
+        script.write_text(
+            "#!/bin/sh\n"
+            f'exec 3>"{self.alive}" 4<>"{self.go}"\n'
+            "echo ready >&3\n"
+            "read _ <&4\n"
+            f'echo late > "{self.marker}"\n'
+        )
+        script.chmod(0o755)
+        with (tmp_path / "home" / ".gitconfig").open("a") as config:
+            config.write(f'[filter "hang"]\n\tsmudge = {script}\n')
+        attributes, body = "*.dat filter=hang\n", "z\n"
+        stream = (
+            "commit refs/heads/main\n"
+            "committer Fixture <fixture@example.invalid> 1700000001 +0000\n"
+            "data 4\nhang\n"
+            f"from {forge.main}\n"
+            f"M 100644 inline .gitattributes\ndata {len(attributes)}\n{attributes}\n"
+            f"M 100644 inline z.dat\ndata {len(body)}\n{body}\n"
+        )
+        git(forge.bare, "fast-import", "--quiet", stdin=stream)
+
+
+@pytest.mark.parametrize("ending", ["cancel", "timeout"])
+async def test_a_checkout_stopped_while_it_writes_leaves_the_workspace_unborn_and_blocked(
+    tmp_path: Path, forge: Forge, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    hung = HungCheckout(tmp_path, forge)
+    ws = unborn_workspace(tmp_path)
+    if ending == "timeout":
+        monkeypatch.setattr(git_module, "TRANSFER_TIMEOUT_S", 3.0)
+    populating = asyncio.ensure_future(
+        checkout.populate_unborn_workspace(
+            WorkspaceReady(str(ws), str(ws), BRANCH, False), f"file://{forge.bare}"
+        )
+    )
+    await hung.started()
+    if ending == "cancel":
+        populating.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await populating
+    else:
+        refused = await populating
+        assert refused is not None
+        assert refused.reason == "env_workspace_invalid"  # git wrote files first
+
+    await hung.assert_gone()  # the filter and everything under git is reaped
+    assert git(ws, "symbolic-ref", "HEAD") == f"refs/heads/{BRANCH}"
+    assert f"refs/heads/{BRANCH}" not in refs(ws)  # HEAD never became a commit
+    written = sorted(p.name for p in ws.iterdir() if p.name != ".git")
+    # The next attempt sees what git wrote and refuses it, deleting nothing.
+    retry = await checkout.populate_unborn_workspace(
+        WorkspaceReady(str(ws), str(ws), BRANCH, False), f"file://{forge.bare}"
+    )
+    assert retry is not None
+    assert retry.reason == "env_workspace_invalid"
+    assert sorted(p.name for p in ws.iterdir() if p.name != ".git") == written
+
+
+@pytest.mark.parametrize("ending", ["claim_rejected", "agent_lost", "stop"])
+async def test_a_claim_that_ends_during_the_checkout_stops_git_and_starts_nothing(
+    tmp_path: Path, forge: Forge, ending: str
+) -> None:
+    hung = HungCheckout(tmp_path, forge)
+    worker, native = native_worker(tmp_path, required_capabilities=["repository:write"])
+    running = asyncio.ensure_future(worker.run())
+    await hung.started()
+
+    await end_claim(worker, native.fake, ending)
+    await running
+
+    await hung.assert_gone()
+    assert "run" not in native.docker.verbs()
+    assert native.docker.turns == []
+    assert not {BLOCK, COMPLETE, "POST /tasks/{id}/fail"} & set(native.fake.seen())
+    assert "POST /accounts/release" in native.fake.seen()

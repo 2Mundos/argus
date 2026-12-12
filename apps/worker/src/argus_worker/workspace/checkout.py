@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from argus_core.tasks import PriorWorkspace
 
-from .git import GitRunner, default_git
+from .git import GitError, GitRunner, GitTimeout, default_git
 from .repository import (
     has_credentials,
     normalize_repository_url,
@@ -975,23 +975,17 @@ async def prepare_task_workspace(
 
 _URL_USERINFO = re.compile(r"(://)[^/@\s'\"]+@")
 
-# git stderr of an interrupted transfer; a retry can succeed. A message that also
-# matches `_PERMANENT`, or neither, is never retried.
+# git stderr of a transfer cut off mid-flight; a retry can succeed. Only evidence of
+# the connection ending counts: curl's receive/send/partial-file errors inside an RPC
+# and a pack stream that ended early. `index-pack failed` and `unpack-objects` errors
+# alone also come from a full disk or a corrupt pack, so they never count. A message
+# that also matches `_PERMANENT`, or none of these, is never retried.
 _TRANSIENT = re.compile(
     "|".join(
         (
-            "RPC failed",
+            r"RPC failed; curl (?:18|52|55|56)\b",
             "early EOF",
-            "unexpected disconnect",
-            "transfer closed",
-            "curl (18|56)",
-            "Connection reset",
-            "Connection timed out",
-            "Could not resolve host",
-            "invalid index-pack output",
-            "index-pack failed",
-            "unpack-objects abnormal exit",
-            "The remote end hung up unexpectedly",
+            "unexpected disconnect while reading sideband packet",
         )
     ),
     re.IGNORECASE,
@@ -1005,10 +999,28 @@ _PERMANENT = re.compile(
             "Repository not found",
             "does not appear to be a git repository",
             "not found",
-            r"\b(401|403|404)\b",
+            r"\bHTTP [45]\d\d\b",
+            r"returned error: [45]\d\d\b",
+            r"\b(?:401|403|404|407)\b",
+            "Proxy Authentication",
             "Invalid username or password",
             "couldn't find remote ref",
             "unknown revision",
+            # A local cause: another attempt will fail the same way.
+            "No space left",
+            "Disk quota",
+            "Read-only file system",
+            "Input/output error",
+            "write error",
+            "unable to (?:write|create|append)",
+            "Cannot allocate memory",
+            "out of memory",
+            "corrupt",
+            "bad object",
+            "bad pack",
+            "inflate",
+            "SHA1 COLLISION",
+            "does not match",
         )
     ),
     re.IGNORECASE,
@@ -1017,6 +1029,8 @@ FETCH_BACKOFF_S: tuple[float, ...] = (1.0, 2.0)  # waits between the attempts
 
 
 def _is_transient(err: Exception) -> bool:
+    if isinstance(err, GitTimeout):
+        return True  # the group was killed; `_fetch_branches` bounds how often
     text = f"{err}\n{getattr(err, 'stderr', '')}"
     return bool(_TRANSIENT.search(text)) and not _PERMANENT.search(text)
 
@@ -1036,6 +1050,7 @@ async def _fetch_branches(
     objects, which `_held_by_unborn` ignores, so the workspace stays unborn and empty.
     A cancellation is not an `Exception`: it ends the wait or the git call at once."""
     delays = FETCH_BACKOFF_S if backoff_s is None else backoff_s
+    timeouts = 0
     for attempt in range(len(delays) + 1):
         try:
             # `ref: refs/heads/main\tHEAD`, then `<sha>\t<name>` per matching ref.
@@ -1078,7 +1093,9 @@ async def _fetch_branches(
         except Exception as err:
             if not _is_transient(err):
                 raise
-            if attempt == len(delays):
+            # A hang costs its whole limit: retry it once, not at every attempt.
+            timeouts += isinstance(err, GitTimeout)
+            if attempt == len(delays) or timeouts > 1:
                 raise RuntimeError(
                     f"gave up after {attempt + 1} attempts: {err}"
                 ) from err
@@ -1086,16 +1103,68 @@ async def _fetch_branches(
     raise AssertionError("unreachable")
 
 
-def _held_by_unborn(ws: str, refs: str, index: str) -> str | None:
+def _held_by_unborn(ws: str, refs: str, index: str, git_dir: str) -> str | None:
     """What an unborn workspace already holds, or None when it holds nothing but
-    remote-tracking refs."""
+    remote-tracking refs. `git_dir` is where git keeps this worktree's index, which
+    is not `<ws>/.git` for a linked worktree."""
     if any(name != ".git" for name in os.listdir(ws)):
         return "files in its working tree"
     if index:
         return "staged changes"
     if any(not r.startswith("refs/remotes/") for r in refs.split("\n") if r):
         return "local refs"
+    if os.path.lexists(os.path.join(git_dir, "index.lock")):
+        # Another git process, or a crashed one: the checkout would fail on it. The
+        # file is never removed here.
+        return "an index.lock from another git process"
     return None
+
+
+async def _unborn_refusal(
+    branch: str, ws: str, ceiling: str, git: GitRunner
+) -> WorkspaceRefused | None:
+    """Why an unborn workspace may not be populated, or None when it holds nothing."""
+    try:
+        unsafe = await find_non_inert_git_config(ws, ceiling, git)
+        if unsafe:
+            return _fail("env_workspace_invalid", unsafe)
+        held = _held_by_unborn(
+            ws,
+            await git(["for-each-ref", "--format=%(refname)"], ws, ceiling),
+            await git(["ls-files", "-z"], ws, ceiling),
+            await git(["rev-parse", "--absolute-git-dir"], ws, ceiling),
+        )
+    except Exception as err:
+        held = f"state git cannot read ({str(err)[:200]})"
+    if held is None:
+        return None
+    return _fail(
+        "env_workspace_invalid",
+        f"branch {branch} has no commit but the workspace holds {held}. It was "
+        "left untouched; save that work and move the directory aside, then retry",
+    )
+
+
+async def _head_ref(ws: str, ceiling: str, git: GitRunner) -> str | None:
+    """The ref HEAD names, or None when it is detached."""
+    try:
+        return await git(["symbolic-ref", "-q", "HEAD"], ws, ceiling) or None
+    except GitError:
+        return None
+
+
+async def _off_task_branch(
+    branch: str, ws: str, ceiling: str, git: GitRunner
+) -> WorkspaceRefused | None:
+    """A refusal when a workspace that has a commit is not on the task branch."""
+    head = await _head_ref(ws, ceiling, git)
+    if head == f"refs/heads/{branch}":
+        return None
+    return _fail(
+        "env_workspace_branch_mismatch",
+        f"HEAD is {head or 'detached'}, expected refs/heads/{branch}; the workspace "
+        "was left untouched",
+    )
 
 
 async def populate_unborn_workspace(
@@ -1120,24 +1189,9 @@ async def populate_unborn_workspace(
     if await _git_ok(
         git, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], ws, ceiling
     ):
-        return None
-    try:
-        unsafe = await find_non_inert_git_config(ws, ceiling, git)
-        if unsafe:
-            return _fail("env_workspace_invalid", unsafe)
-        held = _held_by_unborn(
-            ws,
-            await git(["for-each-ref", "--format=%(refname)"], ws, ceiling),
-            await git(["ls-files", "-z"], ws, ceiling),
-        )
-    except Exception as err:
-        held = f"state git cannot read ({str(err)[:200]})"
-    if held:
-        return _fail(
-            "env_workspace_invalid",
-            f"branch {branch} has no commit but the workspace holds {held}. It was "
-            "left untouched; save that work and move the directory aside, then retry",
-        )
+        return await _off_task_branch(branch, ws, ceiling, git)
+    if refusal := await _unborn_refusal(branch, ws, ceiling, git):
+        return refusal
     try:
         source = await _fetch_branches(
             repository_url, branch, ws, ceiling, git, backoff_s
@@ -1147,19 +1201,39 @@ async def populate_unborn_workspace(
                 "env_repository_unavailable",
                 "the repository advertises no default branch to check out",
             )
-        # No --force: git refuses to overwrite a file that appeared since the check.
-        await git(
-            [
-                "checkout",
-                "-q",
-                "--no-track",
-                "-B",
-                branch,
-                f"refs/remotes/origin/{source}",
-            ],
-            ws,
-            ceiling,
-        )
+        # The fetch may have run for minutes and been retried: look again. Work that
+        # appeared on the task branch is kept as it is.
+        if await _git_ok(
+            git, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], ws, ceiling
+        ):
+            return await _off_task_branch(branch, ws, ceiling, git)
+        if refusal := await _unborn_refusal(branch, ws, ceiling, git):
+            return refusal
+        try:
+            # `-b`, not `-B`: git creates the branch only if it does not exist, so a
+            # ref that appeared since the look is never reset. No --force, and
+            # --no-overwrite-ignore (git's default replaces an ignored file): git
+            # refuses to overwrite a file of any kind that appeared. HEAD becomes a commit only as the
+            # last step, so an interrupted checkout leaves the workspace unborn.
+            await git(
+                [
+                    "checkout",
+                    "-q",
+                    "--no-track",
+                    "--no-overwrite-ignore",
+                    "-b",
+                    branch,
+                    f"refs/remotes/origin/{source}",
+                ],
+                ws,
+                ceiling,
+            )
+        except GitError:
+            # Something may have appeared since the look: that, not the forge, is
+            # then the reason.
+            if refusal := await _unborn_refusal(branch, ws, ceiling, git):
+                return refusal
+            raise
     except Exception as err:
         detail = _URL_USERINFO.sub(r"\1***@", str(err))[:300]
         return _fail(

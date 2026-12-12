@@ -25,6 +25,10 @@ class GitError(Exception):
         self.stderr = stderr
 
 
+class GitTimeout(GitError):
+    """A git command outran its limit; its whole process group was killed."""
+
+
 # (args, cwd, ceiling) -> stripped stdout; raises GitError on a non-zero exit.
 GitRunner = Callable[[list[str], str, str], Awaitable[str]]
 
@@ -127,7 +131,7 @@ async def default_git(
             env=git_env(ceiling, extra_env),
         )
     except TimeoutError as err:
-        raise GitError("git timed out") from err
+        raise GitTimeout(f"git {args[0] if args else ''} timed out") from err
     except OSError as err:
         raise GitError(f"git failed to start: {err}") from err
     stderr = err_out.decode(errors="replace")
