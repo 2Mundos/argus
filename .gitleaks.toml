@@ -22,3 +22,9 @@ paths = [
 description = "Pinned npm integrity hash in the project runtime recipe"
 paths = ['''packages/core/src/argus_core/runtime\.py''']
 regexes = ['''sha512-[A-Za-z0-9+/=]{80,}''']
+
+# #704 added synthetic `id_token` fixtures to the credential proxy and accounts
+# tests; later commits replaced them, but history keeps the originals.
+[[allowlists]]
+description = "Synthetic id_token fixtures in the #704 tests"
+commits = ["35202e2cd70f4cfed9572030018cd10721f53667"]
