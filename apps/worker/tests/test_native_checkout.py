@@ -7,8 +7,10 @@ that a temporary HOME maps the HTTPS URL to.
 
 import asyncio
 import contextlib
+import errno
 import json
 import os
+import select
 import subprocess
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -720,6 +722,111 @@ async def test_another_local_ref_that_appears_during_the_fetch_blocks_the_checko
     assert f"refs/heads/{BRANCH}" not in refs(ws)
 
 
+HAS_PROC = Path("/proc/self/stat").exists()
+
+
+def is_dead(pid: int) -> bool:
+    """Absent, or a zombie (dead but unreaped: an orphan whose adopter never waits,
+    such as a bare PID 1 in some CI containers, stays one for good). Reads /proc
+    only and never signals; without /proc it cannot tell, so it says False.
+    Limit: this identifies a PID, not a process. If the helper's PID was reused,
+    a live stranger reads as alive (a false failure) but a stranger that is itself
+    a zombie or gone reads as dead (a false pass); neither is excluded here."""
+    if not HAS_PROC:
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return stat.rpartition(")")[2].split()[0] in ("Z", "X")
+
+
+def wait_dead(pid: int, timeout_s: float = 5.0) -> bool:
+    """True once `pid` is dead, False otherwise: fail closed. An exit can be in
+    flight, and the only event to wait on for a process that is not our child is
+    a pidfd, which turns readable at termination. Only ESRCH from `pidfd_open`
+    means dead. If a pidfd is unavailable or denied (ENOSYS, EPERM) a process
+    still exiting is reported alive: a false failure, accepted over a false pass.
+    Resource errors (EMFILE, ENOMEM, ...) are raised, not read as either answer.
+    Same PID-identity limit as `is_dead`. Observes only; nothing is signalled."""
+    if is_dead(pid):
+        return True
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return True
+    except AttributeError:
+        return False
+    except OSError as err:
+        if err.errno in (errno.ENOSYS, errno.EPERM, errno.EINVAL):
+            return False
+        raise
+    try:
+        waiter = select.poll()
+        waiter.register(fd, select.POLLIN)
+        return bool(waiter.poll(timeout_s * 1000))
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(
+    not (HAS_PROC and hasattr(os, "waitid")),
+    reason="needs /proc and waitid to see a zombie without reaping it",
+)
+def test_is_dead_rejects_a_live_process_and_accepts_a_zombie() -> None:
+    child = subprocess.Popen(["sleep", "300"])  # ours: cleaned through its own handle
+    try:
+        assert not is_dead(child.pid)  # negative control: a live process
+        child.kill()
+        # Wait for the exit without reaping: the child is now a zombie, for certain.
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        assert is_dead(child.pid)
+        assert wait_dead(child.pid)
+        os.kill(child.pid, 0)  # the old probe still sees it: why it was replaced
+        child.wait()
+        assert is_dead(child.pid)  # reaped: absent
+    finally:
+        child.kill()
+        child.wait()
+
+
+@pytest.mark.parametrize("error", [errno.ENOSYS, errno.EPERM])
+@pytest.mark.skipif(not HAS_PROC, reason="needs /proc to observe the child")
+def test_a_live_process_is_never_dead_when_a_pidfd_is_unavailable(
+    error: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(pid: int) -> int:
+        raise OSError(error, os.strerror(error))
+
+    monkeypatch.setattr(os, "pidfd_open", refuse, raising=False)
+    child = subprocess.Popen(["sleep", "300"])  # ours: cleaned through its handle
+    try:
+        assert not wait_dead(child.pid)  # fail closed
+        child.kill()
+        child.wait()
+        assert wait_dead(child.pid)  # reaped: absent in /proc, needs no pidfd
+    finally:
+        child.kill()
+        child.wait()
+
+
+@pytest.mark.skipif(not HAS_PROC, reason="needs /proc to observe the child")
+def test_a_resource_error_is_raised_not_read_as_an_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def exhausted(pid: int) -> int:
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    monkeypatch.setattr(os, "pidfd_open", exhausted, raising=False)
+    child = subprocess.Popen(["sleep", "300"])
+    try:
+        with pytest.raises(OSError, match="Too many open files"):
+            wait_dead(child.pid)
+    finally:
+        child.kill()
+        child.wait()
+
+
 async def test_a_hung_fetch_is_killed_with_its_helpers_and_retried_once(
     tmp_path: Path, forge: Forge, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -745,10 +852,10 @@ async def test_a_hung_fetch_is_killed_with_its_helpers_and_retried_once(
     assert refused.reason == "env_repository_unavailable"
     assert "after 2 attempts" in refused.error  # a hang is retried once, not twice
     assert len(runs.read_text().split()) == 2
-    for pid in map(int, pids.read_text().split()):
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)  # reaped with the group, not left behind
+    helpers = [int(pid) for pid in pids.read_text().split()]
+    assert len(helpers) == 2
     assert refs(ws) == ""
+    assert [pid for pid in helpers if not wait_dead(pid)] == []  # killed with the group
 
 
 async def test_a_task_branch_created_just_before_the_checkout_is_never_reset(
