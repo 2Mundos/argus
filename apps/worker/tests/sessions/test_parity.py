@@ -12,6 +12,7 @@ from argus_worker.sessions.cursor import CursorEngine
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.failures import (
     claude_quota,
+    codex_turn_failure_text,
     codex_usage_limit_failure,
     derive_claude,
     derive_codex,
@@ -79,6 +80,34 @@ def test_codex_failure_unauth_transcript_matches_expected_json() -> None:
     outcome = CodexEngine().parse(ExecResult(1, events_text, stderr), NOW)
     assert outcome.kind == "auth"
     assert outcome.quota is None
+
+
+def test_codex_turn_failure_includes_redacted_assistant_message_and_command() -> None:
+    events = [
+        {"type": "thread.started", "thread_id": "th-1"},
+        {
+            "type": "item.completed",
+            "item": {"type": "agent_message", "text": "Running tests now."},
+        },
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "command": "git push",
+                "exit_code": 1,
+                "aggregated_output": "error: denied\nBearer sk-secret-token-abc123",
+            },
+        },
+        {"type": "turn.failed", "error": {"message": "turn aborted"}},
+    ]
+    derived = derive_codex(events)
+    text = codex_turn_failure_text(derived, events)
+    assert "Last assistant message: Running tests now." in text
+    assert "Failing command: git push (exit 1):" in text
+    assert "denied" in text
+    assert "sk-secret" not in text
+    assert "[redacted]" in text
+    assert text.endswith("turn aborted")
 
 
 def test_cursor_success_stream_transcript_matches_expected_json() -> None:

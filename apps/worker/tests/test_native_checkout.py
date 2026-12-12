@@ -644,11 +644,24 @@ async def test_a_retry_never_overwrites_what_appeared_in_the_workspace(
 
 
 def commit_on_task_branch(ws: Path) -> str:
-    git(
-        ws,
-        "-c", "user.name=Agent", "-c", "user.email=agent@example.invalid",
-        "commit", "--allow-empty", "-q", "-m", "work in progress",
-    )  # fmt: skip
+    """An empty commit on the task branch via fast-import (argus-git blocks `-c user.*`)."""
+    message = "work in progress"
+    stream = (
+        f"commit refs/heads/{BRANCH}\n"
+        "committer Fixture <fixture@example.invalid> 1700000001 +0000\n"
+        f"data {len(message)}\n{message}\n"
+    )
+    try:
+        parent = git(ws, "rev-parse", "HEAD")
+        stream = (
+            f"commit refs/heads/{BRANCH}\n"
+            "committer Fixture <fixture@example.invalid> 1700000001 +0000\n"
+            f"from {parent}\n"
+            f"data {len(message)}\n{message}\n"
+        )
+    except subprocess.CalledProcessError:
+        pass
+    git(ws, "fast-import", "--quiet", stdin=stream)
     return git(ws, "rev-parse", "HEAD")
 
 
@@ -951,6 +964,23 @@ async def test_an_index_lock_alone_blocks_and_is_left_for_its_owner(
     assert refs(ws) == ""  # nothing fetched: the look came before the network
 
 
+def _git_worktree_supports_orphan() -> bool:
+    """Real git on PATH may be the argus-git wrapper, which rejects some subcommands."""
+    git_bin = Path("/usr/bin/git")
+    exe = str(git_bin) if git_bin.is_file() else "git"
+    out = subprocess.run(
+        [exe, "worktree", "add", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return "--orphan" in out.stdout + out.stderr
+
+
+@pytest.mark.skipif(
+    not _git_worktree_supports_orphan(),
+    reason="git worktree add --orphan requires Git 2.45+ (ubuntu-latest CI has it)",
+)
 async def test_a_linked_worktree_is_blocked_and_its_own_index_lock_is_found(
     tmp_path: Path, forge: Forge
 ) -> None:

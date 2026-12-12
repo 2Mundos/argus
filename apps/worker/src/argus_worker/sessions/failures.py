@@ -259,6 +259,53 @@ def derive_codex(events: list[dict[str, Any]]) -> CodexOutcome:
     )
 
 
+_FAIL_CMD_EXCERPT_MAX = 500
+_FAIL_MESSAGE_EXCERPT_MAX = 500
+_FAIL_REPORT_MAX = 2000
+
+
+def _last_failed_command(events: list[dict[str, Any]]) -> str | None:
+    """The last completed `command_execution` item with a non-zero exit, redacted."""
+    for event in reversed(events):
+        if event.get("type") != "item.completed":
+            continue
+        item = event.get("item")
+        if not isinstance(item, dict) or item.get("type") != "command_execution":
+            continue
+        code = item.get("exit_code")
+        if not isinstance(code, int) or code == 0:
+            continue
+        cmd = item.get("command")
+        label = cmd if isinstance(cmd, str) and cmd else "command"
+        out = _one_line(str(item.get("aggregated_output") or ""))[
+            :_FAIL_CMD_EXCERPT_MAX
+        ]
+        if out:
+            return f"{_one_line(label)[:200]} (exit {code}): {out}"
+        return f"{_one_line(label)[:200]} (exit {code})"
+    return None
+
+
+def codex_turn_failure_text(
+    outcome: CodexOutcome,
+    events: list[dict[str, Any]],
+    *,
+    stderr: str = "",
+    exit_code: int = 1,
+) -> str:
+    """Bounded fail text: last assistant message, failing command output, then turn error."""
+    parts: list[str] = []
+    if outcome.last_message:
+        msg = _one_line(outcome.last_message)[:_FAIL_MESSAGE_EXCERPT_MAX]
+        if msg:
+            parts.append(f"Last assistant message: {msg}")
+    if cmd := _last_failed_command(events):
+        parts.append(f"Failing command: {cmd}")
+    base = outcome.error or _one_line(stderr) or f"codex exited with code {exit_code}"
+    parts.append(_one_line(base)[:_NOTICE_MAX])
+    return "; ".join(parts)[:_FAIL_REPORT_MAX]
+
+
 def quota_hit(notice: str, provider: str, now: datetime) -> QuotaHit | None:
     """The shared classification of a failure notice (quota or expired login)."""
     return classify_quota(notice, provider, now)
