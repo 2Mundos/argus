@@ -10,6 +10,7 @@ from argus_api.agents.service import LOST_AFTER_S
 from argus_api.db import Database, ts
 from argus_api.fleet_health import classify_failure
 from argus_api.inbox import inbox
+from argus_api.tasks import log as task_log
 from argus_api.tasks import service as tasks
 from argus_core.agents import AgentRegister, BootstrapTokenCreate
 from argus_core.tasks import TaskCreate
@@ -186,6 +187,32 @@ async def test_progress_clears_quiet(db: Database, clock: FakeClock) -> None:
     async with (
         db.read() as conn,
         conn.execute("SELECT quiet_at FROM tasks WHERE id = ?", (task.id,)) as cur,
+    ):
+        assert (await cur.fetchone())["quiet_at"] is None
+
+
+async def test_live_log_output_keeps_a_claim_from_quiet_and_clears_it(
+    db: Database, clock: FakeClock
+) -> None:
+    """A native worker posting live log lines is not quiet; a silent claim is."""
+    reg = await register(db)
+    talking = await claim_one(db, reg.agent.id)
+    silent = await claim_one(db, reg.agent.id)
+    leases = [(talking.id, talking.attempt), (silent.id, silent.attempt)]
+    for _ in range(5):  # 25 min, a batch every 5 min
+        await hold_alive(db, clock, reg.agent.id, leases, 300)
+        async with db.write() as tx:
+            await task_log.append(
+                tx, reg.agent.id, talking.id, talking.attempt, "worker", ["▸ Bash"]
+            )
+    assert (await reap(db, quiet_claim_s=1200)).quieted_tasks == [silent.id]
+    async with db.write() as tx:
+        await task_log.append(
+            tx, reg.agent.id, silent.id, silent.attempt, "worker", ["back"]
+        )
+    async with (
+        db.read() as conn,
+        conn.execute("SELECT quiet_at FROM tasks WHERE id = ?", (silent.id,)) as cur,
     ):
         assert (await cur.fetchone())["quiet_at"] is None
 

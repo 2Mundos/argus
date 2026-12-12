@@ -11,7 +11,7 @@ import logging
 import os
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from argus_core.accounts import AccountKind, AccountLease
 from argus_core.tasks import ClaimedTask
@@ -70,6 +70,7 @@ from argus_worker.relays.knowledge import (
     KnowledgeStored,
     reset_knowledge_spool,
 )
+from argus_worker.relays.live_log import TASK_LOG_RELAY_FILE, LiveLogRelay
 from argus_worker.relays.milestones import MILESTONE_RELAY_FILE, MilestoneRelay
 from argus_worker.relays.pr_urls import pull_requests_of
 from argus_worker.relays.provisional_usage import (
@@ -198,6 +199,7 @@ class NativeAttemptHooks:
         self._claimed_at_ms: float = 0.0
         self._pr_relayed: set[str] = set()
         self._relays: list[PollingRelay] = []
+        self._live_logs: list[LiveLogRelay] = []
         self._session: object | None = None
         self._tail_uploaded: set[tuple[str, int]] = set()
         self._executor_agy_retried = False
@@ -376,6 +378,7 @@ class NativeAttemptHooks:
             USAGE_RELAY_FILE,
             PROVISIONAL_RELAY_FILE,
             MILESTONE_RELAY_FILE,
+            TASK_LOG_RELAY_FILE,
             ATTACH_REQUESTS_FILE,
             ATTACH_RECEIPTS_FILE,
             KNOWLEDGE_REQUESTS_FILE,
@@ -456,9 +459,30 @@ class NativeAttemptHooks:
         self._leases = dict(leases)
         self._active = (task.id, task.attempt)
         self._claimed_at_ms = self.clock()
+
+        token = getattr(self.client, "token", None)
+        token_secrets = (token,) if isinstance(token, str) and token else ()
+
+        def live_log(source: Literal["worker", "delegate"], **kw: Any) -> LiveLogRelay:
+            return LiveLogRelay(
+                task.id,
+                task.attempt,
+                source,
+                lambda src, lines: self.client.log(task.id, task.attempt, src, lines),
+                secrets=token_secrets,
+                now=self.clock,
+                **kw,
+            )
+
+        self._live_logs = [
+            live_log("worker", feed=lambda: getattr(self._session, "live", None))
+        ]
+        self._relays = list(self._live_logs)
+        self._live_logs[0].start(self.relay_interval_s)
         if not await asyncio.to_thread(os.path.isdir, self.group_dir):
             return
         root = Path(self.group_dir)
+        self._live_logs.append(live_log("delegate", file=root / TASK_LOG_RELAY_FILE))
 
         def held() -> HeldAccountIds:
             eng = self._leases.get("engine")
@@ -610,6 +634,7 @@ class NativeAttemptHooks:
         )
 
         relays: list[PollingRelay] = [
+            *self._live_logs,
             ChangesRelay(
                 root / CHANGES_RELAY_FILE,
                 task.id,
@@ -718,10 +743,20 @@ class NativeAttemptHooks:
         relayed so far so the next mention is relayed and verified again."""
         self._pr_relayed = set()
 
+    async def drain_live_log(self) -> None:
+        """Post both live log sources before COMPLETE/FAIL/ASK (spec 3.7), together,
+        within their drain deadline."""
+        await asyncio.gather(
+            *(relay.drain() for relay in self._live_logs), return_exceptions=True
+        )
+
     async def before_terminal(
         self, task: ClaimedTask, container: str, kind: str, text: str | None
     ) -> str | None:
+        await self.drain_live_log()
         for relay in self._relays:
+            if relay in self._live_logs:
+                continue
             with contextlib.suppress(Exception):
                 await relay.drain(timeout_s=2.0)
         if kind == "complete" and text:
@@ -779,6 +814,7 @@ class NativeAttemptHooks:
     async def after_attempt(self, task: ClaimedTask, *, completed: bool) -> None:
         self._active = None
         relays, self._relays = self._relays, []
+        self._live_logs = []
         for relay in relays:
             with contextlib.suppress(Exception):
                 await relay.stop()

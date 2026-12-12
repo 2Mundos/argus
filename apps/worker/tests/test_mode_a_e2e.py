@@ -751,7 +751,9 @@ class _LocalExecDocker:
         )
         return _LocalProcess(proc)
 
-    async def run(self, *args: str, stdin: str | None = None) -> tuple[int, str, str]:
+    async def run(
+        self, *args: str, stdin: str | None = None, on_stdout: Any = None
+    ) -> tuple[int, str, str]:
         verb = args[0]
         if verb == "ps":
             return 0, "", ""
@@ -790,6 +792,8 @@ class _LocalExecDocker:
             )
             in_bytes = self._remap(stdin).encode() if stdin is not None else None
             out, err = await proc.communicate(in_bytes)
+            for line in out.decode(errors="replace").splitlines() if on_stdout else ():
+                on_stdout(line)
             return (
                 proc.returncode or 0,
                 out.decode(errors="replace"),
@@ -1023,6 +1027,11 @@ async def test_mode_a_claude_and_codex_end_to_end_through_proxy(
                 state["progress_data"]["url"] == "https://github.com/acme/widget/pull/7"
             )
 
+            # The engine's stream reached the live log before the completion.
+            live = await admin._call("GET", f"/tasks/{task_id}/log")
+            last = "claude finished" if engine_kind == "claude" else "codex started"
+            assert ("worker", last) in [(x["source"], x["line"]) for x in live["lines"]]
+
             # Verify pushed branch exists in the bare repo and PR was created.
             branch = f"argus/task-{task_id[:8]}"
             pushed_sha = _git_sync(bare_repo, "rev-parse", f"refs/heads/{branch}")
@@ -1070,6 +1079,7 @@ async def test_mode_a_claude_and_codex_end_to_end_through_proxy(
                 json.dumps(docker.exec_envs),
                 json.dumps(state),
                 caplog.text,
+                json.dumps(live),
             ]
             scan_blobs.extend(
                 f.read_text(errors="replace")

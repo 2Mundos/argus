@@ -7,7 +7,7 @@ sentinel) an engine's credential-named variable may carry.
 """
 
 import shlex
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -29,7 +29,10 @@ class Exec(Protocol):
         env: Mapping[str, str] | None = None,
         stdin: str | None = None,
         cwd: str | None = None,
-    ) -> ExecResult: ...
+        on_stdout: Callable[[str], None] | None = None,
+    ) -> ExecResult:
+        """Run to the end; `on_stdout` also gets each stdout line as it arrives."""
+        ...
 
     async def start(
         self,
@@ -100,11 +103,16 @@ class DockerExec:
         env: Mapping[str, str] | None = None,
         stdin: str | None = None,
         cwd: str | None = None,
+        on_stdout: Callable[[str], None] | None = None,
     ) -> ExecResult:
         args = await self._exec_args(argv, env, cwd)
-        code, out, err = await self.docker.run(
-            *args, stdin=stdin if stdin is not None else ""
-        )
+        stdin = stdin if stdin is not None else ""
+        if on_stdout is None:
+            code, out, err = await self.docker.run(*args, stdin=stdin)
+        else:
+            code, out, err = await self.docker.run(
+                *args, stdin=stdin, on_stdout=on_stdout
+            )
         return ExecResult(code, out, err)
 
     async def start(

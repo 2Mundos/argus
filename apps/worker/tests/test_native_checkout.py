@@ -108,7 +108,9 @@ class EngineDocker(StubDocker):
         super().__init__()
         self.turns: list[dict[str, Any]] = []
 
-    async def run(self, *args: str, stdin: str | None = None) -> tuple[int, str, str]:
+    async def run(
+        self, *args: str, stdin: str | None = None, on_stdout: Any = None
+    ) -> tuple[int, str, str]:
         if args[0] != "exec" or "claude" not in args:
             return await super().run(*args)
         self.calls.append(args)

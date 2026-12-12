@@ -4,6 +4,7 @@ import json
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from argus_core.accounts import AccountKind, AccountLease, LeaseRole, ProxyDelivery
 from argus_core.custom_accounts import LeaseSettings
@@ -65,6 +66,7 @@ class FakeExec:
         env: Mapping[str, str] | None = None,
         stdin: str | None = None,
         cwd: str | None = None,
+        on_stdout: Any = None,
     ) -> ExecResult:
         env_dict = dict(env or {})
         check_env(env_dict, (), self.opaque)
@@ -399,7 +401,9 @@ class _ScriptedExecDocker(StubDocker):
         self.exec_handler = exec_handler
         self.exec_calls: list[tuple[str, ...]] = []
 
-    async def run(self, *args: str, stdin: str | None = None) -> tuple[int, str, str]:
+    async def run(
+        self, *args: str, stdin: str | None = None, on_stdout: Any = None
+    ) -> tuple[int, str, str]:
         if args[0] == "exec":
             self.exec_calls.append(args)
             return self.exec_handler(args, stdin)

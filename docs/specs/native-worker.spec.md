@@ -135,7 +135,11 @@ directly with `apps/api`:
     `guard.py`.
   - `relays/` — async spool relays (`changes`, `usage`, `provisional_usage`,
     `milestones`, `attach`, `command_blocked`, `task_signals`, `stderr_tail`,
-    `pr_urls`).
+    `pr_urls`, `live_log`). `live_log` is the task live log client of
+    [task live log](task-live-log.spec.md) 3.7 and 3.8: the engine turns' Claude
+    `stream-json` / Codex `--json` stdout becomes redacted `source: "worker"` lines
+    (`sessions/livelog.py`), `argus-task-log.jsonl` is posted as `source: "delegate"`,
+    with keepalive while a turn is silent and both drained before COMPLETE/FAIL/ASK.
   - `integrations/` — scoped MCP broker and Kubernetes task integration route.
   - `delivery.py` — forge review metadata parsing, delivery-process handoff,
     merge-auth setup.
@@ -450,7 +454,7 @@ functional until Phase 6:
    Step 3d is done in `apps/worker/`:
    `workspace/` (checkout and repo preflight, checkpoint, recovery, task inputs,
    guard), `relays/` (changes, usage, provisional usage, milestones, attach,
-   command blocked, task signals, stderr tail, PR URLs; claim-fenced, spooled,
+   command blocked, task signals, stderr tail, PR URLs, live log; claim-fenced, spooled,
    replayed after a restart), `integrations/` (scoped MCP broker, Kubernetes task
    route) and `delivery.py` (forge review metadata, delivery handoff, merge auth,
    git identity), with parity tests ported from `integrations/nanoclaw/*.test.ts`.

@@ -7,7 +7,7 @@ import sys
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from argus_core.accounts import AccountKind, AccountLease, ProxyDelivery
@@ -91,11 +91,15 @@ class FakeExec:
         env: Mapping[str, str] | None = None,
         stdin: str | None = None,
         cwd: str | None = None,
+        on_stdout: Any = None,
     ) -> ExecResult:
         env_dict = dict(env or {})
         check_env(env_dict, (), self.opaque)
         self.calls.append((tuple(argv), env_dict, stdin))
-        return self.handler(tuple(argv), env_dict, stdin)
+        result = self.handler(tuple(argv), env_dict, stdin)
+        for line in result.stdout.splitlines() if on_stdout else ():
+            on_stdout(line)
+        return result
 
 
 def _ctx(fake_exec: FakeExec) -> SessionContext:
@@ -396,7 +400,9 @@ class LocalDocker:
     def calls(self) -> list[str]:
         return json.loads(self.state.read_text())["calls"]
 
-    async def run(self, *args: str, stdin: str | None = None) -> tuple[int, str, str]:
+    async def run(
+        self, *args: str, stdin: str | None = None, on_stdout: Any = None
+    ) -> tuple[int, str, str]:
         return 0, "", ""
 
     async def start(self, *args: str) -> SubprocessDockerProcess:

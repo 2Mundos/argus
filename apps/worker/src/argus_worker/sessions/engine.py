@@ -32,6 +32,7 @@ from argus_worker.runner import DockerError
 from argus_worker.sessions.base import Directive, Reporter, SessionContext
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.failures import STRUCTURED_AGY_AUTH_REASON
+from argus_worker.sessions.livelog import FORMATTERS, LiveLines
 from argus_worker.sessions.usage import Usage, engine_usage_record
 from argus_worker.sessions.wiring import Wiring, WiringError
 
@@ -291,6 +292,8 @@ class EngineSession:
         self._last_prompt = ""
         self._agy_auth_retried = False
         self._checklist_guided = False
+        # The live log lines of the turns; the live log relay takes them (hooks.py).
+        self.live = LiveLines()
 
     def attach(self, ctx: SessionContext) -> None:
         self.ctx = ctx
@@ -401,9 +404,20 @@ class EngineSession:
             cmd = self.engine.command(
                 Run(prompt, self.model, ctx.workdir, self.session_id, self.effort)
             )
-            result = await ctx.exec.run(
-                cmd.argv, env={**self.env, **cmd.env}, stdin=cmd.stdin, cwd=ctx.workdir
-            )
+            env = {**self.env, **cmd.env}
+            if self.engine.name in FORMATTERS:
+                self.live.begin(self.engine.name, env)
+                result = await ctx.exec.run(
+                    cmd.argv,
+                    env=env,
+                    stdin=cmd.stdin,
+                    cwd=ctx.workdir,
+                    on_stdout=self.live.feed,
+                )
+            else:
+                result = await ctx.exec.run(
+                    cmd.argv, env=env, stdin=cmd.stdin, cwd=ctx.workdir
+                )
             outcome = self.engine.parse(result, ctx.now())
         except (EngineError, DockerError) as err:
             self._out.put_nowait(self._refusal(err))
@@ -412,6 +426,8 @@ class EngineSession:
             log.exception("engine turn crashed")
             self._out.put_nowait(None)
             return
+        finally:
+            self.live.end()
         await self._finish(outcome)
 
     async def _finish(self, o: Outcome) -> None:

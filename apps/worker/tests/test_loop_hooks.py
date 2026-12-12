@@ -25,6 +25,7 @@ from worker_support import (
 CLAIM = "POST /tasks/claim"
 COMPLETE = "POST /tasks/{id}/complete"
 BLOCK = "POST /tasks/{id}/block"
+ASK = "POST /tasks/{id}/ask"
 CHECKPOINT = "POST /tasks/{id}/checkpoint"
 LEASE = "POST /accounts/lease"
 RELEASE = "POST /accounts/release"
@@ -67,6 +68,23 @@ async def test_hooks_wrap_the_container_and_see_the_completion() -> None:
     assert hooks.events == ["before", "after:True"]
     assert len(hooks.sessions) == 1  # the usage relay reads this session's turns
     assert "run" in docker.verbs()
+
+
+async def test_the_live_log_is_drained_before_an_ask_is_sent() -> None:
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+    fake.on(ASK, {"id": "d1", "paused": False})
+
+    class Draining(Hooks):
+        async def drain_live_log(self) -> None:
+            self.events.append(f"drain:{ASK in fake.seen()}")
+
+    hooks = Draining()
+    session = ScriptedSession([Directive("ask", "which db?"), done()])
+    worker, _ = with_hooks(fake, hooks, [session])
+    await worker.run()
+    assert "drain:False" in hooks.events  # before the ask reached the API
+    assert ASK in fake.seen()
 
 
 async def test_a_lost_claim_still_runs_the_after_step_as_not_completed() -> None:

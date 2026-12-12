@@ -5,6 +5,7 @@ import json
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx2 as httpx
 from argus_core.accounts import AccountKind, AccountLease, ProxyDelivery
@@ -53,6 +54,7 @@ class FakeExec:
         env: Mapping[str, str] | None = None,
         stdin: str | None = None,
         cwd: str | None = None,
+        on_stdout: Any = None,
     ) -> ExecResult:
         env_dict = dict(env or {})
         check_env(env_dict, (), self.opaque)
