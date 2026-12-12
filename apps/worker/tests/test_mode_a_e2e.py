@@ -23,6 +23,7 @@ import httpx2 as httpx
 import pytest
 from argus_api.main import app
 from argus_api.secrets import MemorySecretStore
+from argus_api.tasks.delivery import PrChecker
 from argus_worker.api_client import ArgusClient
 from argus_worker.delivery import FORGE_TOKEN_VARS
 from argus_worker.hooks import NativeAttemptHooks
@@ -365,45 +366,118 @@ class _FakeUpstreams:
                     out,
                 )
         if host == "api.github.com":
-            if headers.get("authorization") != f"Bearer {REAL_FORGE_TOKEN}":
-                return 401, [("Content-Type", "application/json")], b'{"message":"bad"}'
-            if path == "/repos/acme/widget/pulls" and method == "GET":
-                # `create` probes for an existing PR on the head branch first.
-                return 200, [("Content-Type", "application/json")], b"[]"
-            if path == "/repos/acme/widget/pulls" and method == "POST":
-                req = json.loads(body or b"{}")
-                self.pr_created.append(req)
-                return (
-                    201,
-                    [("Content-Type", "application/json")],
-                    json.dumps(
-                        {
-                            "number": 7,
-                            "html_url": "https://github.com/acme/widget/pull/7",
-                            "state": "open",
-                            "head": {
-                                "sha": _git_sync(
-                                    self.bare_repo, "rev-parse", req["head"]
-                                )
-                            },
-                            "base": {"ref": req.get("base", "main")},
-                        }
-                    ).encode(),
-                )
-            if path == "/repos/acme/widget/pulls/7" and method == "GET":
+            return self._github_api(method, path, headers, body)
+        return 404, [("Content-Type", "text/plain")], b"not found"
+
+    def _github_api(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes,
+    ) -> tuple[int, list[tuple[str, str]], bytes]:
+        if headers.get("authorization") != f"Bearer {REAL_FORGE_TOKEN}":
+            return 401, [("Content-Type", "application/json")], b'{"message":"bad"}'
+        if path == "/repos/acme/widget/pulls" and method == "GET":
+            # `create` probes for an existing PR on the head branch first.
+            return 200, [("Content-Type", "application/json")], b"[]"
+        if path == "/repos/acme/widget/pulls" and method == "POST":
+            req = json.loads(body or b"{}")
+            self.pr_created.append(req)
+            return (
+                201,
+                [("Content-Type", "application/json")],
+                json.dumps(
+                    {
+                        "number": 7,
+                        "html_url": "https://github.com/acme/widget/pull/7",
+                        "state": "open",
+                        "head": {
+                            "sha": _git_sync(
+                                self.bare_repo,
+                                "rev-parse",
+                                f"refs/heads/{req['head']}",
+                            )
+                        },
+                        "base": {"ref": req.get("base", "main")},
+                    }
+                ).encode(),
+            )
+        if path == "/repos/acme/widget/pulls/7" and method == "GET":
+            head = self._argus_branch_head()
+            pull: dict[str, Any] = {
+                "number": 7,
+                "html_url": "https://github.com/acme/widget/pull/7",
+                "state": "open",
+                "merged": False,
+            }
+            if head is not None:
+                branch, sha = head
+                pull |= {
+                    "head": {"sha": sha, "ref": branch},
+                    "base": {"ref": "main"},
+                }
+            return (
+                200,
+                [("Content-Type", "application/json")],
+                json.dumps(pull).encode(),
+            )
+        prefix = "/repos/acme/widget/commits/"
+        if path.startswith(prefix) and method == "GET":
+            if path.endswith("/status"):
+                sha = path[len(prefix) : -len("/status")]
                 return (
                     200,
                     [("Content-Type", "application/json")],
                     json.dumps(
                         {
-                            "number": 7,
-                            "html_url": "https://github.com/acme/widget/pull/7",
-                            "state": "open",
-                            "merged": False,
+                            "state": "success",
+                            "statuses": [
+                                {
+                                    "context": "ci",
+                                    "state": "success",
+                                    "sha": sha,
+                                }
+                            ],
                         }
                     ).encode(),
                 )
+            if path.endswith("/check-runs"):
+                return (
+                    200,
+                    [("Content-Type", "application/json")],
+                    json.dumps({"check_runs": [], "total_count": 0}).encode(),
+                )
         return 404, [("Content-Type", "text/plain")], b"not found"
+
+    def github_api_mock(self, request: httpx.Request) -> httpx.Response:
+        """Route the in-process API PrChecker through the same fake forge as the proxy."""
+        if request.url.host != "api.github.com":
+            return httpx.Response(404)
+        hdrs = {k.lower(): v for k, v in request.headers.items()}
+        status, resp_headers, resp_body = self._github_api(
+            request.method,
+            request.url.path,
+            hdrs,
+            request.content,
+        )
+        return httpx.Response(
+            status,
+            headers=dict(resp_headers),
+            content=resp_body,
+        )
+
+    def _argus_branch_head(self) -> tuple[str, str] | None:
+        out = _git_sync(
+            self.bare_repo,
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads/argus/",
+        )
+        for line in out.splitlines():
+            ref, sha = line.split()
+            return ref.removeprefix("refs/heads/"), sha
+        return None
 
 
 def _install_container_rootfs(
@@ -743,11 +817,24 @@ def _seed_bare_repo(tmp_path: Path) -> Path:
 
 
 @pytest.mark.parametrize("engine_kind", ["claude", "codex"])
+@pytest.mark.parametrize(
+    "deliverable,review,expected_states",
+    [
+        ("pr_merged", "orchestrator", ("done", "in_review")),
+        # `pr_open` completes (200) into `in_review` while forge verification is pending.
+        ("pr_open", "none", ("succeeded", "in_review")),
+        # `pr_green` reads exact-head CI from the fake forge on COMPLETE; acceptance is off.
+        ("pr_green", "none", ("succeeded",)),
+    ],
+)
 async def test_mode_a_claude_and_codex_end_to_end_through_proxy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     engine_kind: str,
+    deliverable: str,
+    review: str,
+    expected_states: tuple[str, ...],
 ) -> None:
     caplog.set_level(logging.DEBUG)
     bare_repo = _seed_bare_repo(tmp_path)
@@ -765,6 +852,9 @@ async def test_mode_a_claude_and_codex_end_to_end_through_proxy(
             mem_store = MemorySecretStore()
             app.state.secrets = mem_store
             app.state.secrets_ok = True
+            app.state.pr_checker = PrChecker(
+                mem_store, transport=httpx.MockTransport(upstreams.github_api_mock)
+            )
             proxy_svc = app.state.credential_proxy
             proxy_svc.resolver._secrets = mem_store
 
@@ -812,6 +902,12 @@ async def test_mode_a_claude_and_codex_end_to_end_through_proxy(
                 "/settings/git.identity",
                 {"value": {"name": "Argus Bot", "email": "bot@example.invalid"}},
             )
+            if deliverable == "pr_green":
+                await admin._call(
+                    "PUT",
+                    "/settings/review.acceptance",
+                    {"value": False},
+                )
             if engine_kind == "claude":
                 provider = "anthropic"
                 adapter = "claude"
@@ -865,7 +961,8 @@ async def test_mode_a_claude_and_codex_end_to_end_through_proxy(
                     "title": f"Mode A {engine_kind} e2e",
                     "spec": "Push branch and open PR",
                     "required_capabilities": ["repository:write"],
-                    "deliverable": "pr_merged",
+                    "deliverable": deliverable,
+                    "review": review,
                     "max_attempts": 1,
                 },
             )
@@ -915,10 +1012,11 @@ async def test_mode_a_claude_and_codex_end_to_end_through_proxy(
             await worker.run()
 
             state = await admin._call("GET", f"/tasks/{task_id}")
-            assert state["state"] in ("done", "in_review"), (
+            assert state["state"] in expected_states, (
                 str(state.get("error"))[-1500:],
                 state.get("progress_message"),
                 state.get("block_reason"),
+                state.get("state"),
             )
             assert state["progress_kind"] == "pr_opened"
             assert (

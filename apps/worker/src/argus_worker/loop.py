@@ -53,6 +53,9 @@ from argus_worker.sessions.wiring import CA_CONTAINER_PATH, ProxySettings
 log = logging.getLogger("argus_worker")
 
 MAX_TRANSIENT_RETRIES = 3
+# A COMPLETE refused for a missing deliverable is sent back this often before the
+# task fails (the NanoClaw channel resends up to MAX_RESENDS = 3).
+MAX_DELIVERABLE_NUDGES = 3
 
 # Providers the credential proxy deliberately does not carry: a `local` lease holds no
 # secret and is used as delivered.
@@ -98,6 +101,23 @@ def _connect_secrets(connect_url: str | None) -> list[str]:
     if not connect_url:
         return []
     return [connect_url, urlsplit(connect_url).password or ""]
+
+
+def deliverable_missing_nudge(message: str) -> str:
+    """The NanoClaw channel's text for a COMPLETE refused with `deliverable_missing`."""
+    return (
+        f"[Argus] Your COMPLETE was rejected: {message}. Report the missing evidence, "
+        "then complete again in this attempt. For an existing or merged PR, name its "
+        "URL in a progress message or COMPLETE; do not create a replacement PR."
+    )
+
+
+def undelivered_reply_error(err: ArgusError, *, max_len: int = 2000) -> str:
+    """NanoClaw channel wording for a permanent delivery refusal (`argus.ts` ~6656)."""
+    return (
+        f"The worker's reply could not be delivered ({err.status} {err.code}): "
+        f"{err.message}"
+    )[:max_len]
 
 
 class Nudged(Exception):
@@ -151,6 +171,7 @@ class Attempt:
     exited: asyncio.Future[Any] | None = None
     engine_lease: AccountLease | None = None
     nudged: set[str] = field(default_factory=set)
+    deliverable_nudges: int = 0
     completed: bool = False
 
     @property
@@ -994,6 +1015,19 @@ class Worker:
                     raise
                 if err.status == 409:  # any other conflict: the claim is gone
                     raise ArgusError(409, "not_claimed", err.message) from err
+                if (
+                    err.code == "deliverable_missing"
+                    and cur.deliverable_nudges < MAX_DELIVERABLE_NUDGES
+                ):
+                    # The work is not delivered yet (no PR, no merge): tell the
+                    # session what is missing so it delivers and completes again in
+                    # this attempt, as the NanoClaw channel does. PR URLs relayed so
+                    # far are forgotten so the next mention is verified again.
+                    cur.deliverable_nudges += 1
+                    if fn := getattr(self.hooks, "on_deliverable_missing", None):
+                        fn()
+                    await cur.session.inject(deliverable_missing_nudge(err.message))
+                    raise Nudged from err
                 nudgeable = err.code in (
                     "validation_failed",
                     "checklist_mismatch",
@@ -1007,7 +1041,12 @@ class Worker:
                     )
                     raise Nudged from err
                 if err.permanent:
-                    await self._deliver_fail(cur.task, err.message, "channel_error")
+                    await self._deliver_fail(
+                        cur.task,
+                        undelivered_reply_error(err),
+                        "channel_error",
+                        details=err.details or None,
+                    )
                     raise GaveUp from err
         raise GaveUp
 
@@ -1017,18 +1056,32 @@ class Worker:
         error: str,
         reason: str = "worker_fail",
         *,
+        details: list[str] | None = None,
         oom_kill: bool = False,
     ) -> None:
         async with log_span(log, "report", kind="fail"):
-            await self._deliver_fail_retrying(task, error, reason, oom_kill)
+            await self._deliver_fail_retrying(
+                task, error, reason, oom_kill, details=details
+            )
 
     async def _deliver_fail_retrying(
-        self, task: ClaimedTask, error: str, reason: str, oom_kill: bool
+        self,
+        task: ClaimedTask,
+        error: str,
+        reason: str,
+        oom_kill: bool,
+        *,
+        details: list[str] | None = None,
     ) -> None:
         for _ in range(MAX_TRANSIENT_RETRIES):
             try:
                 await self.client.fail(
-                    task.id, task.attempt, error, reason, oom_kill=oom_kill
+                    task.id,
+                    task.attempt,
+                    error,
+                    reason,
+                    details=details,
+                    oom_kill=oom_kill,
                 )
                 return
             except ArgusError as err:

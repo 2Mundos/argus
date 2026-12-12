@@ -23,7 +23,12 @@ from argus_worker.sessions.base import SessionContext
 from argus_worker.sessions.claude import tail
 from argus_worker.sessions.engine import ENVIRONMENT, Command, EngineError, Outcome, Run
 from argus_worker.sessions.exec import ExecResult
-from argus_worker.sessions.failures import codex_quota, derive_codex, json_objects
+from argus_worker.sessions.failures import (
+    codex_quota,
+    codex_turn_failure_text,
+    derive_codex,
+    json_objects,
+)
 from argus_worker.sessions.usage import parse_usage
 from argus_worker.sessions.wiring import HOME, File, Wiring
 
@@ -271,16 +276,15 @@ class CodexEngine:
         )
 
     def parse(self, result: ExecResult, now: datetime) -> Outcome:
-        o = derive_codex(json_objects(result.stdout))
+        events = json_objects(result.stdout)
+        o = derive_codex(events)
         usage = parse_usage("codex", result.stdout)
         hit = codex_quota(o, now)
         if hit is not None:
             return Outcome("quota", hit.reason, hit, o.thread_id, usage)
         if o.turn_failed or (result.code != 0 and o.last_message is None):
-            text = (
-                o.error
-                or tail(result.stderr)
-                or f"codex exited with code {result.code}"
+            text = codex_turn_failure_text(
+                o, events, stderr=result.stderr, exit_code=result.code
             )
             if auth_expired_output(text) is not None:
                 exp = QuotaHit(sanitize_notice(text), None, "auth_expired")
