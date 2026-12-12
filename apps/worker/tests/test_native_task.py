@@ -23,7 +23,13 @@ from argus_worker.relays.changes import CHANGES_RELAY_FILE
 from argus_worker.relays.milestones import MILESTONE_RELAY_FILE
 from argus_worker.relays.stderr_tail import STDERR_TAIL_ARTIFACT, STDERR_TAIL_POINTER
 from argus_worker.runner import ContainerRunner
-from argus_worker.sessions.base import Call, Directive, ScriptedFactory, ScriptedSession
+from argus_worker.sessions.base import (
+    Call,
+    Directive,
+    ScriptedFactory,
+    ScriptedSession,
+    Step,
+)
 from argus_worker.workspace.checkout import task_workspace_path
 from argus_worker.workspace.lifecycle import WorkspaceLifecycle
 from worker_support import (
@@ -173,7 +179,7 @@ async def test_native_retry_restores_the_checkpoint_from_argus_checkpoint_dir(
         store = tmp_path / "checkpoints"
         seen: list[str] = []
 
-        async def attempt(steps: list[object]) -> str:
+        async def attempt(steps: list[Step]) -> str:
             boot = await admin._call("POST", "/agents/bootstrap-tokens", {})
             settings = make_settings(
                 ARGUS_WORKSPACES_ROOT=str(tmp_path / "ws"),
@@ -192,7 +198,7 @@ async def test_native_retry_restores_the_checkpoint_from_argus_checkpoint_dir(
                 prior_recheck_s=0,
             )
             runner = ContainerRunner(StubDocker(), settings.instance_id)
-            session = ScriptedSession(steps)  # type: ignore[arg-type]
+            session = ScriptedSession(steps)
             worker = Worker(
                 settings, client, ScriptedFactory([session]), runner, hooks=hooks
             )
