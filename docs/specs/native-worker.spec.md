@@ -327,9 +327,20 @@ upstream NanoClaw checkout:
   - `--apply` (confirmation or `-y`) runs the native setup when the install is
     not in native mode, registers every native pool at `desired_replicas: 0`,
     makes sure the host worker runs, and only for a native pool whose status is
-    `ok` scales its old pool to 0 (`POST /api/pools/{name}/scale`). A second
-    run reports "already migrated". Any failure leaves the old pools as they
-    were and prints how to roll back: `argus worker remove`, then scale the old
+    `ok` scales its old pool to 0 (`POST /api/pools/{name}/scale`). The native
+    setup does not touch the OneCLI gateway: running NanoClaw hosts stay
+    attached to its network until their pools reach 0. After every old pool is
+    at 0, migrate removes only gateway containers and the network the launcher
+    created (`io.argus.launcher=1` on create). Pre-existing or external gateways
+    with the same names are reused by setup but never stopped or removed; a
+    launcher-owned network that still has endpoints is left in place with a
+    printed note and never fails migrate. A system pool
+    (`orchestrator`) is registered natively but never scaled; migrate prints
+    that it follows `orchestrator.enabled` and `orchestrator.runtime`, and
+    leaves the gateway running. Each pool's outcome is printed and one pool's
+    failure does not skip the others; the run then exits non-zero. A second
+    run reports "already migrated". A failure leaves the failed old pool as it
+    was and prints how to roll back: `argus worker remove`, then scale the old
     pools back.
 
 ## 3.4 Engine Support Matrix

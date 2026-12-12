@@ -70,13 +70,30 @@ def vkey(v):
 def volume(name):
     return s["volumes"].setdefault(name, {"db": "", "files": []})
 
+def _label_key(template):
+    q = template.find('"')
+    if q < 0:
+        return ""
+    r = template.find('"', q + 1)
+    return template[q + 1 : r] if r > q else ""
+
+
+def _container_labels(c):
+    labels = c.get("labels")
+    if labels is None:
+        labels = {}
+        if "label" in c:
+            labels["org.opencontainers.image.version"] = c["label"]
+    return labels
+
+
 def fmt(template, c):
     if template == "{{.State.Running}}":
         return "true" if c["running"] else "false"
     if template == "{{.Image}}":
         return "img:" + c["image"]
     if template.startswith("{{index .Config.Labels"):
-        return c.get("label", "")
+        return _container_labels(c).get(_label_key(template), "")
     if template.startswith("{{range .Config.Env}}"):
         return "".join(e + "\n" for e in c["env"])
     if template.startswith("{{range .Mounts}}{{.Source}}"):
@@ -106,8 +123,18 @@ def run(args):
     ep = d.get("--entrypoint")
     if "-d" in d and d["--name"].startswith("argus-onecli"):
         # The gateway and its database: recorded, never "Argus".
+        labels = {}
+        for k, v in o:
+            if k == "--label" and "=" in v:
+                lk, lv = v.split("=", 1)
+                labels[lk] = lv
         s["containers"][d["--name"]] = {
-            "image": norm(img), "running": True, "env": [], "mounts": [], "args": args,
+            "image": norm(img),
+            "running": True,
+            "env": [],
+            "mounts": [],
+            "labels": labels,
+            "args": args,
         }
         s["images"].append(norm(img))
         for k, v in o:
@@ -245,11 +272,35 @@ elif cmd == "network":
     if rest[:2] == ["inspect", "bridge"]:
         out("172.17.0.1\n")
     elif rest[0] == "inspect":
-        sys.exit(0 if rest[1] in s["networks"] else 1)
+        name = rest[-1]
+        if name not in s["networks"]:
+            sys.exit(1)
+        if len(rest) >= 3 and rest[1] == "-f":
+            tpl = rest[2]
+            if not tpl.startswith("{{index .Labels"):
+                raise SystemExit("fake docker: unknown network template " + tpl)
+            key = _label_key(tpl)
+            out(s.get("network_labels", {}).get(name, {}).get(key, ""))
+        else:
+            sys.exit(0)
     elif rest[0] == "create":
-        s["networks"].append(rest[1])
+        labels = {}
+        i = 1
+        while i < len(rest) and rest[i] == "--label":
+            lk, lv = rest[i + 1].split("=", 1)
+            labels[lk] = lv
+            i += 2
+        name = rest[i]
+        s["networks"].append(name)
+        if labels:
+            s.setdefault("network_labels", {})[name] = labels
         save()
     elif rest[0] == "rm":
+        s.setdefault("teardown", []).append(["network rm", rest[1], [p["desired_replicas"] for p in s.get("legacy_pools", [])]])
+        if s.get("network_endpoints"):
+            sys.stderr.write("Error response from daemon: error while removing network: %s has active endpoints\n" % rest[1])
+            save()
+            sys.exit(1)
         s["networks"].remove(rest[1])
         save()
 elif cmd == "create":
@@ -292,6 +343,8 @@ elif cmd == "exec":
         out("")
 elif cmd in ("stop", "rm"):
     c = s["containers"].get(rest[-1])
+    if c and rest[-1].startswith("argus-onecli"):
+        s.setdefault("teardown", []).append([cmd, rest[-1], [p["desired_replicas"] for p in s.get("legacy_pools", [])]])
     if cmd == "stop" and c:
         c["running"] = False
     if cmd == "rm":
@@ -406,6 +459,7 @@ NOTES = {
 _NANOCLAW_UNDER_DATA_HOME = "/argus/nanoclaw"
 _MAX_DATA_HOME_LEN = 54 - len(_NANOCLAW_UNDER_DATA_HOME)
 _LAUNCHER_OWNED = ".launcher-test-owned"
+_LAUNCHER_GATEWAY_LABELS = {"io.argus.launcher": "1"}
 _LT_DIR = "lt"
 _DH_DIR = "dh"
 
@@ -1003,7 +1057,11 @@ def test_worker_setup_prepares_images_checkout_gateway_and_argus(
     assert ("172.17.0.1:10255:10255" in gw) is bridge
     db = env.state["containers"]["argus-onecli-db"]["args"]
     assert db[-1].startswith("postgres:18-alpine@sha256:") and "-p" not in db
+    assert "io.argus.launcher=1" in gw and "io.argus.launcher=1" in db
     assert env.state["networks"] == ["argus-onecli-control"]
+    assert env.state["network_labels"]["argus-onecli-control"] == {
+        "io.argus.launcher": "1"
+    }
     secrets = env.home / "onecli.env"
     assert oct(secrets.stat().st_mode & 0o777) == "0o600"
     password = next(
@@ -1871,16 +1929,20 @@ def test_native_worker_setup_refused_on_docker_desktop(env: Env) -> None:
 def test_native_worker_remove_and_purge_cleans_onecli_leftovers(env: Env) -> None:
     env.install("v0.8.0")
     _install_fake_argus_worker(env)
-    # Seed leftover OneCLI artifacts from an older install.
+    # Seed leftover launcher-owned OneCLI artifacts from an older install.
     env.state["containers"]["argus-onecli"] = {
         "image": "onecli:old",
         "running": True,
         "mounts": [],
         "env": [],
+        "labels": dict(_LAUNCHER_GATEWAY_LABELS),
     }
     env.state["volumes"]["argus-onecli-data"] = {"db": "", "files": []}
     env.state["volumes"]["argus-onecli-pg"] = {"db": "", "files": []}
     env.state["networks"].append("argus-onecli-control")
+    env.state["network_labels"] = {
+        "argus-onecli-control": dict(_LAUNCHER_GATEWAY_LABELS)
+    }
     try:
         env.run("worker", "setup", "--native", "-y")
         pid = int((env.home / "worker.pid").read_text().strip())
@@ -2241,6 +2303,96 @@ def test_worker_migrate_apply_creates_native_first_then_zeroes_old(env: Env) -> 
         assert "already migrated" in again.stdout
         assert "Nothing to migrate" in again.stdout
         assert len(_writes(env)) == before
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_worker_migrate_removes_launcher_owned_gateway_after_pools_hit_zero(
+    env: Env,
+) -> None:
+    _migrate_env(env, _legacy_pool("main", ["anthropic"]))
+    env.state["networks"].append("argus-onecli-control")
+    env.state["network_labels"] = {
+        "argus-onecli-control": dict(_LAUNCHER_GATEWAY_LABELS)
+    }
+    env.state["network_endpoints"] = ["nanoclaw-host", "onecli", "onecli-postgres-1"]
+    for c in ("argus-onecli", "argus-onecli-db"):
+        env.state["containers"][c] = {
+            "image": "x",
+            "running": True,
+            "mounts": [],
+            "labels": dict(_LAUNCHER_GATEWAY_LABELS),
+        }
+    try:
+        r = env.run("worker", "migrate", "--apply", "-y")
+        assert "Migrated main -> main-native" in r.stdout
+        assert "still has attached containers; left in place" in r.stdout
+        assert env.state["legacy_pools"][0]["desired_replicas"] == 0
+        assert "argus-onecli-control" in env.state["networks"]
+        teardown = env.state["teardown"]
+        assert teardown, (
+            "launcher-owned gateway containers are stopped once pools are at 0"
+        )
+        assert all(t[2] == [0] for t in teardown)
+        assert "argus-onecli" not in env.state["containers"]
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_worker_migrate_leaves_pre_existing_unowned_gateway_untouched(env: Env) -> None:
+    _migrate_env(env, _legacy_pool("main", ["anthropic"]))
+    env.state["networks"].append("argus-onecli-control")
+    env.state["network_endpoints"] = ["nanoclaw-host"]
+    for c in ("argus-onecli", "argus-onecli-db"):
+        env.state["containers"][c] = {
+            "image": "x",
+            "running": True,
+            "mounts": [],
+            "labels": {},
+        }
+    try:
+        r = env.run("worker", "migrate", "--apply", "-y")
+        assert "Migrated main -> main-native" in r.stdout
+        assert r.stdout.count("not created by the launcher; left in place") >= 3
+        assert "argus-onecli" in env.state["containers"]
+        assert env.state["containers"]["argus-onecli"]["running"]
+        assert "argus-onecli-control" in env.state["networks"]
+        assert "teardown" not in env.state
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_worker_migrate_skips_the_system_pool_and_continues(env: Env) -> None:
+    system = dict(_legacy_pool("orchestrator", ["anthropic"]), system="orchestrator")
+    _migrate_env(env, system, _legacy_pool("prometheus", ["anthropic"], 4))
+    env.state["api_calls"] = []
+    try:
+        r = env.run("worker", "migrate", "--apply", "-y")
+        assert "System pool orchestrator: not scaled" in r.stdout, r.stdout
+        assert "orchestrator.runtime" in r.stdout
+        assert "Migrated prometheus -> prometheus-native" in r.stdout
+        scaled = [c[1] for c in _writes(env) if c[1].endswith("/scale")]
+        assert scaled == ["/api/pools/prometheus/scale"]
+        assert "/api/pools/orchestrator-native" in [c[1] for c in _writes(env)]
+        assert env.state["legacy_pools"][0]["desired_replicas"] == 1
+        assert "OneCLI gateway was left running" in r.stdout
+        assert "teardown" not in env.state
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_worker_migrate_one_failure_does_not_skip_the_others(env: Env) -> None:
+    _migrate_env(
+        env, _legacy_pool("a", ["anthropic"]), _legacy_pool("b", ["anthropic"])
+    )
+    env.state["pool_status"] = {"a-native": "failing"}
+    try:
+        r = env.run("worker", "migrate", "--apply", "-y", ok=False)
+        assert "Failed a:" in r.stderr
+        assert "Migrated b -> b-native" in r.stdout
+        assert env.state["legacy_pools"][0]["desired_replicas"] == 1
+        assert env.state["legacy_pools"][1]["desired_replicas"] == 0
+        assert "teardown" not in env.state
     finally:
         _stop_fake_worker(env)
 
