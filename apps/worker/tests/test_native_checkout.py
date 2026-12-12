@@ -10,6 +10,7 @@ import contextlib
 import json
 import os
 import subprocess
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -720,6 +721,54 @@ async def test_another_local_ref_that_appears_during_the_fetch_blocks_the_checko
     assert f"refs/heads/{BRANCH}" not in refs(ws)
 
 
+HAS_PROC = Path("/proc/self/stat").exists()
+
+
+def is_dead(pid: int) -> bool:
+    """Gone, or a zombie: dead but not yet reaped by its parent. An orphan whose
+    adopter never waits (a bare PID 1 in some CI containers) stays one for good,
+    and `os.kill(pid, 0)` still succeeds on it. Observes only, never signals. If
+    the PID were reused, this reports the stranger as alive: a false failure."""
+    if not HAS_PROC:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return True
+    return stat.rpartition(")")[2].split()[0] in ("Z", "X")
+
+
+def wait_dead(pid: int, timeout_s: float = 5.0) -> bool:
+    """`is_dead`, allowing the kernel a bounded moment to finish an exit."""
+    deadline = time.monotonic() + timeout_s
+    while not is_dead(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+@pytest.mark.skipif(
+    not HAS_PROC, reason="needs /proc to tell a zombie from a live process"
+)
+def test_is_dead_rejects_a_live_process_and_accepts_a_zombie() -> None:
+    child = subprocess.Popen(["sleep", "300"])  # ours: cleaned through its own handle
+    try:
+        assert not is_dead(child.pid)  # negative control: a live process
+        child.kill()
+        assert wait_dead(child.pid)  # unreaped, so a zombie
+        os.kill(child.pid, 0)  # the old probe still sees it: why it was replaced
+        child.wait()
+        assert is_dead(child.pid)  # reaped: absent
+    finally:
+        child.kill()
+        child.wait()
+
+
 async def test_a_hung_fetch_is_killed_with_its_helpers_and_retried_once(
     tmp_path: Path, forge: Forge, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -745,9 +794,9 @@ async def test_a_hung_fetch_is_killed_with_its_helpers_and_retried_once(
     assert refused.reason == "env_repository_unavailable"
     assert "after 2 attempts" in refused.error  # a hang is retried once, not twice
     assert len(runs.read_text().split()) == 2
-    for pid in map(int, pids.read_text().split()):
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)  # reaped with the group, not left behind
+    helpers = [int(pid) for pid in pids.read_text().split()]
+    assert len(helpers) == 2
+    assert [pid for pid in helpers if not wait_dead(pid)] == []  # killed with the group
     assert refs(ws) == ""
 
 
