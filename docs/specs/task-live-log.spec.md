@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-21
-updated: 2026-12-08
+updated: 2026-12-12
 ---
 
 # Task live log
@@ -191,6 +191,14 @@ run. URL schemes are bounded to 16 characters; names, URL users and passwords ar
   while unread bytes remain, and paces each post 1.1 s from the last accepted one (or
   the back-off), so the drain does not cause a `429`. It waits at least 50 ms between
   polls and gives up (one warning) after three consecutive failed polls.
+- The [native worker](native-worker.spec.md) implements the same client on the host
+  (`apps/worker/src/argus_worker/relays/live_log.py`, `LiveLogRelay` with
+  `source="delegate"`): `NativeAttemptHooks` recreates `argus-task-log.jsonl` in the
+  group directory before the container starts, reads it through the fenced reader
+  (`O_NOFOLLOW`, one-link regular file, 4 MiB record cap), keeps only records of the
+  claimed task and attempt, redacts every line again (3.2 patterns and the host token)
+  and posts with the host's token, with the batching, pacing, failure and drain rules
+  above.
 
 ## 3.8 Worker (harness) client
 
@@ -220,13 +228,39 @@ run. URL schemes are bounded to 16 characters; names, URL users and passwords ar
   drains the harness file together with the delegate file. The Codex hooks are
   installed by `patch-harness-usage.py` next to the usage hooks. Harness engines other
   than Claude and Codex write no log (open question).
+- The [native worker](native-worker.spec.md) has no SDK harness: its engine turns run
+  `claude -p --output-format stream-json` and `codex exec --json` in the task container.
+  `EngineSession` streams each stdout line, as it arrives, into
+  `sessions/livelog.py` (`LiveLines`), which decodes it with the worker's own outcome
+  parser (`failures.json_objects`) and formats it like the delegate executors in 3.7:
+  for Claude, the assistant text, `▸ Tool arg`, a bounded result (`  ↳ …`) or error
+  (`  ✗ error: …`), `claude started` / `claude finished` (or `… with an error: …`); for
+  Codex, the lines listed for `argus-delegate codex` in 3.7. Never shown: the prompt,
+  `thinking` / `reasoning`, raw or unbounded tool output, patch diffs. Lines are redacted
+  with the 3.2 patterns and the turn's secret-looking environment values, and again by
+  the relay. `LiveLogRelay` with `source="worker"` posts them directly (no spool file),
+  at most one batch per 1.1 s, 200 lines / 60 KiB per batch; `429`, `5xx` and network
+  errors back off 2 s doubling to 30 s, a lost claim (`409` `stale_attempt`,
+  `not_assignee`, `not_claimed`) or `401` stops it, other refusals drop the batch. While
+  a turn runs and has printed nothing for 30 s it posts `session alive, Ns since last
+  output`, and stops doing so after 10 minutes of silence, so a session that is really
+  silent still goes quiet under the API's 20-minute threshold; between turns it posts
+  nothing. Both sources are drained together (5 s deadline) before COMPLETE, FAIL and
+  ASK. A posting failure never fails or slows the turn. Other native engines (Cursor,
+  Agy, Muse, paired executors) give no harness lines.
+- Posted lines are a liveness signal: `tasks/log.py` sets `output_at` and clears
+  `quiet_at` on every accepted batch, and the quiet sweep (`tasks/expiry.py`
+  `flag_quiet`) counts `output_at` among the last signals, so a native task that posts
+  is not shown quiet while a silent claim still is
+  (`apps/api/tests/test_stall_visibility.py`).
 
 # 4. Open Questions
 
 - The `claude`, `agent` (Cursor) and `codex` delegate executors are parsed into
   readable lines; `opencode` and `copilot` give keepalive lines only, as their output
-  formats are not verified. The harness live log covers the Claude Agent SDK and the
-  Codex app-server; other harness engines (Cursor, Copilot, custom, local) write none.
+  formats are not verified. The harness live log covers the Claude Agent SDK, the
+  Codex app-server and the native worker's Claude and Codex turns; other harness
+  engines (Cursor, Copilot, custom, local, Agy, Muse) write none.
 - Retention: no path deletes tasks, so a task's log lives as long as the task, bounded
   to 2000 lines for each of three attempts. A future task purge must delete its
   `task_log` rows first (the foreign key refuses otherwise).

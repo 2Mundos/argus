@@ -9,7 +9,7 @@ stub. The container never gets the Docker socket and never gets a host-held secr
 import asyncio
 import contextlib
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -95,8 +95,14 @@ class DockerProcess(Protocol):
 
 
 class DockerCli(Protocol):
-    async def run(self, *args: str, stdin: str | None = None) -> tuple[int, str, str]:
-        """Run `docker <args>`: (exit code, stdout, stderr). `stdin` is piped in."""
+    async def run(
+        self,
+        *args: str,
+        stdin: str | None = None,
+        on_stdout: Callable[[str], None] | None = None,
+    ) -> tuple[int, str, str]:
+        """Run `docker <args>`: (exit code, stdout, stderr). `stdin` is piped in;
+        `on_stdout`, when given, also gets each stdout line as it arrives."""
         ...
 
     async def start(self, *args: str) -> DockerProcess:
@@ -106,6 +112,7 @@ class DockerCli(Protocol):
 
 STDERR_KEEP = 4096
 STDOUT_LINE_LIMIT = 16 * 1024 * 1024
+STREAM_LINE_MAX = 1024 * 1024  # longer stdout lines are not handed to `on_stdout`
 
 
 class SubprocessDockerProcess:
@@ -158,8 +165,33 @@ class SubprocessDockerProcess:
             await asyncio.gather(self._drain, return_exceptions=True)
 
 
+async def _stream_lines(
+    stream: asyncio.StreamReader, on_line: Callable[[str], None]
+) -> bytes:
+    """All of `stream`, handing each complete line (up to `STREAM_LINE_MAX` bytes) to
+    `on_line` as it arrives. A failing callback is ignored: it never loses output."""
+    out = bytearray()
+    start = 0  # where the unfinished line begins in `out`
+    while chunk := await stream.read(65536):
+        out += chunk
+        while (nl := out.find(b"\n", start)) >= 0:
+            if nl - start <= STREAM_LINE_MAX:
+                with contextlib.suppress(Exception):
+                    on_line(out[start:nl].decode(errors="replace"))
+            start = nl + 1
+    if len(out) > start and len(out) - start <= STREAM_LINE_MAX:
+        with contextlib.suppress(Exception):
+            on_line(out[start:].decode(errors="replace"))
+    return bytes(out)
+
+
 class SubprocessDocker:
-    async def run(self, *args: str, stdin: str | None = None) -> tuple[int, str, str]:
+    async def run(
+        self,
+        *args: str,
+        stdin: str | None = None,
+        on_stdout: Callable[[str], None] | None = None,
+    ) -> tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
             "docker",
             *args,
@@ -167,7 +199,30 @@ class SubprocessDocker:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, err = await proc.communicate(stdin.encode() if stdin is not None else None)
+        if on_stdout is None:
+            out, err = await proc.communicate(
+                stdin.encode() if stdin is not None else None
+            )
+            return proc.returncode or 0, out.decode(), err.decode()
+        assert proc.stdout is not None and proc.stderr is not None
+
+        async def feed() -> None:
+            if proc.stdin is None:
+                return
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                proc.stdin.write((stdin or "").encode())
+                await proc.stdin.drain()
+            proc.stdin.close()
+
+        try:
+            _, out, err = await asyncio.gather(
+                feed(), _stream_lines(proc.stdout, on_stdout), proc.stderr.read()
+            )
+            await proc.wait()
+        finally:
+            if proc.returncode is None:  # cancelled: never leave the exec running
+                proc.kill()
+                await proc.wait()
         return proc.returncode or 0, out.decode(), err.decode()
 
     async def start(self, *args: str) -> DockerProcess:

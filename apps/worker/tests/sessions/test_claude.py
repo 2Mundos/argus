@@ -6,6 +6,7 @@ import sys
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from argus_core.accounts import AccountKind, AccountLease, ProxyDelivery
@@ -54,13 +55,17 @@ class FakeExec:
         env: Mapping[str, str] | None = None,
         stdin: str | None = None,
         cwd: str | None = None,
+        on_stdout: Any = None,
     ) -> ExecResult:
         env_dict = dict(env or {})
         check_env(env_dict, (), self.opaque)
         self.calls.append((tuple(argv), env_dict, stdin, cwd))
-        if self.handler is not None:
-            return self.handler(tuple(argv), env_dict, stdin, cwd)
-        return ExecResult(0, "", "")
+        if self.handler is None:
+            return ExecResult(0, "", "")
+        result = self.handler(tuple(argv), env_dict, stdin, cwd)
+        for line in result.stdout.splitlines() if on_stdout else ():
+            on_stdout(line)
+        return result
 
 
 class FakeReporter:
@@ -269,3 +274,23 @@ async def test_claude_session_steer_quota_and_auth_rejected() -> None:
     cli_calls = [c[0] for c in ex.calls if c[0][0] == "claude"]
     assert "--resume" in cli_calls[1]
     assert "--resume" in cli_calls[2]
+
+
+async def test_claude_turn_stdout_feeds_the_live_log_lines() -> None:
+    real_settings = MANAGED_SETTINGS_FILE.read_text()
+    success_events = (TRANSCRIPTS / "success-stream" / "events.jsonl").read_text()
+
+    def handler(argv, env, stdin, cwd):
+        if argv[0] == "sh":
+            return ExecResult(0, real_settings, "")
+        return ExecResult(0, success_events, "")
+
+    session = EngineSession(ClaudeEngine(), _task(), model="claude-sonnet-4-6")
+    session.attach(_ctx(FakeExec(handler)))
+    await session.start(_task(), {})
+    d = await session.next_directive()
+    assert d is not None and d.kind == "complete"
+    assert session.live.turns == 1 and not session.live.running
+    lines = session.live.take()
+    assert lines[0].startswith("claude started")
+    assert lines[1:] == ["OK", "claude finished"]

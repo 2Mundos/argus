@@ -176,6 +176,7 @@ class _ScriptedExec:
         env: dict[str, str] | None = None,
         stdin: str | None = None,
         cwd: str | None = None,
+        on_stdout: Any = None,
     ) -> ExecResult:
         _ = cwd
         self.calls.append((tuple(argv), dict(env or {}), stdin))
@@ -444,6 +445,7 @@ async def test_agy_delegated_executor_first_401_refreshes_rearms_and_second_fail
             env: dict[str, str] | None = None,
             stdin: str | None = None,
             cwd: str | None = None,
+            on_stdout: Any = None,
         ) -> ExecResult:
             nonlocal turn
             turn += 1

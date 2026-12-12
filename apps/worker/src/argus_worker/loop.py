@@ -898,6 +898,8 @@ class Worker:
             )
             return True
         if d.kind == "ask":
+            if drain := getattr(self.hooks, "drain_live_log", None):
+                await drain()
             cur.resumed.clear()
             try:
                 res = await self._send(

@@ -1,16 +1,19 @@
 """Container run arguments, teardown and the orphan sweep, against a stub Docker."""
 
+import asyncio
 import os
 from itertools import pairwise
 from pathlib import Path
 
 import pytest
 from argus_worker.runner import (
+    STREAM_LINE_MAX,
     ContainerRunner,
     ContainerSpec,
     Mount,
     SpecError,
     SubprocessDocker,
+    _stream_lines,
     build_run_args,
 )
 from worker_support import StubDocker
@@ -159,3 +162,21 @@ async def test_real_docker_lifecycle_and_sweep() -> None:
     finally:
         await runner.stop(s.name, 5)
     assert await runner.reap_orphans() == []
+
+
+async def test_stream_lines_hands_over_each_line_and_keeps_all_output() -> None:
+    reader = asyncio.StreamReader()
+    long = b"x" * (STREAM_LINE_MAX + 1)
+    reader.feed_data(b'{"a":1}\n{"b"')
+    reader.feed_data(b":2}\n" + long + b"\ntail")
+    reader.feed_eof()
+    seen: list[str] = []
+
+    def on_line(line: str) -> None:
+        seen.append(line)
+        if line == "tail":
+            raise RuntimeError("a failing callback never loses output")
+
+    out = await _stream_lines(reader, on_line)
+    assert seen == ['{"a":1}', '{"b":2}', "tail"]  # the oversized line is skipped
+    assert out == b'{"a":1}\n{"b":2}\n' + long + b"\ntail"
