@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-29
-updated: 2026-12-09
+updated: 2026-12-12
 ---
 
 # Task checkpoint: keep a task's unpublished work across attempts and workers
@@ -49,7 +49,11 @@ The scope is `integrations/nanoclaw/argus-checkpoint.ts`, its calls in
 
 The store is a directory on the node, set by `ARGUS_CHECKPOINT_DIR` (or the
 `checkpointRoot` option). Unset means checkpoints are off: nothing is saved or
-restored. Neither `install.sh` nor `provision.sh` sets it; a pool's `env` can.
+restored. Neither `install.sh` nor `provision.sh` sets it; a pool's `env` can. The
+host launcher sets it for a native worker to `<Argus home>/checkpoints` (mode `0700`)
+and records it as the `worker` pool's `checkpoint_dir`
+([native worker](native-worker.spec.md) 3.3); `argus-worker` saves and restores with
+the same layout and calls (`argus_worker.workspace.checkpoint`).
 Set `ARGUS_NODE_ID` with it: the hostname of a host container is its container id,
 which changes when the container is recreated. The store root and each task
 directory must be real directories owned by the worker user with no group or

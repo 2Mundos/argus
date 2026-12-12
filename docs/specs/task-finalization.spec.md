@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-12-08
+updated: 2026-12-12
 ---
 
 # Task finalization
@@ -52,6 +52,10 @@ channel's claim loop (`integrations/nanoclaw/argus.ts`):
   `runTask`, then in `finally` closes the session, relays input receipts and calls
   `checkpointAfterAttempt`. It runs after every prepared `repository:write`
   attempt, including completed attempts and hosts without `ARGUS_CHECKPOINT_DIR`.
+  The native worker runs the same step after the attempt
+  (`WorkspaceLifecycle.after_attempt`), and the host launcher always sets its
+  `ARGUS_CHECKPOINT_DIR`, so a native attempt that ends with unpublished work is
+  saved instead of failing with `env_checkpoint_store_missing`.
   When `ARGUS_CHECKPOINT_DIR` is set and Argus did not accept a completion, it
   saves a checkpoint (and supersedes covered checkpoints when clean with a forge
   proof). When the attempt completed or no checkpoint store is configured, it

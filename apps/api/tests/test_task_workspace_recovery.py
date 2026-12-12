@@ -418,6 +418,103 @@ def test_api_admin_preserve_then_manager_list(
     shutil.rmtree(short, ignore_errors=True)
 
 
+def test_native_pool_preserve_and_list_without_an_instance(
+    client: TestClient,
+) -> None:
+    """A native worker (no instance row) recovers through the launcher's pool."""
+    short = Path("/tmp") / f"wr{uuid.uuid4().hex[:8]}"
+    short.mkdir(mode=0o700)
+    ws_root = short / "w"
+    recovery = short / "r"
+    recovery.mkdir(mode=0o700)
+
+    created = client.post("/api/tasks", json={"project": "demo", "title": "native"})
+    assert created.status_code == 201, created.text
+    task_id = created.json()["id"]
+    assert (
+        client.put(
+            "/api/projects/demo", json={"name": "Demo", "repository_url": REPO}
+        ).status_code
+        == 200
+    )
+    db = client.app.state.db
+
+    async def attempt(worker: dict[str, object] | None) -> None:
+        async with db.write() as tx:
+            if worker is not None:
+                # The pool body `argus worker setup --native` and `migrate` send.
+                await fleet.upsert_pool(
+                    tx,
+                    "native",
+                    PoolUpsert.model_validate(
+                        {
+                            "runtime": "worker",
+                            "image": "h:1",
+                            "capabilities": ["repository:write", "task-inputs"],
+                            "desired_replicas": 0,
+                            "max_replicas": 1,
+                            "template": "native-worker",
+                            "worker": worker,
+                        }
+                    ),
+                    "admin:test",
+                )
+            now = tx.now.isoformat()
+            await tx.conn.execute(
+                "INSERT OR IGNORE INTO agents (id, name, role, instance_id,"
+                " capabilities, state, last_heartbeat_at, created_at) VALUES"
+                " ('agent-native', 'agent-native', 'worker', NULL, '[]', 'active',"
+                " ?, ?)",
+                (now, now),
+            )
+            await tx.conn.execute(
+                "INSERT OR IGNORE INTO task_attempts (task_id, attempt, agent_id,"
+                " claimed_at, definition) VALUES (?, 1, 'agent-native', ?, '{}')",
+                (task_id, now),
+            )
+
+    # Without a recovery store the pool still refuses (the old behaviour).
+    client.portal.call(attempt, {"workspaces_root": str(ws_root), "agent_image": "a:1"})
+    refused = client.get(f"/api/tasks/{task_id}/workspace-preservations")
+    assert refused.status_code == 422, refused.text
+    assert "not configured" in refused.text
+
+    client.portal.call(
+        attempt,
+        {
+            "workspaces_root": str(ws_root),
+            "agent_image": "a:1",
+            "checkpoint_dir": str(short / "c"),
+            "workspace_recovery_dir": str(recovery),
+            "keep_alive": True,
+        },
+    )
+    assert client.get(f"/api/tasks/{task_id}/workspace-preservations").json() == []
+
+    # The launcher names the native instance `native`.
+    ws = ws_root / "native" / "task-workspaces" / task_id
+    ws.mkdir(parents=True)
+    git(ws, "init", "-q", "-b", task_branch(task_id))
+    git(ws, "remote", "add", "origin", REPO)
+    (ws / "work.txt").write_text("wip\n")
+    git(ws, "add", "work.txt")
+    git(ws, "commit", "-q", "-m", "wip")
+
+    res = client.post(
+        f"/api/tasks/{task_id}/workspace-preservations", json={"attempt": 1}
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["has_wip"] is True
+    listed = client.get(f"/api/tasks/{task_id}/workspace-preservations")
+    assert listed.status_code == 200, listed.text
+    assert [r["preservation_id"] for r in listed.json()] == [body["preservation_id"]]
+
+    import shutil
+
+    shutil.rmtree(short, ignore_errors=True)
+
+
 def test_preserve_never_writes_a_checkpoint(
     layout: tuple[Path, Path, Path], tmp_path: Path
 ) -> None:

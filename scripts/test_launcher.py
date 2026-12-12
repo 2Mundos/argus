@@ -1704,6 +1704,17 @@ def test_native_worker_setup_configures_proxy_pool_and_process(env: Env) -> None
         assert not any("0.0.0.0" in a for a in args)
         assert e["ARGUS_WORKER_AGENT_IMAGE"] == f"{NATIVE_AGENT}:v0.8.0"
         assert e["ARGUS_WORKER_WORKSPACES_ROOT"] == str(ws_dir)
+        ckpt_dir = env.data_home / "argus" / "checkpoints"
+        wsr_dir = env.data_home / "argus" / "workspace-recovery"
+        # Created like the workspaces root: by the launcher's user, never by Docker.
+        for d in (ckpt_dir, wsr_dir):
+            assert d.is_dir()
+            assert d.stat().st_uid == ws_dir.stat().st_uid == os.getuid()
+        assert wsr_dir.stat().st_mode & 0o777 == ws_dir.stat().st_mode & 0o777
+        # argus-worker refuses a checkpoint store open to other users.
+        assert ckpt_dir.stat().st_mode & 0o777 == 0o700
+        # The API lists the recovery store at the host path.
+        assert f"{wsr_dir}:{wsr_dir}" in args
         assert "ARGUS_NANOCLAW_ONECLI_URL" not in e
         assert "127.0.0.1:10256:10256" in args
         assert "172.17.0.1:10256:10256" in args
@@ -1714,6 +1725,8 @@ def test_native_worker_setup_configures_proxy_pool_and_process(env: Env) -> None
         assert pool["image"] == f"{NATIVE_HOST}:v0.8.0"
         assert pool["worker"]["agent_image"] == f"{NATIVE_AGENT}:v0.8.0"
         assert pool["worker"]["workspaces_root"] == str(ws_dir)
+        assert pool["worker"]["checkpoint_dir"] == str(ckpt_dir)
+        assert pool["worker"]["workspace_recovery_dir"] == str(wsr_dir)
         assert pool["worker"]["keep_alive"] is True
 
         pid = int((env.home / "worker.pid").read_text().strip())
@@ -1726,9 +1739,13 @@ def test_native_worker_setup_configures_proxy_pool_and_process(env: Env) -> None
         assert worker_env["ARGUS_BOOTSTRAP_TOKEN"] == "argus_boot_fake"
         assert worker_env["ARGUS_AGENT_IMAGE"] == f"{NATIVE_AGENT}:v0.8.0"
         assert worker_env["ARGUS_WORKSPACES_ROOT"] == str(ws_dir)
+        assert worker_env["ARGUS_CHECKPOINT_DIR"] == str(ckpt_dir)
+        assert worker_env["ARGUS_WORKSPACE_RECOVERY_DIR"] == str(wsr_dir)
 
         status = env.run("worker", "status")
         assert "Worker mode:   native" in status.stdout
+        assert f"Checkpoints:   {ckpt_dir}" in status.stdout
+        assert f"Recovery:      {wsr_dir}" in status.stdout
         assert "Proxy bind:    container address, port 10256" in status.stdout
         assert "Proxy advertise: 172.17.0.1:10256" in status.stdout
         assert f"Worker:        running (pid {pid})" in status.stdout
@@ -1780,6 +1797,8 @@ CLAUDE_ONLY_KEYS = [
     "ARGUS_URL",
     "ARGUS_BOOTSTRAP_TOKEN",
     "ARGUS_WORKSPACES_ROOT",
+    "ARGUS_CHECKPOINT_DIR",
+    "ARGUS_WORKSPACE_RECOVERY_DIR",
     "ARGUS_AGENT_IMAGE",
     "ARGUS_WORKER_NAME",
     "ARGUS_WORKER_INSTANCE",
@@ -2038,12 +2057,21 @@ def test_native_update_swaps_the_venv_with_the_worker_stopped(env: Env) -> None:
         old_pid = int((env.home / "worker.pid").read_text().strip())
         assert _wait_for(env.tmp / "venv-worker-env.json")["VENV_VERSION"] == "0.7.0"
         (env.tmp / "venv-worker-env.json").unlink()
+        # A checkpoint saved before the update is still there for the next attempt.
+        ckpt = env.data_home / "argus" / "checkpoints"
+        saved = ckpt / "7d5a9084-06b1-487c-bf2c-f8c6be9615c1" / "manifest.json"
+        saved.parent.mkdir(parents=True)
+        saved.write_text("{}")
         _publish_wheelhouse(env, "v0.8.0")
         env.run("update", "-y", extra_env=_venv_env(env))
         assert env.config()["ARGUS_VERSION"] == "v0.8.0"
         with pytest.raises(ProcessLookupError):
             os.kill(old_pid, 0)
-        assert _wait_for(env.tmp / "venv-worker-env.json")["VENV_VERSION"] == "0.8.0"
+        after = _wait_for(env.tmp / "venv-worker-env.json")
+        assert after["VENV_VERSION"] == "0.8.0"
+        assert after["ARGUS_CHECKPOINT_DIR"] == str(ckpt)
+        assert saved.read_text() == "{}"
+        assert env.state["pools"]["native"]["worker"]["checkpoint_dir"] == str(ckpt)
         assert not list(env.home.glob("worker-venv.*"))
         status = env.run("worker", "status").stdout
         assert "(argus-worker 0.8.0)" in status
@@ -2198,6 +2226,11 @@ def test_worker_migrate_apply_creates_native_first_then_zeroes_old(env: Env) -> 
         assert pool["worker"]["repositories"] == {
             "argus": "https://github.com/2Mundos/argus.git"
         }
+        data = env.data_home / "argus"
+        assert pool["worker"]["checkpoint_dir"] == str(data / "checkpoints")
+        assert pool["worker"]["workspace_recovery_dir"] == str(
+            data / "workspace-recovery"
+        )
         assert env.state["legacy_pools"][0]["desired_replicas"] == 0
         assert env.config()["ARGUS_WORKER_MODE"] == "native"
         assert (env.home / "worker.pid").exists()

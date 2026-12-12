@@ -276,6 +276,21 @@ upstream NanoClaw checkout:
     `checkpoint_dir`, `workspace_recovery_dir`, `keep_alive`, `repositories`.
   - Omitted by design: `install_dir`, `onecli_url`, `docker_socket`,
     `agent_image_archive`.
+- Checkpoint store and workspace recovery (same formats as NanoClaw,
+  [task checkpoint](task-checkpoint.spec.md),
+  [workspace recovery](task-workspace-recovery.spec.md)): the launcher creates
+  `<Argus home>/checkpoints` and `<Argus home>/workspace-recovery` next to the
+  workspaces root and owned by the same user. The recovery store gets the workspaces
+  root's mode; the checkpoint store is `0700` because `argus-worker` refuses one other
+  users can open (`env_checkpoint_invalid`). It passes them to `argus-worker` as
+  `ARGUS_CHECKPOINT_DIR` and `ARGUS_WORKSPACE_RECOVERY_DIR`, records them in the
+  pool's `checkpoint_dir` and `workspace_recovery_dir` (setup and `migrate`), and
+  mounts the recovery store into the API container at the same path. Both stores
+  survive `argus update`, `argus worker status` shows them, and only
+  `argus worker remove --purge` or `argus uninstall` deletes them. A native agent
+  registers without an instance, so the API maps its attempts to the `worker`
+  pools' one recovery store (several distinct stores are refused) and finds the task
+  workspace under `<workspaces_root>/<instance>/task-workspaces/<task>`.
 - Add `WORKER_CAPABILITIES = ("repository:write", "task-inputs")`.
 - Extend `execution.chains` (the reviewer walks it too;
   [execution chains](execution-chains.spec.md)) to accept `"runtime": "worker"`
@@ -619,6 +634,12 @@ after merge on a host that has the profile loaded.
 - **Decided Dec 9, 2026 (Pedro): Worker pool policy settings.** No
   `ARGUS_WORKER_*` pool allowlists; Credential Proxy readiness and
   `argus worker setup --native` are enough (Phase 3a added none).
+- **Open: operator preserve on a launcher install.** The API container runs as
+  `nobody` and writes preservations in-process, so on a launcher install it can list
+  the native recovery store but cannot write into the launcher user's store or read
+  a `0700` task workspace. Worker-side checkpoints and restores are not affected. No
+  fix is chosen (run preserve as the host user, or give the API container the
+  launcher's uid).
 - When Phase 6 runs `NNNN_retire_nanoclaw.sql`, should retired `nanoclaw` pool
   rows remain visible read-only in the Pools archive view or be soft-archived
   with a one-click "recreate as native worker" action?

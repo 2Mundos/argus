@@ -110,7 +110,7 @@ else:
 # STATE: migrate | done (native pool exists and the old one is at 0) | skip.
 PY_MIGRATE='
 import json, sys
-suffix, host_img, agent_img, ws = sys.argv[1:5]
+suffix, host_img, agent_img, ws, ckpt, wsr = sys.argv[1:7]
 d = json.load(sys.stdin)
 pools = {p["name"]: p for p in d.get("pools", [])}
 accounts = d.get("accounts", [])
@@ -143,7 +143,7 @@ for name, p in sorted(pools.items()):
     for c in ("repository:write", "task-inputs"):
         if c not in ncaps:
             ncaps.append(c)
-    wopt = {"workspaces_root": ws, "agent_image": agent_img, "keep_alive": nc.get("keep_alive", True)}
+    wopt = {"workspaces_root": ws, "agent_image": agent_img, "checkpoint_dir": ckpt, "workspace_recovery_dir": wsr, "keep_alive": nc.get("keep_alive", True)}
     if repos:
         wopt["repositories"] = repos
     body = {"target": "docker", "runtime": "worker", "image": host_img, "capabilities": ncaps, "agents_per_instance": 1, "desired_replicas": 0, "max_replicas": max(1, p.get("max_replicas", 1)), "template": "native-worker", "worker": wopt}
@@ -399,6 +399,11 @@ native_host_image() { printf '%s/argus-worker:%s' "${ARGUS_IMAGE%/*}" "${1:-$ARG
 nc_root() { printf '%s/nanoclaw' "$ARGUS_DATA_HOME"; }
 nc_src() { printf '%s/%s/src' "$(nc_root)" "$1"; }
 ws_root() { printf '%s/workspaces' "$ARGUS_DATA_HOME"; }
+# The native worker's checkpoint store and task workspace recovery store
+# (task-checkpoint.spec.md, task-workspace-recovery.spec.md): siblings of the
+# workspaces root, created and owned the same way, kept by update and remove.
+ckpt_root() { printf '%s/checkpoints' "$ARGUS_DATA_HOME"; }
+wsr_root() { printf '%s/workspace-recovery' "$ARGUS_DATA_HOME"; }
 native_venv() { printf '%s/worker-venv' "$ARGUS_HOME"; }
 # The private venv of a release (native-worker.spec.md 3.1) wins over a PATH install.
 native_worker_bin() {
@@ -543,7 +548,9 @@ prepare_native_workers() {
 	ref=$(native_agent_image "$v")
 	ensure_native_agent_image "$ref" "$v"
 	ensure_native_worker_venv "$v"
-	mkdir -p "$(ws_root)"
+	mkdir -p "$(ws_root)" "$(ckpt_root)" "$(wsr_root)"
+	# argus-worker refuses a checkpoint store other users can open.
+	chmod 700 "$(ckpt_root)"
 }
 
 native_worker_pid() {
@@ -597,7 +604,7 @@ native_provision_pool_and_token() {
 	ws=$(ws_root)
 	agent_img=$(native_agent_image)
 	host_img=$(native_host_image)
-	pool_json=$(printf '{"target":"docker","runtime":"worker","image":"%s","capabilities":["repository:write","task-inputs"],"agents_per_instance":1,"desired_replicas":0,"max_replicas":1,"template":"native-worker","worker":{"workspaces_root":"%s","agent_image":"%s","keep_alive":true}}' "$host_img" "$ws" "$agent_img")
+	pool_json=$(printf '{"target":"docker","runtime":"worker","image":"%s","capabilities":["repository:write","task-inputs"],"agents_per_instance":1,"desired_replicas":0,"max_replicas":1,"template":"native-worker","worker":{"workspaces_root":"%s","agent_image":"%s","checkpoint_dir":"%s","workspace_recovery_dir":"%s","keep_alive":true}}' "$host_img" "$ws" "$agent_img" "$(ckpt_root)" "$(wsr_root)")
 	code=$(curl -sS -o /dev/null -w '%{http_code}' -X PUT \
 		-H "Authorization: Bearer $tok" -H "Content-Type: application/json" \
 		-d "$pool_json" "http://127.0.0.1:$ARGUS_PORT/api/pools/native" 2>/dev/null || true)
@@ -678,6 +685,8 @@ ARGUS_WORKER_SECCOMP='$seccomp'"
 ARGUS_URL='http://127.0.0.1:$ARGUS_PORT'
 ARGUS_BOOTSTRAP_TOKEN='$boot_tok'
 ARGUS_WORKSPACES_ROOT='$(ws_root)'
+ARGUS_CHECKPOINT_DIR='$(ckpt_root)'
+ARGUS_WORKSPACE_RECOVERY_DIR='$(wsr_root)'
 ARGUS_AGENT_IMAGE='$(native_agent_image)'
 ARGUS_WORKER_NAME='native-worker'
 ARGUS_WORKER_INSTANCE='native'
@@ -943,9 +952,12 @@ start_container() {
 				native_proxy_require_engine
 				advertise=$(native_proxy_advertise)
 				ws=$(ws_root)
+				wsr=$(wsr_root)
+				mkdir -p "$wsr"
 				set -- "$@" -p "127.0.0.1:$NATIVE_PROXY_PORT:$NATIVE_PROXY_PORT" \
 					-p "$(bridge_ip):$NATIVE_PROXY_PORT:$NATIVE_PROXY_PORT"
-				set -- "$@" -v "$ws:$ws" \
+				# The API lists and writes preservations in the recovery store.
+				set -- "$@" -v "$ws:$ws" -v "$wsr:$wsr" \
 					-e "ARGUS_CREDENTIAL_PROXY_PORT=$NATIVE_PROXY_PORT" \
 					-e "ARGUS_CREDENTIAL_PROXY_ADVERTISE=$advertise" \
 					-e "ARGUS_WORKER_WORKSPACES_ROOT=$ws" \
@@ -1470,7 +1482,8 @@ migrate_plan() {
 	sett=$(migrate_api GET /api/settings) || sett='{}'
 	printf '{"pools":%s,"accounts":%s,"settings":%s}' "$pools" "$accts" "$sett" |
 		docker exec -i "$ARGUS_CONTAINER" python -c "$PY_MIGRATE" "$MIGRATE_SUFFIX" \
-			"$(native_host_image)" "$(native_agent_image)" "$(ws_root)"
+			"$(native_host_image)" "$(native_agent_image)" "$(ws_root)" \
+			"$(ckpt_root)" "$(wsr_root)"
 }
 
 migrate_native_setup() {
@@ -1614,6 +1627,10 @@ worker_status() {
 		fi
 		ws=$(ws_root)
 		[ -d "$ws" ] && say "Workspaces:    $ws" || say "Workspaces:    missing ($ws); run \`argus up\`"
+		ck=$(ckpt_root)
+		[ -d "$ck" ] && say "Checkpoints:   $ck" || say "Checkpoints:   missing ($ck); run \`argus up\`"
+		wr=$(wsr_root)
+		[ -d "$wr" ] && say "Recovery:      $wr" || say "Recovery:      missing ($wr); run \`argus up\`"
 		say "Proxy bind:    container address, port $NATIVE_PROXY_PORT (resolved at start)"
 		say "Proxy advertise: $(native_proxy_advertise || printf unsupported)"
 		if cs=$(native_codex_seccomp); then
@@ -1657,7 +1674,7 @@ worker_remove() {
 		for vol in argus-onecli-data argus-onecli-pg; do
 			! docker volume inspect "$vol" >/dev/null 2>&1 || docker volume rm "$vol" >/dev/null
 		done
-		rm -rf "$(nc_root)" "$(ws_root)" "$ARGUS_HOME/onecli.env" \
+		rm -rf "$(nc_root)" "$(ws_root)" "$(ckpt_root)" "$(wsr_root)" "$ARGUS_HOME/onecli.env" \
 			"$ARGUS_HOME/worker.env" "$ARGUS_HOME/worker.pid" "$ARGUS_HOME/worker.log" \
 			"$(native_venv)" "$(native_venv)".next-* "$(native_venv)".old
 		if [ "$was_native" = 1 ]; then
@@ -1739,6 +1756,9 @@ cmd_uninstall() {
 	for i in $images; do say "  image: $i"; done
 	[ ! -d "$root" ] || say "  worker checkouts: $root"
 	[ "$keep" != 0 ] || [ ! -d "$ws" ] || say "  worker workspaces: $ws"
+	for d in "$(ckpt_root)" "$(wsr_root)"; do
+		[ "$keep" != 0 ] || [ ! -d "$d" ] || say "  worker checkpoints and preservations: $d"
+	done
 	for vol in $volumes; do
 		if [ "$vol" = "$ARGUS_VOLUME" ] && [ -n "$summary" ]; then
 			size=$(printf '%s\n' "$summary" | sed -n 1p | awk '{ printf "%.1f MB", $1 / 1048576 }')
@@ -1786,10 +1806,12 @@ cmd_uninstall() {
 		run_step "remove $root" rm -rf "$root"
 		[ "$STEP_OK" = 1 ] || left=$((left + 1))
 	fi
-	if [ "$keep" = 0 ] && [ -d "$ws" ]; then
-		run_step "remove $ws" rm -rf "$ws"
-		[ "$STEP_OK" = 1 ] || left=$((left + 1))
-	fi
+	for d in "$ws" "$(ckpt_root)" "$(wsr_root)"; do
+		if [ "$keep" = 0 ] && [ -d "$d" ]; then
+			run_step "remove $d" rm -rf "$d"
+			[ "$STEP_OK" = 1 ] || left=$((left + 1))
+		fi
+	done
 	for vol in $volumes; do
 		if ! docker volume rm "$vol" >/dev/null 2>&1; then
 			say "argus: could not remove volume $vol" >&2
