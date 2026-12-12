@@ -147,7 +147,7 @@ for name, p in sorted(pools.items()):
     if repos:
         wopt["repositories"] = repos
     body = {"target": "docker", "runtime": "worker", "image": host_img, "capabilities": ncaps, "agents_per_instance": 1, "desired_replicas": 0, "max_replicas": max(1, p.get("max_replicas", 1)), "template": "native-worker", "worker": wopt}
-    tab("pool", name, native, "migrate", eng, names, projects, want, "")
+    tab("pool", name, native, "migrate", eng, names, projects, want, "system" if p.get("system") else "")
     tab("put", native, json.dumps(body, separators=(",", ":")))
 def walk(x):
     if isinstance(x, dict):
@@ -804,6 +804,11 @@ $d
 
 random_hex() { od -An -tx1 -N24 /dev/urandom | tr -d ' \n'; }
 
+# Same label as the Argus container; marks gateway objects the launcher created.
+launcher_owned_gateway() {
+	docker "$1" inspect -f "{{index $2 \"io.argus.launcher\"}}" "$3" 2>/dev/null || true
+}
+
 # The OneCLI gateway and its database (3.3). Idempotent.
 gateway_up() {
 	genv=$ARGUS_HOME/onecli.env
@@ -818,10 +823,13 @@ gateway_up() {
 		)
 		mv "$part" "$genv"
 	fi
-	docker network inspect "$GW_NET" >/dev/null 2>&1 || docker network create "$GW_NET" >/dev/null
+	if ! docker network inspect "$GW_NET" >/dev/null 2>&1; then
+		docker network create --label io.argus.launcher=1 "$GW_NET" >/dev/null
+	fi
 	if ! docker container inspect "$GW_DB" >/dev/null 2>&1; then
 		docker run -d --name "$GW_DB" --restart unless-stopped --network "$GW_NET" \
-			-v argus-onecli-pg:/var/lib/postgresql --env-file "$genv" "$ONECLI_DB_IMAGE" >/dev/null
+			--label io.argus.launcher=1 -v argus-onecli-pg:/var/lib/postgresql --env-file "$genv" \
+			"$ONECLI_DB_IMAGE" >/dev/null
 	fi
 	start=$(date +%s)
 	until docker exec "$GW_DB" pg_isready -U onecli >/dev/null 2>&1; do
@@ -835,7 +843,8 @@ gateway_up() {
 		# The alias is the private Docker name Argus accepts for the admin API
 		# (http://onecli:10254 on a user-defined network).
 		set -- run -d --name "$GW" --restart unless-stopped --network "$GW_NET" \
-			--network-alias onecli --add-host host.docker.internal:host-gateway \
+			--label io.argus.launcher=1 --network-alias onecli \
+			--add-host host.docker.internal:host-gateway \
 			-p 127.0.0.1:10254:10254 -p 127.0.0.1:10255:10255 \
 			-v argus-onecli-data:/app/data --env-file "$genv" \
 			-e APP_URL=http://127.0.0.1:10254 -e GATEWAY_API_URL=http://127.0.0.1:10255 \
@@ -908,11 +917,56 @@ EOF
 gateway_down() {
 	for c in "$GW" "$GW_DB"; do
 		if docker container inspect "$c" >/dev/null 2>&1; then
-			docker stop "$c" >/dev/null
-			docker rm "$c" >/dev/null
+			case $(launcher_owned_gateway container .Config.Labels "$c") in
+			1)
+				docker stop "$c" >/dev/null
+				docker rm "$c" >/dev/null
+				;;
+			*)
+				say "Note: the gateway container $c was not created by the launcher; left in place."
+				;;
+			esac
 		fi
 	done
-	! docker network inspect "$GW_NET" >/dev/null 2>&1 || docker network rm "$GW_NET" >/dev/null
+	if docker network inspect "$GW_NET" >/dev/null 2>&1; then
+		case $(launcher_owned_gateway network .Labels "$GW_NET") in
+		1) docker network rm "$GW_NET" >/dev/null ;;
+		*)
+			say "Note: the network $GW_NET was not created by the launcher; left in place."
+			;;
+		esac
+	fi
+}
+
+# Best-effort gateway teardown for migrate: only gateway objects the launcher
+# created (io.argus.launcher=1). Pre-existing or external gateways stay, with a note.
+gateway_down_best_effort() {
+	for c in "$GW" "$GW_DB"; do
+		if ! docker container inspect "$c" >/dev/null 2>&1; then
+			continue
+		fi
+		case $(launcher_owned_gateway container .Config.Labels "$c") in
+		1)
+			docker stop "$c" >/dev/null 2>&1 && docker rm "$c" >/dev/null 2>&1 ||
+				say "Note: could not remove the gateway container $c; left in place."
+			;;
+		*)
+			say "Note: the gateway container $c was not created by the launcher; left in place."
+			;;
+		esac
+	done
+	if ! docker network inspect "$GW_NET" >/dev/null 2>&1; then
+		return 0
+	fi
+	case $(launcher_owned_gateway network .Labels "$GW_NET") in
+	1)
+		docker network rm "$GW_NET" >/dev/null 2>&1 ||
+			say "Note: the network $GW_NET still has attached containers; left in place (remove it once they are gone)."
+		;;
+	*)
+		say "Note: the network $GW_NET was not created by the launcher; left in place."
+		;;
+	esac
 }
 
 # (Re)start Argus from the config and wait for it.
@@ -1490,7 +1544,6 @@ migrate_native_setup() {
 	native_proxy_require_engine
 	prepare_native_workers "$ARGUS_VERSION"
 	native_worker_stop
-	gateway_down
 	ARGUS_DOCKER=1
 	ARGUS_WORKERS=1
 	ARGUS_WORKER_MODE=native
@@ -1564,7 +1617,7 @@ EOF
 	fi
 	if [ "$assume_yes" != 1 ]; then
 		have_tty || die "no terminal to confirm on; rerun with -y"
-		say "Applying runs the native worker setup if needed (which stops the OneCLI gateway NanoClaw pools use), registers the native pools, then scales the old pools to 0."
+		say "Applying runs the native worker setup if needed, registers the native pools, scales the old pools to 0, then removes the launcher's OneCLI gateway if nothing else is attached."
 		printf 'Continue? [y/N] '
 		read -r ans <"$TTY"
 		case $ans in y | Y | yes) ;; *) die "cancelled" ;; esac
@@ -1591,22 +1644,42 @@ EOF
 	done <<EOF
 $plan
 EOF
-	# Only a ready native pool lets its old pool go to 0.
-	while IFS=$TAB read -r kind a1 a2 a3 a4 a5 a6 a7; do
+	# Only a ready native pool lets its old pool go to 0. A system pool is not
+	# scaled (it follows orchestrator.enabled/runtime). One failure does not skip
+	# the others; each pool's outcome is printed.
+	n_failed=0
+	n_system=0
+	while IFS=$TAB read -r kind a1 a2 a3 a4 a5 a6 a7 a8; do
 		[ "$kind" = pool ] && [ "$a3" = migrate ] || continue
+		if [ "$a8" = system ]; then
+			n_system=$((n_system + 1))
+			say "System pool $a1: not scaled; it follows orchestrator.enabled and orchestrator.runtime ($a2 registered)."
+			continue
+		fi
 		st=$(migrate_api GET "/api/pools/$a2" 2>/dev/null | sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' | head -n 1)
 		if [ "$st" != ok ] || ! native_worker_pid >/dev/null; then
-			migrate_rollback_hint
-			die "the native pool $a2 is not ready (status '${st:-unknown}'); $a1 was left as it was"
+			n_failed=$((n_failed + 1))
+			say "Failed $a1: the native pool $a2 is not ready (status '${st:-unknown}'); $a1 was left as it was." >&2
+			continue
 		fi
-		migrate_api POST "/api/pools/$a1/scale" '{"desired_replicas":0}' >/dev/null || {
-			migrate_rollback_hint
-			die "could not scale $a1 to 0; it keeps running next to $a2"
-		}
-		say "Migrated $a1 -> $a2 ($a1 scaled to 0, was $a7; nothing deleted)."
+		if migrate_api POST "/api/pools/$a1/scale" '{"desired_replicas":0}' >/dev/null; then
+			say "Migrated $a1 -> $a2 ($a1 scaled to 0, was $a7; nothing deleted)."
+		else
+			n_failed=$((n_failed + 1))
+			say "Failed $a1: could not scale $a1 to 0; it keeps running next to $a2." >&2
+		fi
 	done <<EOF
 $plan
 EOF
+	if [ "$n_failed" != 0 ]; then
+		migrate_rollback_hint
+		die "$n_failed pool(s) were not migrated; the others are reported above"
+	fi
+	if [ "$n_system" = 0 ]; then
+		gateway_down_best_effort
+	else
+		say "Note: a system pool still follows orchestrator.runtime; the OneCLI gateway was left running."
+	fi
 	migrate_rollback_hint
 }
 
