@@ -13,6 +13,7 @@ from argus_api.accounts import routes as account_routes
 from argus_api.accounts import service as accounts
 from argus_api.accounts import usage
 from argus_api.accounts.service import NoAccountError
+from argus_api.accounts.service._store import note_attempt_account
 from argus_api.db import Database
 from argus_api.errors import ConflictError, LeaseConflictError
 from argus_api.main import app
@@ -388,6 +389,8 @@ async def test_quota_fail_fails_over_without_consuming_an_attempt(
     await add(db, store, "acct-b", priority=90)
     assert (await lease(db, store)).name == "acct-a"
     task = await new_task(db)
+    async with db.write() as tx:  # the claim records the lease the agent holds
+        await note_attempt_account(tx, task.id, task.attempt, A)
     serving = (await get(db, task.id)).serving_account
     assert serving is not None
     assert serving.name == "acct-a"

@@ -191,6 +191,8 @@ async def _apply(
         # when a heartbeat carried them (task steering spec 3.3).
         await steers.close_attempt(tx, row["id"], row["attempt"])
         if voided:
+            # `attempt_accounts` rows of this snapshot are detached by the schema
+            # (`ON DELETE SET NULL`): the selection evidence stays, no attempt reads it.
             await tx.conn.execute(
                 "DELETE FROM task_attempts WHERE id = ("
                 " SELECT max(id) FROM task_attempts WHERE task_id = ? AND attempt = ?)",
