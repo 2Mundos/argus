@@ -1389,6 +1389,11 @@ print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", 
             p = shim_bin / "codex"
             p.write_text(codex_shim)
             p.chmod(0o755)
+            # Ensure argus-task deliver's `gitleaks version` probe passes on CI
+            # runners that do not pre-install gitleaks alongside the test Makefile.
+            gitleaks_shim = shim_bin / "gitleaks"
+            gitleaks_shim.write_text("#!/bin/sh\nexit 0\n")
+            gitleaks_shim.chmod(0o755)
 
             docker = _LocalExecDocker(container_root, shim_bin)
             runner = ContainerRunner(

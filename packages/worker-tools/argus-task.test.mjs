@@ -2603,8 +2603,18 @@ describe("commit and bridged deliver", () => {
       throw new Error(`unexpected op ${req.op}`);
     });
 
-    // Build a real disposable repo with passing Makefile targets so defaultRunCheck succeeds.
+    // Build a real disposable repo with passing Makefile targets and local bin shims
+    // (CI node runners do not necessarily have gitleaks installed).
     const work = mkdtempSync(join(scratch, "bridged-deliver-"));
+    const fakeBin = mkdtempSync(join(scratch, "bridged-bin-"));
+    const gateLog = join(fakeBin, "gate.log");
+    writeFileSync(
+      join(fakeBin, "gitleaks"),
+      `#!/bin/sh\necho "gitleaks $*" >> "${gateLog}"\nexit 0\n`,
+    );
+    chmodSync(join(fakeBin, "gitleaks"), 0o755);
+    writeFileSync(join(fakeBin, "make"), `#!/bin/sh\necho "make $*" >> "${gateLog}"\nexit 0\n`);
+    chmodSync(join(fakeBin, "make"), 0o755);
     execFileSync(gitBin, ["init", "-q", "-b", "argus/task-12345678"], { cwd: work });
     writeFileSync(join(work, "Makefile"), "check-changed:\n\t@true\nsecret-scan:\n\t@true\n");
     execFileSync(gitBin, ["add", "Makefile"], { cwd: work });
@@ -2631,6 +2641,7 @@ describe("commit and bridged deliver", () => {
       {
         ...process.env,
         ...ENV,
+        PATH: `${fakeBin}:${process.env.PATH || ""}`,
         HTTPS_PROXY: "",
         https_proxy: "",
         ARGUS_GIT_BRIDGE_DIR: dir,
@@ -2652,6 +2663,11 @@ describe("commit and bridged deliver", () => {
     );
     assert.equal(code, EXIT.ok, err);
     assert.deepEqual(ops, ["sync", "publish"]);
+    assert.deepEqual(readFileSync(gateLog, "utf8").trim().split("\n"), [
+      "make check-changed",
+      "gitleaks version",
+      "make secret-scan",
+    ]);
     const parsed = JSON.parse(out);
     assert.equal(parsed.url, "https://github.com/acme/widget/pull/12");
     assert.equal(parsed.head_sha, headSha);
