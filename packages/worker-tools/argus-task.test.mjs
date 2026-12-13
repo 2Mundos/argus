@@ -2441,3 +2441,235 @@ describe("task plumbing", () => {
     assert.equal(internal, EXIT.error);
   });
 });
+
+describe("commit and bridged deliver", () => {
+  function makeGitBridge(operations = ["commit", "sync", "publish"]) {
+    const dir = mkdtempSync(join(scratch, "git-bridge-"));
+    mkdirSync(join(dir, "argus-task-git-spool"), { recursive: true });
+    writeFileSync(join(dir, "argus-task-git.jsonl"), "");
+    writeFileSync(join(dir, "argus-task-git-receipts.jsonl"), "");
+    writeFileSync(
+      join(dir, "argus-task-git-status.json"),
+      JSON.stringify({
+        v: 1,
+        capability: "git-write",
+        task_id: "task-git-1",
+        attempt: 1,
+        max_bytes: 262144,
+        operations,
+        branch: "argus/task-12345678",
+      }),
+    );
+    return dir;
+  }
+
+  function respondToBridge(dir, responder) {
+    const reqPath = join(dir, "argus-task-git.jsonl");
+    const recPath = join(dir, "argus-task-git-receipts.jsonl");
+    const handled = new Set();
+    return () => {
+      const lines = readFileSync(reqPath, "utf8").split("\n").filter(Boolean);
+      for (const line of lines) {
+        const req = JSON.parse(line);
+        if (handled.has(req.nonce)) continue;
+        handled.add(req.nonce);
+        const spooled = readFileSync(join(dir, "argus-task-git-spool", req.nonce), "utf8");
+        const reply = responder(req, spooled);
+        writeFileSync(
+          recPath,
+          `${readFileSync(recPath, "utf8")}${JSON.stringify({
+            v: 1,
+            type: "receipt",
+            request_id: req.request_id,
+            nonce: req.nonce,
+            task_id: req.task_id,
+            attempt: req.attempt,
+            ...reply,
+          })}\n`,
+        );
+      }
+    };
+  }
+
+  it("validates commit CLI arguments and fails closed without a host bridge (read-only)", async () => {
+    const missingMsg = await run(["commit", "--all"]);
+    assert.equal(missingMsg.code, EXIT.usage);
+    const missingPaths = await run(["commit", "--message", "docs: hi"]);
+    assert.equal(missingPaths.code, EXIT.usage);
+    const both = await run(["commit", "--message", "docs: hi", "--all", "--path", "a.txt"]);
+    assert.equal(both.code, EXIT.usage);
+
+    const absentDir = join(scratch, "no-git-bridge-here");
+    const ro = await run(["commit", "--message", "docs: hi", "--all"], {
+      env: { ARGUS_GIT_BRIDGE_DIR: absentDir },
+    });
+    assert.equal(ro.code, EXIT.error);
+    assert.equal(JSON.parse(ro.err).error.code, "prerequisite_missing");
+  });
+
+  it("commits via the host bridge and returns exit 12 on host refusal", async () => {
+    const dir = makeGitBridge();
+    const sha = "a".repeat(40);
+    const pump = respondToBridge(dir, (req, msg) => {
+      assert.equal(req.op, "commit");
+      if (msg.includes("Co-Authored-By:")) {
+        return {
+          ok: false,
+          error: {
+            code: "commit_coauthor_trailer",
+            message: "no co-author trailers",
+            retryable: false,
+          },
+        };
+      }
+      assert.deepEqual(req.paths, ["runbook.md"]);
+      assert.equal(req.all, false);
+      return {
+        ok: true,
+        op: "commit",
+        sha,
+        branch: "argus/task-12345678",
+        subject: msg.split("\n")[0],
+        author_name: "Argus Bot",
+        author_email: "bot@example.invalid",
+        committer_name: "Argus Bot",
+        committer_email: "bot@example.invalid",
+        files: ["runbook.md"],
+      };
+    });
+
+    const okRes = await run(
+      ["commit", "--message", "docs: update runbook", "--path", "runbook.md"],
+      {
+        env: { ARGUS_GIT_BRIDGE_DIR: dir },
+        git: () => "1".repeat(40),
+        onSleep: () => {
+          pump();
+        },
+      },
+    );
+    assert.equal(okRes.code, EXIT.ok, okRes.err);
+    assert.equal(okRes.out.committed, true);
+    assert.equal(okRes.out.sha, sha);
+    assert.equal(okRes.out.author_name, "Argus Bot");
+    assert.deepEqual(okRes.out.files, ["runbook.md"]);
+
+    const refused = await run(
+      ["commit", "--message", "docs: bad\n\nCo-Authored-By: X <x@y.z>", "--all"],
+      {
+        env: { ARGUS_GIT_BRIDGE_DIR: dir },
+        git: () => sha,
+        onSleep: () => {
+          pump();
+        },
+      },
+    );
+    assert.equal(refused.code, EXIT.not_ready);
+    assert.equal(JSON.parse(refused.err).error.code, "commit_coauthor_trailer");
+  });
+
+  it("bridged deliver runs sync, local pre-push checks, then publish without in-container network", async () => {
+    const dir = makeGitBridge();
+    const headSha = "c".repeat(40);
+    const ops = [];
+    const pump = respondToBridge(dir, (req, payload) => {
+      ops.push(req.op);
+      if (req.op === "sync") {
+        return {
+          ok: true,
+          op: "sync",
+          branch: "argus/task-12345678",
+          base: "main",
+          head_sha: headSha,
+          rebased: false,
+        };
+      }
+      if (req.op === "publish") {
+        const parsed = JSON.parse(payload);
+        assert.equal(parsed.expected_head, headSha);
+        assert.equal(parsed.title, "Bridged PR");
+        return {
+          ok: true,
+          op: "publish",
+          url: "https://github.com/acme/widget/pull/12",
+          number: 12,
+          head_sha: headSha,
+          branch: "argus/task-12345678",
+          base: "main",
+          created: true,
+          rebased: false,
+        };
+      }
+      throw new Error(`unexpected op ${req.op}`);
+    });
+
+    // Build a real disposable repo with passing Makefile targets and local bin shims
+    // (CI node runners do not necessarily have gitleaks installed).
+    const work = mkdtempSync(join(scratch, "bridged-deliver-"));
+    const fakeBin = mkdtempSync(join(scratch, "bridged-bin-"));
+    const gateLog = join(fakeBin, "gate.log");
+    writeFileSync(
+      join(fakeBin, "gitleaks"),
+      `#!/bin/sh\necho "gitleaks $*" >> "${gateLog}"\nexit 0\n`,
+    );
+    chmodSync(join(fakeBin, "gitleaks"), 0o755);
+    writeFileSync(join(fakeBin, "make"), `#!/bin/sh\necho "make $*" >> "${gateLog}"\nexit 0\n`);
+    chmodSync(join(fakeBin, "make"), 0o755);
+    execFileSync(gitBin, ["init", "-q", "-b", "argus/task-12345678"], { cwd: work });
+    writeFileSync(join(work, "Makefile"), "check-changed:\n\t@true\nsecret-scan:\n\t@true\n");
+    execFileSync(gitBin, ["add", "Makefile"], { cwd: work });
+    execFileSync(
+      gitBin,
+      [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "init",
+      ],
+      { cwd: work },
+    );
+
+    let out = "";
+    let err = "";
+    let t = T0;
+    const code = await main(
+      ["deliver", "--title", "Bridged PR"],
+      {
+        ...process.env,
+        ...ENV,
+        PATH: `${fakeBin}:${process.env.PATH || ""}`,
+        HTTPS_PROXY: "",
+        https_proxy: "",
+        ARGUS_GIT_BRIDGE_DIR: dir,
+      },
+      {
+        cwd: work,
+        now: () => t,
+        git: (args, cwd) => {
+          if (args[0] === "rev-parse" && args[1] === "HEAD") return headSha;
+          return execFileSync(gitBin, args, { cwd, encoding: "utf8" }).trim();
+        },
+        sleep: async (ms) => {
+          t += ms;
+          pump();
+        },
+        stdout: { write: (s) => (out += s) },
+        stderr: { write: (s) => (err += s) },
+      },
+    );
+    assert.equal(code, EXIT.ok, err);
+    assert.deepEqual(ops, ["sync", "publish"]);
+    assert.deepEqual(readFileSync(gateLog, "utf8").trim().split("\n"), [
+      "make check-changed",
+      "gitleaks version",
+      "make secret-scan",
+    ]);
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.url, "https://github.com/acme/widget/pull/12");
+    assert.equal(parsed.head_sha, headSha);
+  });
+});

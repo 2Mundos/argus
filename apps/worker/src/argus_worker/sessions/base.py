@@ -98,6 +98,8 @@ class SessionContext:
     reporter: Reporter | None = None
     engines_dir: Path | None = None
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
+    repo_writable: bool = False
+    git_bridge_dir: str | None = None
 
 
 class Session(Protocol):

@@ -604,6 +604,13 @@ class Worker:
         workdir = root  # a task without a repository works in the instance directory
         if session_workdir := getattr(self.hooks, "session_workdir", None):
             workdir = session_workdir() or root
+        repo_writable = "repository:write" in (task.required_capabilities or ())
+        git_bridge_dir = (
+            get_bridge()
+            if repo_writable
+            and (get_bridge := getattr(self.hooks, "git_bridge_dir", None)) is not None
+            else None
+        )
         session = self.factory.create(task)
         if bind_session := getattr(self.hooks, "bind_session", None):
             bind_session(session)
@@ -624,6 +631,8 @@ class Worker:
                 ),
                 reporter=self.client,
                 engines_dir=s.engines_dir,
+                repo_writable=repo_writable,
+                git_bridge_dir=git_bridge_dir,
             )
         )
         cur = Attempt(

@@ -46,6 +46,13 @@ COMMIT_ATTRIBUTION_RULE = (
     "author and committer unchanged."
 )
 
+COMMIT_BRIDGE_HINT = (
+    "When direct git staging/committing is blocked by a read-only .git sandbox (such as "
+    'Codex workspace-write), stage and commit with `argus-task commit --message "<message>" '
+    "--path <file>` (or `--all`), then run `argus-task deliver`; never override "
+    "core.hooksPath or bypass commit attribution."
+)
+
 # Fail reasons an adapter picks (task failure classes): a route the worker cannot
 # serve is a failed runtime switch; a missing prerequisite is the worker environment.
 UNSUPPORTED = "runtime_switch_failed"
@@ -69,6 +76,7 @@ class Run:
     workdir: str
     session_id: str | None = None
     effort: str | None = None
+    repo_writable: bool = False
 
 
 @dataclass(frozen=True)
@@ -231,8 +239,14 @@ def missing_checklist_guidance(open_ids: list[str]) -> str:
 
 
 def build_prompt(task: ClaimedTask) -> str:
+    caps = task.required_capabilities or []
     parts = [
         COMMIT_ATTRIBUTION_RULE,
+        *(
+            [COMMIT_BRIDGE_HINT]
+            if "repository:write" in caps and task.project_repository
+            else []
+        ),
         *delivery_contract_lines(task),
         f"# {task.title}",
         task.spec,
@@ -402,7 +416,14 @@ class EngineSession:
         try:
             assert self.engine is not None
             cmd = self.engine.command(
-                Run(prompt, self.model, ctx.workdir, self.session_id, self.effort)
+                Run(
+                    prompt,
+                    self.model,
+                    ctx.workdir,
+                    self.session_id,
+                    self.effort,
+                    repo_writable=ctx.repo_writable,
+                )
             )
             env = {**self.env, **cmd.env}
             if self.engine.name in FORMATTERS:

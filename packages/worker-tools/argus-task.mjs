@@ -1178,6 +1178,12 @@ const OPERATION_ABORT = {
 };
 const COMMIT_ACTION =
   'run `git add -A && git commit -m "<message>"`, then run `argus-task deliver` again';
+const BRIDGE_COMMIT_ACTION =
+  'run `argus-task commit --message "<message>" --all` (or `--path <file>`), then run `argus-task deliver` again';
+
+function commitActionFor(env) {
+  return hasDeliverBridge(env) ? BRIDGE_COMMIT_ACTION : COMMIT_ACTION;
+}
 
 /** The next step for an error with no specific one, by code; emitted as `action`. */
 function defaultAction(error) {
@@ -1320,13 +1326,14 @@ function parseViolations(output) {
  * or HEAD or the tree changed while the checks ran (the checks would not describe the pushed commit).
  */
 function prePushChecks(git, cwd, ctx, notApplicable = []) {
+  const commitAction = commitActionFor(ctx.env);
   const clean = () => gitStep(git, ["status", "--porcelain"], cwd) === "";
   const head = gitStep(git, ["rev-parse", "HEAD"], cwd);
   if (!clean())
     throw failure(
       "dirty_worktree",
-      `the worktree has changes or untracked files; the pre-push checks need the exact commit; ${COMMIT_ACTION}`,
-      COMMIT_ACTION,
+      `the worktree has changes or untracked files; the pre-push checks need the exact commit; ${commitAction}`,
+      commitAction,
     );
   for (const check of PRE_PUSH_CHECKS) {
     if (check.onlyIfPresent && !pathExists(resolve(cwd, check.onlyIfPresent))) {
@@ -1400,7 +1407,9 @@ async function postUndoNote(api, number, reason, branch, oldHead, newHead, rebas
 }
 
 async function deliver(api, o, ctx) {
+  if (!api && hasDeliverBridge(ctx.env)) return deliverViaBridge(o, ctx);
   const { git, cwd } = ctx;
+  const commitAction = commitActionFor(ctx.env);
   const undoNote = o["undo-note"] === undefined ? undefined : undoNoteText(o["undo-note"]);
   // Before the branch check: a rebase in progress detaches HEAD, and we must not touch it.
   const pending = operationInProgress(git, cwd);
@@ -1430,15 +1439,15 @@ async function deliver(api, o, ctx) {
   } catch {
     throw failure(
       "unborn_branch",
-      `branch ${branch} has no commits yet; ${COMMIT_ACTION}`,
-      COMMIT_ACTION,
+      `branch ${branch} has no commits yet; ${commitAction}`,
+      commitAction,
     );
   }
   if (gitStep(git, ["status", "--porcelain", "--untracked-files=no"], cwd) !== "")
     throw failure(
       "dirty_worktree",
-      `the worktree has uncommitted or untracked changes; ${COMMIT_ACTION}`,
-      COMMIT_ACTION,
+      `the worktree has uncommitted or untracked changes; ${commitAction}`,
+      commitAction,
     );
   // `delivery.pr_body_refs_only` (settings 3.17): refuse a closing keyword before anything
   // is pushed, created or updated. A PR body this call does not change is not read.
@@ -1613,6 +1622,15 @@ const KNOWLEDGE_RECEIPTS_FILE = "argus-task-knowledge-receipts.jsonl";
 const KNOWLEDGE_STATUS_FILE = "argus-task-knowledge-status.json";
 const KNOWLEDGE_SPOOL_DIR = "argus-task-knowledge-spool";
 const KNOWLEDGE_PROJECT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const GIT_BRIDGE_PROTOCOL = 1;
+const GIT_BRIDGE_CAPABILITY = "git-write";
+const GIT_BRIDGE_ENV = "ARGUS_GIT_BRIDGE_DIR";
+const GIT_BRIDGE_DIR_NAME = "argus-task-git-bridge";
+const GIT_REQUESTS_FILE = "argus-task-git.jsonl";
+const GIT_RECEIPTS_FILE = "argus-task-git-receipts.jsonl";
+const GIT_STATUS_FILE = "argus-task-git-status.json";
+const GIT_SPOOL_DIR = "argus-task-git-spool";
+const SHA40 = /^[0-9a-f]{40}$/;
 const ATTACH_BRIDGE = {
   type: "attach",
   capability: ATTACH_CAPABILITY,
@@ -1632,6 +1650,16 @@ const KNOWLEDGE_BRIDGE = {
   status: KNOWLEDGE_STATUS_FILE,
   spool: KNOWLEDGE_SPOOL_DIR,
   what: "page",
+};
+const GIT_BRIDGE = {
+  type: "git",
+  capability: GIT_BRIDGE_CAPABILITY,
+  protocol: GIT_BRIDGE_PROTOCOL,
+  requests: GIT_REQUESTS_FILE,
+  receipts: GIT_RECEIPTS_FILE,
+  status: GIT_STATUS_FILE,
+  spool: GIT_SPOOL_DIR,
+  what: "git operation",
 };
 const ATTACH_DEFAULT_WAIT_S = 20;
 const ATTACH_POLL_MS = 500;
@@ -1657,6 +1685,24 @@ const BRIDGE_REFUSED = new Set([
   "invalid_request",
   "unsupported_protocol",
   "too_many",
+  "read_only_task",
+  "policy_denied",
+  "commit_coauthor_trailer",
+  "git_identity_missing",
+  "protected_git_config",
+  "branch_mismatch",
+  "invalid_path",
+  "protected_path",
+  "outside_workspace",
+  "nothing_to_commit",
+  "dirty_worktree",
+  "unborn_branch",
+  "rebase_conflict",
+  "head_mismatch",
+  "pr_body_closing_keyword",
+  "push_outgoing_trailer",
+  "git_operation_in_progress",
+  "workspace_invalid",
 ]);
 
 class BridgeError extends Error {
@@ -1686,6 +1732,27 @@ export function artifactName(filename) {
 export function bridgeDir(env) {
   if (env.ARGUS_TASK_LOG_FILE) return dirname(env.ARGUS_TASK_LOG_FILE);
   return dirname(env.ARGUS_MODEL_POLICY_FILE || "/workspace/agent/argus-model-policy.json");
+}
+
+/** Narrow per-attempt host git bridge directory (never `.git` or another workspace). */
+export function gitBridgeDir(env) {
+  if (env?.[GIT_BRIDGE_ENV]) return env[GIT_BRIDGE_ENV];
+  return join(bridgeDir(env ?? {}), GIT_BRIDGE_DIR_NAME);
+}
+
+/** True when the host explicitly offered the git write bridge with sync + publish. */
+function hasDeliverBridge(env) {
+  const dir = env?.[GIT_BRIDGE_ENV];
+  if (!dir) return false;
+  const status = readJson(join(dir, GIT_STATUS_FILE));
+  return Boolean(
+    status &&
+      status.v === GIT_BRIDGE_PROTOCOL &&
+      status.capability === GIT_BRIDGE_CAPABILITY &&
+      Array.isArray(status.operations) &&
+      status.operations.includes("sync") &&
+      status.operations.includes("publish"),
+  );
 }
 
 function allowedRoots(env) {
@@ -2182,6 +2249,359 @@ async function knowledge(_api, o, ctx) {
   });
 }
 
+function readGitBridgeStatus(dir, op) {
+  const status = readBridgeStatus(dir, GIT_BRIDGE);
+  if (!Array.isArray(status.operations) || !status.operations.includes(op)) {
+    throw notAvailable(GIT_BRIDGE, `operation ${op} is not offered for this attempt`);
+  }
+  return status;
+}
+
+function writeSpoolBuffer(dir, buf, maxBytes) {
+  if (buf.length === 0) throw new BridgeError("empty_file", "payload is empty");
+  if (buf.length > maxBytes)
+    throw new BridgeError("too_large", `payload exceeds ${maxBytes} bytes`);
+  const spool = join(dir, GIT_SPOOL_DIR);
+  const temp = join(spool, `.tmp-${randomBytes(8).toString("hex")}`);
+  try {
+    writeFileSync(temp, buf, { flag: "wx", mode: 0o644 });
+  } catch {
+    rmSync(temp, { force: true });
+    throw notAvailable(GIT_BRIDGE, `the spool directory ${spool} is not writable`);
+  }
+  return {
+    temp,
+    bytes: buf.length,
+    sha256: createHash("sha256").update(buf).digest("hex"),
+  };
+}
+
+function checkCommitReceipt(rec, want) {
+  const bad = checkReceiptHeader(rec, want, GIT_BRIDGE);
+  if (rec.op !== "commit") throw bad("op is not commit");
+  if (typeof rec.sha !== "string" || !SHA40.test(rec.sha)) throw bad("sha is invalid");
+  if (typeof rec.branch !== "string" || !rec.branch) throw bad("branch is missing");
+  if (typeof rec.author_name !== "string" || typeof rec.author_email !== "string")
+    throw bad("author attribution is missing");
+  return {
+    committed: true,
+    task_id: rec.task_id,
+    attempt: rec.attempt,
+    sha: rec.sha,
+    branch: rec.branch,
+    subject: typeof rec.subject === "string" ? rec.subject : "",
+    author_name: rec.author_name,
+    author_email: rec.author_email,
+    committer_name: typeof rec.committer_name === "string" ? rec.committer_name : rec.author_name,
+    committer_email:
+      typeof rec.committer_email === "string" ? rec.committer_email : rec.author_email,
+    files: Array.isArray(rec.files) ? rec.files : [],
+    request_id: want.request_id,
+  };
+}
+
+function checkSyncReceipt(rec, want) {
+  const bad = checkReceiptHeader(rec, want, GIT_BRIDGE);
+  if (rec.op !== "sync") throw bad("op is not sync");
+  if (typeof rec.head_sha !== "string" || !SHA40.test(rec.head_sha))
+    throw bad("head_sha is invalid");
+  if (typeof rec.branch !== "string" || !rec.branch) throw bad("branch is missing");
+  if (typeof rec.base !== "string" || !rec.base) throw bad("base is missing");
+  return {
+    branch: rec.branch,
+    base: rec.base,
+    head_sha: rec.head_sha,
+    rebased: rec.rebased === true,
+  };
+}
+
+function checkPublishReceipt(rec, want) {
+  const bad = checkReceiptHeader(rec, want, GIT_BRIDGE);
+  if (rec.op !== "publish") throw bad("op is not publish");
+  if (typeof rec.head_sha !== "string" || !SHA40.test(rec.head_sha))
+    throw bad("head_sha is invalid");
+  if (typeof rec.branch !== "string" || !rec.branch) throw bad("branch is missing");
+  if (typeof rec.base !== "string" || !rec.base) throw bad("base is missing");
+  const rebased = rec.rebased === true;
+  if (rec.awaiting_review === true) {
+    return {
+      pushed: true,
+      pr: null,
+      awaiting_review: true,
+      head_sha: rec.head_sha,
+      branch: rec.branch,
+      base: rec.base,
+      rebased,
+      sync: rebased
+        ? `rebased the branch onto origin/${rec.base}`
+        : `branch already contains origin/${rec.base}; no rebase needed`,
+      next: "reply COMPLETE with this head_sha; Argus opens the PR after independent review approves it",
+    };
+  }
+  return {
+    url: rec.url ?? null,
+    number: rec.number ?? null,
+    head_sha: rec.head_sha,
+    branch: rec.branch,
+    base: rec.base,
+    created: rec.created === true,
+    rebased,
+    ...(rec.undo_note ? { undo_note: rec.undo_note } : {}),
+    sync: rebased
+      ? `rebased the branch onto origin/${rec.base}`
+      : `branch already contains origin/${rec.base}; no rebase needed`,
+  };
+}
+
+async function commitCommand(_api, o, ctx) {
+  const sources = [
+    o.message !== undefined,
+    o["message-file"] !== undefined,
+    o["message-stdin"] === true,
+  ].filter(Boolean).length;
+  if (sources !== 1)
+    throw usage(
+      "commit requires exactly one of --message TEXT, --message-file PATH, --message-stdin",
+    );
+  const stageAll = o.all === true;
+  const paths = o.path ?? [];
+  if (stageAll && paths.length > 0) throw usage("pass either --all or --path PATH, not both");
+  if (!stageAll && paths.length === 0)
+    throw usage("commit requires --all or at least one --path PATH");
+  const capS =
+    o.max === undefined
+      ? Math.min(ATTACH_DEFAULT_WAIT_S, waitCap(undefined, ctx.env))
+      : waitCap(o.max, ctx.env);
+  const dir = gitBridgeDir(ctx.env);
+  const status = readGitBridgeStatus(dir, "commit");
+  const start = ctx.now();
+  let msgBuf;
+  if (o.message !== undefined) {
+    msgBuf = Buffer.from(o.message, "utf8");
+  } else if (o["message-file"] !== undefined) {
+    try {
+      msgBuf = readFileSync(resolve(ctx.cwd, o["message-file"]));
+    } catch {
+      throw new BridgeError("not_found", `cannot read --message-file ${o["message-file"]}`);
+    }
+  } else {
+    msgBuf = readStdinBody(ctx, status.max_bytes);
+  }
+  const { temp, bytes, sha256 } = writeSpoolBuffer(dir, msgBuf, status.max_bytes);
+  let headBefore = "";
+  try {
+    headBefore = ctx.git(["rev-parse", "-q", "HEAD"], ctx.cwd);
+  } catch {
+    // unborn or unavailable
+  }
+  const want = {
+    task_id: status.task_id,
+    attempt: status.attempt,
+    request_id: requestId(
+      status.task_id,
+      status.attempt,
+      "commit",
+      headBefore,
+      stageAll ? "1" : "0",
+      paths.join("\u0000"),
+      sha256,
+    ),
+    bytes,
+    sha256,
+  };
+  return exchange(ctx, dir, GIT_BRIDGE, {
+    temp,
+    want,
+    fields: { op: "commit", all: stageAll, paths },
+    check: checkCommitReceipt,
+    pending: { op: "commit" },
+    capS,
+    start,
+  });
+}
+
+async function deliverViaBridge(o, ctx) {
+  const { git, cwd } = ctx;
+  const commitAction = commitActionFor(ctx.env);
+  const undoNote = o["undo-note"] === undefined ? undefined : undoNoteText(o["undo-note"]);
+  const pending = operationInProgress(git, cwd);
+  if (pending)
+    throw failure(
+      "git_operation_in_progress",
+      `a ${pending} is already in progress in this worktree; run \`${OPERATION_ABORT[pending]}\`, then run \`argus-task deliver\` again`,
+      `run \`${OPERATION_ABORT[pending]}\`, then run \`argus-task deliver\` again`,
+    );
+  let branch = "";
+  try {
+    branch = git(["symbolic-ref", "-q", "--short", "HEAD"], cwd);
+  } catch {
+    // detached HEAD
+  }
+  if (!branch) {
+    const action =
+      "run `git switch -c <branch-name>` to keep the current commit on a branch, then run `argus-task deliver` again";
+    throw failure(
+      "detached_head",
+      `deliver needs a checked-out branch but HEAD is detached; ${action}`,
+      action,
+    );
+  }
+  try {
+    git(["rev-parse", "--verify", "-q", "HEAD"], cwd);
+  } catch {
+    throw failure(
+      "unborn_branch",
+      `branch ${branch} has no commits yet; ${commitAction}`,
+      commitAction,
+    );
+  }
+  if (gitStep(git, ["status", "--porcelain", "--untracked-files=no"], cwd) !== "")
+    throw failure(
+      "dirty_worktree",
+      `the worktree has uncommitted or untracked changes; ${commitAction}`,
+      commitAction,
+    );
+  const body = o["body-file"] === undefined ? undefined : readFileSync(o["body-file"], "utf8");
+  const closing = ctx.env?.ARGUS_PR_BODY_REFS_ONLY === "on" ? closingReference(body ?? "") : null;
+  if (closing) {
+    const action = `replace it with 'Refs ${closing.ref}' in the body file and run argus-task deliver again`;
+    throw failure(
+      "pr_body_closing_keyword",
+      `PR body uses the closing keyword '${closing.keyword} ${closing.ref}'; this project requires Refs-only PR bodies. Replace it with 'Refs ${closing.ref}' and run argus-task deliver again. Nothing was pushed or changed.`,
+      action,
+    );
+  }
+  const reqBase = o.base === undefined ? null : plainText(o.base, "base", 250);
+  if (reqBase && branch === reqBase)
+    throw usage(`deliver refuses to push the base branch ${reqBase}`);
+  const dir = gitBridgeDir(ctx.env);
+  const status = readGitBridgeStatus(dir, "sync");
+  readGitBridgeStatus(dir, "publish");
+  const capS = waitCap(undefined, ctx.env);
+
+  // Phase 1: host fetches origin/<base> and cleanly rebases if behind.
+  const headBefore = gitStep(git, ["rev-parse", "HEAD"], cwd);
+  const syncBuf = Buffer.from(JSON.stringify({ base: reqBase }), "utf8");
+  const syncSpool = writeSpoolBuffer(dir, syncBuf, status.max_bytes);
+  const syncWant = {
+    task_id: status.task_id,
+    attempt: status.attempt,
+    request_id: requestId(status.task_id, status.attempt, "sync", headBefore, syncSpool.sha256),
+    bytes: syncSpool.bytes,
+    sha256: syncSpool.sha256,
+  };
+  let synced;
+  try {
+    const res = await exchange(ctx, dir, GIT_BRIDGE, {
+      temp: syncSpool.temp,
+      want: syncWant,
+      fields: { op: "sync" },
+      check: checkSyncReceipt,
+      pending: { op: "sync" },
+      capS,
+      start: ctx.now(),
+    });
+    if (res.code !== EXIT.ok) return res;
+    synced = res.result;
+  } catch (error) {
+    if (error instanceof BridgeError && error.code === "rebase_conflict") {
+      return {
+        code: EXIT.not_ready,
+        result: {
+          branch,
+          base: reqBase,
+          reasons: ["rebase_conflict"],
+          message: error.message,
+          action:
+            "resolve the merge conflicts with the base branch, commit the result, then run `argus-task deliver` again",
+        },
+      };
+    }
+    throw error;
+  }
+
+  // Phase 2: pre-push checks run inside the sandboxed container on the exact synced HEAD.
+  const notApplicable = [];
+  const failed = prePushChecks(git, cwd, ctx, notApplicable);
+  if (failed)
+    return {
+      code: EXIT.not_ready,
+      result: {
+        branch: synced.branch,
+        base: synced.base,
+        reasons: ["pre_push_failed"],
+        action: "fix the failing check, commit the fix, then run deliver again",
+        ...(notApplicable.length ? { checks_not_applicable: notApplicable } : {}),
+        ...failed,
+      },
+    };
+
+  // Phase 3: host verifies exact HEAD + clean tree + attribution, pushes, opens/updates PR.
+  const pubPayload = {
+    expected_head: synced.head_sha,
+    base: synced.base,
+    title: o.title ?? null,
+    body: body ?? null,
+    undo_note: undoNote ?? null,
+  };
+  const pubBuf = Buffer.from(JSON.stringify(pubPayload), "utf8");
+  const pubSpool = writeSpoolBuffer(dir, pubBuf, status.max_bytes);
+  const pubWant = {
+    task_id: status.task_id,
+    attempt: status.attempt,
+    request_id: requestId(
+      status.task_id,
+      status.attempt,
+      "publish",
+      synced.head_sha,
+      pubSpool.sha256,
+    ),
+    bytes: pubSpool.bytes,
+    sha256: pubSpool.sha256,
+  };
+  const pubRes = await exchange(ctx, dir, GIT_BRIDGE, {
+    temp: pubSpool.temp,
+    want: pubWant,
+    fields: { op: "publish" },
+    check: checkPublishReceipt,
+    pending: { op: "publish" },
+    capS,
+    start: ctx.now(),
+  });
+  if (pubRes.code !== EXIT.ok) return pubRes;
+  return {
+    code: EXIT.ok,
+    result: {
+      ...(notApplicable.length ? { checks_not_applicable: notApplicable } : {}),
+      ...pubRes.result,
+    },
+  };
+}
+
+const COMMIT_HELP = `usage: argus-task commit (--message TEXT | --message-file PATH | --message-stdin)
+         (--all | --path PATH...) [--max SECONDS]
+
+Stage and commit changes in the task workspace through the host-validated git bridge.
+Use this when .git is mounted read-only inside the sandbox (such as Codex workspace-write).
+Read-only tasks are refused; protected git config, hooks, branch restrictions, and commit
+attribution rules are enforced on the host.
+
+  --message        commit message text
+  --message-file   path to a file containing the commit message
+  --message-stdin  read the commit message from stdin
+  --all            stage all working tree changes (cannot be combined with --path)
+  --path           relative path inside the workspace to stage (repeatable)
+  --max            seconds to wait for the receipt (default ${ATTACH_DEFAULT_WAIT_S}, at most ARGUS_TASK_WAIT_MAX_S)
+
+Examples:
+  argus-task commit --message "docs: update runbook" --path docs/runbook.md
+  argus-task commit --message "feat: add regression test" --all
+
+Exit codes: 0 committed (receipt printed), 10 no receipt yet (run it again), 12 refused
+(read-only task, attribution trailer, protected path/config, branch mismatch, nothing to
+commit), 1 error (no host bridge support or git failure), 2 usage.
+`;
+
 // ---- CLI ----
 
 const ATTACH_HELP = `usage: argus-task attach --file ABSOLUTE_PATH [--name NAME] [--role ROLE] [--max SECONDS]
@@ -2384,6 +2804,21 @@ const COMMANDS = {
     optionalPr: true,
     run: ciDigest,
   },
+  commit: {
+    summary:
+      "commit (--message TEXT | --message-file PATH | --message-stdin) (--all | --path PATH...): stage and commit changes through the host-validated git bridge (required when .git is read-only inside the sandbox); exits 0 only with the host receipt",
+    options: {
+      message: "string",
+      "message-file": "string",
+      "message-stdin": "bool",
+      all: "bool",
+      path: "list",
+      max: "int",
+    },
+    local: true,
+    help: COMMIT_HELP,
+    run: commitCommand,
+  },
   deliver: {
     summary:
       'the one delivery step after you commit: fetch the base, rebase onto it when behind, run the pre-push checks, push, create or update the PR (with ARGUS_REVIEW_BEFORE_PR=on and no open PR, only push: Argus opens it after review approves the head) (with ARGUS_PR_BODY_REFS_ONLY=on a --body-file with a closing keyword before an issue or PR reference is refused before the push: use Refs) (--undo-note "<reason>" leaves an undo comment when the push moves an open PR\'s head); exits 12 on a rebase conflict or failed check. Every error carries an `action`',
@@ -2475,8 +2910,11 @@ export async function main(argv, env = process.env, io = {}) {
     )
       throw usage(`${command} requires --pr`);
     // A local command talks to the Argus channel's files, not to the forge.
+    // `deliver` also uses the host git bridge when explicitly offered (read-only .git /
+    // network-isolated Codex sandbox), skipping the in-container gateway client.
+    const bridgedDeliver = command === "deliver" && !io.fetch && hasDeliverBridge(env);
     let api = null;
-    if (!definition.local) {
+    if (!definition.local && !bridgedDeliver) {
       // The task's own repository: the flag, ARGUS_REPOSITORY_URL, else the only one the task
       // allowlist names. Never a guess from a git remote.
       const allowed = allowlistFrom(env);

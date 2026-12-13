@@ -10,6 +10,7 @@ fails closed before the first turn (codex-hook-trust spec).
 
 import asyncio
 import json
+import posixpath
 import re
 from datetime import datetime
 from typing import Any
@@ -37,8 +38,71 @@ GUARD_COMMAND = f"python3 {GUARD_SCRIPT}"
 GUARD_TIMEOUT_S = 10
 GUARD_MATCHER = "Bash"  # Codex names its shell tool "Bash" for hook matchers
 HOOKS_PATH = f"{HOME}/.codex/hooks.json"
+CONFIG_PATH = f"{HOME}/.codex/config.toml"
 HASH = re.compile(r"sha256:[0-9a-f]{64}")
 AUTH_REJECTED = re.compile(r"unexpected status (?:401|403)\b|\b401 Unauthorized", re.I)
+
+
+def _toml_str(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _validate_bridge_root(path: str, workdir: str) -> str:
+    """Confirm the extra writable root is a narrow bridge directory, never `.git`,
+    a parent of `workdir`, or another workspace."""
+    if (
+        not path
+        or not path.startswith("/")
+        or any(c in path for c in ("\x00", "\n", "\r"))
+    ):
+        raise EngineError(
+            ENVIRONMENT, f"env_guard_missing: invalid Codex writable root: {path!r}"
+        )
+    norm = posixpath.normpath(path)
+    if norm != path.rstrip("/") and path != "/":
+        raise EngineError(
+            ENVIRONMENT,
+            f"env_guard_missing: non-normalized Codex writable root: {path!r}",
+        )
+    parts = [p for p in norm.split("/") if p]
+    if not parts or ".." in parts or ".git" in parts:
+        raise EngineError(
+            ENVIRONMENT, f"env_guard_missing: forbidden Codex writable root: {path!r}"
+        )
+    work_norm = posixpath.normpath(workdir) if workdir.startswith("/") else ""
+    if work_norm and (
+        norm == work_norm
+        or work_norm.startswith(norm + "/")
+        or norm.startswith(work_norm + "/")
+    ):
+        raise EngineError(
+            ENVIRONMENT,
+            f"env_guard_missing: Codex writable root overlaps workspace: {path!r}",
+        )
+    return norm
+
+
+def sandbox_config_toml(
+    *, repo_writable: bool, git_bridge_dir: str | None = None, workdir: str = ""
+) -> str:
+    """Codex `config.toml` sandbox block for both initial and resumed sessions.
+
+    Read-only tasks pin `sandbox_mode = "read-only"` with no extra writable roots.
+    `repository:write` tasks pin `sandbox_mode = "workspace-write"` (keeping `.git`
+    read-only and network restricted) and, when offered, add only the narrow host
+    git-bridge directory as a writable root.
+    """
+    if not repo_writable:
+        return 'sandbox_mode = "read-only"\n'
+    lines = ['sandbox_mode = "workspace-write"']
+    if git_bridge_dir:
+        safe = _validate_bridge_root(git_bridge_dir, workdir)
+        lines += [
+            "",
+            "[sandbox_workspace_write]",
+            f'writable_roots = ["{_toml_str(safe)}"]',
+        ]
+    return "\n".join(lines) + "\n"
 
 
 def hooks_json() -> str:
@@ -243,6 +307,20 @@ class CodexEngine:
 
     def wiring(self, lease: AccountLease, ctx: SessionContext) -> Wiring:
         w = wiring.codex(lease, ctx.proxy)
+        sandbox_block = sandbox_config_toml(
+            repo_writable=ctx.repo_writable,
+            git_bridge_dir=ctx.git_bridge_dir if ctx.repo_writable else None,
+            workdir=ctx.workdir,
+        )
+        updated = False
+        for i, f in enumerate(w.files):
+            if f.path == CONFIG_PATH:
+                prefix = f.content if f.content.endswith("\n") else f.content + "\n"
+                w.files[i] = File(f.path, prefix + sandbox_block, f.mode)
+                updated = True
+                break
+        if not updated:
+            w.files.append(File(CONFIG_PATH, sandbox_block))
         w.files.append(File(HOOKS_PATH, hooks_json()))
         return w
 
@@ -251,6 +329,7 @@ class CodexEngine:
         await establish_hook_trust(ctx, env, ctx.workdir)
 
     def command(self, run: Run) -> Command:
+        sandbox = "workspace-write" if run.repo_writable else "read-only"
         shared = ["--json", "--skip-git-repo-check"]
         if run.model:
             shared += ["-m", run.model]
@@ -258,7 +337,16 @@ class CodexEngine:
             shared += ["-c", f'model_reasoning_effort="{run.effort}"']
         if run.session_id:
             return Command(
-                ("codex", "exec", "resume", *shared, run.session_id, "-"),
+                (
+                    "codex",
+                    "exec",
+                    "resume",
+                    *shared,
+                    "-c",
+                    f'sandbox_mode="{sandbox}"',
+                    run.session_id,
+                    "-",
+                ),
                 stdin=run.prompt,
             )
         return Command(
@@ -269,7 +357,7 @@ class CodexEngine:
                 "-C",
                 run.workdir,
                 "-s",
-                "workspace-write",
+                sandbox,
                 "-",
             ),
             stdin=run.prompt,

@@ -19,10 +19,13 @@ from argus_core.tasks import ClaimedTask
 from argus_worker.api_client import ArgusClient, ArgusError, ForgeProxyLease, Role
 from argus_worker.delivery import (
     PROCESS_ENV,
+    GitIdentity,
     claimed_git_identity,
     clear_process_file_async,
     parse_forge_repository,
     pool_git_identity,
+    pr_body_refs_only,
+    review_before_pr,
     scope_command_guard,
     scope_forge_review,
     scope_git_identity,
@@ -63,6 +66,12 @@ from argus_worker.relays.attach import (
 )
 from argus_worker.relays.changes import CHANGES_RELAY_FILE, ChangesRelay
 from argus_worker.relays.command_blocked import CommandBlockedRelay
+from argus_worker.relays.git_bridge import (
+    GIT_BRIDGE_ENV,
+    GitBridgeRelay,
+    git_bridge_path,
+    reset_git_bridge,
+)
 from argus_worker.relays.knowledge import (
     KNOWLEDGE_RECEIPTS_FILE,
     KNOWLEDGE_REQUESTS_FILE,
@@ -205,6 +214,7 @@ class NativeAttemptHooks:
         self._executor_agy_retried = False
         self._executor_recovery_pending = False
         self._executor_terminal_failure: tuple[str, str, str] | None = None
+        self._git_bridge_ready = False
 
     # -- startup ----------------------------------------------------------------
 
@@ -284,6 +294,7 @@ class NativeAttemptHooks:
         self._held_inputs = None
         self._installed = None
         self._repo_lease = None
+        self._git_bridge_ready = False
         self.workspace.git = self._base_git
         self._pr_relayed = set()
         self._executor_agy_retried = False
@@ -340,7 +351,11 @@ class NativeAttemptHooks:
             self._installed = inst.installed
 
         await self._sync_process_file(task)
-        await asyncio.to_thread(self._reset_spools)
+        writable = (
+            "repository:write" in (task.required_capabilities or ())
+            and self.workspace.workspace is not None
+        )
+        await asyncio.to_thread(self._reset_spools, writable)
         return None
 
     def _providers(self, task: ClaimedTask) -> tuple[str | None, str | None]:
@@ -369,8 +384,9 @@ class NativeAttemptHooks:
             else:
                 await clear_process_file_async(root)
 
-    def _reset_spools(self) -> None:
+    def _reset_spools(self, writable: bool = False) -> None:
         if not os.path.isdir(self.group_dir):
+            self._git_bridge_ready = False
             return
         root = Path(self.group_dir)
         for name in (
@@ -390,12 +406,24 @@ class NativeAttemptHooks:
             reset_attach_spool(root)
         with contextlib.suppress(OSError):
             reset_knowledge_spool(root)
+        self._git_bridge_ready = False
+        with contextlib.suppress(OSError):
+            self._git_bridge_ready = (
+                reset_git_bridge(root, writable=writable) is not None
+            )
 
     def session_workdir(self) -> str | None:
         """The prepared task checkout the engine runs in; None for a task without a
         repository. The path is the same inside the container's workspace mount."""
         ready = self.workspace.workspace
         return ready.path if ready else None
+
+    def git_bridge_dir(self) -> str | None:
+        """The narrow per-attempt git write bridge directory, offered only for
+        `repository:write` tasks with a prepared workspace."""
+        if not self._git_bridge_ready:
+            return None
+        return str(git_bridge_path(self.group_dir))
 
     # -- container env ----------------------------------------------------------
 
@@ -443,6 +471,10 @@ class NativeAttemptHooks:
             env["KUBECONFIG"] = self._installed.kubeconfig
         else:
             env.pop("KUBECONFIG", None)
+        if bridge := self.git_bridge_dir():
+            env[GIT_BRIDGE_ENV] = bridge
+        else:
+            env.pop(GIT_BRIDGE_ENV, None)
 
     # -- running attempt (relays + heartbeat + failover) ------------------------
 
@@ -482,6 +514,39 @@ class NativeAttemptHooks:
         if not await asyncio.to_thread(os.path.isdir, self.group_dir):
             return
         root = Path(self.group_dir)
+        git_bridge: GitBridgeRelay | None = None
+        if (
+            self._git_bridge_ready
+            and "repository:write" in (task.required_capabilities or ())
+            and self.workspace.workspace is not None
+        ):
+            pool_name = self.pool_identity.get("name")
+            pool_email = self.pool_identity.get("email")
+            fallback_id = (
+                GitIdentity(pool_name, pool_email) if pool_name and pool_email else None
+            )
+            identity = claimed_git_identity(task.git_identity) or fallback_id
+            repo_connect = (
+                self._repo_lease.proxy.connect_url if self._repo_lease else None
+            )
+            git_bridge = GitBridgeRelay(
+                root,
+                task.id,
+                task.attempt,
+                lambda: self._active == (task.id, task.attempt),
+                writable=True,
+                repository_url=task.project_repository,
+                git_identity=identity,
+                local_git=self._base_git,
+                remote_git=self.workspace.git,
+                proxy_url=self.git_proxy_url or repo_connect or _connect_url(leases),
+                ca_path=self.host_git_ca_path,
+                pr_body_refs_only=pr_body_refs_only(task),
+                review_before_pr=review_before_pr(task),
+                now=self.clock,
+            )
+            with contextlib.suppress(OSError):
+                git_bridge.open()
         self._live_logs.append(live_log("delegate", file=root / TASK_LOG_RELAY_FILE))
 
         def held() -> HeldAccountIds:
@@ -691,6 +756,8 @@ class NativeAttemptHooks:
                 now=self.clock,
             ),
         ]
+        if git_bridge is not None:
+            relays.append(git_bridge)
         if self.claude_projects_dir is not None:
             relays.append(
                 CommandBlockedRelay(
@@ -703,7 +770,12 @@ class NativeAttemptHooks:
             )
         self._relays = relays
         for relay in relays:
-            relay.start(self.relay_interval_s)
+            interval = (
+                min(self.relay_interval_s, 0.2)
+                if relay is git_bridge
+                else self.relay_interval_s
+            )
+            relay.start(interval)
 
     async def on_heartbeat(self, task: ClaimedTask) -> None:
         inst = self._installed
@@ -832,6 +904,7 @@ class NativeAttemptHooks:
         finally:
             self.workspace.git = self._base_git
             self._repo_lease = None
+            self._git_bridge_ready = False
 
     async def _cleanup_integrations(self, task: ClaimedTask) -> None:
         self._installed = None
