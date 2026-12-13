@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-18
-updated: 2026-12-10
+updated: 2026-12-12
 ---
 
 # Releases
@@ -22,6 +22,9 @@ publishes everything else.
 - After the notes PR is squash-merged, `make release ARGS=--tag` tags the commit
   that added the notes on `main` and pushes only that tag. The release workflow
   builds from the tag.
+- `make release-auto` runs both phases in one command: it prepares the notes PR,
+  waits for the PR's checks, squash-merges it, pulls `main` and tags (3.10). It
+  needs `gh`; the manual two-step flow stays as the fallback.
 - `.github/workflows/release.yaml` runs on a `v*` tag push (or by hand for an
   existing tag). It builds `deploy/Dockerfile.api` with the version baked in,
   pushes `ghcr.io/<owner>/argus:vX.Y.Z` to the GitHub container registry, and,
@@ -188,6 +191,20 @@ manifests are rebuilt under the same tag, `latest` is set to the same manifests,
 `install.sh` and the wheelhouses are uploaded with `--clobber`, and an existing release keeps its
 notes. Every job takes the tag from `publish`, so one run never mixes versions.
 
+## 3.10 One command cuts and tags a release
+
+`make release-auto` (`scripts/release.py --auto`) is the two phases in one run:
+prepare the notes PR, wait for it to be green, squash-merge it, pull `main`, then
+tag. `--version` passes through to inference. It needs `gh` and refuses before
+changing anything when `gh` is missing; the manual two-step flow remains.
+
+Green is `gh pr checks --watch --fail-fast` over the PR's status check rollup.
+Because the notes PR only touches `docs/releases/**`, Quality is path-ignored
+(3.8) and reports no checks: an empty rollup means nothing to wait for, so the
+merge is attempted and branch protection still decides. Failing or cancelled
+checks stop the command with the notes branch and PR left open, so the operator
+can fix or merge by hand and finish with `make release ARGS=--tag`.
+
 # 4. Open Questions
 
 None.
@@ -208,8 +225,8 @@ None.
 # 6. Implementation Consequences
 
 - `scripts/release.py`, `scripts/test_release.py` (unit tests plus runs against
-  a throwaway repository with a bare remote, covering both phases), `make
-  release`.
+  a throwaway repository with a bare remote, covering both phases and `--auto`
+  with a stub `gh`), `make release`, `make release-auto`.
 - `.github/workflows/release.yaml`, `scripts/test_release_workflow.py` (job ordering
   and permissions, with negative cases).
 - `.github/workflows/quality.yaml`: `paths-ignore` for `docs/releases/**` (3.8).

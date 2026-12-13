@@ -191,3 +191,68 @@ def test_release_refuses_unpublished_head(repo: Path) -> None:
     _git(repo, "commit", "--quiet", "--allow-empty", "-m", "fix: local only")
     assert main(["--date", "2026-10-18"], root=repo) == 1
     assert _git(repo, "tag") == ""
+
+
+FAKE_GH = """#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+args = sys.argv[1:]
+def git(*a):
+    subprocess.run(["git", *a], check=True, capture_output=True)
+
+if args[:2] == ["pr", "create"]:
+    print("https://github.com/2Mundos/argus/pull/7")
+elif args[:2] == ["pr", "view"]:
+    print(os.environ.get("FAKE_GH_ROLLUP", '{"statusCheckRollup": []}'))
+elif args[:2] == ["pr", "checks"]:
+    sys.exit(int(os.environ.get("FAKE_GH_CHECKS_RC", "0")))
+elif args[:2] == ["pr", "merge"]:
+    head = os.environ["FAKE_GH_HEAD"]
+    tag = head.split("/", 1)[1]
+    git("fetch", "origin", head)
+    git("merge", "--squash", "FETCH_HEAD")
+    git("commit", "-m", "docs(release): " + tag)
+    git("push", "origin", "main")
+else:
+    sys.exit(2)
+"""
+
+
+def _fake_gh(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bindir = repo.parent / "bin"
+    bindir.mkdir()
+    gh = bindir / "gh"
+    gh.write_text(FAKE_GH)
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+
+
+def test_auto_cuts_merges_pulls_and_tags(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_gh(repo, monkeypatch)
+    monkeypatch.setenv("FAKE_GH_HEAD", "release/v0.1.0")
+    assert main(["--auto", "--date", "2026-10-18"], root=repo) == 0
+    assert _git(repo, "branch", "--show-current") == "main"
+    assert _git(repo, "rev-parse", "main") == _git(repo, "rev-parse", "origin/main")
+    assert _git(repo, "describe", "--tags") == "v0.1.0"
+    assert _git(repo, "ls-remote", "--tags", "origin", "v0.1.0")
+    merged = _git(repo, "ls-tree", "--name-only", "origin/main", "docs/releases/")
+    assert merged == "docs/releases/2026-10-18.v0-1-0.ref.md"
+
+
+def test_auto_stops_on_red_checks_without_merging(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_gh(repo, monkeypatch)
+    monkeypatch.setenv("FAKE_GH_HEAD", "release/v0.1.0")
+    monkeypatch.setenv(
+        "FAKE_GH_ROLLUP",
+        '{"statusCheckRollup": [{"name": "quality", "state": "FAILURE"}]}',
+    )
+    monkeypatch.setenv("FAKE_GH_CHECKS_RC", "1")
+    before = _git(repo, "rev-parse", "origin/main")
+    assert main(["--auto", "--date", "2026-10-18"], root=repo) == 1
+    assert _git(repo, "tag") == ""
+    assert _git(repo, "rev-parse", "origin/main") == before
+    assert _git(repo, "ls-remote", "--heads", "origin", "release/v0.1.0")

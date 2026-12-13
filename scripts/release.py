@@ -6,6 +6,7 @@ See docs/specs/releases.spec.md. Standard library only, like validate_docs.py.
 
 import argparse
 import datetime as dt
+import json
 import re
 import shutil
 import subprocess
@@ -40,6 +41,13 @@ Version = tuple[int, int, int]
 
 class ReleaseError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class Prepared:
+    tag: str
+    branch: str
+    pr: int
 
 
 @dataclass(frozen=True)
@@ -252,14 +260,13 @@ def open_pr(repo: Repo, branch: str, tag: str) -> int:
             f"gh pr create: {r.stderr.strip() or r.stdout.strip()}; the branch is"
             f" pushed, open the PR with: {' '.join(cmd)}"
         )
-    print(
-        f"Opened {r.stdout.strip()}; after it is squash-merged run"
-        " make release ARGS=--tag"
-    )
-    return 0
+    url = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+    print(f"Opened {url}; after it is squash-merged run make release ARGS=--tag")
+    m = re.search(r"/pull/(\d+)", url)
+    return int(m[1]) if m else 0
 
 
-def prepare(a: argparse.Namespace, repo: Repo) -> int:
+def prepare(a: argparse.Namespace, repo: Repo) -> Prepared:
     sync_main(a, repo)
     pending = untagged_notes(repo)
     if pending:
@@ -314,7 +321,7 @@ def prepare(a: argparse.Namespace, repo: Repo) -> int:
         raise ReleaseError(f"branch {branch} already exists on {REMOTE}")
     if a.dry_run:
         print(f"{path}\n\n{notes}", end="")
-        return 0
+        return Prepared(tag, branch, 0)
 
     repo.git("switch", "--quiet", "-c", branch)
     try:
@@ -326,9 +333,51 @@ def prepare(a: argparse.Namespace, repo: Repo) -> int:
     finally:
         repo.git("switch", "--quiet", BRANCH)
     print(f"Pushed {branch} with the {tag} notes")
-    if a.no_pr:
-        return 0
-    return open_pr(repo, branch, tag)
+    pr = 0 if a.no_pr else open_pr(repo, branch, tag)
+    return Prepared(tag, branch, pr)
+
+
+def gh(repo: Repo, *args: str) -> subprocess.CompletedProcess[str]:
+    r = subprocess.run(
+        ["gh", *args], cwd=repo.root, capture_output=True, text=True, check=False
+    )
+    if r.returncode:
+        raise ReleaseError(
+            f"gh {' '.join(args)}: {r.stderr.strip() or r.stdout.strip()}"
+        )
+    return r
+
+
+def wait_for_green(repo: Repo, pr: int) -> None:
+    view = gh(repo, "pr", "view", str(pr), "--json", "statusCheckRollup")
+    try:
+        rollup = json.loads(view.stdout or "{}").get("statusCheckRollup") or []
+    except json.JSONDecodeError as e:
+        raise ReleaseError(f"gh pr view {pr}: unreadable check status ({e})") from e
+    if not rollup:
+        # A notes-only PR touches docs/releases, which Quality ignores (spec 3.8).
+        print(f"PR #{pr} reports no checks; merging")
+        return
+    gh(repo, "pr", "checks", str(pr), "--watch", "--fail-fast")
+
+
+def merge_pr(repo: Repo, pr: int, branch: str) -> None:
+    gh(repo, "pr", "merge", str(pr), "--squash")
+    # Best effort: a stale branch is not worth failing a merged release over.
+    repo.git("push", "--quiet", REMOTE, "--delete", branch, check=False)
+    repo.git("branch", "--quiet", "-D", branch, check=False)
+
+
+def auto(a: argparse.Namespace, repo: Repo) -> int:
+    if shutil.which("gh") is None:
+        raise ReleaseError("--auto needs gh to watch and merge the pull request")
+    p = prepare(a, repo)
+    if not p.pr:
+        raise ReleaseError(f"opened no pull request for {p.branch}")
+    wait_for_green(repo, p.pr)
+    merge_pr(repo, p.pr, p.branch)
+    repo.git("pull", "--quiet", "--ff-only", REMOTE, BRANCH)
+    return tag_release(a, repo)
 
 
 def tag_release(a: argparse.Namespace, repo: Repo) -> int:
@@ -383,6 +432,11 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
         action="store_true",
         help="push the notes branch without opening a pull request",
     )
+    p.add_argument(
+        "--auto",
+        action="store_true",
+        help="cut the notes PR, wait for its checks, squash-merge it, pull and tag",
+    )
     p.add_argument("--push", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-fetch", action="store_true", help="skip the origin check")
     a = p.parse_args(argv)
@@ -390,13 +444,20 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
         p.error("--date must be YYYY-MM-DD")
     if a.tag and (a.dry_run or a.no_pr):
         p.error("--tag only tags the merged notes")
+    if a.auto and (a.tag or a.dry_run or a.no_pr):
+        p.error("--auto runs the whole release; drop --tag, --dry-run and --no-pr")
     try:
         if a.push:
             raise ReleaseError(
                 "--push is retired: `make release` opens the notes pull request;"
                 " merge it, then run `make release ARGS=--tag`"
             )
-        return tag_release(a, Repo(root)) if a.tag else prepare(a, Repo(root))
+        if a.tag:
+            return tag_release(a, Repo(root))
+        if a.auto:
+            return auto(a, Repo(root))
+        prepare(a, Repo(root))
+        return 0
     except ReleaseError as e:
         print(f"release: {e}", file=sys.stderr)
         return 1
