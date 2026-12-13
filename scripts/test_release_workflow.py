@@ -109,6 +109,25 @@ def validate(wf: dict[str, Any]) -> list[str]:
         and "image.version" in str(s.get("run", ""))
     ]:
         errs.append("argus-worker-agent is not labelled with the version")
+    img_runs = "\n".join(str(s.get("run", "")) for s in jobs["worker-images"]["steps"])
+    for label, probe_cmd, push_cmd in (
+        (
+            "argus-nanoclaw-agent",
+            'deploy/worker-agent/engines/probe-worker-tools.sh "$agent:$TAG-$ARCH"',
+            'docker push "$agent:$TAG-$ARCH"',
+        ),
+        (
+            "argus-worker-agent",
+            'deploy/worker-agent/engines/probe-worker-tools.sh "$native:$TAG-$ARCH"',
+            'docker push "$native:$TAG-$ARCH"',
+        ),
+    ):
+        probe_idx = img_runs.find(probe_cmd)
+        push_idx = img_runs.find(push_cmd)
+        if probe_idx < 0:
+            errs.append(f"worker-images does not probe {label} before push")
+        elif push_idx >= 0 and probe_idx > push_idx:
+            errs.append(f"worker-images probes {label} after push")
     if not [
         s
         for s in jobs["finalize"]["steps"]
@@ -284,6 +303,51 @@ def mutate(wf: dict[str, Any], fn: Any) -> dict[str, Any]:
                 ]
             ),
             "finalize does not attach the wheelhouse .sha256 files",
+        ),
+        (
+            lambda j: j["worker-images"].update(
+                steps=[
+                    {
+                        **s,
+                        "run": str(s.get("run", "")).replace(
+                            'deploy/worker-agent/engines/probe-worker-tools.sh "$native:$TAG-$ARCH"',
+                            "",
+                        ),
+                    }
+                    for s in j["worker-images"]["steps"]
+                ]
+            ),
+            "worker-images does not probe argus-worker-agent before push",
+        ),
+        (
+            lambda j: j["worker-images"].update(
+                steps=[
+                    {
+                        **s,
+                        "run": str(s.get("run", "")).replace(
+                            'deploy/worker-agent/engines/probe-worker-tools.sh "$agent:$TAG-$ARCH"',
+                            "",
+                        ),
+                    }
+                    for s in j["worker-images"]["steps"]
+                ]
+            ),
+            "worker-images does not probe argus-nanoclaw-agent before push",
+        ),
+        (
+            lambda j: j["worker-images"].update(
+                steps=[
+                    {
+                        **s,
+                        "run": str(s.get("run", "")).replace(
+                            'deploy/worker-agent/engines/probe-worker-tools.sh "$native:$TAG-$ARCH"\ndocker push "$native:$TAG-$ARCH"',
+                            'docker push "$native:$TAG-$ARCH"\ndeploy/worker-agent/engines/probe-worker-tools.sh "$native:$TAG-$ARCH"',
+                        ),
+                    }
+                    for s in j["worker-images"]["steps"]
+                ]
+            ),
+            "worker-images probes argus-worker-agent after push",
         ),
     ],
 )

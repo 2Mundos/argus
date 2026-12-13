@@ -36,7 +36,7 @@ jobs:
           node-version: "22"
       - run: pnpm install --frozen-lockfile
       - run: uv sync --all-packages --group dev --frozen
-      - name: Install sops and age (secret store tests)
+      - name: Install sops, age and gitleaks (secret store and delivery toolchain tests)
         run: |
           curl -sSfL -o /tmp/sops https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.linux.amd64
           echo "e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b  /tmp/sops" | sha256sum -c -
@@ -44,6 +44,7 @@ jobs:
           curl -sSfL -o /tmp/age.tgz https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-linux-amd64.tar.gz
           echo "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10  /tmp/age.tgz" | sha256sum -c -
           tar -xzf /tmp/age.tgz -C /tmp && sudo install -m 755 /tmp/age/age /tmp/age/age-keygen /usr/local/bin/
+          sudo env GITLEAKS_DEST=/usr/local/bin/gitleaks sh deploy/worker-agent/engines/install-gitleaks.sh
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run python scripts/check_tests.py --strict
@@ -272,7 +273,8 @@ jobs:
             for m in account-settings model-policy milestones livelog usage anthropic-redirect; do
               node -e "import(\"/usr/local/bin/$m.mjs\")" || exit 1
             done
-            for b in ssh rsync git python3 uv make rg jq wget patch argus-gitea-api argus-github-api argus-task; do command -v "$b" >/dev/null || { echo "missing $b"; exit 1; }; done'
+            for b in ssh rsync git python3 uv make rg jq wget patch gitleaks argus-gitea-api argus-github-api argus-task; do command -v "$b" >/dev/null || { echo "missing $b"; exit 1; }; done
+            test "$(gitleaks version)" = "8.30.1"'
       - name: Probe the worker tools offline as uid 1000
         if: steps.need.outputs.build == 'true'
         run: deploy/worker-agent/engines/probe-worker-tools.sh argus-tools-layer:ci
@@ -301,7 +303,7 @@ jobs:
             exit 0
           fi
           git fetch --no-tags --depth=1 origin "$BASE"
-          if git diff --name-only "$BASE" HEAD | grep -E '^(deploy/worker-agent/|packages/worker-tools/|apps/api/src/argus_api/proxy/|\.github/workflows/quality\.yaml$)' >/dev/null; then
+          if git diff --name-only "$BASE" HEAD | grep -E '^(deploy/worker-agent/|packages/worker-tools/|packages/core/src/argus_core/runtime\.py$|apps/api/src/argus_api/proxy/|\.github/workflows/quality\.yaml$)' >/dev/null; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           else
             echo "build=false" >> "$GITHUB_OUTPUT"
@@ -325,6 +327,9 @@ jobs:
         run: |
           uv sync --all-packages --frozen
           make credential-isolation ARGS="--self-test --image argus-worker-agent:ci"
+      - name: Probe derived Argus project runtime delivery toolchain offline as uid 1000
+        if: steps.need.outputs.build == 'true'
+        run: deploy/worker-agent/engines/probe-argus-delivery.sh --from-base argus-worker-agent:ci
       - name: Remove the CI image
         if: always() && steps.need.outputs.build == 'true'
         run: docker rmi -f argus-worker-agent:ci >/dev/null 2>&1 || true
@@ -515,7 +520,10 @@ jobs:
       - name: Install gitleaks
         run: |
           v=8.30.1
-          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${v}/gitleaks_${v}_linux_x64.tar.gz" | sudo tar -xz -C /usr/local/bin gitleaks
+          curl -sSfL -o /tmp/gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${v}/gitleaks_${v}_linux_x64.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/gitleaks.tgz -C /usr/local/bin gitleaks
+          rm -f /tmp/gitleaks.tgz
       - name: Scan
         env:
           SECRET_SCAN_RANGE: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || '' }}

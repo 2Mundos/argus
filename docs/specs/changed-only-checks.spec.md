@@ -47,8 +47,10 @@ cannot be found, the full `make check` and `make build` run.
 ## 3.3 How it runs
 
 - Steps run concurrently while their CPU weights fit a budget (`ARGUS_CHECK_JOBS`,
-  default the CPU count); each prints its output when it finishes, and a step past
-  its timeout is killed and reported as `TIMEOUT`.
+  default the CPU count); each prints its output when it finishes, a step past
+  its timeout is killed and reported as `TIMEOUT`, and a step whose binary is not
+  on `PATH` is reported as `MISSING` (`<bin>: not found on PATH`) with exit 1
+  rather than crashing or deadlocking the worker thread.
 - A passing run records a fingerprint of the merge base and the changed files'
   contents in the git dir (`argus-checked-changes`); a rerun with the same
   fingerprint prints the earlier summary and exits. A failed run records nothing,

@@ -1267,19 +1267,61 @@ const PNPM_INSTALL = "pnpm install --frozen-lockfile";
 const SYNC_SIGNATURES = [
   { pattern: /No module named 'prometheus_client'/, commands: [UV_SYNC] },
   { pattern: /ModuleNotFoundError: No module named 'argus_\w+'/, commands: [UV_SYNC] },
+  { pattern: /Failed to spawn: `(?:ruff|ty|pytest)`/, commands: [UV_SYNC] },
   { pattern: /\bbiome: not found/, commands: [PNPM_INSTALL] },
   { pattern: /\btsc: not found/, commands: [PNPM_INSTALL] },
+  { pattern: /\bvitest: not found/, commands: [PNPM_INSTALL] },
+  { pattern: /\bvite: not found/, commands: [PNPM_INSTALL] },
   { pattern: /\bopenapi-typescript: not found/, commands: [PNPM_INSTALL] },
   { pattern: /ERR_PNPM_NO_OFFLINE_TARBALL/, commands: [PNPM_INSTALL] },
   { pattern: /Network connectivity is disabled/, commands: [UV_SYNC, PNPM_INSTALL] },
 ];
+// System/runtime binaries that belong in the base or project runtime image, never a workspace sync.
+const MISSING_TOOL_SIGNATURES = [
+  {
+    pattern:
+      /\b(pnpm|uv|node|python3|make|gitleaks|git): (?:not found on PATH|command not found|not found)\b/,
+    tool: (m) => m[1],
+    reason: (tool) => `${tool} is not installed on PATH`,
+  },
+  {
+    pattern: /Corepack is about to download\b[^\n]*\bpnpm\b/i,
+    tool: () => "pnpm",
+    reason: () => "pnpm is a Corepack download shim rather than a pre-installed standalone binary",
+  },
+];
+// Network/DNS failures inside an offline sandbox (e.g. Codex --unshare-net) when tools ARE installed.
+const NETWORK_FAILURE_PATTERNS = [
+  /\bERR_PNPM_FETCH\b/,
+  /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT)\b/,
+  /Temporary failure in name resolution/,
+  /Failed to download `[^`]+`/,
+  /error sending request for url\b/i,
+];
+
+/** Missing runtime tool named in a check's output, or null when the failure is not a missing image tool. */
+function missingRuntimeTool(output) {
+  for (const sig of MISSING_TOOL_SIGNATURES) {
+    const m = sig.pattern.exec(output);
+    if (m) {
+      const tool = sig.tool(m);
+      return { tool, reason: sig.reason(tool) };
+    }
+  }
+  return null;
+}
 
 /** The action that names the sync for a failed check's output, or undefined when no signature matches. */
 function syncAction(output) {
   const signature = SYNC_SIGNATURES.find((s) => s.pattern.test(output));
-  if (!signature) return undefined;
-  const commands = signature.commands.map((c) => `\`${c}\``).join(" and ");
-  return `run ${commands} from the workspace root, then run \`argus-task deliver\` again; do not use --offline and do not skip the gate`;
+  if (signature) {
+    const commands = signature.commands.map((c) => `\`${c}\``).join(" and ");
+    return `run ${commands} from the workspace root, then run \`argus-task deliver\` again; do not use --offline and do not skip the gate`;
+  }
+  if (NETWORK_FAILURE_PATTERNS.some((p) => p.test(output))) {
+    return "required tools are present but a check tried to reach the network (offline sandbox or unsynced dependencies); sync dependencies where network is permitted or fix the offline dependency issue, then run `argus-task deliver` again";
+  }
+  return undefined;
 }
 
 /** Run one check in the worktree. A missing program is `missing`; a timeout or signal is a failure. */
@@ -1296,7 +1338,12 @@ function defaultRunCheck(argv, cwd, env) {
     maxBuffer: 64 * 1024 * 1024,
   });
   if (r.error?.code === "ENOENT") return { missing: true, status: null, output: "" };
-  return { missing: false, status: r.status, output: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+  const errText = r.error ? `${r.error.message}\n` : "";
+  return {
+    missing: false,
+    status: r.status,
+    output: `${r.stdout ?? ""}${r.stderr ?? ""}${errText}`,
+  };
 }
 
 /** True when anything, even a dangling symlink, is at the path: only a clear absence is "not applicable". */
@@ -1347,8 +1394,23 @@ function prePushChecks(git, cwd, ctx, notApplicable = []) {
         `${check.argv[0]} is not installed, so ${check.name} cannot run; nothing was pushed`,
         `${check.argv[0]} is missing from this image: do not push by other means; report it in your reply as a blocker`,
       );
-    if (check.probe) continue;
+    if (check.probe) {
+      if (r.status !== 0)
+        throw failure(
+          "pre_push_unavailable",
+          `${check.argv[0]} is unusable (exit ${r.status ?? "error"}), so ${check.name} cannot run; nothing was pushed`,
+          `${check.argv[0]} failed its runtime probe in this image: do not push by other means; report it in your reply as a blocker`,
+        );
+      continue;
+    }
     if (r.status !== 0) {
+      const missingTool = missingRuntimeTool(r.output);
+      if (missingTool)
+        throw failure(
+          "pre_push_unavailable",
+          `${missingTool.reason}, so ${check.name} cannot run; nothing was pushed`,
+          `${missingTool.tool} is missing or unusable in this image: do not push by other means; report it in your reply as a blocker`,
+        );
       const failed = {
         check: check.name,
         exit: r.status,

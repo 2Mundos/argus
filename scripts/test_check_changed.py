@@ -397,3 +397,31 @@ def test_budget_comes_from_cpu_count_and_can_be_overridden(monkeypatch) -> None:
     assert cc.budget_from_env() == 6
     monkeypatch.setenv("ARGUS_CHECK_JOBS", "2")
     assert cc.budget_from_env() == 2
+
+
+def test_missing_binary_reports_missing_without_deadlock_or_false_pass(capsys) -> None:
+    missing = cc.Step("biome", ("nonexistent-argus-tool-xyz", "check"), 30, weight=2)
+    ok = cc.Step("ok", (sys.executable, "-c", "print('still-runs')"), 30, weight=1)
+    results = {r.step.name: r for r in cc.run_steps([missing, ok], budget=2)}
+    assert results["biome"].status == "MISSING"
+    assert "nonexistent-argus-tool-xyz: not found on PATH" in results["biome"].output
+    assert results["ok"].status == "ok"
+    out = capsys.readouterr().out
+    assert "=== biome: MISSING" in out
+
+
+def test_full_check_fallback_requires_make_check_and_build_tools(monkeypatch) -> None:
+    # Lockfile/manifest changes and missing merge base both fall back to make check + make build.
+    for manifest in ("uv.lock", "pnpm-lock.yaml", "pyproject.toml", "package.json"):
+        steps = cc.plan([manifest], [manifest], cc.Graph({}), cpus=4)
+        assert [s.cmd for s in steps] == [("make", "check"), ("make", "build")]
+    # Missing binary on a fallback step causes main() to fail with exit 1, never exit 0.
+    monkeypatch.setattr(cc, "merge_base", lambda: None)
+    monkeypatch.setattr(
+        cc,
+        "PATH_CHECK_ALL",
+        cc.Step("path check", (sys.executable, "-c", "pass"), 30),
+    )
+    res = cc.run_step(cc.Step("make check", ("nonexistent-make-xyz", "check"), 30))
+    assert res.status == "MISSING"
+    assert "nonexistent-make-xyz: not found on PATH" in res.output

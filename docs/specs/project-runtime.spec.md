@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-23
-updated: 2026-11-18
+updated: 2026-12-13
 ---
 
 # Project runtime images
@@ -19,9 +19,9 @@ In scope:
 - An **approved catalogue** of component ids (`python`, `psql`, `valkey`, …);
   projects reference ids and optional version pins, never Dockerfile text.
 - **Per-project recipes** rendered only by Argus (`render_dockerfile`), built
-  on top of the worker's reported **base image** (tools layer; the standalone `argus-worker-agent` image of
-  [native worker](native-worker.spec.md) is a future base, unchanged here), tagged under a
-  configurable repository (default `argus-project-runtime`).
+  on top of the worker's reported **base image** (tools layer on NanoClaw, or
+  the standalone `argus-worker-agent` image of [native worker](native-worker.spec.md)),
+  tagged under a configurable repository (default `argus-project-runtime`).
 - **Build cache and deduplication** keyed by project, recipe digest, Docker host
   id, and `run_as` uid; states `preparing` → `building` → `verifying` → `ready`
   or `failed`, with probe evidence. `ready` never means "built" without probes.
@@ -33,15 +33,20 @@ In scope:
 - **Disposable test services** (PostgreSQL, Valkey) per task via
   `argus-test-services` inside the project image; URLs injected through declared
   env templates, segregated data dirs per task.
-- **REST** (`/runtime/*`, `/projects/{slug}/runtime`), **MCP** tools, and the
-  **NanoClaw** `argus.ts` worker path (`ensureRuntime`, `verifyRuntimeUsed`).
+- **REST** (`/runtime/*`, `/projects/{slug}/runtime`), **MCP** tools, the
+  **NanoClaw** `argus.ts` worker path (`ensureRuntime`, `verifyRuntimeUsed`), and
+  the **native worker** `apps/worker/src/argus_worker/runtime.py` path
+  (`ProjectRuntimeResolver.prepare`, `verify_used`).
 - **Observability**: requirement, `build_key`, selected image ref/id, tool probe
   output, service contract, explicit **gaps** for catalogue entries marked
   `gap` or optional components not provisioned.
 
 Radar is the reference project: `psql`, PostgreSQL server binaries, Valkey
 server and CLI, Python ≥ 3.12 via uv, pango stack, pinned `graft`, and declared
-gaps for `pnpm`, `sops-age`, `minio`, and `elasticsearch` until provisioned.
+gaps for `sops-age`, `minio`, and `elasticsearch` until provisioned. Argus's own
+project runtime declares `git`, `node` (`22`), `python` (`3.12`), `gitleaks`
+(`8.30.1`), and `pnpm` (`10.0.0`) so unrelated project images are not bloated
+with Node/pnpm tooling.
 
 # 2. Non-Goals
 
@@ -75,14 +80,34 @@ gaps for `pnpm`, `sops-age`, `minio`, and `elasticsearch` until provisioned.
   schema starts a new row. Irrelevant manifest noise outside the declaration
   does not invalidate the key.
 - **Gitleaks.** The `gitleaks` component (single approved version `8.30.1`)
-  installs the official `linux_x64` release binary to `/usr/local/bin/gitleaks`.
-  The download URL and SHA-256 are constants in `argus_core.runtime`, checked
-  against the vendor `checksums.txt`; a separate build stage runs `sha256sum -c`
+  installs the official `linux_x64` or `linux_arm64` release binary (selected by
+  `uname -m`) to `/usr/local/bin/gitleaks`. Both download URLs and SHA-256
+  checksums are constants in `argus_core.runtime`, checked against the vendor
+  `gitleaks_8.30.1_checksums.txt`; a separate build stage runs `sha256sum -c`
   under `set -eu`, so a download, digest, extraction or permission failure fails
   the build. No build args, env or secrets are involved. The probe runs
   `gitleaks version` as the task uid and must match the anchored line `8.30.1`,
   so `8.30.10` or a missing binary fails verification. Recipes without it render
-  unchanged.
+  unchanged. Base worker images (`argus-worker-agent` and `Dockerfile.tools-layer`)
+  also install `gitleaks 8.30.1` so `argus-task deliver` works even without a
+  project runtime declaration; the catalogue component stays provisionable for
+  explicit declarations and older base images.
+- **pnpm.** The `pnpm` component (single approved version `10.0.0`, promoted from
+  `gap`) installs the official architecture-independent npm tarball
+  (`pnpm-10.0.0.tgz`) in a dedicated `pnpm-build` stage with pinned SHA-256
+  verification (`sha256sum -c`), extracts it to `/usr/local/lib/pnpm`, unlinks
+  any existing `/usr/local/bin/pnpm` Corepack symlink, and installs a standalone
+  `/usr/local/bin/pnpm` wrapper invoking `exec node /usr/local/lib/pnpm/bin/pnpm.cjs "$@"`.
+  This avoids Corepack's root-owned cache and interactive network download prompts
+  in fresh non-root sessions (`uid=1000`, `HOME=/tmp/argus-home`, `--network none`).
+  The probe runs `pnpm --version` offline as the task uid and must match the
+  anchored line `10.0.0`. Unrelated projects that do not declare `pnpm` receive
+  no `pnpm` layer.
+- **Python under non-default `HOME`.** Recipes declaring `python` set
+  `ENV UV_PYTHON_INSTALL_DIR=/home/node/.local/share/uv/python` before
+  `uv python install` (`SCHEMA = 2`) so `uv python find` locates the pre-installed
+  interpreter offline even when native workers run sessions with
+  `HOME=/tmp/argus-home` and `XDG_DATA_HOME=/tmp/argus-home/.local/share`.
 - **Builder loop.** `RuntimeManager.work_once` (started from app lifespan when
   `project_runtime` is on) performs at most one Docker build at a time per
   process, with `working_until` lease for crash recovery. All Docker I/O is
@@ -164,8 +189,8 @@ are declared but not yet running locally.
   in the delivery report.
 - Registry pull of the base/tools image when absent on a remote daemon (today:
   worker must report an id that exists locally).
-- Provision paths for `pnpm`, `sops-age`, MinIO, and Elasticsearch when product
-  requires them beyond Radar's current gates.
+- Provision paths for `sops-age`, MinIO, and Elasticsearch when product
+  requires them beyond current gates.
 
 # 5. Constraints
 
@@ -193,6 +218,13 @@ are declared but not yet running locally.
   `runtime_build_timeout_s`.
 - `integrations/nanoclaw/argus.ts`: `RuntimeHooks`, `ensureRuntime`,
   `verifyRuntimeUsed`, `holdRuntime`.
+- `apps/worker/src/argus_worker/runtime.py`: `ProjectRuntimeResolver` wired in
+  `cli.py` and `loop.py` (`prepare` before leases/preflight, container launch on
+  `selection.image.ref`, `verify_used` immediately after container start, `hold`
+  on local Docker/host errors, base-image fallback only on `disabled` or 404).
+- `deploy/worker-agent/engines/probe-argus-delivery.sh`: offline `uid=1000`
+  delivery-toolchain probe (run by the `worker-agent` CI job against a derived
+  Argus project runtime built from `argus-worker-agent:ci`).
 - MCP: `get_project_runtime`, `set_project_runtime`, `rebuild_project_runtime`,
   `get_runtime_catalog`, `prepare_project_runtime`, `hold_project_runtime`,
   `verify_project_runtime_used`.

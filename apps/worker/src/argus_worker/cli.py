@@ -23,6 +23,7 @@ from argus_worker.integrations.route import kubernetes_route_from_env
 from argus_worker.loop import Worker
 from argus_worker.proxy_ca import ProxyCa, ProxyUnavailable
 from argus_worker.runner import ContainerRunner, SubprocessDocker
+from argus_worker.runtime import ProjectRuntimeResolver
 from argus_worker.sessions.base import SessionFactory
 from argus_worker.sessions.paired import NativeSessionFactory
 from argus_worker.sessions.wiring import CA_CONTAINER_PATH
@@ -59,6 +60,7 @@ async def serve(settings: WorkerSettings, factory: SessionFactory) -> None:
         host_git_ca_path=str(ca.path),
         probe_repository=True,
     )
+    project_runtime = ProjectRuntimeResolver(docker, client, opts.agent_image)
     worker = Worker(
         settings,
         client,
@@ -66,6 +68,7 @@ async def serve(settings: WorkerSettings, factory: SessionFactory) -> None:
         runner,
         hooks=hooks,
         ca=ca,
+        runtime=project_runtime,
     )
     install_signals(worker, asyncio.get_running_loop())
     try:

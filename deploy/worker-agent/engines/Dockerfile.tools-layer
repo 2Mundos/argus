@@ -23,6 +23,9 @@ RUN apt-get update \
 # task's opted-in Kubernetes integration. No kubeconfig ships in the image.
 COPY --chmod=0755 install-kubectl.sh /tmp/install-kubectl.sh
 RUN sh /tmp/install-kubectl.sh && rm -f /tmp/install-kubectl.sh && command -v kubectl
+# gitleaks, pinned and checksum verified (argus-task deliver runs gitleaks on every repo).
+COPY --chmod=0755 install-gitleaks.sh /tmp/install-gitleaks.sh
+RUN sh /tmp/install-gitleaks.sh && rm -f /tmp/install-gitleaks.sh && test "$(gitleaks version)" = "8.30.1"
 # uv as a standalone binary: no pip, no PEP 668 workarounds, same version for every image.
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh \
  && command -v uv && uv --version
@@ -57,4 +60,4 @@ RUN echo '{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}' \
 COPY --chmod=0644 argus-oom-priority.sh argus-cpu-count.sh argus-cpu-count.cjs /usr/local/lib/argus/
 COPY --chmod=0644 argus-cpu-count-sitecustomize.py /usr/local/lib/argus/pycpu/sitecustomize.py
 USER node
-LABEL dev.argus.tools-layer="openssh-client rsync python3 uv make ripgrep jq wget patch kubectl argus-delegate model-policy command-guard argus-task"
+LABEL dev.argus.tools-layer="openssh-client rsync python3 uv make ripgrep jq wget patch kubectl gitleaks argus-delegate model-policy command-guard argus-task"

@@ -433,14 +433,29 @@ def read_graph_files() -> dict[str, str]:
 
 def run_step(step: Step) -> Result:
     start = time.monotonic()
-    proc = subprocess.Popen(
-        step.cmd,
-        cwd=ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            step.cmd,
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+    except FileNotFoundError:
+        return Result(
+            step,
+            "MISSING",
+            time.monotonic() - start,
+            f"{step.cmd[0]}: not found on PATH (required by {step.name})\n",
+        )
+    except OSError as exc:
+        return Result(
+            step,
+            "FAILED",
+            time.monotonic() - start,
+            f"{step.cmd[0]}: cannot execute ({exc.strerror or exc})\n",
+        )
     try:
         out, _ = proc.communicate(timeout=step.timeout)
         status = "ok" if proc.returncode == 0 else "FAILED"
@@ -465,7 +480,10 @@ def run_steps(steps: list[Step], budget: int) -> list[Result]:
 
     def work(step: Step) -> None:
         nonlocal used
-        res = run_step(step)
+        try:
+            res = run_step(step)
+        except Exception as exc:  # pragma: no cover - defensive against thread loss
+            res = Result(step, "FAILED", 0.0, f"{step.cmd[0]}: {exc}\n")
         with cond:
             results.append(res)
             used -= min(step.weight, budget)

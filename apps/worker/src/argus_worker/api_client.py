@@ -23,6 +23,13 @@ from argus_core.accounts import (
 from argus_core.agents import AgentRuntime, AgentState
 from argus_core.execution_chains import ExecutionReport, ExecutionReportResult
 from argus_core.logging import register_redacted_secret, unregister_redacted_secret
+from argus_core.runtime import (
+    HoldRequest,
+    PrepareRequest,
+    Selection,
+    UsedRequest,
+    UsedResult,
+)
 from argus_core.tasks import ClaimedTask, TaskResult
 from pydantic import BaseModel
 
@@ -309,6 +316,22 @@ class ArgusClient:
     async def proxy_ca(self) -> str:
         """The public PEM certificate of the credential proxy's CA."""
         return await self._call("GET", "/proxy/ca.pem", as_text=True)
+
+    # -- project runtime -----------------------------------------------------------
+
+    async def runtime_prepare(self, req: PrepareRequest) -> Selection:
+        """POST /runtime/prepare: resolve or queue the project's derived image."""
+        data = await self._call("POST", "/runtime/prepare", req)
+        return Selection.model_validate(data)
+
+    async def runtime_used(self, req: UsedRequest) -> UsedResult:
+        """POST /runtime/used: confirm the started container runs the selected image."""
+        data = await self._call("POST", "/runtime/used", req)
+        return UsedResult.model_validate(data)
+
+    async def runtime_hold(self, req: HoldRequest) -> None:
+        """POST /runtime/hold: hold the task without spending an attempt on host/image errors."""
+        await self._call("POST", "/runtime/hold", req)
 
     async def complete(
         self,

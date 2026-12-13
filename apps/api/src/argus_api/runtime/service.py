@@ -216,7 +216,7 @@ class RuntimeManager:
             return await self._hold_invalid(agent_id, req, project, declared, e)
         if req.base_ref not in bases:
             message = (
-                f"{req.base_ref} is not the agent image of any NanoClaw pool; "
+                f"{req.base_ref} is not the agent image of any worker or NanoClaw pool; "
                 "a project image is only derived from a pool's agent image"
             )
             # A host still on an image no pool declares (a release repointed the

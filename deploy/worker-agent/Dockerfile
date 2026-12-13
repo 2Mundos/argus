@@ -19,6 +19,9 @@ RUN apt-get update \
 # kubectl, pinned and checksum verified.
 COPY --chmod=0755 install-kubectl.sh /tmp/install-kubectl.sh
 RUN sh /tmp/install-kubectl.sh && rm -f /tmp/install-kubectl.sh && command -v kubectl
+# gitleaks, pinned and checksum verified (argus-task deliver runs gitleaks on every repo).
+COPY --chmod=0755 install-gitleaks.sh /tmp/install-gitleaks.sh
+RUN sh /tmp/install-gitleaks.sh && rm -f /tmp/install-gitleaks.sh && test "$(gitleaks version)" = "8.30.1"
 # uv as a standalone binary.
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh \
  && command -v uv && uv --version
@@ -71,7 +74,8 @@ RUN echo '{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}' \
  && /usr/local/lib/argus/probe-managed-settings.sh "$ARGUS_CLAUDE_MANAGED_SETTINGS" \
  && test -x /usr/local/lib/argus/bin/git \
  && test -x /usr/local/lib/argus/git-hooks/commit-msg \
- && for b in ssh rsync git python3 uv make rg jq wget patch kubectl claude codex opencode agent agy muse argus-task argus-delegate argus-gitea-api argus-github-api; do command -v "$b" >/dev/null || { echo "missing $b"; exit 1; }; done
+ && for b in ssh rsync git python3 uv make rg jq wget patch kubectl gitleaks claude codex opencode agent agy muse argus-task argus-delegate argus-gitea-api argus-github-api; do command -v "$b" >/dev/null || { echo "missing $b"; exit 1; }; done \
+ && test "$(gitleaks version)" = "8.30.1"
 RUN id node | grep -q 'uid=1000'
 USER node
-LABEL dev.argus.worker-agent="openssh-client rsync python3 uv make ripgrep jq wget patch kubectl claude codex opencode agent agy muse argus-delegate command-guard argus-task"
+LABEL dev.argus.worker-agent="openssh-client rsync python3 uv make ripgrep jq wget patch kubectl gitleaks claude codex opencode agent agy muse argus-delegate command-guard argus-task"

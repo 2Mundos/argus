@@ -124,6 +124,7 @@ jobs:
           org.opencontainers.image.revision=$(git rev-parse HEAD)
           org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             deploy/nanoclaw-host/build-release.sh "$host:$TAG-$ARCH" "$agent:$TAG-$ARCH"
+          deploy/worker-agent/engines/probe-worker-tools.sh "$agent:$TAG-$ARCH"
           docker push "$host:$TAG-$ARCH"
           docker push "$agent:$TAG-$ARCH"
           # The standalone agent image of native workers (native-worker.spec.md 3.2, 3.6):
@@ -134,6 +135,7 @@ jobs:
             --label org.opencontainers.image.version="$TAG" \
             --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
             --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          deploy/worker-agent/engines/probe-worker-tools.sh "$native:$TAG-$ARCH"
           docker push "$native:$TAG-$ARCH"
 
   # The argus-worker wheelhouse of each architecture (native-worker.spec.md 3.1): wheels of

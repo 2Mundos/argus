@@ -27,6 +27,7 @@ from argus_core.logging import (
     register_redacted_secret,
     unregister_redacted_secret,
 )
+from argus_core.runtime import Selection
 from argus_core.tasks import ClaimedTask, TaskResult
 
 from argus_worker.api_client import (
@@ -40,6 +41,7 @@ from argus_worker.api_client import (
 from argus_worker.config import WorkerSettings
 from argus_worker.proxy_ca import PROXY_HINT, ProxyCa, ProxyUnavailable
 from argus_worker.runner import ContainerRunner, ContainerSpec, DockerError, Mount
+from argus_worker.runtime import ProjectRuntimeResolver
 from argus_worker.sessions.base import (
     Directive,
     Session,
@@ -188,9 +190,11 @@ class Worker:
         runner: ContainerRunner,
         hooks: AttemptHooks | None = None,
         ca: ProxyCa | None = None,
+        runtime: ProjectRuntimeResolver | None = None,
     ) -> None:
         self.hooks = hooks
         self.ca = ca
+        self.project_runtime = runtime
         self._completed: set[str] = set()
         self.settings = settings
         self.client = client
@@ -447,6 +451,15 @@ class Worker:
 
     async def _run_claimed(self, claim: Claim) -> None:
         task = claim.task
+        image = self.settings.options.agent_image
+        runtime_selection: Selection | None = None
+        if self.project_runtime is not None:
+            async with log_span(log, "project_runtime"):
+                outcome = await self.project_runtime.prepare(task)
+            if outcome.held or self._abandoned(claim):
+                return
+            image = outcome.image
+            runtime_selection = outcome.selection
         leases: dict[Role, AccountLease] = {}
         try:
             async with log_span(log, "leases"):
@@ -461,7 +474,9 @@ class Worker:
         task = task.model_copy(update={"engine_lease": None, "executor_lease": None})
         hooks = self.hooks
         if hooks is None:
-            await self._run_container(claim, task, leases)
+            await self._run_container(
+                claim, task, leases, image=image, runtime_selection=runtime_selection
+            )
             return
         async with log_span(log, "preflight") as span:
             refusal = await self._preflight(claim, hooks, task)
@@ -477,7 +492,9 @@ class Worker:
         self._completed.discard(task.id)
         try:
             await self._confirm_claim(claim)
-            await self._run_container(claim, task, leases)
+            await self._run_container(
+                claim, task, leases, image=image, runtime_selection=runtime_selection
+            )
         finally:
             self.preparing = None  # the attempt is over: stop renewing its lease
             async with log_span(log, "checkpoint"):
@@ -558,7 +575,13 @@ class Worker:
                 return
 
     async def _run_container(
-        self, claim: Claim, task: ClaimedTask, leases: dict[Role, AccountLease]
+        self,
+        claim: Claim,
+        task: ClaimedTask,
+        leases: dict[Role, AccountLease],
+        *,
+        image: str | None = None,
+        runtime_selection: Selection | None = None,
     ) -> None:
         if self._abandoned(claim):
             await self._release(leases)
@@ -573,7 +596,7 @@ class Worker:
         container_env = self._container_env(task, leases)
         spec = ContainerSpec(
             name=name,
-            image=s.options.agent_image,
+            image=image or s.options.agent_image,
             instance_id=s.instance_id,
             task_id=task.id,
             env=container_env,
@@ -599,6 +622,14 @@ class Worker:
             await self.runner.stop(name, s.stop_grace_s)
             await self._release(leases)
             return
+        if self.project_runtime is not None and runtime_selection is not None:
+            verified = await self.project_runtime.verify_used(
+                task, name, runtime_selection
+            )
+            if not verified:
+                await self.runner.stop(name, s.stop_grace_s)
+                await self._release(leases)
+                return
 
         connect_url = next(
             (
