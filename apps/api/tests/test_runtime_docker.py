@@ -47,7 +47,7 @@ HARDENING = ["--user", RUN_AS, "--cap-drop=ALL", "--security-opt", "no-new-privi
 RADAR = RuntimeSpec(
     components=[ComponentRef(id=i) for i in
                 ("python", "pango", "graft", "psql", "postgres-server", "valkey", "node", "git", "chromium")]
-    + [ComponentRef(id=i, required=False) for i in ("pnpm", "sops-age", "minio", "elasticsearch")],
+    + [ComponentRef(id=i, required=False) for i in ("sops-age", "minio", "elasticsearch")],
     services=[
         ServiceRef(kind="postgres", env={"RADAR_TEST_DATABASE_URL": "{url_asyncpg}", "RADAR_DATABASE_URL": "{url_asyncpg}"}),
         ServiceRef(kind="valkey", env={"RADAR_VALKEY_URL": "{url}"}),
@@ -171,7 +171,6 @@ async def test_radar_image_is_built_probed_and_tasks_run_postgres_and_valkey(
         assert [g.component for g in sel.gaps] == [
             "elasticsearch",
             "minio",
-            "pnpm",
             "sops-age",
         ]
         (build,) = await _builds(w["db"], "radar")
@@ -239,7 +238,8 @@ async def test_radar_image_is_built_probed_and_tasks_run_postgres_and_valkey(
             docker("image", "inspect", "--format", "{{json .Config.Env}}", BASE).stdout
         )
         assert sorted(set(env) - set(base_env)) == [
-            "ARGUS_CODEX_TURN_TIMEOUT_MS=7200000"
+            "ARGUS_CODEX_TURN_TIMEOUT_MS=7200000",
+            "UV_PYTHON_INSTALL_DIR=/home/node/.local/share/uv/python",
         ]
         history = docker(
             "history", "--no-trunc", "--format", "{{.CreatedBy}}", ref

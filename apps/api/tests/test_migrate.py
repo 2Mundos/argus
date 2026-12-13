@@ -233,7 +233,12 @@ async def test_0060_auth_health_reads_use_the_partial_indexes(tmp_path: Path) ->
         plan = [r[3] for r in await cur.fetchall()]
     await db.close()
     assert any(
-        d.startswith("SEARCH u USING INDEX account_usage_last_accepted (account_id=?")
+        d.startswith(
+            (
+                "SEARCH u USING INDEX account_usage_last_accepted (account_id=?",
+                "SEARCH u USING COVERING INDEX account_usage_last_accepted (account_id=?",
+            )
+        )
         for d in plan
     ), plan
     assert any(

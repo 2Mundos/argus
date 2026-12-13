@@ -18,7 +18,7 @@ gitea_src="$tools/gitea-api.mjs"
 ctx="$(mktemp -d)"
 trap 'rm -rf "$ctx"' EXIT
 shopt -s nullglob
-cp -p "$tools"/engines/*.mjs "$tools"/engines/*.json "$tools/engines/command_guard.py" "$tools/engines/commit_attribution.py" "$tools/engines/repeat_guard.py" "$here/probe-managed-settings.sh" "$here/install-kubectl.sh" "$ctx/"
+cp -p "$tools"/engines/*.mjs "$tools"/engines/*.json "$tools/engines/command_guard.py" "$tools/engines/commit_attribution.py" "$tools/engines/repeat_guard.py" "$here/probe-managed-settings.sh" "$here/install-kubectl.sh" "$here/install-gitleaks.sh" "$ctx/"
 cp -p "$tools/engines/argus-git" "$here/argus-worker-login-path.sh" "$ctx/"
 mkdir -p "$ctx/git-hooks"
 cp -p "$tools/engines/git-hooks/commit-msg" "$ctx/git-hooks/"

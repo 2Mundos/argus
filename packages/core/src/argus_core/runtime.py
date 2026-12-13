@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # Bump when `render_dockerfile`, a probe or the helper changes meaning: every
 # derived image is rebuilt (a recipe is data, but its renderer is code).
-SCHEMA = 1
+SCHEMA = 2
 IMAGE_REPO = "argus-project-runtime"
 PROBE_USER = "1000:1000"  # the NanoClaw agent image's `node` user
 SERVICE_KINDS = ("postgres", "valkey")
@@ -52,10 +52,10 @@ CATALOG: dict[str, Component] = {
         Component("postgres-server", "provision", ("16",), "PostgreSQL server binaries, run unprivileged per task"),
         Component("valkey", "provision", ("8.0",), "valkey-server and valkey-cli built from a sha256-pinned source tarball"),
         Component("gitleaks", "provision", ("8.30.1",), "gitleaks secret scanner, official release binary, SHA-256 pinned"),
+        Component("pnpm", "provision", ("10.0.0",), "pnpm package manager, official npm tarball, SHA-256 pinned"),
         Component("node", "base", ("22",), "Node.js already in the agent image"),
         Component("git", "base", (), "git already in the agent image"),
         Component("chromium", "base", (), "browser already in the agent image"),
-        Component("pnpm", "gap", (), "not provisioned by Argus yet"),
         Component("sops-age", "gap", (), "not provisioned by Argus yet"),
         Component("minio", "gap", (), "no disposable MinIO lifecycle exists yet"),
         Component("elasticsearch", "gap", (), "no disposable Elasticsearch lifecycle exists yet"),
@@ -65,10 +65,23 @@ CATALOG: dict[str, Component] = {
 # Pins an auditor can check against the vendors (verified at build time by the recipe).
 VALKEY_VERSION = "8.0.11"
 VALKEY_SHA256 = "e4ee4ad51c2e9cb75c5fac8865d34792482a597bf3b136b42b296c9933bd31f8"
-# Checked against gitleaks_8.30.1_checksums.txt of the vendor release (linux_x64 archive).
+# Checked against gitleaks_8.30.1_checksums.txt of the vendor release (linux_x64 and linux_arm64).
 GITLEAKS_VERSION = "8.30.1"
-GITLEAKS_SHA256 = "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
-GITLEAKS_URL = f"https://github.com/gitleaks/gitleaks/releases/download/v{GITLEAKS_VERSION}/gitleaks_{GITLEAKS_VERSION}_linux_x64.tar.gz"
+GITLEAKS_SHA256_AMD64 = (
+    "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+)
+GITLEAKS_SHA256_ARM64 = (
+    "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
+)
+GITLEAKS_SHA256 = GITLEAKS_SHA256_AMD64
+GITLEAKS_URL_AMD64 = f"https://github.com/gitleaks/gitleaks/releases/download/v{GITLEAKS_VERSION}/gitleaks_{GITLEAKS_VERSION}_linux_x64.tar.gz"
+GITLEAKS_URL_ARM64 = f"https://github.com/gitleaks/gitleaks/releases/download/v{GITLEAKS_VERSION}/gitleaks_{GITLEAKS_VERSION}_linux_arm64.tar.gz"
+GITLEAKS_URL = GITLEAKS_URL_AMD64
+# Checked against npm registry tarball for pnpm@10.0.0 (arch-independent pure JS, run by base Node 22).
+PNPM_VERSION = "10.0.0"
+PNPM_SHA256 = "43abf6e720fb7bc53c591b0862605c7d323d0a9d2dd33bcac07b062e13cf4948"
+PNPM_URL = f"https://registry.npmjs.org/pnpm/-/pnpm-{PNPM_VERSION}.tgz"
+UV_PYTHON_INSTALL_DIR = "/home/node/.local/share/uv/python"
 PGDG_KEY_FPR = "B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8"
 # npm SRI hash of the pinned graft package: a public integrity value, not a credential.
 GRAFT_INTEGRITY = "sha512-0CSgoGx+FyzgCkFDhM94pvPnYaTU9jL19BixqMmZ0eyQK618GINPHhQ5Xtto7LcHdNiBGl5RFQcwJob6Mxq4nA=="  # gitleaks:allow
@@ -253,12 +266,28 @@ def render_dockerfile(recipe: Recipe) -> str:
             "USER root",
             "RUN set -eu; apt-get update; "
             "apt-get install -y --no-install-recommends curl ca-certificates; "
-            f"curl -fsSL -o /tmp/gitleaks.tgz {GITLEAKS_URL}; "
-            f'echo "{GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -; '
+            'case "$(uname -m)" in '
+            f'x86_64|amd64) url="{GITLEAKS_URL_AMD64}"; sha="{GITLEAKS_SHA256_AMD64}" ;; '
+            f'aarch64|arm64) url="{GITLEAKS_URL_ARM64}"; sha="{GITLEAKS_SHA256_ARM64}" ;; '
+            '*) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;; '
+            "esac; "
+            'curl -fsSL -o /tmp/gitleaks.tgz "$url"; '
+            'echo "${sha}  /tmp/gitleaks.tgz" | sha256sum -c -; '
             "mkdir /tmp/src; tar -xzf /tmp/gitleaks.tgz -C /tmp/src gitleaks; "
             "install -D -m0755 /tmp/src/gitleaks /out/gitleaks",
         ]
         final.append("COPY --from=gitleaks-build /out/gitleaks /usr/local/bin/gitleaks")
+    if recipe.has("pnpm"):
+        out += [
+            "FROM ${BASE} AS pnpm-build",
+            "USER root",
+            "RUN set -eu; apt-get update; "
+            "apt-get install -y --no-install-recommends curl ca-certificates; "
+            f"curl -fsSL -o /tmp/pnpm.tgz {PNPM_URL}; "
+            f'echo "{PNPM_SHA256}  /tmp/pnpm.tgz" | sha256sum -c -; '
+            "mkdir -p /out/pnpm; tar -xzf /tmp/pnpm.tgz -C /out/pnpm --strip-components=1",
+        ]
+        final.append("COPY --from=pnpm-build /out/pnpm /usr/local/lib/pnpm")
     out += ["FROM ${BASE}", "USER root"]
     apt: list[str] = []
     if recipe.has("pango"):
@@ -287,6 +316,13 @@ def render_dockerfile(recipe: Recipe) -> str:
             "RUN printf '%s\\n' '#!/bin/sh' 'exec node /usr/local/lib/graft/dist/cli.js \"$@\"' > /usr/local/bin/graft "
             "&& chmod 0755 /usr/local/bin/graft && graft --version"
         )
+    if recipe.has("pnpm"):
+        # Unlink first so a Corepack symlink on the base image is replaced rather than followed.
+        out.append(
+            "RUN rm -f /usr/local/bin/pnpm "
+            "&& printf '%s\\n' '#!/bin/sh' 'exec node /usr/local/lib/pnpm/bin/pnpm.cjs \"$@\"' > /usr/local/bin/pnpm "
+            "&& chmod 0755 /usr/local/bin/pnpm && pnpm --version"
+        )
     if recipe.services or recipe.has("postgres-server") or recipe.has("valkey"):
         out.append(
             "COPY --chmod=0755 argus-test-services /usr/local/bin/argus-test-services"
@@ -298,6 +334,9 @@ def render_dockerfile(recipe: Recipe) -> str:
         )
     if recipe.has("python"):
         py = recipe.version("python")
+        # Fixed install path so `uv python find` works offline even when native worker
+        # sessions set HOME=/tmp/argus-home and XDG_DATA_HOME=/tmp/argus-home/.local/share.
+        out.append(f"ENV UV_PYTHON_INSTALL_DIR={UV_PYTHON_INSTALL_DIR}")
         out.append(f"RUN uv python install {py} && uv python find {py}")
         if recipe.has("pytest"):
             out.append(
@@ -406,6 +445,14 @@ def probes(recipe: Recipe) -> list[Probe]:
                         "gitleaks",
                         ("gitleaks", "version"),
                         rf"^{re.escape(GITLEAKS_VERSION)}$",
+                    )
+                )
+            case "pnpm":
+                p.append(
+                    Probe(
+                        "pnpm",
+                        ("pnpm", "--version"),
+                        rf"^{re.escape(c.version or '')}$",
                     )
                 )
             case "psql":

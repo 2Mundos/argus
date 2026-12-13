@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-18
-updated: 2026-12-12
+updated: 2026-12-13
 ---
 
 # Releases
@@ -173,8 +173,10 @@ same version of every image ([local workers](local-workers.spec.md) 3.5).
 The jobs run in this order, each `needs:` the one before:
 
 1. `publish`: checks the tag (3.1) and pushes the API image `vX.Y.Z` only.
-2. `worker-images`: builds and pushes `vX.Y.Z-amd64` and `vX.Y.Z-arm64` of all
-   three worker images, one runner per architecture.
+2. `worker-images`: builds `vX.Y.Z-amd64` and `vX.Y.Z-arm64` of all three worker
+   images, one runner per architecture, probes both `argus-nanoclaw-agent` and
+   `argus-worker-agent` offline as `uid=1000` (`probe-worker-tools.sh`, including
+   `gitleaks 8.30.1` and base delivery tools) before pushing, and pushes them.
 3. `worker-manifests`: joins them into the `vX.Y.Z` manifests, then inspects all
    four images and fails unless both platforms and the version label are there.
    In parallel with 2 and 3, `worker-wheelhouse` builds the wheelhouse per

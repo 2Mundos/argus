@@ -258,19 +258,28 @@ upstream NanoClaw checkout:
   (`argus-codex-worker.apparmor`, `argus-codex-worker.seccomp.json`,
   `acceptance.py`).
 - `deploy/worker-agent/Dockerfile` installs the OS toolchain (`openssh-client`,
-  `rsync`, `python3`, `uv`, `make`, `ripgrep`, `jq`, `wget`, `patch`, `kubectl`),
+  `rsync`, `python3`, `uv`, `make`, `ripgrep`, `jq`, `wget`, `patch`, `kubectl`,
+  `gitleaks` 8.30.1 multi-arch SHA-256 verified),
   the pinned coding CLIs for supported engines, and `packages/worker-tools/`, and
-  verifies `command_guard`, `commit_attribution`, and managed settings at build
-  time.
+  verifies `command_guard`, `commit_attribution`, managed settings, and
+  `gitleaks version` at build time.
 - A tagged release publishes the image multi-arch (linux/amd64 and linux/arm64) as
   `ghcr.io/<owner>/argus-worker-agent:vX.Y.Z`, labelled
-  `org.opencontainers.image.version`; the release jobs and `latest` rule are in
+  `org.opencontainers.image.version`; the release jobs probe both
+  `argus-nanoclaw-agent` and `argus-worker-agent` offline as `uid=1000`
+  (`probe-worker-tools.sh`) before pushing, and the `latest` rule is in
   [releases](releases.spec.md) 3.9. `argus worker setup --native` uses an image already
   on the host (a local `deploy/worker-agent/build.sh` build wins), otherwise pulls the
   published tag and refuses, and removes, a pulled image whose version label is not the
   launcher's version. If the pull fails the launcher names the local build command.
-- Project runtime images ([project runtime](project-runtime.spec.md)) continue
-  layering on top of `argus-worker-agent` unchanged.
+- Project runtime images ([project runtime](project-runtime.spec.md)) layer on top
+  of `argus-worker-agent`: `apps/worker/src/argus_worker/runtime.py`
+  (`ProjectRuntimeResolver`, wired in `cli.py` and `loop.py`) calls
+  `/runtime/prepare` before leases/workspace preflight, runs the task container on
+  `selection.image.ref`, confirms the running container image id via
+  `/runtime/used` (stopping immediately on mismatch), and holds on local Docker
+  errors via `/runtime/hold`. Project-specific tools such as `pnpm 10.0.0` live in
+  the project runtime layer so unrelated project images are not bloated.
 
 ## 3.3 Runtime Contract, Models, and Capabilities
 
@@ -781,6 +790,43 @@ filesystem:
   (present in the worker-agent image, absent in an extracted release archive without
   `pnpm install`), and `errorPayload()` maps the uncaught `MODULE_NOT_FOUND` to
   `internal_error`.
+
+## 3.12 Delivery toolchain parity and pre-release image gates (2026-12-13)
+
+On `v0.34.2`, native Codex task `0a76801d` committed its patch through the host git bridge
+but stopped at `argus-task deliver`'s `gitleaks` probe before push. An audit of effective
+project runtimes (not just base images; full inventory in
+[the delivery toolchain parity report](../reports/2026-12-13.native-delivery-toolchain-parity.ref.md))
+identified four gaps and their ownership boundaries:
+
+1. **Base image (`argus-worker-agent` and `Dockerfile.tools-layer`).** `gitleaks 8.30.1`
+   is installed via multi-arch SHA-256-verified `deploy/worker-agent/engines/install-gitleaks.sh`
+   because `argus-task deliver` runs `gitleaks version` and `make secret-scan` unconditionally
+   for every repository. `probe-worker-tools.sh` verifies `gitleaks 8.30.1` (including a real
+   offline `gitleaks git` scan) plus `git`, `make`, `bash`, `python3`, `uv`, `node`, and the
+   Argus helpers as `uid=1000` with `--network none` and a fresh `HOME` before release push.
+2. **Project runtime layer (`argus_core.runtime` + `apps/worker/src/argus_worker/runtime.py`).**
+   `pnpm 10.0.0` is promoted from `gap` to `provision` as an integrity-verified standalone
+   install (`/usr/local/lib/pnpm` + `/usr/local/bin/pnpm` wrapper invoking Node 22, unlinking
+   any Corepack symlink first) so Argus gets offline, non-interactive `pnpm 10.0.0` without
+   bloating unrelated project images. `python` recipes set
+   `UV_PYTHON_INSTALL_DIR=/home/node/.local/share/uv/python` (`SCHEMA = 2`) so `uv python find`
+   works offline when native sessions use `HOME=/tmp/argus-home`. Native `argus-worker` now
+   prepares and verifies project runtime images (`/runtime/prepare`, `/runtime/used`,
+   `/runtime/hold`).
+3. **Lockfile bootstrap vs missing tools vs network errors.** Workspace dependencies (`.venv`
+   and `node_modules`) remain lockfile-bootstrapped per checkout (`uv sync --frozen --all-packages
+   --group dev` and `pnpm install --frozen-lockfile`). `scripts/check_changed.py` reports missing
+   step binaries as `MISSING` instead of crashing/deadlocking a worker thread, and
+   `argus-task.mjs` fails closed with `pre_push_unavailable` on unusable `gitleaks` probes or
+   missing/Corepack-shim runtime binaries while keeping workspace-sync and offline-network
+   diagnostics distinct.
+4. **CI and release gates.** `.github/workflows/quality.yaml` (`worker-agent` job) builds
+   a derived Argus project runtime from `argus-worker-agent:ci` and runs
+   `deploy/worker-agent/engines/probe-argus-delivery.sh` offline as `uid=1000`, including a
+   negative missing-`gitleaks` delivery check. `.github/workflows/release.yaml` gates both
+   `argus-nanoclaw-agent` and `argus-worker-agent` pushes per architecture on
+   `probe-worker-tools.sh` (enforced by `scripts/test_release_workflow.py`).
 
 ## Verification boundary
 

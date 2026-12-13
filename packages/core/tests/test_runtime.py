@@ -98,6 +98,9 @@ def test_projects_never_share_a_reference() -> None:
         (ComponentRef(id="gitleaks", version="8.30.0"), "not approved"),
         (ComponentRef(id="gitleaks", version="latest"), "not approved"),
         (ComponentRef(id="gitleaks", version="8.30.1 && curl x"), "not approved"),
+        (ComponentRef(id="pnpm", version="9.0.0"), "not approved"),
+        (ComponentRef(id="pnpm", version="latest"), "not approved"),
+        (ComponentRef(id="pnpm", version="10.0.0 && curl x"), "not approved"),
     ],
 )
 def test_unapproved_components_are_refused_with_an_actionable_message(
@@ -172,9 +175,12 @@ def test_gitleaks_is_pinned_verified_and_probed_by_exact_version() -> None:
         "gitleaks_8.30.1_linux_x64.tar.gz" in text
     )
     assert (
-        'echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  '
-        '/tmp/gitleaks.tgz" | sha256sum -c -' in text
+        "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/"
+        "gitleaks_8.30.1_linux_arm64.tar.gz" in text
     )
+    assert "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb" in text
+    assert "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080" in text
+    assert 'echo "${sha}  /tmp/gitleaks.tgz" | sha256sum -c -' in text
     assert "install -D -m0755 /tmp/src/gitleaks /out/gitleaks" in text
     assert "COPY --from=gitleaks-build /out/gitleaks /usr/local/bin/gitleaks" in text
     assert "set -eu" in text and "latest" not in text
@@ -184,6 +190,40 @@ def test_gitleaks_is_pinned_verified_and_probed_by_exact_version() -> None:
     assert re.search(probe.pattern, "8.30.1\n", re.M)
     for bad in ("8.30.10", "8.30.0", "v8.30.1", ""):
         assert not re.search(probe.pattern, bad, re.M)
+
+
+def test_pnpm_is_pinned_verified_standalone_and_absent_from_unrelated_projects() -> (
+    None
+):
+    plain = render_dockerfile(resolve("radar", spec("psql")))
+    assert "pnpm" not in plain and "pnpm" not in render_dockerfile(
+        resolve("radar", RADAR)
+    )
+    r = resolve("argus", spec("pnpm"))
+    assert r.version("pnpm") == "10.0.0"
+    text = render_dockerfile(r)
+    assert "https://registry.npmjs.org/pnpm/-/pnpm-10.0.0.tgz" in text
+    assert (
+        'echo "43abf6e720fb7bc53c591b0862605c7d323d0a9d2dd33bcac07b062e13cf4948  '
+        '/tmp/pnpm.tgz" | sha256sum -c -' in text
+    )
+    assert "COPY --from=pnpm-build /out/pnpm /usr/local/lib/pnpm" in text
+    assert "rm -f /usr/local/bin/pnpm" in text
+    assert "exec node /usr/local/lib/pnpm/bin/pnpm.cjs" in text
+    assert "corepack" not in text.lower()
+    probe = next(p for p in probes(r) if p.name == "pnpm")
+    assert probe.argv == ("pnpm", "--version")
+    assert re.search(probe.pattern, "10.0.0\n", re.M)
+    for bad in ("10.0.1", "10.0.01", "v10.0.0", "! Corepack is about to download", ""):
+        assert not re.search(probe.pattern, bad, re.M)
+
+
+def test_python_sets_uv_python_install_dir_for_non_default_home() -> None:
+    text = render_dockerfile(resolve("argus", spec("python")))
+    env_line = "ENV UV_PYTHON_INSTALL_DIR=/home/node/.local/share/uv/python"
+    install_line = "RUN uv python install 3.13 && uv python find 3.13"
+    assert env_line in text
+    assert text.index(env_line) < text.index(install_line)
 
 
 def test_every_provisioned_tool_has_a_probe_and_services_are_exercised() -> None:

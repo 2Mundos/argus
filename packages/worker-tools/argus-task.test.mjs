@@ -2092,8 +2092,11 @@ describe("deliver", () => {
   const SIGNATURE_ROWS = [
     ["a missing prometheus_client", "ModuleNotFoundError: No module named 'prometheus_client'", UV],
     ["a missing workspace package", "ModuleNotFoundError: No module named 'argus_core'", UV],
+    ["a missing ruff in uv venv", "error: Failed to spawn: `ruff`", UV],
     ["a missing biome", "sh: 1: biome: not found", PNPM],
     ["a missing tsc", "sh: 1: tsc: not found", PNPM],
+    ["a missing vitest", "sh: 1: vitest: not found", PNPM],
+    ["a missing vite", "sh: 1: vite: not found", PNPM],
     ["a missing openapi-typescript", "sh: 1: openapi-typescript: not found", PNPM],
     ["a pnpm store miss", "ERR_PNPM_NO_OFFLINE_TARBALL No offline tarball", PNPM],
     ["a network-disabled install", "Network connectivity is disabled", `${UV} and ${PNPM}`],
@@ -2253,6 +2256,78 @@ describe("deliver", () => {
       g.lines().some((l) => l.startsWith("push")),
       false,
     );
+    assert.equal(git(["for-each-ref", "refs/heads/feature"], origin), "");
+    assert.deepEqual(created, []);
+  });
+
+  it("refuses to push when gitleaks probe exits non-zero (unusable binary)", async () => {
+    const { origin, work } = setup();
+    writeFileSync(join(work, "b.txt"), "new\n");
+    git(["add", "."], work);
+    git(["commit", "-qm", "Add b"], work);
+    const g = gateFixture({ scanner: false });
+    const badBin = mkdtempSync(join(tmpdir(), "argus-bad-gitleaks-"));
+    try {
+      const badGl = join(badBin, "gitleaks");
+      writeFileSync(badGl, "#!/bin/sh\necho 'cannot execute binary file' >&2\nexit 126\n");
+      chmodSync(badGl, 0o755);
+      const created = [];
+      const r = await run(["deliver"], {
+        routes: forgeRoutes(created),
+        cwd: work,
+        ...g.options,
+        env: { ...g.options.env, PATH: `${badBin}:${g.options.env.PATH}` },
+      });
+      assert.equal(r.code, EXIT.error);
+      assert.equal(JSON.parse(r.err).error.code, "pre_push_unavailable");
+      assert.match(JSON.parse(r.err).error.message, /gitleaks is unusable/);
+      assert.equal(git(["for-each-ref", "refs/heads/feature"], origin), "");
+      assert.deepEqual(created, []);
+    } finally {
+      rmSync(badBin, { recursive: true, force: true });
+    }
+  });
+
+  for (const [label, output, tool] of [
+    ["missing pnpm on PATH", "pnpm: not found on PATH (required by biome)", "pnpm"],
+    [
+      "Corepack interactive download shim",
+      "! Corepack is about to download https://registry.npmjs.org/pnpm/-/pnpm-10.0.0.tgz",
+      "pnpm",
+    ],
+    ["missing uv on PATH", "uv: not found on PATH (required by ruff check)", "uv"],
+  ]) {
+    it(`classifies ${label} as pre_push_unavailable rather than a sync or network error`, async () => {
+      const { origin, work } = setup();
+      writeFileSync(join(work, "b.txt"), "new\n");
+      git(["add", "."], work);
+      git(["commit", "-qm", "Add b"], work);
+      const g = gateFixture({ fail: "check-changed", output });
+      const created = [];
+      const r = await run(["deliver"], { routes: forgeRoutes(created), cwd: work, ...g.options });
+      assert.equal(r.code, EXIT.error);
+      const err = JSON.parse(r.err).error;
+      assert.equal(err.code, "pre_push_unavailable");
+      assert.match(err.action, new RegExp(`${tool} is missing or unusable in this image`));
+      assert.equal(git(["for-each-ref", "refs/heads/feature"], origin), "");
+      assert.deepEqual(created, []);
+    });
+  }
+
+  it("distinguishes offline network failures from missing runtime tools", async () => {
+    const { origin, work } = setup();
+    writeFileSync(join(work, "b.txt"), "new\n");
+    git(["add", "."], work);
+    git(["commit", "-qm", "Add b"], work);
+    const g = gateFixture({
+      fail: "check-changed",
+      output: "ERR_PNPM_FETCH_404 getaddrinfo EAI_AGAIN registry.npmjs.org",
+    });
+    const created = [];
+    const r = await run(["deliver"], { routes: forgeRoutes(created), cwd: work, ...g.options });
+    assert.equal(r.code, EXIT.not_ready);
+    assert.deepEqual(r.out.reasons, ["pre_push_failed"]);
+    assert.match(r.out.action, /required tools are present but a check tried to reach the network/);
     assert.equal(git(["for-each-ref", "refs/heads/feature"], origin), "");
     assert.deepEqual(created, []);
   });

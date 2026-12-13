@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-02
-updated: 2026-12-12
+updated: 2026-12-13
 ---
 
 # Task helpers (`argus-task`)
@@ -298,13 +298,19 @@ a clean worktree with no untracked files at HEAD, and it fails closed: a failing
 12 with `reasons: ["pre_push_failed"]`, the check name, its exit status and the last bytes of
 its output, and nothing is pushed. When the failed check's output matches a missing-dependency
 signature, the failure's `action` names the sync to run from the workspace root, then `deliver`
-again: `uv sync --frozen --all-packages --group dev` for `No module named 'prometheus_client'` or
-`ModuleNotFoundError: No module named 'argus_…'`; `pnpm install --frozen-lockfile` for `biome:`,
-`tsc:` or `openapi-typescript: not found` and `ERR_PNPM_NO_OFFLINE_TARBALL`; both for `Network
-connectivity is disabled`. The first signature in that order wins. `deliver` never runs the sync
-and never uses `--offline`; other failures keep the generic action. A missing `make` or `gitleaks` exits 1
-(`pre_push_unavailable`); HEAD or the worktree changing during the checks is refused
-(`dirty_worktree`). Unlike the hook it never skips the secret scan. The checks run with
+again: `uv sync --frozen --all-packages --group dev` for `No module named 'prometheus_client'`,
+`ModuleNotFoundError: No module named 'argus_…'`, or `Failed to spawn: \`ruff|ty|pytest\``;
+`pnpm install --frozen-lockfile` for `biome:`, `tsc:`, `vitest:`, `vite:` or
+`openapi-typescript: not found` and `ERR_PNPM_NO_OFFLINE_TARBALL`; both for `Network
+connectivity is disabled`. The first signature in that order wins. Offline/DNS fetch failures
+(`ERR_PNPM_FETCH`, `ENOTFOUND`, `EAI_AGAIN`, `Temporary failure in name resolution`,
+`Failed to download`) produce a distinct network-failure action rather than blaming a missing
+binary. `deliver` never runs the sync and never uses `--offline`; other failures keep the
+generic action. A missing or unusable `make` or `gitleaks` (including a non-zero `gitleaks
+version` probe), or check output reporting a missing runtime binary (`pnpm`, `uv`, `node`,
+`python3`, `make`, `gitleaks`, `git` not found on `PATH`, or Corepack attempting an
+interactive download of `pnpm`), exits 1 (`pre_push_unavailable`); HEAD or the worktree
+changing during the checks is refused (`dirty_worktree`). Unlike the hook it never skips the secret scan. The checks run with
 `GIT_*` variables removed, and `make hooks` and `--no-verify` are not used.
 
 `merge-base --is-ancestor` exiting 1 means the branch is behind; any other failure is a Git
