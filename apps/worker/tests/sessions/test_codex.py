@@ -21,6 +21,7 @@ from argus_worker.runner import (
 )
 from argus_worker.sessions.base import SessionContext
 from argus_worker.sessions.codex import (
+    CONFIG_PATH,
     GUARD_COMMAND,
     GUARD_SCRIPT,
     HOOKS_PATH,
@@ -29,6 +30,7 @@ from argus_worker.sessions.codex import (
     hooks_json,
     require_bwrap,
     rpc,
+    sandbox_config_toml,
 )
 from argus_worker.sessions.engine import ENVIRONMENT, EngineError, Run
 from argus_worker.sessions.exec import DockerExec, ExecResult
@@ -102,32 +104,59 @@ class FakeExec:
         return result
 
 
-def _ctx(fake_exec: FakeExec) -> SessionContext:
-    lease = AccountLease(
-        lease_id="l-openai",
-        account_id="acct-openai",
-        name="main",
-        provider="openai",
-        kind=AccountKind.API_KEY,
-        role="engine",
-        credential={},
-        proxy=ProxyDelivery(
-            token="pt-openai",
-            base_url="http://127.0.0.1:10256/proxy/openai/v1",
-        ),
-    )
+def _ctx(
+    fake_exec: FakeExec,
+    *,
+    repo_writable: bool = True,
+    git_bridge_dir: str | None = None,
+    subscription: bool = False,
+) -> SessionContext:
+    if subscription:
+        lease = AccountLease(
+            lease_id="l-chatgpt",
+            account_id="acct-chatgpt",
+            name="chatgpt",
+            provider="openai",
+            kind=AccountKind.SUBSCRIPTION,
+            role="engine",
+            credential={"chatgpt_workspace_id": "11111111-2222-3333-4444-555555555555"},
+            proxy=ProxyDelivery(
+                token="pt-chatgpt",
+                connect_url="http://u:p@127.0.0.1:10256",
+            ),
+        )
+        proxy = ProxySettings(connect_url="http://u:p@127.0.0.1:10256")
+    else:
+        lease = AccountLease(
+            lease_id="l-openai",
+            account_id="acct-openai",
+            name="main",
+            provider="openai",
+            kind=AccountKind.API_KEY,
+            role="engine",
+            credential={},
+            proxy=ProxyDelivery(
+                token="pt-openai",
+                base_url="http://127.0.0.1:10256/proxy/openai/v1",
+            ),
+        )
+        proxy = ProxySettings()
     return SessionContext(
         exec=fake_exec,
         leases={"engine": lease},
-        workdir="/ws/inst-1",
-        proxy=ProxySettings(),
+        workdir="/ws/inst-1/task-workspaces/11111111-2222-3333-4444-555555555555",
+        proxy=proxy,
         now=lambda: NOW,
+        repo_writable=repo_writable,
+        git_bridge_dir=git_bridge_dir,
     )
 
 
-def test_codex_command_first_turn_and_resume() -> None:
+def test_codex_command_first_turn_and_resume_write_and_read_only() -> None:
     eng = CodexEngine()
-    cmd1 = eng.command(Run("solve it", "gpt-5.6-luna", "/ws/inst-1", effort="high"))
+    cmd1 = eng.command(
+        Run("solve it", "gpt-5.6-luna", "/ws/inst-1", effort="high", repo_writable=True)
+    )
     assert cmd1.argv == (
         "codex",
         "exec",
@@ -145,7 +174,15 @@ def test_codex_command_first_turn_and_resume() -> None:
     )
     assert cmd1.stdin == "solve it"
 
-    cmd2 = eng.command(Run("next", "gpt-5.6-luna", "/ws/inst-1", session_id="th-1"))
+    cmd2 = eng.command(
+        Run(
+            "next",
+            "gpt-5.6-luna",
+            "/ws/inst-1",
+            session_id="th-1",
+            repo_writable=True,
+        )
+    )
     assert cmd2.argv == (
         "codex",
         "exec",
@@ -154,6 +191,8 @@ def test_codex_command_first_turn_and_resume() -> None:
         "--skip-git-repo-check",
         "-m",
         "gpt-5.6-luna",
+        "-c",
+        'sandbox_mode="workspace-write"',
         "th-1",
         "-",
     )
@@ -161,19 +200,152 @@ def test_codex_command_first_turn_and_resume() -> None:
     assert "-s" not in cmd2.argv
     assert "--dangerously-bypass-hook-trust" not in cmd1.argv
     assert "--dangerously-bypass-hook-trust" not in cmd2.argv
+    assert "danger-full-access" not in cmd1.argv
+    assert "danger-full-access" not in cmd2.argv
+
+    # Read-only tasks default to `-s read-only` on both initial and resumed turns.
+    ro1 = eng.command(Run("inspect it", "gpt-5.6-luna", "/ws/inst-1"))
+    assert ro1.argv[-3:] == ("-s", "read-only", "-")
+    ro2 = eng.command(Run("more", "gpt-5.6-luna", "/ws/inst-1", session_id="th-ro"))
+    assert ro2.argv[-4:] == ("-c", 'sandbox_mode="read-only"', "th-ro", "-")
 
 
-def test_codex_wiring_includes_hooks_json_and_config_toml() -> None:
+def test_codex_wiring_includes_hooks_json_and_sandbox_config_toml() -> None:
     eng = CodexEngine()
     ex = FakeExec(lambda *_: ExecResult(0, "", ""))
-    w = eng.wiring(_ctx(ex).leases["engine"], _ctx(ex))
+    bridge = "/ws/inst-1/argus-task-git-bridge"
+
+    # Writable API-key task: keeps openai_base_url, workspace-write, narrow bridge root only.
+    ctx_w = _ctx(ex, repo_writable=True, git_bridge_dir=bridge)
+    w = eng.wiring(ctx_w.leases["engine"], ctx_w)
     files = {f.path: f.content for f in w.files}
     assert json.loads(files[HOOKS_PATH]) == json.loads(hooks_json())
-    assert (
-        'openai_base_url = "http://127.0.0.1:10256/proxy/openai/v1"'
-        in files["/tmp/argus-home/.codex/config.toml"]
-    )
+    cfg = files[CONFIG_PATH]
+    assert 'openai_base_url = "http://127.0.0.1:10256/proxy/openai/v1"' in cfg
+    assert 'sandbox_mode = "workspace-write"' in cfg
+    assert f'writable_roots = ["{bridge}"]' in cfg
+    assert "network_access" not in cfg
+    assert ".git" not in cfg
     assert "OPENAI_BASE_URL" not in w.env
+
+    # Writable ChatGPT subscription task also gets config.toml with sandbox policy.
+    ctx_sub = _ctx(ex, repo_writable=True, git_bridge_dir=bridge, subscription=True)
+    w_sub = eng.wiring(ctx_sub.leases["engine"], ctx_sub)
+    sub_files = {f.path: f.content for f in w_sub.files}
+    assert 'sandbox_mode = "workspace-write"' in sub_files[CONFIG_PATH]
+    assert f'writable_roots = ["{bridge}"]' in sub_files[CONFIG_PATH]
+
+    # Read-only task pins read-only and never adds writable_roots even if a dir is passed.
+    ctx_ro = _ctx(ex, repo_writable=False, git_bridge_dir=bridge)
+    w_ro = eng.wiring(ctx_ro.leases["engine"], ctx_ro)
+    ro_cfg = {f.path: f.content for f in w_ro.files}[CONFIG_PATH]
+    assert 'sandbox_mode = "read-only"' in ro_cfg
+    assert "writable_roots" not in ro_cfg
+
+
+@pytest.mark.parametrize(
+    "bad_root",
+    [
+        "/ws/inst-1/task-workspaces/11111111-2222-3333-4444-555555555555/.git",
+        "/ws/inst-1/task-workspaces/11111111-2222-3333-4444-555555555555/.git/hooks",
+        "/ws/inst-1",
+        "/ws/inst-1/task-workspaces",
+        "/ws/inst-1/task-workspaces/11111111-2222-3333-4444-555555555555",
+        "relative/bridge",
+        "/ws/inst-1/../escape",
+    ],
+)
+def test_codex_sandbox_config_refuses_dot_git_or_overlapping_writable_root(
+    bad_root: str,
+) -> None:
+    workdir = "/ws/inst-1/task-workspaces/11111111-2222-3333-4444-555555555555"
+    with pytest.raises(EngineError) as exc:
+        sandbox_config_toml(
+            repo_writable=True, git_bridge_dir=bad_root, workdir=workdir
+        )
+    assert exc.value.reason == ENVIRONMENT
+
+
+def test_real_codex_cli_accepts_sandbox_config_and_preserves_across_hook_trust(
+    tmp_path: Path,
+) -> None:
+    """When the pinned `codex` binary is installed, verify it parses the generated
+    `config.toml` and preserves `sandbox_mode` + narrow `writable_roots` across
+    `config/batchWrite` hook trust."""
+    import shutil
+    import subprocess
+
+    codex_bin = shutil.which("codex")
+    if not codex_bin:
+        pytest.skip("codex CLI not installed")
+
+    home = tmp_path / "home"
+    (home / ".codex").mkdir(parents=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    bridge = tmp_path / "argus-task-git-bridge"
+    bridge.mkdir()
+    (home / ".codex" / "config.toml").write_text(
+        sandbox_config_toml(
+            repo_writable=True, git_bridge_dir=str(bridge), workdir=str(repo)
+        )
+    )
+    (home / ".codex" / "hooks.json").write_text(hooks_json())
+
+    env = dict(os.environ, HOME=str(home))
+    proc = subprocess.Popen(
+        [codex_bin, "app-server", "--listen", "stdio://"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(repo),
+        env=env,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+
+        def rpc_call(mid: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(
+                json.dumps({"id": mid, "method": method, "params": params}) + "\n"
+            )
+            proc.stdin.flush()
+            while True:
+                line = proc.stdout.readline()
+                assert line, proc.stderr.read() if proc.stderr else ""
+                obj = json.loads(line)
+                if obj.get("id") == mid:
+                    return obj
+
+        rpc_call(1, "initialize", {"clientInfo": {"name": "test", "version": "0"}})
+        proc.stdin.write(json.dumps({"method": "initialized"}) + "\n")
+        proc.stdin.flush()
+        hooks = rpc_call(2, "hooks/list", {"cwds": [str(repo)]})["result"]["data"][0][
+            "hooks"
+        ]
+        guard = next(h for h in hooks if h["command"] == GUARD_COMMAND)
+        rpc_call(
+            3,
+            "config/batchWrite",
+            {
+                "edits": [
+                    {
+                        "keyPath": "hooks.state",
+                        "mergeStrategy": "upsert",
+                        "value": {guard["key"]: {"trusted_hash": guard["currentHash"]}},
+                    }
+                ],
+                "reloadUserConfig": True,
+            },
+        )
+        cfg = rpc_call(4, "config/read", {"cwd": str(repo)})["result"]["config"]
+        assert cfg["sandbox_mode"] == "workspace-write"
+        assert cfg["sandbox_workspace_write"]["writable_roots"] == [str(bridge)]
+        assert cfg["sandbox_workspace_write"]["network_access"] is False
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=10)
 
 
 def test_codex_sandbox_profile_build_args() -> None:

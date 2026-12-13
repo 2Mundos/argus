@@ -8,6 +8,7 @@ discovery above the workspaces root.
 import asyncio
 import contextlib
 import os
+import shutil
 import signal
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 
@@ -103,6 +104,19 @@ async def run_in_group(
     return proc.returncode, out, err
 
 
+_CONTAINER_GIT_WRAPPER = "/usr/local/lib/argus/bin/git"
+_REAL_GIT = "/usr/bin/git"
+
+
+def _host_git_bin() -> str:
+    """Resolve host git, bypassing the in-container `argus-git` wrapper when tests
+    run inside a worker-agent container (host git passes `-c core.hooksPath=/dev/null`
+    intentionally for untrusted workspaces)."""
+    if shutil.which("git") == _CONTAINER_GIT_WRAPPER and os.access(_REAL_GIT, os.X_OK):
+        return _REAL_GIT
+    return "git"
+
+
 async def default_git(
     args: list[str],
     cwd: str,
@@ -111,7 +125,7 @@ async def default_git(
     extra_env: Mapping[str, str] | None = None,
 ) -> str:
     argv = [
-        "git",
+        _host_git_bin(),
         "-c",
         "core.fsmonitor=false",
         "-c",

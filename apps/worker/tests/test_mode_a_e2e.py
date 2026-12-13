@@ -378,6 +378,14 @@ class _FakeUpstreams:
     ) -> tuple[int, list[tuple[str, str]], bytes]:
         if headers.get("authorization") != f"Bearer {REAL_FORGE_TOKEN}":
             return 401, [("Content-Type", "application/json")], b'{"message":"bad"}'
+        if path == "/repos/acme/widget" and method == "GET":
+            return (
+                200,
+                [("Content-Type", "application/json")],
+                json.dumps(
+                    {"default_branch": "main", "full_name": "acme/widget"}
+                ).encode(),
+            )
         if path == "/repos/acme/widget/pulls" and method == "GET":
             # `create` probes for an existing PR on the head branch first.
             return 200, [("Content-Type", "application/json")], b"[]"
@@ -811,7 +819,14 @@ def _seed_bare_repo(tmp_path: Path) -> Path:
         seed, "init", "-q", "-b", "main", extra_env={"GIT_CONFIG_GLOBAL": str(cfg)}
     )
     (seed / "README.md").write_text("seed\n")
-    _git_sync(seed, "add", "README.md", extra_env={"GIT_CONFIG_GLOBAL": str(cfg)})
+    (seed / "Makefile").write_text("check-changed:\n\t@true\nsecret-scan:\n\t@true\n")
+    _git_sync(
+        seed,
+        "add",
+        "README.md",
+        "Makefile",
+        extra_env={"GIT_CONFIG_GLOBAL": str(cfg)},
+    )
     _git_sync(
         seed, "commit", "-q", "-m", "init", extra_env={"GIT_CONFIG_GLOBAL": str(cfg)}
     )
@@ -1092,6 +1107,589 @@ async def test_mode_a_claude_and_codex_end_to_end_through_proxy(
             # The lease CONNECT password is the container's own HTTPS_PROXY userinfo by design
             # (credential-proxy spec); it must not leak anywhere else.
             assert connect_pw not in "\n".join(scan_blobs[2:])
+
+            await admin.aclose()
+            await client.aclose()
+    finally:
+        await upstreams.stop()
+
+
+async def test_mode_a_codex_readonly_dot_git_commit_and_deliver_pr_green(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Native Codex repository:write regression: tracked edit staged & committed via
+    `argus-task commit` + delivered via bridged `argus-task deliver` (with no direct
+    network inside the sandboxed child) through the real Credential Proxy to a fake
+    forge for `pr_green`, verifying commit contents, attribution, and sandbox wiring."""
+    caplog.set_level(logging.DEBUG)
+    bare_repo = _seed_bare_repo(tmp_path)
+    upstreams = _FakeUpstreams(tmp_path, bare_repo)
+    await upstreams.start()
+
+    proxy_port = free_port()
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("ARGUS_CREDENTIAL_PROXY_BIND", f"127.0.0.1:{proxy_port}")
+    monkeypatch.delenv("ARGUS_CREDENTIAL_PROXY_CA_DIR", raising=False)
+
+    try:
+        async with app.router.lifespan_context(app):
+            mem_store = MemorySecretStore()
+            app.state.secrets = mem_store
+            app.state.secrets_ok = True
+            app.state.pr_checker = PrChecker(
+                mem_store, transport=httpx.MockTransport(upstreams.github_api_mock)
+            )
+            proxy_svc = app.state.credential_proxy
+            proxy_svc.resolver._secrets = mem_store
+
+            async def _fake_open_upstream(
+                host: str, _port: int
+            ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+                return await asyncio.open_connection(
+                    "127.0.0.1",
+                    upstreams.port,
+                    ssl=upstreams.ca.client_context(),
+                    server_hostname=host,
+                )
+
+            async def _fake_connector(
+                _scheme: str, host: str, _port: int
+            ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+                return await _fake_open_upstream(host, 443)
+
+            proxy_svc.server.connect._open_upstream = _fake_open_upstream
+            proxy_svc.server.reverse.__self__._connector = _fake_connector
+
+            asgi = httpx.ASGITransport(app=app)
+            admin = ArgusClient("http://argus.test", ADMIN_TOKEN, transport=asgi)
+            boot = await admin._call("POST", "/agents/bootstrap-tokens", {})
+            await admin._call(
+                "PUT",
+                "/projects/demo",
+                {"name": "Demo", "repository_url": REPO_URL},
+            )
+            await admin._call(
+                "POST",
+                "/projects/demo/integrations",
+                {
+                    "kind": "forge",
+                    "name": "forge",
+                    "access": "read_write",
+                    "config": {"host": "github.com"},
+                    "secret": {"token": REAL_FORGE_TOKEN},
+                },
+            )
+            await proxy_svc.prepare()
+            await admin._call(
+                "PUT",
+                "/settings/git.identity",
+                {"value": {"name": "Argus Bot", "email": "bot@example.invalid"}},
+            )
+            await admin._call(
+                "PUT",
+                "/settings/review.acceptance",
+                {"value": False},
+            )
+            await admin._call(
+                "POST",
+                "/accounts",
+                {
+                    "name": "openai-key",
+                    "provider": "openai",
+                    "kind": "api_key",
+                    "credential": {
+                        "auth_mode": "apikey",
+                        "OPENAI_API_KEY": REAL_OPENAI_KEY,
+                    },
+                },
+            )
+            await admin._call(
+                "PUT",
+                "/settings/execution.chains",
+                {
+                    "value": {
+                        "version": 1,
+                        "difficulties": {
+                            "standard": [
+                                {
+                                    "id": "worker-codex",
+                                    "mode": "single",
+                                    "runtime": "worker",
+                                    "harness": {
+                                        "adapter": "codex",
+                                        "provider": "openai",
+                                        "model": {"source": "explicit", "id": MODEL},
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                },
+            )
+            created = await admin._call(
+                "POST",
+                "/tasks",
+                {
+                    "project": "demo",
+                    "title": "Codex guarded commit pr_green",
+                    "spec": "Edit tracked README and deliver via argus-task",
+                    "required_capabilities": ["repository:write"],
+                    "deliverable": "pr_green",
+                    "review": "none",
+                    "max_attempts": 1,
+                },
+            )
+            task_id = created["id"]
+
+            ws_root = tmp_path / "workspaces"
+            settings = make_settings(
+                ARGUS_WORKSPACES_ROOT=str(ws_root),
+                ARGUS_BOOTSTRAP_TOKEN=boot["token"],
+                ARGUS_KEEP_ALIVE="0",
+                ARGUS_PROXY_CA_DIR=str(tmp_path / "worker-ca"),
+                ARGUS_WORKER_CODEX_BWRAP="1",
+                ARGUS_WORKER_SECCOMP=str(SECCOMP_PROFILE),
+            )
+            client = ArgusClient(settings.api_url, transport=asgi)
+            ca = ProxyCa(settings.proxy_ca_dir)
+            await ca.refresh(admin)
+
+            container_root = tmp_path / "container-root"
+            shim_bin = tmp_path / "shim-bin"
+            _install_container_rootfs(container_root, ca.path, shim_bin, "codex")
+
+            repo_root = Path(__file__).resolve().parent.parent.parent.parent
+            argus_task_mjs = repo_root / "packages" / "worker-tools" / "argus-task.mjs"
+            command_guard_py = (
+                repo_root / "packages" / "worker-tools" / "engines" / "command_guard.py"
+            )
+
+            # Replace the codex shim with one that proves:
+            # - sandbox_mode = "workspace-write" and narrow writable_roots (never .git)
+            # - command_guard rejects core.hooksPath override
+            # - argus-task commit + bridged argus-task deliver work with no direct HTTPS_PROXY
+            codex_shim = f"""#!{sys.executable}
+import json, os, subprocess, sys, tempfile, urllib.request
+from pathlib import Path
+
+if sys.argv[1:2] == ["app-server"]:
+    home = Path(os.environ["HOME"])
+    state_file = home / ".codex" / "trust_state.json"
+    for line in sys.stdin:
+        msg = json.loads(line)
+        mid, method = msg.get("id"), msg.get("method")
+        if method == "hooks/list":
+            trusted = state_file.exists()
+            res = {{"data": [{{"cwd": msg["params"]["cwds"][0], "hooks": [{{
+                "eventName": "preToolUse",
+                "command": "python3 {GUARD_SCRIPT}",
+                "matcher": "Bash",
+                "source": "user",
+                "sourcePath": {HOOKS_PATH!r},
+                "enabled": True,
+                "key": "guard-key",
+                "trustStatus": "trusted" if trusted else "untrusted",
+                "currentHash": "sha256:" + "a" * 64,
+            }}]}}]}}
+            print(json.dumps({{"id": mid, "result": res}}), flush=True)
+        elif method == "initialize":
+            print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+        elif method == "config/batchWrite":
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            state_file.write_text("trusted")
+            print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+    sys.exit(0)
+
+# Assert Codex sandbox flags and config.toml invariants.
+assert "-s" in sys.argv and sys.argv[sys.argv.index("-s") + 1] == "workspace-write", sys.argv
+assert "danger-full-access" not in sys.argv, sys.argv
+bridge_dir = os.environ["ARGUS_GIT_BRIDGE_DIR"]
+cfg = (Path(os.environ["HOME"]) / ".codex" / "config.toml").read_text()
+assert 'sandbox_mode = "workspace-write"' in cfg, cfg
+assert f'writable_roots = ["{{bridge_dir}}"]' in cfg, cfg
+assert ".git" not in cfg, cfg
+assert "network_access" not in cfg, cfg
+
+# 1. Verify Mode A model request reaches fake OpenAI upstream through proxy.
+base_url = [l for l in cfg.splitlines() if l.startswith("openai_base_url")][0].split("=", 1)[1].strip().strip('"')
+token = os.environ["OPENAI_API_KEY"]
+req = urllib.request.Request(
+    base_url.rstrip("/") + "/v1/responses",
+    data=b'{{"model":"gpt","input":"hi"}}',
+    headers={{"Authorization": f"Bearer {{token}}", "Content-Type": "application/json"}},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=10) as r:
+    assert r.status == 200
+
+# 2. Verify command_guard.py still blocks core.hooksPath override.
+guard_res = subprocess.run(
+    [sys.executable, {str(command_guard_py)!r}],
+    input=json.dumps({{"tool_name": "Bash", "tool_input": {{"command": "git -c core.hooksPath=/tmp/x commit -m hi"}}}}),
+    capture_output=True, text=True, check=True,
+)
+assert "hooks_path_override" in guard_res.stdout or "core.hooksPath" in guard_res.stdout, guard_res.stdout
+
+# 3. Edit tracked README.md in the task checkout.
+Path("README.md").write_text("seed\\nupdated via codex guarded write path\\n")
+
+# 4. Run argus-task with NO direct network env (modeling bwrap --unshare-net).
+sandbox_env = {{k: v for k, v in os.environ.items() if k.lower() not in ("https_proxy", "http_proxy")}}
+
+# Before committing, deliver refuses with dirty_worktree and recommends argus-task commit.
+dirty = subprocess.run(
+    ["node", {str(argus_task_mjs)!r}, "deliver", "--title", "Codex guarded commit PR"],
+    env=sandbox_env, capture_output=True, text=True,
+)
+assert dirty.returncode != 0
+assert "dirty_worktree" in dirty.stderr, dirty.stderr
+assert "argus-task commit" in dirty.stderr, dirty.stderr
+
+# 5. Stage and commit through the host-validated git bridge.
+commit_res = subprocess.run(
+    [
+        "node", {str(argus_task_mjs)!r}, "commit",
+        "--message", "docs: update tracked README via guarded bridge",
+        "--path", "README.md",
+    ],
+    env=sandbox_env, capture_output=True, text=True,
+)
+assert commit_res.returncode == 0, commit_res.stdout + commit_res.stderr
+committed = json.loads(commit_res.stdout)
+assert committed["committed"] is True
+assert committed["author_name"] == "Argus Bot"
+assert committed["author_email"] == "bot@example.invalid"
+
+# 6. Deliver via host bridge (runs pre-push checks locally, syncs & pushes via proxy, opens PR).
+with tempfile.NamedTemporaryFile("w", delete=False, suffix=".md") as bf:
+    bf.write("Updated tracked README via guarded Codex commit bridge.\\n")
+    body_path = bf.name
+try:
+    deliver_res = subprocess.run(
+        [
+            "node", {str(argus_task_mjs)!r}, "deliver",
+            "--title", "Codex guarded commit PR",
+            "--body-file", body_path,
+        ],
+        env=sandbox_env, capture_output=True, text=True,
+    )
+finally:
+    os.unlink(body_path)
+assert deliver_res.returncode == 0, deliver_res.stdout + deliver_res.stderr
+delivered = json.loads(deliver_res.stdout)
+assert delivered["url"] == "https://github.com/acme/widget/pull/7", delivered
+assert delivered["head_sha"] == committed["sha"]
+
+print(json.dumps({{"type": "thread.started", "thread_id": "th-codex-bridge"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "Opened https://github.com/acme/widget/pull/7"}}}}))
+"""
+            p = shim_bin / "codex"
+            p.write_text(codex_shim)
+            p.chmod(0o755)
+
+            docker = _LocalExecDocker(container_root, shim_bin)
+            runner = ContainerRunner(
+                docker,
+                settings.instance_id,
+                forbidden_values=[settings.bootstrap_token],
+            )
+            group_dir = f"{settings.options.workspaces_root}/{settings.instance_id}"
+            hooks = NativeAttemptHooks(
+                client,
+                group_dir=group_dir,
+                checkpoint_dir=str(tmp_path / "ckpt"),
+                prior_recheck_s=0,
+                git_ca_path=CA_CONTAINER_PATH,
+                host_git_ca_path=str(ca.path),
+                probe_repository=True,
+            )
+            worker = Worker(
+                settings,
+                client,
+                NativeSessionFactory(),
+                runner,
+                hooks=hooks,
+                ca=ca,
+            )
+            await worker.run()
+
+            state = await admin._call("GET", f"/tasks/{task_id}")
+            assert state["state"] == "succeeded", (
+                str(state.get("error"))[-1500:],
+                state.get("progress_message"),
+                state.get("block_reason"),
+                state.get("state"),
+            )
+            assert state["progress_kind"] == "pr_opened"
+            assert (
+                state["progress_data"]["url"] == "https://github.com/acme/widget/pull/7"
+            )
+
+            # Verify pushed branch contents and exact attribution in the bare forge repo.
+            branch = f"argus/task-{task_id[:8]}"
+            pushed_sha = _git_sync(bare_repo, "rev-parse", f"refs/heads/{branch}")
+            assert len(pushed_sha) == 40
+            assert (
+                _git_sync(bare_repo, "show", f"{pushed_sha}:README.md")
+                == "seed\nupdated via codex guarded write path"
+            )
+            assert (
+                _git_sync(
+                    bare_repo,
+                    "log",
+                    "-1",
+                    "--format=%an <%ae>|%cn <%ce>|%s",
+                    pushed_sha,
+                )
+                == "Argus Bot <bot@example.invalid>|Argus Bot <bot@example.invalid>|docs: update tracked README via guarded bridge"
+            )
+            commit_body = _git_sync(bare_repo, "show", "-s", "--format=%B", pushed_sha)
+            assert "Co-Authored-By" not in commit_body
+
+            # Secret isolation: no raw credentials anywhere in container env, files, or logs.
+            combined = "\n".join(
+                [
+                    json.dumps(docker.container_envs),
+                    json.dumps(docker.exec_envs),
+                    json.dumps(state),
+                    caplog.text,
+                ]
+            )
+            for secret in (
+                REAL_OPENAI_KEY,
+                REAL_FORGE_TOKEN,
+                ADMIN_TOKEN,
+                boot["token"],
+            ):
+                assert secret not in combined
+
+            await admin.aclose()
+            await client.aclose()
+    finally:
+        await upstreams.stop()
+
+
+async def test_mode_a_codex_read_only_task_cannot_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Negative E2E: a read-only native Codex task runs with `-s read-only`, has no
+    git bridge directory or env var, and `argus-task commit` fails with zero commits."""
+    bare_repo = _seed_bare_repo(tmp_path)
+    upstreams = _FakeUpstreams(tmp_path, bare_repo)
+    await upstreams.start()
+
+    proxy_port = free_port()
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("ARGUS_CREDENTIAL_PROXY_BIND", f"127.0.0.1:{proxy_port}")
+    monkeypatch.delenv("ARGUS_CREDENTIAL_PROXY_CA_DIR", raising=False)
+
+    try:
+        async with app.router.lifespan_context(app):
+            mem_store = MemorySecretStore()
+            app.state.secrets = mem_store
+            app.state.secrets_ok = True
+            proxy_svc = app.state.credential_proxy
+            proxy_svc.resolver._secrets = mem_store
+
+            async def _fake_open_upstream(
+                host: str, _port: int
+            ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+                return await asyncio.open_connection(
+                    "127.0.0.1",
+                    upstreams.port,
+                    ssl=upstreams.ca.client_context(),
+                    server_hostname=host,
+                )
+
+            async def _fake_connector(
+                _scheme: str, host: str, _port: int
+            ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+                return await _fake_open_upstream(host, 443)
+
+            proxy_svc.server.connect._open_upstream = _fake_open_upstream
+            proxy_svc.server.reverse.__self__._connector = _fake_connector
+
+            asgi = httpx.ASGITransport(app=app)
+            admin = ArgusClient("http://argus.test", ADMIN_TOKEN, transport=asgi)
+            boot = await admin._call("POST", "/agents/bootstrap-tokens", {})
+            await admin._call(
+                "PUT",
+                "/projects/demo",
+                {"name": "Demo", "repository_url": REPO_URL},
+            )
+            await admin._call(
+                "POST",
+                "/projects/demo/integrations",
+                {
+                    "kind": "forge",
+                    "name": "forge",
+                    "access": "read_write",
+                    "config": {"host": "github.com"},
+                    "secret": {"token": REAL_FORGE_TOKEN},
+                },
+            )
+            await proxy_svc.prepare()
+            await admin._call(
+                "POST",
+                "/accounts",
+                {
+                    "name": "openai-key",
+                    "provider": "openai",
+                    "kind": "api_key",
+                    "credential": {
+                        "auth_mode": "apikey",
+                        "OPENAI_API_KEY": REAL_OPENAI_KEY,
+                    },
+                },
+            )
+            await admin._call(
+                "PUT",
+                "/settings/execution.chains",
+                {
+                    "value": {
+                        "version": 1,
+                        "difficulties": {
+                            "standard": [
+                                {
+                                    "id": "worker-codex",
+                                    "mode": "single",
+                                    "runtime": "worker",
+                                    "harness": {
+                                        "adapter": "codex",
+                                        "provider": "openai",
+                                        "model": {"source": "explicit", "id": MODEL},
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                },
+            )
+            created = await admin._call(
+                "POST",
+                "/tasks",
+                {
+                    "project": "demo",
+                    "title": "Read-only Codex inspection",
+                    "spec": "Inspect only; no repository:write",
+                    "required_capabilities": [],
+                    "deliverable": "response",
+                    "review": "none",
+                    "max_attempts": 1,
+                },
+            )
+            task_id = created["id"]
+
+            ws_root = tmp_path / "workspaces"
+            settings = make_settings(
+                ARGUS_WORKSPACES_ROOT=str(ws_root),
+                ARGUS_BOOTSTRAP_TOKEN=boot["token"],
+                ARGUS_KEEP_ALIVE="0",
+                ARGUS_PROXY_CA_DIR=str(tmp_path / "worker-ca"),
+                ARGUS_WORKER_CODEX_BWRAP="1",
+                ARGUS_WORKER_SECCOMP=str(SECCOMP_PROFILE),
+            )
+            client = ArgusClient(settings.api_url, transport=asgi)
+            ca = ProxyCa(settings.proxy_ca_dir)
+            await ca.refresh(admin)
+
+            container_root = tmp_path / "container-root"
+            shim_bin = tmp_path / "shim-bin"
+            _install_container_rootfs(container_root, ca.path, shim_bin, "codex")
+
+            repo_root = Path(__file__).resolve().parent.parent.parent.parent
+            argus_task_mjs = repo_root / "packages" / "worker-tools" / "argus-task.mjs"
+
+            ro_shim = f"""#!{sys.executable}
+import json, os, subprocess, sys
+from pathlib import Path
+
+if sys.argv[1:2] == ["app-server"]:
+    home = Path(os.environ["HOME"])
+    state_file = home / ".codex" / "trust_state.json"
+    for line in sys.stdin:
+        msg = json.loads(line)
+        mid, method = msg.get("id"), msg.get("method")
+        if method == "hooks/list":
+            trusted = state_file.exists()
+            res = {{"data": [{{"cwd": msg["params"]["cwds"][0], "hooks": [{{
+                "eventName": "preToolUse",
+                "command": "python3 {GUARD_SCRIPT}",
+                "matcher": "Bash",
+                "source": "user",
+                "sourcePath": {HOOKS_PATH!r},
+                "enabled": True,
+                "key": "guard-key",
+                "trustStatus": "trusted" if trusted else "untrusted",
+                "currentHash": "sha256:" + "a" * 64,
+            }}]}}]}}
+            print(json.dumps({{"id": mid, "result": res}}), flush=True)
+        elif method == "initialize":
+            print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+        elif method == "config/batchWrite":
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            state_file.write_text("trusted")
+            print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+    sys.exit(0)
+
+assert "-s" in sys.argv and sys.argv[sys.argv.index("-s") + 1] == "read-only", sys.argv
+assert "ARGUS_GIT_BRIDGE_DIR" not in os.environ
+cfg = (Path(os.environ["HOME"]) / ".codex" / "config.toml").read_text()
+assert 'sandbox_mode = "read-only"' in cfg, cfg
+assert "writable_roots" not in cfg, cfg
+
+head_before = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+commit_res = subprocess.run(
+    ["node", {str(argus_task_mjs)!r}, "commit", "--message", "forbidden commit", "--all"],
+    capture_output=True, text=True,
+)
+assert commit_res.returncode != 0
+assert "prerequisite_missing" in commit_res.stderr, commit_res.stderr
+head_after = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+assert head_after == head_before
+
+print(json.dumps({{"type": "thread.started", "thread_id": "th-codex-ro"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "Read-only inspection complete."}}}}))
+"""
+            p = shim_bin / "codex"
+            p.write_text(ro_shim)
+            p.chmod(0o755)
+
+            docker = _LocalExecDocker(container_root, shim_bin)
+            runner = ContainerRunner(
+                docker,
+                settings.instance_id,
+                forbidden_values=[settings.bootstrap_token],
+            )
+            group_dir = f"{settings.options.workspaces_root}/{settings.instance_id}"
+            hooks = NativeAttemptHooks(
+                client,
+                group_dir=group_dir,
+                checkpoint_dir=str(tmp_path / "ckpt"),
+                prior_recheck_s=0,
+                git_ca_path=CA_CONTAINER_PATH,
+                host_git_ca_path=str(ca.path),
+                probe_repository=True,
+            )
+            worker = Worker(
+                settings,
+                client,
+                NativeSessionFactory(),
+                runner,
+                hooks=hooks,
+                ca=ca,
+            )
+            await worker.run()
+
+            state = await admin._call("GET", f"/tasks/{task_id}")
+            assert state["state"] == "succeeded", state
+            assert not (Path(group_dir) / "argus-task-git-bridge").exists()
+            assert not upstreams.pr_created
 
             await admin.aclose()
             await client.aclose()

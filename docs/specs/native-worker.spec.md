@@ -725,6 +725,55 @@ with open items and the completion carries none, the session sends one guidance 
 per attempt naming the open ids and the exact JSON form; the next completion goes
 through unchanged. With acceptance off nothing extra runs.
 
+## 3.11 Native Codex guarded commit and delivery bridge (2026-12-12)
+
+On `v0.34.0` (`9712a53d`), native Codex `repository:write` tasks could edit tracked files
+in `<workdir>` but failed staging/committing with `.git/index.lock` on a read-only
+filesystem:
+
+- **Enforcing layer.** The container mounts `<group_dir>` read-write (`runner.py`), and
+  neither `argus-git` nor `command_guard.py` mounts `.git` read-only (`command_guard.py`
+  only denies policy overrides such as `core.hooksPath`). The enforcing layer is Codex
+  CLI's (`codex-cli 0.162.1`) own `workspace-write` Bubblewrap sandbox, which mounts
+  `<workdir>` writable and overlays `<workdir>/.git` (plus `.codex` and `.agents`)
+  read-only (`--ro-bind`) while keeping network restricted (`network_access = false`,
+  `--unshare-net`). Consequently, in-sandbox `git add`/`git commit` fail on
+  `.git/index.lock` and `git fetch` fails on `.git/FETCH_HEAD`.
+- **Read-only vs write and initial vs resumed parity.** `CodexEngine`
+  (`apps/worker/src/argus_worker/sessions/codex.py`) writes `sandbox_mode` into
+  `~/.codex/config.toml` for both API-key and ChatGPT subscription leases and passes it on
+  both initial (`-s <mode>`) and resumed (`-c sandbox_mode="<mode>"`) turns:
+  - Read-only tasks (without `repository:write`): `sandbox_mode = "read-only"`, no
+    `writable_roots`, no `ARGUS_GIT_BRIDGE_DIR`, and no host git bridge.
+  - `repository:write` tasks: `sandbox_mode = "workspace-write"` (never
+    `danger-full-access`, `network_access` remains `false`, `.git` remains read-only) with
+    `[sandbox_workspace_write].writable_roots` limited to the single per-attempt bridge
+    directory `<group_dir>/argus-task-git-bridge` (`CodexEngine` fails closed if any
+    writable root names `.git` or overlaps the workspace or its parent).
+- **Narrowly scoped host git bridge.** `GitBridgeRelay`
+  (`apps/worker/src/argus_worker/relays/git_bridge.py`, wired in `hooks.py`) serves three
+  host-validated operations (`commit`, `sync`, `publish`) over
+  `<group_dir>/argus-task-git-bridge` using the `SpoolRelay` protocol (`O_NOFOLLOW`,
+  single-link regular files, exact `task_id`/`attempt`, SHA-256 verification). Before
+  every operation it verifies `repository:write`, the fixed task workspace path (never
+  caller-supplied), inert `.git/config`, fixed `core.hooksPath`
+  (`/usr/local/lib/argus/git-hooks`), exact task branch `refs/heads/argus/task-<id8>`,
+  host-resolved git identity, prohibited attribution trailers (`commit_attribution.py`
+  parity), validated relative staging paths (never `.git` or escaping symlinks), and no
+  raw credentials (remote git and PR calls route exclusively through the attempt's
+  Credential Proxy). Pre-push checks (`scripts/check_paths.py`, `make check-changed`,
+  `gitleaks`, `make secret-scan`) continue executing inside the sandboxed container
+  between `sync` and `publish`. See [task helpers](task-helpers.spec.md) 3.13.
+- **Scripted harness vs actual sandbox coverage & unrelated release-archive failure.**
+  `test_mode_a_e2e.py` uses `_LocalExecDocker` with Python CLI shims (not live `bwrap`),
+  which is why it did not reproduce the read-only `.git` overlay previously. Separately,
+  six `test_mode_a_e2e.py` cases returning `internal_error` in an isolated release archive
+  are unrelated to Codex sandboxing: `github-api.mjs` -> `gitea-api.mjs:loadUndici()`
+  requires `undici` from `node_modules` or `/usr/local/lib/argus-gitea/package.json`
+  (present in the worker-agent image, absent in an extracted release archive without
+  `pnpm install`), and `errorPayload()` maps the uncaught `MODULE_NOT_FOUND` to
+  `internal_error`.
+
 ## Verification boundary
 
 - Commands:
@@ -761,8 +810,20 @@ through unchanged. With acceptance off nothing extra runs.
     `argus-worker-agent` with Claude Code 2.1.341, all eight cases of
     `claude_project_settings.py` pass; in the released v0.32.3 image (2.1.296) the
     four `env` cases fail. This is not a live provider turn or a deployed worker.
+  - Guarded Codex commit & delivery bridge (3.11): `apps/worker/tests/test_relays_git_bridge.py`
+    (real git repositories, positive commit/sync/publish, attribution parity, negative
+    read-only/config/hooks/path/branch/workspace/symlink tests),
+    `apps/worker/tests/sessions/test_codex.py` (initial/resumed read-only vs write flags,
+    `config.toml` validation, plus real pinned `codex-cli 0.162.1` `app-server`
+    `config/read` + `config/batchWrite` hook-trust preservation),
+    `apps/worker/tests/test_mode_a_e2e.py` (`test_mode_a_codex_readonly_dot_git_commit_and_deliver_pr_green`
+    and `test_mode_a_codex_read_only_task_cannot_commit` through real in-process API,
+    Credential Proxy, fake forge, real `argus-task.mjs`, and `GitBridgeRelay`), and
+    `packages/worker-tools/argus-task.test.mjs`.
 - Not verified:
   - Phase 1a/1b image in a live container; Phases 3d/3e; Credential Proxy
     engine parity across live providers and real Docker, Python worker dogfooding
-    parity (at least 50 real tasks), security acceptance, and launcher upgrade/migration
-    all remain to be verified as each phase ships.
+    parity (at least 50 real tasks), security acceptance, live Bubblewrap mount enforcement
+    under `argus-codex-worker` AppArmor/seccomp (blocked in worker containers where
+    `unshare -U`, Docker, and `apparmor_parser` are unavailable), and launcher
+    upgrade/migration all remain to be verified on a Docker host with the profile loaded.

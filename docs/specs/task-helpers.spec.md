@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-02
-updated: 2026-12-10
+updated: 2026-12-12
 ---
 
 # Task helpers (`argus-task`)
@@ -552,6 +552,31 @@ or before the claim does not count, and the refusal names this command.
 bridge, so the native Python worker and NanoClaw behave alike. The `knowledge` deliverable
 rule in the task prompt (`argus.ts` and `delivery.py`) and the NanoClaw `KNOWLEDGE_GUIDANCE`
 name the command. No API, schema or MCP tool change: orchestrators keep `write_knowledge`.
+
+## 3.13 `commit` and bridged `deliver`: guarded git writes under read-only `.git`
+
+Under Codex's `workspace-write` Bubblewrap sandbox, `<workdir>/.git` is mounted read-only
+and network is restricted ([native worker](native-worker.spec.md) 3.11), so direct
+`git add`/`git commit`/`git fetch` fail with `Read-only file system`.
+
+- **`argus-task commit (--message TEXT | --message-file PATH | --message-stdin) (--all | --path PATH...) [--max SECONDS]`**
+  stages and commits changes through the host-side `GitBridgeRelay` over the dedicated
+  per-attempt directory `ARGUS_GIT_BRIDGE_DIR` (`<group_dir>/argus-task-git-bridge`, files
+  `argus-task-git-status.json`, `argus-task-git.jsonl`, `argus-task-git-receipts.jsonl`,
+  `argus-task-git-spool/`). Read-only tasks never receive the directory or status file and
+  fail closed. The host enforces workspace/branch/config/hooksPath integrity, relative path
+  containment (never `.git`), host-resolved author/committer identity, and prohibited
+  co-author trailer rejection before running hardened host git.
+- **Bridged `argus-task deliver`.** When `ARGUS_GIT_BRIDGE_DIR` is set and its status file
+  advertises `capability: "git-write"` with `sync` and `publish`, `deliver` performs
+  read-only checks locally, calls bridge `sync` (fetch base + clean rebase on host), runs
+  `prePushChecks` (`scripts/check_paths.py`, `make check-changed`, `gitleaks`,
+  `make secret-scan`) inside the sandboxed container on the exact synced `HEAD`, and calls
+  bridge `publish` (host verifies exact `HEAD`, clean tree, `pr_body_refs_only`, outgoing
+  commit attribution, pushes `HEAD:refs/heads/<task_branch>` through the Credential Proxy,
+  and creates or updates the PR through the Credential Proxy). Without
+  `ARGUS_GIT_BRIDGE_DIR`, `deliver` uses the existing direct git + forge helper path
+  unchanged.
 
 # 4. Open Questions
 
