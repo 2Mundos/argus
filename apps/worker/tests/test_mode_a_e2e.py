@@ -810,7 +810,48 @@ class _LocalExecDocker:
         return 0, "", ""
 
 
-def _seed_bare_repo(tmp_path: Path) -> Path:
+# The real changed-file gate and the path gate it runs first, copied into a seed repo.
+REAL_GATE_SCRIPTS = ("check_changed.py", "check_paths.py", "path_policy.json")
+
+# Runs a command with writes allowed only beneath the listed paths (Landlock), so a
+# worktree's `.git` is read-only to it under kernel enforcement, as in the native
+# Codex sandbox; the host bridge, outside this process tree, still writes `.git`.
+LANDLOCK_EXEC = """# landlock_exec.py PATH... -- CMD...
+import ctypes
+import os
+import struct
+import sys
+
+CREATE_RULESET, ADD_RULE, RESTRICT_SELF = 444, 445, 446
+WRITE_FILE = 1 << 1
+DIR_WRITES = sum(1 << b for b in (4, 5, 6, 7, 8, 9, 10, 11, 12))
+REFER, TRUNCATE = 1 << 13, 1 << 14
+
+libc = ctypes.CDLL(None, use_errno=True)
+abi = libc.syscall(CREATE_RULESET, None, 0, 1)
+if abi < 1:
+    sys.exit(f"landlock unavailable: {os.strerror(ctypes.get_errno())}")
+file_rights = WRITE_FILE | (TRUNCATE if abi >= 3 else 0)
+dir_rights = file_rights | DIR_WRITES | (REFER if abi >= 2 else 0)
+attr = struct.pack("Q", dir_rights)
+ruleset = libc.syscall(CREATE_RULESET, attr, len(attr), 0)
+if ruleset < 0:
+    sys.exit(f"landlock_create_ruleset: {os.strerror(ctypes.get_errno())}")
+split = sys.argv.index("--")
+for path in sys.argv[1:split]:
+    fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+    rights = dir_rights if os.path.isdir(path) else file_rights
+    rule = struct.pack("=Qi", rights, fd)
+    if libc.syscall(ADD_RULE, ruleset, 1, rule, 0) != 0:
+        sys.exit(f"landlock_add_rule {path}: {os.strerror(ctypes.get_errno())}")
+    os.close(fd)
+if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.syscall(RESTRICT_SELF, ruleset, 0) != 0:
+    sys.exit(f"landlock_restrict_self: {os.strerror(ctypes.get_errno())}")
+os.execvp(sys.argv[split + 1], sys.argv[split + 1 :])
+"""
+
+
+def _seed_bare_repo(tmp_path: Path, *, real_gate: bool = False) -> Path:
     seed = tmp_path / "seed"
     seed.mkdir()
     cfg = tmp_path / "seed-gitconfig"
@@ -819,12 +860,20 @@ def _seed_bare_repo(tmp_path: Path) -> Path:
         seed, "init", "-q", "-b", "main", extra_env={"GIT_CONFIG_GLOBAL": str(cfg)}
     )
     (seed / "README.md").write_text("seed\n")
-    (seed / "Makefile").write_text("check-changed:\n\t@true\nsecret-scan:\n\t@true\n")
+    gate = "@true"
+    if real_gate:
+        (seed / "scripts").mkdir()
+        for name in REAL_GATE_SCRIPTS:
+            src = Path(__file__).resolve().parents[3] / "scripts" / name
+            (seed / "scripts" / name).write_bytes(src.read_bytes())
+        gate = "python3 scripts/check_changed.py"
+    (seed / "Makefile").write_text(f"check-changed:\n\t{gate}\nsecret-scan:\n\t@true\n")
     _git_sync(
         seed,
         "add",
         "README.md",
         "Makefile",
+        *(["scripts"] if real_gate else []),
         extra_env={"GIT_CONFIG_GLOBAL": str(cfg)},
     )
     _git_sync(
@@ -1122,9 +1171,15 @@ async def test_mode_a_codex_readonly_dot_git_commit_and_deliver_pr_green(
     """Native Codex repository:write regression: tracked edit staged & committed via
     `argus-task commit` + delivered via bridged `argus-task deliver` (with no direct
     network inside the sandboxed child) through the real Credential Proxy to a fake
-    forge for `pr_green`, verifying commit contents, attribution, and sandbox wiring."""
+    forge for `pr_green`, verifying commit contents, attribution, and sandbox wiring.
+
+    The deliver runs with `.git` read-only under Landlock (kernel-enforced, not a mock)
+    and the real `scripts/check_changed.py` as its changed-file gate: the gate passes,
+    cannot store its pass record, and the push and PR still happen."""
     caplog.set_level(logging.DEBUG)
-    bare_repo = _seed_bare_repo(tmp_path)
+    bare_repo = _seed_bare_repo(tmp_path, real_gate=True)
+    landlock_exec = tmp_path / "landlock_exec.py"
+    landlock_exec.write_text(LANDLOCK_EXEC)
     upstreams = _FakeUpstreams(tmp_path, bare_repo)
     await upstreams.start()
 
@@ -1363,14 +1418,30 @@ assert committed["committed"] is True
 assert committed["author_name"] == "Argus Bot"
 assert committed["author_email"] == "bot@example.invalid"
 
-# 6. Deliver via host bridge (runs pre-push checks locally, syncs & pushes via proxy, opens PR).
+# 6. From here `.git` is read-only to the sandboxed commands (Landlock), as under bwrap.
+writable = [str(p) for p in Path.cwd().iterdir() if p.name != ".git"]
+ro_git = [sys.executable, {str(landlock_exec)!r}, *writable, bridge_dir, tempfile.gettempdir(), "/dev", "--"]
+record = Path(subprocess.run(
+    ["git", "rev-parse", "--git-path", "argus-checked-changes"],
+    capture_output=True, text=True, check=True,
+).stdout.strip())
+probe = subprocess.run([*ro_git, "touch", ".git/argus-probe"], capture_output=True, text=True)
+assert probe.returncode != 0 and "Permission denied" in probe.stderr, probe.stderr
+# The real changed-file gate passes and says it could not store its pass record.
+gate = subprocess.run([*ro_git, "make", "check-changed"], env=sandbox_env, capture_output=True, text=True)
+assert gate.returncode == 0, gate.stdout + gate.stderr
+assert "check-changed: 1 changed files" in gate.stdout, gate.stdout
+assert "pass record not stored (the git dir is read-only)" in gate.stdout, gate.stdout
+assert not record.exists()
+
+# 7. Deliver via host bridge (runs pre-push checks locally, syncs & pushes via proxy, opens PR).
 with tempfile.NamedTemporaryFile("w", delete=False, suffix=".md") as bf:
     bf.write("Updated tracked README via guarded Codex commit bridge.\\n")
     body_path = bf.name
 try:
     deliver_res = subprocess.run(
         [
-            "node", {str(argus_task_mjs)!r}, "deliver",
+            *ro_git, "node", {str(argus_task_mjs)!r}, "deliver",
             "--title", "Codex guarded commit PR",
             "--body-file", body_path,
         ],
@@ -1382,6 +1453,7 @@ assert deliver_res.returncode == 0, deliver_res.stdout + deliver_res.stderr
 delivered = json.loads(deliver_res.stdout)
 assert delivered["url"] == "https://github.com/acme/widget/pull/7", delivered
 assert delivered["head_sha"] == committed["sha"]
+assert not record.exists()
 
 print(json.dumps({{"type": "thread.started", "thread_id": "th-codex-bridge"}}))
 print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "Opened https://github.com/acme/widget/pull/7"}}}}))

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-05
-updated: 2026-11-18
+updated: 2026-12-13
 ---
 
 # Changed-only checks
@@ -51,7 +51,14 @@ cannot be found, the full `make check` and `make build` run.
   its timeout is killed and reported as `TIMEOUT`.
 - A passing run records a fingerprint of the merge base and the changed files'
   contents in the git dir (`argus-checked-changes`); a rerun with the same
-  fingerprint prints the earlier summary and exits.
+  fingerprint prints the earlier summary and exits. A failed run records nothing,
+  and other content or another merge base is a new fingerprint.
+- The record is only a cache, and only `check_changed.py` reads it. It is read and
+  written only as a regular file directly in the worktree's git dir: a symlink, a
+  non-regular file or a path git resolves outside the git dir is neither trusted
+  nor written through. When the git dir is read-only (native Codex mounts `.git`
+  read-only, [native worker](native-worker.spec.md) 3.11), a passing run still
+  passes and prints `pass record not stored (...)`; the next run checks again.
 - `--plan` prints the steps without running them.
 - The hook refuses to run unless the working tree is clean and at the pushed
   commit, and unsets git's hook environment before running checks.
@@ -77,4 +84,9 @@ cannot be found, the full `make check` and `make build` run.
   `python3 scripts/check_changed.py --plan`.
 - Verified: the plan for each kind of change, the graph, the pass record and the
   hook's clean-tree refusal, at unit level; used on every push since 2026-10-31.
+  The pass record against a real git checkout: content changes invalidate it, a
+  read-only git dir (directory permissions) keeps a passed gate passed and a
+  failed one failed, a symlinked record or one outside the git dir is refused.
+  `apps/worker/tests/test_mode_a_e2e.py` runs the real script as the gate of a
+  bridged native Codex `deliver` with `.git` read-only under Landlock.
 - Not verified: CPU budget behaviour under a loaded machine beyond daily use.
