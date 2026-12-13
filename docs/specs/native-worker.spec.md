@@ -819,7 +819,9 @@ filesystem:
     `apps/worker/tests/test_mode_a_e2e.py` (`test_mode_a_codex_readonly_dot_git_commit_and_deliver_pr_green`
     and `test_mode_a_codex_read_only_task_cannot_commit` through real in-process API,
     Credential Proxy, fake forge, real `argus-task.mjs`, and `GitBridgeRelay`), and
-    `packages/worker-tools/argus-task.test.mjs`.
+    `packages/worker-tools/argus-task.test.mjs`. Running `test_mode_a_e2e.py` on a
+    clean checkout or extracted release archive outside `argus-worker-agent` requires
+    `pnpm install` first so `gitea-api.mjs` can resolve `undici`.
 - Not verified:
   - Phase 1a/1b image in a live container; Phases 3d/3e; Credential Proxy
     engine parity across live providers and real Docker, Python worker dogfooding
