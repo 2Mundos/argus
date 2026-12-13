@@ -1,7 +1,7 @@
 ---
 status: draft
 created: 2026-12-08
-updated: 2026-12-12
+updated: 2026-12-13
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -764,6 +764,14 @@ filesystem:
   Credential Proxy). Pre-push checks (`scripts/check_paths.py`, `make check-changed`,
   `gitleaks`, `make secret-scan`) continue executing inside the sandboxed container
   between `sync` and `publish`. See [task helpers](task-helpers.spec.md) 3.13.
+- **Pass record under read-only `.git` (2026-12-13).** On `v0.34.1` a bridged `deliver`
+  stopped at `pre_push_failed`: `make check-changed` passed its checks, then appending its
+  pass record to `.git/argus-checked-changes` (`git rev-parse --git-path`) raised
+  `PermissionError`. The record is a cache read only by `check_changed.py`, so a read-only
+  git dir now costs a rerun instead of the gate ([changed-only
+  checks](changed-only-checks.spec.md) 3.3). `.git` stays read-only, nothing writes the
+  record on the model's behalf, and `deliver`'s own verification is unchanged: the gate
+  exits 0 on the exact HEAD with a clean worktree that did not move while it ran.
 - **Scripted harness vs actual sandbox coverage & unrelated release-archive failure.**
   `test_mode_a_e2e.py` uses `_LocalExecDocker` with Python CLI shims (not live `bwrap`),
   which is why it did not reproduce the read-only `.git` overlay previously. Separately,
@@ -818,7 +826,10 @@ filesystem:
     `config/read` + `config/batchWrite` hook-trust preservation),
     `apps/worker/tests/test_mode_a_e2e.py` (`test_mode_a_codex_readonly_dot_git_commit_and_deliver_pr_green`
     and `test_mode_a_codex_read_only_task_cannot_commit` through real in-process API,
-    Credential Proxy, fake forge, real `argus-task.mjs`, and `GitBridgeRelay`), and
+    Credential Proxy, fake forge, real `argus-task.mjs`, and `GitBridgeRelay`; the first
+    runs the real `scripts/check_changed.py` as the gate and its sandboxed `make
+    check-changed` and `deliver` under Landlock with `.git` read-only, kernel-enforced
+    but not Codex's own `bwrap`; the forge, model and Codex CLI are fakes), and
     `packages/worker-tools/argus-task.test.mjs`. Running `test_mode_a_e2e.py` on a
     clean checkout or extracted release archive outside `argus-worker-agent` requires
     `pnpm install` first so `gitea-api.mjs` can resolve `undici`.

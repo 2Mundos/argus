@@ -8,10 +8,12 @@ When the merge base cannot be found, the full `make check` and `make build` run.
 """
 
 import ast
+import errno
 import hashlib
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -497,8 +499,61 @@ def run_steps(steps: list[Step], budget: int) -> list[Result]:
     return results
 
 
-def passed_file() -> Path:
-    return Path(ROOT / git("rev-parse", "--git-path", "argus-checked-changes"))
+def passed_file() -> Path | None:
+    """The pass record in this worktree's git dir, or None when git puts it anywhere else."""
+    record = Path(ROOT / git("rev-parse", "--git-path", "argus-checked-changes"))
+    git_dir = Path(git("rev-parse", "--absolute-git-dir"))
+    if record.name != "argus-checked-changes" or (
+        record.parent.resolve() != git_dir.resolve()
+    ):
+        return None
+    return record
+
+
+def read_record(record: Path | None, key: str) -> str | None:
+    """The summary recorded for `key`, or None. Only a regular file, never a symlink, counts."""
+    if record is None:
+        return None
+    try:
+        fd = os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd) as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        for line in f.read().splitlines():
+            fields = line.split("\t")
+            if len(fields) == 2 and fields[0] == key:
+                return fields[1]
+    return None
+
+
+def write_record(record: Path | None, line: str) -> str | None:
+    """Append `line` to the pass record; None when stored, else why it was not.
+
+    The record only lets a rerun skip checks that already passed, so a git dir the
+    sandbox mounts read-only (native Codex) costs a rerun, never a passed gate. The
+    write never follows a symlink and never leaves the git dir.
+    """
+    if record is None:
+        return "the record path is outside the git dir"
+    try:
+        fd = os.open(
+            record,
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o644,
+        )
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            return "the git dir is read-only"
+        if e.errno == errno.ELOOP:
+            return "the record is a symlink; refused"
+        return f"{e.strerror or e}"
+    with os.fdopen(fd, "w") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "the record is not a regular file; refused"
+        f.write(line)
+    return None
 
 
 def main(argv: list[str]) -> int:
@@ -537,14 +592,11 @@ def main(argv: list[str]) -> int:
     if path_result.status != "ok":
         print(f"check-changed: FAILED -> {path_step.name}", file=sys.stderr)
         return 1
-    record = passed_file()
-    if key and record.exists():
-        for line in record.read_text().splitlines():
-            if line.split("\t")[0] == key:
-                print(
-                    f"check-changed: these {len(changed)} files already passed: {line.split(chr(9))[1]}"
-                )
-                return 0
+    record = passed_file() if key else None
+    passed = read_record(record, key) if key else None
+    if passed is not None:
+        print(f"check-changed: these {len(changed)} files already passed: {passed}")
+        return 0
     results = run_steps(steps, cpus)
     print("\ncheck-changed summary:")
     for r in sorted(results, key=lambda r: r.step.name):
@@ -557,9 +609,12 @@ def main(argv: list[str]) -> int:
         )
         return 1
     if key:
-        with record.open("a") as f:
-            summary = ", ".join(s.name for s in steps) or "no checks apply"
-            f.write(f"{key}\t{summary}\n")
+        summary = ", ".join(s.name for s in steps) or "no checks apply"
+        why = write_record(record, f"{key}\t{summary}\n")
+        if why:
+            print(
+                f"check-changed: passed; pass record not stored ({why}), so the next run checks again"
+            )
     return 0
 
 

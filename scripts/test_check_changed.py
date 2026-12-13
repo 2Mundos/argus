@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -247,6 +248,133 @@ def test_failed_run_is_not_recorded(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(cc, "passed_file", lambda: tmp_path / "passed")
     assert cc.main([]) == 1
     assert not (tmp_path / "passed").exists()
+
+
+@pytest.fixture
+def git_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A real checkout with origin/main at its first commit and one changed docs file."""
+    root = tmp_path / "checkout"
+    root.mkdir()
+
+    def run(*args: str) -> None:
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+    run("init", "-q", "-b", "main")
+    with (root / ".git" / "config").open("a") as f:
+        f.write("[user]\n\tname = t\n\temail = t@t\n")
+    (root / "docs").mkdir()
+    (root / "docs" / "a.md").write_text("a\n")
+    run("add", "docs/a.md")
+    run("commit", "-q", "-m", "init")
+    run("update-ref", "refs/remotes/origin/main", "HEAD")
+    (root / "docs" / "a.md").write_text("a\nchanged\n")
+    run("commit", "-qam", "docs: change")
+    monkeypatch.setattr(cc, "ROOT", root)
+    return root
+
+
+@pytest.fixture
+def counted_runs(monkeypatch: pytest.MonkeyPatch) -> list[list[cc.Step]]:
+    """Every step batch the runner was asked to run; each step passes."""
+    ran: list[list[cc.Step]] = []
+
+    def fake_run(steps: list[cc.Step], budget: int) -> list[cc.Result]:
+        ran.append(steps)
+        return [cc.Result(s, "ok", 0.0) for s in steps]
+
+    monkeypatch.setattr(cc, "run_steps", fake_run)
+    return ran
+
+
+def test_pass_record_lives_in_the_git_dir_and_tracks_content(
+    git_repo: Path, counted_runs, capsys
+) -> None:
+    record = cc.passed_file()
+    assert record == git_repo / ".git" / "argus-checked-changes"
+    assert cc.main([]) == 0 and len(counted_runs) == 1
+    assert record.read_text().endswith("\tvalidate docs\n")
+    capsys.readouterr()
+    assert cc.main([]) == 0 and len(counted_runs) == 1
+    assert "already passed: validate docs" in capsys.readouterr().out
+    # Stale evidence: the same files with other content are checked again.
+    (git_repo / "docs" / "a.md").write_text("a\nother\n")
+    assert cc.main([]) == 0 and len(counted_runs) == 2
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_read_only_git_dir_keeps_a_passed_gate_and_checks_again(
+    git_repo: Path, counted_runs, capsys
+) -> None:
+    """Native Codex mounts .git read-only: the pass cannot be recorded, the gate still passes."""
+    git_dir = git_repo / ".git"
+    git_dir.chmod(0o555)
+    try:
+        assert cc.main([]) == 0
+        out = capsys.readouterr().out
+        assert "pass record not stored (the git dir is read-only)" in out
+        assert not (git_dir / "argus-checked-changes").exists()
+        assert cc.main([]) == 0 and len(counted_runs) == 2
+    finally:
+        git_dir.chmod(0o755)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_read_only_git_dir_still_fails_a_failed_check(
+    git_repo: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setattr(
+        cc,
+        "run_steps",
+        lambda steps, budget: [cc.Result(s, "FAILED", 0.0) for s in steps],
+    )
+    git_dir = git_repo / ".git"
+    git_dir.chmod(0o555)
+    try:
+        assert cc.main([]) == 1
+        assert "FAILED -> validate docs" in capsys.readouterr().err
+    finally:
+        git_dir.chmod(0o755)
+
+
+def test_symlinked_pass_record_is_neither_read_nor_written(
+    git_repo: Path, counted_runs, tmp_path: Path, capsys
+) -> None:
+    """A record that points outside the git dir (say, a writable file) is not evidence."""
+    record = cc.passed_file()
+    assert cc.main([]) == 0  # a real pass, to learn the key
+    forged = tmp_path / "forged"
+    forged.write_text(record.read_text())
+    record.unlink()
+    record.symlink_to(forged)
+    capsys.readouterr()
+    assert cc.main([]) == 0 and len(counted_runs) == 2
+    assert "the record is a symlink; refused" in capsys.readouterr().out
+    assert forged.read_text().count("\n") == 1
+
+
+def test_pass_record_outside_the_git_dir_is_refused(
+    git_repo: Path, monkeypatch, tmp_path: Path
+) -> None:
+    real_git = cc.git
+    outside = tmp_path / "elsewhere" / "argus-checked-changes"
+
+    def fake_git(*args: str, check: bool = True) -> str:
+        if args[:2] == ("rev-parse", "--git-path"):
+            return str(outside)
+        return real_git(*args, check=check)
+
+    monkeypatch.setattr(cc, "git", fake_git)
+    assert cc.passed_file() is None
+    assert cc.read_record(None, "k") is None
+    assert cc.write_record(None, "k\ts\n") == "the record path is outside the git dir"
+
+
+def test_pass_record_matches_only_a_whole_key(tmp_path: Path) -> None:
+    record = tmp_path / "argus-checked-changes"
+    record.write_text("k1\tvalidate docs\nk2x\tother\nbroken\n")
+    assert cc.read_record(record, "k1") == "validate docs"
+    assert cc.read_record(record, "k2") is None
+    assert cc.read_record(record, "broken") is None
 
 
 def test_step_timeout_kills_and_reports_failure() -> None:
