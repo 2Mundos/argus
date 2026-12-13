@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
@@ -2746,5 +2747,385 @@ describe("commit and bridged deliver", () => {
     const parsed = JSON.parse(out);
     assert.equal(parsed.url, "https://github.com/acme/widget/pull/12");
     assert.equal(parsed.head_sha, headSha);
+  });
+});
+
+describe("mediated forge read bridge", () => {
+  const GH_REPO = "https://github.com/acme/widget";
+  const GH_ENV = {
+    ARGUS_REPOSITORY_URL: GH_REPO,
+    ARGUS_REPOSITORIES_JSON: JSON.stringify({ demo: GH_REPO }),
+    ARGUS_FORGE_REVIEW: "off",
+    HTTPS_PROXY: "",
+    https_proxy: "",
+  };
+
+  function makeReadBridge(operations = ["commit", "sync", "publish", "forge_read"]) {
+    const dir = mkdtempSync(join(scratch, "read-bridge-"));
+    mkdirSync(join(dir, "argus-task-git-spool"), { recursive: true });
+    mkdirSync(join(dir, "argus-task-git-responses"), { recursive: true });
+    writeFileSync(join(dir, "argus-task-git.jsonl"), "");
+    writeFileSync(join(dir, "argus-task-git-receipts.jsonl"), "");
+    writeFileSync(
+      join(dir, "argus-task-git-status.json"),
+      JSON.stringify({
+        v: 1,
+        capability: "git-write",
+        task_id: "task-read-1",
+        attempt: 1,
+        max_bytes: 262144,
+        operations,
+        branch: "argus/task-12345678",
+      }),
+    );
+    return dir;
+  }
+
+  function pumpReads(dir, handler) {
+    const reqPath = join(dir, "argus-task-git.jsonl");
+    const recPath = join(dir, "argus-task-git-receipts.jsonl");
+    const respDir = join(dir, "argus-task-git-responses");
+    const handled = new Set();
+    let seq = 0;
+    return () => {
+      const lines = readFileSync(reqPath, "utf8").split("\n").filter(Boolean);
+      for (const line of lines) {
+        const req = JSON.parse(line);
+        if (handled.has(req.nonce)) continue;
+        handled.add(req.nonce);
+        const payload = JSON.parse(
+          readFileSync(join(dir, "argus-task-git-spool", req.nonce), "utf8"),
+        );
+        const reply = handler(req, payload);
+        if (reply === null) continue; // intentionally stall to test bounded timeout
+        let receipt;
+        if (reply.error) {
+          receipt = { ok: false, error: reply.error };
+        } else {
+          const body = Buffer.from(
+            typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body ?? {}),
+            "utf8",
+          );
+          const sha256 = createHash("sha256").update(body).digest("hex");
+          let response_file = null;
+          if (body.length > 0) {
+            response_file = `${req.nonce}-${String(++seq).padStart(16, "0")}`;
+            writeFileSync(join(respDir, response_file), body);
+          }
+          receipt = {
+            ok: true,
+            op: "forge_read",
+            status: reply.status ?? 200,
+            headers: reply.headers ?? { "content-type": "application/json" },
+            response_file,
+            response_bytes: body.length,
+            response_sha256: sha256,
+          };
+        }
+        appendFileSync(
+          recPath,
+          `${JSON.stringify({
+            v: 1,
+            type: "receipt",
+            request_id: req.request_id,
+            nonce: req.nonce,
+            task_id: req.task_id,
+            attempt: req.attempt,
+            ...receipt,
+          })}\n`,
+        );
+      }
+    };
+  }
+
+  async function runBridged(argv, { dir, pump, env = {}, cwd, git: gitFn } = {}) {
+    let out = "";
+    let err = "";
+    let t = T0;
+    const code = await main(
+      argv,
+      { ...GH_ENV, ARGUS_GIT_BRIDGE_DIR: dir, ...env },
+      {
+        cwd: cwd ?? repo(),
+        now: () => t,
+        git: gitFn,
+        sleep: async (ms) => {
+          t += ms;
+          if (pump) pump();
+        },
+        retrySleep: async (ms) => {
+          t += ms;
+          if (pump) pump();
+        },
+        stdout: { write: (s) => (out += s) },
+        stderr: { write: (s) => (err += s) },
+      },
+    );
+    return {
+      code,
+      out: out ? JSON.parse(out) : null,
+      err,
+      elapsed: (t - T0) / 1000,
+    };
+  }
+
+  it("wait ci observes pending-to-green without HTTPS_PROXY and falls back waiting.json", async () => {
+    const dir = makeReadBridge();
+    let checkCalls = 0;
+    const seenRequestIds = new Set();
+    const pump = pumpReads(dir, (req, payload) => {
+      assert.equal(req.op, "forge_read");
+      assert.equal(payload.repository, GH_REPO);
+      seenRequestIds.add(req.request_id);
+      if (payload.path === "/pulls/7") {
+        return {
+          body: { number: 7, state: "open", merged: false, mergeable: true, head: { sha: HEAD } },
+        };
+      }
+      if (payload.path === `/commits/${HEAD}/check-runs`) {
+        checkCalls++;
+        const done = checkCalls >= 2;
+        return {
+          body: {
+            total_count: 1,
+            check_runs: [
+              {
+                id: 1,
+                name: "quality",
+                status: done ? "completed" : "in_progress",
+                conclusion: done ? "success" : null,
+              },
+            ],
+          },
+        };
+      }
+      if (payload.path === `/commits/${HEAD}/status`) {
+        return { body: { state: "pending", statuses: [] } };
+      }
+      throw new Error(`unexpected path ${payload.path}`);
+    });
+
+    // Make `.git` unwritable to simulate Codex bwrap `--ro-bind` on `.git`.
+    const work = repo();
+    chmodSync(join(work, ".git"), 0o555);
+    try {
+      const r = await runBridged(["wait", "ci", "--pr", "7", "--all"], { dir, pump, cwd: work });
+      assert.equal(r.code, EXIT.ok, r.err);
+      assert.equal(r.out.state, "success");
+      assert.equal(r.out.watched_sha, HEAD);
+      assert.equal(r.out.pr_head_sha, HEAD);
+      assert.equal(r.out.head_matches, true);
+      assert.ok(checkCalls >= 2, `expected pending->green polling, got ${checkCalls} calls`);
+      assert.ok(seenRequestIds.size >= 4, "each mediated poll must use a fresh request_id");
+
+      // waiting.json fell back to the writable bridge directory with terminal outcome.
+      const waiting = JSON.parse(readFileSync(join(dir, "waiting.json"), "utf8"));
+      assert.equal(waiting.on, "ci");
+      assert.equal(waiting.ref, "#7");
+      assert.equal(waiting.sha, HEAD);
+      assert.deepEqual(waiting.outcome, { state: "success", failed: [] });
+    } finally {
+      chmodSync(join(work, ".git"), 0o755);
+    }
+  });
+
+  it("pr-ready succeeds when green and rejects head_moved and ci_failed via bridge", async () => {
+    const dir = makeReadBridge();
+    let mode = "green";
+    let prReads = 0;
+    const pump = pumpReads(dir, (_req, payload) => {
+      if (payload.path === "/pulls/7") {
+        prReads++;
+        const sha = mode === "moved" && prReads > 1 ? NEW : HEAD;
+        return {
+          body: { number: 7, state: "open", merged: false, mergeable: true, head: { sha } },
+        };
+      }
+      if (
+        payload.path === `/commits/${HEAD}/check-runs` ||
+        payload.path === `/commits/${NEW}/check-runs`
+      ) {
+        return {
+          body: {
+            total_count: 1,
+            check_runs: [
+              {
+                id: 1,
+                name: "quality",
+                status: "completed",
+                conclusion: mode === "failed" ? "failure" : "success",
+              },
+            ],
+          },
+        };
+      }
+      if (payload.path === `/commits/${HEAD}/status` || payload.path === `/commits/${NEW}/status`)
+        return { body: { statuses: [] } };
+      if (payload.path === "/issues/7/comments") return { body: [] };
+      if (payload.path === "/pulls/7/reviews") return { body: [] };
+      throw new Error(`unexpected path ${payload.path}`);
+    });
+
+    const ready = await runBridged(["pr-ready", "--pr", "7"], { dir, pump });
+    assert.equal(ready.code, EXIT.ok, ready.err);
+    assert.equal(ready.out.ready, true);
+    assert.equal(ready.out.head_sha, HEAD);
+    assert.equal(ready.out.ci.state, "success");
+
+    mode = "failed";
+    prReads = 0;
+    const failed = await runBridged(["pr-ready", "--pr", "7"], { dir, pump });
+    assert.equal(failed.code, EXIT.not_ready);
+    assert.equal(failed.out.ready, false);
+    assert.deepEqual(failed.out.reasons, ["ci_failed"]);
+
+    mode = "moved";
+    prReads = 0;
+    const moved = await runBridged(["pr-ready", "--pr", "7"], { dir, pump });
+    assert.equal(moved.code, EXIT.not_ready);
+    assert.equal(moved.out.ready, false);
+    assert.ok(moved.out.reasons.includes("head_moved"));
+  });
+
+  it("rejects stale heads and wrong repository without leaking bridge requests", async () => {
+    const dir = makeReadBridge();
+    const seen = [];
+    const pump = pumpReads(dir, (_req, payload) => {
+      seen.push(payload.path);
+      if (payload.path === "/pulls/7")
+        return { body: { number: 7, state: "open", merged: false, head: { sha: NEW } } };
+      if (payload.path === `/commits/${HEAD}/check-runs`) {
+        return {
+          body: {
+            total_count: 1,
+            check_runs: [{ id: 1, name: "ci", status: "completed", conclusion: "success" }],
+          },
+        };
+      }
+      if (payload.path === `/commits/${HEAD}/status`) return { body: { statuses: [] } };
+      return { body: [] };
+    });
+
+    // Wrong repository is rejected before any bridge request is written.
+    for (const argv of [
+      ["wait", "ci", "--pr", "7", "--repository", "https://github.com/other/repo"],
+      ["pr-ready", "--pr", "7", "--repository", "https://github.com/other/repo"],
+      ["deliver", "--repository", "https://github.com/other/repo"],
+    ]) {
+      const badRepo = await runBridged(argv, { dir, pump });
+      assert.equal(badRepo.code, EXIT.error);
+      assert.equal(JSON.parse(badRepo.err).error.code, "policy_denied");
+    }
+    assert.deepEqual(seen, []);
+
+    // Stale head: pinned HEAD is green, but live PR head is NEW -> never exits 0.
+    const stale = await runBridged(["wait", "ci", "--pr", "7", "--sha", HEAD, "--max", "4"], {
+      dir,
+      pump,
+    });
+    assert.equal(stale.code, EXIT.pending);
+    assert.equal(stale.out.head_matches, false);
+    assert.equal(stale.out.watched_sha, HEAD);
+    assert.equal(stale.out.pr_head_sha, NEW);
+  });
+
+  it("reports failed check diagnostics via bridge and handles transport and timeout", async () => {
+    const dir = makeReadBridge();
+    let mode = "fail_diag";
+    const pump = pumpReads(dir, (_req, payload) => {
+      if (mode === "transport") {
+        return {
+          error: {
+            code: "forge_transport",
+            message: "forge transport error (ConnectError)",
+            retryable: true,
+          },
+        };
+      }
+      if (mode === "policy") {
+        return {
+          error: {
+            code: "policy_denied",
+            message: "repository does not match the task's allowlisted repository",
+            retryable: false,
+          },
+        };
+      }
+      if (mode === "stall") return null;
+      if (payload.path === "/pulls/7")
+        return { body: { number: 7, state: "open", merged: false, head: { sha: HEAD } } };
+      if (payload.path === `/commits/${HEAD}/check-runs`) {
+        return {
+          body: {
+            total_count: 1,
+            check_runs: [{ id: 1, name: "tests", status: "completed", conclusion: "failure" }],
+          },
+        };
+      }
+      if (payload.path === `/commits/${HEAD}/status`) return { body: { statuses: [] } };
+      if (payload.path === "/actions/runs") {
+        return {
+          body: {
+            workflow_runs: [{ id: 90, head_sha: HEAD, conclusion: "failure" }],
+          },
+        };
+      }
+      if (payload.path === "/actions/runs/90/jobs") {
+        return {
+          body: {
+            jobs: [
+              {
+                id: 91,
+                name: "pytest",
+                conclusion: "failure",
+                steps: [{ name: "run pytest", conclusion: "failure" }],
+              },
+            ],
+          },
+        };
+      }
+      if (payload.path === "/actions/jobs/91/logs") {
+        return {
+          headers: { "content-type": "text/plain" },
+          body: "2026-12-13T15:00:00Z FAILED tests/test_x.py::test_y - AssertionError: bad\n",
+        };
+      }
+      throw new Error(`unexpected path ${payload.path}`);
+    });
+
+    const diag = await runBridged(["wait", "ci", "--pr", "7"], { dir, pump });
+    assert.equal(diag.code, EXIT.ok, diag.err);
+    assert.equal(diag.out.state, "failure");
+    assert.deepEqual(diag.out.failed, ["tests"]);
+    assert.equal(diag.out.diagnostics.failed_runs, 1);
+    assert.match(diag.out.diagnostics.excerpts[0].text, /AssertionError: bad/);
+    assert.match(diag.out.action, /ci-digest --sha/);
+
+    // Transport failure: pr-ready exits 1 with network_error + actionable action;
+    // wait ci stays bounded by --max and exits 10 with actionable next.
+    mode = "transport";
+    const readyErr = await runBridged(["pr-ready", "--pr", "7"], { dir, pump });
+    assert.equal(readyErr.code, EXIT.error);
+    const readyPayload = JSON.parse(readyErr.err).error;
+    assert.equal(readyPayload.code, "network_error");
+    assert.match(readyPayload.action, /run the same command again/);
+
+    const waitErr = await runBridged(["wait", "ci", "--pr", "7", "--max", "4"], { dir, pump });
+    assert.equal(waitErr.code, EXIT.pending);
+    assert.match(waitErr.out.status, /network_error/);
+    assert.match(waitErr.out.next, /argus-task wait ci --pr 7/);
+    assert.ok(waitErr.elapsed <= 10, `expected bounded wait, got ${waitErr.elapsed}s`);
+
+    // Policy refusal fails immediately without retrying.
+    mode = "policy";
+    const denied = await runBridged(["wait", "ci", "--pr", "7", "--max", "10"], { dir, pump });
+    assert.equal(denied.code, EXIT.error);
+    assert.equal(JSON.parse(denied.err).error.code, "policy_denied");
+
+    // Stalled bridge respects bounded timeout on wait ci.
+    mode = "stall";
+    const stalled = await runBridged(["wait", "ci", "--pr", "7", "--max", "2"], { dir, pump });
+    assert.equal(stalled.code, EXIT.pending);
+    assert.ok(stalled.elapsed <= 5, `expected bounded timeout, got ${stalled.elapsed}s`);
   });
 });

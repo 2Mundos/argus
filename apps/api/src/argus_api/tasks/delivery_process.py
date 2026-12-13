@@ -229,11 +229,15 @@ async def _review(conn: aiosqlite.Connection, task: Task) -> ReviewEvidence:
 
 
 async def read_forge(
-    conn: aiosqlite.Connection, checker: delivery.PrChecker, task: Task
+    conn: aiosqlite.Connection,
+    checker: delivery.PrChecker,
+    task: Task,
+    *,
+    fresh: bool = False,
 ) -> Delivery | None:
     """The forge read, outside any write transaction. A failure is an unread."""
     try:
-        return await delivery.delivery_of(conn, checker, task)
+        return await delivery.delivery_of(conn, checker, task, fresh=fresh)
     except Exception:
         log.warning("delivery read failed for task %s", task.id, exc_info=True)
         return None
@@ -272,6 +276,7 @@ async def refresh_task(
     task_id: str,
     *,
     clear_unread: bool = False,
+    fresh: bool = False,
 ) -> DeliveryProcess:
     """A forge event: read the forge, then refresh in its own write. With
     `clear_unread` a read that shows no PR of the task (or failed) drops the stored
@@ -279,7 +284,7 @@ async def refresh_task(
     no longer confirms."""
     async with db.read() as conn:
         task = await get_task(conn, task_id)
-        forge = await read_forge(conn, checker, task)
+        forge = await read_forge(conn, checker, task, fresh=fresh)
     async with db.write() as tx:
         process = await refresh(tx, task_id, forge)
         if clear_unread and forge is None:

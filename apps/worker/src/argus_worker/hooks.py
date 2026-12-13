@@ -529,6 +529,20 @@ class NativeAttemptHooks:
             repo_connect = (
                 self._repo_lease.proxy.connect_url if self._repo_lease else None
             )
+
+            async def on_pr_published(number: int, url: str, _head_sha: str) -> None:
+                if url in self._pr_relayed:
+                    return
+                with contextlib.suppress(Exception):
+                    await self.client.progress(
+                        task.id,
+                        task.attempt,
+                        f"Pull request opened: {url}",
+                        kind="pr_opened",
+                        data={"number": number, "url": url},
+                    )
+                    self._pr_relayed.add(url)
+
             git_bridge = GitBridgeRelay(
                 root,
                 task.id,
@@ -543,6 +557,7 @@ class NativeAttemptHooks:
                 ca_path=self.host_git_ca_path,
                 pr_body_refs_only=pr_body_refs_only(task),
                 review_before_pr=review_before_pr(task),
+                on_pr_published=on_pr_published,
                 now=self.clock,
             )
             with contextlib.suppress(OSError):
@@ -771,7 +786,7 @@ class NativeAttemptHooks:
         self._relays = relays
         for relay in relays:
             interval = (
-                min(self.relay_interval_s, 0.2)
+                min(self.relay_interval_s, 0.1)
                 if relay is git_bridge
                 else self.relay_interval_s
             )

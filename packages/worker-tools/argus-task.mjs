@@ -22,6 +22,7 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
+  allowlistedRepository,
   createGatewayFetch,
   errorPayload,
   GiteaError,
@@ -138,6 +139,46 @@ function interruptAfter(dir, sinceMs) {
   const marker = dir ? readJson(join(dir, "interrupt")) : null;
   const at = Date.parse(marker?.at ?? "");
   return Number.isFinite(at) && at > sinceMs ? { reason: "steer", at: marker.at } : null;
+}
+
+/** `waiting.json` paths: `<git dir>/argus` first, then the git bridge dir when `.git` is RO. */
+function waitingPaths(ctx) {
+  const paths = [];
+  if (ctx.dir) paths.push(join(ctx.dir, "waiting.json"));
+  const bridge = ctx.env?.[GIT_BRIDGE_ENV];
+  if (bridge) paths.push(join(bridge, "waiting.json"));
+  return paths;
+}
+
+function readWaitingRecord(ctx) {
+  for (const file of waitingPaths(ctx)) {
+    const rec = readJson(file);
+    if (rec) return rec;
+  }
+  return null;
+}
+
+function writeWaitingRecord(ctx, value) {
+  for (const file of waitingPaths(ctx)) {
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      writeJson(file, value);
+      return true;
+    } catch {
+      // `.git/argus` is read-only inside Codex bwrap; fall back to the writable bridge dir.
+    }
+  }
+  return false;
+}
+
+function clearWaitingRecords(ctx) {
+  for (const file of waitingPaths(ctx)) {
+    try {
+      rmSync(file, { force: true });
+    } catch {
+      // best effort
+    }
+  }
 }
 
 // ---- CI ----
@@ -442,10 +483,10 @@ async function wait(api, o, ctx) {
   const capMs = waitCap(o.max, ctx.env) * 1000;
   const start = ctx.now();
   const ref = `#${o.number}`;
-  const file = ctx.dir ? join(ctx.dir, "waiting.json") : null;
+  const hasWaitingSink = waitingPaths(ctx).length > 0;
   // A re-call for the same condition keeps the original start, so the dashboard's
   // timer and the review cursor survive the cap.
-  const previous = file ? readJson(file) : null;
+  const previous = hasWaitingSink ? readWaitingRecord(ctx) : null;
   // A record with an outcome is a finished wait: only a pending one is continued.
   const same = previous?.on === on && previous?.ref === ref && !previous?.outcome;
   const since = same ? previous.since : new Date(start).toISOString();
@@ -469,38 +510,35 @@ async function wait(api, o, ctx) {
   // the wait goes on, the result being the same; the milestone is only lost.
   let published = null;
   const publish = () => {
-    if (!file) return;
+    if (!hasWaitingSink) return;
     const sha = watch?.sha ?? null;
     if (published && published.sha === sha) return;
-    try {
-      mkdirSync(ctx.dir, { recursive: true });
-      writeJson(file, { on, ref, since, ...(sha ? { sha } : {}) });
+    if (writeWaitingRecord(ctx, { on, ref, since, ...(sha ? { sha } : {}) })) {
       published = { sha };
-    } catch {
-      // retried at the next check
     }
   };
   // A finished ci wait leaves a terminal record: the same fields plus the outcome, so the host
   // can supersede the waiting milestone (spec 3.4). Best effort like the pending record.
   const finish = (check) => {
-    if (!file || on !== "ci" || !watch?.sha) return clear();
+    if (!hasWaitingSink || on !== "ci" || !watch?.sha) return clear();
     // A merged or closed PR ends the wait without a CI state: there is no outcome to record, and
     // the terminal record's shape (3.4) must not gain a half-filled one.
     if (typeof check.state !== "string") return clear();
-    try {
-      mkdirSync(ctx.dir, { recursive: true });
-      const failed = check.failed.slice(0, MAX_FAILED).map(contextName);
-      writeJson(file, { on, ref, since, sha: watch.sha, outcome: { state: check.state, failed } });
-    } catch {
+    const failed = check.failed.slice(0, MAX_FAILED).map(contextName);
+    if (
+      !writeWaitingRecord(ctx, {
+        on,
+        ref,
+        since,
+        sha: watch.sha,
+        outcome: { state: check.state, failed },
+      })
+    ) {
       clear();
     }
   };
   const clear = () => {
-    try {
-      if (file) rmSync(file, { force: true });
-    } catch {
-      // best effort
-    }
+    if (hasWaitingSink) clearWaitingRecords(ctx);
   };
   publish();
   // One deadline bounds the whole wait: every exchange (each page, the head lookup) checks it
@@ -795,22 +833,16 @@ async function mergePr(api, o, ctx) {
   const start = ctx.now();
   const deadline = start + waitCap(o.max, ctx.env) * 1000;
   const ref = `#${number}`;
-  const file = ctx.dir ? join(ctx.dir, "waiting.json") : null;
-  const previous = file ? readJson(file) : null;
+  const hasWaitingSink = waitingPaths(ctx).length > 0;
+  const previous = hasWaitingSink ? readWaitingRecord(ctx) : null;
   const since =
     previous?.on === "merge" && previous?.ref === ref && !previous?.outcome
       ? previous.since
       : new Date(start).toISOString();
   const note = (write) => {
-    if (!file) return;
-    try {
-      if (write) {
-        mkdirSync(ctx.dir, { recursive: true });
-        writeJson(file, { on: "merge", ref, since });
-      } else rmSync(file, { force: true });
-    } catch {
-      // best effort, like the wait record
-    }
+    if (!hasWaitingSink) return;
+    if (write) writeWaitingRecord(ctx, { on: "merge", ref, since });
+    else clearWaitingRecords(ctx);
   };
   const base = () => ({ on: "merge", ref, waited_s: (ctx.now() - start) / 1000 });
   const done = (pr, extra) => {
@@ -1692,6 +1724,10 @@ const GIT_REQUESTS_FILE = "argus-task-git.jsonl";
 const GIT_RECEIPTS_FILE = "argus-task-git-receipts.jsonl";
 const GIT_STATUS_FILE = "argus-task-git-status.json";
 const GIT_SPOOL_DIR = "argus-task-git-spool";
+const GIT_RESPONSES_DIR = "argus-task-git-responses";
+const FORGE_READ_POLL_MS = 50;
+const FORGE_READ_COMMANDS = new Set(["wait", "pr-ready", "ci-digest"]);
+const RESPONSE_FILE_RE = /^[0-9a-f]{32}-[0-9a-f]{16}$/;
 const SHA40 = /^[0-9a-f]{40}$/;
 const ATTACH_BRIDGE = {
   type: "attach",
@@ -1815,6 +1851,249 @@ function hasDeliverBridge(env) {
       status.operations.includes("sync") &&
       status.operations.includes("publish"),
   );
+}
+
+/** True when the host explicitly offered strictly read-only mediated forge reads. */
+function hasForgeReadBridge(env) {
+  const dir = env?.[GIT_BRIDGE_ENV];
+  if (!dir) return false;
+  const status = readJson(join(dir, GIT_STATUS_FILE));
+  return Boolean(
+    status &&
+      status.v === GIT_BRIDGE_PROTOCOL &&
+      status.capability === GIT_BRIDGE_CAPABILITY &&
+      Array.isArray(status.operations) &&
+      status.operations.includes("forge_read"),
+  );
+}
+
+async function sleepWithSignal(sleepFn, ms, signal) {
+  if (!signal) return sleepFn(ms);
+  if (signal.aborted) return;
+  let onAbort;
+  const aborted = new Promise((done) => {
+    onAbort = () => done();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    await Promise.race([sleepFn(ms), aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function readBridgeResponseFile(dir, file, expectedBytes, expectedSha) {
+  if (expectedBytes === 0) {
+    if (expectedSha !== createHash("sha256").update(Buffer.alloc(0)).digest("hex"))
+      throw new GiteaError("bad_response", "mediated forge response checksum mismatch");
+    return Buffer.alloc(0);
+  }
+  if (typeof file !== "string" || !RESPONSE_FILE_RE.test(file))
+    throw new GiteaError("bad_response", "mediated forge response file name is invalid");
+  const full = join(dir, GIT_RESPONSES_DIR, file);
+  let fd;
+  try {
+    fd = openSync(full, fsc.O_RDONLY | fsc.O_NOFOLLOW | fsc.O_NONBLOCK);
+  } catch {
+    throw new GiteaError("bad_response", "mediated forge response file is unreadable");
+  }
+  let buf;
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size !== expectedBytes)
+      throw new GiteaError("bad_response", "mediated forge response size mismatch");
+    buf = Buffer.alloc(expectedBytes);
+    let offset = 0;
+    while (offset < expectedBytes) {
+      const n = readSync(fd, buf, offset, expectedBytes - offset, offset);
+      if (n === 0) break;
+      offset += n;
+    }
+    if (offset !== expectedBytes)
+      throw new GiteaError("bad_response", "mediated forge response was cut short");
+  } finally {
+    closeSync(fd);
+    try {
+      rmSync(full, { force: true });
+    } catch {
+      // best effort cleanup
+    }
+  }
+  const actualSha = createHash("sha256").update(buf).digest("hex");
+  if (actualSha !== expectedSha)
+    throw new GiteaError("bad_response", "mediated forge response checksum mismatch");
+  return buf;
+}
+
+function mapForgeReadError(code, message, deadline) {
+  const msg = String(message || "mediated forge read failed").slice(0, 300);
+  if (deadline && deadline.now() >= deadline.at)
+    return new GiteaError("deadline_exceeded", "deadline reached during mediated forge read");
+  if (code === "forge_timeout") return Object.assign(new Error(msg), { name: "TimeoutError" });
+  if (code === "forge_transport") return new GiteaError("network_error", msg);
+  if (
+    code === "policy_denied" ||
+    code === "read_only_task" ||
+    code === "wrong_task" ||
+    code === "stale_attempt" ||
+    code === "no_active_attempt"
+  )
+    return new GiteaError("policy_denied", msg);
+  if (code === "limit_exceeded") return new GiteaError("limit_exceeded", msg);
+  if (code === "too_many") return new GiteaError("rate_limited", msg);
+  return new GiteaError("bad_response", msg);
+}
+
+/**
+ * Mediated read-only fetch adapter over `ARGUS_GIT_BRIDGE_DIR` (`forge_read`).
+ * Never opens sockets inside the sandbox; sends only GET paths inside the configured
+ * repository to the host `GitBridgeRelay`, which executes them over the attempt's
+ * Credential Proxy.
+ */
+function createBridgeFetch({ env, repository, now, sleep, getBase, getDeadline }) {
+  const dir = gitBridgeDir(env);
+  const spool = join(dir, GIT_SPOOL_DIR);
+  const requestsFile = join(dir, GIT_REQUESTS_FILE);
+  const receiptsFile = join(dir, GIT_RECEIPTS_FILE);
+  return async (url, init = {}) => {
+    const method = String(init?.method ?? "GET").toUpperCase();
+    if (method !== "GET") throw policy("mediated forge read bridge allows GET only");
+    const base = getBase();
+    if (!base) throw policy("mediated forge read repository base is not configured");
+    let targetUrl;
+    let baseUrl;
+    try {
+      targetUrl = new URL(url);
+      baseUrl = new URL(base);
+    } catch {
+      throw policy("API path must stay inside the configured repository");
+    }
+    if (
+      targetUrl.protocol !== "https:" ||
+      targetUrl.origin !== baseUrl.origin ||
+      !targetUrl.pathname.startsWith(baseUrl.pathname)
+    )
+      throw policy("API path must stay inside the configured repository");
+    const apiPath = targetUrl.pathname.slice(baseUrl.pathname.length);
+    const query = Object.fromEntries(targetUrl.searchParams.entries());
+    const signal = init?.signal;
+    const deadline = getDeadline();
+    if (deadline && deadline.now() >= deadline.at)
+      throw new GiteaError("deadline_exceeded", "deadline reached before the request");
+    if (signal?.aborted) {
+      throw Object.assign(new Error("request timed out"), { name: "TimeoutError" });
+    }
+
+    let status;
+    try {
+      status = readGitBridgeStatus(dir, "forge_read");
+    } catch (err) {
+      throw new GiteaError(
+        "policy_denied",
+        err instanceof Error ? err.message : "mediated forge read bridge is unavailable",
+      );
+    }
+
+    const start = now();
+    const leftMs = deadline ? deadline.at - start : null;
+    const reqTimeoutMs = Math.max(
+      500,
+      Math.min(PROBE_REQUEST_MS, leftMs !== null ? Math.floor(leftMs) : PROBE_REQUEST_MS),
+    );
+    const waitCapMs = leftMs !== null ? Math.max(1, leftMs) : reqTimeoutMs + 5000;
+
+    const payload = { path: apiPath, query, repository, timeout_ms: reqTimeoutMs };
+    const buf = Buffer.from(JSON.stringify(payload), "utf8");
+    const { temp, bytes, sha256 } = writeSpoolBuffer(dir, buf, status.max_bytes);
+    // Fresh request_id per call: polling must never return a cached earlier receipt.
+    const request_id = randomBytes(16).toString("hex");
+    const nonce = randomBytes(16).toString("hex");
+    renameSync(temp, join(spool, nonce));
+    let handle;
+    try {
+      handle = openSync(requestsFile, fsc.O_WRONLY | fsc.O_APPEND | fsc.O_NOFOLLOW);
+    } catch {
+      rmSync(join(spool, nonce), { force: true });
+      throw new GiteaError("network_error", "mediated forge read request channel is not writable");
+    }
+    try {
+      writeSync(
+        handle,
+        `${JSON.stringify({
+          v: GIT_BRIDGE.protocol,
+          type: GIT_BRIDGE.type,
+          request_id,
+          nonce,
+          task_id: status.task_id,
+          attempt: status.attempt,
+          op: "forge_read",
+          bytes,
+          sha256,
+          at: new Date(start).toISOString(),
+        })}\n`,
+      );
+    } finally {
+      closeSync(handle);
+    }
+
+    for (;;) {
+      const mine = jsonLines(receiptsFile).find(
+        (r) =>
+          r.v === GIT_BRIDGE.protocol &&
+          r.type === "receipt" &&
+          r.nonce === nonce &&
+          r.request_id === request_id,
+      );
+      if (mine) {
+        if (mine.task_id !== status.task_id || mine.attempt !== status.attempt)
+          throw new GiteaError("bad_response", "mediated forge receipt is for another attempt");
+        if (mine.ok === false) {
+          const e = mine.error ?? {};
+          throw mapForgeReadError(e.code, e.message, deadline);
+        }
+        if (
+          mine.ok !== true ||
+          mine.op !== "forge_read" ||
+          !Number.isInteger(mine.status) ||
+          mine.status < 100 ||
+          mine.status > 599 ||
+          !Number.isSafeInteger(mine.response_bytes) ||
+          mine.response_bytes < 0 ||
+          typeof mine.response_sha256 !== "string" ||
+          !HEX64.test(mine.response_sha256)
+        )
+          throw new GiteaError("bad_response", "mediated forge receipt is malformed");
+        const bodyBytes = readBridgeResponseFile(
+          dir,
+          mine.response_file,
+          mine.response_bytes,
+          mine.response_sha256,
+        );
+        const headers =
+          mine.headers && typeof mine.headers === "object" && !Array.isArray(mine.headers)
+            ? mine.headers
+            : {};
+        const noBodyStatus = mine.status === 204 || mine.status === 304;
+        return new Response(noBodyStatus ? null : bodyBytes, {
+          status: mine.status,
+          headers,
+        });
+      }
+      const current = readJson(join(dir, GIT_STATUS_FILE));
+      if (current?.task_id !== status.task_id || current?.attempt !== status.attempt)
+        throw new GiteaError("policy_denied", "the attempt ended before the forge read completed");
+      const elapsed = now() - start;
+      if (deadline && deadline.now() >= deadline.at)
+        throw new GiteaError(
+          "deadline_exceeded",
+          "deadline reached waiting for mediated forge read",
+        );
+      if (signal?.aborted || elapsed >= waitCapMs)
+        throw Object.assign(new Error("request timed out"), { name: "TimeoutError" });
+      const remaining = waitCapMs - elapsed;
+      await sleepWithSignal(sleep, Math.min(FORGE_READ_POLL_MS, remaining), signal);
+    }
+  };
 }
 
 function allowedRoots(env) {
@@ -2975,6 +3254,12 @@ export async function main(argv, env = process.env, io = {}) {
     // `deliver` also uses the host git bridge when explicitly offered (read-only .git /
     // network-isolated Codex sandbox), skipping the in-container gateway client.
     const bridgedDeliver = command === "deliver" && !io.fetch && hasDeliverBridge(env);
+    const now = io.now ?? Date.now;
+    const sleep = io.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
+    if (bridgedDeliver && options.repository !== undefined) {
+      const allowed = allowlistFrom(env);
+      allowlistedRepository(options.repository, allowed);
+    }
     let api = null;
     if (!definition.local && !bridgedDeliver) {
       // The task's own repository: the flag, ARGUS_REPOSITORY_URL, else the only one the task
@@ -2986,8 +3271,19 @@ export async function main(argv, env = process.env, io = {}) {
         (allowed.length === 1 ? allowed[0] : undefined);
       if (!repository)
         throw policy("no repository: pass --repository URL or set ARGUS_REPOSITORY_URL");
+      const bridgedRead = !io.fetch && FORGE_READ_COMMANDS.has(command) && hasForgeReadBridge(env);
       const fetchImpl =
-        io.fetch ?? createGatewayFetch({ proxy: env.HTTPS_PROXY ?? env.https_proxy ?? "" });
+        io.fetch ??
+        (bridgedRead
+          ? createBridgeFetch({
+              env,
+              repository,
+              now,
+              sleep,
+              getBase: () => api?.base ?? null,
+              getDeadline: () => api?.deadline ?? null,
+            })
+          : createGatewayFetch({ proxy: env.HTTPS_PROXY ?? env.https_proxy ?? "" }));
       api = repositoryClient(repository, allowed, fetchImpl, {
         sleep: io.retrySleep,
       });
@@ -3000,9 +3296,9 @@ export async function main(argv, env = process.env, io = {}) {
       cwd,
       runCheck: defaultRunCheck,
       dir: definition.local ? null : signalDir(git, cwd),
-      now: io.now ?? Date.now,
+      now,
       readStdin: io.readStdin,
-      sleep: io.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms))),
+      sleep,
     };
     const { code, result } = await definition.run(api, options, ctx);
     stdout.write(`${JSON.stringify(result)}\n`);
