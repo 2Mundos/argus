@@ -516,13 +516,14 @@ def prior_saved_reconciled_by_restore_proof(
     if prior.checkpoint_state != "saved":
         return False
     # The restored checkpoint's own attempt, a later one whose verified manifest is
-    # byte-identical to it (saved after a restore), or an older one an audited
-    # supersession record binds to it with its bytes still verifying: never a row by
-    # its order alone.
+    # byte-identical to it (saved after a restore), an older one an audited
+    # supersession record binds to it with its bytes still verifying, or an older one
+    # whose whole verified work its head commit holds: never a row by its order alone.
     if (
         prior.attempt != proof.manifest_attempt
         and prior.attempt not in proof.equivalent_attempts
         and prior.attempt not in (proof.superseded_attempts or [])
+        and prior.attempt not in (proof.contained_attempts or [])
     ):
         return False
     if not CHECKPOINT_ID.match(proof.checkpoint_id) or not MANIFEST_SHA256.match(

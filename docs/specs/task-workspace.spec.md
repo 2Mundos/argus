@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-27
-updated: 2026-12-10
+updated: 2026-12-13
 ---
 
 # Task workspace: a stable per-task git workspace, checked before the model
@@ -232,7 +232,9 @@ created here, the workspace equals the verified checkpoint it just restored, or 
 workspace is proven clean and fully published (`checkWorkspaceClean`). Its block carries
 `workspace_refused`, and the server records `nothing_to_save` with the claim end in the
 same transaction ([task finalization](task-finalization.spec.md) 3.3); an older server gets
-the same state from a `running` then `nothing_to_save` report. The next attempt is not
+the same state from a `running` then `nothing_to_save` report, which a worker sends only
+after the block: while the claim is open the server refuses a report with 409 `claim_open`
+and records nothing. The next attempt is not
 fenced by it, with no operator attestation. A refusal that leaves a workspace with
 unproven or unpublished work records nothing, and an attempt that did real work and ended
 without a checkpoint is still refused by its existing reason. Claim rows older than a reconciled one
@@ -279,11 +281,13 @@ Recovery is only through supported inputs: a verified checkpoint in this node's 
 (restored before the fence, byte-checked by its manifest), or the work published from the
 other instance. A successful `restoreTaskWorkspace` (`restored` or `already_present`)
 carries a `RestoreProof` (task, repository, node, checkpoint id, manifest digest,
-manifest attempt, equivalent attempts, superseded attempts) into `fencePriorWorkspaces`; it
+manifest attempt, equivalent attempts, superseded attempts and, native only, contained
+attempts) into `fencePriorWorkspaces`; it
 reconciles the foreign `saved` rows whose attempt is the restored manifest's, one the proof
 lists as a byte-identical checkpoint (saved by a later attempt after restoring it), or one it
 lists as superseded by an audited record whose bytes still verify (task checkpoint 3.4.2),
-never by row order alone, and whose
+or one whose verified older work the restored head holds whole (task checkpoint 3.4,
+contained attempts), never by row order alone, and whose
 reported `owner_node_id`, when present, is the proof's node. Rows carry no checkpoint id,
 so a proof reconciles at most one foreign `saved` row per attempt number: if a retry
 generation reused an attempt and two foreign `saved` rows match, which one's bytes were

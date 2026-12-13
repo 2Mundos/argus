@@ -116,7 +116,11 @@ class RestoreProof:
     Never different or newer work. `superseded_attempts`: attempts of older checkpoints
     that an audited supersession record (`supersede_older_checkpoint`) binds to this
     checkpoint, directly or through a chain of such records; each one still verifies
-    with the recorded digest. Never inferred from order, never newer work."""
+    with the recorded digest. `contained_attempts`: attempts of older checkpoints whose
+    whole work this checkpoint's head commit holds (a restored draft committed unchanged,
+    possibly on a newer base): each still verifies, is older on every axis, every own
+    ref of its bundle is an ancestor of that head, and every staged, unstaged and
+    untracked path is byte-equal there. Never inferred from order, never newer work."""
 
     task_id: str
     repository_url: str
@@ -126,6 +130,7 @@ class RestoreProof:
     manifest_attempt: int
     equivalent_attempts: list[int]
     superseded_attempts: list[int] = field(default_factory=list)
+    contained_attempts: list[int] = field(default_factory=list)
     verified: Literal["restored", "already_present"]
 
 
@@ -1120,6 +1125,57 @@ async def _superseded_attempts(
     return out
 
 
+async def _contained_attempts(
+    dir_: str,
+    ids: list[str],
+    covered: dict[str, str],
+    chosen: _Verified,
+    expect: _Expect,
+    git: GitRunner,
+) -> list[int]:
+    """Attempts of the other checkpoints (not byte-equal, not superseded) whose whole
+    work the chosen checkpoint's head commit holds: the restored draft a later attempt
+    committed unchanged, on the same or a newer base, before anything was published.
+    Each must verify for this task, repository and node, be older than the chosen one on
+    every axis (attempt, id, `created_at`), have every own bundle ref (task branch,
+    stash) be an ancestor of that head, and have every staged, unstaged and untracked
+    path byte-equal (mode and blob, index too when staged) in that head's tree: the
+    supersession check (3.3), judged against the chosen checkpoint's own bytes instead
+    of a published commit. Anything else, including any failure, is not listed and its
+    row keeps blocking. Read-only: it rebuilds in a scratch directory of the store."""
+    m = chosen.manifest
+    head = m["head"]
+    pending = [i for i in ids if i not in covered]
+    if not head or not pending:
+        return []
+    out: list[int] = []
+    scratch = tempfile.mkdtemp(prefix=".tmp-contained-", dir=dir_)
+    try:
+        repo = os.path.join(scratch, "repo")
+        os.mkdir(repo, 0o700)
+        await _rebuild(repo, dir_, chosen.dir, m, m["repository_url"], git)
+        ctx = _WorkspaceCtx(ws=repo, ceiling=dir_, branch=m["branch"])
+        for i in pending:
+            try:
+                o = await _load_verified(dir_, i, expect)
+                om = o.manifest
+                if (
+                    not om["attempt"] < m["attempt"]
+                    or not i < m["checkpoint_id"]
+                    or not _parse_iso(om["created_at"]) < _parse_iso(m["created_at"])
+                ):
+                    continue
+                if await _uncovered(ctx, dir_, o.dir, om, head, git) is None:
+                    out.append(om["attempt"])
+            except Exception:  # noqa: S112
+                continue
+    except Exception:
+        return []
+    finally:
+        _rm(scratch)
+    return out
+
+
 async def _load_verified(dir_: str, id_: str, expect: _Expect) -> _Verified:
     """Reads and verifies one checkpoint; raises CheckpointError on any mismatch."""
     cdir = os.path.join(dir_, id_)
@@ -1260,6 +1316,7 @@ def _restore_proof(
     verified: Literal["restored", "already_present"],
     equivalent: list[int],
     superseded: list[int],
+    contained: list[int],
 ) -> RestoreProof:
     return RestoreProof(
         task_id=m["task_id"],
@@ -1270,6 +1327,7 @@ def _restore_proof(
         manifest_attempt=m["attempt"],
         equivalent_attempts=equivalent,
         superseded_attempts=superseded,
+        contained_attempts=contained,
         verified=verified,
     )
 
@@ -1349,6 +1407,7 @@ async def restore_task_workspace(
         same = [e[2] for e in equal]
         covered = {chosen: digest, **{e[0]: e[1] for e in equal}}
         older = await _superseded_attempts(dir_, ids, covered, ex)
+        contained = await _contained_attempts(dir_, ids, covered, v, ex, git)
         ws = task_workspace_path(group_dir, task_id)
         root = os.path.dirname(ws)
         os.makedirs(root, mode=0o700, exist_ok=True)
@@ -1383,7 +1442,9 @@ async def restore_task_workspace(
                 return RestoreResult(
                     ok=True,
                     reason="already_present",
-                    proof=_restore_proof(m, digest, "already_present", same, older),
+                    proof=_restore_proof(
+                        m, digest, "already_present", same, older, contained
+                    ),
                 )
             if here.has_work():
                 raise CheckpointError(
@@ -1446,7 +1507,7 @@ async def restore_task_workspace(
             id=chosen,
             manifest_sha256=digest,
             head=m["head"],
-            proof=_restore_proof(m, digest, "restored", same, older),
+            proof=_restore_proof(m, digest, "restored", same, older, contained),
         )
     except Exception as err:
         return _failed(RestoreResult, err)
