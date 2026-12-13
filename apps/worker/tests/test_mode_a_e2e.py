@@ -184,6 +184,9 @@ class _FakeUpstreams:
         self.server: asyncio.AbstractServer | None = None
         self.port: int = 0
         self.pr_created: list[dict[str, Any]] = []
+        self.pending_polls_before_green: int = 0
+        self.check_run_polls: dict[str, int] = {}
+        self.failed_shas: set[str] = set()
 
     async def start(self) -> None:
         default_ctx = self.ca.server_context("api.anthropic.com")
@@ -418,6 +421,8 @@ class _FakeUpstreams:
                 "html_url": "https://github.com/acme/widget/pull/7",
                 "state": "open",
                 "merged": False,
+                "mergeable": True,
+                "mergeable_state": "clean",
             }
             if head is not None:
                 branch, sha = head
@@ -430,10 +435,60 @@ class _FakeUpstreams:
                 [("Content-Type", "application/json")],
                 json.dumps(pull).encode(),
             )
+        if (
+            path
+            in (
+                "/repos/acme/widget/pulls/7/reviews",
+                "/repos/acme/widget/issues/7/comments",
+            )
+            and method == "GET"
+        ):
+            return 200, [("Content-Type", "application/json")], b"[]"
+        if path == "/repos/acme/widget/actions/runs" and method == "GET":
+            runs = [
+                {"id": 900, "head_sha": s, "conclusion": "failure"}
+                for s in sorted(self.failed_shas)
+            ]
+            return (
+                200,
+                [("Content-Type", "application/json")],
+                json.dumps({"workflow_runs": runs}).encode(),
+            )
+        if path == "/repos/acme/widget/actions/runs/900/jobs" and method == "GET":
+            return (
+                200,
+                [("Content-Type", "application/json")],
+                json.dumps(
+                    {
+                        "jobs": [
+                            {
+                                "id": 901,
+                                "name": "pytest",
+                                "conclusion": "failure",
+                                "steps": [
+                                    {"name": "run tests", "conclusion": "failure"}
+                                ],
+                            }
+                        ]
+                    }
+                ).encode(),
+            )
+        if path == "/repos/acme/widget/actions/jobs/901/logs" and method == "GET":
+            return (
+                200,
+                [("Content-Type", "text/plain")],
+                b"2026-12-13T15:00:00Z FAILED tests/test_demo.py::test_fail - AssertionError: controlled failure\n",
+            )
         prefix = "/repos/acme/widget/commits/"
         if path.startswith(prefix) and method == "GET":
             if path.endswith("/status"):
                 sha = path[len(prefix) : -len("/status")]
+                if self.pending_polls_before_green > 0 or sha in self.failed_shas:
+                    return (
+                        200,
+                        [("Content-Type", "application/json")],
+                        json.dumps({"state": "pending", "statuses": []}).encode(),
+                    )
                 return (
                     200,
                     [("Content-Type", "application/json")],
@@ -451,6 +506,49 @@ class _FakeUpstreams:
                     ).encode(),
                 )
             if path.endswith("/check-runs"):
+                sha = path[len(prefix) : -len("/check-runs")]
+                if sha in self.failed_shas:
+                    return (
+                        200,
+                        [("Content-Type", "application/json")],
+                        json.dumps(
+                            {
+                                "total_count": 1,
+                                "check_runs": [
+                                    {
+                                        "id": 901,
+                                        "name": "quality",
+                                        "status": "completed",
+                                        "conclusion": "failure",
+                                        "html_url": "https://github.com/acme/widget/actions/runs/900/job/901",
+                                    }
+                                ],
+                            }
+                        ).encode(),
+                    )
+                if self.pending_polls_before_green > 0:
+                    count = self.check_run_polls.get(sha, 0) + 1
+                    self.check_run_polls[sha] = count
+                    done = count > self.pending_polls_before_green
+                    return (
+                        200,
+                        [("Content-Type", "application/json")],
+                        json.dumps(
+                            {
+                                "total_count": 1,
+                                "check_runs": [
+                                    {
+                                        "id": 701,
+                                        "name": "quality",
+                                        "status": "completed"
+                                        if done
+                                        else "in_progress",
+                                        "conclusion": "success" if done else None,
+                                    }
+                                ],
+                            }
+                        ).encode(),
+                    )
                 return (
                     200,
                     [("Content-Type", "application/json")],
@@ -847,6 +945,60 @@ for path in sys.argv[1:split]:
     os.close(fd)
 if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.syscall(RESTRICT_SELF, ruleset, 0) != 0:
     sys.exit(f"landlock_restrict_self: {os.strerror(ctypes.get_errno())}")
+os.execvp(sys.argv[split + 1], sys.argv[split + 1 :])
+"""
+
+# Runs a command under BOTH Landlock (writes allowed only beneath listed paths, so `.git`
+# is kernel-enforced read-only) AND seccomp BPF (`connect(2)` returns kernel `EPERM`,
+# reproducing Codex bwrap/seccomp network isolation with zero direct sandbox egress).
+SECCOMP_LANDLOCK_EXEC = """# seccomp_landlock_exec.py PATH... -- CMD...
+import ctypes
+import os
+import platform
+import struct
+import sys
+
+CREATE_RULESET, ADD_RULE, RESTRICT_SELF = 444, 445, 446
+WRITE_FILE = 1 << 1
+DIR_WRITES = sum(1 << b for b in (4, 5, 6, 7, 8, 9, 10, 11, 12))
+REFER, TRUNCATE = 1 << 13, 1 << 14
+SYS_CONNECT = {"x86_64": 42, "aarch64": 203}.get(platform.machine())
+if SYS_CONNECT is None:
+    sys.exit(f"unsupported arch for seccomp test: {platform.machine()}")
+
+libc = ctypes.CDLL(None, use_errno=True)
+abi = libc.syscall(CREATE_RULESET, None, 0, 1)
+if abi < 1:
+    sys.exit(f"landlock unavailable: {os.strerror(ctypes.get_errno())}")
+file_rights = WRITE_FILE | (TRUNCATE if abi >= 3 else 0)
+dir_rights = file_rights | DIR_WRITES | (REFER if abi >= 2 else 0)
+attr = struct.pack("Q", dir_rights)
+ruleset = libc.syscall(CREATE_RULESET, attr, len(attr), 0)
+if ruleset < 0:
+    sys.exit(f"landlock_create_ruleset: {os.strerror(ctypes.get_errno())}")
+split = sys.argv.index("--")
+for path in sys.argv[1:split]:
+    fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+    rights = dir_rights if os.path.isdir(path) else file_rights
+    rule = struct.pack("=Qi", rights, fd)
+    if libc.syscall(ADD_RULE, ruleset, 1, rule, 0) != 0:
+        sys.exit(f"landlock_add_rule {path}: {os.strerror(ctypes.get_errno())}")
+    os.close(fd)
+if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.syscall(RESTRICT_SELF, ruleset, 0) != 0:
+    sys.exit(f"landlock_restrict_self: {os.strerror(ctypes.get_errno())}")
+
+# Install seccomp BPF filter: SYS_connect -> EPERM (errno 1), all else ALLOW.
+prog = [
+    struct.pack("HBBI", 0x20, 0, 0, 0),
+    struct.pack("HBBI", 0x15, 0, 1, SYS_CONNECT),
+    struct.pack("HBBI", 0x06, 0, 0, 0x00050001),
+    struct.pack("HBBI", 0x06, 0, 0, 0x7FFF0000),
+]
+raw = b"".join(prog)
+buf = ctypes.create_string_buffer(raw)
+fprog = struct.pack("HP", len(prog), ctypes.addressof(buf))
+if libc.prctl(22, 2, fprog, 0, 0) != 0:
+    sys.exit(f"prctl seccomp: {os.strerror(ctypes.get_errno())}")
 os.execvp(sys.argv[split + 1], sys.argv[split + 1 :])
 """
 
@@ -1532,6 +1684,413 @@ print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", 
                     json.dumps(docker.container_envs),
                     json.dumps(docker.exec_envs),
                     json.dumps(state),
+                    caplog.text,
+                ]
+            )
+            for secret in (
+                REAL_OPENAI_KEY,
+                REAL_FORGE_TOKEN,
+                ADMIN_TOKEN,
+                boot["token"],
+            ):
+                assert secret not in combined
+
+            await admin.aclose()
+            await client.aclose()
+    finally:
+        await upstreams.stop()
+
+
+async def test_mode_a_codex_mediated_ci_observation_and_pr_ready_under_seccomp_eperm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Controlled-forge E2E under kernel Landlock (RO `.git`) + kernel seccomp
+    (`connect(2)` -> `EPERM`), exercising real `argus-task.mjs` CLI entry points:
+
+    1. Reproduces the v0.35.0 failure: direct (unbridged) `argus-task pr-ready` under
+       seccomp returns `network_error` (`EPERM`), proving zero direct sandbox egress.
+    2. Runs `argus-task commit` -> `argus-task deliver` -> verifies immediate PR binding
+       (`pr_opened`) before completion -> `argus-task wait ci --pr 7 --all` observing
+       exact-head pending-to-green transitions -> `argus-task pr-ready --pr 7` ready (exit 0).
+    3. Verifies negative cases inside the same sandbox: stale `--sha`, wrong `--repository`,
+       and mediated `ci-digest` diagnostics on a failed commit SHA.
+    4. Finishes in `pr_green` (`state == "succeeded"`) with zero operator reconciliation
+       or steering, `ci_passed` milestone via bridge `waiting.json`, and full secret isolation.
+    """
+    caplog.set_level(logging.DEBUG)
+    bare_repo = _seed_bare_repo(tmp_path, real_gate=True)
+    sandbox_exec = tmp_path / "seccomp_landlock_exec.py"
+    sandbox_exec.write_text(SECCOMP_LANDLOCK_EXEC)
+    failed_sha = "d" * 40
+    upstreams = _FakeUpstreams(tmp_path, bare_repo)
+    # 1st check-run poll happens during `pr_opened` binding; 2nd during `wait ci` poll 1
+    # (pending); 3rd during `wait ci` poll 2 (green).
+    upstreams.pending_polls_before_green = 2
+    upstreams.failed_shas.add(failed_sha)
+    await upstreams.start()
+
+    proxy_port = free_port()
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("ARGUS_CREDENTIAL_PROXY_BIND", f"127.0.0.1:{proxy_port}")
+    monkeypatch.delenv("ARGUS_CREDENTIAL_PROXY_CA_DIR", raising=False)
+
+    try:
+        async with app.router.lifespan_context(app):
+            mem_store = MemorySecretStore()
+            app.state.secrets = mem_store
+            app.state.secrets_ok = True
+            app.state.pr_checker = PrChecker(
+                mem_store, transport=httpx.MockTransport(upstreams.github_api_mock)
+            )
+            proxy_svc = app.state.credential_proxy
+            proxy_svc.resolver._secrets = mem_store
+
+            async def _fake_open_upstream(
+                host: str, _port: int
+            ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+                return await asyncio.open_connection(
+                    "127.0.0.1",
+                    upstreams.port,
+                    ssl=upstreams.ca.client_context(),
+                    server_hostname=host,
+                )
+
+            async def _fake_connector(
+                _scheme: str, host: str, _port: int
+            ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+                return await _fake_open_upstream(host, 443)
+
+            proxy_svc.server.connect._open_upstream = _fake_open_upstream
+            proxy_svc.server.reverse.__self__._connector = _fake_connector
+
+            asgi = httpx.ASGITransport(app=app)
+            admin = ArgusClient("http://argus.test", ADMIN_TOKEN, transport=asgi)
+            boot = await admin._call("POST", "/agents/bootstrap-tokens", {})
+            await admin._call(
+                "PUT",
+                "/projects/demo",
+                {"name": "Demo", "repository_url": REPO_URL},
+            )
+            await admin._call(
+                "POST",
+                "/projects/demo/integrations",
+                {
+                    "kind": "forge",
+                    "name": "forge",
+                    "access": "read_write",
+                    "config": {"host": "github.com"},
+                    "secret": {"token": REAL_FORGE_TOKEN},
+                },
+            )
+            await proxy_svc.prepare()
+            await admin._call(
+                "PUT",
+                "/settings/git.identity",
+                {"value": {"name": "Argus Bot", "email": "bot@example.invalid"}},
+            )
+            await admin._call(
+                "PUT",
+                "/settings/review.acceptance",
+                {"value": False},
+            )
+            await admin._call(
+                "PUT",
+                "/settings/review.forge_agentic",
+                {"value": False},
+            )
+            await admin._call(
+                "POST",
+                "/accounts",
+                {
+                    "name": "openai-key",
+                    "provider": "openai",
+                    "kind": "api_key",
+                    "credential": {
+                        "auth_mode": "apikey",
+                        "OPENAI_API_KEY": REAL_OPENAI_KEY,
+                    },
+                },
+            )
+            await admin._call(
+                "PUT",
+                "/settings/execution.chains",
+                {
+                    "value": {
+                        "version": 1,
+                        "difficulties": {
+                            "standard": [
+                                {
+                                    "id": "worker-codex",
+                                    "mode": "single",
+                                    "runtime": "worker",
+                                    "harness": {
+                                        "adapter": "codex",
+                                        "provider": "openai",
+                                        "model": {"source": "explicit", "id": MODEL},
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                },
+            )
+            created = await admin._call(
+                "POST",
+                "/tasks",
+                {
+                    "project": "demo",
+                    "title": "Codex mediated CI observation",
+                    "spec": "Commit, deliver, wait ci, pr-ready under seccomp EPERM",
+                    "required_capabilities": ["repository:write"],
+                    "deliverable": "pr_green",
+                    "review": "none",
+                    "max_attempts": 1,
+                },
+            )
+            task_id = created["id"]
+
+            ws_root = tmp_path / "workspaces"
+            settings = make_settings(
+                ARGUS_WORKSPACES_ROOT=str(ws_root),
+                ARGUS_BOOTSTRAP_TOKEN=boot["token"],
+                ARGUS_KEEP_ALIVE="0",
+                ARGUS_PROXY_CA_DIR=str(tmp_path / "worker-ca"),
+                ARGUS_WORKER_CODEX_BWRAP="1",
+                ARGUS_WORKER_SECCOMP=str(SECCOMP_PROFILE),
+            )
+            client = ArgusClient(settings.api_url, transport=asgi)
+            ca = ProxyCa(settings.proxy_ca_dir)
+            await ca.refresh(admin)
+
+            container_root = tmp_path / "container-root"
+            shim_bin = tmp_path / "shim-bin"
+            _install_container_rootfs(container_root, ca.path, shim_bin, "codex")
+
+            repo_root = Path(__file__).resolve().parent.parent.parent.parent
+            argus_task_mjs = repo_root / "packages" / "worker-tools" / "argus-task.mjs"
+
+            codex_shim = f"""#!{sys.executable}
+import json, os, subprocess, sys, tempfile, urllib.request
+from pathlib import Path
+
+if sys.argv[1:2] == ["app-server"]:
+    home = Path(os.environ["HOME"])
+    state_file = home / ".codex" / "trust_state.json"
+    for line in sys.stdin:
+        msg = json.loads(line)
+        mid, method = msg.get("id"), msg.get("method")
+        if method == "hooks/list":
+            trusted = state_file.exists()
+            res = {{"data": [{{"cwd": msg["params"]["cwds"][0], "hooks": [{{
+                "eventName": "preToolUse",
+                "command": "python3 {GUARD_SCRIPT}",
+                "matcher": "Bash",
+                "source": "user",
+                "sourcePath": {HOOKS_PATH!r},
+                "enabled": True,
+                "key": "guard-key",
+                "trustStatus": "trusted" if trusted else "untrusted",
+                "currentHash": "sha256:" + "a" * 64,
+            }}]}}]}}
+            print(json.dumps({{"id": mid, "result": res}}), flush=True)
+        elif method == "initialize":
+            print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+        elif method == "config/batchWrite":
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            state_file.write_text("trusted")
+            print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+    sys.exit(0)
+
+if "resume" in sys.argv:
+    sys.stderr.write("UNEXPECTED_RESUME: " + sys.stdin.read())
+    sys.exit(1)
+
+# Assert Codex sandbox config invariants: workspace-write, narrow bridge root only, no network_access.
+bridge_dir = os.environ["ARGUS_GIT_BRIDGE_DIR"]
+cfg = (Path(os.environ["HOME"]) / ".codex" / "config.toml").read_text()
+assert 'sandbox_mode = "workspace-write"' in cfg, cfg
+assert f'writable_roots = ["{{bridge_dir}}"]' in cfg, cfg
+assert ".git" not in cfg, cfg
+assert "network_access" not in cfg, cfg
+
+# Model turn through Mode A reverse proxy (Codex host/parent side outside child tool bwrap).
+base_url = [l for l in cfg.splitlines() if l.startswith("openai_base_url")][0].split("=", 1)[1].strip().strip('"')
+token = os.environ["OPENAI_API_KEY"]
+req = urllib.request.Request(
+    base_url.rstrip("/") + "/v1/responses",
+    data=b'{{"model":"gpt","input":"hi"}}',
+    headers={{"Authorization": f"Bearer {{token}}", "Content-Type": "application/json"}},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=10) as r:
+    assert r.status == 200
+
+# Edit tracked README.md, then run every CLI step inside kernel Landlock (RO .git) + seccomp (connect -> EPERM).
+Path("README.md").write_text("seed\\nmediated codex ci observation\\n")
+writable = [str(p) for p in Path.cwd().iterdir() if p.name != ".git"]
+sandbox = [sys.executable, {str(sandbox_exec)!r}, *writable, bridge_dir, tempfile.gettempdir(), "/dev", "--"]
+
+# 1. Commit via host bridge under RO .git + seccomp EPERM.
+commit_res = subprocess.run(
+    [*sandbox, "node", {str(argus_task_mjs)!r}, "commit", "--message", "docs: mediated ci test", "--path", "README.md"],
+    capture_output=True, text=True,
+)
+assert commit_res.returncode == 0, commit_res.stdout + commit_res.stderr
+head_sha = json.loads(commit_res.stdout)["sha"]
+
+# 2. Deliver via host bridge under RO .git + seccomp EPERM.
+deliver_res = subprocess.run(
+    [*sandbox, "node", {str(argus_task_mjs)!r}, "deliver", "--title", "Mediated CI PR"],
+    capture_output=True, text=True,
+)
+assert deliver_res.returncode == 0, deliver_res.stdout + deliver_res.stderr
+delivered = json.loads(deliver_res.stdout)
+assert delivered["number"] == 7, delivered
+assert delivered["head_sha"] == head_sha, delivered
+
+# 3. Reproduction proof: unbridged direct `pr-ready` under seccomp fails with EPERM.
+no_bridge_env = {{k: v for k, v in os.environ.items() if k != "ARGUS_GIT_BRIDGE_DIR"}}
+direct_ready = subprocess.run(
+    [*sandbox, "node", {str(argus_task_mjs)!r}, "pr-ready", "--pr", "7"],
+    env=no_bridge_env, capture_output=True, text=True,
+)
+assert direct_ready.returncode == 1, direct_ready.stdout + direct_ready.stderr
+direct_err = json.loads(direct_ready.stderr.strip().splitlines()[-1])["error"]
+assert direct_err["code"] == "network_error", direct_err
+assert "EPERM" in direct_err["message"], direct_err
+
+# 4. Mediated `wait ci --pr 7 --all` under RO .git + seccomp EPERM observes pending -> green.
+wait_res = subprocess.run(
+    [*sandbox, "node", {str(argus_task_mjs)!r}, "wait", "ci", "--pr", "7", "--all", "--max", "30"],
+    capture_output=True, text=True,
+)
+assert wait_res.returncode == 0, wait_res.stdout + wait_res.stderr
+waited = json.loads(wait_res.stdout)
+assert waited["state"] == "success", waited
+assert waited["watched_sha"] == head_sha, waited
+assert waited["pr_head_sha"] == head_sha, waited
+assert waited["head_matches"] is True, waited
+
+# 5. Mediated `pr-ready --pr 7` under RO .git + seccomp EPERM returns exit 0 ready:true.
+ready_res = subprocess.run(
+    [*sandbox, "node", {str(argus_task_mjs)!r}, "pr-ready", "--pr", "7"],
+    capture_output=True, text=True,
+)
+assert ready_res.returncode == 0, ready_res.stdout + ready_res.stderr
+ready = json.loads(ready_res.stdout)
+assert ready["ready"] is True, ready
+assert ready["head_sha"] == head_sha, ready
+assert ready["reasons"] == [], ready
+assert ready["ci"]["state"] == "success", ready
+
+# 6. Negative CLI checks inside the same sandbox:
+#    - Stale head never reports success.
+stale_res = subprocess.run(
+    [*sandbox, "node", {str(argus_task_mjs)!r}, "wait", "ci", "--pr", "7", "--sha", "0" * 40, "--max", "1"],
+    capture_output=True, text=True,
+)
+assert stale_res.returncode == 10, stale_res.stdout + stale_res.stderr
+stale = json.loads(stale_res.stdout)
+assert stale["head_matches"] is False, stale
+assert stale["pr_head_sha"] == head_sha, stale
+
+#    - Wrong repository is rejected with policy_denied.
+wrong_repo = subprocess.run(
+    [*sandbox, "node", {str(argus_task_mjs)!r}, "pr-ready", "--pr", "7", "--repository", {OTHER_REPO_URL!r}],
+    capture_output=True, text=True,
+)
+assert wrong_repo.returncode == 1, wrong_repo.stdout + wrong_repo.stderr
+assert json.loads(wrong_repo.stderr.strip().splitlines()[-1])["error"]["code"] == "policy_denied", wrong_repo.stderr
+
+#    - Failed check diagnostics via mediated `ci-digest --sha <failed_sha>`.
+digest_res = subprocess.run(
+    [*sandbox, "node", {str(argus_task_mjs)!r}, "ci-digest", "--sha", {failed_sha!r}],
+    capture_output=True, text=True,
+)
+assert digest_res.returncode == 0, digest_res.stdout + digest_res.stderr
+digest = json.loads(digest_res.stdout)
+assert digest["failed_runs"] == 1, digest
+assert "AssertionError: controlled failure" in digest["excerpts"][0]["text"], digest
+
+# Complete WITHOUT repeating the PR URL in final text: proves immediate PR binding from deliver!
+print(json.dumps({{"type": "thread.started", "thread_id": "th-codex-mediated"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "CI passed and PR #7 is ready at exact head " + head_sha}}}}))
+"""
+            p = shim_bin / "codex"
+            p.write_text(codex_shim)
+            p.chmod(0o755)
+            gitleaks_shim = shim_bin / "gitleaks"
+            gitleaks_shim.write_text("#!/bin/sh\nexit 0\n")
+            gitleaks_shim.chmod(0o755)
+
+            docker = _LocalExecDocker(container_root, shim_bin)
+            runner = ContainerRunner(
+                docker,
+                settings.instance_id,
+                forbidden_values=[settings.bootstrap_token],
+            )
+            group_dir = f"{settings.options.workspaces_root}/{settings.instance_id}"
+            hooks = NativeAttemptHooks(
+                client,
+                group_dir=group_dir,
+                checkpoint_dir=str(tmp_path / "ckpt"),
+                prior_recheck_s=0,
+                git_ca_path=CA_CONTAINER_PATH,
+                host_git_ca_path=str(ca.path),
+                probe_repository=True,
+                relay_interval_s=0.1,
+            )
+            worker = Worker(
+                settings,
+                client,
+                NativeSessionFactory(),
+                runner,
+                hooks=hooks,
+                ca=ca,
+            )
+            await worker.run()
+
+            state = await admin._call("GET", f"/tasks/{task_id}")
+            assert state["state"] == "succeeded", (
+                str(state.get("error"))[-1500:],
+                state.get("progress_message"),
+                state.get("block_reason"),
+                state.get("state"),
+            )
+            # Pending -> green transition actually ran against the controlled forge.
+            branch = f"argus/task-{task_id[:8]}"
+            pushed_sha = _git_sync(bare_repo, "rev-parse", f"refs/heads/{branch}")
+            assert upstreams.check_run_polls.get(pushed_sha, 0) >= 2
+
+            # PR was bound via immediate `pr_opened` (not completion reconciliation),
+            # and `ci_passed` was relayed from the writable bridge `waiting.json` fallback!
+            events = await admin._call(
+                "GET", f"/events?subject_type=task&subject_id={task_id}"
+            )
+            event_kinds = [e["kind"] for e in events]
+            assert "task.pr_bound" not in event_kinds
+            progress_kinds = [
+                e["data"].get("kind") for e in events if e["kind"] == "task.progress"
+            ]
+            assert "pr_opened" in progress_kinds, progress_kinds
+            assert "ci_passed" in progress_kinds, progress_kinds
+
+            # No upstream call ever reached the wrong repository.
+            assert not any(
+                "other" in h["path"] and h["host"] in ("github.com", "api.github.com")
+                for h in upstreams.hits
+            )
+
+            # Full secret-isolation scan.
+            combined = "\n".join(
+                [
+                    json.dumps(docker.container_envs),
+                    json.dumps(docker.exec_envs),
+                    json.dumps(state),
+                    json.dumps(events),
                     caplog.text,
                 ]
             )

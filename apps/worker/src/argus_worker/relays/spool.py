@@ -278,6 +278,21 @@ class SpoolRelay(PollingRelay):
 
     # -- serving -------------------------------------------------------------------
 
+    def _admit_request(self, request: Any) -> Refusal | None:
+        del request
+        if self._served >= self.bridge.max_requests:
+            return Refusal(
+                "too_many",
+                f"at most {self.bridge.max_requests} {self.bridge.request_type}"
+                " requests per attempt",
+            )
+        self._served += 1
+        return None
+
+    def _refund_request(self, request: Any) -> None:
+        del request
+        self._served -= 1
+
     async def _serve(self, raw: str) -> None:
         label = self.bridge.label
         parsed = self.parse(raw)
@@ -301,15 +316,8 @@ class SpoolRelay(PollingRelay):
             return await fail(
                 Refusal("no_active_attempt", "the attempt is no longer active")
             )
-        if self._served >= self.bridge.max_requests:
-            return await fail(
-                Refusal(
-                    "too_many",
-                    f"at most {self.bridge.max_requests} {self.bridge.request_type}"
-                    " requests per attempt",
-                )
-            )
-        self._served += 1
+        if refusal := self._admit_request(request):
+            return await fail(refusal)
         spooled = await asyncio.to_thread(_read_spooled, self.spool, request)
         (self.spool / request.nonce).unlink(missing_ok=True)
         if isinstance(spooled, Refusal):
@@ -329,7 +337,9 @@ class SpoolRelay(PollingRelay):
         if not stored.get("ok"):
             retryable = bool(stored.get("retryable"))
             if retryable:
-                self._served -= 1  # a retryable failure does not use up the allowance
+                self._refund_request(
+                    request
+                )  # a retryable failure does not use up the allowance
             return await fail(
                 Refusal(
                     str(stored.get("code") or "upload_failed"),

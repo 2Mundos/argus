@@ -23,6 +23,7 @@ from argus_worker.relays.git_bridge import (
     GIT_PROTOCOL,
     GIT_RECEIPTS_FILE,
     GIT_REQUESTS_FILE,
+    GIT_RESPONSES_DIR,
     GIT_SPOOL_DIR,
     GIT_STATUS_FILE,
     PROHIBITED_TRAILER_RE,
@@ -742,3 +743,375 @@ async def test_symlink_spool_and_inactive_attempt_are_refused(tmp_path: Path) ->
     await relay.poll()
     assert _receipts(bridge_dir)[-1]["error"]["code"] == "no_active_attempt"
     assert _git_sync(ws, "rev-parse", "HEAD") == head_before
+
+
+async def test_forge_read_serves_allowlisted_reads_log_redirect_and_pr_published_hook(
+    tmp_path: Path,
+) -> None:
+    group_dir, _ws, _bare = await _make_repo_workspace(tmp_path)
+    bridge_dir = reset_git_bridge(group_dir, writable=True)
+    assert bridge_dir is not None
+
+    seen_requests: list[tuple[str, str, dict[str, str]]] = []
+    head_sha = "a" * 40
+
+    def forge_handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((request.method, str(request.url), dict(request.headers)))
+        if request.url.host == "api.github.com":
+            if request.url.path == "/repos/acme/widget/pulls/7":
+                return httpx.Response(
+                    200,
+                    json={"number": 7, "state": "open", "head": {"sha": head_sha}},
+                    headers={
+                        "Content-Type": "application/json",
+                        "Set-Cookie": "secret=nope",
+                        "X-RateLimit-Remaining": "4999",
+                    },
+                )
+            if request.url.path == f"/repos/acme/widget/commits/{head_sha}/check-runs":
+                return httpx.Response(
+                    200,
+                    json={
+                        "total_count": 1,
+                        "check_runs": [
+                            {
+                                "id": 10,
+                                "name": "ci",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ],
+                    },
+                    headers={
+                        "Content-Type": "application/json",
+                        "Link": '<https://api.github.com/next>; rel="last"',
+                    },
+                )
+            if request.url.path == "/repos/acme/widget/actions/jobs/55/logs":
+                return httpx.Response(
+                    302,
+                    headers={
+                        "Location": "https://pipelines.actions.githubusercontent.com/logs/55?sig=ok"
+                    },
+                )
+        if request.url.host == "pipelines.actions.githubusercontent.com":
+            # Signed storage hop must not receive GitHub API headers.
+            assert "x-github-api-version" not in {k.lower() for k in request.headers}
+            return httpx.Response(200, text="line 1\nAssertionError: boom\n")
+        return httpx.Response(404)
+
+    relay = GitBridgeRelay(
+        group_dir,
+        TASK_ID,
+        1,
+        lambda: True,
+        writable=True,
+        repository_url=REPO_URL,
+        git_identity=IDENTITY,
+        forge_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(forge_handler)
+        ),
+    )
+    relay.open()
+    status = json.loads((bridge_dir / GIT_STATUS_FILE).read_text())
+    assert "forge_read" in status["operations"]
+
+    _enqueue(
+        bridge_dir,
+        op="forge_read",
+        payload=json.dumps(
+            {"path": "/pulls/7", "repository": REPO_URL, "timeout_ms": 5000}
+        ).encode(),
+        request_id="1" * 32,
+        nonce="1" * 32,
+    )
+    _enqueue(
+        bridge_dir,
+        op="forge_read",
+        payload=json.dumps(
+            {
+                "path": f"/commits/{head_sha}/check-runs",
+                "query": {"page": "1", "per_page": "50"},
+                "repository": REPO_URL,
+            }
+        ).encode(),
+        request_id="2" * 32,
+        nonce="2" * 32,
+    )
+    _enqueue(
+        bridge_dir,
+        op="forge_read",
+        payload=json.dumps({"path": "/actions/jobs/55/logs"}).encode(),
+        request_id="3" * 32,
+        nonce="3" * 32,
+    )
+    await relay.poll()
+    recs = _receipts(bridge_dir)
+    assert len(recs) == 3
+
+    pr_rec, cr_rec, log_rec = recs
+    assert pr_rec["ok"] is True
+    assert pr_rec["op"] == "forge_read"
+    assert pr_rec["status"] == 200
+    assert "set-cookie" not in pr_rec["headers"]
+    assert pr_rec["headers"]["x-ratelimit-remaining"] == "4999"
+    pr_body = (bridge_dir / GIT_RESPONSES_DIR / pr_rec["response_file"]).read_bytes()
+    assert len(pr_body) == pr_rec["response_bytes"]
+    assert hashlib.sha256(pr_body).hexdigest() == pr_rec["response_sha256"]
+    assert json.loads(pr_body)["head"]["sha"] == head_sha
+
+    assert cr_rec["ok"] is True
+    cr_body = (bridge_dir / GIT_RESPONSES_DIR / cr_rec["response_file"]).read_bytes()
+    assert json.loads(cr_body)["check_runs"][0]["conclusion"] == "success"
+
+    assert log_rec["ok"] is True
+    log_body = (bridge_dir / GIT_RESPONSES_DIR / log_rec["response_file"]).read_text()
+    assert "AssertionError: boom" in log_body
+    assert all(m == "GET" for m, _, _ in seen_requests)
+
+    # Read allowance is separate from the 50-request write allowance.
+    for i in range(55):
+        rid = f"{i + 100:032x}"
+        _enqueue(
+            bridge_dir,
+            op="forge_read",
+            payload=json.dumps({"path": "/pulls/7"}).encode(),
+            request_id=rid,
+            nonce=rid,
+        )
+    await relay.poll()
+    assert len(_receipts(bridge_dir)) == 58
+    assert all(r["ok"] is True for r in _receipts(bridge_dir))
+
+
+@pytest.mark.parametrize(
+    ("payload", "want_code"),
+    [
+        (
+            {"path": "/pulls/7", "repository": "https://github.com/other/repo"},
+            "policy_denied",
+        ),
+        ({"path": "/pulls/7", "method": "POST"}, "policy_denied"),
+        (
+            {
+                "path": "/pulls/7",
+                "url": "https://api.github.com/repos/other/repo/pulls/1",
+            },
+            "policy_denied",
+        ),
+        (
+            {"path": "/pulls/7", "headers": {"Authorization": "Bearer x"}},
+            "policy_denied",
+        ),
+        ({"path": "/pulls/7/merge"}, "policy_denied"),
+        ({"path": "/contents/README.md"}, "policy_denied"),
+        ({"path": "/actions/secrets"}, "policy_denied"),
+        ({"path": "/pulls/../secrets"}, "policy_denied"),
+        ({"path": "/pulls/%37"}, "policy_denied"),
+        ({"path": "/pulls/7", "query": {"state": "open"}}, "policy_denied"),
+        ({"path": "/actions/runs", "query": {"evil": "1"}}, "policy_denied"),
+        ({"path": "/pulls/7", "unknown_key": 1}, "invalid_request"),
+        ({"path": "/pulls/7", "timeout_ms": "fast"}, "invalid_request"),
+    ],
+)
+async def test_forge_read_enforces_least_privilege_allowlist(
+    tmp_path: Path, payload: dict[str, Any], want_code: str
+) -> None:
+    group_dir, _ws, _bare = await _make_repo_workspace(tmp_path)
+    bridge_dir = reset_git_bridge(group_dir, writable=True)
+    assert bridge_dir is not None
+    upstream_hits: list[str] = []
+
+    def forge_handler(request: httpx.Request) -> httpx.Response:
+        upstream_hits.append(str(request.url))
+        return httpx.Response(200, json={})
+
+    relay = GitBridgeRelay(
+        group_dir,
+        TASK_ID,
+        1,
+        lambda: True,
+        writable=True,
+        repository_url=REPO_URL,
+        git_identity=IDENTITY,
+        forge_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(forge_handler)
+        ),
+    )
+    _enqueue(bridge_dir, op="forge_read", payload=json.dumps(payload).encode())
+    await relay.poll()
+    rec = _receipts(bridge_dir)[-1]
+    assert rec["ok"] is False
+    assert rec["error"]["code"] == want_code
+    assert not upstream_hits
+
+
+async def test_forge_read_rejects_read_only_redirects_oversize_and_maps_transport_errors(
+    tmp_path: Path,
+) -> None:
+    group_dir, _ws, _bare = await _make_repo_workspace(tmp_path)
+    bridge_dir = reset_git_bridge(group_dir, writable=True)
+    assert bridge_dir is not None
+
+    # 1. Read-only relay refuses forge_read with read_only_task.
+    ro_relay = GitBridgeRelay(
+        group_dir,
+        TASK_ID,
+        1,
+        lambda: True,
+        writable=False,
+        repository_url=REPO_URL,
+        git_identity=IDENTITY,
+    )
+    _enqueue(
+        bridge_dir,
+        op="forge_read",
+        payload=json.dumps({"path": "/pulls/7"}).encode(),
+        request_id="a" * 32,
+        nonce="a" * 32,
+    )
+    await ro_relay.poll()
+    assert _receipts(bridge_dir)[-1]["error"]["code"] == "read_only_task"
+
+    # 2. Disallowed redirects, 401/403 body stripping, oversize, timeout, transport error.
+    mode = {"kind": "json_redirect"}
+
+    def forge_handler(request: httpx.Request) -> httpx.Response:
+        k = mode["kind"]
+        if k == "json_redirect":
+            return httpx.Response(302, headers={"Location": "https://evil.example/x"})
+        if k == "bad_log_redirect":
+            return httpx.Response(
+                302, headers={"Location": "https://evil.example/log?sig=1"}
+            )
+        if k == "auth_error":
+            return httpx.Response(403, text="secret gateway error body with token")
+        if k == "oversize":
+            return httpx.Response(
+                200, headers={"Content-Length": str(10 * 1024 * 1024)}, text="x"
+            )
+        if k == "timeout":
+            raise httpx.ReadTimeout("timed out")
+        if k == "transport":
+            raise httpx.ConnectError(
+                "connection refused to http://user:secretpw@proxy:10256"
+            )
+        return httpx.Response(200, json={})
+
+    bridge_dir = reset_git_bridge(group_dir, writable=True)
+    assert bridge_dir is not None
+    relay = GitBridgeRelay(
+        group_dir,
+        TASK_ID,
+        1,
+        lambda: True,
+        writable=True,
+        repository_url=REPO_URL,
+        git_identity=IDENTITY,
+        forge_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(forge_handler)
+        ),
+    )
+
+    for idx, (k, path) in enumerate(
+        [
+            ("json_redirect", "/pulls/7"),
+            ("bad_log_redirect", "/actions/jobs/55/logs"),
+            ("auth_error", "/pulls/7"),
+            ("oversize", "/pulls/7"),
+            ("timeout", "/pulls/7"),
+            ("transport", "/pulls/7"),
+        ],
+        start=1,
+    ):
+        mode["kind"] = k
+        rid = f"{idx:032x}"
+        _enqueue(
+            bridge_dir,
+            op="forge_read",
+            payload=json.dumps({"path": path}).encode(),
+            request_id=rid,
+            nonce=rid,
+        )
+        await relay.poll()
+
+    recs = _receipts(bridge_dir)
+    assert recs[0]["ok"] is False and recs[0]["error"]["code"] == "policy_denied"
+    assert recs[1]["ok"] is False and recs[1]["error"]["code"] == "policy_denied"
+    # 403 returns status 403 with empty body (gateway body stripped).
+    assert recs[2]["ok"] is True
+    assert recs[2]["status"] == 403
+    assert recs[2]["response_bytes"] == 0
+    assert recs[2]["response_file"] is None
+    assert recs[3]["ok"] is False and recs[3]["error"]["code"] == "limit_exceeded"
+    assert recs[4]["ok"] is False and recs[4]["error"]["code"] == "forge_timeout"
+    assert recs[4]["error"]["retryable"] is True
+    assert recs[5]["ok"] is False and recs[5]["error"]["code"] == "forge_transport"
+    assert recs[5]["error"]["retryable"] is True
+    # Raw proxy URL / password from exception must never leak into the receipt.
+    assert "secretpw" not in json.dumps(recs[5])
+
+
+async def test_publish_invokes_on_pr_published_callback(tmp_path: Path) -> None:
+    group_dir, ws, bare = await _make_repo_workspace(tmp_path)
+    bridge_dir = reset_git_bridge(group_dir, writable=True)
+    assert bridge_dir is not None
+
+    from argus_worker.workspace.git import default_git
+
+    async def local_remote_git(args: list[str], cwd: str, ceiling: str) -> str:
+        rewritten = [str(bare) if a == "origin" else a for a in args]
+        return await default_git(rewritten, cwd, ceiling)
+
+    def forge_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/repos/acme/widget":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if request.method == "GET" and request.url.path == "/repos/acme/widget/pulls":
+            return httpx.Response(200, json=[])
+        if request.method == "POST" and request.url.path == "/repos/acme/widget/pulls":
+            return httpx.Response(
+                201,
+                json={
+                    "number": 42,
+                    "html_url": "https://github.com/acme/widget/pull/42",
+                },
+            )
+        return httpx.Response(404)
+
+    published: list[tuple[int, str, str]] = []
+
+    async def on_published(number: int, url: str, head_sha: str) -> None:
+        published.append((number, url, head_sha))
+
+    relay = GitBridgeRelay(
+        group_dir,
+        TASK_ID,
+        1,
+        lambda: True,
+        writable=True,
+        repository_url=REPO_URL,
+        git_identity=IDENTITY,
+        remote_git=local_remote_git,
+        forge_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(forge_handler)
+        ),
+        on_pr_published=on_published,
+    )
+    (ws / "runbook.md").write_text("# Runbook\nbound\n")
+    _enqueue(
+        bridge_dir,
+        op="commit",
+        payload=b"docs: bind pr",
+        extra={"all": False, "paths": ["runbook.md"]},
+    )
+    await relay.poll()
+    sha = _receipts(bridge_dir)[-1]["sha"]
+    _enqueue(
+        bridge_dir,
+        op="publish",
+        payload=json.dumps(
+            {"expected_head": sha, "base": "main", "title": "Bound PR", "body": ""}
+        ).encode(),
+    )
+    await relay.poll()
+    assert published == [(42, "https://github.com/acme/widget/pull/42", sha)]

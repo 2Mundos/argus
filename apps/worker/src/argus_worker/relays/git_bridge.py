@@ -24,18 +24,22 @@ refused even if a request is injected. Host git always runs hardened (`core.hook
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import ssl
 import stat
 import tempfile
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import httpx2 as httpx
 from argus_worker.delivery import GitIdentity
@@ -78,14 +82,107 @@ GIT_REQUESTS_FILE = "argus-task-git.jsonl"
 GIT_RECEIPTS_FILE = "argus-task-git-receipts.jsonl"
 GIT_STATUS_FILE = "argus-task-git-status.json"
 GIT_SPOOL_DIR = "argus-task-git-spool"
+GIT_RESPONSES_DIR = "argus-task-git-responses"
 GIT_PROTOCOL = 1
 GIT_CAPABILITY = "git-write"
-GIT_OPERATIONS = ("commit", "sync", "publish")
+GIT_OPERATIONS = ("commit", "sync", "publish", "forge_read")
 GIT_MAX_BYTES = 262_144  # 256 KiB (PR body limit)
 COMMIT_MESSAGE_MAX_BYTES = 65_536
 MAX_STAGE_PATHS = 500
 MAX_PATH_LEN = 512
+FORGE_READ_MAX_REQUESTS = 1000
+FORGE_READ_MAX_JSON_BYTES = 2 * 1024 * 1024  # 2 MiB
+FORGE_READ_MAX_LOG_BYTES = 4 * 1024 * 1024  # 4 MiB
+FORGE_READ_ERROR_BODY_BYTES = 4096
+FORGE_READ_MIN_TIMEOUT_MS = 500
+FORGE_READ_MAX_TIMEOUT_MS = 15_000
+FORGE_READ_DEFAULT_TIMEOUT_MS = 10_000
+FORGE_READ_MAX_REDIRECT_HOPS = 3
 _SHA40 = re.compile(r"^[0-9a-f]{40}$")
+_SHA_HEX = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_ISO_TS = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$"
+)
+_SAFE_TOKEN = re.compile(r"^[a-z_]{1,32}$")
+_FORGE_READ_ALLOWED_HEADERS = (
+    "content-type",
+    "link",
+    "x-total-count",
+    "x-ratelimit-remaining",
+    "retry-after",
+)
+_FORGE_READ_ALLOWED_KEYS = frozenset({"path", "query", "repository", "timeout_ms"})
+_FORGE_READ_FORBIDDEN_KEYS = frozenset(
+    {
+        "method",
+        "url",
+        "headers",
+        "body",
+        "host",
+        "origin",
+        "proxy",
+        "token",
+        "authorization",
+    }
+)
+_GITHUB_LOG_STORAGE_HOSTS = (
+    ".actions.githubusercontent.com",
+    ".blob.core.windows.net",
+)
+_FORGE_READ_PATHS: tuple[tuple[re.Pattern[str], frozenset[str], bool], ...] = (
+    # PR metadata (head SHA, state, merged, mergeability)
+    (re.compile(r"^/pulls/[1-9][0-9]{0,9}$"), frozenset(), False),
+    # PR reviews (changes_requested, wait review)
+    (
+        re.compile(r"^/pulls/[1-9][0-9]{0,9}/reviews$"),
+        frozenset({"page", "per_page", "limit"}),
+        False,
+    ),
+    # PR / issue comments (reviewFindings, wait review)
+    (
+        re.compile(r"^/issues/[1-9][0-9]{0,9}/comments$"),
+        frozenset({"page", "per_page", "limit", "since"}),
+        False,
+    ),
+    # GitHub check runs for exact commit SHA
+    (
+        re.compile(r"^/commits/[0-9a-fA-F]{7,64}/check-runs$"),
+        frozenset({"page", "per_page"}),
+        False,
+    ),
+    # Combined commit status
+    (
+        re.compile(r"^/commits/[0-9a-fA-F]{7,64}/status$"),
+        frozenset({"per_page", "limit"}),
+        False,
+    ),
+    # Paginated commit statuses (Gitea reviewSignals)
+    (
+        re.compile(r"^/commits/[0-9a-fA-F]{7,64}/statuses$"),
+        frozenset({"page", "per_page", "limit"}),
+        False,
+    ),
+    # Gitea commit statuses
+    (re.compile(r"^/statuses/[0-9a-fA-F]{7,64}$"), frozenset(), False),
+    # Actions workflow runs (ci-digest / failureDiagnostics)
+    (
+        re.compile(r"^/actions/runs$"),
+        frozenset(
+            {"head_sha", "branch", "status", "event", "page", "per_page", "limit"}
+        ),
+        False,
+    ),
+    # Single workflow run (ci-digest --run-id)
+    (re.compile(r"^/actions/runs/[1-9][0-9]{0,18}$"), frozenset(), False),
+    # Workflow run jobs (ci-digest / failureDiagnostics)
+    (
+        re.compile(r"^/actions/runs/[1-9][0-9]{0,18}/jobs$"),
+        frozenset({"page", "per_page", "limit"}),
+        False,
+    ),
+    # Failed job logs (ci-digest / failureDiagnostics; bounded with strict redirect allowlist)
+    (re.compile(r"^/actions/jobs/[1-9][0-9]{0,18}/logs$"), frozenset(), True),
+)
 
 # Keep in lockstep with `packages/worker-tools/engines/commit_attribution.py`
 # (verified by a parity test).
@@ -183,6 +280,7 @@ def reset_git_bridge(group_dir: str | Path, *, writable: bool) -> Path | None:
     bridge.mkdir(mode=0o777)
     bridge.chmod(0o777)
     reset_spool(bridge, GIT_SPOOL_DIR)
+    reset_spool(bridge, GIT_RESPONSES_DIR)
     reset_relay_file(bridge / GIT_REQUESTS_FILE)
     reset_relay_file(bridge / GIT_RECEIPTS_FILE)
     return bridge
@@ -469,6 +567,309 @@ class _ForgeProxyClient:
             "POST", f"/issues/{number}/comments", json_body={"body": body}
         )
 
+    async def read_allowlisted(
+        self,
+        path: str,
+        query: dict[str, str],
+        *,
+        timeout_ms: int,
+        is_logs: bool,
+    ) -> tuple[int, dict[str, str], bytes] | Refusal:
+        """Execute one strictly read-only GET for an allowlisted repository path over the
+        attempt's Credential Proxy, returning `(status, filtered_headers, body)` or a Refusal."""
+        url = self._api_url(path)
+        max_bytes = FORGE_READ_MAX_LOG_BYTES if is_logs else FORGE_READ_MAX_JSON_BYTES
+        headers = self._headers()
+        if is_logs:
+            headers = {**headers, "Accept": "*/*"}
+        timeout_s = timeout_ms / 1000.0
+        try:
+            async with self._client() as client:
+                current_url = url
+                current_params: dict[str, str] | None = query or None
+                current_headers = headers
+                for hop in range(FORGE_READ_MAX_REDIRECT_HOPS + 1):
+                    async with client.stream(
+                        "GET",
+                        current_url,
+                        params=current_params,
+                        headers=current_headers,
+                        timeout=timeout_s,
+                        follow_redirects=False,
+                    ) as res:
+                        status = res.status_code
+                        if status in (301, 302, 303, 307, 308):
+                            location = res.headers.get("location")
+                            if not is_logs:
+                                return Refusal(
+                                    "policy_denied",
+                                    "redirect refused (API redirects are never followed)",
+                                )
+                            if hop >= FORGE_READ_MAX_REDIRECT_HOPS:
+                                return Refusal("policy_denied", "too many redirects")
+                            if not location:
+                                return Refusal(
+                                    "bad_response",
+                                    "redirect without a valid location",
+                                )
+                            next_url = urljoin(current_url, location)
+                            if not _is_allowed_log_redirect(next_url, self.repo):
+                                return Refusal(
+                                    "policy_denied",
+                                    "redirect outside the allowlisted forge log storage refused",
+                                )
+                            current_url = next_url
+                            current_params = None
+                            # Never forward API headers or credentials across signed-storage redirects.
+                            current_headers = {
+                                "Accept": "*/*",
+                                "User-Agent": "argus-worker",
+                            }
+                            continue
+                        filtered_headers = {
+                            k: v
+                            for k in _FORGE_READ_ALLOWED_HEADERS
+                            if (v := res.headers.get(k)) is not None
+                        }
+                        if status in (401, 403):
+                            # Never echo auth/gateway error bodies.
+                            return status, filtered_headers, b""
+                        cap = (
+                            FORGE_READ_ERROR_BODY_BYTES if status >= 400 else max_bytes
+                        )
+                        declared = res.headers.get("content-length")
+                        if (
+                            status < 400
+                            and declared is not None
+                            and declared.isdigit()
+                            and int(declared) > cap
+                        ):
+                            return Refusal(
+                                "limit_exceeded",
+                                f"forge response exceeds {cap} byte limit",
+                            )
+                        chunks: list[bytes] = []
+                        total = 0
+                        async for chunk in res.aiter_bytes():
+                            total += len(chunk)
+                            if total > cap:
+                                if status >= 400:
+                                    keep = cap - (total - len(chunk))
+                                    if keep > 0:
+                                        chunks.append(chunk[:keep])
+                                    break
+                                return Refusal(
+                                    "limit_exceeded",
+                                    f"forge response exceeds {cap} byte limit",
+                                )
+                            chunks.append(chunk)
+                        return status, filtered_headers, b"".join(chunks)
+                return Refusal("policy_denied", "too many redirects")
+        except httpx.TimeoutException:
+            return Refusal("forge_timeout", "forge read timed out", retryable=True)
+        except (httpx.HTTPError, OSError) as err:
+            return Refusal(
+                "forge_transport",
+                f"forge transport error ({type(err).__name__})",
+                retryable=True,
+            )
+        except RuntimeError as err:
+            return Refusal("forge_transport", str(err)[:200], retryable=False)
+
+
+def _is_allowed_log_redirect(next_url: str, repo: Any) -> bool:
+    """Only allow HTTPS redirects without userinfo to GitHub signed job-log storage
+    or to the same allowlisted Gitea repository namespace."""
+    parts = urlsplit(next_url)
+    if (
+        parts.scheme != "https"
+        or parts.username
+        or parts.password
+        or not parts.hostname
+    ):
+        return False
+    host = parts.hostname.lower()
+    if repo.provider == "github":
+        return bool(parts.query) and any(
+            host.endswith(suffix) for suffix in _GITHUB_LOG_STORAGE_HOSTS
+        )
+    origin = f"{parts.scheme}://{parts.netloc}"
+    if origin != repo.origin:
+        return False
+    pathname = parts.path
+    if (
+        not pathname.startswith("/")
+        or pathname.startswith("//")
+        or any(bad in pathname.lower() for bad in ("\\", "#", "%2e", "%2f", "%5c"))
+        or any(seg in (".", "..") for seg in pathname.split("/"))
+    ):
+        return False
+    api_prefix = f"/api/v1/repos/{repo.owner}/{repo.repo}"
+    web_prefix = f"/{repo.owner}/{repo.repo}"
+    return pathname in (api_prefix, web_prefix) or pathname.startswith(
+        (f"{api_prefix}/", f"{web_prefix}/")
+    )
+
+
+def _validate_forge_query_value(key: str, raw: Any) -> str | Refusal:
+    if not isinstance(raw, str) or not raw or len(raw) > 256:
+        return Refusal(
+            "invalid_request", f"query parameter {key} must be a non-empty string"
+        )
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
+        return Refusal(
+            "invalid_request", f"query parameter {key} contains control characters"
+        )
+    if key == "page":
+        if not raw.isdigit() or not (1 <= int(raw) <= 500):
+            return Refusal("invalid_request", "page must be an integer in 1..500")
+        return raw
+    if key in ("per_page", "limit"):
+        if not raw.isdigit() or not (1 <= int(raw) <= 100):
+            return Refusal("invalid_request", f"{key} must be an integer in 1..100")
+        return raw
+    if key == "head_sha":
+        if not _SHA_HEX.fullmatch(raw):
+            return Refusal(
+                "invalid_request", "head_sha must be 7-64 hexadecimal characters"
+            )
+        return raw.lower()
+    if key == "since":
+        if not _ISO_TS.fullmatch(raw):
+            return Refusal(
+                "invalid_request", "since must be an ISO 8601 date or timestamp"
+            )
+        return raw
+    if key == "branch":
+        if not validate_branch_name(raw):
+            return Refusal("invalid_request", "branch must be a valid branch name")
+        return raw
+    if key in ("status", "event"):
+        if not _SAFE_TOKEN.fullmatch(raw):
+            return Refusal("invalid_request", f"{key} has an invalid value")
+        return raw
+    return Refusal("policy_denied", f"query parameter {key} is not allowed")
+
+
+def validate_forge_read_payload(
+    payload: Any, expected_repository_url: str
+) -> tuple[str, dict[str, str], int, bool] | Refusal:
+    """Validate one `forge_read` request payload against the closed read-only allowlist."""
+    if not isinstance(payload, dict):
+        return Refusal("invalid_request", "forge_read payload must be a JSON object")
+    forbidden = sorted(_FORGE_READ_FORBIDDEN_KEYS.intersection(payload.keys()))
+    if forbidden:
+        return Refusal(
+            "policy_denied",
+            f"forbidden field(s) in forge_read request: {', '.join(forbidden)}",
+        )
+    unknown = sorted(set(payload.keys()) - _FORGE_READ_ALLOWED_KEYS)
+    if unknown:
+        return Refusal(
+            "invalid_request",
+            f"unknown field(s) in forge_read request: {', '.join(unknown)}",
+        )
+    req_repo = payload.get("repository")
+    if req_repo is not None and (
+        not isinstance(req_repo, str)
+        or not req_repo
+        or has_credentials(req_repo)
+        or not same_repository_remote(req_repo, expected_repository_url)
+    ):
+        return Refusal(
+            "policy_denied",
+            "repository does not match the task's allowlisted repository",
+        )
+    raw_path = payload.get("path")
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path
+        or len(raw_path) > 256
+        or not raw_path.isascii()
+        or any(ch in raw_path for ch in ("%", "\\", "?", "#", " ", "\t", "\r", "\n"))
+        or ".." in raw_path
+        or "//" in raw_path
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_path)
+    ):
+        return Refusal(
+            "policy_denied", "path is not in the mediated forge read allowlist"
+        )
+    matched: tuple[frozenset[str], bool] | None = None
+    for pattern, allowed_query, is_logs in _FORGE_READ_PATHS:
+        if pattern.fullmatch(raw_path):
+            matched = (allowed_query, is_logs)
+            break
+    if matched is None:
+        return Refusal(
+            "policy_denied", "path is not in the mediated forge read allowlist"
+        )
+    allowed_query, is_logs = matched
+    raw_query = payload.get("query")
+    clean_query: dict[str, str] = {}
+    if raw_query is not None:
+        if not isinstance(raw_query, dict):
+            return Refusal("invalid_request", "query must be an object")
+        for key, val in raw_query.items():
+            if not isinstance(key, str) or key not in allowed_query:
+                return Refusal(
+                    "policy_denied",
+                    f"query parameter {key!r} is not allowed for this path",
+                )
+            checked = _validate_forge_query_value(key, val)
+            if isinstance(checked, Refusal):
+                return checked
+            clean_query[key] = checked
+    raw_timeout = payload.get("timeout_ms")
+    if raw_timeout is None:
+        timeout_ms = FORGE_READ_DEFAULT_TIMEOUT_MS
+    elif type(raw_timeout) is not int or raw_timeout < 1:
+        return Refusal("invalid_request", "timeout_ms must be a positive integer")
+    else:
+        timeout_ms = max(
+            FORGE_READ_MIN_TIMEOUT_MS, min(FORGE_READ_MAX_TIMEOUT_MS, raw_timeout)
+        )
+    return raw_path, clean_query, timeout_ms, is_logs
+
+
+def _write_response_file(
+    bridge_dir: Path, nonce: str, body: bytes
+) -> tuple[str, int, str]:
+    """Write a mediated response body into `<bridge_dir>/argus-task-git-responses/<name>`
+    without ever following a symlink. Returns `(filename, byte_len, sha256)`."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    digest = hashlib.sha256(body).hexdigest()
+    name = f"{nonce}-{secrets.token_hex(8)}"
+    temp = f".tmp-{os.getpid()}-{secrets.token_hex(8)}"
+    b_fd = os.open(bridge_dir, dir_flags)
+    try:
+        r_fd = os.open(GIT_RESPONSES_DIR, dir_flags, dir_fd=b_fd)
+    except BaseException:
+        os.close(b_fd)
+        raise
+    try:
+        fd = os.open(
+            temp,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=r_fd,
+        )
+        try:
+            view = memoryview(body)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+        finally:
+            os.close(fd)
+        os.rename(temp, name, src_dir_fd=r_fd, dst_dir_fd=r_fd)
+        return name, len(body), digest
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp, dir_fd=r_fd)
+        raise
+    finally:
+        os.close(r_fd)
+        os.close(b_fd)
+
 
 def _undo_note_body(
     reason: str, branch: str, old_head: str, new_head: str, rebased: bool
@@ -522,6 +923,7 @@ class GitBridgeRelay(SpoolRelay):
         pr_body_refs_only: bool = False,
         review_before_pr: bool = False,
         forge_client_factory: Callable[[], httpx.AsyncClient] | None = None,
+        on_pr_published: Callable[[int, str, str], Awaitable[None]] | None = None,
         now: Clock | None = None,
     ) -> None:
         self.group_dir = str(group_dir)
@@ -535,7 +937,9 @@ class GitBridgeRelay(SpoolRelay):
         self._pr_body_refs_only = pr_body_refs_only
         self._review_before_pr = review_before_pr
         self._forge_client_factory = forge_client_factory
+        self._on_pr_published = on_pr_published
         self._last_rebase: tuple[str, str] | None = None
+        self._read_served = 0
         bridge_dir = git_bridge_path(group_dir)
         super().__init__(
             bridge_dir,
@@ -549,6 +953,23 @@ class GitBridgeRelay(SpoolRelay):
 
     def _build(self, rec: dict[str, Any], base: SpoolRequest) -> Any:
         return _build(rec, base)
+
+    def _admit_request(self, request: Any) -> Refusal | None:
+        if isinstance(request, GitBridgeRequest) and request.op == "forge_read":
+            if self._read_served >= FORGE_READ_MAX_REQUESTS:
+                return Refusal(
+                    "too_many",
+                    f"at most {FORGE_READ_MAX_REQUESTS} forge_read requests per attempt",
+                )
+            self._read_served += 1
+            return None
+        return super()._admit_request(request)
+
+    def _refund_request(self, request: Any) -> None:
+        if isinstance(request, GitBridgeRequest) and request.op == "forge_read":
+            self._read_served -= 1
+            return
+        super()._refund_request(request)
 
     def _offer(self) -> dict[str, Any]:
         branch = ""
@@ -702,11 +1123,80 @@ class GitBridgeRelay(SpoolRelay):
             return await self._do_sync(data)
         if op == "publish":
             return await self._do_publish(data)
+        if op == "forge_read":
+            return await self._do_forge_read(req, data)
         return {
             "ok": False,
             "code": "invalid_request",
             "message": f"unsupported git bridge op: {op}",
             "retryable": False,
+        }
+
+    # -- forge_read (strictly read-only allowlisted GET over host Credential Proxy) -
+
+    async def _do_forge_read(self, req: dict[str, Any], data: bytes) -> GitBridgeStored:
+        if not self.repository_url or has_credentials(self.repository_url):
+            return {
+                "ok": False,
+                "code": "workspace_invalid",
+                "message": "task repository URL is missing or carries credentials",
+                "retryable": False,
+            }
+        try:
+            payload = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return {
+                "ok": False,
+                "code": "invalid_request",
+                "message": "forge_read payload must be a JSON object",
+                "retryable": False,
+            }
+        validated = validate_forge_read_payload(payload, self.repository_url)
+        if isinstance(validated, Refusal):
+            return {
+                "ok": False,
+                "code": validated.code,
+                "message": validated.message,
+                "retryable": validated.retryable,
+            }
+        path, query, timeout_ms, is_logs = validated
+        outcome = await self._forge().read_allowlisted(
+            path, query, timeout_ms=timeout_ms, is_logs=is_logs
+        )
+        if isinstance(outcome, Refusal):
+            return {
+                "ok": False,
+                "code": outcome.code,
+                "message": outcome.message,
+                "retryable": outcome.retryable,
+            }
+        status, headers, body = outcome
+        if body:
+            try:
+                resp_file, resp_bytes, resp_sha = await asyncio.to_thread(
+                    _write_response_file, self.dir, str(req["nonce"]), body
+                )
+            except OSError:
+                return {
+                    "ok": False,
+                    "code": "unsafe_spool",
+                    "message": "response directory is unavailable or unsafe",
+                    "retryable": False,
+                }
+        else:
+            resp_file, resp_bytes, resp_sha = (
+                None,
+                0,
+                hashlib.sha256(b"").hexdigest(),
+            )
+        return {
+            "ok": True,
+            "op": "forge_read",
+            "status": status,
+            "headers": headers,
+            "response_file": resp_file,
+            "response_bytes": resp_bytes,
+            "response_sha256": resp_sha,
         }
 
     # -- commit ---------------------------------------------------------------------
@@ -1306,11 +1796,22 @@ class GitBridgeRelay(SpoolRelay):
             except Exception:
                 undo_status = "failed"
 
+        pr_url = pr.get("html_url") or pr.get("url")
+        pr_number = pr.get("number")
+        if (
+            self._on_pr_published is not None
+            and isinstance(pr_number, int)
+            and isinstance(pr_url, str)
+            and pr_url
+        ):
+            with contextlib.suppress(Exception):
+                await self._on_pr_published(pr_number, pr_url, head)
+
         result: dict[str, Any] = {
             "ok": True,
             "op": "publish",
-            "url": pr.get("html_url") or pr.get("url"),
-            "number": pr.get("number"),
+            "url": pr_url,
+            "number": pr_number,
             "head_sha": head,
             "branch": branch,
             "base": base,
@@ -1324,6 +1825,7 @@ class GitBridgeRelay(SpoolRelay):
 
 __all__ = [
     "COMMIT_MESSAGE_MAX_BYTES",
+    "FORGE_READ_MAX_REQUESTS",
     "GIT_BRIDGE",
     "GIT_BRIDGE_DIR_NAME",
     "GIT_BRIDGE_ENV",
@@ -1333,6 +1835,7 @@ __all__ = [
     "GIT_PROTOCOL",
     "GIT_RECEIPTS_FILE",
     "GIT_REQUESTS_FILE",
+    "GIT_RESPONSES_DIR",
     "GIT_SPOOL_DIR",
     "GIT_STATUS_FILE",
     "PROHIBITED_TRAILER_RE",
@@ -1345,5 +1848,6 @@ __all__ = [
     "parse_git_bridge_request",
     "reset_git_bridge",
     "validate_branch_name",
+    "validate_forge_read_payload",
     "validate_stage_path_in_workspace",
 ]

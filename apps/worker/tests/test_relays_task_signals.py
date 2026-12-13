@@ -285,3 +285,45 @@ async def test_relay_posts_the_waiting_milestone_once_with_the_attempt(
             "data": {"on": "ci", "ref": "#412", "since": RECORD["since"]},
         }
     ]
+
+
+async def test_reads_waiting_from_git_bridge_fallback_and_rejects_symlink(
+    tmp_path: Path,
+) -> None:
+    root, _signals = group(tmp_path)
+    bridge = Path(root) / "argus-task-git-bridge"
+    bridge.mkdir()
+    wfile = bridge / "waiting.json"
+    wfile.write_text(
+        json.dumps(
+            {
+                **RECORD,
+                "sha": SHA,
+                "outcome": {"state": "success", "failed": []},
+            }
+        )
+    )
+    mtime_s = (NOW - 60_000) / 1000
+    os.utime(wfile, (mtime_s, mtime_s))
+    posted: list[dict[str, Any]] = []
+
+    async def post(body: dict[str, Any]) -> None:
+        posted.append(body)
+
+    relay = TaskSignalsRelay(root, TASK, 3, NOW - 120_000, post, now=lambda: NOW)
+    await relay.poll()
+    assert posted == [
+        {
+            "attempt": 3,
+            "kind": "ci_passed",
+            "message": f"CI passed at {SHA[:7]}",
+            "data": {"sha": SHA},
+        }
+    ]
+
+    # A symlinked waiting.json in the bridge directory is refused.
+    target = tmp_path / "outside.json"
+    target.write_text(json.dumps(RECORD))
+    (bridge / "waiting.json").unlink()
+    (bridge / "waiting.json").symlink_to(target)
+    assert await read_waiting(str(root), TASK, NOW, NOW - 120_000) is None

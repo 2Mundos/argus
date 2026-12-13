@@ -656,16 +656,21 @@ class PrChecker:
         ttl = UNKNOWN_CACHE_S if hit[1].pr_state == PrState.UNKNOWN else CACHE_S
         return hit[1] if time.monotonic() - hit[0] < ttl else None
 
-    async def snapshot(self, conn: aiosqlite.Connection, ref: PrRef) -> ForgeSnapshot:
-        hit = self._fresh(ref)
-        if hit is not None:
-            return hit
+    async def snapshot(
+        self, conn: aiosqlite.Connection, ref: PrRef, *, fresh: bool = False
+    ) -> ForgeSnapshot:
+        if not fresh:
+            hit = self._fresh(ref)
+            if hit is not None:
+                return hit
         login = await self.login(conn, ref)
-        return await self.snapshot_resolved(ref, login)
+        return await self.snapshot_resolved(ref, login, fresh=fresh)
 
     async def snapshot_resolved(
-        self, ref: PrRef, login: tuple[str, str] | None
+        self, ref: PrRef, login: tuple[str, str] | None, *, fresh: bool = False
     ) -> ForgeSnapshot:
+        if fresh:
+            return await self._fly(ref, login)
         hit = self._fresh(ref)
         if hit is not None:
             return hit
@@ -1666,7 +1671,11 @@ def _checklist(task: Task) -> DeliveryChecklist | None:
 
 
 async def delivery_of(
-    conn: aiosqlite.Connection, checker: PrChecker, task: Task
+    conn: aiosqlite.Connection,
+    checker: PrChecker,
+    task: Task,
+    *,
+    fresh: bool = False,
 ) -> Delivery | None:
     """None when the task names no unambiguous PR, or when the PR it names cannot be
     its deliverable (it predates the task, or it is on another branch). Called with a
@@ -1674,7 +1683,7 @@ async def delivery_of(
     ref = await reference(conn, task)
     if ref is None:
         return None
-    snap = await checker.snapshot(conn, ref)
+    snap = await checker.snapshot(conn, ref, fresh=fresh)
     bound = orchestrator_bound(task, ref, snap)
     follow_up = bound and await follow_up_bound(conn, task, ref, snap)
     if (

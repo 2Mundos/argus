@@ -760,19 +760,40 @@ filesystem:
     directory `<group_dir>/argus-task-git-bridge` (`CodexEngine` fails closed if any
     writable root names `.git` or overlaps the workspace or its parent).
 - **Narrowly scoped host git bridge.** `GitBridgeRelay`
-  (`apps/worker/src/argus_worker/relays/git_bridge.py`, wired in `hooks.py`) serves three
-  host-validated operations (`commit`, `sync`, `publish`) over
+  (`apps/worker/src/argus_worker/relays/git_bridge.py`, wired in `hooks.py`) serves four
+  host-validated operations (`commit`, `sync`, `publish`, `forge_read`) over
   `<group_dir>/argus-task-git-bridge` using the `SpoolRelay` protocol (`O_NOFOLLOW`,
   single-link regular files, exact `task_id`/`attempt`, SHA-256 verification). Before
-  every operation it verifies `repository:write`, the fixed task workspace path (never
-  caller-supplied), inert `.git/config`, fixed `core.hooksPath`
-  (`/usr/local/lib/argus/git-hooks`), exact task branch `refs/heads/argus/task-<id8>`,
-  host-resolved git identity, prohibited attribution trailers (`commit_attribution.py`
-  parity), validated relative staging paths (never `.git` or escaping symlinks), and no
-  raw credentials (remote git and PR calls route exclusively through the attempt's
-  Credential Proxy). Pre-push checks (`scripts/check_paths.py`, `make check-changed`,
-  `gitleaks`, `make secret-scan`) continue executing inside the sandboxed container
-  between `sync` and `publish`. See [task helpers](task-helpers.spec.md) 3.13.
+  every write operation (`commit`, `sync`, `publish`, capped at 50 per attempt) it
+  verifies `repository:write`, the fixed task workspace path (never caller-supplied),
+  inert `.git/config`, fixed `core.hooksPath` (`/usr/local/lib/argus/git-hooks`), exact
+  task branch `refs/heads/argus/task-<id8>`, host-resolved git identity, prohibited
+  attribution trailers (`commit_attribution.py` parity), validated relative staging paths
+  (never `.git` or escaping symlinks), and no raw credentials (remote git and PR calls
+  route exclusively through the attempt's Credential Proxy). Pre-push checks
+  (`scripts/check_paths.py`, `make check-changed`, `gitleaks`, `make secret-scan`)
+  continue executing inside the sandboxed container between `sync` and `publish`. Upon PR
+  creation/update, `GitBridgeRelay` invokes `hooks.py` to post `pr_opened` immediately so
+  PR binding happens before CI observation.
+- **Mediated CI observation and `pr-ready` (`forge_read`, 2026-12-13).** On `v0.35.0`
+  (native Codex task `0a76801d`), bridged `argus-task deliver` opened PR #731 while
+  `argus-task wait ci` hit `network_error` and `argus-task pr-ready` failed with `EPERM`
+  because only `deliver` used the host bridge and all read commands called in-sandbox
+  `createGatewayFetch` inside Codex's network-isolated bwrap/seccomp sandbox (and
+  `waiting.json` could not be written to read-only `.git/argus`). `GitBridgeRelay` now
+  serves a strictly read-only `forge_read` operation (separate 1000-request per-attempt
+  allowance, hardcoded `GET` only, closed allowlist of 11 repo-scoped read paths and typed
+  query parameters bound to the attempt's own repository, bounded timeouts/sizes, stripped
+  401/403 bodies and non-allowlisted headers, log redirects restricted to signed storage
+  hosts, symlink-safe `argus-task-git-responses/` files) routed through the host
+  Credential Proxy. `argus-task` (`wait`, `pr-ready`, `ci-digest`) uses `forge_read` with
+  a fresh `request_id` per poll whenever `ARGUS_GIT_BRIDGE_DIR` advertises it, falls back
+  to `<ARGUS_GIT_BRIDGE_DIR>/waiting.json` (tailed by `TaskSignalsRelay` with the same
+  `O_NOFOLLOW` validation) when `.git/argus` is read-only, and API `completion_refresh`
+  bypasses cached `PrChecker` snapshots (`fresh=True`) so a `PENDING` read during
+  `pr_opened` never blocks `pr_green` completion after CI turns green. Neither bwrap
+  `network_access`, `.git` read-only mounts, seccomp/AppArmor, nor read-only task
+  restrictions are relaxed. See [task helpers](task-helpers.spec.md) 3.13.
 - **Pass record under read-only `.git` (2026-12-13).** On `v0.34.1` a bridged `deliver`
   stopped at `pre_push_failed`: `make check-changed` passed its checks, then appending its
   pass record to `.git/argus-checked-changes` (`git rev-parse --git-path`) raised
@@ -873,18 +894,27 @@ identified four gaps and their ownership boundaries:
     `argus-worker-agent` with Claude Code 2.1.341, all eight cases of
     `claude_project_settings.py` pass; in the released v0.32.3 image (2.1.296) the
     four `env` cases fail. This is not a live provider turn or a deployed worker.
-  - Guarded Codex commit & delivery bridge (3.11): `apps/worker/tests/test_relays_git_bridge.py`
-    (real git repositories, positive commit/sync/publish, attribution parity, negative
-    read-only/config/hooks/path/branch/workspace/symlink tests),
+  - Guarded Codex commit, delivery & mediated read bridge (3.11):
+    `apps/worker/tests/test_relays_git_bridge.py` (real git repositories, positive
+    commit/sync/publish/forge_read, signed-storage log redirects, `on_pr_published` hook,
+    separate read/write quotas, attribution parity, negative read-only/config/hooks/path/
+    branch/workspace/symlink/allowlist/wrong-repo/redirect/oversize/transport/timeout
+    tests), `apps/worker/tests/test_relays_task_signals.py` (read-only `.git`
+    `waiting.json` fallback + symlink rejection),
     `apps/worker/tests/sessions/test_codex.py` (initial/resumed read-only vs write flags,
     `config.toml` validation, plus real pinned `codex-cli 0.162.1` `app-server`
     `config/read` + `config/batchWrite` hook-trust preservation),
-    `apps/worker/tests/test_mode_a_e2e.py` (`test_mode_a_codex_readonly_dot_git_commit_and_deliver_pr_green`
-    and `test_mode_a_codex_read_only_task_cannot_commit` through real in-process API,
-    Credential Proxy, fake forge, real `argus-task.mjs`, and `GitBridgeRelay`; the first
-    runs the real `scripts/check_changed.py` as the gate and its sandboxed `make
-    check-changed` and `deliver` under Landlock with `.git` read-only, kernel-enforced
-    but not Codex's own `bwrap`; the forge, model and Codex CLI are fakes), and
+    `apps/worker/tests/test_mode_a_e2e.py` (`test_mode_a_codex_readonly_dot_git_commit_and_deliver_pr_green`,
+    `test_mode_a_codex_mediated_ci_observation_and_pr_ready_under_seccomp_eperm` — which
+    reproduces unbridged `EPERM` under kernel Landlock RO `.git` + kernel seccomp BPF
+    `connect(2) -> EPERM`, then runs real `argus-task.mjs` `commit`, `deliver`,
+    pending-to-green `wait ci --all`, `pr-ready`, stale-head/wrong-repo/`ci-digest`
+    checks, and autonomous `pr_green` completion without operator reconciliation or
+    steering — and `test_mode_a_codex_read_only_task_cannot_commit`; the forge, model and
+    Codex CLI are fakes, and kernel Landlock+seccomp models bwrap's `.git` RO and network
+    denial rather than running real `bwrap`),
+    `apps/api/tests/test_delivery_projection_refresh.py` (`completion_refresh` fresh
+    live forge read bypassing cached `pr_opened` pending snapshot), and
     `packages/worker-tools/argus-task.test.mjs`. Running `test_mode_a_e2e.py` on a
     clean checkout or extracted release archive outside `argus-worker-agent` requires
     `pnpm install` first so `gitea-api.mjs` can resolve `undici`.

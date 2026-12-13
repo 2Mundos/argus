@@ -35,6 +35,7 @@ from ._common import (
     log,
     parse_instant_ms,
 )
+from .git_bridge import GIT_BRIDGE_DIR_NAME
 
 READ_MAX = 4096
 STALE_MS = 15 * 60_000  # a wait call is capped well below this (spec 3.3)
@@ -173,37 +174,63 @@ def parse_waiting(raw: object, now_ms: float) -> Waiting | None:
     return replace(with_sha, outcome=parsed) if parsed else None
 
 
+@contextmanager
+def _open_bridge_dir(group_dir: str, task_id: str):
+    """Yield the fd of `<group>/argus-task-git-bridge`, opened without following a link.
+    Used as a fallback when `<workdir>/.git` is mounted read-only inside Codex bwrap."""
+    fds: list[int] = []
+    try:
+        task_workspace_path(group_dir, task_id)  # validates the id
+        fds.append(os.open(group_dir, os.O_RDONLY | os.O_DIRECTORY))
+        fds.append(os.open(GIT_BRIDGE_DIR_NAME, DIR_FLAGS, dir_fd=fds[-1]))
+        yield fds[-1]
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
+def _read_waiting_from_fd(
+    dir_fd: int, now_ms: float, not_before_ms: float
+) -> Waiting | None:
+    try:
+        # O_NONBLOCK: a FIFO opens at once and is refused below, not hung on.
+        fd = os.open(
+            "waiting.json",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=dir_fd,
+        )
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        mtime_ms = st.st_mtime * 1000
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or now_ms - mtime_ms > STALE_MS
+            or mtime_ms < not_before_ms
+        ):
+            return None
+        data = os.pread(fd, READ_MAX, 0)
+        return parse_waiting(json.loads(data.decode("utf-8", errors="replace")), now_ms)
+    except ValueError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def _read_waiting(
     group_dir: str, task_id: str, now_ms: float, not_before_ms: float
 ) -> Waiting | None:
     try:
         with _open_dirs(group_dir, task_id, False) as dir_fd:
-            try:
-                # O_NONBLOCK: a FIFO opens at once and is refused below, not hung on.
-                fd = os.open(
-                    "waiting.json",
-                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                    dir_fd=dir_fd,
-                )
-            except OSError:
-                return None
-            try:
-                st = os.fstat(fd)
-                mtime_ms = st.st_mtime * 1000
-                if (
-                    not stat.S_ISREG(st.st_mode)
-                    or now_ms - mtime_ms > STALE_MS
-                    or mtime_ms < not_before_ms
-                ):
-                    return None
-                data = os.pread(fd, READ_MAX, 0)
-                return parse_waiting(
-                    json.loads(data.decode("utf-8", errors="replace")), now_ms
-                )
-            except ValueError:
-                return None
-            finally:
-                os.close(fd)
+            found = _read_waiting_from_fd(dir_fd, now_ms, not_before_ms)
+            if found is not None:
+                return found
+    except (OSError, ValueError):
+        pass
+    try:
+        with _open_bridge_dir(group_dir, task_id) as dir_fd:
+            return _read_waiting_from_fd(dir_fd, now_ms, not_before_ms)
     except (OSError, ValueError):
         return None
 

@@ -321,7 +321,9 @@ async def completion_refresh(
         ):
             ids.append(task_id)
     for i in ids:
-        await delivery_process.refresh_task(db, checker, i, clear_unread=True)
+        await delivery_process.refresh_task(
+            db, checker, i, clear_unread=True, fresh=True
+        )
 
 
 def _pushed_heads(have: Continuation) -> set[str]:

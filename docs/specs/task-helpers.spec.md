@@ -580,9 +580,26 @@ and network is restricted ([native worker](native-worker.spec.md) 3.11), so dire
   `make secret-scan`) inside the sandboxed container on the exact synced `HEAD`, and calls
   bridge `publish` (host verifies exact `HEAD`, clean tree, `pr_body_refs_only`, outgoing
   commit attribution, pushes `HEAD:refs/heads/<task_branch>` through the Credential Proxy,
-  and creates or updates the PR through the Credential Proxy). Without
-  `ARGUS_GIT_BRIDGE_DIR`, `deliver` uses the existing direct git + forge helper path
-  unchanged.
+  creates or updates the PR through the Credential Proxy, and immediately posts `pr_opened`
+  progress to Argus so the PR is bound before `wait ci`).
+- **Mediated forge reads (`forge_read`) and read-only `.git` signals.** Under Codex's
+  network-isolated `workspace-write` sandbox, direct `createGatewayFetch` calls from
+  `wait`, `pr-ready`, and `ci-digest` fail with kernel `EPERM` / `network_error`, and
+  `.git/argus/waiting.json` is not writable. When `ARGUS_GIT_BRIDGE_DIR` advertises
+  `forge_read`, `wait`, `pr-ready`, and `ci-digest` validate `--repository` against the
+  task allowlist and route strictly read-only `GET` requests over the host
+  `GitBridgeRelay` (`forge_read`, using a fresh `request_id` per poll so polling never
+  reuses a stale receipt). The host enforces a closed allowlist of 11 repo-scoped read
+  paths and typed query parameters for the attempt's bound repository only (never raw
+  URLs or non-GET methods), executes them through the attempt's Credential Proxy with
+  bounded timeouts and response sizes (stripping 401/403 bodies and non-allowlisted
+  headers, and allowing redirects only for `/actions/jobs/<id>/logs` to signed storage
+  hosts), and returns response bytes via symlink-safe `argus-task-git-responses/` files.
+  When `<git_dir>/argus/waiting.json` is not writable, `wait` and `merge` fall back to
+  `<ARGUS_GIT_BRIDGE_DIR>/waiting.json` (read by `TaskSignalsRelay` with the same
+  symlink-safe `O_NOFOLLOW` checks) while keeping `interrupt` readable from
+  `<git_dir>/argus/interrupt`. Without `ARGUS_GIT_BRIDGE_DIR`, all commands use the
+  direct forge helper path unchanged.
 
 # 4. Open Questions
 

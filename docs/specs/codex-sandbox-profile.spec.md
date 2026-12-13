@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-10-20
-updated: 2026-12-12
+updated: 2026-12-13
 ---
 
 # Codex worker sandbox profile (default on; profiles candidate)
@@ -145,13 +145,15 @@ In scope:
 9. **`.git` stays read-only inside `workspace-write`.** Codex's `workspace-write`
    Bubblewrap sandbox mounts `<workdir>/.git` read-only (`--ro-bind`) and isolates
    network (`network_access = false`), which blocks direct `git add`/`git commit` on
-   `.git/index.lock`. Native Codex `repository:write` tasks do not add `.git` to
-   `writable_roots` and do not switch to `danger-full-access`; instead they keep `.git`
-   read-only and add only `<group_dir>/argus-task-git-bridge` to
-   `sandbox_workspace_write.writable_roots` for the host-validated `GitBridgeRelay`
-   (`argus-task commit` and bridged `argus-task deliver`; [native worker](native-worker.spec.md)
-   3.11). Read-only tasks run with `sandbox_mode = "read-only"` and no extra writable
-   roots.
+   `.git/index.lock` and direct in-sandbox HTTPS proxy calls (`EPERM` / `network_error`)
+   from `argus-task wait`, `pr-ready`, and `ci-digest`. Native Codex `repository:write`
+   tasks do not add `.git` to `writable_roots`, do not enable `network_access`, and do
+   not switch to `danger-full-access`; instead they keep `.git` read-only and add only
+   `<group_dir>/argus-task-git-bridge` to `sandbox_workspace_write.writable_roots` for
+   the host-validated `GitBridgeRelay` (`argus-task commit`, bridged `argus-task deliver`,
+   mediated read-only `forge_read` for `wait`/`pr-ready`/`ci-digest`, and the read-only
+   `.git` `waiting.json` fallback; [native worker](native-worker.spec.md) 3.11). Read-only
+   tasks run with `sandbox_mode = "read-only"` and no extra writable roots.
 
 # 4. Open Questions
 
