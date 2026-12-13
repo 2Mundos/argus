@@ -84,7 +84,8 @@ for bin_dir in /usr/local/lib/argus/bin /usr/local/bin /usr/bin /bin; do
   done
 done
 set +e
-err_out="$(cd "$repo" && PATH="$no_gl_bin" ARGUS_REPOSITORY_URL="https://github.com/example/repo.git" \
+err_out="$(cd "$repo" && PATH="$no_gl_bin" HTTPS_PROXY="http://127.0.0.1:9" \
+  ARGUS_REPOSITORY_URL="https://github.com/example/repo.git" \
   ARGUS_REPOSITORIES_JSON="{\"example\":\"https://github.com/example/repo.git\"}" \
   /usr/local/bin/argus-task deliver --base main 2>&1 >/dev/null)"
 rc=$?
