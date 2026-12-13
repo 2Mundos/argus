@@ -245,7 +245,8 @@ why you are here.
   `argus update` with a backup first and automatic rollback
 - [Desktop tray](specs/tray.spec.md) — automatic with `argus up`, with service controls,
   dashboard access, health and basic statistics on Linux, macOS and Windows/WSL 2
-- [Releases](specs/releases.spec.md) — `make release`, version inference, notes
+- [Releases](specs/releases.spec.md) — `make release` (or `make release-auto`
+  for prepare, wait, merge, pull and tag in one), version inference, notes
   that say whether an upgrade can be rolled back, the tagged image
 - [Task delivery](specs/task-delivery.spec.md) — read-only PR projection (state,
   exact-head checks/statuses, mergeability, review evidence; checklist and

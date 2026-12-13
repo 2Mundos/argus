@@ -154,6 +154,10 @@ openapi-client-check: ## Fail if schema.d.ts does not match the committed openap
 release: ## Cut a release: notes PR (ARGS="--dry-run"), then tag after merge (ARGS="--tag").
 	python3 scripts/release.py $(ARGS)
 
+.PHONY: release-auto
+release-auto: ## Cut the notes PR, wait for checks, squash-merge, pull and tag (ARGS="--version vX.Y.Z").
+	python3 scripts/release.py --auto $(ARGS)
+
 .PHONY: audit
 audit: ## Audit dependencies for known vulnerabilities.
 	$(UV) run pip-audit --skip-editable
