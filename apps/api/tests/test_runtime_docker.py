@@ -237,10 +237,14 @@ async def test_radar_image_is_built_probed_and_tasks_run_postgres_and_valkey(
         base_env = json.loads(
             docker("image", "inspect", "--format", "{{json .Config.Env}}", BASE).stdout
         )
-        assert sorted(set(env) - set(base_env)) == [
+        expected_added_env = {
             "ARGUS_CODEX_TURN_TIMEOUT_MS=7200000",
             "UV_PYTHON_INSTALL_DIR=/home/node/.local/share/uv/python",
-        ]
+            "AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium",
+            "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium",
+            "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1",
+        } - set(base_env)
+        assert sorted(set(env) - set(base_env)) == sorted(expected_added_env)
         history = docker(
             "history", "--no-trunc", "--format", "{{.CreatedBy}}", ref
         ).stdout.lower()

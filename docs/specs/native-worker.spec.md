@@ -809,8 +809,13 @@ identified four gaps and their ownership boundaries:
    `pnpm 10.0.0` is promoted from `gap` to `provision` as an integrity-verified standalone
    install (`/usr/local/lib/pnpm` + `/usr/local/bin/pnpm` wrapper invoking Node 22, unlinking
    any Corepack symlink first) so Argus gets offline, non-interactive `pnpm 10.0.0` without
-   bloating unrelated project images. `python` recipes set
-   `UV_PYTHON_INSTALL_DIR=/home/node/.local/share/uv/python` (`SCHEMA = 2`) so `uv python find`
+   bloating unrelated project images. `chromium` is likewise promoted from `base` to
+   `provision` (`SCHEMA = 3`), conditionally installing Debian `chromium` (plus fonts and
+   `libnss3-tools`) only when `chromium`, `chromium-browser`, and `google-chrome` are all
+   absent from `${BASE}` — keeping `argus-worker-agent` and unrelated projects free of
+   Chromium layers while preserving NanoClaw's preinstalled browser and keeping `chromium`
+   required (never optional, never `--no-sandbox`). `python` recipes set
+   `UV_PYTHON_INSTALL_DIR=/home/node/.local/share/uv/python` so `uv python find`
    works offline when native sessions use `HOME=/tmp/argus-home`. Native `argus-worker` now
    prepares and verifies project runtime images (`/runtime/prepare`, `/runtime/used`,
    `/runtime/hold`).
@@ -822,11 +827,15 @@ identified four gaps and their ownership boundaries:
    missing/Corepack-shim runtime binaries while keeping workspace-sync and offline-network
    diagnostics distinct.
 4. **CI and release gates.** `.github/workflows/quality.yaml` (`worker-agent` job) builds
-   a derived Argus project runtime from `argus-worker-agent:ci` and runs
-   `deploy/worker-agent/engines/probe-argus-delivery.sh` offline as `uid=1000`, including a
-   negative missing-`gitleaks` delivery check. `.github/workflows/release.yaml` gates both
-   `argus-nanoclaw-agent` and `argus-worker-agent` pushes per architecture on
-   `probe-worker-tools.sh` (enforced by `scripts/test_release_workflow.py`).
+   derived Argus project runtimes from `argus-worker-agent:ci` for both the deployed
+   declaration (`python 3.13`, `node 22`, `git`, required `chromium`, `gitleaks 8.30.1`)
+   and the same declaration plus `pnpm 10.0.0`, running
+   `deploy/worker-agent/engines/probe-argus-delivery.sh` offline as `uid=1000` (including
+   negative missing-browser and missing-`gitleaks` checks, preinstalled-browser preservation,
+   and the isolated sandbox-ON headless Chromium smoke via `deploy/browser-helper/smoke.mjs`).
+   `.github/workflows/release.yaml` gates both `argus-nanoclaw-agent` and
+   `argus-worker-agent` pushes per architecture on `probe-worker-tools.sh` (enforced by
+   `scripts/test_release_workflow.py`).
 
 ## Verification boundary
 

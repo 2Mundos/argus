@@ -232,11 +232,18 @@ async def test_native_worker_holds_task_without_attempt_when_base_image_missing(
 
 
 class _ApiFakeDocker:
-    def __init__(self) -> None:
-        self.images: dict[str, str] = {BASE_REF: BASE_ID}
+    def __init__(
+        self,
+        *,
+        base_ref: str = BASE_REF,
+        base_id: str = BASE_ID,
+        probe_overrides: dict[str, ProbeResult] | None = None,
+    ) -> None:
+        self.images: dict[str, str] = {base_ref: base_id}
         self.labels: dict[str, dict[str, str]] = {}
         self.probed: list[tuple[str, str]] = []
         self.built_dockerfiles: list[str] = []
+        self.probe_overrides = probe_overrides or {}
 
     async def daemon(self) -> Daemon:
         return Daemon("daemon-native", "linux/amd64")
@@ -260,11 +267,15 @@ class _ApiFakeDocker:
 
     async def probe(self, ref, probe, run_as) -> ProbeResult:
         self.probed.append((probe.name, run_as))
+        if probe.name in self.probe_overrides:
+            return self.probe_overrides[probe.name]
+        py_ver = "Python 3.12.10" if "3.12" in probe.argv[-1] else "Python 3.13.18"
         outputs = {
             "git": "git version 2.47.2",
             "ssh": "OpenSSH_9.9p1",
             "node": "v22.24.0",
-            "python": "Python 3.12.10",
+            "python": py_ver,
+            "chromium": "/usr/bin/chromium\nChromium 135.0.7049.52 built on Debian GNU/Linux 13 (trixie)",
             "gitleaks": "8.30.1",
             "pnpm": "10.0.0",
         }
@@ -376,5 +387,326 @@ async def test_api_runtime_manager_builds_argus_runtime_from_native_worker_pool_
             "ENV UV_PYTHON_INSTALL_DIR=/home/node/.local/share/uv/python"
             in (docker.built_dockerfiles[0])
         )
+        assert "chromium" not in docker.built_dockerfiles[0].lower()
     finally:
         await db.close()
+
+
+def _deployed_argus_components(*, with_pnpm: bool = False) -> list[ComponentRef]:
+    components = [
+        ComponentRef(id="python", version="3.13"),
+        ComponentRef(id="node", version="22"),
+        ComponentRef(id="git"),
+        ComponentRef(id="chromium", required=True),
+        ComponentRef(id="gitleaks", version="8.30.1"),
+    ]
+    if with_pnpm:
+        components.append(ComponentRef(id="pnpm", version="10.0.0"))
+    return components
+
+
+async def _setup_runtime_db(
+    tmp_path: Path,
+    *,
+    project: str,
+    spec: RuntimeSpec,
+    pool_runtime: str = "worker",
+    base_ref: str = BASE_REF,
+    base_id: str = BASE_ID,
+    probe_overrides: dict[str, ProbeResult] | None = None,
+) -> tuple[Database, RuntimeManager, _ApiFakeDocker]:
+    db = await Database.open(tmp_path / "argus.db", readers=2)
+    docker = _ApiFakeDocker(
+        base_ref=base_ref, base_id=base_id, probe_overrides=probe_overrides
+    )
+    manager = RuntimeManager(db, docker, Settings(data_dir=tmp_path))
+    await insert_agent(db, "agent-rt")
+    pool_config = (
+        {"worker": {"agent_image": base_ref, "workspaces_root": "/srv/argus/ws"}}
+        if pool_runtime == "worker"
+        else {"nanoclaw": {"agent_image": base_ref}}
+    )
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "INSERT INTO pools (name, target, runtime, image, capabilities, max_replicas, config, created_at, updated_at)"
+            " VALUES ('pool-rt', 'docker', ?, ?, '[]', 1, ?, '2026-12-13T00:00:00Z', '2026-12-13T00:00:00Z')",
+            (pool_runtime, base_ref, json.dumps(pool_config)),
+        )
+        await tx.conn.execute(
+            "INSERT INTO projects (slug, name, description, created_at, updated_at)"
+            " VALUES (?, ?, '', '2026-12-13T00:00:00Z', '2026-12-13T00:00:00Z')",
+            (project, project),
+        )
+        await runtime_service.put_spec(tx, project, spec, "human:test")
+        await tasks_service.create_task(
+            tx, TaskCreate(project=project, title="runtime regression"), "human:test"
+        )
+    return db, manager, docker
+
+
+async def test_deployed_argus_declaration_provisions_chromium_without_dropping_delivery_tools(
+    tmp_path: Path,
+) -> None:
+    """Reproduces the unchanged deployed Argus declaration (Python 3.13, Node 22,
+    git, required chromium, Gitleaks 8.30.1) on the native worker base."""
+    from argus_core.runtime import PrepareRequest
+
+    db, manager, docker = await _setup_runtime_db(
+        tmp_path,
+        project="argus",
+        spec=RuntimeSpec(components=_deployed_argus_components(with_pnpm=False)),
+    )
+    try:
+        async with db.write() as tx:
+            first = await tasks_service.claim(tx, "agent-rt", [])
+        assert first is not None
+        held = await manager.prepare(
+            "agent-rt",
+            PrepareRequest(
+                task_id=first.id,
+                attempt=first.attempt,
+                host_id="daemon-native",
+                run_as="1000:1000",
+                base_ref=BASE_REF,
+                base_id=BASE_ID,
+                platform="linux/amd64",
+            ),
+        )
+        assert held.state == "preparing" and held.task_held
+        assert await manager.work_once()
+
+        async with db.write() as tx:
+            second = await tasks_service.claim(tx, "agent-rt", [])
+        assert second is not None and second.id == first.id
+        ready = await manager.prepare(
+            "agent-rt",
+            PrepareRequest(
+                task_id=second.id,
+                attempt=second.attempt,
+                host_id="daemon-native",
+                run_as="1000:1000",
+                base_ref=BASE_REF,
+                base_id=BASE_ID,
+                platform="linux/amd64",
+            ),
+        )
+        assert ready.state == "ready", ready.reason
+        assert {t.name for t in ready.tools if t.ok} == {
+            "git",
+            "ssh",
+            "python",
+            "node",
+            "chromium",
+            "gitleaks",
+        }
+        assert all(run_as == "1000:1000" for _, run_as in docker.probed)
+        df = docker.built_dockerfiles[0]
+        assert "apt-get install -y --no-install-recommends chromium" in df
+        assert "COPY --from=gitleaks-build /out/gitleaks /usr/local/bin/gitleaks" in df
+        assert "RUN uv python install 3.13 && uv python find 3.13" in df
+        assert "pnpm" not in df.lower()
+        assert "--no-sandbox" not in df
+    finally:
+        await db.close()
+
+
+async def test_deployed_argus_declaration_plus_pnpm_coexists_with_chromium_and_gitleaks(
+    tmp_path: Path,
+) -> None:
+    """Deployed declaration plus pnpm 10.0.0 provisions Chromium, Gitleaks 8.30.1,
+    and standalone pnpm 10.0.0 together on the native worker base."""
+    from argus_core.runtime import PrepareRequest
+
+    db, manager, docker = await _setup_runtime_db(
+        tmp_path,
+        project="argus",
+        spec=RuntimeSpec(components=_deployed_argus_components(with_pnpm=True)),
+    )
+    try:
+        async with db.write() as tx:
+            first = await tasks_service.claim(tx, "agent-rt", [])
+        assert first is not None
+        await manager.prepare(
+            "agent-rt",
+            PrepareRequest(
+                task_id=first.id,
+                attempt=first.attempt,
+                host_id="daemon-native",
+                run_as="1000:1000",
+                base_ref=BASE_REF,
+                base_id=BASE_ID,
+                platform="linux/amd64",
+            ),
+        )
+        assert await manager.work_once()
+
+        async with db.write() as tx:
+            second = await tasks_service.claim(tx, "agent-rt", [])
+        assert second is not None
+        ready = await manager.prepare(
+            "agent-rt",
+            PrepareRequest(
+                task_id=second.id,
+                attempt=second.attempt,
+                host_id="daemon-native",
+                run_as="1000:1000",
+                base_ref=BASE_REF,
+                base_id=BASE_ID,
+                platform="linux/amd64",
+            ),
+        )
+        assert ready.state == "ready", ready.reason
+        assert {t.name for t in ready.tools if t.ok} == {
+            "git",
+            "ssh",
+            "python",
+            "node",
+            "chromium",
+            "gitleaks",
+            "pnpm",
+        }
+        df = docker.built_dockerfiles[0]
+        assert "apt-get install -y --no-install-recommends chromium" in df
+        assert "COPY --from=gitleaks-build /out/gitleaks /usr/local/bin/gitleaks" in df
+        assert "COPY --from=pnpm-build /out/pnpm /usr/local/lib/pnpm" in df
+        assert "rm -f /usr/local/bin/pnpm" in df
+        assert "corepack" not in df.lower()
+        assert "--no-sandbox" not in df
+    finally:
+        await db.close()
+
+
+async def test_missing_browser_fails_verification_and_holds_task_as_runtime_failed(
+    tmp_path: Path,
+) -> None:
+    """Negative regression: when required Chromium is missing or outputs no valid
+    browser version, verification fails closed with `verification failed: chromium`
+    and holds the task as `runtime_failed` without spending an attempt."""
+    from argus_core.runtime import PrepareRequest
+
+    for sub, bad_probe in (
+        ("missing", ProbeResult(False, "")),
+        ("non-version", ProbeResult(True, "/usr/bin/chromium")),
+    ):
+        sub_dir = tmp_path / sub
+        sub_dir.mkdir()
+        db, manager, _docker = await _setup_runtime_db(
+            sub_dir,
+            project="argus",
+            spec=RuntimeSpec(components=_deployed_argus_components(with_pnpm=False)),
+            probe_overrides={"chromium": bad_probe},
+        )
+        try:
+            async with db.write() as tx:
+                first = await tasks_service.claim(tx, "agent-rt", [])
+            assert first is not None
+            await manager.prepare(
+                "agent-rt",
+                PrepareRequest(
+                    task_id=first.id,
+                    attempt=first.attempt,
+                    host_id="daemon-native",
+                    run_as="1000:1000",
+                    base_ref=BASE_REF,
+                    base_id=BASE_ID,
+                    platform="linux/amd64",
+                ),
+            )
+            assert await manager.work_once()
+
+            async with db.read() as conn:
+                view = await runtime_service.view(conn, "argus")
+                async with conn.execute(
+                    "SELECT state, block_reason, attempt FROM tasks WHERE id = ?",
+                    (first.id,),
+                ) as cur:
+                    row = await cur.fetchone()
+            assert view.builds[0].state == "failed"
+            assert view.builds[0].reason == "verification failed: chromium"
+            assert row is not None
+            assert row["state"] == "blocked"
+            assert row["block_reason"] == "runtime_failed"
+            assert row["attempt"] == 0
+        finally:
+            await db.close()
+
+
+async def test_nanoclaw_pool_preserved_and_unrelated_project_has_no_chromium_layer(
+    tmp_path: Path,
+) -> None:
+    """NanoClaw pools keep working with conditional browser preservation, while
+    unrelated projects without `chromium` get no Chromium or pnpm layers."""
+    from argus_core.runtime import PrepareRequest
+
+    ncl_ref = "ghcr.io/2mundos/argus-nanoclaw-agent:v0.35.0"
+    ncl_id = "sha256:" + "9" * 64
+    ncl_dir = tmp_path / "ncl"
+    ncl_dir.mkdir()
+    db, manager, docker = await _setup_runtime_db(
+        ncl_dir,
+        project="argus",
+        spec=RuntimeSpec(components=_deployed_argus_components(with_pnpm=True)),
+        pool_runtime="nanoclaw",
+        base_ref=ncl_ref,
+        base_id=ncl_id,
+    )
+    try:
+        async with db.write() as tx:
+            first = await tasks_service.claim(tx, "agent-rt", [])
+        assert first is not None
+        await manager.prepare(
+            "agent-rt",
+            PrepareRequest(
+                task_id=first.id,
+                attempt=first.attempt,
+                host_id="daemon-native",
+                run_as="1000:1000",
+                base_ref=ncl_ref,
+                base_id=ncl_id,
+                platform="linux/amd64",
+            ),
+        )
+        assert await manager.work_once()
+        async with db.read() as conn:
+            view = await runtime_service.view(conn, "argus")
+        assert view.builds[0].state == "ready"
+        assert "if ! command -v chromium >/dev/null 2>&1" in docker.built_dockerfiles[0]
+    finally:
+        await db.close()
+
+    unrel_dir = tmp_path / "unrelated"
+    unrel_dir.mkdir()
+    db2, manager2, docker2 = await _setup_runtime_db(
+        unrel_dir,
+        project="other",
+        spec=RuntimeSpec(
+            components=[
+                ComponentRef(id="git"),
+                ComponentRef(id="node", version="22"),
+                ComponentRef(id="python", version="3.13"),
+                ComponentRef(id="gitleaks", version="8.30.1"),
+            ]
+        ),
+    )
+    try:
+        async with db2.write() as tx:
+            first2 = await tasks_service.claim(tx, "agent-rt", [])
+        assert first2 is not None
+        await manager2.prepare(
+            "agent-rt",
+            PrepareRequest(
+                task_id=first2.id,
+                attempt=first2.attempt,
+                host_id="daemon-native",
+                run_as="1000:1000",
+                base_ref=BASE_REF,
+                base_id=BASE_ID,
+                platform="linux/amd64",
+            ),
+        )
+        assert await manager2.work_once()
+        assert "chromium" not in docker2.built_dockerfiles[0].lower()
+        assert "pnpm" not in docker2.built_dockerfiles[0].lower()
+        assert "chromium" not in {name for name, _ in docker2.probed}
+    finally:
+        await db2.close()
