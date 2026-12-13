@@ -146,6 +146,8 @@ def test_catalog_lists_pins_and_gaps(client: TestClient) -> None:
     assert catalog["psql"]["versions"] == ["16"] and catalog["valkey"]["versions"] == [
         "8.0"
     ]
+    assert catalog["chromium"]["kind"] == "provision"
+    assert catalog["chromium"]["versions"] == []
     assert catalog["minio"]["kind"] == "gap"
 
 

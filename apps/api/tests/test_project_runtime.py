@@ -41,7 +41,9 @@ A, B = "agent-a", "agent-b"
 OUTPUT = {
     "git": "git version 2.39.5", "ssh": "OpenSSH_9.2p1", "python": "Python 3.13.1",
     "pytest": "pytest 9.2.0", "gitleaks": "8.30.1", "pnpm": "10.0.0",
-    "node": "v22.11.0", "chromium": "/usr/bin/chromium", "pango": "pango ok",
+    "node": "v22.11.0",
+    "chromium": "/usr/bin/chromium\nChromium 156.0.8078.149 built on Debian GNU/Linux 12 (bookworm)",
+    "pango": "pango ok",
     "graft": "0.21.1", "psql": "psql (PostgreSQL) 16.15", "postgres-server": "postgres (PostgreSQL) 16.15",
     "valkey-server": "Valkey server v=8.0.11 sha=0", "valkey-cli": "valkey-cli 8.0.11",
     "test-services": '{"probe": "postgres.cleanup", "ok": true, "detail": "ok"}',

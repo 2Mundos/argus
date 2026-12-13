@@ -44,9 +44,9 @@ In scope:
 Radar is the reference project: `psql`, PostgreSQL server binaries, Valkey
 server and CLI, Python ≥ 3.12 via uv, pango stack, pinned `graft`, and declared
 gaps for `sops-age`, `minio`, and `elasticsearch` until provisioned. Argus's own
-project runtime declares `git`, `node` (`22`), `python` (`3.12`), `gitleaks`
-(`8.30.1`), and `pnpm` (`10.0.0`) so unrelated project images are not bloated
-with Node/pnpm tooling.
+project runtime declares `python` (`3.13`), `node` (`22`), `git`, `chromium`
+(required), and `gitleaks` (`8.30.1`), and optionally adds `pnpm` (`10.0.0`), so
+unrelated project images are not bloated with Chromium or pnpm layers.
 
 # 2. Non-Goals
 
@@ -103,11 +103,32 @@ with Node/pnpm tooling.
   The probe runs `pnpm --version` offline as the task uid and must match the
   anchored line `10.0.0`. Unrelated projects that do not declare `pnpm` receive
   no `pnpm` layer.
+- **Chromium.** The `chromium` component (promoted from `base` to `provision`,
+  `SCHEMA = 3`) provisions Debian Chromium (`chromium`, `fonts-liberation`,
+  `fonts-noto-color-emoji`, `libnss3-tools` via `apt-get install --no-install-recommends`)
+  only when none of `chromium`, `chromium-browser`, or `google-chrome` is already
+  present in `${BASE}`. Native derived images built from `argus-worker-agent`
+  (which stays lean without a base browser) receive Chromium cleanly without
+  dropping delivery tools, while NanoClaw base images keep their preinstalled
+  browser untouched and unrelated projects that do not declare `chromium` receive
+  no Chromium layer. When declared, the recipe verifies `"$bin" --version` at
+  build time, ensures `/usr/bin/chromium` resolves, and sets
+  `AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium`,
+  `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium`, and
+  `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`. The probe resolves the browser command
+  and executes `"$bin" --version` as the non-root task uid inside the hardened
+  probe container (never `--no-sandbox`), matching a real Chromium/Chrome version
+  line so missing or broken binaries fail verification (`runtime_failed`).
+  Sandbox-ON headless page rendering is verified in the dedicated isolated
+  browser-helper container (`deploy/browser-helper/smoke.mjs` with
+  `deploy/browser-helper/seccomp/chromium-userns.json`); agent runtime containers
+  never receive `chromium-userns.json` or `--no-sandbox`.
 - **Python under non-default `HOME`.** Recipes declaring `python` set
   `ENV UV_PYTHON_INSTALL_DIR=/home/node/.local/share/uv/python` before
-  `uv python install` (`SCHEMA = 2`) so `uv python find` locates the pre-installed
-  interpreter offline even when native workers run sessions with
-  `HOME=/tmp/argus-home` and `XDG_DATA_HOME=/tmp/argus-home/.local/share`.
+  `uv python install` (introduced in `SCHEMA = 2`, carried forward in `SCHEMA = 3`)
+  so `uv python find` locates the pre-installed interpreter offline even when
+  native workers run sessions with `HOME=/tmp/argus-home` and
+  `XDG_DATA_HOME=/tmp/argus-home/.local/share`.
 - **Builder loop.** `RuntimeManager.work_once` (started from app lifespan when
   `project_runtime` is on) performs at most one Docker build at a time per
   process, with `working_until` lease for crash recovery. All Docker I/O is
@@ -223,8 +244,11 @@ are declared but not yet running locally.
   `selection.image.ref`, `verify_used` immediately after container start, `hold`
   on local Docker/host errors, base-image fallback only on `disabled` or 404).
 - `deploy/worker-agent/engines/probe-argus-delivery.sh`: offline `uid=1000`
-  delivery-toolchain probe (run by the `worker-agent` CI job against a derived
-  Argus project runtime built from `argus-worker-agent:ci`).
+  delivery-toolchain and Chromium probe (run by the `worker-agent` CI job against
+  derived Argus project runtimes built from `argus-worker-agent:ci` for both the
+  deployed declaration and the same declaration plus `pnpm 10.0.0`, including
+  negative missing-browser and missing-`gitleaks` checks, preinstalled-browser
+  preservation, and the isolated sandbox-ON headless Chromium smoke).
 - MCP: `get_project_runtime`, `set_project_runtime`, `rebuild_project_runtime`,
   `get_runtime_catalog`, `prepare_project_runtime`, `hold_project_runtime`,
   `verify_project_runtime_used`.
@@ -238,7 +262,8 @@ are declared but not yet running locally.
 ## Verification boundary
 
 - Commands:
-  - `uv run pytest -q -p no:cacheprovider packages/core/tests/test_runtime.py packages/core/tests/test_test_services.py apps/api/tests/test_project_runtime.py apps/api/tests/test_project_runtime_api.py apps/api/tests/test_mcp.py`
+  - `uv run pytest -q -p no:cacheprovider packages/core/tests/test_runtime.py packages/core/tests/test_test_services.py apps/api/tests/test_project_runtime.py apps/api/tests/test_project_runtime_api.py apps/api/tests/test_mcp.py apps/worker/tests/test_project_runtime.py`
+  - `deploy/worker-agent/engines/probe-argus-delivery.sh --from-base argus-worker-agent:ci` (run in GitHub Actions `worker-agent` job; builds and probes both Argus declarations, preinstalled-browser preservation, negative missing-browser/missing-`gitleaks` detection, and sandbox-ON headless Chromium in the isolated browser-helper container).
   - `make test-docker` runs the real-Docker integration tests (needs a Docker daemon); `apps/api/tests/test_runtime_docker.py` also needs `ARGUS_DOCKER_TESTS=1` and `ARGUS_RUNTIME_TEST_BASE=<local tools-layer agent image>`.
-- Verified: unit and fake-API level (recipe rendering, build gate, REST routes, MCP tools, test-service lifecycle) in the commands above. The opt-in Docker test is a real-Docker check on a local daemon; it has not been run as part of writing this section.
-- Not verified: image builds and smoke runs against real project recipes and registries, the shipped worker images with real harness CLIs, and any deployed or production node.
+- Verified: unit and fake-API level (recipe rendering, conditional Chromium provisioning, build gate, REST routes, MCP tools, test-service lifecycle, native/NanoClaw pool regressions) in the pytest commands above; real-Docker derived Argus builds and probes run in CI (`worker-agent` job).
+- Not verified: opt-in `test_runtime_docker.py` against a local daemon outside CI, arm64 live Chromium execution on host runners, and any deployed or production node.

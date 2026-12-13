@@ -3,6 +3,7 @@ import re
 
 import pytest
 from argus_core.runtime import (
+    CATALOG,
     ComponentRef,
     RuntimeSpec,
     RuntimeSpecError,
@@ -14,6 +15,7 @@ from argus_core.runtime import (
     recipe_digest,
     render_dockerfile,
     required_probe_names,
+    requirement,
     resolve,
 )
 from pydantic import ValidationError
@@ -216,6 +218,89 @@ def test_pnpm_is_pinned_verified_standalone_and_absent_from_unrelated_projects()
     assert re.search(probe.pattern, "10.0.0\n", re.M)
     for bad in ("10.0.1", "10.0.01", "v10.0.0", "! Corepack is about to download", ""):
         assert not re.search(probe.pattern, bad, re.M)
+
+
+def test_chromium_is_provisioned_conditionally_probed_and_absent_from_unrelated_projects() -> (
+    None
+):
+    assert CATALOG["chromium"].kind == "provision"
+    assert CATALOG["chromium"].versions == ()
+
+    unrelated = resolve("other", spec("git", "node", "python", "gitleaks"))
+    unrelated_df = render_dockerfile(unrelated)
+    assert "chromium" not in unrelated_df.lower()
+    assert "pnpm" not in unrelated_df.lower()
+    assert "chromium" not in required_probe_names(unrelated)
+
+    deployed = RuntimeSpec(
+        components=[
+            ComponentRef(id="python", version="3.13"),
+            ComponentRef(id="node", version="22"),
+            ComponentRef(id="git"),
+            ComponentRef(id="chromium", required=True),
+            ComponentRef(id="gitleaks", version="8.30.1"),
+        ]
+    )
+    r_deployed = resolve("argus", deployed)
+    req_by_id = {c.id: c for c in requirement(r_deployed)}
+    assert req_by_id["chromium"].provisioned is True
+    assert req_by_id["chromium"].required is True
+    df_deployed = render_dockerfile(r_deployed)
+    assert "if ! command -v chromium >/dev/null 2>&1" in df_deployed
+    assert "&& ! command -v chromium-browser >/dev/null 2>&1" in df_deployed
+    assert "&& ! command -v google-chrome >/dev/null 2>&1; then" in df_deployed
+    assert (
+        "apt-get install -y --no-install-recommends chromium fonts-liberation "
+        "fonts-noto-color-emoji libnss3-tools" in df_deployed
+    )
+    assert "AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium" in df_deployed
+    assert "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium" in df_deployed
+    assert "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1" in df_deployed
+    assert "--no-sandbox" not in df_deployed
+    assert "pnpm" not in df_deployed.lower()
+    assert (
+        "COPY --from=gitleaks-build /out/gitleaks /usr/local/bin/gitleaks"
+        in df_deployed
+    )
+    assert "RUN uv python install 3.13 && uv python find 3.13" in df_deployed
+    assert build_key(r_deployed, BASE, "linux/amd64") != build_key(
+        resolve(
+            "argus",
+            RuntimeSpec(
+                components=[c for c in deployed.components if c.id != "chromium"]
+            ),
+        ),
+        BASE,
+        "linux/amd64",
+    )
+
+    with_pnpm = RuntimeSpec(
+        components=[*deployed.components, ComponentRef(id="pnpm", version="10.0.0")]
+    )
+    r_pnpm = resolve("argus", with_pnpm)
+    df_pnpm = render_dockerfile(r_pnpm)
+    assert "apt-get install -y --no-install-recommends chromium" in df_pnpm
+    assert "COPY --from=gitleaks-build /out/gitleaks /usr/local/bin/gitleaks" in df_pnpm
+    assert "COPY --from=pnpm-build /out/pnpm /usr/local/lib/pnpm" in df_pnpm
+    assert "rm -f /usr/local/bin/pnpm" in df_pnpm
+    assert "exec node /usr/local/lib/pnpm/bin/pnpm.cjs" in df_pnpm
+    assert "corepack" not in df_pnpm.lower()
+    assert "--no-sandbox" not in df_pnpm
+    assert {"git", "ssh", "python", "node", "chromium", "gitleaks", "pnpm"} == (
+        required_probe_names(r_pnpm)
+    )
+
+    probe = next(p for p in probes(r_deployed) if p.name == "chromium")
+    assert '"$bin" --version' in probe.argv[-1]
+    assert "--no-sandbox" not in probe.argv[-1]
+    for good in (
+        "/usr/bin/chromium\nChromium 156.0.8078.149 built on Debian GNU/Linux 12 (bookworm)\n",
+        "/usr/bin/chromium\nChromium 135.0.7049.52 built on Debian GNU/Linux 13 (trixie)\n",
+        "/usr/bin/google-chrome\nGoogle Chrome 135.0.7049.52\n",
+    ):
+        assert re.search(probe.pattern, good, re.M), good
+    for bad in ("", "/usr/bin/chromium\n", "chromium: not found", "No usable sandbox"):
+        assert not re.search(probe.pattern, bad, re.M), bad
 
 
 def test_python_sets_uv_python_install_dir_for_non_default_home() -> None:

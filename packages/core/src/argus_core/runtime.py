@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # Bump when `render_dockerfile`, a probe or the helper changes meaning: every
 # derived image is rebuilt (a recipe is data, but its renderer is code).
-SCHEMA = 2
+SCHEMA = 3
 IMAGE_REPO = "argus-project-runtime"
 PROBE_USER = "1000:1000"  # the NanoClaw agent image's `node` user
 SERVICE_KINDS = ("postgres", "valkey")
@@ -53,9 +53,9 @@ CATALOG: dict[str, Component] = {
         Component("valkey", "provision", ("8.0",), "valkey-server and valkey-cli built from a sha256-pinned source tarball"),
         Component("gitleaks", "provision", ("8.30.1",), "gitleaks secret scanner, official release binary, SHA-256 pinned"),
         Component("pnpm", "provision", ("10.0.0",), "pnpm package manager, official npm tarball, SHA-256 pinned"),
+        Component("chromium", "provision", (), "Chromium browser provisioned from Debian apt when absent from the base image"),
         Component("node", "base", ("22",), "Node.js already in the agent image"),
         Component("git", "base", (), "git already in the agent image"),
-        Component("chromium", "base", (), "browser already in the agent image"),
         Component("sops-age", "gap", (), "not provisioned by Argus yet"),
         Component("minio", "gap", (), "no disposable MinIO lifecycle exists yet"),
         Component("elasticsearch", "gap", (), "no disposable Elasticsearch lifecycle exists yet"),
@@ -88,6 +88,8 @@ GRAFT_INTEGRITY = "sha512-0CSgoGx+FyzgCkFDhM94pvPnYaTU9jL19BixqMmZ0eyQK618GINPHh
 APT_PANGO = (
     "libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b fonts-dejavu-core shared-mime-info"
 )
+APT_CHROMIUM = "chromium fonts-liberation fonts-noto-color-emoji libnss3-tools"
+CHROMIUM_BIN = "/usr/bin/chromium"
 
 
 def helper_bytes() -> bytes:
@@ -310,6 +312,22 @@ def render_dockerfile(recipe: Recipe) -> str:
         out.append(
             f"RUN apt-get update && apt-get install -y --no-install-recommends {' '.join(apt)} && rm -rf /var/lib/apt/lists/*"
         )
+    if recipe.has("chromium"):
+        # Provision Debian Chromium when the base image lacks a browser (for example
+        # argus-worker-agent), while leaving a preinstalled NanoClaw browser untouched.
+        out.append(
+            "RUN set -eu; "
+            "if ! command -v chromium >/dev/null 2>&1 "
+            "&& ! command -v chromium-browser >/dev/null 2>&1 "
+            "&& ! command -v google-chrome >/dev/null 2>&1; then "
+            f"apt-get update && apt-get install -y --no-install-recommends {APT_CHROMIUM} "
+            "&& rm -rf /var/lib/apt/lists/*; "
+            "fi; "
+            'bin="$(command -v chromium || command -v chromium-browser || command -v google-chrome)"; '
+            'test -x "$bin"; '
+            f'if [ ! -e {CHROMIUM_BIN} ]; then ln -s "$bin" {CHROMIUM_BIN}; fi; '
+            '"$bin" --version'
+        )
     out += final
     if recipe.has("graft"):
         out.append(
@@ -331,6 +349,12 @@ def render_dockerfile(recipe: Recipe) -> str:
     if recipe.codex_turn_timeout_s:
         out.append(
             f"ENV ARGUS_CODEX_TURN_TIMEOUT_MS={recipe.codex_turn_timeout_s * 1000}"
+        )
+    if recipe.has("chromium"):
+        out.append(
+            f"ENV AGENT_BROWSER_EXECUTABLE_PATH={CHROMIUM_BIN} "
+            f"PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH={CHROMIUM_BIN} "
+            "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1"
         )
     if recipe.has("python"):
         py = recipe.version("python")
@@ -416,9 +440,10 @@ def probes(recipe: Recipe) -> list[Probe]:
                     Probe(
                         "chromium",
                         _sh(
-                            "command -v chromium || command -v chromium-browser || command -v google-chrome"
+                            'bin="$(command -v chromium || command -v chromium-browser || command -v google-chrome)"'
+                            ' && printf "%s\\n" "$bin" && "$bin" --version'
                         ),
-                        r"chrom",
+                        r"(?i)(?:chromium|google chrome)\s+\d+\.\d+",
                     )
                 )
             case "pango":
