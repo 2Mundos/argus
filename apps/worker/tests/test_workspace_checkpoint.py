@@ -2114,3 +2114,292 @@ class TestAnOlderCheckpointSupersededByANewerOneAtThePublishedHead:
         assert (await fence(w, [1, 5]))[0].superseded_attempts == []
         file.write_text(good)
         assert (await fence(w, [1, 5]))[0].superseded_attempts == [1]
+
+
+# -- a restored draft committed unchanged on a newer base, before publication ----------
+
+RUNBOOK = "".join(f"step {i}: do the thing\n" for i in range(1, 25))  # 24 lines
+
+
+@dataclass
+class Draft:
+    w: World
+    group_c: str  # instance C (attempt 3), isolated from A and B
+    older: ExpectedCheckpoint
+    newer: ExpectedCheckpoint
+    head: str  # attempt 2's commit on the newer base
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+async def draft_committed(
+    root: Path,
+    *,
+    attempt_1: Callable[[str], object] = lambda ws: None,
+    before_commit: Callable[[str], object] = lambda ws: None,
+    older_over: dict[str, Any] | None = None,
+) -> Draft:
+    """Task e81bdb52, three attempts on three agents of one node, nothing published:
+    attempt 1 saves an unstaged runbook edit on base B0; attempt 2 restores it (an actual
+    restore into its own group), rebases onto main's newer B1, commits the file
+    unchanged and saves again after its pre-push failed."""
+    w = World(
+        str(uuid.uuid4()),
+        str(root / "store"),
+        str(root / "instance-a" / "groups" / "argus"),
+        str(root / "instance-b" / "groups" / "argus"),
+        "",
+    )
+    group_c = str(root / "instance-c" / "groups" / "argus")
+    for g in (w.group_a, w.group_b, group_c):
+        os.makedirs(g)
+    prepared = await prepare_task_workspace(
+        group_dir=w.group_a, task_id=w.task_id, repository_url=REPO
+    )
+    assert isinstance(prepared, WorkspaceReady), prepared
+    w.ws_a = prepared.path
+    write(join(w.ws_a, "runbook.md"), "old runbook\n")
+    git(w.ws_a, "add", ".")
+    git(w.ws_a, "commit", "-q", "-m", "base")
+    git(w.ws_a, "update-ref", "refs/remotes/origin/main", "HEAD")
+    write(join(w.ws_a, "runbook.md"), RUNBOOK)
+    attempt_1(w.ws_a)
+    older = pin(await ckpt(w, **{"attempt": 1, **(older_over or {})}))
+
+    r = await restore(w, attempt=2)
+    assert r.ok and r.restored, r
+    wb = ws_b(w)
+    draft = Path(wb, "runbook.md").read_bytes()
+    base = git(w.ws_a, "rev-parse", "refs/remotes/origin/main")  # B0
+    blob = git(wb, "hash-object", "-w", "--stdin", input=b"main moved\n")
+    listing = git(wb, "ls-tree", base) + f"\n100644 blob {blob}\tmain.txt\n"
+    tree = git(wb, "mktree", input=listing.encode())
+    newer_base = git(wb, "commit-tree", tree, "-p", base, "-m", "main moved")
+    git(wb, "update-ref", "refs/remotes/origin/main", newer_base)
+    git(wb, "stash", "-q")
+    git(wb, "rebase", "-q", newer_base)
+    git(wb, "stash", "pop", "-q")
+    before_commit(wb)
+    git(wb, "add", "--", "runbook.md")
+    git(wb, "commit", "-q", "--allow-empty", "-m", "runbook")
+    head = git(wb, "rev-parse", "HEAD")
+    if Path(wb, "runbook.md").read_bytes() == draft:
+        assert _sha(git_bytes(wb, "show", f"{head}:runbook.md")) == _sha(draft)
+    newer = pin(await ckpt(w, group_dir=w.group_b, attempt=2, now=later(60)))
+    return Draft(w, group_c, older, newer, head)
+
+
+def git_bytes(cwd: str | Path, *args: str) -> bytes:
+    return subprocess.run(
+        [_real_git(), *args], cwd=cwd, env=git_env(), capture_output=True, check=True
+    ).stdout
+
+
+def three_rows() -> list[PriorWorkspace]:
+    return [
+        PriorWorkspace(
+            attempt=a,
+            owner_agent_id=f"agent-{a}",
+            owner_node_id=NODE,
+            owner_status="ended",
+            checkpoint_state="saved",
+        )
+        for a in (1, 2)
+    ]
+
+
+async def third_attempt(d: Draft) -> tuple[RestoreResult, Any]:
+    r = await restore(d.w, group_dir=d.group_c, attempt=3)
+    assert r.ok and r.proof is not None, r
+    refusal = fence_prior_workspaces(
+        attempt=3,
+        self_agent_id="agent-3",
+        prior=three_rows(),
+        restore_proof=r.proof,
+        task_id=d.w.task_id,
+        repository_url=REPO,
+        self_node_id=NODE,
+    )
+    return r, refusal
+
+
+def drop_staged_and_untracked(ws: str) -> None:
+    for name in ("notes.md", "scratch.txt"):
+        with_path = Path(ws, name)
+        if with_path.exists():
+            git(ws, "rm", "-q", "--cached", "--ignore-unmatch", "--", name)
+            with_path.unlink()
+
+
+def local_commit(ws: str) -> None:
+    write(join(ws, "local.txt"), "only here\n")
+    git(ws, "add", "local.txt")
+    git(ws, "commit", "-q", "-m", "local only")
+
+
+def a_stash(ws: str) -> None:
+    write(join(ws, "stashed.txt"), "stashed\n")
+    git(ws, "add", "stashed.txt")
+    git(ws, "stash", "push", "-q", "--", "stashed.txt")
+
+
+def staged_file(ws: str) -> None:
+    write(join(ws, "notes.md"), "notes\n")
+    git(ws, "add", "notes.md")
+
+
+def untracked_file(ws: str) -> None:
+    write(join(ws, "scratch.txt"), "scratch\n")
+
+
+class TestARestoredDraftCommittedUnchangedBeforePublication:
+    async def test_resumes_with_both_checkpoints_and_no_publication(
+        self, tmp_path: Path
+    ):
+        d = await draft_committed(tmp_path)
+        r, refusal = await third_attempt(d)
+        # Blocking path before the fix: checkout.fence_prior_workspaces lists attempt
+        # 1's foreign `saved` row as unavailable, because
+        # prior_saved_reconciled_by_restore_proof only knew the restored attempt (2),
+        # byte-equal ones and superseded ones.
+        assert refusal is None, refusal
+        assert r.restored and r.id == d.newer.id
+        assert r.proof.manifest_attempt == 2
+        assert r.proof.equivalent_attempts == []
+        assert r.proof.superseded_attempts == []
+        assert r.proof.contained_attempts == [1]
+        # All the work, at attempt 2's head on the newer base.
+        ws = task_workspace_path(d.group_c, d.w.task_id)
+        assert git(ws, "rev-parse", "HEAD") == d.head
+        assert Path(ws, "runbook.md").read_text() == RUNBOOK
+        assert Path(ws, "main.txt").read_text() == "main moved\n"
+        assert git(ws, "status", "--porcelain=v1") == ""
+        # Nothing claims publication, and both checkpoints stay as audit evidence.
+        assert git(ws, "for-each-ref", "refs/remotes/origin/argus") == ""
+        for c in (d.older, d.newer):
+            cdir = join(task_store(d.w), c.id)
+            assert os.path.exists(join(cdir, "manifest.json"))
+            assert not os.path.exists(join(cdir, "supersession.json"))
+            assert not os.path.exists(join(cdir, "resolution.json"))
+            m = Path(cdir, "manifest.json").read_bytes()
+            assert _sha(m) == c.sha256
+        # A replay into the same workspace gives the same proof.
+        again, again_refusal = await third_attempt(d)
+        assert again.reason == "already_present"
+        assert again.proof.contained_attempts == [1]
+        assert again_refusal is None
+
+    async def test_refuses_a_local_only_commit_rebased_away(self, tmp_path: Path):
+        # Attempt 1's task branch commit is rebased to a new id: the same tree is not
+        # proof, its own ref is no ancestor of attempt 2's head.
+        d = await draft_committed(tmp_path, attempt_1=local_commit)
+        r, refusal = await third_attempt(d)
+        assert Path(task_workspace_path(d.group_c, d.w.task_id), "local.txt").exists()
+        assert r.proof.contained_attempts == []
+        assert refusal.reason == "env_workspace_prior_unavailable"
+        assert "attempt 1 ran on agent agent-1" in refusal.error
+
+    @pytest.mark.parametrize(
+        ("attempt_1", "before_commit"),
+        [
+            pytest.param(
+                lambda ws: None,
+                lambda ws: write(join(ws, "runbook.md"), RUNBOOK + "edited\n"),
+                id="edited-before-commit",
+            ),
+            pytest.param(
+                lambda ws: None,
+                lambda ws: git(ws, "checkout", "-q", "--", "runbook.md"),
+                id="draft-omitted",
+            ),
+            pytest.param(staged_file, drop_staged_and_untracked, id="staged-omitted"),
+            pytest.param(
+                untracked_file, drop_staged_and_untracked, id="untracked-omitted"
+            ),
+            pytest.param(a_stash, lambda ws: None, id="local-only-stash"),
+        ],
+    )
+    async def test_refuses_divergent_or_omitted_work(
+        self,
+        tmp_path: Path,
+        attempt_1: Callable[[str], object],
+        before_commit: Callable[[str], object],
+    ):
+        d = await draft_committed(
+            tmp_path, attempt_1=attempt_1, before_commit=before_commit
+        )
+        r, refusal = await third_attempt(d)
+        assert r.proof.manifest_attempt == 2
+        assert r.proof.contained_attempts == []
+        assert refusal.reason == "env_workspace_prior_unavailable"
+        assert os.path.exists(join(task_store(d.w), d.older.id, "manifest.json"))
+
+    async def test_staged_and_untracked_work_committed_too_is_contained(
+        self, tmp_path: Path
+    ):
+        def stage_all(ws: str) -> None:
+            git(ws, "add", "-A")
+
+        d = await draft_committed(
+            tmp_path,
+            attempt_1=lambda ws: (staged_file(ws), untracked_file(ws)),
+            before_commit=stage_all,
+        )
+        r, refusal = await third_attempt(d)
+        assert r.proof.contained_attempts == [1]
+        assert refusal is None
+
+    async def test_refuses_wrong_identity_order_or_corrupted_proof(
+        self, tmp_path: Path
+    ):
+        # An older checkpoint that claims a later attempt is not older on every axis.
+        later_attempt = await draft_committed(
+            tmp_path / "order", older_over={"attempt": 4}
+        )
+        assert (await third_attempt(later_attempt))[0].proof.contained_attempts == []
+
+        d = await draft_committed(tmp_path / "damaged")
+        good, _ = await third_attempt(d)
+        assert good.proof.contained_attempts == [1]
+        # A prior row from another node is not this checkpoint's attempt.
+        rows = three_rows()
+        foreign = [rows[0].model_copy(update={"owner_node_id": "node-b"}), rows[1]]
+        assert (
+            fence_prior_workspaces(
+                attempt=3,
+                self_agent_id="agent-3",
+                prior=foreign,
+                restore_proof=good.proof,
+                task_id=d.w.task_id,
+                repository_url=REPO,
+                self_node_id=NODE,
+            ).reason
+            == "env_workspace_prior_unavailable"
+        )
+        # The receipt only reconciles a row for this task, node and repository.
+        for forged in (
+            replace(good.proof, task_id=str(uuid.uuid4())),
+            replace(good.proof, node_id="node-b"),
+            replace(good.proof, checkpoint_id="not-an-id"),
+        ):
+            assert (
+                fence_prior_workspaces(
+                    attempt=3,
+                    self_agent_id="agent-3",
+                    prior=three_rows(),
+                    restore_proof=forged,
+                    task_id=d.w.task_id,
+                    repository_url=REPO,
+                    self_node_id=NODE,
+                ).reason
+                == "env_workspace_prior_unavailable"
+            )
+        # Damaged older bytes no longer prove anything: the row blocks again.
+        odir = join(task_store(d.w), d.older.id)
+        manifest = json.loads(Path(odir, "manifest.json").read_text())
+        write(join(odir, manifest["files"][0]["name"]), "tampered\n")
+        r, refusal = await third_attempt(d)
+        assert r.proof.contained_attempts == []
+        assert refusal.reason == "env_workspace_prior_unavailable"

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-29
-updated: 2026-12-12
+updated: 2026-12-13
 ---
 
 # Task checkpoint: keep a task's unpublished work across attempts and workers
@@ -198,6 +198,16 @@ valid checkpoint of the task into `<group>/task-workspaces/<task id>`:
   differs in any byte is not listed. It also lists `supersededAttempts`: the attempts of
   older checkpoints that carry a valid supersession record (3.4.2) whose successor is the
   restored checkpoint, an equivalent one, or another such superseded checkpoint.
+  The native worker also lists `contained_attempts`: the attempts of older checkpoints
+  (lower attempt, id and creation time) that verify for this task, repository and node and
+  whose whole work the restored checkpoint's head holds, by the supersession check (3.3)
+  against that head in place of a published commit: every bundled own ref (task branch,
+  stash) is an ancestor of it and every staged, unstaged and untracked path is byte-equal,
+  in index and tree, to its entry there. This is the draft a later attempt restored,
+  committed unchanged and saved again before publishing. The older checkpoint stays in the
+  store as audit evidence, nothing is published or claimed published, and any failure
+  (missing or damaged bytes, a rebased-away commit, a stash, one changed byte, an omitted
+  path) leaves the attempt unlisted.
 - The workspace is absent or clean at the checkpoint's base (no local commits, no staged,
   unstaged or untracked changes, HEAD at or behind the checkpoint's head): the restored
   repository is built in a temporary directory, verified against the manifest
@@ -243,8 +253,9 @@ Known limit (measured, task e16d485e): the store keeps one workspace per task, a
 any older attempt returns `already_present` with the newest checkpoint's proof (`manifestAttempt`
 6 for attempts 1 and 2, `equivalentAttempts` empty). The caller's fence compares each saved
 row's attempt with `proof.manifestAttempt`, so an older `saved` row never receives its own
-proof; this module reconciles an older attempt only by byte-equal work (`equivalentAttempts`)
-or by an audited supersession record (3.4.2, `supersededAttempts`), never by row order.
+proof; this module reconciles an older attempt only by byte-equal work (`equivalentAttempts`),
+by an audited supersession record (3.4.2, `supersededAttempts`) or, in the native worker, by
+work the restored head provably contains (`contained_attempts`), never by row order.
 Resolving each stale checkpoint by its own reference (above) applies when the published commit
 holds all of its work; supersession (3.4.2) applies when a newer checkpoint saved at the
 published commit replaced it.
@@ -407,7 +418,14 @@ blocked; no proof, blank reason, another task's proof, a newer head that is not 
 commit, reversed or self references, an earlier attempt written later, and wrong pins are
 refused; missing older bytes are `env_checkpoint_unavailable`, and damaged or removed bytes, or
 a record naming another successor, digest, attempt or format, block again; retention keeps the
-superseded checkpoint. `argus-accounts.test.ts` verifies that a `/complete` refused by the
+superseded checkpoint. Containment (native, `test_workspace_checkpoint.py`, task e81bdb52
+reproduced with three attempts on three agents and no remote publication): an unstaged draft
+restored, rebased onto a newer base and committed unchanged resumes at that commit with both
+checkpoints intact and `contained_attempts == [1]`; staged and untracked work committed too
+is contained; a draft edited or dropped before the commit, an omitted staged or untracked
+file, a stash, a local commit rebased away, an older checkpoint claiming a later attempt, a
+row of another node, a receipt for another task, node or checkpoint, and damaged older bytes
+are refused and stay `env_workspace_prior_unavailable`. `argus-accounts.test.ts` verifies that a `/complete` refused by the
 API (409) still saves a checkpoint, since the attempt is marked complete only
 after the API accepts it.
 
@@ -417,6 +435,11 @@ containers (none is mounted); resuming an engine session; restore after the stor
 disk is lost. The checkpoint reference is logged but not yet reported to Argus as
 a `wip` observation. The channel's read of the published head is not covered by
 an adapter test.
+
+Known limit: containment is native only (the TypeScript channel lists no
+`containedAttempts`), judged only against the restored (newest) checkpoint's head, and needs
+every changed byte committed unchanged; any edit before the commit still needs publication,
+resolution (3.4.1) or supersession (3.4.2).
 
 Known limit: a checkpoint is superseded only when the forge's branch head was
 read and the published commit provably covers it (3.3). When the forge read

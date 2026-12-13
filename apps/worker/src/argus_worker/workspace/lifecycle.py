@@ -87,16 +87,10 @@ class WorkspaceLifecycle:
         key = f"{task.id}:{task.attempt}"
         refusal, no_work, ready = await self._preflight(task, repository_url)
         if refusal is not None:
+            # The server records the refusal's checkpoint step with the block. No report
+            # here: the claim is still open, so it would only be refused (`claim_open`);
+            # the loop sends the fallback after the block ended the claim.
             fence = refusal.reason.startswith("env_workspace_prior_")
-            if no_work and fence:
-                # The server records the refusal's checkpoint step with the block; an
-                # older server ignores the flag, so say it with the report it accepts.
-                await self._report(task, "running")
-                await self._report(
-                    task,
-                    "nothing_to_save",
-                    f"{refusal.reason}: refused before a workspace was created",
-                )
             return Refusal(refusal.reason, refusal.error, no_work and fence)
         self.workspace = ready
         self._prepared.add(key)
@@ -138,6 +132,18 @@ class WorkspaceLifecycle:
             if restored.restored:
                 restored_work = True
                 log.info("Restored checkpointed work: task=%s", task.id)
+            if restore_proof is not None:
+                p = restore_proof
+                log.info(
+                    "Restore proof: task=%s checkpoint=%s attempt=%s equivalent=%s"
+                    " superseded=%s contained=%s",
+                    task.id,
+                    p.checkpoint_id,
+                    p.manifest_attempt,
+                    p.equivalent_attempts,
+                    p.superseded_attempts,
+                    p.contained_attempts,
+                )
         rec = await restore_if_needed(
             self.client,
             task,

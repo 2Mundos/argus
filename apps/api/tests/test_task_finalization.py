@@ -899,6 +899,11 @@ def test_block_records_a_fence_refusal_as_nothing_to_save(
 ) -> None:
     worker = register(client)
     task = claim(client, worker)
+    # A report while the claim is open is refused and records nothing: the 409 a worker
+    # that reports before blocking logs is harmless, the block below is the record.
+    early = report(client, worker, task, 1, "running")
+    assert early.status_code == 409
+    assert early.json()["detail"]["code"] == "claim_open"
     res = client.post(
         f"/api/tasks/{task['id']}/block",
         json={"attempt": 1, "reason": reason, "workspace_refused": refused},

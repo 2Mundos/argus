@@ -539,6 +539,23 @@ class Worker:
                 refusal.error,
                 workspace_refused=refusal.workspace_refused,
             )
+        if not refusal.workspace_refused:
+            return
+        # The block recorded `nothing_to_save` with the claim end; an older server
+        # ignores the flag, so say it with the report it accepts, now that the claim
+        # has ended (a report while it is open is refused `claim_open`).
+        detail = f"{refusal.reason}: refused before a workspace was created"
+        for state in ("running", "nothing_to_save"):
+            try:
+                await self.client.report_checkpoint(
+                    task.id,
+                    task.attempt,
+                    state,
+                    detail if state == "nothing_to_save" else None,
+                )
+            except Exception as err:
+                log.warning("Could not report the checkpoint step: %s %s", state, err)
+                return
 
     async def _run_container(
         self, claim: Claim, task: ClaimedTask, leases: dict[Role, AccountLease]

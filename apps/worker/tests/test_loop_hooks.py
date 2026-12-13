@@ -108,6 +108,24 @@ async def test_a_refusal_blocks_with_the_flag_and_never_starts_a_container() -> 
     assert "run" not in docker.verbs()
     assert hooks.events == ["before"]
     assert RELEASE in fake.seen()
+    # The fallback report for an older server follows the block that ended the claim:
+    # before it, the API refuses it (`claim_open`).
+    seen = fake.seen()
+    assert [b["state"] for b in fake.bodies(CHECKPOINT)] == [
+        "running",
+        "nothing_to_save",
+    ]
+    assert seen.index(BLOCK) < seen.index(CHECKPOINT)
+
+
+async def test_a_refusal_with_work_sends_no_checkpoint_report() -> None:
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+    hooks = Hooks(Refusal("env_workspace_prior_unavailable", "nope", False))
+    worker, _ = with_hooks(fake, hooks, [ScriptedSession([done()])])
+    await worker.run()
+    assert fake.bodies(BLOCK)[0].get("workspace_refused") is None
+    assert fake.bodies(CHECKPOINT) == []
 
 
 async def test_the_claim_is_renewed_while_the_preflight_runs() -> None:
@@ -495,7 +513,10 @@ async def test_a_checkpoint_that_never_appears_blocks_after_the_window(
     refusal = await new.before_start(task)
     assert refusal is not None
     assert refusal.reason == "env_workspace_prior_unverified"
+    assert refusal.workspace_refused is True
     assert fake.seen().count(PRIOR) == PRIOR_RECHECKS
+    # The claim is still open here: a report now would only be refused `claim_open`.
+    assert fake.bodies(CHECKPOINT) == []
 
 
 async def test_a_prior_row_that_turns_nothing_to_save_ends_the_wait(
