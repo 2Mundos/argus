@@ -13,7 +13,6 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -173,9 +172,7 @@ def test_python_cold_install_then_isolated_warm_install(tmp_path: Path) -> None:
     write_uv_lock(ws_a, wheel)
     a = cache.prepare(SCOPE, ws_a, tmp_path / "scratch/a")
     assert (len(a.report.hits), len(a.report.misses)) == (0, 1)
-    t0 = time.perf_counter()
     install_python(ws_a, a.env(), find_links=origin)
-    cold_s = time.perf_counter() - t0
     shutil.copy(
         wheel, a.wheelhouse
     )  # what `pip download -d $ARGUS_DEP_WHEELHOUSE` leaves
@@ -187,14 +184,12 @@ def test_python_cold_install_then_isolated_warm_install(tmp_path: Path) -> None:
     # offline and succeeds only from the copy the cache handed it.
     ws_b = tmp_path / "task-b"
     write_uv_lock(ws_b, wheel)
-    digest = sha256(wheel)
+    digest, size = sha256(wheel), wheel.stat().st_size
     shutil.rmtree(origin)
     b = cache.prepare(SCOPE, ws_b, tmp_path / "scratch/b")
     assert (len(b.report.hits), len(b.report.misses)) == (1, 0)
-    t0 = time.perf_counter()
     install_python(ws_b, b.env(), find_links=None)
-    warm_s = time.perf_counter() - t0
-    print(f"python cold={cold_s:.3f}s warm={warm_s:.3f}s hit_bytes={b.report.bytes}")
+    assert b.report.bytes == size  # every byte came from the cache
 
     # Isolation: B got its own copy, not a link to the store, and A's venv is A's.
     served = b.wheelhouse / wheel.name
@@ -229,21 +224,18 @@ def test_npm_cold_install_then_isolated_warm_install(tmp_path: Path) -> None:
     a = cache.prepare(SCOPE, ws_a, tmp_path / "scratch/a")
     assert (len(a.report.hits), len(a.report.misses)) == (0, 1)
     seed_npm(a.npm_cache, tarball)  # the cold download, into A's private npm cache
-    t0 = time.perf_counter()
     run("npm", "ci", "--offline", "--no-audit", "--no-fund", cwd=ws_a, env=a.env())
-    cold_s = time.perf_counter() - t0
     assert cache.harvest(a, ws_a).admitted == 1
     cache.discard(a)
 
     ws_b = tmp_path / "task-b"
     write_npm_lock(ws_b, tarball)
+    size = tarball.stat().st_size
     shutil.rmtree(origin)
     b = cache.prepare(SCOPE, ws_b, tmp_path / "scratch/b")
     assert (len(b.report.hits), len(b.report.misses)) == (1, 0)
-    t0 = time.perf_counter()
     run("npm", "ci", "--offline", "--no-audit", "--no-fund", cwd=ws_b, env=b.env())
-    warm_s = time.perf_counter() - t0
-    print(f"npm cold={cold_s:.3f}s warm={warm_s:.3f}s hit_bytes={b.report.bytes}")
+    assert b.report.bytes == size  # every byte came from the cache
 
     assert (ws_b / "node_modules/argus-fix/index.js").is_file()
     assert not (ws_a / "node_modules").samefile(ws_b / "node_modules")
