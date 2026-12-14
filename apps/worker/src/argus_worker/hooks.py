@@ -101,6 +101,7 @@ from argus_worker.runner import DockerCli, DockerError
 from argus_worker.sessions.engine import refresh_google_lease
 from argus_worker.sessions.failures import STRUCTURED_AGY_AUTH_REASON
 from argus_worker.workspace.cachereclaim import CacheReclaimMode
+from argus_worker.workspace.depcache import DepCache
 from argus_worker.workspace.git import GitRunner, default_git, git_with_env
 from argus_worker.workspace.inputs import (
     HeldInputs,
@@ -116,6 +117,7 @@ from argus_worker.workspace.preflight import (
     proxy_assignment_check,
     run_repository_preflight,
 )
+from argus_worker.workspace.pressure import DiskPressure, PressureSettings
 from argus_worker.workspace.repository import has_credentials, normalize_repository_url
 from argus_worker.workspace.retention import WorkspaceRetention
 
@@ -175,6 +177,8 @@ class NativeAttemptHooks:
         relay_interval_s: float = POLL_INTERVAL_S,
         clock: Clock | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        disk_pressure: PressureSettings | None = None,
+        dep_cache: DepCache | None = None,
     ) -> None:
         self.client = client
         self.group_dir = group_dir
@@ -225,6 +229,12 @@ class NativeAttemptHooks:
             git=git,
             cache_reclaim=cache_reclaim,
         )
+        self.pressure = DiskPressure(
+            disk_pressure or PressureSettings(),
+            group_dir=group_dir,
+            retention=self.retention,
+            dep_cache=dep_cache,
+        )
 
     # -- startup ----------------------------------------------------------------
 
@@ -233,8 +243,13 @@ class NativeAttemptHooks:
             await sweep_task_integrations(self.group_dir)
 
     async def on_idle(self) -> None:
-        """Between claims: expire finished task workspaces and reclaim terminal tasks'
-        dependency and tool caches (task-workspace spec 3.8, 3.8.1)."""
+        """Between claims: reclaim under disk pressure (disk-pressure spec), then
+        expire finished task workspaces and reclaim terminal tasks' dependency and
+        tool caches (task-workspace spec 3.8, 3.8.1)."""
+        try:
+            await self.pressure.maybe_run()
+        except Exception:
+            log.exception("disk pressure reclamation failed")
         await self.retention.maybe_sweep()
 
     # -- before_start -----------------------------------------------------------

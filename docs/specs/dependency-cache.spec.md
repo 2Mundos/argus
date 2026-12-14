@@ -104,7 +104,9 @@ through its open descriptor or missed.
 Each scope has a byte quota (`ARGUS_DEP_CACHE_MAX_BYTES`, default 2 GiB). After
 admitting, least recently served blobs (a hit refreshes the mtime) are removed
 until the scope fits. One blob larger than 512 MiB is never admitted, and one
-harvest reads at most 20,000 files.
+harvest reads at most 20,000 files. Under [disk pressure](disk-pressure.spec.md),
+`DepCache.reclaim` also removes least recently served blobs across scopes, under
+the same scope lock, below the quota.
 
 ## 3.5 Settings
 
