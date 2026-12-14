@@ -176,7 +176,8 @@ class RootScan:
         try:
             with os.scandir(fd) as it:
                 listed = list(it)  # one open fd per level while descending
-            for e in listed:
+            # Name order makes inode ownership and budget cut-offs reproducible.
+            for e in sorted(listed, key=lambda e: e.name):
                 self.budget.tick()
                 self.entries += 1
                 self._child(fd, e, rel, depth, fam, sinks, task_parent)

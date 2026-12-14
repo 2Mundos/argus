@@ -61,7 +61,8 @@ everything else is `other`. A `.git` inside `node_modules` is `node_modules`.
 - Bytes are allocated bytes: `st_blocks * 512`, as in workspace cleanup 3.6. A
   sparse file counts only what it allocates.
 - An inode is counted once per scan, keyed by `(st_dev, st_ino)` across every
-  root. The first worker or task seen owns it. The bytes of non-directory
+  root. Roots and entries are walked in name order, and the first worker or task
+  seen owns it. The bytes of non-directory
   inodes with more than one link are also summed into `shared_bytes`.
 - `reclaim_estimate_bytes` is the `venv` + `node_modules` + `cache` total: what
   removing regenerable directories could free at most. It is an estimate and
