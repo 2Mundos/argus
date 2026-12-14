@@ -308,6 +308,19 @@ def _head(first: str, headers: list[tuple[str, str]]) -> bytes:
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
 
+def _is_websocket_upgrade(request: Request) -> bool:
+    """A `GET` asking to switch to WebSocket: `Upgrade: websocket` named in
+    `Connection`. Anything else keeps `Upgrade` stripped as a hop-by-hop header."""
+    tokens = {
+        t.strip().lower()
+        for k, v in request.headers
+        if k.lower() == "connection"
+        for t in v.split(",")
+    }
+    upgrade = (request.header("Upgrade") or "").strip().lower()
+    return request.method == "GET" and upgrade == "websocket" and "upgrade" in tokens
+
+
 def _drop_hop_by_hop(
     headers: tuple[tuple[str, str], ...],
 ) -> list[tuple[str, str]]:
@@ -592,11 +605,16 @@ class ConnectHandler:
             for k, v in _drop_hop_by_hop(request.headers)
             if k.lower() not in _CREDENTIAL_HEADERS and k.lower() != "host"
         ]
+        upgrade = _is_websocket_upgrade(request) and not chunked and not length
         headers = [
             ("Host", authority),
             *headers,
             (header, value),
-            ("Connection", "close"),
+            *(
+                [("Connection", "Upgrade"), ("Upgrade", "websocket")]
+                if upgrade
+                else [("Connection", "close")]
+            ),
         ]
         encoded_path = quote(allow.path, safe="/:@!$&'()*+,;=-._~")
         target = encoded_path + (f"?{query}" if query else "")
@@ -623,7 +641,13 @@ class ConnectHandler:
             body = asyncio.create_task(_send_body())
             try:
                 status, reusable = await self._relay_response(
-                    request, up_reader, writer, body, _mark_sent
+                    request,
+                    up_reader,
+                    writer,
+                    body,
+                    _mark_sent,
+                    reader=reader if upgrade else None,
+                    up_writer=up_writer,
                 )
             finally:
                 if not body.done():
@@ -658,9 +682,14 @@ class ConnectHandler:
         writer: asyncio.StreamWriter,
         body: asyncio.Task[None],
         on_headers_sent: Callable[[], None],
+        *,
+        reader: asyncio.StreamReader | None = None,
+        up_writer: asyncio.StreamWriter | None = None,
     ) -> tuple[int, bool]:
         """Stream the upstream response to the client. Returns `(status, reusable)`:
-        whether the client connection stays framed for another request."""
+        whether the client connection stays framed for another request. When `reader`
+        is set the request was a WebSocket upgrade: a `101` turns the connection into
+        an opaque two-way relay until either side closes."""
         while True:
             status, reason, headers = await _read_response_head(up_reader)
             forwarded = _drop_hop_by_hop(headers)
@@ -669,6 +698,15 @@ class ConnectHandler:
                 await writer.drain()
                 continue
             break
+        if status == 101:
+            if reader is None or up_writer is None:
+                raise _BadMessage("unsolicited protocol switch")
+            forwarded += [("Connection", "Upgrade"), ("Upgrade", "websocket")]
+            writer.write(_head(f"HTTP/1.1 {status} {reason}", forwarded))
+            await writer.drain()
+            on_headers_sent()
+            await _relay_both(reader, up_writer, up_reader, writer)
+            return status, False
         chunked, length = _framing(headers)
         bodiless = request.method == "HEAD" or status in (204, 304) or status == 101
         to_eof = not bodiless and not chunked and length is None
@@ -684,6 +722,25 @@ class ConnectHandler:
                 await _relay_body(up_reader, writer, chunked, length)
         await writer.drain()
         return status, not to_eof and status != 101
+
+
+async def _relay_both(
+    client: asyncio.StreamReader,
+    up_writer: asyncio.StreamWriter,
+    upstream: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+) -> None:
+    """Copy both ways after a protocol switch; the first side to end closes both."""
+    pumps = [
+        asyncio.ensure_future(_relay_to_eof(client, up_writer)),
+        asyncio.ensure_future(_relay_to_eof(upstream, writer)),
+    ]
+    try:
+        await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for pump in pumps:
+            pump.cancel()
+        await asyncio.gather(*pumps, return_exceptions=True)
 
 
 async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

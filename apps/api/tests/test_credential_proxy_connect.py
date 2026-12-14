@@ -1125,3 +1125,81 @@ async def test_connect_bad_path_returns_400_bad_request_reason(
     head = (await client.reader.readuntil(b"\r\n\r\n")).decode("latin-1")
     assert head.startswith("HTTP/1.1 400 Bad Request\r\n")
     await client.close()
+
+
+# ---------------------------------------------------------------- WebSocket upgrade
+
+WS_UPGRADE = (
+    "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+    "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n"
+)
+
+
+async def ws_echo(head: str, reader, writer: asyncio.StreamWriter) -> None:
+    writer.write(
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+        b"Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+        b"hello"
+    )
+    await writer.drain()
+    while data := await reader.read(1024):
+        writer.write(data.upper())
+        await writer.drain()
+
+
+async def test_websocket_upgrade_is_forwarded_and_bytes_pass_both_ways(
+    db: Database, cursor_lease: MemorySecretStore, upstream, make_rig
+) -> None:
+    up = await upstream(responder=ws_echo)
+    rig = await make_rig(
+        cursor_resolver(db, cursor_lease), upstream_opener({CURSOR: up}, up.ca)
+    )
+    client = await connect(rig, CURSOR, trust=rig.ca)
+    client.writer.write(get("/agent.v1.Run", extra=WS_UPGRADE))
+    await client.writer.drain()
+    head = (await client.reader.readuntil(b"\r\n\r\n")).decode("latin-1").lower()
+    assert head.startswith("http/1.1 101")
+    assert "upgrade: websocket" in head and "sec-websocket-accept:" in head
+    assert await client.reader.readexactly(5) == b"hello"  # upstream-first bytes
+    client.writer.write(b"ping")
+    await client.writer.drain()
+    assert await client.reader.readexactly(4) == b"PING"  # client to upstream and back
+    sent = up.seen.heads[0]
+    assert "Upgrade: websocket" in sent and "Connection: Upgrade" in sent
+    assert "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==" in sent
+    assert f"Authorization: Bearer {REAL_TOKEN}" in sent
+    assert SENTINEL not in up.seen.everything
+    await client.close()
+
+
+@pytest.mark.parametrize("path", ["/other", "/auth/exchange_user_api_key"])
+async def test_websocket_upgrade_out_of_scope_is_still_refused(
+    db: Database, cursor_lease: MemorySecretStore, upstream, make_rig, path: str
+) -> None:
+    up = await upstream(responder=ws_echo)
+    rig = await make_rig(
+        cursor_resolver(db, cursor_lease), upstream_opener({CURSOR: up}, up.ca)
+    )
+    client = await connect(rig, CURSOR, trust=rig.ca)
+    status, _, body = await client.request(get(path, extra=WS_UPGRADE))
+    assert status == 403 and b"path_scope_denied" in body
+    assert up.seen.heads == []
+    await client.close()
+
+
+async def test_non_upgrade_request_still_drops_upgrade_headers(
+    db: Database, cursor_lease: MemorySecretStore, upstream, make_rig
+) -> None:
+    up = await upstream()
+    rig = await make_rig(
+        cursor_resolver(db, cursor_lease), upstream_opener({CURSOR: up}, up.ca)
+    )
+    client = await connect(rig, CURSOR, trust=rig.ca)
+    # h2c upgrade is not a WebSocket: stripped as before, connection closes upstream
+    status, _, body = await client.request(
+        get("/agent.v1.Run", extra="Upgrade: h2c\r\nConnection: Upgrade\r\n")
+    )
+    assert (status, body) == (200, b"ok")
+    sent = up.seen.heads[0].lower()
+    assert "upgrade:" not in sent and "connection: close" in sent
+    await client.close()

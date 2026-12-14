@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-08
-updated: 2026-12-11
+updated: 2026-12-14
 ---
 
 # Credential proxy (replacing OneCLI)
@@ -133,8 +133,10 @@ chunked included, stream in 64 KB pieces with no buffering. Upstream 401, 403
 and 429 pass through unchanged and are counted per lease; the proxy never
 refreshes OAuth. A missing or rejected lease token gets `401` with
 `WWW-Authenticate: Basic realm="argus"`: git sends the credentials in its remote URL
-only after a challenge names a scheme. Websocket upgrades are not relayed (codex
-falls back to `POST /v1/responses`). Reverse routes take origin-form targets only; an
+only after a challenge names a scheme. Mode A does not relay websocket upgrades (codex
+falls back to `POST /v1/responses`); the CONNECT handler (Mode B) relays a `GET`
+`Upgrade: websocket` that passes the same scope check, with the credential injected,
+and after the `101` copies bytes both ways until either side closes. Reverse routes take origin-form targets only; an
 absolute-form target gets `404 proxy_route_not_found`. Providers without a direct
 base-URL route, and Anthropic subscription leases, get an empty credential and a token
 with no `base_url`. OpenAI ChatGPT (`subscription`) proxy leases are the exception:
@@ -528,7 +530,7 @@ the live check of each engine (below).
   offline); Agy may tunnel `play.googleapis.com /log` without a credential.
   Narrow Muse after a live run yields the full path list.
 - **Decided Dec 9, 2026 (Pedro): Websocket.** Mode A does not relay websocket
-  upgrades; Codex falls back to `POST /v1/responses` and that is enough.
+  upgrades (Mode B does, Dec 14); Codex falls back to `POST /v1/responses` and that is enough.
 - **Decided Dec 9, 2026 (Pedro): Lease expiry.** No separate maximum age for proxy
   leases for now; they end only on the existing lease end paths (§3.1).
 - **Decided Dec 9, 2026 (Pedro): Forge host added at runtime.** Accepted: the CA
