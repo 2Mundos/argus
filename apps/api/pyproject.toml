@@ -13,14 +13,14 @@ dependencies = [
     "kubernetes>=37.0.2,<38",
     "mcp>=1.20",
     "python-multipart>=0.0.20",
-    "uvicorn[standard]>=0.55.0",
+    "uvicorn[standard]>=0.56.0",
 ]
 
 [project.scripts]
 argus-replay = "argus_api.replay.cli:main"  # refuses to run without ARGUS_DEV_REPLAY=1
 
 [build-system]
-requires = ["uv_build>=0.13.13,<0.14"]
+requires = ["uv_build>=0.13.14,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
