@@ -326,7 +326,7 @@ upstream NanoClaw checkout:
   and settings do not overlap. `up`, `update` (with rollback) and `restore` keep
   both; `status` prints both blocks; `migrate` in this mode leaves the gateway
   running. Nothing is routed to the worker until an execution chain entry says
-  `"runtime": "worker"`; `argus worker setup -y` goes back to NanoClaw only (worker
+  `"runtime": "worker"`; `argus worker setup --nanoclaw -y` goes back to NanoClaw only (worker
   stopped, gateway kept) and `--native` without `--keep-nanoclaw` stays the
   native-only switch that removes the gateway. The pilot and rollback steps are in
   the [Phase 4 runbook](../runbooks/2026-12-09.native-worker-phase4.ref.md).
@@ -552,6 +552,7 @@ functional until Phase 6:
    *Phase 4 scope (2026-12-09):* dogfooding starts with Claude and Codex in
    Mode A once tasks A and B have merged; Mode B is finished in parallel. The
    Phase 5 gate above (50+ tasks, at least five per kept engine) is unchanged.
+   *Owner waiver (2026-12-14, Pedro):* Phase 4 parity gate waived by owner on 2026-12-14; the 50-task live run did not happen. This is a waiver only, not evidence of parity.
    *Progress:* Mode A for Claude and Codex API-key accounts is built end to end:
    the proxy-delivered repository lease ([credential proxy](credential-proxy.spec.md)
    §3.3), launcher messages for `uv tool install ./apps/worker` and the local image
@@ -569,7 +570,17 @@ functional until Phase 6:
    (generic-failure classifier, no Python port), and Copilot transcripts
    (`--derive nanoclaw`, needs bun; the parser is not ported). These are gaps in
    the gate, not passes.
-6. **Phase 5 (Default Flip & Deprecation Release):** *Progress:* multi-arch
+6. **Phase 5 (Default Flip & Deprecation Release):** For one release cycle,
+   new installations and explicit `argus worker setup` default to the native
+   worker and Credential Proxy. The switch does not rewrite existing execution
+   chains, pool definitions, accounts, or workspace data; existing NanoClaw
+   installations remain available as a fallback (`argus worker setup --nanoclaw`)
+   and an existing NanoClaw install is kept alongside native on the default
+   setup path. Subscription credentials continue to be leased only through the
+   Credential Proxy. `orchestrator.runtime=auto` prefers the built-in runtime
+   when a built-in-capable API-key, custom, or local account exists, and retains
+   NanoClaw as fallback where it does not (including subscription-only installs).
+   *Progress:* multi-arch
    `argus-worker-agent` images are published by `.github/workflows/release.yaml` and
    pulled by the launcher (§3.2); the `argus-worker` wheelhouses and the venv install
    (§3.1) are built; the first real publish is the next tagged release, and no
