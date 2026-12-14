@@ -1,5 +1,6 @@
 """Pools and instances (worker lifecycle 3.5)."""
 
+import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Literal
@@ -917,3 +918,60 @@ class StorageUsage(BaseModel):
 
 class StorageScanRequest(BaseModel):
     wait_s: float = Field(default=5.0, ge=0, le=30)
+
+
+# -- native task workspace TTL (task-workspace spec 3.8) ---------------------------
+
+TASK_UUID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+WORKSPACE_RETENTION_BATCH = 200
+
+WorkspaceRetentionKeep = Literal[
+    "disabled", "not_terminal", "leased", "checkpoint_running", "not_expired"
+]
+
+
+class WorkspaceRetentionQuery(BaseModel):
+    """Task ids a native worker found under its own `task-workspaces` directory."""
+
+    task_ids: list[str] = Field(max_length=WORKSPACE_RETENTION_BATCH)
+
+    @field_validator("task_ids")
+    @classmethod
+    def _uuids(cls, value: list[str]) -> list[str]:
+        for task_id in value:
+            if not re.match(TASK_UUID_PATTERN, task_id):
+                raise ValueError("task ids must be canonical lowercase UUIDs")
+        return list(dict.fromkeys(value))
+
+
+class WorkspaceRetentionVerdict(BaseModel):
+    """`expired`: the worker may remove the workspace once it proves it clean.
+    `keep`: not yet (reason says why). `unknown`: not a task this worker ever
+    leased, or not a task of this install; the worker leaves it alone."""
+
+    task_id: str
+    verdict: Literal["expired", "keep", "unknown"]
+    reason: WorkspaceRetentionKeep | Literal["expired", "unknown_task"]
+    # The task's project repository, for the worker's clean check (expired only).
+    repository_url: str | None = None
+
+
+class WorkspaceRetentionVerdicts(BaseModel):
+    retain_days: int  # 0: the TTL is off
+    items: list[WorkspaceRetentionVerdict]
+
+
+WorkspaceRetentionOutcome = Literal[
+    "clean", "unpublished", "unreadable", "protected", "remove_failed"
+]
+
+
+class WorkspaceRetentionResult(BaseModel):
+    task_id: str = Field(pattern=TASK_UUID_PATTERN)
+    outcome: WorkspaceRetentionOutcome
+
+
+class WorkspaceRetentionReport(BaseModel):
+    """What a native worker did with each expired workspace."""
+
+    items: list[WorkspaceRetentionResult] = Field(max_length=WORKSPACE_RETENTION_BATCH)

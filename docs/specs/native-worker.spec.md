@@ -305,7 +305,10 @@ upstream NanoClaw checkout:
   `argus worker remove --purge` or `argus uninstall` deletes them. A native agent
   registers without an instance, so the API maps its attempts to the `worker`
   pools' one recovery store (several distinct stores are refused) and finds the task
-  workspace under `<workspaces_root>/<instance>/task-workspaces/<task>`.
+  workspace under `<workspaces_root>/<instance>/task-workspaces/<task>`. The worker
+  itself removes a finished task's workspace there after
+  `task_workspace.retain_days`, only when Argus says it expired and the worker proves
+  it clean ([task workspace](task-workspace.spec.md) 3.8).
 - Add `WORKER_CAPABILITIES = ("repository:write", "task-inputs")`.
 - Extend `execution.chains` (the reviewer walks it too;
   [execution chains](execution-chains.spec.md)) to accept `"runtime": "worker"`

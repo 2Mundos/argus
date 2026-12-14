@@ -349,6 +349,12 @@ class Worker:
     async def _claim_loop(self) -> None:
         s = self.settings
         while not self.stop.is_set() and not self.drain.is_set():
+            # No attempt of this worker runs here, so housekeeping cannot race one.
+            if on_idle := getattr(self.hooks, "on_idle", None):
+                try:
+                    await on_idle()
+                except Exception:
+                    log.exception("idle housekeeping failed")
             claim = asyncio.ensure_future(
                 self.client.claim(
                     list(s.capabilities),

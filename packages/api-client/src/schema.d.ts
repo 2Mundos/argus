@@ -901,6 +901,48 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agents/me/workspace-retention": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Workspace Retention
+         * @description Native worker TTL (task workspace spec 3.8): which of the task workspaces the
+         *     worker found under its own root are expired. Tasks no agent of this worker's
+         *     name leased are `unknown`; the worker removes nothing it cannot prove clean.
+         */
+        post: operations["workspace_retention_api_agents_me_workspace_retention_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/me/workspace-retention/report": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Workspace Retention Report
+         * @description Record what the worker did with its expired workspaces as task events.
+         */
+        post: operations["workspace_retention_report_api_agents_me_workspace_retention_report_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agents/register": {
         parameters: {
             query?: never;
@@ -15620,6 +15662,63 @@ export interface components {
             task_id: string;
         };
         /**
+         * WorkspaceRetentionQuery
+         * @description Task ids a native worker found under its own `task-workspaces` directory.
+         */
+        WorkspaceRetentionQuery: {
+            /** Task Ids */
+            task_ids: string[];
+        };
+        /** WorkspaceRetentionRecorded */
+        WorkspaceRetentionRecorded: {
+            /** Recorded */
+            recorded: number;
+        };
+        /**
+         * WorkspaceRetentionReport
+         * @description What a native worker did with each expired workspace.
+         */
+        WorkspaceRetentionReport: {
+            /** Items */
+            items: components["schemas"]["WorkspaceRetentionResult"][];
+        };
+        /** WorkspaceRetentionResult */
+        WorkspaceRetentionResult: {
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "clean" | "unpublished" | "unreadable" | "protected" | "remove_failed";
+            /** Task Id */
+            task_id: string;
+        };
+        /**
+         * WorkspaceRetentionVerdict
+         * @description `expired`: the worker may remove the workspace once it proves it clean.
+         *     `keep`: not yet (reason says why). `unknown`: not a task this worker ever
+         *     leased, or not a task of this install; the worker leaves it alone.
+         */
+        WorkspaceRetentionVerdict: {
+            /** Reason */
+            reason: ("disabled" | "not_terminal" | "leased" | "checkpoint_running" | "not_expired") | ("expired" | "unknown_task");
+            /** Repository Url */
+            repository_url?: string | null;
+            /** Task Id */
+            task_id: string;
+            /**
+             * Verdict
+             * @enum {string}
+             */
+            verdict: "expired" | "keep" | "unknown";
+        };
+        /** WorkspaceRetentionVerdicts */
+        WorkspaceRetentionVerdicts: {
+            /** Items */
+            items: components["schemas"]["WorkspaceRetentionVerdict"][];
+            /** Retain Days */
+            retain_days: number;
+        };
+        /**
          * Yield
          * @description What the fleet got for what it spent (worker efficiency draft, P8).
          */
@@ -17562,6 +17661,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Agent"];
+                };
+            };
+        };
+    };
+    workspace_retention_api_agents_me_workspace_retention_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceRetentionQuery"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceRetentionVerdicts"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    workspace_retention_report_api_agents_me_workspace_retention_report_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceRetentionReport"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceRetentionRecorded"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -6,6 +6,12 @@ at once when it holds no unpublished work, after a verified preserve when it doe
 and never when the work cannot be preserved or the workspace cannot be read. Only
 that one directory is deleted: never a checkpoint directory, never the recovery store
 (except through the existing preserve), never a sibling.
+
+Native workers (`worker` pools) may run on a host this process cannot see, so their
+workspaces are never read from here: each worker sweeps its own registered
+`<workspaces_root>/<instance>/task-workspaces` between claims and asks
+`native_verdicts` which of them are expired, then reports what it did
+(`native_report`). The clock and the task state stay on this side.
 """
 
 from __future__ import annotations
@@ -21,11 +27,18 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
+import aiosqlite
+from argus_core.fleet import (
+    WorkspaceRetentionKeep,
+    WorkspaceRetentionReport,
+    WorkspaceRetentionVerdict,
+    WorkspaceRetentionVerdicts,
+)
 from argus_core.tasks import TERMINAL
 
 from argus_api import events
 from argus_api.db import Database, ts
-from argus_api.errors import ValidationFailedError
+from argus_api.errors import ForbiddenError, ValidationFailedError
 from argus_api.fleet import task_workspace_recovery as twr
 from argus_api.fleet.termination_preserve import _unpublished
 from argus_api.fleet.workspace_archive import ArchiveError
@@ -219,6 +232,8 @@ async def sweep(db: Database) -> dict[str, int]:
     async with db.read() as conn:
         days = int(await settings_service.global_value(conn, DAYS_KEY))
     outcomes: dict[str, int] = {}
+    if days <= 0:
+        return outcomes  # retention is off: every workspace stays
     for root in _roots(await _pools(db)):
         for instance_id, task_id, group, workspace in await asyncio.to_thread(
             live_workspaces, root
@@ -240,6 +255,100 @@ async def sweep(db: Database) -> dict[str, int]:
                 outcome = "error"
             outcomes[outcome] = outcomes.get(outcome, 0) + 1
     return outcomes
+
+
+# -- native workers ---------------------------------------------------------------
+
+_NATIVE_TASK = (
+    "SELECT t.state, t.updated_at, t.lease_expires_at, p.repository_url,"
+    " EXISTS (SELECT 1 FROM task_lease_grants g JOIN agents a ON a.id = g.agent_id"
+    "  WHERE g.task_id = t.id AND a.role = 'worker' AND a.name = ?) AS mine,"
+    " EXISTS (SELECT 1 FROM task_attempts ta WHERE ta.task_id = t.id"
+    "  AND ta.checkpoint_state = 'running') AS checkpoint_running"
+    " FROM tasks t LEFT JOIN projects p ON p.slug = t.project WHERE t.id = ?"
+)
+
+
+async def _worker_name(conn: aiosqlite.Connection, agent_id: str) -> str:
+    async with conn.execute(
+        "SELECT name, role FROM agents WHERE id = ?", (agent_id,)
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None or row["role"] != "worker":
+        raise ForbiddenError("workspace retention is for worker agents")
+    return row["name"]
+
+
+def _verdict(
+    task_id: str, row: aiosqlite.Row | None, cutoff: str, days: int
+) -> WorkspaceRetentionVerdict:
+    def keep(reason: WorkspaceRetentionKeep) -> WorkspaceRetentionVerdict:
+        return WorkspaceRetentionVerdict(task_id=task_id, verdict="keep", reason=reason)
+
+    # A task of another install, or one no incarnation of this worker ever leased,
+    # is not this worker's to judge: it stays.
+    if row is None or not row["mine"]:
+        return WorkspaceRetentionVerdict(
+            task_id=task_id, verdict="unknown", reason="unknown_task"
+        )
+    if days <= 0:
+        return keep("disabled")
+    if row["state"] not in TERMINAL:
+        return keep("not_terminal")
+    if row["lease_expires_at"] is not None:
+        return keep("leased")
+    if row["checkpoint_running"]:
+        return keep("checkpoint_running")
+    if row["updated_at"] >= cutoff:
+        return keep("not_expired")
+    return WorkspaceRetentionVerdict(
+        task_id=task_id,
+        verdict="expired",
+        reason="expired",
+        repository_url=row["repository_url"],
+    )
+
+
+async def native_verdicts(
+    db: Database, agent_id: str, task_ids: list[str]
+) -> WorkspaceRetentionVerdicts:
+    """Which of a native worker's task workspaces have outlived their task by
+    `task_workspace.retain_days`, read in one snapshot with the database clock.
+
+    The scope is the worker's name: a native worker registers a new agent on every
+    start, so the tasks any agent of that name leased are its own. Everything else
+    is `unknown` and is never removed."""
+    async with db.snapshot() as snap:
+        days = int(await settings_service.global_value(snap.conn, DAYS_KEY))
+        name = await _worker_name(snap.conn, agent_id)
+        cutoff = ts(snap.now - timedelta(days=max(days, 0)))
+        items = []
+        for task_id in task_ids:
+            async with snap.conn.execute(_NATIVE_TASK, (name, task_id)) as cur:
+                row = await cur.fetchone()
+            items.append(_verdict(task_id, row, cutoff, days))
+    return WorkspaceRetentionVerdicts(retain_days=max(days, 0), items=items)
+
+
+async def native_report(
+    db: Database, agent_id: str, report: WorkspaceRetentionReport
+) -> int:
+    """Record what a native worker did: `task.workspace_expired` for a removed
+    workspace, `task.workspace_expiry_deferred` once per reason for one it kept.
+    Items for tasks outside the worker's scope are ignored; returns the count kept."""
+    async with db.read() as conn:
+        name = await _worker_name(conn, agent_id)
+        mine = []
+        for item in report.items:
+            async with conn.execute(_NATIVE_TASK, (name, item.task_id)) as cur:
+                row = await cur.fetchone()
+            if row is not None and row["mine"]:
+                mine.append(item)
+    for item in mine:  # a repeated report records nothing new
+        kind = EXPIRED if item.outcome == "clean" else DEFERRED
+        data = {"source_worker": name, "reason": item.outcome}
+        await _record(db, item.task_id, kind, data, once=True)
+    return len(mine)
 
 
 async def run(db: Database, stats: LoopStats | None = None) -> None:

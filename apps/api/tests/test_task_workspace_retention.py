@@ -11,12 +11,19 @@ from pathlib import Path
 
 import pytest
 from argus_api.db import Database, ts
+from argus_api.errors import ForbiddenError
 from argus_api.fleet import service as _fleet  # noqa: F401 - import order (cycle)
 from argus_api.fleet import task_workspace_recovery as twr
 from argus_api.fleet import task_workspace_retention as retention
 from argus_api.fleet.workspace_archive import ArchiveError
 from argus_api.settings import service as settings_service
 from argus_api.tasks import workspace_recovery as wr
+from argus_core.fleet import (
+    WorkspaceRetentionQuery,
+    WorkspaceRetentionReport,
+    WorkspaceRetentionResult,
+)
+from pydantic import ValidationError
 from test_task_workspace_recovery import (
     BRANCH,
     REPO,
@@ -258,3 +265,174 @@ async def test_loop_does_not_delete_preservations(fleet_db: Fleet) -> None:
     await retention.sweep(db)
     assert len(twr.list_preservations(recovery, TASK_ID)) == 1
     assert await _events(db, "task.workspace_preservations_removed") == []
+
+
+async def _retain(db: Database, days: int) -> None:
+    async with db.write() as tx:
+        await settings_service.put_setting(
+            tx, Path(), settings_service.GLOBAL, retention.DAYS_KEY, days, "admin:t"
+        )
+
+
+async def test_zero_days_turns_the_nanoclaw_sweep_off(fleet_db: Fleet) -> None:
+    db, group, _, _ = fleet_db
+    ws = _clean_workspace(group)
+    await _task(db, "succeeded", days=400)
+    await _retain(db, 0)
+    assert await retention.sweep(db) == {}
+    assert ws.is_dir()
+    assert await _events(db, retention.EXPIRED) == []
+
+
+# -- native workers: the worker removes, Argus judges --------------------------------
+
+OTHER_TASK = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+
+async def _native(db: Database) -> None:
+    """Agent `nw-old` (worker `worker-n1`) leased TASK_ID, then the worker restarted as
+    `nw-new` with the same name; `nw-other` is another worker; `orch` is not one."""
+    async with db.write() as tx:
+        now = tx.now.isoformat()
+        for agent_id, name, role in (
+            ("nw-old", "worker-n1", "worker"),
+            ("nw-new", "worker-n1", "worker"),
+            ("nw-other", "worker-n2", "worker"),
+            ("orch", "orch", "orchestrator"),
+        ):
+            await tx.conn.execute(
+                "INSERT INTO agents (id, name, role, capabilities, state,"
+                " last_heartbeat_at, created_at) VALUES (?, ?, ?, '[]', 'active', ?, ?)",
+                (agent_id, name, role, now, now),
+            )
+        await tx.conn.execute(
+            "INSERT INTO task_lease_grants (task_id, agent_id, attempt, leased_at)"
+            " VALUES (?, 'nw-old', 1, ?)",
+            (TASK_ID, now),
+        )
+
+
+async def _judge(db: Database, agent_id: str = "nw-new", *ids: str) -> list[tuple]:
+    out = await retention.native_verdicts(db, agent_id, list(ids or [TASK_ID]))
+    return [(v.task_id, v.verdict, v.reason, v.repository_url) for v in out.items]
+
+
+async def test_native_expired_after_retain_days_on_the_database_clock(
+    fleet_db: Fleet,
+) -> None:
+    db, _, _, _ = fleet_db
+    await _native(db)
+    await _task(db, "succeeded", days=7.01)
+    assert await _judge(db) == [(TASK_ID, "expired", "expired", REPO)]
+    await _task(db, "failed", days=6.99)
+    assert await _judge(db) == [(TASK_ID, "keep", "not_expired", None)]
+
+
+@pytest.mark.parametrize("state", ["succeeded", "failed", "cancelled"])
+async def test_native_every_terminal_state_expires(fleet_db: Fleet, state: str) -> None:
+    db, _, _, _ = fleet_db
+    await _native(db)
+    await _task(db, state)
+    [(_, verdict, _, _)] = await _judge(db)
+    assert verdict == "expired"
+
+
+async def test_native_unknown_and_foreign_tasks_are_never_expired(
+    fleet_db: Fleet,
+) -> None:
+    db, _, _, _ = fleet_db
+    await _native(db)
+    await _task(db, "succeeded")
+    unknown = ("unknown", "unknown_task", None)
+    # Never leased by this worker name, or no such task here at all.
+    assert await _judge(db, "nw-other") == [(TASK_ID, *unknown)]
+    assert await _judge(db, "nw-new", OTHER_TASK) == [(OTHER_TASK, *unknown)]
+
+
+async def test_native_keeps_open_claimed_and_checkpointing_tasks(
+    fleet_db: Fleet,
+) -> None:
+    db, _, _, _ = fleet_db
+    await _native(db)
+    await _task(db, "ready")
+    assert (await _judge(db))[0][2] == "not_terminal"
+    async with db.write() as tx:  # a retry holds the lease right now
+        await tx.conn.execute(
+            "UPDATE tasks SET state = 'claimed', assignee_agent_id = 'nw-new',"
+            " lease_expires_at = ? WHERE id = ?",
+            (tx.now.isoformat(), TASK_ID),
+        )
+    assert (await _judge(db))[0][2] == "not_terminal"
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE tasks SET state = 'ready', assignee_agent_id = NULL,"
+            " lease_expires_at = NULL WHERE id = ?",
+            (TASK_ID,),
+        )
+
+    await _task(db, "succeeded")
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE task_attempts SET checkpoint_state = 'running' WHERE task_id = ?",
+            (TASK_ID,),
+        )
+    assert (await _judge(db))[0][2] == "checkpoint_running"
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE task_attempts SET checkpoint_state = 'saved' WHERE task_id = ?",
+            (TASK_ID,),
+        )
+    assert (await _judge(db))[0][1] == "expired"
+
+
+async def test_native_zero_days_keeps_everything(fleet_db: Fleet) -> None:
+    db, _, _, _ = fleet_db
+    await _native(db)
+    await _task(db, "succeeded", days=400)
+    await _retain(db, 0)
+    out = await retention.native_verdicts(db, "nw-new", [TASK_ID])
+    assert out.retain_days == 0
+    assert [(v.verdict, v.reason) for v in out.items] == [("keep", "disabled")]
+
+
+async def test_native_only_workers_may_ask_or_report(fleet_db: Fleet) -> None:
+    db, _, _, _ = fleet_db
+    await _native(db)
+    with pytest.raises(ForbiddenError):
+        await retention.native_verdicts(db, "orch", [TASK_ID])
+    with pytest.raises(ForbiddenError):
+        await retention.native_report(db, "gone", WorkspaceRetentionReport(items=[]))
+
+
+def test_native_query_takes_only_task_ids() -> None:
+    with pytest.raises(ValidationError):
+        WorkspaceRetentionQuery(task_ids=["../../etc"])
+    with pytest.raises(ValidationError):
+        WorkspaceRetentionQuery(task_ids=[OTHER_TASK] * 201)
+    assert WorkspaceRetentionQuery(task_ids=[TASK_ID, TASK_ID]).task_ids == [TASK_ID]
+
+
+async def test_native_report_records_once_and_only_in_scope(fleet_db: Fleet) -> None:
+    db, _, _, _ = fleet_db
+    await _native(db)
+    kept = WorkspaceRetentionReport(
+        items=[
+            WorkspaceRetentionResult(task_id=TASK_ID, outcome="unpublished"),
+            WorkspaceRetentionResult(task_id=OTHER_TASK, outcome="clean"),
+        ]
+    )
+    assert await retention.native_report(db, "nw-new", kept) == 1
+    assert await retention.native_report(db, "nw-new", kept) == 1
+    [deferred] = await _events(db, retention.DEFERRED)
+    assert deferred["actor"] == "system:task-workspace-retention"
+    assert deferred["data"] == {"source_worker": "worker-n1", "reason": "unpublished"}
+    assert await retention.native_report(db, "nw-other", kept) == 0
+
+    removed = WorkspaceRetentionReport(
+        items=[WorkspaceRetentionResult(task_id=TASK_ID, outcome="clean")]
+    )
+    await retention.native_report(db, "nw-new", removed)
+    await retention.native_report(db, "nw-new", removed)
+    [expired] = await _events(db, retention.EXPIRED)
+    assert expired["subject_id"] == TASK_ID
+    assert expired["data"] == {"source_worker": "worker-n1", "reason": "clean"}

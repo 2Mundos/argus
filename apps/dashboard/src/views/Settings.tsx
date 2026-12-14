@@ -200,12 +200,12 @@ export function Settings({
                 <p className="muted small">
                   Global only. Days after a task is terminal before its live workspace on the worker
                   is removed. Unpublished work is preserved first; a workspace that cannot be
-                  preserved is left in place.
+                  preserved is left in place. 0 keeps every workspace.
                 </p>
                 <IntegerSetting
                   label="Days a finished task's workspace is kept"
                   settingKey="task_workspace.retain_days"
-                  min={1}
+                  min={0}
                   max={365}
                   setting={byKey.get("task_workspace.retain_days")}
                   onChanged={() => reload()}

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-26
-updated: 2026-12-09
+updated: 2026-12-14
 ---
 
 # Settings
@@ -502,11 +502,12 @@ to the next prune or hourly sweep.
 
 ## 3.16 Task workspace retention
 
-Key `task_workspace.retain_days` (integer 1-365, default 7), scope `global` only: a
+Key `task_workspace.retain_days` (integer 0-365, default 7), scope `global` only: a
 project override is a `scope_not_allowed` 422. It is the number of days after a task is
 terminal before its live workspace is removed by [task workspace](task-workspace.spec.md)
-3.8. It is separate from the preservation keys in 3.15. A change applies to the next
-hourly sweep.
+3.8, on nanoclaw instances and on native workers; 0 keeps every workspace. It is
+separate from the preservation keys in 3.15. A change applies to the next hourly
+sweep.
 
 ## 3.17 PR bodies say Refs
 

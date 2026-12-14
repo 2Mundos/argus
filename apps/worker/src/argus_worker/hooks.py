@@ -116,6 +116,7 @@ from argus_worker.workspace.preflight import (
     run_repository_preflight,
 )
 from argus_worker.workspace.repository import has_credentials, normalize_repository_url
+from argus_worker.workspace.retention import WorkspaceRetention
 
 log = logging.getLogger("argus_worker.hooks")
 
@@ -215,12 +216,22 @@ class NativeAttemptHooks:
         self._executor_recovery_pending = False
         self._executor_terminal_failure: tuple[str, str, str] | None = None
         self._git_bridge_ready = False
+        self.retention = WorkspaceRetention(
+            client,
+            group_dir=group_dir,
+            protected=(checkpoint_dir, recovery_dir),
+            git=git,
+        )
 
     # -- startup ----------------------------------------------------------------
 
     async def on_startup(self) -> None:
         with contextlib.suppress(Exception):
             await sweep_task_integrations(self.group_dir)
+
+    async def on_idle(self) -> None:
+        """Between claims: expire finished task workspaces (task-workspace spec 3.8)."""
+        await self.retention.maybe_sweep()
 
     # -- before_start -----------------------------------------------------------
 
