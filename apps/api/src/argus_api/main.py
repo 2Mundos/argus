@@ -50,6 +50,7 @@ from argus_api.fleet import preservation_retention, reconciler, task_workspace_r
 from argus_api.fleet.onecli_cleanup import OneCliCleaner
 from argus_api.fleet.reconciler import FleetSettings
 from argus_api.fleet.routes import router as fleet_router
+from argus_api.fleet.storage_usage import StorageScanner
 from argus_api.fleet.targets import InProcessTarget, TargetRegistry
 from argus_api.fleet.termination_preserve import TerminationPreserver
 from argus_api.fleet.workspace_cleanup import WorkspaceCleaner
@@ -170,6 +171,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         app.state.inprocess = InProcessTarget(builtin_loop.make_runner(app))
         app.state.targets = TargetRegistry(inprocess=app.state.inprocess)
         app.state.workspace_cleanup = WorkspaceCleaner(db, app.state.targets, settings)
+        app.state.storage_usage = StorageScanner(db, app.state.targets, settings)
         app.state.termination_preserve = TerminationPreserver(
             db, app.state.workspace_cleanup.notify_terminated
         )
@@ -479,6 +481,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             await app.state.claude_login.shutdown()
             if app.state.workspace_cleanup.current:
                 loops.append(app.state.workspace_cleanup.current)
+            if app.state.storage_usage.current:
+                loops.append(app.state.storage_usage.current)
             for loop in loops:
                 loop.cancel()
             for loop in loops:

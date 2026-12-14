@@ -836,3 +836,84 @@ class WorkspaceCleanupSummary(BaseModel):
 class WorkspaceCleanupRunRequest(BaseModel):
     dry_run: bool = True  # a real run needs dry_run=false and the admin scope
     wait_s: float = Field(default=5.0, ge=0, le=30)
+
+
+# -- Storage usage telemetry (storage-usage.spec.md) ---------------------------
+
+StorageScanStatus = Literal["complete", "partial", "error"]
+
+
+class StorageFamilies(BaseModel):
+    """Allocated bytes per cache family; every byte lands in exactly one family."""
+
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
+    venv: int = 0  # .venv and venv directories
+    node_modules: int = 0
+    git: int = 0  # .git directories
+    cache: int = 0  # the other regenerable names (build output, tool caches)
+    other: int = 0  # everything else: sources, worker state, logs
+
+
+class StorageTaskUsage(BaseModel):
+    task_id: str
+    bytes: int
+    families: StorageFamilies
+    reclaim_estimate_bytes: int  # regenerable bytes; an estimate, never a free
+
+
+class StorageWorkerUsage(BaseModel):
+    worker: str  # the instance directory name (an instance id)
+    bytes: int
+    families: StorageFamilies
+    reclaim_estimate_bytes: int
+    tasks: list[StorageTaskUsage]  # largest first, at most the report limit
+    tasks_total: int  # task workspaces found, including those not listed
+
+
+class StorageRootUsage(BaseModel):
+    """One scanned workspaces root, named by its pools, never by its path."""
+
+    runtime: Literal["nanoclaw", "worker"]
+    pools: list[str]
+    status: StorageScanStatus | Literal["skipped"]
+    # Fixed codes only: entry_limit, time_limit, depth_limit, permission_denied,
+    # mount_boundary, remote_target, root_invalid, root_missing.
+    reasons: list[str]
+    bytes: int
+    families: StorageFamilies
+    reclaim_estimate_bytes: int
+    shared_bytes: int  # multiply linked inodes, counted once in the totals
+    unrecognized_bytes: int  # entries of the root that are not instance directories
+    capacity_bytes: int | None
+    available_bytes: int | None
+    entries_scanned: int
+    errors: int  # entries that could not be read
+    workers: list[StorageWorkerUsage]  # largest first, at most the report limit
+    workers_total: int
+
+
+class StorageUsage(BaseModel):
+    """The last storage scan. Measurement only: it never deletes anything, and its
+    reclaim estimate is not what a cleanup frees (`cleanup_freed_bytes` is)."""
+
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
+    running: bool
+    status: StorageScanStatus | Literal["never"]
+    scanned_at: datetime | None
+    duration_s: float | None
+    age_s: float | None
+    stale: bool  # never scanned, or older than stale_after_s
+    stale_after_s: float
+    max_entries: int
+    max_seconds: float
+    bytes: int
+    reclaim_estimate_bytes: int
+    available_bytes: int | None  # summed over distinct filesystems
+    cleanup_freed_bytes: int  # actual frees recorded by workspace cleanup
+    roots: list[StorageRootUsage]
+
+
+class StorageScanRequest(BaseModel):
+    wait_s: float = Field(default=5.0, ge=0, le=30)

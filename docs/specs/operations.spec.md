@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-12-03
+updated: 2026-12-14
 ---
 
 # Operations Spec
@@ -99,6 +99,11 @@ All names are prefixed `argus_`. Gauges unless noted.
 | `argus_secret_store_up` | | 1 if the secret store loaded |
 | `argus_database_size_bytes` | `file` | `main` and `wal` |
 | `argus_disk_free_bytes` | | free space on the data directory's filesystem |
+| `argus_storage_scan_status` | `status` | 1 for the last workspace storage scan's status ([storage usage](storage-usage.spec.md)) |
+| `argus_storage_scan_age_seconds` | | age of that scan; absent before the first |
+| `argus_storage_bytes` | `runtime`, `family` | allocated workspace bytes per runtime and family |
+| `argus_storage_reclaim_estimate_bytes` | `runtime` | regenerable bytes: an estimate, not freed space |
+| `argus_storage_available_bytes` | | free bytes over the scanned filesystems |
 
 Label values come from Argus's own enumerations and pool names (already
 constrained to `[a-z0-9-]`); user text never becomes a label value.

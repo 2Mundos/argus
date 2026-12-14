@@ -17,6 +17,8 @@ from argus_core.fleet import (
     PoolUpsert,
     ScaleRequest,
     ScaleResult,
+    StorageScanRequest,
+    StorageUsage,
     TemplateCatalog,
     WorkspaceCleanupPage,
     WorkspaceCleanupRunRequest,
@@ -34,9 +36,11 @@ from argus_api.fleet import (
     policy,
     runtimes,
     service,
+    storage_usage,
     templates,
     workspace_cleanup,
 )
+from argus_api.fleet.storage_usage import StorageScanner
 from argus_api.fleet.targets import TargetError, TargetRegistry
 from argus_api.fleet.workspace_cleanup import WorkspaceCleaner
 from argus_api.orchestrator import require_not_internal_orchestrator
@@ -440,3 +444,26 @@ async def run_workspace_cleanup(
         await asyncio.wait({task}, timeout=body.wait_s)
     async with db.read() as conn:
         return await workspace_cleanup.summary(conn, settings, cleaner.busy)
+
+
+@router.get("/fleet/storage-usage")
+async def get_storage_usage(request: Request, _: ManagerDep) -> StorageUsage:
+    """The last read-only scan of worker workspaces: bytes per worker, task and
+    cache family, free space, scan age and partial or error codes. Reclaim
+    figures are estimates; `cleanup_freed_bytes` is what cleanup actually freed."""
+    scanner: StorageScanner = request.app.state.storage_usage
+    return await storage_usage.usage(scanner)
+
+
+@router.post("/fleet/storage-usage/scan")
+async def scan_storage_usage(
+    request: Request, _: ManagerDep, body: StorageScanRequest | None = None
+) -> StorageUsage:
+    """Start a bounded, read-only scan and wait up to `wait_s` for it; 409 while
+    one runs. It never deletes anything."""
+    body = body or StorageScanRequest()
+    scanner: StorageScanner = request.app.state.storage_usage
+    task = scanner.start()
+    if body.wait_s:
+        await asyncio.wait({task}, timeout=body.wait_s)
+    return await storage_usage.usage(scanner)

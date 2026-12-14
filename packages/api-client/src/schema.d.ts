@@ -1499,6 +1499,49 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/fleet/storage-usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Storage Usage
+         * @description The last read-only scan of worker workspaces: bytes per worker, task and
+         *     cache family, free space, scan age and partial or error codes. Reclaim
+         *     figures are estimates; `cleanup_freed_bytes` is what cleanup actually freed.
+         */
+        get: operations["get_storage_usage_api_fleet_storage_usage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fleet/storage-usage/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Scan Storage Usage
+         * @description Start a bounded, read-only scan and wait up to `wait_s` for it; 409 while
+         *     one runs. It never deletes anything.
+         */
+        post: operations["scan_storage_usage_api_fleet_storage_usage_scan_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/fleet/templates": {
         parameters: {
             query?: never;
@@ -13369,6 +13412,142 @@ export interface components {
             state: "repair_requested" | "repair_pushed" | "stopped";
         };
         /**
+         * StorageFamilies
+         * @description Allocated bytes per cache family; every byte lands in exactly one family.
+         */
+        StorageFamilies: {
+            /**
+             * Cache
+             * @default 0
+             */
+            cache: number;
+            /**
+             * Git
+             * @default 0
+             */
+            git: number;
+            /**
+             * Node Modules
+             * @default 0
+             */
+            node_modules: number;
+            /**
+             * Other
+             * @default 0
+             */
+            other: number;
+            /**
+             * Venv
+             * @default 0
+             */
+            venv: number;
+        };
+        /**
+         * StorageRootUsage
+         * @description One scanned workspaces root, named by its pools, never by its path.
+         */
+        StorageRootUsage: {
+            /** Available Bytes */
+            available_bytes: number | null;
+            /** Bytes */
+            bytes: number;
+            /** Capacity Bytes */
+            capacity_bytes: number | null;
+            /** Entries Scanned */
+            entries_scanned: number;
+            /** Errors */
+            errors: number;
+            families: components["schemas"]["StorageFamilies"];
+            /** Pools */
+            pools: string[];
+            /** Reasons */
+            reasons: string[];
+            /** Reclaim Estimate Bytes */
+            reclaim_estimate_bytes: number;
+            /**
+             * Runtime
+             * @enum {string}
+             */
+            runtime: "nanoclaw" | "worker";
+            /** Shared Bytes */
+            shared_bytes: number;
+            /** Status */
+            status: ("complete" | "partial" | "error") | "skipped";
+            /** Unrecognized Bytes */
+            unrecognized_bytes: number;
+            /** Workers */
+            workers: components["schemas"]["StorageWorkerUsage"][];
+            /** Workers Total */
+            workers_total: number;
+        };
+        /** StorageScanRequest */
+        StorageScanRequest: {
+            /**
+             * Wait S
+             * @default 5
+             */
+            wait_s?: number;
+        };
+        /** StorageTaskUsage */
+        StorageTaskUsage: {
+            /** Bytes */
+            bytes: number;
+            families: components["schemas"]["StorageFamilies"];
+            /** Reclaim Estimate Bytes */
+            reclaim_estimate_bytes: number;
+            /** Task Id */
+            task_id: string;
+        };
+        /**
+         * StorageUsage
+         * @description The last storage scan. Measurement only: it never deletes anything, and its
+         *     reclaim estimate is not what a cleanup frees (`cleanup_freed_bytes` is).
+         */
+        StorageUsage: {
+            /** Age S */
+            age_s: number | null;
+            /** Available Bytes */
+            available_bytes: number | null;
+            /** Bytes */
+            bytes: number;
+            /** Cleanup Freed Bytes */
+            cleanup_freed_bytes: number;
+            /** Duration S */
+            duration_s: number | null;
+            /** Max Entries */
+            max_entries: number;
+            /** Max Seconds */
+            max_seconds: number;
+            /** Reclaim Estimate Bytes */
+            reclaim_estimate_bytes: number;
+            /** Roots */
+            roots: components["schemas"]["StorageRootUsage"][];
+            /** Running */
+            running: boolean;
+            /** Scanned At */
+            scanned_at: string | null;
+            /** Stale */
+            stale: boolean;
+            /** Stale After S */
+            stale_after_s: number;
+            /** Status */
+            status: ("complete" | "partial" | "error") | "never";
+        };
+        /** StorageWorkerUsage */
+        StorageWorkerUsage: {
+            /** Bytes */
+            bytes: number;
+            families: components["schemas"]["StorageFamilies"];
+            /** Reclaim Estimate Bytes */
+            reclaim_estimate_bytes: number;
+            /** Tasks */
+            tasks: components["schemas"]["StorageTaskUsage"][];
+            /** Tasks Total */
+            tasks_total: number;
+            /** Worker */
+            worker: string;
+        };
+        /**
          * Stuck
          * @description A task that kept the same block reason or progress past the threshold.
          *     Advisory and derived on read; nothing sets or clears it.
@@ -18425,6 +18604,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FleetHealth"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_storage_usage_api_fleet_storage_usage_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageUsage"];
+                };
+            };
+        };
+    };
+    scan_storage_usage_api_fleet_storage_usage_scan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["StorageScanRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageUsage"];
                 };
             };
             /** @description Validation Error */
