@@ -1,7 +1,7 @@
 ---
 status: draft
 created: 2026-12-08
-updated: 2026-12-13
+updated: 2026-12-14
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -311,6 +311,20 @@ upstream NanoClaw checkout:
   `"worker"` on final retirement.
 - Decouple execution capability prefixes (`worker:*` / runtime-neutral) from
   `nanoclaw:*` while supporting both during Phases 3–5.
+- **Coexistence on one host (opt-in).** `argus worker setup --native --keep-nanoclaw`
+  sets `ARGUS_WORKER_MODE=coexist`: the launcher prepares both runtimes for the
+  installed version (native agent image and venv; NanoClaw images, checkout and the
+  OneCLI gateway, reused and checked before anything changes), restarts Argus once
+  with both the NanoClaw settings and the Credential Proxy, registers the `native`
+  pool at 0 replicas and starts one `argus-worker`. Mounts (`nanoclaw/`,
+  `workspaces/`, `workspace-recovery/`), ports (gateway 10254/10255, proxy 10256)
+  and settings do not overlap. `up`, `update` (with rollback) and `restore` keep
+  both; `status` prints both blocks; `migrate` in this mode leaves the gateway
+  running. Nothing is routed to the worker until an execution chain entry says
+  `"runtime": "worker"`; `argus worker setup -y` goes back to NanoClaw only (worker
+  stopped, gateway kept) and `--native` without `--keep-nanoclaw` stays the
+  native-only switch that removes the gateway. The pilot and rollback steps are in
+  the [Phase 4 runbook](../runbooks/2026-12-09.native-worker-phase4.ref.md).
 - Entry points: launch is host-launcher-only (3.7, decision 2). The launcher
   (`argus worker setup --native`, `status`, `remove`, `migrate`) starts and
   stops the host process and registers the pool with `PUT /api/pools/{name}` at
