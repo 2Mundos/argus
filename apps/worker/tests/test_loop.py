@@ -1,11 +1,15 @@
 """The supervisor loop against a scripted API, stub Docker and scripted sessions."""
 
 import asyncio
+import hashlib
+import shutil
+from pathlib import Path
 from typing import Any
 
 import pytest
 from argus_core.tasks import TaskResult
 from argus_worker.sessions.base import Call, Directive, ScriptedSession, Wait
+from argus_worker.workspace.depcache import DepCache, DepScope
 from worker_support import (
     AGENT_TOKEN,
     BOOTSTRAP,
@@ -362,3 +366,49 @@ async def test_a_second_task_runs_after_the_first_when_kept_alive() -> None:
     worker, _, _ = make_worker(fake, sessions)
     await worker.run()
     assert [b["attempt"] for b in fake.bodies(COMPLETE)] == [1, 3]
+
+
+async def test_dependency_cache_mounts_a_private_copy_and_harvests_after(
+    tmp_path: Path,
+) -> None:
+    """The container gets only its own scratch directory, never the store; what the
+    attempt downloaded and its lockfile pins is admitted after the container stops."""
+    wheel = tmp_path / "origin" / "argusfix-1.0.0-py3-none-any.whl"
+    wheel.parent.mkdir()
+    wheel.write_bytes(b"fixture wheel bytes")
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "uv.lock").write_text(
+        '[[package]]\nname = "argusfix"\nwheels = [{ url = "https://f/'
+        f'{wheel.name}", hash = "sha256:{digest}" }}]\n'
+    )
+    cache = DepCache(tmp_path / "store")
+    session = ScriptedSession([done()])
+
+    class Hooks:
+        async def before_start(self, task: object) -> None:
+            return None
+
+        async def after_attempt(self, task: object, *, completed: bool) -> None:
+            return None
+
+        def session_workdir(self) -> str:
+            return str(ws)
+
+        async def on_started(self, task: object, name: str, leases: object) -> None:
+            # the download the task makes on a miss, into its private wheelhouse
+            shutil.copy(wheel, session.env["ARGUS_DEP_WHEELHOUSE"])
+
+    worker, docker, _ = make_worker(fake_with_task(), [session])
+    worker.hooks, worker.dep_cache = Hooks(), cache
+    await worker.run()
+
+    scratch = Path(session.env["ARGUS_DEP_WHEELHOUSE"]).parent
+    assert scratch.is_relative_to(cache.root / "scratch" / "inst-1")
+    assert session.env["npm_config_cache"] == str(scratch / "npm")
+    args = docker.run_args()
+    assert f"{scratch}:{scratch}" in args
+    assert str(cache.root / "scopes") not in " ".join(args)
+    assert not scratch.exists()  # discarded after the attempt
+    assert cache.blob_path(DepScope("demo", "orchestrator"), "sha256", digest).exists()

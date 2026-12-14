@@ -35,6 +35,7 @@ Every spec in this directory with its status, kept in sync by
 | [Dashboard live data performance](dashboard-performance.spec.md) | `implemented` |
 | [Dashboard PWA](dashboard-pwa.spec.md) | `implemented` |
 | [Dashboard working indicator](dashboard-working.spec.md) | `implemented` |
+| [Dependency download cache for native workers](dependency-cache.spec.md) | `partial` |
 | [Engines, executors and the local model](engines.spec.md) | `implemented` |
 | [Execution chains](execution-chains.spec.md) | `implemented` |
 | [Failure classes](failure-classes.spec.md) | `partial` |
@@ -84,6 +85,7 @@ Every spec in this directory with its status, kept in sync by
 | [Single-layer experiment: the Claude harness codes without the delegate hop](single-layer-experiment.spec.md) | `superseded` |
 | [Lightweight Single-Node Spec](single-node.spec.md) | `implemented` |
 | [Stall visibility](stall-visibility.spec.md) | `implemented` |
+| [Storage usage: disk use by worker, task and cache family](storage-usage.spec.md) | `partial` |
 | [Task archive](task-archive.spec.md) | `implemented` |
 | [Task changes](task-changes.spec.md) | `implemented` |
 | [Task checkpoint: keep a task's unpublished work across attempts and workers](task-checkpoint.spec.md) | `implemented` |
@@ -107,7 +109,6 @@ Every spec in this directory with its status, kept in sync by
 | [Task resumability preflight](task-resumability-preflight.spec.md) | `implemented` |
 | [Task steering](task-steering.spec.md) | `implemented` |
 | [Task workspace recovery: node-local preservation across NanoClaw instances](task-workspace-recovery.spec.md) | `implemented` |
-| [Storage usage: disk use by worker, task and cache family](storage-usage.spec.md) | `partial` |
 | [Task workspace: a stable per-task git workspace, checked before the model](task-workspace.spec.md) | `implemented` |
 | [Test hygiene checks](test-hygiene.spec.md) | `implemented` |
 | [Desktop Tray](tray.spec.md) | `implemented` |

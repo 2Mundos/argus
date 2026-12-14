@@ -11,6 +11,7 @@ import contextlib
 import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
@@ -51,6 +52,7 @@ from argus_worker.sessions.base import (
 from argus_worker.sessions.bridge import needs_host_gateway
 from argus_worker.sessions.exec import DockerExec
 from argus_worker.sessions.wiring import CA_CONTAINER_PATH, ProxySettings
+from argus_worker.workspace.depcache import DepCache, DepScope, Prepared
 
 log = logging.getLogger("argus_worker")
 
@@ -191,8 +193,10 @@ class Worker:
         hooks: AttemptHooks | None = None,
         ca: ProxyCa | None = None,
         runtime: ProjectRuntimeResolver | None = None,
+        dep_cache: DepCache | None = None,
     ) -> None:
         self.hooks = hooks
+        self.dep_cache = dep_cache
         self.ca = ca
         self.project_runtime = runtime
         self._completed: set[str] = set()
@@ -588,19 +592,95 @@ class Worker:
             return
         s = self.settings
         name = f"argus-{s.instance_id}-{task.id[:12]}-{task.attempt}"
+        workspace = None
+        if session_workdir := getattr(self.hooks, "session_workdir", None):
+            workspace = session_workdir()
+        deps = await self._prepare_deps(task, name, workspace)
+        try:
+            await self._run_in_container(
+                claim, task, leases, name, deps, image, runtime_selection
+            )
+        finally:
+            await self._finish_deps(deps, workspace)
+
+    async def _prepare_deps(
+        self, task: ClaimedTask, name: str, workspace: str | None
+    ) -> Prepared | None:
+        """The attempt's private dependency cache directory; None leaves installs
+        cold. A cache failure never fails the attempt."""
+        cache = self.dep_cache
+        if cache is None or not task.project or workspace is None:
+            return None
+        scratch = cache.root / "scratch" / self.settings.instance_id
+        scope = DepScope(task.project, str(task.prompt_trust))
+        try:
+            await asyncio.to_thread(cache.discard_dir, scratch)  # a crash's leftover
+            deps = await asyncio.to_thread(
+                cache.prepare, scope, Path(workspace), scratch / name
+            )
+        except OSError as err:
+            log.warning("dependency cache unavailable: %s", err)
+            return None
+        r = deps.report
+        log.info(
+            "dependency cache: %d hit(s), %d miss(es), %d integrity failure(s), %d bytes",
+            len(r.hits),
+            len(r.misses),
+            len(r.integrity_failures),
+            r.bytes,
+        )
+        return deps
+
+    async def _finish_deps(self, deps: Prepared | None, workspace: str | None) -> None:
+        cache = self.dep_cache
+        if cache is None or deps is None:
+            return
+        try:
+            done = await asyncio.to_thread(
+                cache.harvest, deps, Path(workspace) if workspace else None
+            )
+            log.info(
+                "dependency cache: admitted %d blob(s) (%d bytes), evicted %d",
+                done.admitted,
+                done.admitted_bytes,
+                done.evicted,
+            )
+        except OSError as err:
+            log.warning("dependency cache harvest failed: %s", err)
+        finally:
+            with contextlib.suppress(OSError):
+                await asyncio.to_thread(cache.discard, deps)
+
+    async def _run_in_container(
+        self,
+        claim: Claim,
+        task: ClaimedTask,
+        leases: dict[Role, AccountLease],
+        name: str,
+        deps: Prepared | None,
+        image: str | None,
+        runtime_selection: Selection | None,
+    ) -> None:
+        s = self.settings
         root = f"{s.options.workspaces_root}/{s.instance_id}"
         is_codex = leases["engine"].provider == "openai" or (
             task.execution is not None
             and task.execution.harness.selector.adapter == "codex"
         )
-        container_env = self._container_env(task, leases)
+        dep_env = deps.env() if deps else {}
+        container_env = self._container_env(task, leases) | dep_env
+        dep_mounts = (Mount(str(deps.dir), str(deps.dir)),) if deps else ()
         spec = ContainerSpec(
             name=name,
             image=image or s.options.agent_image,
             instance_id=s.instance_id,
             task_id=task.id,
             env=container_env,
-            mounts=(Mount(root, root), *((self.ca.mount,) if self.ca else ())),
+            mounts=(
+                Mount(root, root),
+                *((self.ca.mount,) if self.ca else ()),
+                *dep_mounts,
+            ),
             cpus=s.cpus,
             memory=s.memory,
             pids_limit=s.pids_limit,
@@ -698,7 +778,7 @@ class Worker:
         pending: asyncio.Future[Directive | None] | None = None
         starting: asyncio.Future[None] | None = None
         try:
-            env = self._container_env(task, leases)
+            env = self._container_env(task, leases) | dep_env
             starting = asyncio.ensure_future(cur.session.start(task, env))
             kind, _ = await self._race(cur, starting)
             if kind in ("lost", "stop"):

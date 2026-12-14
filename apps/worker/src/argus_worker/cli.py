@@ -27,6 +27,8 @@ from argus_worker.runtime import ProjectRuntimeResolver
 from argus_worker.sessions.base import SessionFactory
 from argus_worker.sessions.paired import NativeSessionFactory
 from argus_worker.sessions.wiring import CA_CONTAINER_PATH
+from argus_worker.workspace.depcache import DepCache
+from argus_worker.workspace.depcache import from_env as depcache_from_env
 
 
 def install_signals(worker: Worker, loop: asyncio.AbstractEventLoop) -> None:
@@ -36,7 +38,11 @@ def install_signals(worker: Worker, loop: asyncio.AbstractEventLoop) -> None:
     loop.add_signal_handler(signal.SIGUSR1, worker.request_drain)
 
 
-async def serve(settings: WorkerSettings, factory: SessionFactory) -> None:
+async def serve(
+    settings: WorkerSettings,
+    factory: SessionFactory,
+    dep_cache: DepCache | None = None,
+) -> None:
     client = ArgusClient(settings.api_url)
     docker = SubprocessDocker()
     runner = ContainerRunner(
@@ -69,6 +75,7 @@ async def serve(settings: WorkerSettings, factory: SessionFactory) -> None:
         hooks=hooks,
         ca=ca,
         runtime=project_runtime,
+        dep_cache=dep_cache,
     )
     install_signals(worker, asyncio.get_running_loop())
     try:
@@ -88,14 +95,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         settings = WorkerSettings.from_env()
-    except ConfigError as err:
+        dep_cache = depcache_from_env(os.environ, settings.options.workspaces_root)
+    except (ConfigError, ValueError) as err:
         print(f"argus-worker: {err}", file=sys.stderr)
         return 2
     level = "DEBUG" if args.verbose else settings.log_level
     configure_logging(level, settings.log_format)
     register_redacted_secret(settings.bootstrap_token)
     try:
-        asyncio.run(serve(settings, NativeSessionFactory()))
+        asyncio.run(serve(settings, NativeSessionFactory(), dep_cache))
     except ProxyUnavailable as err:
         print(f"argus-worker: {err}", file=sys.stderr)
         return 2

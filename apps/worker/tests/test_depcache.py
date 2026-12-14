@@ -1,0 +1,493 @@
+"""The trust-scoped dependency download cache, against fixture packages only.
+
+Nothing here touches a network: the "registry" is a local origin directory, and the
+real installers (`uv pip`, `npm ci`) run offline when they are on PATH.
+"""
+
+import base64
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+from argus_worker.workspace.depcache import (
+    DepCache,
+    DepScope,
+    from_env,
+    locked_artifacts,
+    wheel_fits,
+)
+
+PLATFORM = "linux-x86_64"
+SCOPE = DepScope("demo", "orchestrator", PLATFORM)
+
+
+# -- fixtures ------------------------------------------------------------------------
+
+
+def make_wheel(origin: Path, name: str = "argusfix", version: str = "1.0.0") -> Path:
+    def record(data: bytes) -> str:
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+        return "sha256=" + digest.rstrip(b"=").decode()
+
+    dist = f"{name}-{version}.dist-info"
+    files = {
+        f"{name}/__init__.py": f"VERSION = {version!r}\n".encode(),
+        f"{dist}/METADATA": (
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+        ).encode(),
+        f"{dist}/WHEEL": (
+            b"Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\n"
+            b"Tag: py3-none-any\n"
+        ),
+    }
+    origin.mkdir(parents=True, exist_ok=True)
+    path = origin / f"{name}-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(path, "w") as z:
+        rows = []
+        for n, d in files.items():
+            z.writestr(n, d)
+            rows.append(f"{n},{record(d)},{len(d)}")
+        rows.append(f"{dist}/RECORD,,")
+        z.writestr(f"{dist}/RECORD", "\n".join(rows) + "\n")
+    return path
+
+
+def make_tarball(origin: Path, name: str = "argus-fix", version: str = "1.0.0") -> Path:
+    origin.mkdir(parents=True, exist_ok=True)
+    path = origin / f"{name}-{version}.tgz"
+    with tarfile.open(path, "w:gz") as tar:
+        for member, data in (
+            ("package/package.json", json.dumps({"name": name, "version": version})),
+            ("package/index.js", f"module.exports = {version!r};\n"),
+        ):
+            raw = data.encode()
+            info = tarfile.TarInfo(member)
+            info.size, info.mtime = len(raw), 0
+            tar.addfile(info, io.BytesIO(raw))
+    return path
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def integrity(path: Path) -> str:
+    return (
+        "sha512-"
+        + base64.b64encode(hashlib.sha512(path.read_bytes()).digest()).decode()
+    )
+
+
+def write_uv_lock(workspace: Path, *wheels: Path) -> None:
+    workspace.mkdir(parents=True, exist_ok=True)
+    blocks = []
+    for wheel in wheels:
+        name, version = wheel.name.split("-")[:2]
+        url = f"https://files.example/packages/{wheel.name}"
+        blocks.append(
+            f'[[package]]\nname = "{name}"\nversion = "{version}"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+            f'wheels = [{{ url = "{url}", hash = "sha256:{sha256(wheel)}" }}]\n'
+        )
+    (workspace / "uv.lock").write_text("version = 1\n\n" + "\n".join(blocks))
+    reqs = "".join(
+        f"{w.name.split('-')[0]}=={w.name.split('-')[1]} --hash=sha256:{sha256(w)}\n"
+        for w in wheels
+    )
+    (workspace / "requirements.txt").write_text(reqs)
+
+
+def write_npm_lock(workspace: Path, *tarballs: Path, resolved_base: str = "") -> None:
+    workspace.mkdir(parents=True, exist_ok=True)
+    deps = {t.name.rsplit("-", 1)[0]: t.name.rsplit("-", 1)[1][:-4] for t in tarballs}
+    packages: dict[str, dict[str, object]] = {
+        "": {"name": "app", "version": "0.0.0", "dependencies": deps}
+    }
+    for t in tarballs:
+        name, version = t.name.rsplit("-", 1)[0], t.name.rsplit("-", 1)[1][:-4]
+        packages[f"node_modules/{name}"] = {
+            "version": version,
+            "resolved": resolved_base
+            or f"https://registry.npmjs.org/{name}/-/{t.name}",
+            "integrity": integrity(t),
+        }
+    (workspace / "package.json").write_text(
+        json.dumps({"name": "app", "version": "0.0.0", "dependencies": deps})
+    )
+    (workspace / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "app",
+                "version": "0.0.0",
+                "lockfileVersion": 3,
+                "requires": True,
+                "packages": packages,
+            }
+        )
+    )
+
+
+def npm_content_path(npm_cache: Path, tarball: Path) -> Path:
+    d = hashlib.sha512(tarball.read_bytes()).hexdigest()
+    return npm_cache / "_cacache/content-v2/sha512" / d[:2] / d[2:4] / d[4:]
+
+
+def seed_npm(npm_cache: Path, tarball: Path) -> None:
+    """What npm writes to its own cache after a registry download."""
+    dest = npm_content_path(npm_cache, tarball)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(tarball, dest)
+
+
+def run(*args: str, cwd: Path, env: dict[str, str] | None = None) -> None:
+    full = {**os.environ, **(env or {})}
+    out = subprocess.run(args, cwd=cwd, env=full, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr[-2000:]
+
+
+# -- two isolated fixture installs: cold fallback, then a warm hit -------------------
+
+
+needs_uv = pytest.mark.skipif(shutil.which("uv") is None, reason="uv not on PATH")
+needs_npm = pytest.mark.skipif(shutil.which("npm") is None, reason="npm not on PATH")
+
+
+@needs_uv
+def test_python_cold_install_then_isolated_warm_install(tmp_path: Path) -> None:
+    origin = tmp_path / "origin"  # stands in for the package index
+    wheel = make_wheel(origin)
+    cache = DepCache(tmp_path / "store")
+
+    # Task A: nothing cached, so the install falls back to its own source.
+    ws_a = tmp_path / "task-a"
+    write_uv_lock(ws_a, wheel)
+    a = cache.prepare(SCOPE, ws_a, tmp_path / "scratch/a")
+    assert (len(a.report.hits), len(a.report.misses)) == (0, 1)
+    t0 = time.perf_counter()
+    install_python(ws_a, a.env(), find_links=origin)
+    cold_s = time.perf_counter() - t0
+    shutil.copy(
+        wheel, a.wheelhouse
+    )  # what `pip download -d $ARGUS_DEP_WHEELHOUSE` leaves
+    harvested = cache.harvest(a, ws_a)
+    cache.discard(a)
+    assert harvested.admitted == 1
+
+    # Task B: a separate workspace and scratch; the index is gone, the install is
+    # offline and succeeds only from the copy the cache handed it.
+    ws_b = tmp_path / "task-b"
+    write_uv_lock(ws_b, wheel)
+    digest = sha256(wheel)
+    shutil.rmtree(origin)
+    b = cache.prepare(SCOPE, ws_b, tmp_path / "scratch/b")
+    assert (len(b.report.hits), len(b.report.misses)) == (1, 0)
+    t0 = time.perf_counter()
+    install_python(ws_b, b.env(), find_links=None)
+    warm_s = time.perf_counter() - t0
+    print(f"python cold={cold_s:.3f}s warm={warm_s:.3f}s hit_bytes={b.report.bytes}")
+
+    # Isolation: B got its own copy, not a link to the store, and A's venv is A's.
+    served = b.wheelhouse / wheel.name
+    blob = cache.blob_path(SCOPE, "sha256", digest)
+    assert served.stat().st_ino != blob.stat().st_ino
+    assert served.stat().st_nlink == 1
+    assert (ws_a / ".venv").is_dir() and (ws_b / ".venv").is_dir()
+    assert not (ws_a / ".venv").samefile(ws_b / ".venv")
+    assert not str(b.dir).startswith(str(cache.root / "scopes"))
+
+
+def install_python(ws: Path, env: dict[str, str], find_links: Path | None) -> None:
+    run("uv", "venv", "--python", sys.executable, ".venv", cwd=ws, env=env)
+    links = ["--find-links", str(find_links)] if find_links else []
+    run(
+        "uv", "pip", "install", "--offline", "--no-index", "--require-hashes",
+        "--python", ".venv/bin/python", "-r", "requirements.txt", *links,
+        cwd=ws,
+        env={**env, "UV_CACHE_DIR": str(ws / ".uv-cache")},
+    )  # fmt: skip
+    assert (ws / ".venv").exists()
+
+
+@needs_npm
+def test_npm_cold_install_then_isolated_warm_install(tmp_path: Path) -> None:
+    origin = tmp_path / "origin"
+    tarball = make_tarball(origin)
+    cache = DepCache(tmp_path / "store")
+
+    ws_a = tmp_path / "task-a"
+    write_npm_lock(ws_a, tarball)
+    a = cache.prepare(SCOPE, ws_a, tmp_path / "scratch/a")
+    assert (len(a.report.hits), len(a.report.misses)) == (0, 1)
+    seed_npm(a.npm_cache, tarball)  # the cold download, into A's private npm cache
+    t0 = time.perf_counter()
+    run("npm", "ci", "--offline", "--no-audit", "--no-fund", cwd=ws_a, env=a.env())
+    cold_s = time.perf_counter() - t0
+    assert cache.harvest(a, ws_a).admitted == 1
+    cache.discard(a)
+
+    ws_b = tmp_path / "task-b"
+    write_npm_lock(ws_b, tarball)
+    shutil.rmtree(origin)
+    b = cache.prepare(SCOPE, ws_b, tmp_path / "scratch/b")
+    assert (len(b.report.hits), len(b.report.misses)) == (1, 0)
+    t0 = time.perf_counter()
+    run("npm", "ci", "--offline", "--no-audit", "--no-fund", cwd=ws_b, env=b.env())
+    warm_s = time.perf_counter() - t0
+    print(f"npm cold={cold_s:.3f}s warm={warm_s:.3f}s hit_bytes={b.report.bytes}")
+
+    assert (ws_b / "node_modules/argus-fix/index.js").is_file()
+    assert not (ws_a / "node_modules").samefile(ws_b / "node_modules")
+    # The store holds only the verified blob; whatever npm writes stays in B's copy.
+    blobs = [p for p in cache.scope_dir(SCOPE).rglob("*") if p.is_file()]
+    assert sorted(p.relative_to(cache.scope_dir(SCOPE)).parts[0] for p in blobs) == [
+        ".lock",
+        "blobs",
+    ]
+
+
+@needs_npm
+def test_an_offline_miss_fails_like_an_uncached_install(tmp_path: Path) -> None:
+    tarball = make_tarball(tmp_path / "origin")
+    cache = DepCache(tmp_path / "store")
+    ws = tmp_path / "task"
+    write_npm_lock(ws, tarball)
+    prepared = cache.prepare(SCOPE, ws, tmp_path / "scratch/t")
+    assert [m.filename for m in prepared.report.misses] == [tarball.name]
+    out = subprocess.run(
+        ["npm", "ci", "--offline", "--no-audit", "--no-fund"],
+        cwd=ws,
+        env={**os.environ, **prepared.env()},
+        capture_output=True,
+        text=True,
+    )
+    assert out.returncode != 0
+    assert not (ws / "node_modules/argus-fix").exists()
+
+
+# -- boundaries ----------------------------------------------------------------------
+
+
+def stored(cache: DepCache, scope: DepScope, tmp_path: Path, wheel: Path) -> None:
+    ws = tmp_path / f"seed-{scope.key}"
+    write_uv_lock(ws, wheel)
+    p = cache.prepare(scope, ws, tmp_path / f"scratch/seed-{scope.key}")
+    shutil.copy(wheel, p.wheelhouse)
+    assert cache.harvest(p, ws).admitted == 1
+    cache.discard(p)
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        DepScope("other-project", "orchestrator", PLATFORM),
+        DepScope("demo", "worker", PLATFORM),
+        DepScope("demo", "orchestrator", "linux-aarch64"),
+    ],
+    ids=["project", "trust", "platform"],
+)
+def test_blobs_never_cross_a_scope(tmp_path: Path, other: DepScope) -> None:
+    wheel = make_wheel(tmp_path / "origin")
+    cache = DepCache(tmp_path / "store")
+    stored(cache, SCOPE, tmp_path, wheel)
+    ws = tmp_path / "task"
+    write_uv_lock(ws, wheel)
+    assert len(cache.prepare(SCOPE, ws, tmp_path / "s1").report.hits) == 1
+    p = cache.prepare(other, ws, tmp_path / "s2")
+    assert (len(p.report.hits), len(p.report.misses)) == (0, 1)
+
+
+def test_a_changed_lockfile_misses_instead_of_serving_the_old_version(
+    tmp_path: Path,
+) -> None:
+    cache = DepCache(tmp_path / "store")
+    stored(cache, SCOPE, tmp_path, make_wheel(tmp_path / "o1", version="1.0.0"))
+    ws = tmp_path / "task"
+    write_uv_lock(ws, make_wheel(tmp_path / "o2", version="2.0.0"))
+    p = cache.prepare(SCOPE, ws, tmp_path / "s")
+    assert (len(p.report.hits), len(p.report.misses)) == (0, 1)
+    assert list(p.wheelhouse.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("filename", "platform", "fits"),
+    [
+        ("a-1-py3-none-any.whl", "linux-x86_64", True),
+        ("a-1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", "linux-x86_64", True),
+        ("a-1-cp312-cp312-manylinux_2_17_aarch64.whl", "linux-x86_64", False),
+        ("a-1-cp312-cp312-musllinux_1_1_aarch64.whl", "linux-aarch64", True),
+        ("a-1-cp312-cp312-win_amd64.whl", "linux-x86_64", False),
+        ("a-1-cp312-cp312-macosx_11_0_arm64.whl", "linux-aarch64", False),
+        ("a-1-cp312-cp312-macosx_10_9_universal2.whl", "darwin-aarch64", True),
+        ("a-1.tar.gz", "linux-x86_64", True),
+    ],
+)  # fmt: skip
+def test_wheels_for_another_platform_are_not_served(
+    filename: str, platform: str, fits: bool
+) -> None:
+    assert wheel_fits(filename, platform) is fits
+
+
+def test_only_strong_pinned_digests_with_a_filename_count(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    sha512 = base64.b64encode(b"\1" * 64).decode()
+    lock = {
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "app"},
+            "node_modules/sha1-only": {
+                "resolved": "https://r/sha1-only/-/sha1-only-1.tgz",
+                "integrity": "sha1-" + base64.b64encode(b"\1" * 20).decode(),
+            },
+            "node_modules/linked": {"link": True, "resolved": "../linked"},
+            "node_modules/both": {
+                "resolved": "https://r/both/-/both-1.tgz",
+                "integrity": f"sha1-AAAA sha512-{sha512}",
+            },
+            "node_modules/traversal": {
+                "resolved": "https://r/x/-/..",
+                "integrity": f"sha512-{sha512}",
+            },
+        },
+    }
+    (ws / "package-lock.json").write_text(json.dumps(lock))
+    (ws / "uv.lock").write_text(
+        '[[package]]\nname = "a"\nwheels = [\n'
+        '  { url = "https://f/a-1-py3-none-any.whl", hash = "md5:00" },\n'
+        f'  {{ url = "https://f/b-1-py3-none-any.whl", hash = "sha256:{"a" * 64}" }},\n'
+        "]\n"
+    )
+    got = {(a.manager, a.filename) for a in locked_artifacts(ws, PLATFORM)}
+    assert got == {("npm", "both-1.tgz"), ("python", "b-1-py3-none-any.whl")}
+
+
+def test_a_symlinked_lockfile_is_not_read(tmp_path: Path) -> None:
+    secret = tmp_path / "host-file.json"
+    write_npm_lock(tmp_path / "elsewhere", make_tarball(tmp_path / "o"))
+    secret.write_text((tmp_path / "elsewhere/package-lock.json").read_text())
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "package-lock.json").symlink_to(secret)
+    assert locked_artifacts(ws, PLATFORM) == []
+
+
+# -- integrity -----------------------------------------------------------------------
+
+
+def test_a_corrupt_blob_is_removed_and_missed(tmp_path: Path) -> None:
+    wheel = make_wheel(tmp_path / "origin")
+    cache = DepCache(tmp_path / "store")
+    stored(cache, SCOPE, tmp_path, wheel)
+    blob = cache.blob_path(SCOPE, "sha256", sha256(wheel))
+    blob.chmod(0o600)
+    blob.write_bytes(b"tampered")
+    ws = tmp_path / "task"
+    write_uv_lock(ws, wheel)
+    p = cache.prepare(SCOPE, ws, tmp_path / "s")
+    assert (len(p.report.hits), len(p.report.integrity_failures)) == (0, 1)
+    assert not blob.exists()
+    assert list(p.wheelhouse.iterdir()) == []
+
+
+def test_harvest_admits_only_pinned_bytes_and_never_follows_symlinks(
+    tmp_path: Path,
+) -> None:
+    wheel = make_wheel(tmp_path / "origin")
+    cache = DepCache(tmp_path / "store")
+    ws = tmp_path / "task"
+    write_uv_lock(ws, wheel)
+    p = cache.prepare(SCOPE, ws, tmp_path / "s")
+    # Wrong bytes under the pinned name, an unpinned file, a symlink to the real
+    # wheel outside the scratch directory, and a FIFO.
+    (p.wheelhouse / wheel.name).write_bytes(b"not the wheel")
+    (p.pip_cache / "other.body").write_bytes(b"unpinned")
+    (p.npm_cache / "link").symlink_to(wheel)
+    os.mkfifo(p.dir / "fifo")
+    result = cache.harvest(p, ws)
+    assert result.admitted == 0
+    assert not cache.blob_path(SCOPE, "sha256", sha256(wheel)).exists()
+
+
+def test_a_task_rewriting_its_lockfile_cannot_poison_another_digest(
+    tmp_path: Path,
+) -> None:
+    """A task may pin whatever it likes, but a blob is stored under its own digest,
+    so it is only ever served to a lockfile that pins exactly those bytes."""
+    good = make_wheel(tmp_path / "good")
+    evil = make_wheel(tmp_path / "evil", version="1.0.0")
+    evil.write_bytes(evil.read_bytes() + b"\0")  # same filename, other bytes
+    cache = DepCache(tmp_path / "store")
+    ws = tmp_path / "attacker"
+    write_uv_lock(ws, evil)
+    p = cache.prepare(SCOPE, ws, tmp_path / "s")
+    shutil.copy(evil, p.wheelhouse)
+    assert cache.harvest(p, ws).admitted == 1
+    victim = tmp_path / "victim"
+    write_uv_lock(victim, good)
+    v = cache.prepare(SCOPE, victim, tmp_path / "v")
+    assert (len(v.report.hits), len(v.report.misses)) == (0, 1)
+
+
+# -- concurrency, quota and eviction -------------------------------------------------
+
+
+def test_concurrent_writers_leave_one_verified_blob_per_digest(tmp_path: Path) -> None:
+    wheels = [make_wheel(tmp_path / "origin", f"pkg{i}") for i in range(4)]
+    cache = DepCache(tmp_path / "store")
+
+    def one(n: int) -> int:
+        ws = tmp_path / f"ws{n}"
+        write_uv_lock(ws, *wheels)
+        p = cache.prepare(SCOPE, ws, tmp_path / f"scratch/{n}")
+        for w in wheels:
+            shutil.copy(w, p.wheelhouse)
+        admitted = cache.harvest(p, ws).admitted
+        cache.discard(p)
+        return admitted
+
+    with ThreadPoolExecutor(8) as pool:
+        admitted = list(pool.map(one, range(8)))
+
+    assert sum(admitted) >= len(wheels)  # each digest admitted at least once
+    for w in wheels:
+        assert sha256(cache.blob_path(SCOPE, "sha256", sha256(w))) == sha256(w)
+    assert list((cache.scope_dir(SCOPE) / "tmp").iterdir()) == []
+
+
+def test_quota_evicts_least_recently_used_and_caps_one_blob(tmp_path: Path) -> None:
+    wheels = [make_wheel(tmp_path / "origin", f"pkg{i}") for i in range(3)]
+    size = max(w.stat().st_size for w in wheels)
+    cache = DepCache(tmp_path / "store", max_bytes=2 * size)
+    for i, w in enumerate(wheels):
+        stored(cache, SCOPE, tmp_path, w)
+        blob = cache.blob_path(SCOPE, "sha256", sha256(w))
+        os.utime(blob, (1000 + i, 1000 + i))  # deterministic recency
+    left = [cache.blob_path(SCOPE, "sha256", sha256(w)).exists() for w in wheels]
+    assert left == [False, True, True]
+
+    small = DepCache(tmp_path / "store2", max_blob_bytes=size - 1)
+    ws = tmp_path / "big"
+    write_uv_lock(ws, wheels[0])
+    p = small.prepare(SCOPE, ws, tmp_path / "sbig")
+    shutil.copy(wheels[0], p.wheelhouse)
+    assert small.harvest(p, ws).admitted == 0
+
+
+def test_the_store_may_not_overlap_the_mounted_workspaces_root(tmp_path: Path) -> None:
+    root = tmp_path / "workspaces"
+    assert from_env({}, str(root)) is None
+    for bad in (root, root / "cache", tmp_path):
+        with pytest.raises(ValueError, match="must not overlap"):
+            from_env({"ARGUS_DEP_CACHE_DIR": str(bad)}, str(root))
+    ok = from_env({"ARGUS_DEP_CACHE_DIR": str(tmp_path / "dep-cache")}, str(root))
+    assert ok is not None
