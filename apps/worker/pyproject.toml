@@ -5,7 +5,7 @@ description = "Argus host-native worker supervisor"
 requires-python = ">=3.12"
 dependencies = [
     "argus-core",
-    "httpx2>=2.18.0",
+    "httpx2>=2.18.1",
 ]
 
 [project.scripts]
