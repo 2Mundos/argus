@@ -25719,6 +25719,372 @@
         "title": "StewardState",
         "type": "object"
       },
+      "StorageFamilies": {
+        "description": "Allocated bytes per cache family; every byte lands in exactly one family.",
+        "properties": {
+          "cache": {
+            "default": 0,
+            "title": "Cache",
+            "type": "integer"
+          },
+          "git": {
+            "default": 0,
+            "title": "Git",
+            "type": "integer"
+          },
+          "node_modules": {
+            "default": 0,
+            "title": "Node Modules",
+            "type": "integer"
+          },
+          "other": {
+            "default": 0,
+            "title": "Other",
+            "type": "integer"
+          },
+          "venv": {
+            "default": 0,
+            "title": "Venv",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "venv",
+          "node_modules",
+          "git",
+          "cache",
+          "other"
+        ],
+        "title": "StorageFamilies",
+        "type": "object"
+      },
+      "StorageRootUsage": {
+        "description": "One scanned workspaces root, named by its pools, never by its path.",
+        "properties": {
+          "available_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Available Bytes"
+          },
+          "bytes": {
+            "title": "Bytes",
+            "type": "integer"
+          },
+          "capacity_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Capacity Bytes"
+          },
+          "entries_scanned": {
+            "title": "Entries Scanned",
+            "type": "integer"
+          },
+          "errors": {
+            "title": "Errors",
+            "type": "integer"
+          },
+          "families": {
+            "$ref": "#/components/schemas/StorageFamilies"
+          },
+          "pools": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Pools",
+            "type": "array"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Reasons",
+            "type": "array"
+          },
+          "reclaim_estimate_bytes": {
+            "title": "Reclaim Estimate Bytes",
+            "type": "integer"
+          },
+          "runtime": {
+            "enum": [
+              "nanoclaw",
+              "worker"
+            ],
+            "title": "Runtime",
+            "type": "string"
+          },
+          "shared_bytes": {
+            "title": "Shared Bytes",
+            "type": "integer"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "complete",
+                  "partial",
+                  "error"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "skipped",
+                "type": "string"
+              }
+            ],
+            "title": "Status"
+          },
+          "unrecognized_bytes": {
+            "title": "Unrecognized Bytes",
+            "type": "integer"
+          },
+          "workers": {
+            "items": {
+              "$ref": "#/components/schemas/StorageWorkerUsage"
+            },
+            "title": "Workers",
+            "type": "array"
+          },
+          "workers_total": {
+            "title": "Workers Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "runtime",
+          "pools",
+          "status",
+          "reasons",
+          "bytes",
+          "families",
+          "reclaim_estimate_bytes",
+          "shared_bytes",
+          "unrecognized_bytes",
+          "capacity_bytes",
+          "available_bytes",
+          "entries_scanned",
+          "errors",
+          "workers",
+          "workers_total"
+        ],
+        "title": "StorageRootUsage",
+        "type": "object"
+      },
+      "StorageScanRequest": {
+        "properties": {
+          "wait_s": {
+            "default": 5.0,
+            "maximum": 30.0,
+            "minimum": 0.0,
+            "title": "Wait S",
+            "type": "number"
+          }
+        },
+        "title": "StorageScanRequest",
+        "type": "object"
+      },
+      "StorageTaskUsage": {
+        "properties": {
+          "bytes": {
+            "title": "Bytes",
+            "type": "integer"
+          },
+          "families": {
+            "$ref": "#/components/schemas/StorageFamilies"
+          },
+          "reclaim_estimate_bytes": {
+            "title": "Reclaim Estimate Bytes",
+            "type": "integer"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "bytes",
+          "families",
+          "reclaim_estimate_bytes"
+        ],
+        "title": "StorageTaskUsage",
+        "type": "object"
+      },
+      "StorageUsage": {
+        "description": "The last storage scan. Measurement only: it never deletes anything, and its\nreclaim estimate is not what a cleanup frees (`cleanup_freed_bytes` is).",
+        "properties": {
+          "age_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Age S"
+          },
+          "available_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Available Bytes"
+          },
+          "bytes": {
+            "title": "Bytes",
+            "type": "integer"
+          },
+          "cleanup_freed_bytes": {
+            "title": "Cleanup Freed Bytes",
+            "type": "integer"
+          },
+          "duration_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration S"
+          },
+          "max_entries": {
+            "title": "Max Entries",
+            "type": "integer"
+          },
+          "max_seconds": {
+            "title": "Max Seconds",
+            "type": "number"
+          },
+          "reclaim_estimate_bytes": {
+            "title": "Reclaim Estimate Bytes",
+            "type": "integer"
+          },
+          "roots": {
+            "items": {
+              "$ref": "#/components/schemas/StorageRootUsage"
+            },
+            "title": "Roots",
+            "type": "array"
+          },
+          "running": {
+            "title": "Running",
+            "type": "boolean"
+          },
+          "scanned_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scanned At"
+          },
+          "stale": {
+            "title": "Stale",
+            "type": "boolean"
+          },
+          "stale_after_s": {
+            "title": "Stale After S",
+            "type": "number"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "complete",
+                  "partial",
+                  "error"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "never",
+                "type": "string"
+              }
+            ],
+            "title": "Status"
+          }
+        },
+        "required": [
+          "running",
+          "status",
+          "scanned_at",
+          "duration_s",
+          "age_s",
+          "stale",
+          "stale_after_s",
+          "max_entries",
+          "max_seconds",
+          "bytes",
+          "reclaim_estimate_bytes",
+          "available_bytes",
+          "cleanup_freed_bytes",
+          "roots"
+        ],
+        "title": "StorageUsage",
+        "type": "object"
+      },
+      "StorageWorkerUsage": {
+        "properties": {
+          "bytes": {
+            "title": "Bytes",
+            "type": "integer"
+          },
+          "families": {
+            "$ref": "#/components/schemas/StorageFamilies"
+          },
+          "reclaim_estimate_bytes": {
+            "title": "Reclaim Estimate Bytes",
+            "type": "integer"
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/StorageTaskUsage"
+            },
+            "title": "Tasks",
+            "type": "array"
+          },
+          "tasks_total": {
+            "title": "Tasks Total",
+            "type": "integer"
+          },
+          "worker": {
+            "title": "Worker",
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker",
+          "bytes",
+          "families",
+          "reclaim_estimate_bytes",
+          "tasks",
+          "tasks_total"
+        ],
+        "title": "StorageWorkerUsage",
+        "type": "object"
+      },
       "Stuck": {
         "description": "A task that kept the same block reason or progress past the threshold.\nAdvisory and derived on read; nothing sets or clears it.",
         "properties": {
@@ -37954,6 +38320,87 @@
         "summary": "Fleet Health",
         "tags": [
           "operations"
+        ]
+      }
+    },
+    "/api/fleet/storage-usage": {
+      "get": {
+        "description": "The last read-only scan of worker workspaces: bytes per worker, task and\ncache family, free space, scan age and partial or error codes. Reclaim\nfigures are estimates; `cleanup_freed_bytes` is what cleanup actually freed.",
+        "operationId": "get_storage_usage_api_fleet_storage_usage_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageUsage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Storage Usage",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/fleet/storage-usage/scan": {
+      "post": {
+        "description": "Start a bounded, read-only scan and wait up to `wait_s` for it; 409 while\none runs. It never deletes anything.",
+        "operationId": "scan_storage_usage_api_fleet_storage_usage_scan_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/StorageScanRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageUsage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Scan Storage Usage",
+        "tags": [
+          "fleet"
         ]
       }
     },

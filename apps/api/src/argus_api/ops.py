@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from argus_core.agents import AgentState
-from argus_core.fleet import PoolStatus
+from argus_core.fleet import PoolStatus, StorageUsage
 from argus_core.tasks import TaskState
 
 from argus_api.db import Database, utcnow
@@ -315,6 +315,7 @@ def render_metrics(
     uptime_s: float,
     secrets_ok: bool,
     proxy: "ProxyStats | None" = None,
+    storage: StorageUsage | None = None,
 ) -> str:
     out: list[str] = []
 
@@ -414,7 +415,47 @@ def render_metrics(
     sample("argus_disk_free_bytes", snap.disk_free_bytes)
     if proxy is not None:
         _render_proxy(proxy, family, sample)
+    if storage is not None:
+        _render_storage(storage, family, sample)
     return "\n".join(out) + "\n"
+
+
+def _render_storage(storage: StorageUsage, family, sample) -> None:
+    """Workspace usage from the last storage scan (storage-usage.spec.md). Labels
+    are bounded: runtime (2 values), family (5) and status; never a worker, task,
+    pool or path, which stay in the JSON API."""
+    family("argus_storage_scan_status", "1 for the last storage scan's status.")
+    for status in ("never", "complete", "partial", "error"):
+        sample(
+            "argus_storage_scan_status", int(storage.status == status), status=status
+        )
+    if storage.age_s is not None:
+        family("argus_storage_scan_age_seconds", "Age of the last storage scan.")
+        sample("argus_storage_scan_age_seconds", storage.age_s)
+    totals: dict[tuple[str, str], int] = {}
+    reclaim: dict[str, int] = {}
+    for root in storage.roots:
+        for fam, n in root.families.model_dump().items():
+            key = (root.runtime, fam)
+            totals[key] = totals.get(key, 0) + n
+        reclaim[root.runtime] = (
+            reclaim.get(root.runtime, 0) + root.reclaim_estimate_bytes
+        )
+    family("argus_storage_bytes", "Allocated workspace bytes per runtime and family.")
+    for (runtime, fam), n in sorted(totals.items()):
+        sample("argus_storage_bytes", n, runtime=runtime, family=fam)
+    family(
+        "argus_storage_reclaim_estimate_bytes",
+        "Regenerable workspace bytes per runtime; an estimate, not bytes freed.",
+    )
+    for runtime, n in sorted(reclaim.items()):
+        sample("argus_storage_reclaim_estimate_bytes", n, runtime=runtime)
+    if storage.available_bytes is not None:
+        family(
+            "argus_storage_available_bytes",
+            "Free bytes on the scanned workspace filesystems.",
+        )
+        sample("argus_storage_available_bytes", storage.available_bytes)
 
 
 def _render_proxy(proxy: "ProxyStats", family, sample) -> None:

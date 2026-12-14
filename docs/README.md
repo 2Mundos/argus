@@ -143,6 +143,8 @@ why you are here.
 - [Workspace cleanup](specs/workspace-cleanup.spec.md) — opt-in, dry-run-first
   deletion of terminated NanoClaw instance directories after their unpublished git
   work is archived and verified
+- [Storage usage](specs/storage-usage.spec.md) — read-only, bounded disk usage
+  by worker, task and cache family, with capacity and reclaim estimates
 - [Project code availability](specs/project-code-availability.spec.md) — every
   task on a project with a configured repository gets a checkout before the
   model; push and forge mutation stay on `repository:write`

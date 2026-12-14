@@ -12,6 +12,7 @@ from argus_api import ops
 from argus_api import overview as overview_module
 from argus_api.deps import AdminDep, CallerDep, DbDep, ManagerDep, SettingsDep
 from argus_api.disk_guard import root_band
+from argus_api.fleet import storage_usage
 from argus_api.fleet_health import (
     DEFAULT_WINDOW_HOURS,
     MAX_WINDOW_HOURS,
@@ -59,6 +60,7 @@ async def metrics(
         proxy=getattr(
             getattr(request.app.state, "credential_proxy", None), "stats", None
         ),
+        storage=await storage_usage.usage(request.app.state.storage_usage),
     )
     return PlainTextResponse(
         text, media_type="text/plain; version=0.0.4; charset=utf-8"

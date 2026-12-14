@@ -150,6 +150,10 @@ class Settings:
     workspace_cleanup_max_attempts: int = 3
     workspace_cleanup_low_disk_bytes: int = 10 * 1024 * 1024 * 1024
     workspace_cleanup_git_timeout_s: float = 300.0
+    # Storage usage telemetry (storage-usage.spec.md): read-only, on demand.
+    storage_usage_max_entries: int = 1_000_000
+    storage_usage_max_seconds: float = 120.0
+    storage_usage_stale_after_s: float = 6 * 3600.0
     # Disk guard admission (operations.spec.md 3.5): warn/refuse hysteresis.
     disk_guard_enabled: bool = True
     disk_guard_warn_bytes: int = 5 * 1024 * 1024 * 1024
@@ -376,6 +380,15 @@ class Settings:
             ),
             workspace_cleanup_git_timeout_s=float(
                 os.environ.get("ARGUS_WORKSPACE_CLEANUP_GIT_TIMEOUT_S", 300)
+            ),
+            storage_usage_max_entries=int(
+                os.environ.get("ARGUS_STORAGE_USAGE_MAX_ENTRIES", 1_000_000)
+            ),
+            storage_usage_max_seconds=float(
+                os.environ.get("ARGUS_STORAGE_USAGE_MAX_SECONDS", 120)
+            ),
+            storage_usage_stale_after_s=float(
+                os.environ.get("ARGUS_STORAGE_USAGE_STALE_AFTER_S", 6 * 3600)
             ),
             disk_guard_enabled=_env_bool("ARGUS_DISK_GUARD_ENABLED", "true"),
             disk_guard_warn_bytes=int(
