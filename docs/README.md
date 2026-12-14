@@ -148,6 +148,8 @@ why you are here.
 - [Dependency download cache](specs/dependency-cache.spec.md) — opt-in,
   trust-scoped, lockfile-gated reuse of package downloads across native worker
   attempts, served as private copies
+- [Disk pressure](specs/disk-pressure.spec.md) — opt-in, bounded reclamation on
+  native workers under low disk, through the dependency cache and the workspace TTL
 - [Project code availability](specs/project-code-availability.spec.md) — every
   task on a project with a configured repository gets a checkout before the
   model; push and forge mutation stay on `repository:write`

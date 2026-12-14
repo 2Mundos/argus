@@ -83,6 +83,16 @@ class HarvestReport:
     evicted: int = 0
 
 
+@dataclass
+class Reclaimed:
+    """What one disk-pressure pass removed (or would, in a dry run) from the store."""
+
+    items: int = 0
+    bytes: int = 0  # allocated bytes of the removed blobs
+    unknown: int = 0  # files and entries that are not store blobs: never touched
+    limited: bool = False  # stopped by a per-pass limit, not by running out
+
+
 @dataclass(frozen=True)
 class Prepared:
     """One attempt's private cache directory, mounted at the same path."""
@@ -432,6 +442,62 @@ class DepCache:
             total -= size
             evicted += 1
         return evicted
+
+    def reclaim(
+        self, *, need_bytes: int, max_items: int, max_bytes: int, dry_run: bool
+    ) -> Reclaimed:
+        """Disk pressure (disk-pressure spec 3.3): remove least recently served blobs
+        across every scope until `need_bytes` are freed or a per-pass limit is hit.
+        Only a regular file at `scopes/<key>/blobs/<algo>/<digest>` whose name is a
+        digest of that algorithm counts; anything else is left and counted unknown.
+        Each removal holds its scope lock, the one admission and eviction take."""
+        out = Reclaimed()
+        blobs: list[tuple[float, str, int, Path]] = []
+        scopes = self.root / "scopes"
+        try:
+            entries = sorted(os.scandir(scopes), key=lambda e: e.name)
+        except OSError:
+            return out
+        for scope in entries:
+            if not scope.is_dir(follow_symlinks=False):
+                out.unknown += 1
+                continue
+            for path in _regular_files(Path(scope.path) / "blobs", 10**7):
+                algo = path.parent.name
+                pattern = _HEX.get(algo)
+                if (
+                    pattern is None
+                    or not pattern.match(path.name)
+                    or path.parent.parent != Path(scope.path) / "blobs"
+                ):
+                    out.unknown += 1
+                    continue
+                with contextlib.suppress(OSError):
+                    st = path.lstat()
+                    blobs.append((st.st_mtime, scope.name, st.st_blocks * 512, path))
+        for _, key, size, path in sorted(blobs, key=lambda b: (b[0], str(b[3]))):
+            if out.bytes >= need_bytes:
+                break
+            if out.items >= max_items or out.bytes + size > max_bytes:
+                out.limited = True
+                break
+            if not dry_run:
+                fd = os.open(
+                    scopes / key / ".lock",
+                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                    0o600,
+                )
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    try:
+                        path.unlink()
+                    except FileNotFoundError:
+                        continue  # evicted by a harvest meanwhile
+                finally:
+                    os.close(fd)
+            out.items += 1
+            out.bytes += size
+        return out
 
     def discard(self, prepared: Prepared) -> None:
         _remove(prepared.dir)

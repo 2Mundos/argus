@@ -452,10 +452,15 @@ class CacheReclaim:
         return True
 
     async def reclaim(
-        self, verdict: WorkspaceRetentionVerdict, recheck: Callable[[], Awaitable[bool]]
+        self,
+        verdict: WorkspaceRetentionVerdict,
+        recheck: Callable[[], Awaitable[bool]],
+        *,
+        dry_run: bool = False,
     ) -> WorkspaceCacheResult | None:
         """Reclaim one task's proven caches; None when there was nothing to judge.
-        `recheck` asks Argus again right before the first removal."""
+        `recheck` asks Argus again right before the first removal; `dry_run`
+        (disk pressure) proves and measures as the `dry_run` mode does."""
         task_id = verdict.task_id
         found = await asyncio.to_thread(self._locate, task_id)
         if found is None:
@@ -504,7 +509,7 @@ class CacheReclaim:
                 inspect, os.path.join(ws, c.rel), dev, points
             )
         ready = [c for c in candidates if c.skip is None]
-        if self.mode == "dry_run" or not ready:
+        if self.mode == "dry_run" or dry_run or not ready:
             outcome: WorkspaceCacheOutcome = "dry_run" if ready else "kept"
             if outcome == "kept":
                 self._settled[task_id] = stamp

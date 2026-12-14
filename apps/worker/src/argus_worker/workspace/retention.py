@@ -34,7 +34,7 @@ import stat
 import time
 from collections.abc import Callable, Collection
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from argus_core.fleet import (
     WORKSPACE_RETENTION_BATCH,
@@ -54,6 +54,8 @@ from argus_worker.workspace.git import GitRunner, default_git
 log = logging.getLogger("argus_worker")
 
 INTERVAL_S = 3600.0
+# Disk pressure runs one part of a sweep at a time (disk-pressure spec 3.3).
+Phase = Literal["caches", "expire"]
 LOCK_NAME = ".argus-task-workspace-retention.lock"
 TOMBSTONE_PREFIX = ".ttl-expired-"
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -151,14 +153,25 @@ class WorkspaceRetention:
             log.exception("task workspace retention failed")
             return None
 
-    async def sweep(self, held: Collection[str] = ()) -> dict[str, int]:
+    async def sweep(
+        self,
+        held: Collection[str] = (),
+        *,
+        dry_run: bool = False,
+        stop: Callable[[], bool] | None = None,
+        phase: Phase | None = None,
+    ) -> dict[str, int]:
         """One pass; returns the outcome counts. `held`: task ids this worker holds
-        now, never touched whatever Argus says."""
+        now, never touched whatever Argus says. Disk pressure (disk-pressure spec
+        3.3) may pass `phase` to run only the cache reclaim or only the expiry,
+        `dry_run`, which proves each candidate but removes, purges and reports
+        nothing (counted `dry_run_<outcome>`), and `stop`, asked before each
+        workspace, which ends the pass early."""
         lock = await asyncio.to_thread(self._lock)
         if lock is None:
             return {"busy": 1}
         try:
-            return await self._sweep(set(held))
+            return await self._sweep(set(held), dry_run=dry_run, stop=stop, phase=phase)
         finally:
             os.close(lock)
 
@@ -200,31 +213,52 @@ class WorkspaceRetention:
     def _path(self, name: str) -> str:
         return os.path.join(self.root, name)
 
-    async def _sweep(self, held: set[str]) -> dict[str, int]:
+    async def _sweep(
+        self,
+        held: set[str],
+        *,
+        dry_run: bool = False,
+        stop: Callable[[], bool] | None = None,
+        phase: Phase | None = None,
+    ) -> dict[str, int]:
         outcomes: dict[str, int] = {}
         if not await asyncio.to_thread(self._root_ok):
             return outcomes
         tasks, stones = await asyncio.to_thread(self._listing)
-        for stone in stones:  # a removal a crash interrupted: already proven clean
+        # A removal a crash interrupted: already proven clean. A dry run removes none.
+        for stone in [] if dry_run else stones:
             if await asyncio.to_thread(self._removable, self._path(stone)) is None:
                 with contextlib.suppress(OSError):
                     await asyncio.to_thread(self._rmtree, self._path(stone))
         self._cache_scans = 0
-        if self.caches.mode != "off":
+        if self.caches.mode != "off" and not dry_run:
             await asyncio.to_thread(self.caches.purge_trash)
         candidates = [t for t in tasks if t not in held]
         report: list[WorkspaceRetentionResult] = []
         cache_report: list[WorkspaceCacheResult] = []
+        stopped = False
         for start in range(0, len(candidates), WORKSPACE_RETENTION_BATCH):
+            if stopped:
+                break
             batch = candidates[start : start + WORKSPACE_RETENTION_BATCH]
             verdicts = await self.client.workspace_retention(batch)
             for verdict in verdicts.items:
                 if verdict.task_id not in batch:
                     continue
                 # retain_days 0 turns the TTL off, not the cache reclaim.
-                if verdicts.retain_days > 0 and verdict.verdict == "expired":
-                    outcome = await self._expire(verdict, held)
-                    if outcome is not None:
+                expired = verdicts.retain_days > 0 and verdict.verdict == "expired"
+                acts = (expired and phase != "caches") or (
+                    verdict.caches_reclaimable and phase != "expire"
+                )
+                if acts and stop is not None and stop():
+                    stopped = True
+                    break
+                if expired and phase != "caches":
+                    outcome = await self._expire(verdict, held, dry_run=dry_run)
+                    if outcome is not None and dry_run:
+                        key = f"dry_run_{outcome}"
+                        outcomes[key] = outcomes.get(key, 0) + 1
+                    elif outcome is not None:
                         outcomes[outcome] = outcomes.get(outcome, 0) + 1
                         report.append(
                             WorkspaceRetentionResult(
@@ -233,11 +267,17 @@ class WorkspaceRetention:
                         )
                     if outcome == "clean":
                         continue
-                result = await self._reclaim_caches(verdict)
-                if result is not None:
-                    key = f"cache_{result.outcome}"
-                    outcomes[key] = outcomes.get(key, 0) + 1
+                if phase == "expire":
+                    continue
+                result = await self._reclaim_caches(verdict, dry_run=dry_run)
+                if result is None:
+                    continue
+                key = f"cache_{result.outcome}"
+                if dry_run:
+                    key = f"dry_run_{key}"
+                else:
                     cache_report.append(result)
+                outcomes[key] = outcomes.get(key, 0) + 1
         for start in range(0, len(report), WORKSPACE_RETENTION_BATCH):
             items = report[start : start + WORKSPACE_RETENTION_BATCH]
             try:
@@ -257,7 +297,7 @@ class WorkspaceRetention:
         return outcomes
 
     async def _reclaim_caches(
-        self, verdict: WorkspaceRetentionVerdict
+        self, verdict: WorkspaceRetentionVerdict, *, dry_run: bool
     ) -> WorkspaceCacheResult | None:
         caches = self.caches
         task_id = verdict.task_id
@@ -276,7 +316,7 @@ class WorkspaceRetention:
                 v.task_id == task_id and v.caches_reclaimable for v in again.items
             )
 
-        return await caches.reclaim(verdict, still_reclaimable)
+        return await caches.reclaim(verdict, still_reclaimable, dry_run=dry_run)
 
     def _removable(self, path: str) -> WorkspaceRetentionOutcome | None:
         """None when `path` may be removed; else why not. Fails closed."""
@@ -300,7 +340,7 @@ class WorkspaceRetention:
         return None
 
     async def _expire(
-        self, verdict: WorkspaceRetentionVerdict, held: set[str]
+        self, verdict: WorkspaceRetentionVerdict, held: set[str], *, dry_run: bool
     ) -> WorkspaceRetentionOutcome | None:
         task_id = verdict.task_id
         ws = self._path(task_id)
@@ -324,6 +364,8 @@ class WorkspaceRetention:
             return "unreadable"
         if not clean.clean:
             return "unpublished"
+        if dry_run:
+            return "clean"
         # Argus again, right before the removal: a retry or a running checkpoint step
         # that appeared during the checks keeps the workspace.
         again = await self.client.workspace_retention([task_id])

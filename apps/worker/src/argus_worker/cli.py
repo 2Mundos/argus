@@ -29,6 +29,8 @@ from argus_worker.sessions.paired import NativeSessionFactory
 from argus_worker.sessions.wiring import CA_CONTAINER_PATH
 from argus_worker.workspace.depcache import DepCache
 from argus_worker.workspace.depcache import from_env as depcache_from_env
+from argus_worker.workspace.pressure import PressureSettings
+from argus_worker.workspace.pressure import settings_from_env as pressure_from_env
 
 
 def install_signals(worker: Worker, loop: asyncio.AbstractEventLoop) -> None:
@@ -42,6 +44,7 @@ async def serve(
     settings: WorkerSettings,
     factory: SessionFactory,
     dep_cache: DepCache | None = None,
+    disk_pressure: PressureSettings | None = None,
 ) -> None:
     client = ArgusClient(settings.api_url)
     docker = SubprocessDocker()
@@ -66,6 +69,8 @@ async def serve(
         host_git_ca_path=str(ca.path),
         probe_repository=True,
         cache_reclaim=settings.cache_reclaim,
+        disk_pressure=disk_pressure,
+        dep_cache=dep_cache,
     )
     project_runtime = ProjectRuntimeResolver(docker, client, opts.agent_image)
     worker = Worker(
@@ -97,6 +102,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         settings = WorkerSettings.from_env()
         dep_cache = depcache_from_env(os.environ, settings.options.workspaces_root)
+        disk_pressure = pressure_from_env(os.environ)
     except (ConfigError, ValueError) as err:
         print(f"argus-worker: {err}", file=sys.stderr)
         return 2
@@ -104,7 +110,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     configure_logging(level, settings.log_format)
     register_redacted_secret(settings.bootstrap_token)
     try:
-        asyncio.run(serve(settings, NativeSessionFactory(), dep_cache))
+        asyncio.run(serve(settings, NativeSessionFactory(), dep_cache, disk_pressure))
     except ProxyUnavailable as err:
         print(f"argus-worker: {err}", file=sys.stderr)
         return 2

@@ -442,7 +442,9 @@ much earlier (`argus_worker/workspace/cachereclaim.py`).
 
 - There is no byte quota per workspace or per group: the count cap is enough. Disk
   pressure on terminated instances stays with [workspace
-  cleanup](workspace-cleanup.spec.md) 3.7.
+  cleanup](workspace-cleanup.spec.md) 3.7. On a native worker, opt-in [disk
+  pressure](disk-pressure.spec.md) may run the 3.8.1 cache reclaim and the 3.8
+  sweep sooner, never with a shorter TTL.
 - `env_executor_auth` stays reserved and stays with [failure
   classes](failure-classes.spec.md). This spec adds no check.
 - P4, resume across nodes, stays with [task checkpoint](task-checkpoint.spec.md).
