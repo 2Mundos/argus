@@ -227,9 +227,10 @@ Usage: argus <command>
   logs [-f]          container logs
   down               stop and remove the container (never the volume)
   unlock             remove a stale lock left by a command that died
-  worker setup [--native] [-y]
+  worker setup [--native [--keep-nanoclaw]] [-y]
                      run workers on this machine (NanoClaw by default, or --native
-                     for host argus-worker with the Credential Proxy)
+                     for host argus-worker with the Credential Proxy; --keep-nanoclaw
+                     runs both, keeping the NanoClaw pools and the OneCLI gateway)
   worker status      what `worker setup` set up
   worker migrate [--apply] [-y]
                      plan moving NanoClaw pools to native worker pools (dry run);
@@ -392,6 +393,13 @@ desktop_engine() { docker info --format '{{.OperatingSystem}}' 2>/dev/null | gre
 bridge_ip() { docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'; }
 
 # -- local workers (docs/specs/local-workers.spec.md) ---------------------------
+
+# ARGUS_WORKER_MODE: '' runs NanoClaw, `native` runs argus-worker, `coexist` runs
+# both (opt-in with `worker setup --native --keep-nanoclaw`, native-worker.spec.md 3.3).
+nanoclaw_enabled() { [ "$ARGUS_WORKERS" = 1 ] && [ "$ARGUS_WORKER_MODE" != native ]; }
+native_enabled() {
+	[ "$ARGUS_WORKERS" = 1 ] && { [ "$ARGUS_WORKER_MODE" = native ] || [ "$ARGUS_WORKER_MODE" = coexist ]; }
+}
 
 worker_image() { printf '%s/argus-nanoclaw-%s:%s' "${ARGUS_IMAGE%/*}" "$1" "${2:-$ARGUS_VERSION}"; }
 native_agent_image() { printf '%s/argus-worker-agent:%s' "${ARGUS_IMAGE%/*}" "${1:-$ARGUS_VERSION}"; }
@@ -716,6 +724,14 @@ Native workers run coding agents in ephemeral Docker containers on this machine:
 EOF
 }
 
+explain_coexist() {
+	cat <<EOF
+With --keep-nanoclaw, NanoClaw stays as it is:
+  - The OneCLI gateway ($GW, $GW_DB) is kept, or started if missing, and its token is checked first.
+  - NanoClaw pools, their settings and the $ARGUS_VERSION NanoClaw images and checkout stay; no pool or chain is changed.
+EOF
+}
+
 # Prints why workers cannot run under ARGUS_DATA_HOME, if they cannot (3.2).
 data_home_problem() {
 	root=$(nc_root)
@@ -754,7 +770,7 @@ prepare_workers() {
 # release, in the stopped database of IMAGE. A failure only warns: the prune
 # below keeps whatever a pool still references.
 repoint_pools() {
-	[ "$ARGUS_WORKERS" = 1 ] && [ "$ARGUS_WORKER_MODE" != native ] || return 0
+	nanoclaw_enabled || return 0
 	with_volume "$1" python -c "$PY_POOLS" repoint "$(nc_root)" "$(nc_src "$ARGUS_VERSION")" \
 		"$(worker_image host)" "$(worker_image agent)" ||
 		say "argus: could not repoint the worker pools to $ARGUS_VERSION; their checkouts are kept" >&2
@@ -896,6 +912,19 @@ $ARGUS_HOME/onecli-api-key, then run \`argus worker setup\` again."
 Put a valid OneCLI API key in $ARGUS_HOME/onecli-api-key and run \`argus worker setup\` again."
 }
 
+# What a version needs before Argus stops: each enabled runtime's images and
+# checkouts. With NanoClaw on, `up` (WITH_GATEWAY=1) also starts and checks the gateway.
+prepare_enabled_workers() {
+	! native_enabled || prepare_native_workers "$1"
+	if nanoclaw_enabled; then
+		if [ "${2:-}" = gateway ]; then
+			worker_steps "$1"
+		else
+			prepare_workers "$1"
+		fi
+	fi
+}
+
 # Everything `worker setup` needs for a version: images, checkout, gateway.
 worker_steps() {
 	prepare_workers "$1"
@@ -1001,36 +1030,35 @@ start_container() {
 		if ! desktop_engine; then
 			set -- "$@" -p "$(bridge_ip):$ARGUS_PORT:8000"
 		fi
-		if [ "$ARGUS_WORKERS" = 1 ]; then
-			if [ "$ARGUS_WORKER_MODE" = native ]; then
-				native_proxy_require_engine
-				advertise=$(native_proxy_advertise)
-				ws=$(ws_root)
-				wsr=$(wsr_root)
-				mkdir -p "$wsr"
-				set -- "$@" -p "127.0.0.1:$NATIVE_PROXY_PORT:$NATIVE_PROXY_PORT" \
-					-p "$(bridge_ip):$NATIVE_PROXY_PORT:$NATIVE_PROXY_PORT"
-				# The API lists and writes preservations in the recovery store.
-				set -- "$@" -v "$ws:$ws" -v "$wsr:$wsr" \
-					-e "ARGUS_CREDENTIAL_PROXY_PORT=$NATIVE_PROXY_PORT" \
-					-e "ARGUS_CREDENTIAL_PROXY_ADVERTISE=$advertise" \
-					-e "ARGUS_WORKER_WORKSPACES_ROOT=$ws" \
-					-e "ARGUS_WORKER_AGENT_IMAGE=$(native_agent_image)"
-			else
-				# The settings provision.sh prints, for this version's images and checkout.
-				root=$(nc_root)
-				set -- "$@" -v "$root:$root" \
-					-e "ARGUS_NANOCLAW_INSTALL_DIR=$(nc_src "$ARGUS_VERSION")" \
-					-e "ARGUS_NANOCLAW_INSTANCES_ROOT=$root/i" \
-					-e "ARGUS_NANOCLAW_HOST_IMAGE=$(worker_image host)" \
-					-e "ARGUS_NANOCLAW_AGENT_IMAGE=$(worker_image agent)" \
-					-e "ARGUS_NANOCLAW_ONECLI_URL=http://onecli:10254" \
-					-e "ARGUS_NANOCLAW_NETWORK=$GW_NET" \
-					-e ARGUS_NANOCLAW_ALLOW_DOCKER_SOCKET=true \
-					-e ARGUS_NANOCLAW_DOCKER_SOCKET=/var/run/docker.sock \
-					-e "ARGUS_NANOCLAW_USER=$(id -u):$(id -g)" \
-					-e "ARGUS_NANOCLAW_GROUP_ADD=$gid"
-			fi
+		if native_enabled; then
+			native_proxy_require_engine
+			advertise=$(native_proxy_advertise)
+			ws=$(ws_root)
+			wsr=$(wsr_root)
+			mkdir -p "$wsr"
+			set -- "$@" -p "127.0.0.1:$NATIVE_PROXY_PORT:$NATIVE_PROXY_PORT" \
+				-p "$(bridge_ip):$NATIVE_PROXY_PORT:$NATIVE_PROXY_PORT"
+			# The API lists and writes preservations in the recovery store.
+			set -- "$@" -v "$ws:$ws" -v "$wsr:$wsr" \
+				-e "ARGUS_CREDENTIAL_PROXY_PORT=$NATIVE_PROXY_PORT" \
+				-e "ARGUS_CREDENTIAL_PROXY_ADVERTISE=$advertise" \
+				-e "ARGUS_WORKER_WORKSPACES_ROOT=$ws" \
+				-e "ARGUS_WORKER_AGENT_IMAGE=$(native_agent_image)"
+		fi
+		if nanoclaw_enabled; then
+			# The settings provision.sh prints, for this version's images and checkout.
+			root=$(nc_root)
+			set -- "$@" -v "$root:$root" \
+				-e "ARGUS_NANOCLAW_INSTALL_DIR=$(nc_src "$ARGUS_VERSION")" \
+				-e "ARGUS_NANOCLAW_INSTANCES_ROOT=$root/i" \
+				-e "ARGUS_NANOCLAW_HOST_IMAGE=$(worker_image host)" \
+				-e "ARGUS_NANOCLAW_AGENT_IMAGE=$(worker_image agent)" \
+				-e "ARGUS_NANOCLAW_ONECLI_URL=http://onecli:10254" \
+				-e "ARGUS_NANOCLAW_NETWORK=$GW_NET" \
+				-e ARGUS_NANOCLAW_ALLOW_DOCKER_SOCKET=true \
+				-e ARGUS_NANOCLAW_DOCKER_SOCKET=/var/run/docker.sock \
+				-e "ARGUS_NANOCLAW_USER=$(id -u):$(id -g)" \
+				-e "ARGUS_NANOCLAW_GROUP_ADD=$gid"
 		fi
 	fi
 	say "Starting Argus $ARGUS_VERSION..."
@@ -1246,19 +1274,13 @@ cmd_up() {
 		else
 			workers_failed=1
 		fi
-	elif [ "$ARGUS_WORKERS" = 1 ]; then
-		if [ "$ARGUS_WORKER_MODE" = native ]; then
-			prepare_native_workers "$ARGUS_VERSION"
-		else
-			worker_steps "$ARGUS_VERSION"
-		fi
+	else
+		prepare_enabled_workers "$ARGUS_VERSION" gateway
 	fi
 	save_config
-	[ "$ARGUS_WORKER_MODE" != native ] || native_worker_stop
+	! native_enabled || native_worker_stop
 	restart_argus
-	if [ "$ARGUS_WORKERS" = 1 ] && [ "$ARGUS_WORKER_MODE" = native ]; then
-		native_worker_start
-	fi
+	! native_enabled || native_worker_start
 	[ "$want_tray" = 0 ] || auto_start_tray
 	if newest=$(latest_version 2>/dev/null) && version_lt "$ARGUS_VERSION" "$newest"; then
 		say "Argus $newest is available: run \`argus update\`."
@@ -1342,13 +1364,7 @@ cmd_apply_update() {
 	self=$(self_path)
 	current=$ARGUS_VERSION
 	# Worker images and checkout first: a missing one stops here, before any change.
-	if [ "$ARGUS_WORKERS" = 1 ]; then
-		if [ "$ARGUS_WORKER_MODE" = native ]; then
-			prepare_native_workers "$target"
-		else
-			prepare_workers "$target"
-		fi
-	fi
+	prepare_enabled_workers "$target"
 	if container_exists; then
 		old_image=$(docker container inspect -f '{{.Image}}' "$ARGUS_CONTAINER")
 	else
@@ -1364,13 +1380,8 @@ cmd_apply_update() {
 	start_container
 	if wait_ready; then
 		rm -f "$self.prev"
-		if [ "$ARGUS_WORKERS" = 1 ]; then
-			if [ "$ARGUS_WORKER_MODE" = native ]; then
-				native_worker_start
-			else
-				prune_checkouts "$target"
-			fi
-		fi
+		! native_enabled || native_worker_start
+		! nanoclaw_enabled || prune_checkouts "$target"
 		print_access
 		return 0
 	fi
@@ -1383,7 +1394,7 @@ cmd_apply_update() {
 	start_container
 	[ ! -f "$self.prev" ] || mv "$self.prev" "$self"
 	if wait_ready; then
-		[ "$ARGUS_WORKERS" != 1 ] || [ "$ARGUS_WORKER_MODE" != native ] || native_worker_start
+		! native_enabled || native_worker_start
 		say "Rolled back: Argus $current is running on the database from before the upgrade." >&2
 	else
 		say "Rollback did not become ready either. The pre-upgrade backup is $backup." >&2
@@ -1416,13 +1427,7 @@ cmd_restore() {
 	fi
 	with_volume "$cur_image" test -f "/data/backups/$name" || die "restore: no backup $name in $ARGUS_VOLUME"
 	ensure_image "$(image "$version")"
-	if [ "$ARGUS_WORKERS" = 1 ]; then
-		if [ "$ARGUS_WORKER_MODE" = native ]; then
-			prepare_native_workers "$version"
-		else
-			prepare_workers "$version"
-		fi
-	fi
+	prepare_enabled_workers "$version"
 	native_worker_stop
 	stop_and_remove
 	before=$(backup_offline "$cur_image" "$ARGUS_VERSION" "$name")
@@ -1436,7 +1441,7 @@ cmd_restore() {
 		print_failure
 		exit 1
 	fi
-	[ "$ARGUS_WORKERS" != 1 ] || [ "$ARGUS_WORKER_MODE" != native ] || native_worker_start
+	! native_enabled || native_worker_start
 	print_access
 }
 
@@ -1448,22 +1453,25 @@ cmd_worker() {
 	status) worker_status ;;
 	migrate) worker_migrate "$@" ;;
 	remove) worker_remove "$@" ;;
-	*) die "usage: argus worker setup [--native] [-y] | status | migrate [--apply] [-y] | remove [--purge]" ;;
+	*) die "usage: argus worker setup [--native [--keep-nanoclaw]] [-y] | status | migrate [--apply] [-y] | remove [--purge]" ;;
 	esac
 }
 
 worker_setup() {
 	assume_yes=0
 	native=0
+	keep=0
 	for a in "$@"; do
 		case $a in
 		-y | --yes) assume_yes=1 ;;
 		--native) native=1 ;;
+		--keep-nanoclaw) keep=1 ;;
 		*) die "worker setup: unknown argument $a" ;;
 		esac
 	done
+	[ "$keep" = 0 ] || [ "$native" = 1 ] || die "worker setup: --keep-nanoclaw needs --native"
 	if [ "$native" = 1 ]; then
-		native_worker_setup "$assume_yes"
+		native_worker_setup "$assume_yes" "$keep"
 		return
 	fi
 	take_lock
@@ -1486,8 +1494,11 @@ worker_setup() {
 	say "Workers are set up. In the dashboard: Agents > New worker > \"NanoClaw, host Docker socket\"."
 }
 
+# KEEP=1 (--keep-nanoclaw) adds the native worker next to NanoClaw: the gateway,
+# NanoClaw pools and their settings stay; nothing is routed to the native pool.
 native_worker_setup() {
 	assume_yes=$1
+	keep=${2:-0}
 	take_lock
 	load_config
 	[ "$HAVE_CONFIG" = 1 ] || die "no install found at $ARGUS_HOME; run \`argus up\` first"
@@ -1495,20 +1506,34 @@ native_worker_setup() {
 	if [ "$assume_yes" != 1 ]; then
 		have_tty || die "no terminal to confirm on; rerun with -y"
 		explain_native_workers
+		[ "$keep" != 1 ] || explain_coexist
 		printf 'Continue? [y/N] '
 		read -r ans <"$TTY"
 		case $ans in y | Y | yes) ;; *) die "cancelled" ;; esac
 	fi
+	# Everything that can fail before Argus restarts: a failure leaves the install as it was.
 	prepare_native_workers "$ARGUS_VERSION"
+	if [ "$keep" = 1 ]; then
+		worker_steps "$ARGUS_VERSION"
+	fi
 	native_worker_stop
-	gateway_down
+	[ "$keep" = 1 ] || gateway_down
 	ARGUS_DOCKER=1
 	ARGUS_WORKERS=1
-	ARGUS_WORKER_MODE=native
+	if [ "$keep" = 1 ]; then
+		ARGUS_WORKER_MODE=coexist
+	else
+		ARGUS_WORKER_MODE=native
+	fi
 	save_config
 	restart_argus
 	native_worker_start
-	say "Native worker is set up (argus-worker running on this host; pool: native)."
+	if [ "$keep" = 1 ]; then
+		say "Native worker is set up next to NanoClaw (pool: native; NanoClaw pools and the gateway are unchanged)."
+		say "No execution chain uses it yet; add a \"runtime\": \"worker\" alternative to pilot it. \`argus worker setup -y\` goes back to NanoClaw only."
+	else
+		say "Native worker is set up (argus-worker running on this host; pool: native)."
+	fi
 }
 
 # -- worker migrate (native-worker.spec.md 3.3) ---------------------------------
@@ -1623,7 +1648,7 @@ EOF
 		case $ans in y | Y | yes) ;; *) die "cancelled" ;; esac
 	fi
 
-	if [ "$ARGUS_WORKER_MODE" != native ]; then
+	if ! native_enabled; then
 		run_step "set up the native worker" migrate_native_setup
 		if [ "$STEP_OK" != 1 ]; then
 			migrate_rollback_hint
@@ -1675,7 +1700,9 @@ EOF
 		migrate_rollback_hint
 		die "$n_failed pool(s) were not migrated; the others are reported above"
 	fi
-	if [ "$n_system" = 0 ]; then
+	if [ "$ARGUS_WORKER_MODE" = coexist ]; then
+		say "Note: NanoClaw is kept next to the native worker (--keep-nanoclaw); the OneCLI gateway was left running."
+	elif [ "$n_system" = 0 ]; then
 		gateway_down_best_effort
 	else
 		say "Note: a system pool still follows orchestrator.runtime; the OneCLI gateway was left running."
@@ -1690,34 +1717,42 @@ worker_status() {
 		say "Workers are not set up; run \`argus worker setup\`."
 		return 0
 	fi
-	if [ "$ARGUS_WORKER_MODE" = native ]; then
-		say "Worker mode:   native"
-		say "Agent image:   $(native_agent_image)"
-		if [ -x "$(native_venv)/bin/argus-worker" ]; then
-			say "Worker venv:   $(native_venv) (argus-worker $(native_venv_version "$(native_venv)"))"
-		else
-			say "Worker venv:   none (argus-worker from PATH: $(native_worker_bin))"
-		fi
-		ws=$(ws_root)
-		[ -d "$ws" ] && say "Workspaces:    $ws" || say "Workspaces:    missing ($ws); run \`argus up\`"
-		ck=$(ckpt_root)
-		[ -d "$ck" ] && say "Checkpoints:   $ck" || say "Checkpoints:   missing ($ck); run \`argus up\`"
-		wr=$(wsr_root)
-		[ -d "$wr" ] && say "Recovery:      $wr" || say "Recovery:      missing ($wr); run \`argus up\`"
-		say "Proxy bind:    container address, port $NATIVE_PROXY_PORT (resolved at start)"
-		say "Proxy advertise: $(native_proxy_advertise || printf unsupported)"
-		if cs=$(native_codex_seccomp); then
-			say "Codex sandbox: enabled (bwrap profile; seccomp $cs)"
-		else
-			say "Codex sandbox: refused ($cs); Codex attempts fail closed"
-		fi
-		if pid=$(native_worker_pid); then
-			say "Worker:        running (pid $pid)"
-		else
-			say "Worker:        stopped"
-		fi
-		return 0
+	case $ARGUS_WORKER_MODE in
+	native) say "Worker mode:   native" ;;
+	coexist) say "Worker mode:   coexist (NanoClaw and native)" ;;
+	esac
+	! native_enabled || native_status
+	! nanoclaw_enabled || nanoclaw_status
+}
+
+native_status() {
+	say "Agent image:   $(native_agent_image)"
+	if [ -x "$(native_venv)/bin/argus-worker" ]; then
+		say "Worker venv:   $(native_venv) (argus-worker $(native_venv_version "$(native_venv)"))"
+	else
+		say "Worker venv:   none (argus-worker from PATH: $(native_worker_bin))"
 	fi
+	ws=$(ws_root)
+	[ -d "$ws" ] && say "Workspaces:    $ws" || say "Workspaces:    missing ($ws); run \`argus up\`"
+	ck=$(ckpt_root)
+	[ -d "$ck" ] && say "Checkpoints:   $ck" || say "Checkpoints:   missing ($ck); run \`argus up\`"
+	wr=$(wsr_root)
+	[ -d "$wr" ] && say "Recovery:      $wr" || say "Recovery:      missing ($wr); run \`argus up\`"
+	say "Proxy bind:    container address, port $NATIVE_PROXY_PORT (resolved at start)"
+	say "Proxy advertise: $(native_proxy_advertise || printf unsupported)"
+	if cs=$(native_codex_seccomp); then
+		say "Codex sandbox: enabled (bwrap profile; seccomp $cs)"
+	else
+		say "Codex sandbox: refused ($cs); Codex attempts fail closed"
+	fi
+	if pid=$(native_worker_pid); then
+		say "Worker:        running (pid $pid)"
+	else
+		say "Worker:        stopped"
+	fi
+}
+
+nanoclaw_status() {
 	say "Worker images: $(worker_image host) $(worker_image agent)"
 	src=$(nc_src "$ARGUS_VERSION")
 	[ -d "$src" ] && say "Checkout:      $src" || say "Checkout:      missing ($src); run \`argus up\`"
