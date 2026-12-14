@@ -923,6 +923,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agents/me/workspace-retention/caches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Workspace Cache Report
+         * @description Record the dependency and tool caches the worker reclaimed (or would, on a
+         *     dry run) from its terminal tasks' workspaces (task workspace spec 3.8.1).
+         */
+        post: operations["workspace_cache_report_api_agents_me_workspace_retention_caches_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agents/me/workspace-retention/report": {
         parameters: {
             query?: never;
@@ -15433,6 +15454,37 @@ export interface components {
             /** Warning */
             warning: string | null;
         };
+        /** WorkspaceCacheReport */
+        WorkspaceCacheReport: {
+            /** Items */
+            items: components["schemas"]["WorkspaceCacheResult"][];
+        };
+        /**
+         * WorkspaceCacheResult
+         * @description What the worker did with one terminal task's caches. `paths` are relative to
+         *     the workspace; `bytes` are the allocated bytes removed (or, on `dry_run`, that
+         *     would be); `skipped` counts candidates it kept, by reason.
+         */
+        WorkspaceCacheResult: {
+            /**
+             * Bytes
+             * @default 0
+             */
+            bytes?: number;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "reclaimed" | "dry_run" | "kept" | "unreadable" | "remove_failed";
+            /** Paths */
+            paths?: string[];
+            /** Skipped */
+            skipped?: {
+                [key: string]: number;
+            };
+            /** Task Id */
+            task_id: string;
+        };
         /** WorkspaceCleanupEntry */
         WorkspaceCleanupEntry: {
             /** Archive Path */
@@ -15697,8 +15749,18 @@ export interface components {
          * @description `expired`: the worker may remove the workspace once it proves it clean.
          *     `keep`: not yet (reason says why). `unknown`: not a task this worker ever
          *     leased, or not a task of this install; the worker leaves it alone.
+         *
+         *     `caches_reclaimable` (task workspace spec 3.8.1), independent of the TTL: the
+         *     task is terminal, unleased, no checkpoint step runs and the newest attempt of
+         *     this worker's name finished its checkpoint step (`saved` or `nothing_to_save`),
+         *     so the worker may regenerate-only caches it proves disposable.
          */
         WorkspaceRetentionVerdict: {
+            /**
+             * Caches Reclaimable
+             * @default false
+             */
+            caches_reclaimable?: boolean;
             /** Reason */
             reason: ("disabled" | "not_terminal" | "leased" | "checkpoint_running" | "not_expired") | ("expired" | "unknown_task");
             /** Repository Url */
@@ -17685,6 +17747,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WorkspaceRetentionVerdicts"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    workspace_cache_report_api_agents_me_workspace_retention_caches_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceCacheReport"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceRetentionRecorded"];
                 };
             };
             /** @description Validation Error */

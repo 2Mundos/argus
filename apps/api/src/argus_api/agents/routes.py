@@ -12,6 +12,7 @@ from argus_core.agents import (
     BootstrapTokenCreate,
 )
 from argus_core.fleet import (
+    WorkspaceCacheReport,
     WorkspaceRetentionQuery,
     WorkspaceRetentionReport,
     WorkspaceRetentionVerdicts,
@@ -235,6 +236,16 @@ async def workspace_retention_report(
 ) -> WorkspaceRetentionRecorded:
     """Record what the worker did with its expired workspaces as task events."""
     recorded = await task_workspace_retention.native_report(db, agent_id, body)
+    return WorkspaceRetentionRecorded(recorded=recorded)
+
+
+@router.post("/me/workspace-retention/caches")
+async def workspace_cache_report(
+    body: WorkspaceCacheReport, db: DbDep, agent_id: AgentDep
+) -> WorkspaceRetentionRecorded:
+    """Record the dependency and tool caches the worker reclaimed (or would, on a
+    dry run) from its terminal tasks' workspaces (task workspace spec 3.8.1)."""
+    recorded = await task_workspace_retention.native_cache_report(db, agent_id, body)
     return WorkspaceRetentionRecorded(recorded=recorded)
 
 

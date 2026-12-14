@@ -19,6 +19,8 @@ from argus_api.fleet.workspace_archive import ArchiveError
 from argus_api.settings import service as settings_service
 from argus_api.tasks import workspace_recovery as wr
 from argus_core.fleet import (
+    WorkspaceCacheReport,
+    WorkspaceCacheResult,
     WorkspaceRetentionQuery,
     WorkspaceRetentionReport,
     WorkspaceRetentionResult,
@@ -436,3 +438,119 @@ async def test_native_report_records_once_and_only_in_scope(fleet_db: Fleet) -> 
     [expired] = await _events(db, retention.EXPIRED)
     assert expired["subject_id"] == TASK_ID
     assert expired["data"] == {"source_worker": "worker-n1", "reason": "clean"}
+
+
+# -- native workers: dependency and tool caches (spec 3.8.1) ------------------------
+
+
+async def _attempt(db: Database, agent_id: str, checkpoint: str | None) -> None:
+    """The newest attempt of TASK_ID was run by `agent_id` and ended its checkpoint
+    step in `checkpoint`."""
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE task_attempts SET agent_id = ?, checkpoint_state = ?"
+            " WHERE task_id = ?",
+            (agent_id, checkpoint, TASK_ID),
+        )
+
+
+async def _caches(db: Database, agent_id: str = "nw-new") -> tuple[bool, str | None]:
+    [v] = (await retention.native_verdicts(db, agent_id, [TASK_ID])).items
+    return v.caches_reclaimable, v.repository_url
+
+
+@pytest.mark.parametrize("checkpoint", ["saved", "nothing_to_save"])
+async def test_native_caches_follow_the_finished_checkpoint_not_the_ttl(
+    fleet_db: Fleet, checkpoint: str
+) -> None:
+    db, _, _, _ = fleet_db
+    await _native(db)
+    await _attempt(db, "nw-old", checkpoint)  # an earlier incarnation, same name
+    await _task(db, "succeeded", days=0.01)
+    assert await _judge(db) == [(TASK_ID, "keep", "not_expired", REPO)]
+    assert await _caches(db) == (True, REPO)
+    await _retain(db, 0)  # the TTL off does not turn the reclaim off
+    assert await _caches(db) == (True, REPO)
+
+
+@pytest.mark.parametrize("checkpoint", [None, "running", "failed"])
+async def test_native_caches_stay_until_preservation_completed(
+    fleet_db: Fleet, checkpoint: str | None
+) -> None:
+    db, _, _, _ = fleet_db
+    await _native(db)
+    await _attempt(db, "nw-old", checkpoint)
+    await _task(db, "failed", days=0.01)
+    assert await _caches(db) == (False, None)
+
+
+async def test_native_caches_stay_while_open_claimed_or_run_elsewhere(
+    fleet_db: Fleet,
+) -> None:
+    db, _, _, _ = fleet_db
+    await _native(db)
+    await _attempt(db, "nw-old", "saved")
+    await _task(db, "ready")
+    assert (await _caches(db))[0] is False
+    async with db.write() as tx:  # a retry holds the lease right now
+        await tx.conn.execute(
+            "UPDATE tasks SET state = 'claimed', assignee_agent_id = 'nw-new',"
+            " lease_expires_at = ? WHERE id = ?",
+            (tx.now.isoformat(), TASK_ID),
+        )
+    assert (await _caches(db))[0] is False
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE tasks SET state = 'ready', assignee_agent_id = NULL,"
+            " lease_expires_at = NULL WHERE id = ?",
+            (TASK_ID,),
+        )
+    await _task(db, "succeeded")
+    assert (await _caches(db))[0] is True
+    # The newest attempt ran on another worker: this one's copy is not the preserved
+    # one, so its caches stay until that worker's own attempt finishes.
+    await _attempt(db, "nw-other", "saved")
+    assert (await _caches(db))[0] is False
+    assert (await _caches(db, "nw-other"))[0] is False  # never leased: unknown
+
+
+async def test_native_cache_report_records_once_and_only_in_scope(
+    fleet_db: Fleet,
+) -> None:
+    db, _, _, _ = fleet_db
+    await _native(db)
+    result = WorkspaceCacheResult(
+        task_id=TASK_ID,
+        outcome="reclaimed",
+        bytes=4096,
+        paths=[".venv"],
+        skipped={"tracked": 1},
+    )
+    report = WorkspaceCacheReport(
+        items=[result, result.model_copy(update={"task_id": OTHER_TASK})]
+    )
+    assert await retention.native_cache_report(db, "nw-new", report) == 1
+    assert await retention.native_cache_report(db, "nw-new", report) == 1
+    [event] = await _events(db, retention.CACHES_RECLAIMED)
+    assert event["subject_id"] == TASK_ID
+    assert event["data"] == {
+        "source_worker": "worker-n1",
+        "outcome": "reclaimed",
+        "bytes": 4096,
+        "paths": [".venv"],
+        "skipped": {"tracked": 1},
+    }
+    assert await retention.native_cache_report(db, "nw-other", report) == 0
+    with pytest.raises(ForbiddenError):
+        await retention.native_cache_report(db, "orch", report)
+
+
+def test_native_cache_report_is_bounded() -> None:
+    with pytest.raises(ValidationError):
+        WorkspaceCacheResult(task_id="../x", outcome="reclaimed", bytes=0)
+    with pytest.raises(ValidationError):
+        WorkspaceCacheResult(task_id=TASK_ID, outcome="reclaimed", bytes=-1)
+    with pytest.raises(ValidationError):
+        WorkspaceCacheResult(
+            task_id=TASK_ID, outcome="reclaimed", bytes=0, paths=["p"] * 65
+        )

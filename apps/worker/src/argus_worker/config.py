@@ -15,6 +15,7 @@ from argus_core.logging import (
 )
 
 from argus_worker import __version__
+from argus_worker.workspace.cachereclaim import CACHE_RECLAIM_MODES, CacheReclaimMode
 
 # Phase 4 serves Claude and Codex API-key accounts in Mode A as harnesses; a chain
 # entry with `"runtime": "worker"` is claimable only by a worker that says so.
@@ -39,6 +40,16 @@ def _required(env: Mapping[str, str], key: str) -> str:
     if not value:
         raise ConfigError(f"{key} is required")
     return value
+
+
+def _cache_reclaim(raw: str) -> CacheReclaimMode:
+    value = raw.strip() or "on"
+    for mode in CACHE_RECLAIM_MODES:
+        if value == mode:
+            return mode
+    raise ConfigError(
+        f"ARGUS_WORKER_CACHE_RECLAIM must be one of {', '.join(CACHE_RECLAIM_MODES)}"
+    )
 
 
 @dataclass(frozen=True)
@@ -70,6 +81,8 @@ class WorkerSettings:
     extra_env: Mapping[str, str] = field(default_factory=dict)
     log_level: str = DEFAULT_LOG_LEVEL
     log_format: str = DEFAULT_LOG_FORMAT
+    # Terminal tasks' dependency and tool caches (task-workspace spec 3.8.1).
+    cache_reclaim: CacheReclaimMode = "on"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "WorkerSettings":
@@ -92,6 +105,7 @@ class WorkerSettings:
         except ValueError as err:
             raise ConfigError(str(err)) from err
         instance_id = env.get("ARGUS_WORKER_INSTANCE", "").strip() or name
+        cache_reclaim = _cache_reclaim(env.get("ARGUS_WORKER_CACHE_RECLAIM", ""))
         return cls(
             api_url=_required(env, "ARGUS_URL"),
             bootstrap_token=_required(env, "ARGUS_BOOTSTRAP_TOKEN"),
@@ -115,4 +129,5 @@ class WorkerSettings:
             ),
             log_level=log_level,
             log_format=log_format,
+            cache_reclaim=cache_reclaim,
         )

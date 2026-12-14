@@ -32,6 +32,8 @@ from the forge and starts the engine in it
   inside the session container, through the OneCLI gateway.
 - No repair. An existing workspace is never reset, cleaned, re-pointed, and is
   deleted only by the TTL in 3.8 or by instance cleanup. Whatever it holds is the task's work in progress.
+  The one exception is a native worker reclaiming proven, ignored dependency and tool
+  caches of a terminal task (3.8.1); tracked files and local work are never touched.
 - No canonical host checkout is mounted, and PR operations do not move to the
   orchestrator.
 - No resume of an interrupted attempt (P4); see
@@ -386,6 +388,56 @@ sweeps its own registered root, `<workspaces_root>/<instance id>/task-workspaces
   `source_worker`, once per reason, for tasks in the caller's scope only. A lost
   report leaves the removal standing.
 
+## 3.8.1 Dependency and tool caches of terminal tasks (native workers)
+
+Installed environments dominate a native worker's disk (an inventory found 163 GiB
+of `.venv` and 25 GiB of `node_modules` in task workspaces), and the TTL keeps them
+for days. The same pass, under the same lock and only between claims, reclaims them
+much earlier (`argus_worker/workspace/cachereclaim.py`).
+
+- When: the verdict of 3.8 carries `caches_reclaimable` (with the project repository)
+  when the task is terminal, holds no lease, no attempt's checkpoint step is
+  `running`, and the newest attempt run by an agent of the caller's name ended its
+  checkpoint step `saved` or `nothing_to_save`: the preservation finished. It does
+  not depend on the age or on `retain_days` (0 turns the TTL off, not this).
+  `unknown` never carries it. The worker re-asks for that one task right before the
+  first removal and keeps everything unless the flag still holds. Held tasks are
+  never asked about. Checkpoints exclude ignored files, so a cache is never part of
+  what a retry restores; the retry reuses the same checkout and installs again.
+- What: a directory is reclaimed only when its own content proves it, never by name:
+  - a Python environment: a regular `pyvenv.cfg` with a `home =` line, with a
+    tracked Python manifest or lock (`pyproject.toml`, `uv.lock`, `poetry.lock`,
+    `requirements*.txt`, ...) in its directory or above;
+  - `node_modules` holding a package manager's install marker
+    (`.package-lock.json`, `.modules.yaml`, `.yarn-integrity`, `.yarn-state.yml`),
+    with a tracked `package.json` beside it and a tracked lockfile there or above;
+  - a tool cache holding a regular `CACHEDIR.TAG` with the standard signature.
+- Proof, each failing closed and counted in `skipped` by reason: the workspace
+  passes the checks of 3.8 (real directory under the root, no protected store, and
+  `check_workspace_clean` proves the origin and reads the repository; unpublished
+  work is fine, it stays); the cache holds no tracked file (`tracked`); the
+  repository's own rules ignore it (`not_ignored`); it is a real directory reached
+  without a symlink (`symlink`); it is on the workspace's device with no mount at
+  or below it (`mount`); it holds no credential file such as `.npmrc`, `.pypirc`,
+  `.netrc` or `.ssh` (`credentials`); and it holds no nested repository, proves two
+  kinds at once, or lacks the marker or the tracked manifest (`ambiguous`).
+  Discovery is bounded (depth 8, 20,000 directories, 20 workspaces per pass) and
+  never enters `.git`, a nested repository, a mount, or `.argus` / `.argus-delegate`.
+- Removal: each cache is renamed into `<group>/.argus-cache-reclaim/<task uuid>-<hex>`
+  (outside the workspace, so the TTL never sees a half-deleted cache as local work)
+  and then deleted; the next pass deletes what a crash left there. A workspace with
+  nothing left is not scanned again until its directory or git index changes.
+- Mode: `ARGUS_WORKER_CACHE_RECLAIM` is `on` (default), `dry_run` (report what
+  would go, remove nothing) or `off`; any other value fails worker start.
+- Audit: `POST /agents/me/workspace-retention/caches` records
+  `task.workspace_caches_reclaimed` with `source_worker`, the outcome (`reclaimed`,
+  `dry_run`, `kept`, `unreadable`, `remove_failed`), allocated `bytes`, up to 64
+  `paths` and the `skipped` counts, once per distinct result, for tasks in the
+  caller's scope only.
+- Not covered: NanoClaw instances (their workspaces are on the host) and caches
+  outside task workspaces; the [dependency cache](dependency-cache.spec.md) is
+  separate.
+
 ## 3.9 Byte quota, executor probe and P4
 
 - There is no byte quota per workspace or per group: the count cap is enough. Disk
@@ -420,7 +472,8 @@ None. The executor probe and P4 remain with failure classes and task checkpoint 
   service, no schema change.
 - No network call and no credential in the host step.
 - Never delete or rewrite existing workspace content, except the TTL (3.8), which
-  deletes only after the work is published or verified preserved.
+  deletes only after the work is published or verified preserved, and the cache
+  reclaim (3.8.1), which deletes only proven, ignored, regenerable caches.
 - English only, no secrets in the repository or in `.git/config`.
 
 # 6. Implementation Consequences
@@ -444,9 +497,12 @@ None. The executor probe and P4 remain with failure classes and task checkpoint 
   run from `NativeAttemptHooks.on_idle` before each claim (`loop.py`); the two
   `/agents/me/workspace-retention` routes and `native_verdicts` / `native_report` in
   `task_workspace_retention.py`; the wire models in `argus_core/fleet.py`.
+- `apps/worker/src/argus_worker/workspace/cachereclaim.py`: the cache reclaim (3.8.1),
+  run by the same sweep; `ARGUS_WORKER_CACHE_RECLAIM` in `config.py`; the
+  `/agents/me/workspace-retention/caches` route and `native_cache_report`.
 
 ## Verification boundary
 
-- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_project_repository.py`; `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_workspace_retention.py apps/api/tests/test_settings.py`; `uv run pytest -q -p no:cacheprovider apps/worker/tests/test_workspace_retention.py apps/worker/tests/test_loop_hooks.py apps/worker/tests/test_real_api.py`; `make test` also runs `integrations/nanoclaw/argus-workspace.test.ts` (real git, no network) and `argus-task-signals.test.ts`.
-- Verified: unit and fixture level; the workspace preparation and the native TTL sweep run against real git on local temporary repositories, with a fake database clock and an injected mount table.
-- Not verified: remote forges and real clones over the network, a full worker image on a disposable node, a real bind mount inside a workspace, real harness CLIs, and production.
+- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_project_repository.py`; `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_workspace_retention.py apps/api/tests/test_settings.py`; `uv run pytest -q -p no:cacheprovider apps/worker/tests/test_workspace_retention.py apps/worker/tests/test_workspace_cachereclaim.py apps/worker/tests/test_loop_hooks.py apps/worker/tests/test_real_api.py`; `make test` also runs `integrations/nanoclaw/argus-workspace.test.ts` (real git, no network) and `argus-task-signals.test.ts`.
+- Verified: unit and fixture level; the workspace preparation, the native TTL sweep and the cache reclaim run against real git on local temporary repositories, with a fake database clock and an injected mount table.
+- Not verified: remote forges and real clones over the network, a full worker image on a disposable node, a real bind mount inside a workspace, caches made by real package manager installs (the fixtures write their markers), real harness CLIs, and production.

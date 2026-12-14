@@ -11,7 +11,9 @@ Native workers (`worker` pools) may run on a host this process cannot see, so th
 workspaces are never read from here: each worker sweeps its own registered
 `<workspaces_root>/<instance>/task-workspaces` between claims and asks
 `native_verdicts` which of them are expired, then reports what it did
-(`native_report`). The clock and the task state stay on this side.
+(`native_report`). The clock and the task state stay on this side. The same verdict
+says whether a terminal task's dependency and tool caches may be reclaimed before
+the TTL (spec 3.8.1); the worker reports that through `native_cache_report`.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from pathlib import Path
 
 import aiosqlite
 from argus_core.fleet import (
+    WorkspaceCacheReport,
     WorkspaceRetentionKeep,
     WorkspaceRetentionReport,
     WorkspaceRetentionVerdict,
@@ -53,6 +56,7 @@ INTERVAL_S = 3600.0
 DAYS_KEY = "task_workspace.retain_days"
 TRIGGER = "task_workspace_ttl"
 EXPIRED = "task.workspace_expired"
+CACHES_RECLAIMED = "task.workspace_caches_reclaimed"
 DEFERRED = "task.workspace_expiry_deferred"
 
 
@@ -262,11 +266,16 @@ async def sweep(db: Database) -> dict[str, int]:
 _NATIVE_TASK = (
     "SELECT t.state, t.updated_at, t.lease_expires_at, p.repository_url,"
     " EXISTS (SELECT 1 FROM task_lease_grants g JOIN agents a ON a.id = g.agent_id"
-    "  WHERE g.task_id = t.id AND a.role = 'worker' AND a.name = ?) AS mine,"
+    "  WHERE g.task_id = t.id AND a.role = 'worker' AND a.name = ?1) AS mine,"
     " EXISTS (SELECT 1 FROM task_attempts ta WHERE ta.task_id = t.id"
-    "  AND ta.checkpoint_state = 'running') AS checkpoint_running"
-    " FROM tasks t LEFT JOIN projects p ON p.slug = t.project WHERE t.id = ?"
+    "  AND ta.checkpoint_state = 'running') AS checkpoint_running,"
+    " (SELECT ta.checkpoint_state FROM task_attempts ta JOIN agents a"
+    "  ON a.id = ta.agent_id WHERE ta.task_id = t.id AND a.name = ?1"
+    "  ORDER BY ta.id DESC LIMIT 1) AS own_checkpoint"
+    " FROM tasks t LEFT JOIN projects p ON p.slug = t.project WHERE t.id = ?2"
 )
+# The newest attempt of this worker's name finished saving what it had to save.
+_PRESERVED = frozenset({"saved", "nothing_to_save"})
 
 
 async def _worker_name(conn: aiosqlite.Connection, agent_id: str) -> str:
@@ -282,15 +291,31 @@ async def _worker_name(conn: aiosqlite.Connection, agent_id: str) -> str:
 def _verdict(
     task_id: str, row: aiosqlite.Row | None, cutoff: str, days: int
 ) -> WorkspaceRetentionVerdict:
-    def keep(reason: WorkspaceRetentionKeep) -> WorkspaceRetentionVerdict:
-        return WorkspaceRetentionVerdict(task_id=task_id, verdict="keep", reason=reason)
-
     # A task of another install, or one no incarnation of this worker ever leased,
     # is not this worker's to judge: it stays.
     if row is None or not row["mine"]:
         return WorkspaceRetentionVerdict(
             task_id=task_id, verdict="unknown", reason="unknown_task"
         )
+    # Caches (spec 3.8.1) follow the terminal state and the finished checkpoint
+    # step, not the TTL: they are judged even when the TTL is off.
+    caches = (
+        row["state"] in TERMINAL
+        and row["lease_expires_at"] is None
+        and not row["checkpoint_running"]
+        and row["own_checkpoint"] in _PRESERVED
+    )
+    repository_url = row["repository_url"] if caches else None
+
+    def keep(reason: WorkspaceRetentionKeep) -> WorkspaceRetentionVerdict:
+        return WorkspaceRetentionVerdict(
+            task_id=task_id,
+            verdict="keep",
+            reason=reason,
+            repository_url=repository_url,
+            caches_reclaimable=caches,
+        )
+
     if days <= 0:
         return keep("disabled")
     if row["state"] not in TERMINAL:
@@ -306,6 +331,7 @@ def _verdict(
         verdict="expired",
         reason="expired",
         repository_url=row["repository_url"],
+        caches_reclaimable=caches,
     )
 
 
@@ -348,6 +374,26 @@ async def native_report(
         kind = EXPIRED if item.outcome == "clean" else DEFERRED
         data = {"source_worker": name, "reason": item.outcome}
         await _record(db, item.task_id, kind, data, once=True)
+    return len(mine)
+
+
+async def native_cache_report(
+    db: Database, agent_id: str, report: WorkspaceCacheReport
+) -> int:
+    """Record a native worker's cache reclaim (spec 3.8.1) as
+    `task.workspace_caches_reclaimed`, once per distinct result. Items for tasks
+    outside the worker's scope are ignored; returns the count kept."""
+    async with db.read() as conn:
+        name = await _worker_name(conn, agent_id)
+        mine = []
+        for item in report.items:
+            async with conn.execute(_NATIVE_TASK, (name, item.task_id)) as cur:
+                row = await cur.fetchone()
+            if row is not None and row["mine"]:
+                mine.append(item)
+    for item in mine:
+        data = {"source_worker": name, **item.model_dump(exclude={"task_id"})}
+        await _record(db, item.task_id, CACHES_RECLAIMED, data, once=True)
     return len(mine)
 
 

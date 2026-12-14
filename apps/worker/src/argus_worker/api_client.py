@@ -23,6 +23,7 @@ from argus_core.accounts import (
 from argus_core.agents import AgentRuntime, AgentState
 from argus_core.execution_chains import ExecutionReport, ExecutionReportResult
 from argus_core.fleet import (
+    WorkspaceCacheReport,
     WorkspaceRetentionQuery,
     WorkspaceRetentionReport,
     WorkspaceRetentionVerdicts,
@@ -316,6 +317,9 @@ class ArgusClient:
         self, report: WorkspaceRetentionReport
     ) -> None:
         await self._call("POST", "/agents/me/workspace-retention/report", report)
+
+    async def workspace_cache_report(self, report: WorkspaceCacheReport) -> None:
+        await self._call("POST", "/agents/me/workspace-retention/caches", report)
 
     # -- claim and reports ---------------------------------------------------------
 
