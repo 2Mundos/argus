@@ -227,10 +227,10 @@ Usage: argus <command>
   logs [-f]          container logs
   down               stop and remove the container (never the volume)
   unlock             remove a stale lock left by a command that died
-  worker setup [--native [--keep-nanoclaw]] [-y]
-                     run workers on this machine (NanoClaw by default, or --native
-                     for host argus-worker with the Credential Proxy; --keep-nanoclaw
-                     runs both, keeping the NanoClaw pools and the OneCLI gateway)
+  worker setup [--native|--nanoclaw] [--keep-nanoclaw] [-y]
+                     run workers on this machine (native argus-worker with the
+                     Credential Proxy by default; --nanoclaw selects the fallback;
+                     --keep-nanoclaw keeps NanoClaw pools and the OneCLI gateway)
   worker status      what `worker setup` set up
   worker migrate [--apply] [-y]
                      plan moving NanoClaw pools to native worker pools (dry run);
@@ -766,6 +766,14 @@ prepare_workers() {
 	fi
 }
 
+# A new install's default worker path is native and subscription-capable. Keep
+# this separate from the explicit NanoClaw fallback setup above: no existing
+# pools or workspaces are migrated during first-run setup.
+prepare_initial_native_workers() {
+	native_proxy_require_engine
+	prepare_native_workers "$1"
+}
+
 # Move the pools that run from a launcher checkout to the current version's
 # release, in the stopped database of IMAGE. A failure only warns: the prune
 # below keeps whatever a pool still references.
@@ -1240,13 +1248,9 @@ cmd_up() {
 	if [ "$first_run" = 1 ]; then
 		if [ "$want_docker" = 0 ]; then
 			want_workers=0
-		elif why=$(data_home_problem); then
-			[ "$want_workers" != 1 ] || die "$why"
-			say "Workers cannot run here: $why."
-			want_workers=0
 		elif [ -z "$want_workers" ] && have_tty; then
-			explain_workers
-			printf 'Set up workers? [Y/n] '
+			explain_native_workers
+			printf 'Set up native workers? [Y/n] '
 			read -r ans <"$TTY" || ans=n
 			case $ans in "" | y | Y | yes) want_workers=1 ;; *) want_workers=0 ;; esac
 		fi
@@ -1267,10 +1271,11 @@ cmd_up() {
 	fi
 	workers_failed=0
 	if [ "$want_workers" = 1 ]; then
-		run_step "set up workers" worker_steps "$ARGUS_VERSION"
+		run_step "set up native workers" prepare_initial_native_workers "$ARGUS_VERSION"
 		if [ "$STEP_OK" = 1 ]; then
 			ARGUS_DOCKER=1
 			ARGUS_WORKERS=1
+			ARGUS_WORKER_MODE=native
 		else
 			workers_failed=1
 		fi
@@ -1288,12 +1293,12 @@ cmd_up() {
 	nanoclaw_notice
 	if [ "$workers_failed" = 1 ]; then
 		REPORTED=1
-		say "Argus runs without workers because their setup failed (above); fix that and run \`argus worker setup\`." >&2
+		say "Argus runs without workers because native setup failed (above); fix that and run \`argus worker setup\`." >&2
 		exit 1
 	elif [ "$want_workers" = 1 ]; then
-		say "Workers are set up. In the dashboard: Agents > New worker > \"NanoClaw, host Docker socket\"."
+		say "Native workers are set up (argus-worker running on this host; pool: native)."
 	elif [ "$want_workers" = 0 ]; then
-		say "Workers are not set up, so tasks cannot run yet: run \`argus worker setup\` when you want them."
+		say "Workers are not set up, so tasks cannot run yet: run \`argus worker setup\` when you want native workers, or \`argus worker setup --nanoclaw\` for the NanoClaw fallback."
 	fi
 }
 
@@ -1453,24 +1458,32 @@ cmd_worker() {
 	status) worker_status ;;
 	migrate) worker_migrate "$@" ;;
 	remove) worker_remove "$@" ;;
-	*) die "usage: argus worker setup [--native [--keep-nanoclaw]] [-y] | status | migrate [--apply] [-y] | remove [--purge]" ;;
+	*) die "usage: argus worker setup [--native|--nanoclaw] [--keep-nanoclaw] [-y] | status | migrate [--apply] [-y] | remove [--purge]" ;;
 	esac
 }
 
 worker_setup() {
 	assume_yes=0
-	native=0
+	native=1
+	native_explicit=0
 	keep=0
 	for a in "$@"; do
 		case $a in
 		-y | --yes) assume_yes=1 ;;
-		--native) native=1 ;;
+		--native) native=1; native_explicit=1 ;;
+		--nanoclaw) native=0 ;;
 		--keep-nanoclaw) keep=1 ;;
 		*) die "worker setup: unknown argument $a" ;;
 		esac
 	done
-	[ "$keep" = 0 ] || [ "$native" = 1 ] || die "worker setup: --keep-nanoclaw needs --native"
+	[ "$keep" = 0 ] || [ "$native" = 1 ] || die "worker setup: --keep-nanoclaw needs native mode"
 	if [ "$native" = 1 ]; then
+		# On the default path, preserve an existing NanoClaw install as a fallback.
+		# Setup itself never migrates pools, chains, or workspace data.
+		if [ "$native_explicit" = 0 ] && [ "$keep" = 0 ]; then
+			load_config
+			if [ "$ARGUS_WORKERS" = 1 ] && nanoclaw_enabled; then keep=1; fi
+		fi
 		native_worker_setup "$assume_yes" "$keep"
 		return
 	fi
@@ -1530,7 +1543,7 @@ native_worker_setup() {
 	native_worker_start
 	if [ "$keep" = 1 ]; then
 		say "Native worker is set up next to NanoClaw (pool: native; NanoClaw pools and the gateway are unchanged)."
-		say "No execution chain uses it yet; add a \"runtime\": \"worker\" alternative to pilot it. \`argus worker setup -y\` goes back to NanoClaw only."
+		say "No execution chain uses it yet; add a \"runtime\": \"worker\" alternative to pilot it. \`argus worker setup --nanoclaw -y\` goes back to NanoClaw only."
 	else
 		say "Native worker is set up (argus-worker running on this host; pool: native)."
 	fi

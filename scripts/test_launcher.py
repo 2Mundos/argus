@@ -26,6 +26,8 @@ from _pytest.outcomes import Failed
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = ROOT / "deploy" / "argus"
 IMAGE = "ghcr.io/2mundos/argus"
+NATIVE_HOST = f"{IMAGE}-worker"
+NATIVE_AGENT = f"{IMAGE}-worker-agent"
 
 FAKE_DOCKER = r'''
 import json, os, sys
@@ -1037,7 +1039,7 @@ def test_worker_setup_prepares_images_checkout_gateway_and_argus(
 ) -> None:
     env.state["engine"] = engine
     env.install("v0.7.0")
-    r = env.run("worker", "setup", "-y")
+    r = env.run("worker", "setup", "--nanoclaw", "-y")
     assert "New worker" in r.stdout
     assert {f"{HOST}:v0.7.0", f"{AGENT}:v0.7.0"} <= set(env.state["images"])
     root = nc_root(env)
@@ -1086,7 +1088,7 @@ def test_worker_setup_prepares_images_checkout_gateway_and_argus(
 def test_worker_setup_refuses_an_empty_gateway(env: Env) -> None:
     env.install("v0.7.0")
     env.state["gateway"] = "empty"
-    r = env.run("worker", "setup", "-y", ok=False)
+    r = env.run("worker", "setup", "--nanoclaw", "-y", ok=False)
     assert "no users and no API keys" in r.stderr
     assert "http://127.0.0.1:10254" in r.stderr and "argus worker setup" in r.stderr
     assert env.config()["ARGUS_WORKERS"] == "0"
@@ -1096,7 +1098,7 @@ def test_worker_setup_refuses_an_empty_gateway(env: Env) -> None:
 def test_worker_setup_refuses_a_token_the_gateway_rejects(env: Env) -> None:
     env.install("v0.7.0")
     env.state["gateway"] = "seeded"
-    r = env.run("worker", "setup", "-y", ok=False)  # but no key given
+    r = env.run("worker", "setup", "--nanoclaw", "-y", ok=False)  # but no key given
     assert "rejected the workers' token" in r.stderr
     assert env.config()["ARGUS_WORKERS"] == "0"
 
@@ -1105,9 +1107,9 @@ def test_worker_setup_on_a_seeded_gateway_is_idempotent(env: Env) -> None:
     env.install("v0.7.0")
     env.state["gateway"] = "seeded"
     (env.home / "onecli-api-key").write_text("oc_test\n")
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     first = (env.config(), env.run_args(), sorted(env.state["containers"]))
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     assert (env.config(), env.run_args(), sorted(env.state["containers"])) == first
     assert env.state["networks"] == ["argus-onecli-control"]
 
@@ -1115,7 +1117,7 @@ def test_worker_setup_on_a_seeded_gateway_is_idempotent(env: Env) -> None:
 def test_worker_setup_without_worker_images_changes_nothing(env: Env) -> None:
     env.install("v0.7.0")
     env.state["missing_images"] = [HOST]
-    r = env.run("worker", "setup", "-y", ok=False)
+    r = env.run("worker", "setup", "--nanoclaw", "-y", ok=False)
     assert "argus worker remove" in r.stderr or "argus update" in r.stderr
     assert env.config()["ARGUS_WORKERS"] == "0"
     assert "argus-onecli" not in env.state["containers"]
@@ -1124,7 +1126,7 @@ def test_worker_setup_without_worker_images_changes_nothing(env: Env) -> None:
 
 def test_update_with_workers_prepares_first_and_prunes_after(env: Env) -> None:
     env.install("v0.7.0")
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     env.state["calls"] = []
     env.run("update", "-y")
     calls = env.state["calls"]
@@ -1165,7 +1167,7 @@ def pool_rows(env: Env) -> dict[str, dict]:
 
 def test_update_repoints_the_pools_it_keeps(env: Env) -> None:
     env.install("v0.7.0")
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     root = nc_root(env)
     seed_pool(env, "nc", f"{root}/v0.7.0/src", "v0.7.0")
     seed_pool(env, "elsewhere", "/opt/mine/src", "v0.7.0")
@@ -1188,7 +1190,7 @@ def test_update_repoints_the_pools_it_keeps(env: Env) -> None:
 
 def test_prune_keeps_a_checkout_a_pool_still_references(env: Env) -> None:
     env.install("v0.7.0")
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     root = nc_root(env)
     for d in ("v0.4.0", "v0.5.0/build", "v0.6.0/src"):
         (root / d).mkdir(parents=True)
@@ -1200,7 +1202,7 @@ def test_prune_keeps_a_checkout_a_pool_still_references(env: Env) -> None:
 
 def test_prune_removes_nothing_when_the_pools_cannot_be_listed(env: Env) -> None:
     env.install("v0.7.0")
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     root = nc_root(env)
     env.state["pools_fail"] = True
     r = env.run("update", "-y")
@@ -1210,7 +1212,7 @@ def test_prune_removes_nothing_when_the_pools_cannot_be_listed(env: Env) -> None
 
 def test_update_reports_a_checkout_it_cannot_prune_and_still_succeeds(env: Env) -> None:
     env.install("v0.7.0")
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     root = nc_root(env)
     for d in ("v0.1.0/src", "v0.2.0/src", "v0.3.0/src", "v0.4.0/src", "v0.5.0/src"):
         (root / d).mkdir(parents=True)
@@ -1240,7 +1242,7 @@ def test_update_reports_a_checkout_it_cannot_prune_and_still_succeeds(env: Env) 
 
 def test_failed_update_with_workers_keeps_the_old_checkout_in_use(env: Env) -> None:
     env.install("v0.7.0")
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     env.state["broken"] = ["v0.8.0"]
     env.run("update", "-y", ok=False)
     root = nc_root(env)
@@ -1252,7 +1254,7 @@ def test_update_to_a_release_without_worker_images_stops_before_any_change(
     env: Env,
 ) -> None:
     env.install("v0.7.0")
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     env.state["missing_images"] = [f"{HOST}:v0.8.0"]
     env.state["calls"] = []
     env.run("update", "-y", ok=False)
@@ -1263,7 +1265,7 @@ def test_update_to_a_release_without_worker_images_stops_before_any_change(
 @pytest.mark.parametrize("purge", [False, True])
 def test_worker_remove_undoes_setup(env: Env, purge: bool) -> None:
     env.install("v0.7.0")
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     env.state["volumes"]["argus-onecli-data"] = {"db": "", "files": []}
     env.run("worker", "remove", *(["--purge"] if purge else []))
     assert not {"argus-onecli", "argus-onecli-db"} & set(env.state["containers"])
@@ -1278,7 +1280,7 @@ def test_worker_remove_undoes_setup(env: Env, purge: bool) -> None:
 
 def test_workers_need_docker_access(env: Env) -> None:
     env.install("v0.7.0")
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     r = env.run("up", "--no-docker", ok=False)
     assert "argus worker remove" in r.stderr
     assert env.config()["ARGUS_DOCKER"] == "1"
@@ -1289,14 +1291,14 @@ def test_a_long_data_home_is_refused(env: Env) -> None:
     long_home = env.data_home / ("x" * 60)
     cfg = (env.home / "argus.env").read_text()
     (env.home / "argus.env").write_text(cfg + f"ARGUS_DATA_HOME='{long_home}'\n")
-    r = env.run("worker", "setup", "-y", ok=False)
+    r = env.run("worker", "setup", "--nanoclaw", "-y", ok=False)
     assert "56 characters" in r.stderr
     assert env.state["images"].count(f"{HOST}:v0.7.0") == 0
 
 
 def test_restore_with_workers_uses_that_versions_workers(env: Env) -> None:
     env.install("v0.7.0")
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     env.run("update", "-y")
     (backup,) = env.backups()
     # The v0.7.0 checkout was pruned by the update; restore brings it back first.
@@ -1315,15 +1317,24 @@ def test_restore_with_workers_uses_that_versions_workers(env: Env) -> None:
 def test_the_first_run_asks_once_whether_to_set_up_workers(
     env: Env, answer: str, workers: bool
 ) -> None:
-    r = env.run("up", extra_env=env.answer(answer))
-    assert "ROOT-EQUIVALENT" in r.stdout and "Set up workers?" in r.stdout
-    assert env.config()["ARGUS_WORKERS"] == ("1" if workers else "0")
-    assert ("argus-onecli" in env.state["containers"]) is workers
-    assert ("ARGUS_NANOCLAW_INSTALL_DIR" in arg_env(env.run_args())) is workers
-    starts = [c for c in env.state["calls"] if c[:2] == ["run", "-d"] and "argus" in c]
-    assert len(starts) == 1  # Argus starts once, already with the worker settings
-    r = env.run("up", extra_env=env.answer(answer))
-    assert "Set up workers?" not in r.stdout
+    env.state["engine"] = "Ubuntu 24.04"
+    if workers:
+        _install_fake_argus_worker(env)
+    try:
+        r = env.run("up", extra_env=env.answer(answer))
+        assert "Native workers run coding agents" in r.stdout
+        assert "Set up native workers?" in r.stdout
+        assert env.config()["ARGUS_WORKERS"] == ("1" if workers else "0")
+        assert ("argus-onecli" in env.state["containers"]) is False
+        assert ("ARGUS_CREDENTIAL_PROXY_PORT" in arg_env(env.run_args())) is workers
+        starts = [
+            c for c in env.state["calls"] if c[:2] == ["run", "-d"] and "argus" in c
+        ]
+        assert len(starts) == 1  # Argus starts once, already with the worker settings
+        r = env.run("up", extra_env=env.answer(answer))
+        assert "Set up native workers?" not in r.stdout
+    finally:
+        _stop_fake_worker(env)
 
 
 @pytest.mark.parametrize(
@@ -1332,12 +1343,20 @@ def test_the_first_run_asks_once_whether_to_set_up_workers(
 def test_the_first_run_without_a_terminal_follows_the_flag_or_says_no(
     env: Env, flags: list[str], workers: str
 ) -> None:
-    r = env.run("up", *flags)
-    assert "Set up workers?" not in r.stdout
-    assert env.config()["ARGUS_WORKERS"] == workers
-    if workers == "0":
-        assert "argus worker setup" in r.stdout
-        assert "/var/run/docker.sock:/var/run/docker.sock" not in env.run_args()
+    env.state["engine"] = "Ubuntu 24.04"
+    if workers == "1":
+        _install_fake_argus_worker(env)
+    try:
+        r = env.run("up", *flags)
+        assert "Set up native workers?" not in r.stdout
+        assert env.config()["ARGUS_WORKERS"] == workers
+        if workers == "0":
+            assert "argus worker setup" in r.stdout
+            assert "/var/run/docker.sock:/var/run/docker.sock" not in env.run_args()
+        else:
+            assert "ARGUS_CREDENTIAL_PROXY_PORT" in arg_env(env.run_args())
+    finally:
+        _stop_fake_worker(env)
 
 
 @pytest.mark.parametrize(
@@ -1352,7 +1371,9 @@ def test_later_runs_change_workers_only_with_the_worker_commands(
 
 
 def test_a_failed_worker_step_still_starts_argus_without_workers(env: Env) -> None:
-    env.state["missing_images"] = [HOST]
+    env.state["missing_images"] = [NATIVE_AGENT]
+    env.state["engine"] = "Ubuntu 24.04"
+    _install_fake_argus_worker(env)
     r = env.run("up", extra_env=env.answer("y"), ok=False)
     assert "argus worker setup" in r.stderr
     assert env.state["containers"]["argus"]["running"]
@@ -1362,10 +1383,12 @@ def test_a_failed_worker_step_still_starts_argus_without_workers(env: Env) -> No
 
 
 def test_a_machine_that_cannot_run_workers_is_told_instead_of_asked(env: Env) -> None:
+    env.install()
     long_home = str(env.data_home / ("x" * 60))
-    r = env.run("up", extra_env={**env.answer("y"), "XDG_DATA_HOME": long_home})
-    assert "56 characters" in r.stdout and "Set up workers?" not in r.stdout
-    assert env.config()["ARGUS_WORKERS"] == "0"
+    cfg = (env.home / "argus.env").read_text()
+    (env.home / "argus.env").write_text(cfg + f"ARGUS_DATA_HOME='{long_home}'\n")
+    r = env.run("worker", "setup", "--nanoclaw", "-y", ok=False)
+    assert "56 characters" in r.stderr
 
 
 # -- uninstall (launcher 3.9) ---------------------------------------------------
@@ -1374,7 +1397,7 @@ def test_a_machine_that_cannot_run_workers_is_told_instead_of_asked(env: Env) ->
 def with_workers_and_two_versions(env: Env) -> None:
     """Workers set up, then an update: images and a backup of two versions."""
     env.install("v0.7.0")
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     env.run("update", "-y")
     env.state["containers"]["unrelated"] = {
         "image": "nginx:1",
@@ -1588,31 +1611,36 @@ def test_owned_argus_tree_is_removed_on_release(isolated_tmpdir: Path) -> None:
 
 
 def test_first_install_with_workers_uses_one_complete_version(env: Env) -> None:
-    """install.sh and `up --workers` both follow the latest release; its three images share its version."""
-    r = env.run("up", "--workers")
-    assert r.stderr == ""
-    assert not env.state["volumes"]["argus-data"].get("db_created_empty")
-    pulled = {c[1] for c in env.state["calls"] if c[0] == "pull"}
-    assert {f"{IMAGE}:v0.8.0", f"{HOST}:v0.8.0", f"{AGENT}:v0.8.0"} <= pulled
-    assert not any(p.endswith((":v0.7.0", ":latest")) for p in pulled)
-    assert env.config()["ARGUS_VERSION"] == "v0.8.0"
+    """`up --workers` sets up native artifacts from the selected release."""
+    env.state["engine"] = "Ubuntu 24.04"
+    _install_fake_argus_worker(env)
+    try:
+        r = env.run("up", "--workers")
+        assert r.stderr == ""
+        assert not env.state["volumes"]["argus-data"].get("db_created_empty")
+        pulled = {c[1] for c in env.state["calls"] if c[0] == "pull"}
+        assert f"{NATIVE_AGENT}:v0.8.0" in pulled
+        assert not any(p.endswith((":v0.7.0", ":latest")) for p in pulled)
+        assert env.config()["ARGUS_VERSION"] == "v0.8.0"
+        assert env.config()["ARGUS_WORKER_MODE"] == "native"
+        assert "ARGUS_CREDENTIAL_PROXY_PORT" in arg_env(env.run_args())
+    finally:
+        _stop_fake_worker(env)
 
 
-@pytest.mark.parametrize("missing", [HOST, AGENT])
+@pytest.mark.parametrize("missing", [NATIVE_AGENT])
 def test_first_install_refuses_a_latest_release_without_worker_images(
     env: Env, missing: str
 ) -> None:
+    env.state["engine"] = "Ubuntu 24.04"
     env.state["missing_images"] = [f"{missing}:v0.8.0"]
+    _install_fake_argus_worker(env)
     r = env.run("up", "--workers", ok=False)
-    assert f"no worker image {missing}:v0.8.0" in r.stderr
+    assert f"no worker agent image {missing}:v0.8.0" in r.stderr
     assert not any(c[0] == "stop" for c in env.state["calls"])
 
 
 # -- native workers (docs/specs/native-worker.spec.md 3.3, 3.6) ---------------
-
-
-NATIVE_HOST = f"{IMAGE}-worker"
-NATIVE_AGENT = f"{IMAGE}-worker-agent"
 
 
 def _install_fake_argus_worker(env: Env) -> Path:
@@ -1666,6 +1694,20 @@ def test_native_worker_setup_requires_argus_worker_on_path(env: Env) -> None:
     assert "uv tool install ./apps/worker" in r.stderr
     assert env.config()["ARGUS_WORKERS"] == "0"
     assert env.config().get("ARGUS_WORKER_MODE", "") == ""
+
+
+def test_worker_setup_defaults_to_native(env: Env) -> None:
+    env.state["engine"] = "Ubuntu 24.04"
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    try:
+        r = env.run("worker", "setup", "-y")
+        assert "Native worker is set up" in r.stdout
+        assert env.config()["ARGUS_WORKER_MODE"] == "native"
+        assert "argus-onecli" not in env.state["containers"]
+        assert "ARGUS_CREDENTIAL_PROXY_PORT" in arg_env(env.run_args())
+    finally:
+        _stop_fake_worker(env)
 
 
 def test_native_worker_setup_uses_locally_built_image_without_pull(env: Env) -> None:
@@ -1953,7 +1995,7 @@ def _coexist_env(env: Env, version: str = "v0.8.0") -> tuple[Path, dict]:
     env.state["engine"] = "Ubuntu 24.04"
     env.install(version)
     captured = _install_fake_argus_worker(env)
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     gateway = dict(env.state["containers"]["argus-onecli"])
     env.state["legacy_pools"] = [_legacy_pool("main", ["claude", "codex"], desired=2)]
     env.state["calls"] = []
@@ -2080,10 +2122,10 @@ def test_keep_nanoclaw_refusals_change_nothing(env: Env) -> None:
     env.state["engine"] = "Ubuntu 24.04"
     env.install("v0.8.0")
     _install_fake_argus_worker(env)
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     before = env.run_args()
-    r = env.run("worker", "setup", "--keep-nanoclaw", "-y", ok=False)
-    assert "--keep-nanoclaw needs --native" in r.stderr
+    r = env.run("worker", "setup", "--nanoclaw", "--keep-nanoclaw", "-y", ok=False)
+    assert "--keep-nanoclaw needs native mode" in r.stderr
     # A gateway that fails its check stops the setup before Argus restarts.
     env.state["gateway"] = "empty"
     r = env.run("worker", "setup", "--native", "--keep-nanoclaw", "-y", ok=False)
@@ -2102,7 +2144,7 @@ def test_keep_nanoclaw_native_start_failure_keeps_nanoclaw(env: Env) -> None:
     env.state["engine"] = "Ubuntu 24.04"
     env.install("v0.8.0")
     _install_fake_argus_worker(env)
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     env.state["put_fails"] = "all"
     env.run("worker", "setup", "--native", "--keep-nanoclaw", "-y", ok=False)
     assert not (env.home / "worker.pid").exists()
@@ -2111,7 +2153,7 @@ def test_keep_nanoclaw_native_start_failure_keeps_nanoclaw(env: Env) -> None:
     assert env.state["containers"]["argus-onecli"]["running"]
     # The way back works from here too.
     env.state["put_fails"] = False
-    env.run("worker", "setup", "-y")
+    env.run("worker", "setup", "--nanoclaw", "-y")
     assert env.config()["ARGUS_WORKER_MODE"] == ""
 
 
@@ -2120,7 +2162,7 @@ def test_keep_nanoclaw_rolls_back_to_nanoclaw_only(env: Env) -> None:
         _coexist_env(env)
         pid = _worker_pid(env)
         env.state["calls"] = []
-        env.run("worker", "setup", "-y")
+        env.run("worker", "setup", "--nanoclaw", "-y")
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
         assert not (env.home / "worker.pid").exists()
