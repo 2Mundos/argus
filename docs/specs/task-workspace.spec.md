@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-27
-updated: 2026-12-13
+updated: 2026-12-14
 ---
 
 # Task workspace: a stable per-task git workspace, checked before the model
@@ -319,7 +319,7 @@ row still gives `env_workspace_prior_unavailable`.
 ## 3.8 TTL of a finished task's live workspace
 
 Decided by Pedro Moraes on 2026-12-03. The global admin setting
-`task_workspace.retain_days` (integer 1-365, default 7;
+`task_workspace.retain_days` (integer 0-365, default 7, 0 turns the TTL off;
 [settings](settings.spec.md) 3.16) is the number of days a workspace may outlive its
 task's terminal state (`succeeded`, `failed`, `cancelled`). The loop
 `task_workspace_retention` (`fleet/task_workspace_retention.py`, hourly, actor
@@ -348,6 +348,43 @@ skipped, and only that one directory is ever deleted.
   `unreadable`.
 - `ARGUS_TASK_WORKSPACE_MAX` is a creation cap only; nothing is evicted to make room
   under it (3.3).
+
+Native workers. The API may not share a native worker's filesystem, so the worker
+sweeps its own registered root, `<workspaces_root>/<instance id>/task-workspaces`
+(`argus_worker/workspace/retention.py`), and Argus only judges:
+
+- When: before a claim, at most once an hour (`NativeAttemptHooks.on_idle`, called
+  by the claim loop). The worker runs one attempt at a time, so no attempt of it
+  overlaps the sweep. A non-blocking `flock` on
+  `<group>/.argus-task-workspace-retention.lock` keeps two processes on the same
+  instance directory from sweeping at once; a held lock skips the pass.
+- Judge: `POST /agents/me/workspace-retention` with up to 200 task uuids answers per
+  id, in one database snapshot with the database clock: `unknown` (no such task, or
+  no worker agent of the caller's name ever leased it: a native worker registers a
+  new agent on every start, so the name is the scope), `keep` with `disabled`,
+  `not_terminal`, `leased`, `checkpoint_running` (an attempt's checkpoint step is
+  `running`) or `not_expired`, or `expired` with the project repository. Only
+  `expired` is acted on; a non-worker caller gets 403.
+- Proof on the worker, each failing closed: the root and the workspace are real
+  directories (no symlink) that resolve inside the group directory; the workspace is
+  not a mount point, holds no mount (`/proc/self/mountinfo`; unreadable means
+  `unreadable`) and does not enclose the checkpoint or recovery store (`protected`);
+  `check_workspace_clean` proves the origin is the task repository and there are no
+  local-only commits, staged, unstaged or untracked files (else `unpublished`), and
+  anything it cannot read or prove is `unreadable`. The worker does not preserve:
+  unpublished work stays until an operator uses the existing paths (3.11).
+- Race: right before removal the worker asks again for that one task and keeps the
+  workspace unless it is still `expired` (a retry claimed it, a checkpoint started).
+  It never asks about a task it holds.
+- Removal: the workspace is renamed to `.ttl-expired-<task uuid>-<hex>` in the same
+  directory, then deleted. A crash leaves the workspace untouched or a tombstone the
+  next pass deletes. Nothing outside that one directory is touched: checkpoints,
+  preservations and archives stay.
+- Audit: `POST /agents/me/workspace-retention/report` records
+  `task.workspace_expired` (`clean`) or `task.workspace_expiry_deferred`
+  (`unpublished`, `unreadable`, `protected`, `remove_failed`), each with
+  `source_worker`, once per reason, for tasks in the caller's scope only. A lost
+  report leaves the removal standing.
 
 ## 3.9 Byte quota, executor probe and P4
 
@@ -403,9 +440,13 @@ None. The executor probe and P4 remain with failure classes and task checkpoint 
 - `apps/api/src/argus_api/fleet/task_workspace_retention.py`: the TTL loop, wired in
   `main.py` as `task_workspace_retention`; setting `task_workspace.retain_days` in the
   settings registry and the dashboard Settings Tasks tab ("Task workspaces" card).
+- `apps/worker/src/argus_worker/workspace/retention.py`: the native worker sweep,
+  run from `NativeAttemptHooks.on_idle` before each claim (`loop.py`); the two
+  `/agents/me/workspace-retention` routes and `native_verdicts` / `native_report` in
+  `task_workspace_retention.py`; the wire models in `argus_core/fleet.py`.
 
 ## Verification boundary
 
-- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_project_repository.py`; `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_workspace_retention.py apps/api/tests/test_settings.py`; `make test` also runs `integrations/nanoclaw/argus-workspace.test.ts` (real git, no network) and `argus-task-signals.test.ts`.
-- Verified: unit and fixture level; the workspace preparation runs against real git on a local temporary repository.
-- Not verified: remote forges and real clones over the network, a full worker image on a disposable node, real harness CLIs, and production.
+- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_project_repository.py`; `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_workspace_retention.py apps/api/tests/test_settings.py`; `uv run pytest -q -p no:cacheprovider apps/worker/tests/test_workspace_retention.py apps/worker/tests/test_loop_hooks.py apps/worker/tests/test_real_api.py`; `make test` also runs `integrations/nanoclaw/argus-workspace.test.ts` (real git, no network) and `argus-task-signals.test.ts`.
+- Verified: unit and fixture level; the workspace preparation and the native TTL sweep run against real git on local temporary repositories, with a fake database clock and an injected mount table.
+- Not verified: remote forges and real clones over the network, a full worker image on a disposable node, a real bind mount inside a workspace, real harness CLIs, and production.

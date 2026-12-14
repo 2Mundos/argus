@@ -385,10 +385,10 @@ REGISTRY: dict[str, SettingDefinition] = {
     ),
     "task_workspace.retain_days": SettingDefinition(
         key="task_workspace.retain_days",
-        schema={"type": "integer", "minimum": 1, "maximum": 365},
+        schema={"type": "integer", "minimum": 0, "maximum": 365},
         default=7,
         scopes=["global"],
-        description="Days after a task is terminal before its live workspace is removed (unpublished work is preserved first).",
+        description="Days after a task is terminal before its live workspace is removed (unpublished work is preserved first); 0 keeps every workspace.",
     ),
     "orchestrator.max_concurrent_turns": SettingDefinition(
         key="orchestrator.max_concurrent_turns",

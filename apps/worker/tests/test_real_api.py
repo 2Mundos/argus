@@ -10,6 +10,7 @@ import httpx2 as httpx
 import pytest
 from argus_api.main import app
 from argus_core.agents import AgentRuntime
+from argus_core.fleet import WorkspaceRetentionReport, WorkspaceRetentionResult
 from argus_worker.api_client import ArgusClient, ArgusError
 from worker_support import free_port
 
@@ -53,5 +54,14 @@ async def exercise(transport: httpx.ASGITransport, proxy: bool) -> None:
         with pytest.raises(ArgusError) as ca_err:
             await client.proxy_ca()
         assert ca_err.value.proxy_unavailable
+    # Workspace TTL: a task this worker never leased is unknown, never expired.
+    stray = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    verdicts = await client.workspace_retention([stray])
+    assert verdicts.retain_days == 7
+    assert [(v.task_id, v.verdict) for v in verdicts.items] == [(stray, "unknown")]
+    report = WorkspaceRetentionReport(
+        items=[WorkspaceRetentionResult(task_id=stray, outcome="clean")]
+    )
+    await client.workspace_retention_report(report)
     await client.leave()
     await client.aclose()

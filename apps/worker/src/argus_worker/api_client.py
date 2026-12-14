@@ -22,6 +22,11 @@ from argus_core.accounts import (
 )
 from argus_core.agents import AgentRuntime, AgentState
 from argus_core.execution_chains import ExecutionReport, ExecutionReportResult
+from argus_core.fleet import (
+    WorkspaceRetentionQuery,
+    WorkspaceRetentionReport,
+    WorkspaceRetentionVerdicts,
+)
 from argus_core.logging import register_redacted_secret, unregister_redacted_secret
 from argus_core.runtime import (
     HoldRequest,
@@ -295,6 +300,22 @@ class ArgusClient:
 
     async def leave(self) -> None:
         await self._call("POST", "/agents/me/leave")
+
+    async def workspace_retention(
+        self, task_ids: list[str]
+    ) -> WorkspaceRetentionVerdicts:
+        """Which of this worker's task workspaces are expired (task workspace 3.8)."""
+        data = await self._call(
+            "POST",
+            "/agents/me/workspace-retention",
+            WorkspaceRetentionQuery(task_ids=task_ids),
+        )
+        return WorkspaceRetentionVerdicts.model_validate(data)
+
+    async def workspace_retention_report(
+        self, report: WorkspaceRetentionReport
+    ) -> None:
+        await self._call("POST", "/agents/me/workspace-retention/report", report)
 
     # -- claim and reports ---------------------------------------------------------
 

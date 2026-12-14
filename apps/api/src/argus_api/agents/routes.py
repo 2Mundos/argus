@@ -11,6 +11,11 @@ from argus_core.agents import (
     AgentState,
     BootstrapTokenCreate,
 )
+from argus_core.fleet import (
+    WorkspaceRetentionQuery,
+    WorkspaceRetentionReport,
+    WorkspaceRetentionVerdicts,
+)
 from argus_core.model_trace import Execution, LayerModels
 from argus_core.tasks import LeaseObservation
 from fastapi import APIRouter, status
@@ -21,6 +26,7 @@ from argus_api.agents.hygiene import AgentHygiene, agent_hygiene
 from argus_api.db import utcnow
 from argus_api.deps import AdminDep, AgentDep, CallerDep, DbDep, ManagerDep, SettingsDep
 from argus_api.errors import ConflictError
+from argus_api.fleet import task_workspace_retention
 from argus_api.modeltrace import service as modeltrace
 from argus_api.tasks import quota_resume
 from argus_api.tasks.steers import SteerNotice
@@ -207,6 +213,29 @@ async def heartbeat(
         heartbeat_interval_s=HEARTBEAT_INTERVAL_S,
         steers=hb.steers,
     )
+
+
+@router.post("/me/workspace-retention")
+async def workspace_retention(
+    body: WorkspaceRetentionQuery, db: DbDep, agent_id: AgentDep
+) -> WorkspaceRetentionVerdicts:
+    """Native worker TTL (task workspace spec 3.8): which of the task workspaces the
+    worker found under its own root are expired. Tasks no agent of this worker's
+    name leased are `unknown`; the worker removes nothing it cannot prove clean."""
+    return await task_workspace_retention.native_verdicts(db, agent_id, body.task_ids)
+
+
+class WorkspaceRetentionRecorded(BaseModel):
+    recorded: int
+
+
+@router.post("/me/workspace-retention/report")
+async def workspace_retention_report(
+    body: WorkspaceRetentionReport, db: DbDep, agent_id: AgentDep
+) -> WorkspaceRetentionRecorded:
+    """Record what the worker did with its expired workspaces as task events."""
+    recorded = await task_workspace_retention.native_report(db, agent_id, body)
+    return WorkspaceRetentionRecorded(recorded=recorded)
 
 
 @router.post("/me/leave")

@@ -70,6 +70,22 @@ async def test_hooks_wrap_the_container_and_see_the_completion() -> None:
     assert "run" in docker.verbs()
 
 
+async def test_idle_housekeeping_runs_before_each_claim_and_never_blocks_it() -> None:
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+
+    class Idle(Hooks):
+        async def on_idle(self) -> None:
+            self.events.append(f"idle:{CLAIM in fake.seen()}")
+            raise RuntimeError("sweep broke")
+
+    hooks = Idle()
+    worker, _ = with_hooks(fake, hooks, [ScriptedSession([done()])])
+    await worker.run()
+    # Before each claim, so no attempt of this worker overlaps it; a failure still claims.
+    assert hooks.events == ["idle:False", "before", "after:True", "idle:True"]
+
+
 async def test_the_live_log_is_drained_before_an_ask_is_sent() -> None:
     fake = FakeArgus()
     fake.on(CLAIM, task_json())

@@ -32720,6 +32720,160 @@
         "title": "WorkspacePreserveResult",
         "type": "object"
       },
+      "WorkspaceRetentionQuery": {
+        "description": "Task ids a native worker found under its own `task-workspaces` directory.",
+        "properties": {
+          "task_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "title": "Task Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "task_ids"
+        ],
+        "title": "WorkspaceRetentionQuery",
+        "type": "object"
+      },
+      "WorkspaceRetentionRecorded": {
+        "properties": {
+          "recorded": {
+            "title": "Recorded",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "recorded"
+        ],
+        "title": "WorkspaceRetentionRecorded",
+        "type": "object"
+      },
+      "WorkspaceRetentionReport": {
+        "description": "What a native worker did with each expired workspace.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceRetentionResult"
+            },
+            "maxItems": 200,
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "WorkspaceRetentionReport",
+        "type": "object"
+      },
+      "WorkspaceRetentionResult": {
+        "properties": {
+          "outcome": {
+            "enum": [
+              "clean",
+              "unpublished",
+              "unreadable",
+              "protected",
+              "remove_failed"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "task_id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "title": "Task Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "outcome"
+        ],
+        "title": "WorkspaceRetentionResult",
+        "type": "object"
+      },
+      "WorkspaceRetentionVerdict": {
+        "description": "`expired`: the worker may remove the workspace once it proves it clean.\n`keep`: not yet (reason says why). `unknown`: not a task this worker ever\nleased, or not a task of this install; the worker leaves it alone.",
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "disabled",
+                  "not_terminal",
+                  "leased",
+                  "checkpoint_running",
+                  "not_expired"
+                ],
+                "type": "string"
+              },
+              {
+                "enum": [
+                  "expired",
+                  "unknown_task"
+                ],
+                "type": "string"
+              }
+            ],
+            "title": "Reason"
+          },
+          "repository_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repository Url"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          },
+          "verdict": {
+            "enum": [
+              "expired",
+              "keep",
+              "unknown"
+            ],
+            "title": "Verdict",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "verdict",
+          "reason"
+        ],
+        "title": "WorkspaceRetentionVerdict",
+        "type": "object"
+      },
+      "WorkspaceRetentionVerdicts": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceRetentionVerdict"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "retain_days": {
+            "title": "Retain Days",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "retain_days",
+          "items"
+        ],
+        "title": "WorkspaceRetentionVerdicts",
+        "type": "object"
+      },
       "Yield": {
         "description": "What the fleet got for what it spent (worker efficiency draft, P8).",
         "properties": {
@@ -36424,6 +36578,100 @@
           }
         ],
         "summary": "Leave",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/agents/me/workspace-retention": {
+      "post": {
+        "description": "Native worker TTL (task workspace spec 3.8): which of the task workspaces the\nworker found under its own root are expired. Tasks no agent of this worker's\nname leased are `unknown`; the worker removes nothing it cannot prove clean.",
+        "operationId": "workspace_retention_api_agents_me_workspace_retention_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceRetentionQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceRetentionVerdicts"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Workspace Retention",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/agents/me/workspace-retention/report": {
+      "post": {
+        "description": "Record what the worker did with its expired workspaces as task events.",
+        "operationId": "workspace_retention_report_api_agents_me_workspace_retention_report_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceRetentionReport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceRetentionRecorded"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Workspace Retention Report",
         "tags": [
           "agents"
         ]
