@@ -17,6 +17,9 @@ A removal renames the workspace to a hidden tombstone in the same directory firs
 so a crash leaves either the untouched workspace or a tombstone the next sweep
 finishes. Checkpoints, preservations and archives live outside that directory and are
 never touched.
+
+The same pass, under the same lock, reclaims proven dependency and tool caches of
+terminal tasks before their TTL (`cachereclaim.py`, spec 3.8.1).
 """
 
 import asyncio
@@ -35,6 +38,8 @@ from typing import Protocol
 
 from argus_core.fleet import (
     WORKSPACE_RETENTION_BATCH,
+    WorkspaceCacheReport,
+    WorkspaceCacheResult,
     WorkspaceRetentionOutcome,
     WorkspaceRetentionReport,
     WorkspaceRetentionResult,
@@ -42,6 +47,7 @@ from argus_core.fleet import (
     WorkspaceRetentionVerdicts,
 )
 
+from argus_worker.workspace.cachereclaim import CacheReclaim, CacheReclaimMode
 from argus_worker.workspace.checkout import TASK_WORKSPACES_DIR, check_workspace_clean
 from argus_worker.workspace.git import GitRunner, default_git
 
@@ -58,7 +64,7 @@ _TOMBSTONE = re.compile(
 
 
 class RetentionApi(Protocol):
-    """The two `ArgusClient` calls the sweep makes."""
+    """The `ArgusClient` calls the sweep makes."""
 
     async def workspace_retention(
         self, task_ids: list[str]
@@ -67,6 +73,8 @@ class RetentionApi(Protocol):
     async def workspace_retention_report(
         self, report: WorkspaceRetentionReport
     ) -> None: ...
+
+    async def workspace_cache_report(self, report: WorkspaceCacheReport) -> None: ...
 
 
 def read_mounts() -> list[str]:
@@ -111,6 +119,7 @@ class WorkspaceRetention:
         clock: Callable[[], float] = time.monotonic,
         mounts: Callable[[], list[str]] = read_mounts,
         git: GitRunner = default_git,
+        cache_reclaim: CacheReclaimMode = "on",
     ) -> None:
         self.client = client
         self.group_dir = os.path.abspath(group_dir)
@@ -122,6 +131,14 @@ class WorkspaceRetention:
         self.mounts = mounts
         self.git = git
         self._last: float | None = None
+        self._cache_scans = 0
+        self.caches = CacheReclaim(
+            group_dir=self.group_dir,
+            mode=cache_reclaim,
+            protected=self.protected,
+            mounts=mounts,
+            git=git,
+        )
 
     async def maybe_sweep(self, held: Collection[str] = ()) -> dict[str, int] | None:
         now = self.clock()
@@ -192,23 +209,35 @@ class WorkspaceRetention:
             if await asyncio.to_thread(self._removable, self._path(stone)) is None:
                 with contextlib.suppress(OSError):
                     await asyncio.to_thread(self._rmtree, self._path(stone))
+        self._cache_scans = 0
+        if self.caches.mode != "off":
+            await asyncio.to_thread(self.caches.purge_trash)
         candidates = [t for t in tasks if t not in held]
         report: list[WorkspaceRetentionResult] = []
+        cache_report: list[WorkspaceCacheResult] = []
         for start in range(0, len(candidates), WORKSPACE_RETENTION_BATCH):
             batch = candidates[start : start + WORKSPACE_RETENTION_BATCH]
             verdicts = await self.client.workspace_retention(batch)
-            if verdicts.retain_days <= 0:
-                return outcomes  # retention is off
             for verdict in verdicts.items:
-                if verdict.task_id not in batch or verdict.verdict != "expired":
+                if verdict.task_id not in batch:
                     continue
-                outcome = await self._expire(verdict, held)
-                if outcome is None:
-                    continue
-                outcomes[outcome] = outcomes.get(outcome, 0) + 1
-                report.append(
-                    WorkspaceRetentionResult(task_id=verdict.task_id, outcome=outcome)
-                )
+                # retain_days 0 turns the TTL off, not the cache reclaim.
+                if verdicts.retain_days > 0 and verdict.verdict == "expired":
+                    outcome = await self._expire(verdict, held)
+                    if outcome is not None:
+                        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+                        report.append(
+                            WorkspaceRetentionResult(
+                                task_id=verdict.task_id, outcome=outcome
+                            )
+                        )
+                    if outcome == "clean":
+                        continue
+                result = await self._reclaim_caches(verdict)
+                if result is not None:
+                    key = f"cache_{result.outcome}"
+                    outcomes[key] = outcomes.get(key, 0) + 1
+                    cache_report.append(result)
         for start in range(0, len(report), WORKSPACE_RETENTION_BATCH):
             items = report[start : start + WORKSPACE_RETENTION_BATCH]
             try:
@@ -217,7 +246,37 @@ class WorkspaceRetention:
                 )
             except Exception as err:  # the removal stands; only the audit is lost
                 log.warning("could not report task workspace retention: %s", err)
+        for start in range(0, len(cache_report), WORKSPACE_RETENTION_BATCH):
+            items = cache_report[start : start + WORKSPACE_RETENTION_BATCH]
+            try:
+                await self.client.workspace_cache_report(
+                    WorkspaceCacheReport(items=items)
+                )
+            except Exception as err:
+                log.warning("could not report task workspace caches: %s", err)
         return outcomes
+
+    async def _reclaim_caches(
+        self, verdict: WorkspaceRetentionVerdict
+    ) -> WorkspaceCacheResult | None:
+        caches = self.caches
+        task_id = verdict.task_id
+        if not verdict.caches_reclaimable:
+            caches.forget(task_id)  # a retry may install again: scan it next time
+            return None
+        if caches.mode == "off" or self._cache_scans >= caches.max_tasks:
+            return None
+        if await asyncio.to_thread(caches.settled, task_id):
+            return None
+        self._cache_scans += 1
+
+        async def still_reclaimable() -> bool:
+            again = await self.client.workspace_retention([task_id])
+            return any(
+                v.task_id == task_id and v.caches_reclaimable for v in again.items
+            )
+
+        return await caches.reclaim(verdict, still_reclaimable)
 
     def _removable(self, path: str) -> WorkspaceRetentionOutcome | None:
         """None when `path` may be removed; else why not. Fails closed."""

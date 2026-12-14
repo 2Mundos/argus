@@ -65,6 +65,7 @@ async def serve(
         git_ca_path=CA_CONTAINER_PATH,
         host_git_ca_path=str(ca.path),
         probe_repository=True,
+        cache_reclaim=settings.cache_reclaim,
     )
     project_runtime = ProjectRuntimeResolver(docker, client, opts.agent_image)
     worker = Worker(

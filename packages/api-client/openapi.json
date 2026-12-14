@@ -32032,6 +32032,82 @@
         "title": "WorkerTemplate",
         "type": "object"
       },
+      "WorkspaceCacheReport": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceCacheResult"
+            },
+            "maxItems": 200,
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "WorkspaceCacheReport",
+        "type": "object"
+      },
+      "WorkspaceCacheResult": {
+        "description": "What the worker did with one terminal task's caches. `paths` are relative to\nthe workspace; `bytes` are the allocated bytes removed (or, on `dry_run`, that\nwould be); `skipped` counts candidates it kept, by reason.",
+        "properties": {
+          "bytes": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Bytes",
+            "type": "integer"
+          },
+          "outcome": {
+            "enum": [
+              "reclaimed",
+              "dry_run",
+              "kept",
+              "unreadable",
+              "remove_failed"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "title": "Paths",
+            "type": "array"
+          },
+          "skipped": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "propertyNames": {
+              "enum": [
+                "tracked",
+                "not_ignored",
+                "symlink",
+                "mount",
+                "credentials",
+                "ambiguous",
+                "unreadable"
+              ]
+            },
+            "title": "Skipped",
+            "type": "object"
+          },
+          "task_id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "title": "Task Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "outcome"
+        ],
+        "title": "WorkspaceCacheResult",
+        "type": "object"
+      },
       "WorkspaceCleanupEntry": {
         "properties": {
           "archive_path": {
@@ -32796,8 +32872,13 @@
         "type": "object"
       },
       "WorkspaceRetentionVerdict": {
-        "description": "`expired`: the worker may remove the workspace once it proves it clean.\n`keep`: not yet (reason says why). `unknown`: not a task this worker ever\nleased, or not a task of this install; the worker leaves it alone.",
+        "description": "`expired`: the worker may remove the workspace once it proves it clean.\n`keep`: not yet (reason says why). `unknown`: not a task this worker ever\nleased, or not a task of this install; the worker leaves it alone.\n\n`caches_reclaimable` (task workspace spec 3.8.1), independent of the TTL: the\ntask is terminal, unleased, no checkpoint step runs and the newest attempt of\nthis worker's name finished its checkpoint step (`saved` or `nothing_to_save`),\nso the worker may regenerate-only caches it proves disposable.",
         "properties": {
+          "caches_reclaimable": {
+            "default": false,
+            "title": "Caches Reclaimable",
+            "type": "boolean"
+          },
           "reason": {
             "anyOf": [
               {
@@ -36625,6 +36706,53 @@
           }
         ],
         "summary": "Workspace Retention",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/agents/me/workspace-retention/caches": {
+      "post": {
+        "description": "Record the dependency and tool caches the worker reclaimed (or would, on a\ndry run) from its terminal tasks' workspaces (task workspace spec 3.8.1).",
+        "operationId": "workspace_cache_report_api_agents_me_workspace_retention_caches_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceCacheReport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceRetentionRecorded"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Workspace Cache Report",
         "tags": [
           "agents"
         ]

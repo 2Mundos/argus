@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from argus_core.fleet import (
+    WorkspaceCacheReport,
     WorkspaceRetentionReport,
     WorkspaceRetentionVerdict,
     WorkspaceRetentionVerdicts,
@@ -31,7 +32,8 @@ from test_workspace_checkout import (  # noqa: F401  (isolated_home is autouse)
 
 class FakeArgus:
     """Answers verdicts from `verdicts` (task id -> (verdict, reason)); unknown ids
-    get "unknown". `after_first` swaps the table after the first query."""
+    get "unknown". `reclaimable` ids carry `caches_reclaimable`. `after_first` and
+    `reclaimable_after_first` swap the tables after the first query."""
 
     def __init__(self, retain_days: int = 7) -> None:
         self.retain_days = retain_days
@@ -39,6 +41,9 @@ class FakeArgus:
         self.queries: list[list[str]] = []
         self.reports: list[WorkspaceRetentionReport] = []
         self.after_first: dict[str, tuple[str, str]] | None = None
+        self.reclaimable: set[str] = set()
+        self.reclaimable_after_first: set[str] | None = None
+        self.cache_reports: list[WorkspaceCacheReport] = []
 
     def expire(self, *ids: str) -> None:
         for tid in ids:
@@ -48,19 +53,26 @@ class FakeArgus:
         self, task_ids: list[str]
     ) -> WorkspaceRetentionVerdicts:
         self.queries.append(list(task_ids))
-        table = self.verdicts
-        if self.after_first is not None and len(self.queries) > 1:
-            table = self.after_first
+        table, caches = self.verdicts, self.reclaimable
+        if len(self.queries) > 1:
+            if self.after_first is not None:
+                table = self.after_first
+            if self.reclaimable_after_first is not None:
+                caches = self.reclaimable_after_first
         items = []
         for tid in task_ids:
             verdict, reason = table.get(tid, ("unknown", "unknown_task"))
+            reclaim = verdict != "unknown" and tid in caches
             items.append(
                 WorkspaceRetentionVerdict.model_validate(
                     {
                         "task_id": tid,
                         "verdict": verdict,
                         "reason": reason,
-                        "repository_url": REPO if verdict == "expired" else None,
+                        "repository_url": REPO
+                        if verdict == "expired" or reclaim
+                        else None,
+                        "caches_reclaimable": reclaim,
                     }
                 )
             )
@@ -70,6 +82,9 @@ class FakeArgus:
         self, report: WorkspaceRetentionReport
     ) -> None:
         self.reports.append(report)
+
+    async def workspace_cache_report(self, report: WorkspaceCacheReport) -> None:
+        self.cache_reports.append(report)
 
     def outcomes(self) -> dict[str, str]:
         return {i.task_id: i.outcome for r in self.reports for i in r.items}

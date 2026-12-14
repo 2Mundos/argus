@@ -947,13 +947,20 @@ class WorkspaceRetentionQuery(BaseModel):
 class WorkspaceRetentionVerdict(BaseModel):
     """`expired`: the worker may remove the workspace once it proves it clean.
     `keep`: not yet (reason says why). `unknown`: not a task this worker ever
-    leased, or not a task of this install; the worker leaves it alone."""
+    leased, or not a task of this install; the worker leaves it alone.
+
+    `caches_reclaimable` (task workspace spec 3.8.1), independent of the TTL: the
+    task is terminal, unleased, no checkpoint step runs and the newest attempt of
+    this worker's name finished its checkpoint step (`saved` or `nothing_to_save`),
+    so the worker may regenerate-only caches it proves disposable."""
 
     task_id: str
     verdict: Literal["expired", "keep", "unknown"]
     reason: WorkspaceRetentionKeep | Literal["expired", "unknown_task"]
-    # The task's project repository, for the worker's clean check (expired only).
+    # The task's project repository, for the worker's clean check (expired or
+    # caches_reclaimable only).
     repository_url: str | None = None
+    caches_reclaimable: bool = False
 
 
 class WorkspaceRetentionVerdicts(BaseModel):
@@ -975,3 +982,37 @@ class WorkspaceRetentionReport(BaseModel):
     """What a native worker did with each expired workspace."""
 
     items: list[WorkspaceRetentionResult] = Field(max_length=WORKSPACE_RETENTION_BATCH)
+
+
+# -- native dependency and tool cache reclaim (task-workspace spec 3.8.1) ----------
+
+CACHE_RECLAIM_MAX_PATHS = 64
+
+WorkspaceCacheOutcome = Literal[
+    "reclaimed", "dry_run", "kept", "unreadable", "remove_failed"
+]
+WorkspaceCacheSkip = Literal[
+    "tracked",
+    "not_ignored",
+    "symlink",
+    "mount",
+    "credentials",
+    "ambiguous",
+    "unreadable",
+]
+
+
+class WorkspaceCacheResult(BaseModel):
+    """What the worker did with one terminal task's caches. `paths` are relative to
+    the workspace; `bytes` are the allocated bytes removed (or, on `dry_run`, that
+    would be); `skipped` counts candidates it kept, by reason."""
+
+    task_id: str = Field(pattern=TASK_UUID_PATTERN)
+    outcome: WorkspaceCacheOutcome
+    bytes: int = Field(default=0, ge=0)
+    paths: list[str] = Field(default_factory=list, max_length=CACHE_RECLAIM_MAX_PATHS)
+    skipped: dict[WorkspaceCacheSkip, int] = Field(default_factory=dict)
+
+
+class WorkspaceCacheReport(BaseModel):
+    items: list[WorkspaceCacheResult] = Field(max_length=WORKSPACE_RETENTION_BATCH)

@@ -100,6 +100,7 @@ from argus_worker.relays.usage import USAGE_RELAY_FILE, UsageRelay
 from argus_worker.runner import DockerCli, DockerError
 from argus_worker.sessions.engine import refresh_google_lease
 from argus_worker.sessions.failures import STRUCTURED_AGY_AUTH_REASON
+from argus_worker.workspace.cachereclaim import CacheReclaimMode
 from argus_worker.workspace.git import GitRunner, default_git, git_with_env
 from argus_worker.workspace.inputs import (
     HeldInputs,
@@ -169,6 +170,7 @@ class NativeAttemptHooks:
         git_ca_path: str | None = None,
         host_git_ca_path: str | None = None,
         probe_repository: bool = False,
+        cache_reclaim: CacheReclaimMode = "on",
         claude_projects_dir: Callable[[], Awaitable[Path | str | None]] | None = None,
         relay_interval_s: float = POLL_INTERVAL_S,
         clock: Clock | None = None,
@@ -221,6 +223,7 @@ class NativeAttemptHooks:
             group_dir=group_dir,
             protected=(checkpoint_dir, recovery_dir),
             git=git,
+            cache_reclaim=cache_reclaim,
         )
 
     # -- startup ----------------------------------------------------------------
@@ -230,7 +233,8 @@ class NativeAttemptHooks:
             await sweep_task_integrations(self.group_dir)
 
     async def on_idle(self) -> None:
-        """Between claims: expire finished task workspaces (task-workspace spec 3.8)."""
+        """Between claims: expire finished task workspaces and reclaim terminal tasks'
+        dependency and tool caches (task-workspace spec 3.8, 3.8.1)."""
         await self.retention.maybe_sweep()
 
     # -- before_start -----------------------------------------------------------
