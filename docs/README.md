@@ -145,6 +145,9 @@ why you are here.
   work is archived and verified
 - [Storage usage](specs/storage-usage.spec.md) — read-only, bounded disk usage
   by worker, task and cache family, with capacity and reclaim estimates
+- [Dependency download cache](specs/dependency-cache.spec.md) — opt-in,
+  trust-scoped, lockfile-gated reuse of package downloads across native worker
+  attempts, served as private copies
 - [Project code availability](specs/project-code-availability.spec.md) — every
   task on a project with a configured repository gets a checkout before the
   model; push and forge mutation stay on `repository:write`

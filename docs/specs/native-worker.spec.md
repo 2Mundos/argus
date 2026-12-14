@@ -132,7 +132,9 @@ directly with `apps/api`:
   - `sessions/` — direct engine session adapters (`claude.py`, `codex.py`,
     `paired.py`, `bridge.py`, `cursor.py`, `agy.py`, `muse.py`).
   - `workspace/` — `checkout.py`, `checkpoint.py`, `recovery.py`, `inputs.py`,
-    `guard.py`.
+    `guard.py`, and `depcache.py`, the opt-in trust-scoped
+    [dependency download cache](dependency-cache.spec.md) prepared before and
+    harvested after each task container.
   - `relays/` — async spool relays (`changes`, `usage`, `provisional_usage`,
     `milestones`, `attach`, `command_blocked`, `task_signals`, `stderr_tail`,
     `pr_urls`, `live_log`). `live_log` is the task live log client of
