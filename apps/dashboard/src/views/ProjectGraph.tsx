@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, call, type TaskState } from "../api";
 import { useLiveData } from "../live";
 import { MARK_STATES } from "../milestones";
@@ -56,6 +56,49 @@ function loadGraph(project: string, includeDone: boolean, signal: AbortSignal) {
   );
 }
 
+const GROUPS = ["Active", "Failed", "Completed", "Cancelled"] as const;
+type Group = (typeof GROUPS)[number];
+
+function group(state: TaskState): Group {
+  if (state === "succeeded") return "Completed";
+  if (state === "failed") return "Failed";
+  if (state === "cancelled") return "Cancelled";
+  return "Active";
+}
+
+const rank: Record<TaskState, number> = {
+  claimed: 0,
+  ready: 1,
+  in_review: 2,
+  awaiting_approval: 3,
+  blocked: 3,
+  pending: 3,
+  failed: 4,
+  succeeded: 5,
+  cancelled: 6,
+};
+
+function layout(data: Awaited<ReturnType<typeof loadGraph>>, shown: readonly Group[]) {
+  const counts = { Active: 0, Failed: 0, Completed: 0, Cancelled: 0 };
+  const nodes = data.nodes.filter((n) => {
+    const key = group(n.state);
+    counts[key]++;
+    return shown.includes(key);
+  });
+  const ranks = new Map(nodes.map((n) => [n.id, rank[n.state]]));
+  const edges = data.edges.filter((e) => ranks.has(e.from) && ranks.has(e.to));
+  const { columns, column } = layers([...ranks.keys()], edges, (id) => ranks.get(id) ?? 0);
+  const position = new Map<string, { x: number; y: number }>();
+  columns.forEach((ids, c) => {
+    ids.forEach((id, r) => {
+      position.set(id, { x: c * (NODE_W + GAP_X), y: r * (NODE_H + GAP_Y) });
+    });
+  });
+  const width = Math.max(1, columns.length) * (NODE_W + GAP_X) - GAP_X;
+  const height = Math.max(1, ...columns.map((c) => c.length)) * (NODE_H + GAP_Y) - GAP_Y;
+  return { nodes, edges, counts, position, column, width, height };
+}
+
 /** A project's task graph, read-only (task graph 3.2); the live task events refresh it. */
 export function ProjectGraph({ project }: { project: string }) {
   const [includeDone, setIncludeDone] = useState(false);
@@ -64,6 +107,39 @@ export function ProjectGraph({ project }: { project: string }) {
     (signal) => loadGraph(project, includeDone, signal),
     [project, includeDone],
   );
+
+  const [shown, setShown] = useState<readonly Group[]>(GROUPS);
+  const [zoom, setZoom] = useState(100);
+  const viewport = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ x: number; y: number } | null>(null);
+  const graph = useMemo(() => data && layout(data, shown), [data, shown]);
+  const anchor = useRef<{ left: number; top: number } | null>(null);
+
+  function changeZoom(next: number) {
+    const el = viewport.current;
+    if (el) {
+      const scale = next / zoom;
+      // Keep the origin visible until the user pans, then zoom around the viewport center.
+      const offset = (start: number, size: number) =>
+        start === 0 ? 0 : (start + size / 2) * scale - size / 2;
+      anchor.current = {
+        left: offset(el.scrollLeft, el.clientWidth),
+        top: offset(el.scrollTop, el.clientHeight),
+      };
+    }
+    setZoom(next);
+  }
+
+  useLayoutEffect(() => {
+    if (anchor.current) viewport.current?.scrollTo?.(anchor.current);
+    anchor.current = null;
+  }, [zoom]);
+
+  function filter(groups: readonly Group[]) {
+    setShown(groups);
+    setHovered(null);
+    viewport.current?.scrollTo?.(0, 0);
+  }
 
   if (error && !data) {
     return (
@@ -75,39 +151,91 @@ export function ProjectGraph({ project }: { project: string }) {
       </p>
     );
   }
-  if (!data) return <p className="muted">Loading task graph…</p>;
+  if (!data || !graph) return <p className="muted">Loading task graph…</p>;
 
-  const { columns, column } = layers(
-    data.nodes.map((n) => n.id),
-    data.edges,
-  );
-  const nodes = new Map(data.nodes.map((n) => [n.id, n]));
-  const position = new Map<string, { x: number; y: number }>();
-  columns.forEach((ids, c) => {
-    ids.forEach((id, r) => {
-      position.set(id, { x: c * (NODE_W + GAP_X), y: r * (NODE_H + GAP_Y) });
-    });
-  });
-  const width = Math.max(1, columns.length) * (NODE_W + GAP_X) - GAP_X;
-  const height = Math.max(1, ...columns.map((c) => c.length)) * (NODE_H + GAP_Y) - GAP_Y;
-  const related = hovered ? lineage(hovered, data.edges) : null;
+  const { nodes, edges, counts, position, column, width, height } = graph;
+  const related = hovered && position.has(hovered) ? lineage(hovered, edges) : null;
+  const activeOnly = shown.length === 1 && shown.includes("Active");
   const edgeOn = (e: GraphEdge) => related?.has(e.from) && related.has(e.to);
 
   return (
     <div className="task-graph">
       <div className="task-graph-bar">
-        <label>
+        <div className="tg-filters" role="group" aria-label="Visible task states">
+          {GROUPS.map((key) => (
+            <button
+              type="button"
+              key={key}
+              className="compact"
+              aria-pressed={shown.includes(key)}
+              onClick={() =>
+                filter(shown.includes(key) ? shown.filter((g) => g !== key) : [...shown, key])
+              }
+            >
+              {key} <span>{counts[key]}</span>
+            </button>
+          ))}
+          <button
+            type="button"
+            className="link"
+            onClick={() => filter(activeOnly || shown.length === 0 ? GROUPS : ["Active"])}
+          >
+            {activeOnly || shown.length === 0 ? "Show all" : "Active only"}
+          </button>
+        </div>
+        <label className="check small">
           <input
             type="checkbox"
             checked={includeDone}
-            onChange={(e) => setIncludeDone(e.target.checked)}
-          />{" "}
-          Show tasks finished over 7 days ago
+            onChange={(e) => {
+              setIncludeDone(e.target.checked);
+              filter(
+                e.target.checked && !shown.includes("Completed") ? [...shown, "Completed"] : shown,
+              );
+            }}
+          />
+          Include completions older than 7 days
         </label>
-        <span className="muted small">
-          {data.nodes.length} tasks · ready tasks are outlined · a dashed border is another
-          project's task · red marks a task stuck on a failed dependency
-        </span>
+        <div className="tg-zoom" role="group" aria-label="Graph view">
+          <button
+            type="button"
+            className="compact"
+            aria-label="Zoom out"
+            disabled={zoom <= 25}
+            onClick={() => changeZoom(zoom - 25)}
+          >
+            −
+          </button>
+          <span>{zoom}%</span>
+          <button
+            type="button"
+            className="compact"
+            aria-label="Zoom in"
+            disabled={zoom >= 200}
+            onClick={() => changeZoom(zoom + 25)}
+          >
+            +
+          </button>
+          <button
+            type="button"
+            className="compact"
+            onClick={() => {
+              setZoom(100);
+              viewport.current?.scrollTo?.(0, 0);
+            }}
+          >
+            Reset view
+          </button>
+        </div>
+      </div>
+      <div className="tg-legend small muted">
+        <strong>
+          {nodes.length} of {data.nodes.length} tasks
+        </strong>
+        <span>Drag the background to pan</span>
+        <span>Green outline · ready</span>
+        <span>Red outline · stuck</span>
+        <span>Dashed · other project</span>
       </div>
       {data.truncated && (
         <p className="notice" role="status">
@@ -116,16 +244,40 @@ export function ProjectGraph({ project }: { project: string }) {
       )}
       {data.nodes.length === 0 ? (
         <p className="muted">This project has no tasks to draw.</p>
+      ) : nodes.length === 0 ? (
+        <p className="muted">
+          No tasks match these filters.{" "}
+          <button type="button" className="link" onClick={() => filter(GROUPS)}>
+            Show all tasks
+          </button>
+        </p>
       ) : (
-        <div className="task-graph-scroll">
+        <div
+          className="task-graph-scroll"
+          ref={viewport}
+          onPointerDown={(e) => {
+            if (e.pointerType !== "mouse" || e.button !== 0 || (e.target as Element).closest("a"))
+              return;
+            const el = e.currentTarget;
+            drag.current = { x: e.clientX + el.scrollLeft, y: e.clientY + el.scrollTop };
+            el.setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            if (!drag.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+            e.currentTarget.scrollTo(drag.current.x - e.clientX, drag.current.y - e.clientY);
+          }}
+          onLostPointerCapture={() => {
+            drag.current = null;
+          }}
+        >
           <svg
-            role="img"
+            role="group"
             aria-label={`Task graph of ${project}`}
-            width={width}
-            height={height}
+            width={(width * zoom) / 100}
+            height={(height * zoom) / 100}
             viewBox={`0 0 ${width} ${height}`}
           >
-            {data.edges.map((e) => {
+            {edges.map((e) => {
               const a = position.get(e.from);
               const b = position.get(e.to);
               if (!a || !b) return null;
@@ -142,7 +294,7 @@ export function ProjectGraph({ project }: { project: string }) {
                 />
               );
             })}
-            {data.nodes.map((n) => {
+            {nodes.map((n) => {
               const at = position.get(n.id);
               if (!at) return null;
               const stuck = n.state === "pending" && n.failed_dependencies.length > 0;
@@ -165,7 +317,9 @@ export function ProjectGraph({ project }: { project: string }) {
                   href={`#tasks/${n.id}`}
                   className={cls}
                   data-column={column.get(n.id)}
-                  onMouseEnter={() => setHovered(n.id)}
+                  onMouseEnter={() => {
+                    if (!drag.current) setHovered(n.id);
+                  }}
                   onMouseLeave={() => setHovered(null)}
                   onFocus={() => setHovered(n.id)}
                   onBlur={() => setHovered(null)}

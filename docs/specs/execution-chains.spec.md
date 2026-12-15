@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-17
-updated: 2026-12-09
+updated: 2026-12-14
 ---
 
 # Execution chains
@@ -405,13 +405,17 @@ unknown observation is unknown, not proof that the configured model ran.
 
 `#setup` currently defaults to Settings (`#setup/settings`); both must expose
 **Execution chains**, with a global/project picker and all four difficulties as
-in-page tabs (one difficulty visible at a time; tabs mark inherited vs editing).
+in-page tabs. Each tab shows its alternative count and distinguishes inherited
+chains from editable ones. One difficulty is visible at a time. The chain
+toolbar saves or resets the scope. The selected difficulty has its own controls
+for adding alternatives and restoring inheritance.
 Each difficulty has ordered compact alternatives: Single layer / Harness +
 executor, supported runtime, adapter, provider, account (default "Any available
 account", optional pin), allowed model-source selectors and, per role, an effort
 select offering "Runtime default" plus the catalogue levels the chosen model
-takes (3.8). Role fields sit in a dense grid; long capability and pin/effort
-notes collapse to one meta line or a details disclosure. An unsupported adapter
+takes (3.8). Role fields share a compact grid that wraps on narrow screens.
+Expandable help explains fallback order, capabilities, account selection and
+effort. Warnings, unverified models and paid providers remain visible. An unsupported adapter
 disables it with its reason; an inherited list shows each role's effort.
 Add/remove/reorder changes the **whole alternative**. Show source, effective
 inherited list, editable scoped list, save validation and per-level inherit/reset.

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-04
-updated: 2026-11-12
+updated: 2026-12-14
 ---
 
 # Dashboard navigation
@@ -39,7 +39,10 @@ the page. On a narrow screen the menu moves to a bar across the top.
   first, the entries scrolling sideways if they do not fit, Sign out at the end;
   below 960 px only icons show, each keeping its text as its accessible name. The
   server status box is not shown there.
-- **Projects** opens a project at `#projects/<slug>` and its tabs at
+- **Projects** lists each project as one link with its open task count and
+  the number of those tasks that are blocked. Global shows its knowledge
+  page count. Repository and Git author controls live inside the project.
+  The list opens a project at `#projects/<slug>` and its tabs at
   `#projects/<slug>/<tab>` (Overview, Tasks, Graph, Settings, Task defaults:
   [task defaults](task-defaults.spec.md) 3.7, [task graph](task-graph.spec.md)
   3.2). The Tasks tab is the task board filtered to that project (new tasks
@@ -51,6 +54,10 @@ the page. On a narrow screen the menu moves to a bar across the top.
 - **The wordmark in the menu is a link home**: `#chat` with the orchestrator on,
   `#dashboard` without it, the same page the app opens on. The login screen's stays
   plain text.
+- **Tasks** places the result limit beside the title when space allows. The
+  toolbar wraps on narrow screens. Populated columns share the available
+  width up to a readable maximum. Empty and collapsed columns stay compact.
+  When the columns cannot fit, the board scrolls horizontally within the page.
 - **A hash may carry a query string** (`#tasks?state=failed&q=retry`, the Tasks board state filter and search of
   [task discovery](task-discovery.spec.md) §3.5). Routing, `isCurrent` and the
   default-hash rewrite look only at the part before `?`.

@@ -73,6 +73,7 @@ and a one-line description shown in the dashboard. The registry is served by
 - MCP: `get_settings {project?}` (any token), `set_setting {key, value, project?}`
   and `reset_setting {key, project?}` (admin), over the same routes.
 - **Settings tab**: a scope picker (`Global` or a project) in the page toolbar.
+  The compact toolbar and topic tabs wrap on small screens.
   Keys are grouped into in-page tabs — **Orchestrator** (global only), **Tasks**
   (defaults, models, git identity), **Execution** (execution chains), and
   **Review** (delivery and review toggles, independent review, review policy) —
@@ -338,7 +339,7 @@ that do not run the NanoClaw worker get no task-scoped identity and use only
 their own pinned value.
 
 The Settings tab has a Git author card (global value, or the project override
-under a project scope) and the Projects page shows per project whether it
+under a project scope) and each project overview shows whether it
 inherits the global value or overrides it, with an explicit "Reset to inherited"
 action. Both validate a non-empty name and an address-shaped email before
 saving, and show permission and save errors. The inherit/override state is the

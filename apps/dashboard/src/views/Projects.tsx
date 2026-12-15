@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, call, type Project } from "../api";
+import { api, call, ENDED_STATES, type Project } from "../api";
 import { DateChip } from "../DateChip";
 import { useLiveData } from "../live";
 import { PageHeader } from "../PageHeader";
@@ -85,29 +85,13 @@ export function Projects() {
     reloadStats();
   }
 
-  const cardFor = (p: Project) => (
-    <ProjectCard
-      key={p.slug}
-      project={p}
-      stats={byslug.get(p.slug)}
-      statsUnknown={stats === undefined}
-      linked={route.slug === null}
-      onEdit={() => {
-        setNotice(undefined);
-        setEditing(p.slug);
-      }}
-    />
-  );
   const selected = route.slug ? projects?.find((p) => p.slug === route.slug) : undefined;
   const workspaceProjects = (projects ?? []).filter((p) => p.slug !== "global");
 
   return (
     <section className="projects">
       {route.slug === null ? (
-        <PageHeader
-          title="Projects"
-          lead="Each project's repository, task defaults and what Argus holds for it. Workers clone the repository when they claim a task."
-        />
+        <PageHeader title="Projects" />
       ) : (
         <PageHeader title={selected?.name ?? route.slug} lead={selected?.description || undefined}>
           <label>
@@ -130,11 +114,14 @@ export function Projects() {
           <a href="#projects">All projects</a>
         </PageHeader>
       )}
-      <p className="muted small">
-        Changing a repository or a task default needs an admin token. Other tokens can read this
-        page but are refused when they save.
-      </p>
-      {notice && (
+      {selected &&
+        selected.slug !== "global" &&
+        (route.section === "overview" || route.section === "task-defaults") && (
+          <p className="muted small">
+            An admin token is required to change the repository or task defaults.
+          </p>
+        )}
+      {route.slug && notice && (
         <p className="notice" role="status">
           {notice}
         </p>
@@ -149,8 +136,8 @@ export function Projects() {
       )}
       {statsError && (
         <p className="error" role="alert">
-          Project statistics are unavailable: {statsError.message}. Repositories shown may be
-          incomplete.{" "}
+          Project statistics are unavailable: {statsError.message}.{" "}
+          {route.slug && "Repository information may be incomplete. "}
           <button type="button" className="link" onClick={reloadStats}>
             Retry
           </button>
@@ -160,7 +147,15 @@ export function Projects() {
       {route.slug === null ? (
         <>
           {projects?.length === 0 && <p className="muted">No projects yet.</p>}
-          <div className="project-list">{(projects ?? []).map(cardFor)}</div>
+          {projects && projects.length > 0 && (
+            <ul className="project-list">
+              {projects.map((project) => (
+                <li key={project.slug}>
+                  <ProjectRow project={project} stats={byslug.get(project.slug)} />
+                </li>
+              ))}
+            </ul>
+          )}
         </>
       ) : (
         projects !== undefined &&
@@ -196,11 +191,18 @@ export function Projects() {
                 <TaskDefaultsEditor key={selected.slug} project={selected.slug} />
               </div>
             ) : route.section === "graph" ? (
-              <div className="card">
-                <ProjectGraph key={selected.slug} project={selected.slug} />
-              </div>
+              <ProjectGraph key={selected.slug} project={selected.slug} />
             ) : (
-              cardFor(selected)
+              <ProjectCard
+                key={selected.slug}
+                project={selected}
+                stats={byslug.get(selected.slug)}
+                statsUnknown={stats === undefined}
+                onEdit={() => {
+                  setNotice(undefined);
+                  setEditing(selected.slug);
+                }}
+              />
             )}
           </>
         ))
@@ -212,50 +214,59 @@ export function Projects() {
   );
 }
 
+function ProjectRow({ project, stats }: { project: Project; stats: Stats | undefined }) {
+  const open =
+    stats &&
+    Object.entries(stats.tasks).reduce(
+      (total, [state, n]) => (ENDED_STATES.some((ended) => ended === state) ? total : total + n),
+      0,
+    );
+  const blocked = stats?.tasks.blocked ?? 0;
+  const summaryId = `project-status-${project.slug}`;
+  return (
+    <a
+      className="project-row"
+      href={projectHash(project.slug)}
+      aria-label={project.name}
+      aria-describedby={summaryId}
+    >
+      <strong>{project.name}</strong>
+      <span className="project-summary" id={summaryId}>
+        {stats &&
+          (project.slug === "global" ? (
+            <span>
+              {stats.knowledge_pages} knowledge {stats.knowledge_pages === 1 ? "page" : "pages"}
+            </span>
+          ) : (
+            <>
+              <span>{open} open</span>
+              <span className={blocked ? "warn" : undefined}>{blocked} blocked</span>
+            </>
+          ))}
+      </span>
+      <span aria-hidden="true">›</span>
+    </a>
+  );
+}
+
 function ProjectCard({
   project,
   stats,
   statsUnknown,
-  linked,
   onEdit,
 }: {
   project: Project;
   stats: Stats | undefined;
   statsUnknown: boolean;
-  /** In the list, the name opens the project's workspace. */
-  linked: boolean;
   onEdit: () => void;
 }) {
-  const isGlobal = project.slug === "global";
   return (
-    <article className={`card project-card ${linked ? "project-card-concise" : ""}`}>
-      <header>
-        <div className="project-identity">
-          <h3>
-            {linked && !isGlobal ? (
-              <a href={projectHash(project.slug)}>{project.name}</a>
-            ) : (
-              project.name
-            )}
-          </h3>
-          <code className="muted small">{project.slug}</code>
-          {linked && project.description && (
-            <span className="muted small project-desc-inline">{project.description}</span>
-          )}
-        </div>
-        {!isGlobal && linked && (
-          <div className="actions right">
-            <button type="button" className="compact" onClick={onEdit}>
-              {project.repository_url ? "Edit repository" : "Set repository"}
-            </button>
-            <a href={projectHash(project.slug)} className="button compact secondary">
-              Details →
-            </a>
-          </div>
-        )}
-      </header>
-      {!linked && project.description && <p className="muted">{project.description}</p>}
+    <article className="card project-card">
       <dl className="facts">
+        <dt>Project ID</dt>
+        <dd>
+          <code>{project.slug}</code>
+        </dd>
         <dt>Repository</dt>
         <dd>
           <Repository project={project} stats={stats} statsUnknown={statsUnknown} />
@@ -290,18 +301,12 @@ function ProjectCard({
           </>
         )}
       </dl>
-      {!isGlobal && (
-        <div className="project-git-author-section">
-          <ProjectGitIdentity slug={project.slug} />
-        </div>
-      )}
-      {!isGlobal && !linked && (
-        <div className="actions left">
-          <button type="button" onClick={onEdit}>
-            {project.repository_url ? "Edit repository" : "Set repository"}
-          </button>
-        </div>
-      )}
+      <div className="actions left">
+        <button type="button" onClick={onEdit}>
+          {project.repository_url ? "Edit repository" : "Set repository"}
+        </button>
+      </div>
+      <ProjectGitIdentity slug={project.slug} />
     </article>
   );
 }
@@ -315,9 +320,6 @@ function Repository({
   stats: Stats | undefined;
   statsUnknown: boolean;
 }) {
-  if (project.slug === "global") {
-    return <span className="muted">Not applicable: global holds knowledge and settings only.</span>;
-  }
   if (stats?.repository_source === "invalid") {
     return (
       <>

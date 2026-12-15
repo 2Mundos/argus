@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-05
-updated: 2026-11-11
+updated: 2026-12-14
 ---
 
 # Task graph
@@ -64,10 +64,18 @@ which chains are blocked and by what.
 
 - A **Graph** tab on the project page (`#projects/<slug>/graph`, beside Overview
   and Task defaults; [dashboard navigation](dashboard-navigation.spec.md)), with
-  a "show tasks finished over 7 days ago" toggle (`include_done`).
-- Layered left-to-right layout, in house (no layout library): a task's column is
-  the length of its longest dependency chain; rows follow the barycenter of the
-  neighbouring column, three sweeps. Nodes are colored by state; a `pending`
+  an option to include older completed tasks (`include_done`).
+- Show all loaded tasks initially. Operators can isolate active tasks or toggle
+  active, completed, failed and cancelled groups independently. Counts reflect
+  the loaded graph. Filtering removes incident edges and recalculates the
+  layout without inventing dependencies. Stuck warnings use the original data.
+- Drag the background or scroll to pan. Zoom controls change the scale and
+  Reset view restores the top left at normal size. Filter changes return to
+  the top left. Live updates preserve the view.
+- Each column follows the longest visible dependency chain from left to right.
+  Running, ready and review tasks precede waiting work, then failed tasks,
+  completed tasks and cancellations. Within each group, three barycenter sweeps
+  reduce edge crossings. Nodes are colored by state. A `pending`
   node with a failed or cancelled dependency is marked stuck, matching the inbox
   (task dependencies 3.2); a stub of another project has a dashed border.
 - **Ready frontier**: `ready` nodes are outlined, as the next work to run.
@@ -105,4 +113,5 @@ Built in one PR:
 
 - Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_graph.py`; `make test` also runs `apps/dashboard/src/taskGraph.test.ts` and `apps/dashboard/src/views/ProjectGraph.test.tsx`.
 - Verified: unit and fake-API level against a test database, plus dashboard helper and component tests under jsdom.
-- Not verified: the graph's layout and look in a real browser (the spec says it is checked by screenshot, which this repository does not automate), and production.
+- Manual Chromium checks with simulated data cover desktop and mobile layout,
+  filtering, panning, zoom, reset and navigation. Production remains unverified.

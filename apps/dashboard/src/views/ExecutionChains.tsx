@@ -195,7 +195,7 @@ function SelectorEditor({
               onChange(e.target.value ? { ...rest, account_id: e.target.value } : rest);
             }}
           >
-            <option value="">Any available account</option>
+            <option value="">Any available</option>
             {accounts
               .filter((a) => a.provider === value.provider)
               .map((a) => {
@@ -230,10 +230,10 @@ function SelectorEditor({
             }
           >
             <option value="account" disabled={!capability?.model_sources.includes("account")}>
-              Configured account model
+              Account model
             </option>
             <option value="explicit" disabled={!capability?.model_sources.includes("explicit")}>
-              Explicit model ID
+              Explicit ID
             </option>
           </select>
         </label>
@@ -284,13 +284,24 @@ function SelectorEditor({
           </select>
         </label>
       </div>
-      <p className="muted small chain-role-meta">
-        {accountHint} · {effortHint}
-        {value.provider !== "local" ? " · Paid/cloud; no spend cap implied." : ""}
-        {account?.local
-          ? ` · Discovered ${account.local.served_models?.join(", ") ?? "Unknown"} (${account.local.discovery.at ?? "Not checked"}); observed ${account.local.inference.model ?? "Unknown"} (${account.local.inference.at ?? "Not checked"}).`
-          : ""}
-      </p>
+      <div className="chain-role-meta small muted">
+        <details>
+          <summary>Account and effort</summary>
+          <p>
+            {accountHint} · {effortHint}
+          </p>
+        </details>
+        {value.provider !== "local" && <span>Paid/cloud · no spend cap implied</span>}
+        {!effort.verified && <span className="chain-warning">Unverified model</span>}
+      </div>
+      {account?.local && (
+        <p className="small muted">
+          Discovered {account.local.served_models?.join(", ") ?? "Unknown"} (
+          {account.local.discovery.at ?? "Not checked"}) · Observed{" "}
+          {account.local.inference.model ?? "Unknown"} (
+          {account.local.inference.at ?? "Not checked"})
+        </p>
+      )}
       {account?.local?.warnings?.map((warning) => (
         <p className="error small" key={warning}>
           {warning}
@@ -298,6 +309,12 @@ function SelectorEditor({
       ))}
     </fieldset>
   );
+}
+
+function inheritedRole(selector: Selector) {
+  const model = selector.model.source === "explicit" ? selector.model.id : "account model";
+  const cost = selector.provider === "local" ? "" : " · Paid/cloud";
+  return `${selector.adapter} · ${model} · ${selector.provider} / ${selector.account_id ?? "any account"} · effort ${selector.effort ?? "runtime default"}${cost}`;
 }
 
 /** Whole alternatives only; the scoped draft never materializes inherited lists. */
@@ -395,21 +412,6 @@ export function ExecutionChains({
   }
   return (
     <section className="card execution-chains">
-      <div className="toolbar">
-        <h3>{title}</h3>
-        <button
-          type="button"
-          aria-describedby={notes.length > 0 ? notesId : undefined}
-          title={notes[0]}
-          disabled={busy || problems.length > 0 || !caps.length || !!setting?.notice}
-          onClick={() => void save()}
-        >
-          Save {title.toLowerCase()}
-        </button>
-        <button type="button" disabled={busy} onClick={() => void save(true)}>
-          Reset {title.toLowerCase()}
-        </button>
-      </div>
       {notes.length > 0 && (
         <ul
           id={notesId}
@@ -434,40 +436,60 @@ export function ExecutionChains({
           })}
         </ul>
       )}
-      {intro ?? (
-        <p className="muted small">
-          Ordered fallbacks per difficulty. Single layer has no executor; pins bypass the chain.
-          Leave account on Any available unless you need a pin. Alternative IDs are letters, digits,
-          `_` and `-` only (no spaces).
-        </p>
-      )}
-      {caps.length > 0 && (
-        <details className="chain-caps">
-          <summary className="small">Adapter capabilities ({caps.length})</summary>
-          <ul className="small" aria-label="Adapter and provider capabilities">
+      <div className="toolbar">
+        <h3>{title}</h3>
+        {dirty && <span className="small chain-warning">Unsaved changes</span>}
+        <button
+          type="button"
+          className="primary"
+          aria-label={`Save ${title.toLowerCase()}`}
+          aria-describedby={notes.length > 0 ? notesId : undefined}
+          title={notes[0]}
+          disabled={busy || problems.length > 0 || !caps.length || !!setting?.notice}
+          onClick={() => void save()}
+        >
+          Save
+        </button>
+        <button
+          type="button"
+          aria-label={`Reset ${title.toLowerCase()}`}
+          title="Reset all difficulties in this scope"
+          disabled={busy}
+          onClick={() => void save(true)}
+        >
+          Reset chains
+        </button>
+      </div>
+      <details className="chain-caps small">
+        <summary>How chains work · Adapter capabilities ({caps.length})</summary>
+        {intro ?? (
+          <p>
+            Alternatives run in order for each difficulty. Task pins bypass the chain. Single layer
+            uses only the harness. Leave the account unpinned to use any available account. IDs
+            accept letters, digits, underscores and hyphens. Local harnesses need agent or opencode.
+            Native pairs with the same provider share one account. Custom pairs need separate
+            capacity for each role.
+          </p>
+        )}
+        {caps.length > 0 && (
+          <ul aria-label="Adapter and provider capabilities">
             {describeCapabilities(caps).map((line) => (
               <li key={line}>{line}</li>
             ))}
           </ul>
-        </details>
-      )}
+        )}
+      </details>
       {legacyNotice && (
         <p className="error" role="alert">
           {legacyNotice}
         </p>
       )}
-      {setting?.notice && (
-        <p className="error" role="alert">
-          {setting.notice}: explicit chains cannot be saved or admitted while legacy environment
-          locks are set.
-        </p>
-      )}
       {setting?.warnings?.map((warning) => (
-        <p className="small" key={warning}>
+        <p className="small chain-warning" key={warning}>
           {warning}.{" "}
           {warning.includes("NanoClaw")
-            ? "The alternative stays saved; it stops working when NanoClaw is removed."
-            : "The alternative stays saved; admission skips it until the account serves it again."}
+            ? "This saved alternative stops working when NanoClaw is removed."
+            : "Argus skips this saved alternative until the account is available."}
         </p>
       ))}
       {(error || catalogError || accountsError) && (
@@ -491,8 +513,11 @@ export function ExecutionChains({
               className={blocked ? "chain-tab-blocked" : undefined}
               onClick={() => setLevel(id)}
             >
-              {id}
-              {blocked ? " · fix" : overridden ? " · edit" : inherited ? " · inherited" : ""}
+              {id}{" "}
+              <span className="chain-count">
+                {(draft.difficulties[id] ?? effective.difficulties[id])?.length ?? 0}
+              </span>
+              {blocked ? " · fix" : inherited ? " · inherited" : ""}
             </button>
           );
         })}
@@ -510,7 +535,7 @@ export function ExecutionChains({
             hidden={level !== id}
           >
             <div className="chain-level-bar">
-              <p className="small">
+              <p className="small muted">
                 Source: {setting?.difficulty_sources?.[id] ?? "legacy"} · revision{" "}
                 {setting?.difficulty_revisions?.[id]?.slice(0, 12) ?? "—"}
                 {!own && list ? " · inherited (read only until overridden)" : ""}
@@ -523,6 +548,7 @@ export function ExecutionChains({
                 )}
                 <button
                   type="button"
+                  aria-label={`Add ${id} alternative`}
                   disabled={(own?.length ?? 0) >= 16 || !caps.length || (!own && !!list)}
                   onClick={() =>
                     change(id, [
@@ -536,11 +562,15 @@ export function ExecutionChains({
                     ])
                   }
                 >
-                  Add {id} alternative
+                  + Add alternative
                 </button>
                 {own && (
-                  <button type="button" onClick={() => change(id, undefined)}>
-                    Inherit / reset {id}
+                  <button
+                    type="button"
+                    aria-label={`Inherit / reset ${id}`}
+                    onClick={() => change(id, undefined)}
+                  >
+                    Reset {id}
                   </button>
                 )}
               </div>
@@ -560,12 +590,8 @@ export function ExecutionChains({
                       {index + 1}. {alternative.id}
                     </strong>{" "}
                     · {alternative.mode === "single" ? "No executor" : "Harness + executor"} ·{" "}
-                    {alternative.harness.provider} /{" "}
-                    {alternative.harness.account_id ?? "any account"} · effort{" "}
-                    {alternative.harness.effort ?? "runtime default"}
-                    {alternative.mode === "paired"
-                      ? ` → ${alternative.executor.provider} / ${alternative.executor.account_id ?? "any account"} · effort ${alternative.executor.effort ?? "runtime default"}`
-                      : ""}
+                    {inheritedRole(alternative.harness)}
+                    {alternative.mode === "paired" && ` → ${inheritedRole(alternative.executor)}`}
                   </p>
                 ) : (
                   <>
@@ -616,10 +642,12 @@ export function ExecutionChains({
                           <option value="paired">Harness + executor</option>
                         </select>
                       </label>
-                      <span className="muted small">Runtime: {alternative.runtime}</span>
+                      <span className="muted small">Runtime · {alternative.runtime}</span>
                       <div className="actions left">
                         <button
                           type="button"
+                          aria-label="Move up"
+                          title="Move up"
                           disabled={index === 0}
                           onClick={() => {
                             const next = [...own];
@@ -627,10 +655,12 @@ export function ExecutionChains({
                             change(id, next);
                           }}
                         >
-                          Move up
+                          ↑
                         </button>
                         <button
                           type="button"
+                          aria-label="Move down"
+                          title="Move down"
                           disabled={index === own.length - 1}
                           onClick={() => {
                             const next = [...own];
@@ -638,7 +668,7 @@ export function ExecutionChains({
                             change(id, next);
                           }}
                         >
-                          Move down
+                          ↓
                         </button>
                         <button
                           type="button"
@@ -666,27 +696,21 @@ export function ExecutionChains({
                       }
                     />
                     {alternative.mode === "paired" && (
-                      <>
-                        <SelectorEditor
-                          value={alternative.executor}
-                          harness={alternative.harness}
-                          role="executor"
-                          capabilities={caps}
-                          accounts={accounts ?? []}
-                          onChange={(executor) =>
-                            change(
-                              id,
-                              own.map((a, i) =>
-                                i === index && a.mode === "paired" ? { ...a, executor } : a,
-                              ),
-                            )
-                          }
-                        />
-                        <p className="muted small">
-                          Local harnesses need agent or opencode. Same-provider native pairs share
-                          one account; custom pairs need separate role capacity.
-                        </p>
-                      </>
+                      <SelectorEditor
+                        value={alternative.executor}
+                        harness={alternative.harness}
+                        role="executor"
+                        capabilities={caps}
+                        accounts={accounts ?? []}
+                        onChange={(executor) =>
+                          change(
+                            id,
+                            own.map((a, i) =>
+                              i === index && a.mode === "paired" ? { ...a, executor } : a,
+                            ),
+                          )
+                        }
+                      />
                     )}
                   </>
                 )}

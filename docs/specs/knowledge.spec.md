@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-12-10
+updated: 2026-12-14
 ---
 
 # Knowledge Spec
@@ -103,8 +103,9 @@ per-project permissions: any valid token reads every project.
 
 ### 3.1.1 Dashboard
 
-- **Projects page** (`#projects`, in the primary nav) lists every project with its
-  repository, the source when the pools supply it, and the stats above. Setting,
+- **Projects page** (`#projects`, in the primary nav) lists every project as
+  one link. The project overview shows its repository, the source when the pools
+  supply it, and the stats above. Setting,
   changing or clearing the repository opens one dialog that reads the project (to
   prefill it), sends `PATCH /api/projects/{slug}/repository` (name and description are
   never sent or touched), and shows the API's refusal in plain words (`repository_admin_only`, 422 shape errors,

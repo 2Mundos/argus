@@ -491,25 +491,34 @@ describe("Projects page", () => {
       }),
       stat("global", null),
     ];
+    const user = userEvent.setup();
     render(<Projects />);
-    const has = (await screen.findByText("has name")).closest("article") as HTMLElement;
+    const row = await screen.findByRole("link", { name: "has name" });
+    expect(await within(row).findByText("3 open")).toBeTruthy();
+    expect(within(row).getByText("1 blocked")).toBeTruthy();
+    expect(screen.queryByText(HAS)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit repository" })).toBeNull();
+    await user.click(row);
+    const has = await screen.findByRole("article");
     expect(within(has).getByText(HAS)).toBeTruthy();
     expect(within(has).getByText("2 ready")).toBeTruthy();
     expect(within(has).getByText("1 blocked")).toBeTruthy();
     expect(within(has).getByText(/4 archived/)).toBeTruthy();
     expect(within(has).getByText("3")).toBeTruthy();
-    const bare = screen.getByText("bare name").closest("article") as HTMLElement;
-    expect(within(bare).getByText(/Not configured/)).toBeTruthy();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Project" }), "bare");
+    const bare = (await screen.findByText(/Not configured/)).closest("article") as HTMLElement;
     expect(within(bare).getByText("no tasks yet")).toBeTruthy();
-    const global = screen.getByText("global name").closest("article") as HTMLElement;
-    expect(within(global).getByText(/Not applicable/)).toBeTruthy();
-    expect(within(global).queryByRole("button")).toBeNull();
+    await user.click(screen.getByText("All projects"));
+    await user.click(await screen.findByRole("link", { name: "global name" }));
+    expect(await screen.findByText(/global scope has no repository/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Set repository" })).toBeNull();
   });
 
   it("labels a pool-supplied repository and a stats outage", async () => {
     net.stats = [stat("bare", "https://git.example/pool/bare", { repository_source: "pools" })];
+    window.location.hash = "#projects/bare";
     const { unmount } = render(<Projects />);
-    const bare = (await screen.findByText("bare name")).closest("article") as HTMLElement;
+    const bare = await screen.findByRole("article");
     await within(bare).findByText(/from the pools' allowlists/);
     unmount();
 
@@ -518,15 +527,16 @@ describe("Projects page", () => {
     expect((await screen.findByText(/Project statistics are unavailable/)).textContent).toMatch(
       /incomplete/,
     );
-    const again = screen.getByText("bare name").closest("article") as HTMLElement;
+    const again = await screen.findByRole("article");
     expect(within(again).getByText(/pool allowlists not checked/)).toBeTruthy();
     expect(within(again).queryByText(/Tasks/)).toBeNull();
   });
 
   it("edits, then clears, a repository and reports a refusal", async () => {
     const user = userEvent.setup();
+    window.location.hash = "#projects/has";
     render(<Projects />);
-    const has = (await screen.findByText("has name")).closest("article") as HTMLElement;
+    const has = await screen.findByRole("article");
     await user.click(within(has).getByRole("button", { name: "Edit repository" }));
     const dialog = await screen.findByRole("dialog", { name: "Project repository" });
     const input = (await within(dialog).findByLabelText("Repository URL")) as HTMLInputElement;
@@ -548,13 +558,9 @@ describe("Projects page", () => {
 
   it("reports a project that vanished", async () => {
     const user = userEvent.setup();
+    window.location.hash = "#projects/bare";
     render(<Projects />);
-    await user.click(
-      within((await screen.findByText("bare name")).closest("article") as HTMLElement).getByRole(
-        "button",
-        { name: "Set repository" },
-      ),
-    );
+    await user.click(await screen.findByRole("button", { name: "Set repository" }));
     net.projects = [];
     const dialog = await screen.findByRole("dialog", { name: "Project repository" });
     await within(dialog).findByLabelText("Repository URL");
@@ -569,12 +575,13 @@ describe("Projects page", () => {
       stat("bare", null, { repository_source: "conflict" }),
       stat("has", null, { repository_source: "invalid" }),
     ];
+    window.location.hash = "#projects/bare";
     render(<Projects />);
-    const bare = (await screen.findByText("bare name")).closest("article") as HTMLElement;
+    const bare = await screen.findByRole("article");
     await within(bare).findByText(/pools name different repositories/);
-    const has = screen.getByText("has name").closest("article") as HTMLElement;
-    expect(within(has).getByText(/stored but cannot be used/)).toBeTruthy();
-    expect(within(has).getByText("https://git.example/a/.git")).toBeTruthy();
+    await userEvent.setup().selectOptions(screen.getByRole("combobox", { name: "Project" }), "has");
+    expect(await screen.findByText(/stored but cannot be used/)).toBeTruthy();
+    expect(screen.getByText("https://git.example/a/.git")).toBeTruthy();
   });
 
   it("orders task counts and keeps unknown states", () => {

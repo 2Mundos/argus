@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-06
-updated: 2026-11-11
+updated: 2026-12-14
 ---
 
 # Task defaults
@@ -170,8 +170,8 @@ two writes. The per-key `source` of the stored values stays in `GET
   a project's scope): one control per field, "Built-in" or "Set" with a typed
   input checked as the registry checks it, the effective value and its source, and
   the `problems` of 3.6 beside the fields they name.
-- **Projects** is a project workspace. `#projects` lists the projects, each name
-  linking to `#projects/<slug>`; a project page has a project selector and the tabs
+- **Projects** is a project workspace. `#projects` lists the projects. Each row
+  links to `#projects/<slug>`. A project page has a project selector and the tabs
   **Overview** (repository, its editing and remediation, task counts, Git author)
   **Graph** (`#projects/<slug>/graph`, the read-only [task graph](task-graph.spec.md))
   and **Task defaults** (`#projects/<slug>/task-defaults`), plus a link to the
