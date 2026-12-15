@@ -389,7 +389,14 @@ class ConnectHandler:
     ) -> Observation | None:
         started = time.monotonic()
 
-        def done(status: int, host: str = "-") -> Observation:
+        def done(
+            status: int,
+            host: str = "-",
+            *,
+            from_upstream: bool = True,
+            proxy_error_code: str | None = None,
+            exception_type: str | None = None,
+        ) -> Observation:
             return Observation(
                 "-",
                 "-",
@@ -397,6 +404,9 @@ class ConnectHandler:
                 host,
                 status,
                 int((time.monotonic() - started) * 1000),
+                from_upstream=from_upstream,
+                proxy_error_code=proxy_error_code,
+                exception_type=exception_type,
             )
 
         target = parse_connect_target(request.target)
@@ -479,9 +489,15 @@ class ConnectHandler:
         except TunnelTargetDenied:
             await respond(writer, 403, "Forbidden", TUNNEL_TARGET_DENIED)
             return done(403, authority)
-        except (OSError, TimeoutError):
+        except (OSError, TimeoutError) as exc:
             await respond(writer, 502, "Bad Gateway", "upstream_unreachable")
-            return done(502, authority)
+            return done(
+                502,
+                authority,
+                from_upstream=False,
+                proxy_error_code="upstream_unreachable",
+                exception_type=type(exc).__name__,
+            )
         writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         try:
             await writer.drain()
@@ -544,7 +560,13 @@ class ConnectHandler:
         started = time.monotonic()
         grant: LeaseGrant | None = None
 
-        def observe(status: int, *, from_upstream: bool = True) -> None:
+        def observe(
+            status: int,
+            *,
+            from_upstream: bool = True,
+            proxy_error_code: str | None = None,
+            exception_type: str | None = None,
+        ) -> None:
             self._stats.observe(
                 Observation(
                     grant.lease_id if grant else "-",
@@ -554,12 +576,24 @@ class ConnectHandler:
                     status,
                     int((time.monotonic() - started) * 1000),
                     from_upstream=from_upstream,
+                    proxy_error_code=proxy_error_code,
+                    exception_type=exception_type,
                 )
             )
 
-        async def refuse(status: int, reason: str, code: str) -> bool:
+        async def refuse(
+            status: int,
+            reason: str,
+            code: str,
+            exc: BaseException | None = None,
+        ) -> bool:
             await respond(writer, status, reason, code)
-            observe(status, from_upstream=False)
+            observe(
+                status,
+                from_upstream=False,
+                proxy_error_code=code if status == 502 else None,
+                exception_type=type(exc).__name__ if exc is not None else None,
+            )
             return False
 
         if not request.target.startswith("/"):
@@ -597,8 +631,8 @@ class ConnectHandler:
             up_reader, up_writer = await asyncio.wait_for(
                 self._open_upstream(host, port), UPSTREAM_CONNECT_TIMEOUT_S
             )
-        except (OSError, TimeoutError):
-            return await refuse(502, "Bad Gateway", "upstream_unreachable")
+        except (OSError, TimeoutError) as exc:
+            return await refuse(502, "Bad Gateway", "upstream_unreachable", exc)
         header, value = injection(grant, authority, allow.path)
         headers = [
             (k, v)
@@ -621,6 +655,9 @@ class ConnectHandler:
         keep_alive = False
         status = 502
         headers_sent = False
+        observe_from_upstream = True
+        observe_error_code: str | None = None
+        observe_exception: str | None = None
 
         async def _send_body() -> None:
             try:
@@ -667,12 +704,21 @@ class ConnectHandler:
             asyncio.IncompleteReadError,
             _BadMessage,
             asyncio.LimitOverrunError,
-        ):
+        ) as exc:
             if not headers_sent:
                 await respond(writer, 502, "Bad Gateway", "upstream_error")
+                status = 502
+                observe_from_upstream = False
+                observe_error_code = "upstream_error"
+                observe_exception = type(exc).__name__
         finally:
             up_writer.close()
-        observe(status)
+        observe(
+            status,
+            from_upstream=observe_from_upstream,
+            proxy_error_code=observe_error_code,
+            exception_type=observe_exception,
+        )
         return keep_alive
 
     async def _relay_response(

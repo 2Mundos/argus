@@ -191,6 +191,19 @@ def test_proxy_stats_observe_logs_structured_fields_and_levels(
             "l2", "codex", "connect", "api.openai.com", 403, 3, from_upstream=False
         )
     )
+    stats.observe(
+        Observation(
+            "l3",
+            "codex",
+            "connect",
+            "chatgpt.com",
+            502,
+            8,
+            from_upstream=False,
+            proxy_error_code="upstream_unreachable",
+            exception_type="ConnectionRefusedError",
+        )
+    )
 
     records = [r for r in caplog.records if r.name == "argus_api.proxy.server"]
     assert [
@@ -200,7 +213,11 @@ def test_proxy_stats_observe_logs_structured_fields_and_levels(
         ("INFO", 200, True),
         ("WARNING", 429, True),
         ("WARNING", 403, False),
+        ("WARNING", 502, False),
     ]
+    assert records[-1].getMessage() == "credential proxy upstream failure"
+    assert _fields(records[-1])["proxy_error_code"] == "upstream_unreachable"
+    assert _fields(records[-1])["exception_type"] == "ConnectionRefusedError"
     assert _fields(records[0])["lease_id"] == "l1"
     assert _fields(records[0])["latency_ms"] == 42
 

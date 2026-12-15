@@ -429,6 +429,9 @@ why you are here.
   delivery gate and fallback command/version inventory, ownership boundaries (base image vs.
   project layer vs. lockfile bootstrap), before/after effective project runtime evidence, and
   CI/release regression gates
+- [Credential proxy 495/502 diagnosis (2026-12-14)](reports/2026-12-14.credential-proxy-495-502.ref.md) —
+  CONNECT 495 vs 502 codes, chatgpt.com TLS path, preflight 502 evidence vs retry policy, and
+  proxy log fields for upstream failures
 - [P4 interruption measurement (2026-11-15)](reports/2026-11-15.p4-interruption-measurement.ref.md) —
   30-day attempt counts by interruption kind, PR-reaching attempts, and the recommendation to keep the
   account-switch resume path unsupported; from a read-only export, with its limits

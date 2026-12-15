@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-09
-updated: 2026-12-09
+updated: 2026-12-14
 ---
 
 # Structured Logging and Request Correlation Spec
@@ -230,12 +230,14 @@ Additional per-record structured fields (such as `phase`, `status`, `code`,
        `execution_chain`, `no_account`): logged at `DEBUG`, plus a rate-limited
        `INFO` summary at most once per 60 s per `agent_id` and reason.
 - **Credential proxy (`apps/api/src/argus_api/proxy/server.py`):**
-  `ProxyStats.observe()` already logs every `Observation`. Update that log call
-  in `ProxyStats.observe()` to pass structured fields (`lease_id`, `provider`,
-  `mode`, `upstream_host`, `status_code`, `latency_ms`, `from_upstream`) and
-  emit at `WARNING` when `not obs.from_upstream` or `obs.status_code >= 400`,
-  and `INFO` otherwise. Headers, query strings, and bodies remain strictly
-  excluded.
+  `ProxyStats.observe()` logs every `Observation` with structured fields
+  (`lease_id`, `provider`, `mode`, `upstream_host`, `status_code`,
+  `latency_ms`, `from_upstream`, and when set `proxy_error_code` and
+  `exception_type` for proxy-generated `502`s). Proxy-generated upstream
+  failures use the message `credential proxy upstream failure`; other requests
+  use `credential proxy request`. Emit at `WARNING` when
+  `not obs.from_upstream` or `obs.status_code >= 400`, and `INFO` otherwise.
+  Headers, query strings, and bodies remain strictly excluded.
 - **Supervised background loops (`apps/api/src/argus_api/main.py`):**
   `asyncio.create_task()` copies the caller's `contextvars` at task creation
   time, so binding `loop` inside `supervise_task()` (which receives an already

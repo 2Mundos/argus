@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import contextlib
+import logging
 import ssl
 import stat
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -876,16 +877,93 @@ async def test_connect_needs_the_derived_credential(
 
 
 async def test_forwarding_failures_are_a_502_not_a_leak(
-    db: Database, cursor_lease: MemorySecretStore, make_rig, tmp_path: Path
+    db: Database,
+    cursor_lease: MemorySecretStore,
+    make_rig,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def refused(host: str, port: int):
         raise ConnectionRefusedError
 
+    caplog.set_level(logging.WARNING, logger="argus_api.proxy.server")
     rig = await make_rig(cursor_resolver(db, cursor_lease), refused)
     client = await connect(rig, CURSOR, trust=rig.ca)
     status, _, body = await client.request(get("/agent.v1.Run"))
     assert (status, b"upstream_unreachable" in body) == (502, True)
     await client.close()
+    obs = rig.observed[-1]
+    assert (
+        obs.status_code,
+        obs.from_upstream,
+        obs.proxy_error_code,
+        obs.exception_type,
+    ) == (502, False, "upstream_unreachable", "ConnectionRefusedError")
+    failure = next(
+        r
+        for r in caplog.records
+        if r.getMessage() == "credential proxy upstream failure"
+    )
+    fields = failure.fields
+    assert isinstance(fields, dict)
+    assert fields["proxy_error_code"] == "upstream_unreachable"
+    assert REAL not in caplog.text and SENTINEL not in caplog.text
+
+
+async def test_upstream_error_before_response_is_logged(
+    db: Database, cursor_lease: MemorySecretStore, upstream, make_rig
+) -> None:
+    async def drop_request(head: str, reader, writer: asyncio.StreamWriter) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        writer.close()
+
+    up = await upstream(responder=drop_request)
+    rig = await make_rig(
+        cursor_resolver(db, cursor_lease), upstream_opener({CURSOR: up}, up.ca)
+    )
+    client = await connect(rig, CURSOR, trust=rig.ca)
+    status, _, body = await client.request(get("/agent.v1.Run"))
+    assert status == 502 and b"upstream_error" in body
+    await client.close()
+    obs = rig.observed[-1]
+    assert obs.proxy_error_code == "upstream_error" and not obs.from_upstream
+    assert obs.exception_type in {
+        "IncompleteReadError",
+        "ConnectionError",
+        "ConnectionResetError",
+        "TimeoutError",
+    }
+
+
+async def test_plaintext_inside_credential_tunnel_records_495(
+    db: Database, cursor_lease: MemorySecretStore, upstream, make_rig
+) -> None:
+    """495 is recorded when the client never completes TLS against the proxy leaf
+    (same path for every credential host, including chatgpt.com)."""
+    up = await upstream()
+    rig = await make_rig(
+        cursor_resolver(db, cursor_lease), upstream_opener({CURSOR: up}, up.ca)
+    )
+    reader, writer = await asyncio.open_connection(
+        "127.0.0.1", rig.server.bound_port or 0
+    )
+    auth = rig.proxy_auth()
+    writer.write(
+        f"CONNECT {CURSOR}:443 HTTP/1.1\r\nHost: {CURSOR}:443\r\n"
+        f"Proxy-Authorization: Basic {auth}\r\n\r\n".encode()
+    )
+    await writer.drain()
+    connect_head = await reader.readuntil(b"\r\n\r\n")
+    assert connect_head.startswith(b"HTTP/1.1 200")
+    writer.write(b"GET / HTTP/1.1\r\nHost: evil\r\n\r\n")
+    await writer.drain()
+    writer.close()
+    await writer.wait_closed()
+    with contextlib.suppress(Exception):
+        await reader.read()
+    if rig.server._connections:
+        await asyncio.gather(*rig.server._connections, return_exceptions=True)
+    assert any(o.status_code == 495 and o.upstream_host == CURSOR for o in rig.observed)
 
 
 # ---------------------------------------------------------------- streaming
