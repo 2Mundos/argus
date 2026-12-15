@@ -14,7 +14,11 @@ export interface Layers {
  * longest dependency chain; rows within a column follow the barycenter of the
  * neighbours in the previous column, then the next, for a few sweeps.
  */
-export function layers(ids: string[], edges: GraphEdge[]): Layers {
+export function layers(
+  ids: string[],
+  edges: GraphEdge[],
+  rank: (id: string) => number = () => 0,
+): Layers {
   const known = new Set(ids);
   const into = new Map<string, string[]>(ids.map((id) => [id, []]));
   const out = new Map<string, string[]>(ids.map((id) => [id, []]));
@@ -42,7 +46,10 @@ export function layers(ids: string[], edges: GraphEdge[]): Layers {
   for (const id of ids) (columns[column.get(id) as number] ??= []).push(id);
   const row = new Map<string, number>();
   const place = (list: string[]) => list.forEach((id, i) => row.set(id, i));
-  for (const list of columns) place(list);
+  for (const list of columns) {
+    list.sort((a, b) => rank(a) - rank(b));
+    place(list);
+  }
   const mean = (id: string, neighbours: Map<string, string[]>) => {
     const rows = (neighbours.get(id) ?? []).map((n) => row.get(n) as number);
     return rows.length ? rows.reduce((a, b) => a + b, 0) / rows.length : (row.get(id) as number);
@@ -51,7 +58,7 @@ export function layers(ids: string[], edges: GraphEdge[]): Layers {
     const list = columns[index];
     if (!list) return;
     const key = new Map(list.map((id) => [id, mean(id, neighbours)]));
-    list.sort((a, b) => (key.get(a) as number) - (key.get(b) as number));
+    list.sort((a, b) => rank(a) - rank(b) || (key.get(a) as number) - (key.get(b) as number));
     place(list);
   };
   for (let pass = 0; pass < 3; pass++) {

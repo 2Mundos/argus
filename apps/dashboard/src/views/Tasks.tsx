@@ -240,6 +240,10 @@ export function Tasks({
       )}
     </form>
   );
+  const resultLimit =
+    data && !data.loading && data.total > data.items.length
+      ? `Showing the newest ${data.items.length} of ${data.total}${states.length > 0 || q ? " matching" : ""} tasks.`
+      : undefined;
   const boardActions = (
     <>
       {searchForm}
@@ -261,10 +265,13 @@ export function Tasks({
   return (
     <section className={selected ? "tasks-open" : "tasks-page"}>
       {showHeader ? (
-        <PageHeader title="Tasks">{boardActions}</PageHeader>
+        <PageHeader title="Tasks" lead={resultLimit}>
+          {boardActions}
+        </PageHeader>
       ) : (
         <div className="tasks-embedded-actions">
           <div className="actions left">{boardActions}</div>
+          {resultLimit && <p className="muted small">{resultLimit}</p>}
         </div>
       )}
       {states.length > 0 && (
@@ -289,12 +296,6 @@ export function Tasks({
       {q && !error && data && !data.loading && data.items.length === 0 && (
         <p className="muted" role="status">
           No tasks match “{q}”.
-        </p>
-      )}
-      {data && !data.loading && data.total > data.items.length && (
-        <p className="muted small">
-          Showing the newest {data.items.length} of {data.total}
-          {states.length > 0 || q ? " matching" : ""} tasks.
         </p>
       )}
       {!(q && (error || (data && data.items.length === 0))) && (
@@ -328,7 +329,7 @@ export function Tasks({
                 ))}
               </div>
             ) : (
-              <div className="column" key={section.title}>
+              <div className="column" key={section.title} data-state={section.items[0]?.state}>
                 <div className="column-head">
                   <h3>
                     {section.title} <span className="count">{section.items.length}</span>

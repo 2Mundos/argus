@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-24
-updated: 2026-11-24
+updated: 2026-12-14
 ---
 
 # Dashboard PWA
@@ -33,7 +33,7 @@ to add Argus to the home screen; once installed it opens standalone.
   standalone (`display-mode: standalone` or iOS `navigator.standalone`). On
   Android/Chromium it captures `beforeinstallprompt` and the banner's Install
   button triggers it. On iOS Safari it shows "Tap Share, then Add to Home Screen".
-  Other browsers show nothing.
+  Other browsers show nothing. On phones the compact banner sits above the live status bar.
 - **Dismissal.** "Not now" stores a timestamp in `localStorage` and hides the banner
   for 14 days. An accepted install or `appinstalled` hides it permanently.
 

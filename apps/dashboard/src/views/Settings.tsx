@@ -90,7 +90,7 @@ export function Settings({
       {showHeader && (
         <PageHeader
           title="Settings"
-          lead="Operator choices with per-project overrides, grouped by topic. An override replaces the global value for that project; Reset restores inheritance."
+          lead="Projects inherit global settings until overridden. Reset restores inheritance."
         >
           <label>
             Scope{" "}

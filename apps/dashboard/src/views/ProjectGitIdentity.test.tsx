@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Projects } from "./Projects";
 
@@ -42,6 +42,7 @@ vi.mock("../live", async () => {
 
 afterEach(() => {
   cleanup();
+  window.location.hash = "";
   vi.clearAllMocks();
 });
 
@@ -58,13 +59,24 @@ describe("Projects git author", () => {
             : { key: "git.identity", source: "default", value: {} },
       ],
     }));
+    const list = render(<Projects />);
+    await screen.findByRole("link", { name: "inherit name" });
+    expect(m.fetchSettings).not.toHaveBeenCalled();
+    list.unmount();
+    for (const [slug, origin] of [
+      ["inherit", "inherited"],
+      ["over", "override"],
+      ["none", "unset"],
+    ] as const) {
+      window.location.hash = `#projects/${slug}`;
+      const page = render(<Projects />);
+      expect(await screen.findByText(origin)).toBeTruthy();
+      page.unmount();
+    }
+    window.location.hash = "#projects/global";
     render(<Projects />);
-    const card = async (name: string) =>
-      (await screen.findByText(name)).closest("article") as HTMLElement;
-    expect(await within(await card("inherit name")).findByText("inherited")).toBeTruthy();
-    expect(await within(await card("over name")).findByText("override")).toBeTruthy();
-    expect(await within(await card("none name")).findByText("unset")).toBeTruthy();
-    expect(within(await card("global name")).queryByText("Git author")).toBeNull();
+    await screen.findByText(/global scope has no repository/);
+    expect(screen.queryByText("Git author")).toBeNull();
     expect(m.fetchSettings).not.toHaveBeenCalledWith("global", expect.anything());
   });
 });
