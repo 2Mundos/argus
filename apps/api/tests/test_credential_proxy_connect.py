@@ -936,7 +936,11 @@ async def test_upstream_error_before_response_is_logged(
 
 
 async def test_plaintext_inside_credential_tunnel_records_495(
-    db: Database, cursor_lease: MemorySecretStore, upstream, make_rig
+    db: Database,
+    cursor_lease: MemorySecretStore,
+    upstream,
+    make_rig,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """495 is recorded when the client never completes TLS against the proxy leaf
     (same path for every credential host, including chatgpt.com)."""
@@ -944,10 +948,12 @@ async def test_plaintext_inside_credential_tunnel_records_495(
     rig = await make_rig(
         cursor_resolver(db, cursor_lease), upstream_opener({CURSOR: up}, up.ca)
     )
+    caplog.set_level(logging.WARNING, logger="argus_api.proxy.server")
+    connect_secret = rig.tokens.connect_password(AGENT)
+    auth = rig.proxy_auth()
     reader, writer = await asyncio.open_connection(
         "127.0.0.1", rig.server.bound_port or 0
     )
-    auth = rig.proxy_auth()
     writer.write(
         f"CONNECT {CURSOR}:443 HTTP/1.1\r\nHost: {CURSOR}:443\r\n"
         f"Proxy-Authorization: Basic {auth}\r\n\r\n".encode()
@@ -963,7 +969,67 @@ async def test_plaintext_inside_credential_tunnel_records_495(
         await reader.read()
     if rig.server._connections:
         await asyncio.gather(*rig.server._connections, return_exceptions=True)
-    assert any(o.status_code == 495 and o.upstream_host == CURSOR for o in rig.observed)
+    obs = next(o for o in rig.observed if o.status_code == 495)
+    assert obs.upstream_host == CURSOR
+    assert obs.lease_id == "lease-cur" and obs.provider == "cursor"
+    assert obs.proxy_auth_present is True
+    assert obs.peer_addr == "127.0.0.1" and obs.peer_port is not None
+    assert obs.tls_error_type and not obs.from_upstream
+    record = next(
+        r
+        for r in caplog.records
+        if r.getMessage() == "credential proxy request"
+        and r.fields.get("status_code") == 495
+    )
+    assert record.fields["lease_id"] == "lease-cur"
+    assert record.fields["tls_error_type"] == obs.tls_error_type
+    blob = caplog.text + str(record.fields)
+    assert connect_secret not in blob and REAL not in blob and auth not in blob
+
+
+async def test_tls_handshake_failure_records_tls_error_type(
+    db: Database,
+    cursor_lease: MemorySecretStore,
+    upstream,
+    make_rig,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Server-side `start_tls` failure records 495 with a sanitized `tls_error_type`."""
+    up = await upstream()
+    rig = await make_rig(
+        cursor_resolver(db, cursor_lease), upstream_opener({CURSOR: up}, up.ca)
+    )
+    caplog.set_level(logging.WARNING, logger="argus_api.proxy.server")
+    original_start_tls = asyncio.StreamWriter.start_tls
+
+    async def fail_server_tls(
+        self: asyncio.StreamWriter,
+        sslcontext: ssl.SSLContext,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        if sslcontext.verify_mode == ssl.CERT_NONE:
+            exc = ssl.SSLError("handshake failed")
+            exc.reason = "UNEXPECTED_MESSAGE"  # type: ignore[attr-defined]  # SSLError.reason is set at runtime by OpenSSL
+            raise exc
+        return await original_start_tls(self, sslcontext, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio.StreamWriter, "start_tls", fail_server_tls)
+    with pytest.raises((ssl.SSLError, ConnectionResetError, OSError)):
+        await connect(rig, CURSOR, trust=rig.ca)
+    if rig.server._connections:
+        await asyncio.gather(*rig.server._connections, return_exceptions=True)
+    obs = next(o for o in rig.observed if o.status_code == 495)
+    assert obs.tls_error_type == "SSLError:UNEXPECTED_MESSAGE"
+    assert obs.lease_id == "lease-cur" and obs.proxy_auth_present is True
+    record = next(
+        r
+        for r in caplog.records
+        if r.getMessage() == "credential proxy request"
+        and r.fields.get("status_code") == 495
+    )
+    assert record.fields["tls_error_type"] == "SSLError:UNEXPECTED_MESSAGE"
 
 
 # ---------------------------------------------------------------- streaming
