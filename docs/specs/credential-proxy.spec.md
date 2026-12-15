@@ -276,8 +276,11 @@ Forge requests are matched after normalization, never on the raw path:
   native workers are unsupported for now (§3.6).
 - **Zero secret leakage in logs/metrics:** Structured logs and Prometheus
   metrics record `(lease_id, provider, mode, upstream_host, status_code,
-  latency_ms)` only. Request/response headers, query strings, and bodies are
-  never logged.
+  latency_ms)` only. When the proxy itself answers `502`, the log also carries
+  `proxy_error_code` (`upstream_unreachable`, `upstream_error`, or Mode A's
+  `upstream_unavailable`) and `exception_type` (the caught exception's class
+  name, never its message). Request/response headers, query strings, and bodies
+  are never logged.
 - **No network calls inside DB transactions:** Lease lookup is a read (cached
   in memory, evicted on lease events after `Database.write()` commits) and never
   holds a SQLite lock across upstream I/O.

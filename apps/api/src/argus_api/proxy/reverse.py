@@ -401,6 +401,8 @@ class ReverseProxy:
             "status": 0,
             "upstream": 0,
         }
+        proxy_error_code: str | None = None
+        exception_type: str | None = None
         try:
             seen["status"] = await self._serve(request, reader, writer, seen)
             seen["upstream"] = 1
@@ -413,21 +415,30 @@ class ReverseProxy:
                 refused.code,
                 challenge=_CHALLENGE if refused.status == 401 else None,
             )
+            if refused.status == 502:
+                proxy_error_code = refused.code
+                cause = refused.__cause__
+                if cause is not None:
+                    exception_type = type(cause).__name__
         except ProxyAuthError as exc:
             seen["status"] = exc.status
             await respond(
                 writer, exc.status, "Unauthorized", exc.code, challenge=_CHALLENGE
             )
-        except (ValueError, ValidationError):
+        except (ValueError, ValidationError) as exc:
             if seen["status"] == 0:
                 seen["status"] = 502
                 await respond(writer, 502, "Bad Gateway", UPSTREAM_UNAVAILABLE)
-        except (OSError, TimeoutError, ConnectionError):
+                proxy_error_code = UPSTREAM_UNAVAILABLE
+                exception_type = type(exc).__name__
+        except (OSError, TimeoutError, ConnectionError) as exc:
             # Upstream trouble before the response began is a 502; after that the
             # client just sees the stream end.
             if seen["status"] == 0:
                 seen["status"] = 502
                 await respond(writer, 502, "Bad Gateway", UPSTREAM_UNAVAILABLE)
+                proxy_error_code = UPSTREAM_UNAVAILABLE
+                exception_type = type(exc).__name__
         return Observation(
             str(seen["lease"]),
             str(seen["provider"]),
@@ -436,6 +447,8 @@ class ReverseProxy:
             int(seen["status"]),
             int((time.monotonic() - started) * 1000),
             from_upstream=bool(seen["upstream"]),
+            proxy_error_code=proxy_error_code,
+            exception_type=exception_type,
         )
 
     async def _serve(

@@ -59,6 +59,8 @@ class Observation:
     status_code: int
     latency_ms: int
     from_upstream: bool = True  # False: the proxy itself refused the request
+    proxy_error_code: str | None = None  # wire JSON `error` when the proxy answers
+    exception_type: str | None = None  # caught exception class name, no message
 
 
 Handler = Callable[
@@ -112,21 +114,25 @@ class ProxyStats:
             if not obs.from_upstream or obs.status_code >= 400
             else logging.INFO
         )
-        log.log(
-            level,
-            "credential proxy request",
-            extra={
-                "fields": {
-                    "lease_id": obs.lease_id,
-                    "provider": obs.provider,
-                    "mode": obs.mode,
-                    "upstream_host": obs.upstream_host,
-                    "status_code": obs.status_code,
-                    "latency_ms": obs.latency_ms,
-                    "from_upstream": obs.from_upstream,
-                }
-            },
+        fields: dict[str, object] = {
+            "lease_id": obs.lease_id,
+            "provider": obs.provider,
+            "mode": obs.mode,
+            "upstream_host": obs.upstream_host,
+            "status_code": obs.status_code,
+            "latency_ms": obs.latency_ms,
+            "from_upstream": obs.from_upstream,
+        }
+        if obs.proxy_error_code is not None:
+            fields["proxy_error_code"] = obs.proxy_error_code
+        if obs.exception_type is not None:
+            fields["exception_type"] = obs.exception_type
+        message = (
+            "credential proxy upstream failure"
+            if obs.status_code == 502 and obs.proxy_error_code is not None
+            else "credential proxy request"
         )
+        log.log(level, message, extra={"fields": fields})
 
 
 def _bounded(series: dict) -> None:
