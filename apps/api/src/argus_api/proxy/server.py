@@ -61,6 +61,10 @@ class Observation:
     from_upstream: bool = True  # False: the proxy itself refused the request
     proxy_error_code: str | None = None  # wire JSON `error` when the proxy answers
     exception_type: str | None = None  # caught exception class name, no message
+    peer_addr: str | None = None
+    peer_port: int | None = None
+    proxy_auth_present: bool | None = None
+    tls_error_type: str | None = None  # sanitized TLS failure class/reason (495)
 
 
 Handler = Callable[
@@ -127,6 +131,14 @@ class ProxyStats:
             fields["proxy_error_code"] = obs.proxy_error_code
         if obs.exception_type is not None:
             fields["exception_type"] = obs.exception_type
+        if obs.peer_addr is not None:
+            fields["peer_addr"] = obs.peer_addr
+        if obs.peer_port is not None:
+            fields["peer_port"] = obs.peer_port
+        if obs.proxy_auth_present is not None:
+            fields["proxy_auth_present"] = obs.proxy_auth_present
+        if obs.tls_error_type is not None:
+            fields["tls_error_type"] = obs.tls_error_type
         message = (
             "credential proxy upstream failure"
             if obs.status_code == 502 and obs.proxy_error_code is not None

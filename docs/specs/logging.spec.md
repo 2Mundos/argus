@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-09
-updated: 2026-12-14
+updated: 2026-12-15
 ---
 
 # Structured Logging and Request Correlation Spec
@@ -237,7 +237,23 @@ Additional per-record structured fields (such as `phase`, `status`, `code`,
   failures use the message `credential proxy upstream failure`; other requests
   use `credential proxy request`. Emit at `WARNING` when
   `not obs.from_upstream` or `obs.status_code >= 400`, and `INFO` otherwise.
-  Headers, query strings, and bodies remain strictly excluded.
+  Headers (including `Proxy-Authorization` values), query strings, bodies, TLS
+  session details, and exception messages remain strictly excluded.
+- **CONNECT Mode B (`apps/api/src/argus_api/proxy/connect.py`):** Observations
+  for `CONNECT` add `peer_addr`, `peer_port`, and `proxy_auth_present` (boolean
+  presence of `Proxy-Authorization`, not its value). `lease_id` and `provider`
+  are `-` until CONNECT proxy credentials verify and active grants load; after
+  that they identify the lease used for logging on that tunnel (same values as
+  metrics). These fields do not change anything on the wire.
+- **CONNECT TLS handshake failure (`495`):** When the client does not complete
+  TLS with the proxy leaf after `200 Connection Established`, the proxy records
+  `status_code=495` with `from_upstream=false` only in structured logs and
+  metrics — not as an HTTP status on the tunnel. The log includes
+  `tls_error_type`: the exception class name, or `Class:REASON` when
+  `ssl.SSLError.reason` is a short uppercase token; never the exception message.
+  Message remains `credential proxy request` at `WARNING`. Correlate missing CA
+  trust using `peer_*`, `proxy_auth_present`, and authenticated `lease_id` /
+  `provider` (when not `-`).
 - **Supervised background loops (`apps/api/src/argus_api/main.py`):**
   `asyncio.create_task()` copies the caller's `contextvars` at task creation
   time, so binding `loop` inside `supervise_task()` (which receives an already

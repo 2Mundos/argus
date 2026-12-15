@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-08
-updated: 2026-12-14
+updated: 2026-12-15
 ---
 
 # Credential proxy (replacing OneCLI)
@@ -279,8 +279,31 @@ Forge requests are matched after normalization, never on the raw path:
   latency_ms)` only. When the proxy itself answers `502`, the log also carries
   `proxy_error_code` (`upstream_unreachable`, `upstream_error`, or Mode A's
   `upstream_unavailable`) and `exception_type` (the caught exception's class
-  name, never its message). Request/response headers, query strings, and bodies
-  are never logged.
+  name, never its message). Request/response headers (including
+  `Proxy-Authorization` values), query strings, bodies, TLS session details, and
+  exception messages are never logged.
+- **Mode B TLS handshake failure (`495`):** After `200 Connection Established`,
+  Mode B runs `start_tls` with the proxy-issued leaf. When that handshake fails
+  (`ssl.SSLError` or `OSError`), the proxy records internal status code **495**
+  (`TLS_HANDSHAKE_FAILED`) in observations, metrics, and structured logs only —
+  not as an HTTP response on the CONNECT tunnel (the client already received
+  `200`; wire behaviour is unchanged). Typical cause: the worker did not trust
+  the per-install CA (`SSL_CERT_FILE` / mounted `ca.pem`). Logs use message
+  `credential proxy request` at `WARNING` with `from_upstream=false`.
+- **CONNECT structured fields:** Every Mode B `CONNECT` observation (including
+  `495`) adds log/metric fields beyond the base tuple:
+  - `peer_addr` / `peer_port` — TCP client of the CONNECT (from socket
+    `peername`).
+  - `proxy_auth_present` — whether a `Proxy-Authorization` header was present
+    (`true`/`false`), never its scheme or credential.
+  - `lease_id` / `provider` — after successful CONNECT proxy authentication, the
+    lease chosen for that authority (`_observed_grant`); `-` when CONNECT
+    credentials were missing, invalid, or no active lease resolved yet (for
+    example `407`).
+  - `tls_error_type` — on `495` only: a sanitized failure label, either the
+    exception class name or `Class:REASON` when `ssl.SSLError.reason` is a short
+    uppercase token (`^[A-Z][A-Z0-9_]*$`); never the exception message or cert
+    material.
 - **No network calls inside DB transactions:** Lease lookup is a read (cached
   in memory, evicted on lease events after `Database.write()` commits) and never
   holds a SQLite lock across upstream I/O.

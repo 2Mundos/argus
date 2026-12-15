@@ -63,6 +63,7 @@ PROXY_AUTH_REQUIRED = "proxy_auth_required"
 TUNNEL_TARGET_DENIED = "tunnel_target_denied"
 TLS_HANDSHAKE_FAILED = 495  # not an HTTP answer: the client did not trust the CA
 _HEX_SIZE = re.compile(rb"^[0-9a-fA-F]+$")
+_TLS_REASON = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _REASONS = {400: "Bad Request", 403: "Forbidden"}
 
 Opener = Callable[
@@ -177,6 +178,34 @@ def parse_connect_target(target: str) -> tuple[str, int] | None:
     if not parts.hostname or port is None or not 1 <= port <= 65535 or "@" in target:
         return None
     return parts.hostname.rstrip(".").lower(), port
+
+
+def _peer(writer: asyncio.StreamWriter) -> tuple[str | None, int | None]:
+    peer = writer.get_extra_info("peername")
+    if peer is None:
+        return None, None
+    addr, port = peer[0], peer[1]
+    return str(addr), int(port)
+
+
+def _tls_error_type(exc: BaseException) -> str:
+    """Exception class name, or `Class:REASON` when `ssl.SSLError.reason` is safe."""
+    name = type(exc).__name__
+    if isinstance(exc, ssl.SSLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, str) and _TLS_REASON.fullmatch(reason):
+            return f"{name}:{reason}"
+    return name
+
+
+def _observed_grant(grants: list[LeaseGrant], authority: str) -> tuple[str, str]:
+    """Lease identity for structured logs after successful CONNECT auth."""
+    for grant in grants:
+        if grant.provider != CUSTOM_PROVIDER and authority in grant.hosts:
+            return grant.lease_id, grant.provider
+    if grants:
+        return grants[0].lease_id, grants[0].provider
+    return "-", "-"
 
 
 def basic_credentials(header: str | None) -> tuple[str, str] | None:
@@ -388,6 +417,9 @@ class ConnectHandler:
         writer: asyncio.StreamWriter,
     ) -> Observation | None:
         started = time.monotonic()
+        peer_addr, peer_port = _peer(writer)
+        proxy_auth_present = request.header("Proxy-Authorization") is not None
+        log_lease_id, log_provider = "-", "-"
 
         def done(
             status: int,
@@ -396,10 +428,11 @@ class ConnectHandler:
             from_upstream: bool = True,
             proxy_error_code: str | None = None,
             exception_type: str | None = None,
+            tls_error_type: str | None = None,
         ) -> Observation:
             return Observation(
-                "-",
-                "-",
+                log_lease_id,
+                log_provider,
                 "connect",
                 host,
                 status,
@@ -407,6 +440,10 @@ class ConnectHandler:
                 from_upstream=from_upstream,
                 proxy_error_code=proxy_error_code,
                 exception_type=exception_type,
+                peer_addr=peer_addr,
+                peer_port=peer_port,
+                proxy_auth_present=proxy_auth_present,
+                tls_error_type=tls_error_type,
             )
 
         target = parse_connect_target(request.target)
@@ -419,12 +456,13 @@ class ConnectHandler:
         agent_id = self._tokens.verify_connect(*creds) if creds else None
         if agent_id is None:
             await self._refuse_407(writer, PROXY_AUTH_REQUIRED)
-            return done(407, authority)
+            return done(407, authority, from_upstream=False)
         try:
             grants = await self._grants(agent_id)
         except ProxyAuthError as exc:
             await self._refuse_407(writer, exc.code)
-            return done(407, authority)
+            return done(407, authority, from_upstream=False)
+        log_lease_id, log_provider = _observed_grant(grants, authority)
         if self._is_credential_host(authority, grants):
             return await self._terminate(
                 agent_id, host, port, authority, reader, writer, done
@@ -528,9 +566,13 @@ class ConnectHandler:
         await writer.drain()
         try:
             await writer.start_tls(ctx)
-        except (ssl.SSLError, OSError):
-            log.warning("credential proxy TLS handshake failed for %s", authority)
-            return done(TLS_HANDSHAKE_FAILED, authority)
+        except (ssl.SSLError, OSError) as exc:
+            return done(
+                TLS_HANDSHAKE_FAILED,
+                authority,
+                from_upstream=False,
+                tls_error_type=_tls_error_type(exc),
+            )
         while True:
             try:
                 request = await asyncio.wait_for(read_request(reader), IDLE_TIMEOUT_S)
