@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-12-11
+updated: 2026-12-16
 ---
 
 # Worker Lifecycle and Task Coordination Spec
@@ -33,7 +33,7 @@ Actors:
 | Worker agent | Claims tasks it can do, works on them, reports results. |
 | Human (dashboard) | Watches everything; answers decisions; can create/cancel tasks, scale pools, kill instances. |
 | Argus | Holds the state, enforces the rules below, runs the reconciler and reaper. |
-| NanoClaw worker (execution/delivery plane) | Dispatches implementation agents, maintains the task's isolated checkout and branch, runs project gates, commits, creates/updates its PR, monitors CI on the exact head, fixes findings, and returns structured completion to Argus. |
+| Native worker (execution/delivery plane) | Dispatches implementation agents, maintains the task's isolated checkout and branch, runs project gates, commits, creates/updates its PR, monitors CI on the exact head, fixes findings, and returns structured completion to Argus. |
 
 Argus is the control plane: it owns task creation/coordination, assignment and
 leases, task states/progress/results, retry/cancel/block/unblock, and worker
@@ -43,8 +43,8 @@ not alter the task/lease semantics below. A task-result `review` gate and the
 PR's own CI/review are distinct; neither implies the other. PR status must be
 tied to the exact reported head SHA. Merge remains with a human or existing
 repository policy unless a task or pinned delivery policy explicitly authorizes
-it; Argus grants no automatic merge authority. When authorized, the NanoClaw
-delivery worker may merge under the preconditions injected by `renderTask`
+it; Argus grants no automatic merge authority. When authorized, the delivery
+worker may merge under the preconditions injected into the task prompt
 (required checks green on the exact head, P1–P3 findings resolved, no
 force_merge or bypass); merge does not authorize manual Production operations.
 
@@ -368,17 +368,15 @@ Large outputs are never stored in `result`; it holds artifact references (3.12).
   agent that leaves holding a task, and an instance of a pool that is not
   draining ending for any other reason (crash, vanished container, a lost
   sibling, no registration).
-- A NanoClaw instance (one agent per instance) is kept alive by default
-  (pool `nanoclaw.keep_alive`, env `ARGUS_KEEP_ALIVE`): after an attempt it
-  closes that attempt's session, resets its per-attempt state, keeps
-  heartbeating while idle and claims the next ready task on the same instance
-  and agent id. Every attempt still gets its own session and workspace. A
-  crashed session ends only that attempt; a dead host still expires as `lost`.
-  Operator recycle and scale-down still drain: the agent leaves
-  (`POST /agents/me/leave`, reason `left`) and the host exits. With
-  `keep_alive: false` (one task per container) the agent instead leaves after a
-  clean attempt, so it is never reported `lost`; a crashed session stays silent
-  and still expires as `lost`.
+- A native worker (`argus-worker`) is kept alive by default (`worker.keep_alive`,
+  env `ARGUS_KEEP_ALIVE`): after an attempt it tears down that attempt's task
+  container, resets its per-attempt state, keeps heartbeating while idle, and
+  claims the next ready task on the same agent id. Every attempt still gets its
+  own ephemeral container and workspace. A crashed session ends only that
+  attempt; a dead supervisor still expires as `lost`. Operator drain still lets
+  the held task finish and then exits via `POST /agents/me/leave`. With
+  `keep_alive: false` (one task per run) the agent leaves after a clean attempt,
+  so it is never reported `lost`.
 - Defaults: heartbeat every 30 s, `lost` after 90 s of silence, reaper pass
   every 10 s.
 
@@ -410,9 +408,9 @@ instances and converges:
   Until confirmed, retain the slot, retry termination, and surface the unresolved
   instance to the operator. Replacement for that instance waits for confirmation
   and then starts only if occupied capacity is below desired and the cap.
-  Confirmation covers all instance-owned workloads, including NanoClaw agent
-  containers (3.8). Runtimes must propagate the Argus instance id to descendants
-  so the target can find and stop them even if their host has already exited.
+  Confirmation covers all instance-owned workloads. Runtimes that spawn
+  descendant containers must propagate the Argus instance id to descendants so
+  the target can find and stop them even if their parent has already exited.
 - Container confirmed exited → revoke its agent and bootstrap tokens and expire
   any remaining leases in the same transaction as recording termination, then
   replace it if still below desired. An idle or draining instance follows the
@@ -474,12 +472,12 @@ startup lock file guarantees there is only one. As built:
   with `requeue` of an instance that is already draining still releases them.
   Either way a task still held when the draining instance ends is released, not
   failed (3.4).
-- **Stale agent image.** A NanoClaw instance records the `agent_image` it was
-  started with. When no pool declares that image any more (a release repointed
-  the pool) the instance is `stale` (shown by `inspect_pool` and Fleet): its
-  agents are offered no claim, and the reconciler recycles it as above once none
-  of its agents holds a claimed task. Claimed or paused work is never killed or
-  requeued. A claim that still reaches runtime preparation from such a host
+- **Stale agent image.** When an instance records an `agent_image` that no
+  `worker` pool declares any more (a release repointed the pool), the instance
+  is `stale` (shown by `inspect_pool` and Fleet): its agents are offered no
+  claim, and the reconciler recycles it as above once none of its agents holds
+  a claimed task. Claimed or paused work is never killed or requeued. A claim
+  that still reaches runtime preparation on a disallowed base
   (`runtime_base_not_allowed`) is released without a failure and its checkpoint
   step is recorded `nothing_to_save`, so the next attempt is not fenced.
 - **Scaling API**: `POST /api/pools/{name}/scale`. Up to `max_replicas`,
@@ -494,11 +492,7 @@ startup lock file guarantees there is only one. As built:
   an operator restart that SIGTERMs it) is recorded as `stopped cleanly (0)`, and
   a draining instance (`draining = 1`) never counts, so neither puts the pool on
   start backoff.
-- **Descendants**: a runtime may own containers Argus did not start (NanoClaw's
-  agents). `runtimes.descendant_label/descendant_owner` identify them; they are
-  stopped with their instance, an instance stays `terminating` until none remain,
-  and ones whose instance is not live are stopped as orphans.
-- **Kubernetes target** (`target: kubernetes`, plain runtime only): one Pod per
+- **Kubernetes target** (`target: kubernetes`, `plain` runtime only): one Pod per
   instance in one namespace, named `argus-<instance id>` and carrying the same
   `argus.*` labels, so every rule above (idempotent start by name, confirmation
   only by listing, orphan sweep, crash-loop backoff) applies unchanged.
@@ -520,8 +514,8 @@ startup lock file guarantees there is only one. As built:
     there (`deploy/kubernetes/rbac.yaml`, a namespace-scoped Role). The one-time
     bootstrap token is in the Pod's env, readable by anyone who can read Pods in
     that namespace; it is single-use and expires.
-  - A NanoClaw host needs the node's Docker daemon and identical host paths, so
-    the `nanoclaw` runtime is not available on this target.
+  - Native `worker` pools run on a host-local Docker daemon via the launcher
+    and are not available on the Kubernetes target.
 - **Logs**: `GET /api/instances/{id}/logs?tail=N` reads the container's recent
   output live from the target; nothing is stored. Following logs in real time is
   a later addition.
@@ -537,17 +531,33 @@ and the image the Docker integration test scales (`make test-docker`).
 Provisioning has two independent axes, so N targets × M runtimes do not need
 N×M implementations:
 
-- **Target**: *where* a container runs. Two implementations cover the three
-  required forms:
+- **Target**: *where* an instance runs. Three implementations cover the
+  supported forms:
   - `docker`: the Docker Engine API. Local socket and remote host are the same
     code; only `DOCKER_HOST` differs (`unix://…`, `ssh://user@host`, or
     `tcp://…` with TLS).
   - `kubernetes`: one Pod per instance, created by Argus in a configured
     namespace (no CRD or operator in v1).
-- **Runtime**: *what* runs in the container and how it is wired to Argus
-  (image, env, mounts, how the agent learns its bootstrap token). v1 runtimes:
-  `nanoclaw` (3.8) and `plain` (any image that speaks the Argus API itself;
-  used for CI integration tests and custom workers).
+  - `inprocess`: asyncio tasks inside the Argus process, exclusively for the
+    built-in orchestrator (`builtin` runtime;
+    [built-in orchestrator](builtin-orchestrator.spec.md) 3.2).
+- **Runtime**: *what* runs and how it is wired to Argus (image, env, mounts,
+  how the agent learns its bootstrap token). Active `RuntimeKind` values:
+  - `plain`: any container image that speaks the Argus API itself (used for CI
+    integration tests and custom workers);
+  - `worker`: the host-native Python worker (`apps/worker/`, 3.8 and
+    [native worker](native-worker.spec.md)), launched by the host launcher;
+  - `builtin`: the in-process orchestrator loop (`target: inprocess` only).
+
+  `nanoclaw` is retired and removed from `RuntimeKind` (along with
+  `NanoclawOptions`, `ARGUS_NANOCLAW_*`, and the `nanoclaw-socket` /
+  `nanoclaw-sandbox` runtime specs). **Loader tolerance:** historical or
+  pre-migration SQLite rows whose `pools.runtime` is `'nanoclaw'` remain
+  readable and deletable on load (`fleet/service.py::_to_pool`): a system
+  orchestrator row loads as `builtin`/`inprocess`, and any other retired row
+  loads as `plain` with `desired_replicas = 0`, `max_replicas = 0`, stripped
+  `nanoclaw` config, and `nanoclaw:*` capabilities normalized to `worker:*`.
+  Writing a `nanoclaw` runtime is rejected.
 
 ```python
 class Target(Protocol):
@@ -685,493 +695,98 @@ as a managed pool of size 1 uses the same model: see
     head, not the agentic review comment.
   The merge and review values are computed by the code the claim and the merge helper
   use: the same settings functions as the claim's `auto_merge` and
-  `forge_agentic_review_required`, and `tasks/readiness.py`, the Python twin of
-  `taskAuthorizesMerge` / `taskMayMerge` / `forgeReviewPolicy`. The TypeScript helper
-  stays authoritative; both languages run the cases in
-  `packages/worker-tools/fixtures/merge-decision/cases.json`, so a divergence fails both.
+  `forge_agentic_review_required`, and `tasks/readiness.py` (tested against
+  `packages/worker-tools/fixtures/merge-decision/cases.json` alongside the
+  in-container worker tools so a divergence fails both).
   The dashboard shows them with the delivery state and offers no merge or approve action.
 
-## 3.8 NanoClaw runtime
+## 3.8 Native worker runtime
 
-*Built*: pool `runtime: nanoclaw` with `nanoclaw` options (`install_dir`,
-`instances_root`, `agent_image`, `onecli_url`, `docker_socket`, `user`,
-`group_add`); image and entrypoint in `deploy/nanoclaw-host`; details and
-constraints in [`integrations/nanoclaw/README.md`](../../integrations/nanoclaw/README.md).
+*Built*: pool `runtime: worker` with `WorkerOptions` (`agent_image`,
+`workspaces_root`, `checkpoint_dir`, `workspace_recovery_dir`, `keep_alive`,
+`repositories`), implemented by the host-native Python supervisor in
+`apps/worker/` (`argus-worker`) and the standalone container image in
+`deploy/worker-agent/` ([native worker](native-worker.spec.md)).
 
-NanoClaw is a single Node.js **host** process that itself spawns one Docker
-container per agent session, talking to it through per-session SQLite files
-(`inbound.db` / `outbound.db`). It keeps credentials out of agent containers by
-injecting them at the HTTPS layer (OneCLI Agent Vault or Iron Proxy), has a
-pluggable provider interface (Claude Code by default), supports user-added MCP
-servers, and is administered locally by the `ncl` CLI over a Unix socket (no
-HTTP admin API). See https://docs.nanoclaw.dev/concepts/architecture.
+The retired `nanoclaw` runtime (`RuntimeKind.NANOCLAW`, `NanoclawOptions`,
+`ARGUS_NANOCLAW_*`, `nanoclaw-socket`, `nanoclaw-sandbox`, `deploy/nanoclaw-host/`,
+`integrations/nanoclaw/`) has been removed. Historical `tasks`, `instances`,
+`events`, and `model_executions` rows are preserved, and loader tolerance keeps
+pre-migration `nanoclaw` pool rows readable and deletable (3.5).
 
-**One session per attempt.** Each attempt runs in its own NanoClaw session, so
-earlier tasks neither inflate its cost nor contaminate its replies
-([worker efficiency](../drafts/2026-10-24.worker-efficiency.draft.md) P3).
+Key runtime invariants for `worker` pools:
 
-- The Argus wiring uses `session_mode: "per-thread"`, and the channel declares
-  threads on its DM defaults and supports them. `init-argus-agent` sets the mode
-  on an existing wiring too, so every host start converges.
-- Every inbound message for an attempt (the task, a resend, a steer, an answer)
-  carries the thread id `argus:<task-id>:<attempt>`. NanoClaw therefore resolves
-  a new session, and a new container, for each attempt.
-- A reply belongs to the attempt only when it arrives on that attempt's thread. A
-  reply on any other thread is dropped and logged. This replaces the reply fence,
-  the scope notice and `/clear`; `ARGUS_FRESH_SESSION` goes away.
-- When the attempt ends, whatever the outcome, the channel stops the session's
-  container and marks the session `closed`. NanoClaw never resolves a closed
-  session again. Its directory stays on disk until the instance's workspace is
-  cleaned up. The session is closed before its container stops, so NanoClaw's
-  cross-session context never echoes it into, or backfills from it, a later
-  session. A container that does not stop is stopped with the runtime before
-  the next claim. On start, the channel also closes the top-level session of the
-  old shared wiring for the same reason.
-- Every claim is a new attempt, including the one after an answered `ASK`. That
-  attempt starts in a fresh session and learns the answer from the task's
-  decisions and continuation, not from the earlier conversation. Resuming the
-  task's own session across attempts is P4.
-- The worker's agent group runs with `cli_scope: "disabled"`. The worker never
-  uses `ncl`, and NanoClaw then leaves the `cli` and `scheduling` module
-  instructions (about 7.7 KB) out of the composed `CLAUDE.md`.
-- **PR attribution (host-derived).** A worker that opens its PR through the forge
-  gateway has no way to write the structured `pr_opened` progress kind, and its
-  `COMPLETE` must not be refused for that. Before refusing a PR deliverable for a
+- **Host-launcher-only provisioning.** The host launcher (`argus worker setup`)
+  registers the pool at `desired_replicas: 0` and supervises `argus-worker` on
+  the host; the API, MCP, and reconciler never start containers for a `worker`
+  pool (`409 worker_launch_host_only`; [worker launch](worker-launch.spec.md)).
+- **One ephemeral container per attempt.** `argus-worker` registers with a
+  bootstrap token, heartbeats with `AgentRuntime` (`worker_version`, `node_id`,
+  `features`), claims one task at a time, and spawns a fresh unprivileged task
+  container (`argus-worker-agent` or the resolved project runtime image) per
+  attempt with read-only root, tmpfs, CPU/memory/PID limits, and seccomp/AppArmor
+  profiles. No container mounts `/var/run/docker.sock`. On SIGTERM the supervisor
+  stops the container, flushes relays, and calls `leave` last; SIGUSR1 drains;
+  startup reaps orphan containers labelled for the instance.
+- **Attempt fencing and reporting.** `complete`, `fail`, `block`, and `ask` are
+  fenced by the claim's `(task_id, attempt)`. `stale_attempt`, `not_assignee`,
+  or `not_claimed` ends the attempt without another report; `409 already_paused`
+  on a repeated ask keeps the attempt paused with heartbeats renewing the lease
+  until the resume steer arrives.
+- **Results of any length and attachments.** `result.summary` holds at most
+  10 000 characters; longer completions upload the full text as the attempt
+  artifact `result-attempt-<n>.md` and complete with a bounded summary linking
+  the artifact id. Worker-attached files (`argus-task attach`) and knowledge
+  writes (`argus-task knowledge write`) pass through the host-side spool relay
+  so the task container never holds an Argus token
+  ([task helpers](task-helpers.spec.md) 3.10, 3.12).
+- **Credentials stay out of task containers.** `argus-worker` always claims
+  with `credential_delivery: "proxy"` ([credential proxy](credential-proxy.spec.md)):
+  raw provider API keys, OAuth tokens, and forge PATs remain in the API process
+  and are injected on the wire by the Credential Proxy. The task container
+  receives only an opaque lease token, the proxy CA, and non-secret sentinels.
+- **Repository credentials and forge delivery.** For tasks whose project
+  resolves a repository, the worker acquires a proxy-scoped repository lease
+  (`POST /tasks/{id}/repository/credential`), verifies access before starting
+  the model, and performs the initial checkout on the host through the proxy.
+  Repository identity normalizes one terminal `.git` (`/{owner}/{repo}.git/*`
+  for Git smart-HTTP and `/api/v1/repos/{owner}/{repo}/*` or GitHub paths for
+  REST). Forge helpers (`gitea-api.mjs`, `github-api.mjs`, `argus-task.mjs`)
+  enforce exact repository allowlists (`ARGUS_REPOSITORIES_JSON`), route through
+  the proxy (or the guarded host git bridge for Codex `bwrap` sandboxes), and
+  carry no raw credentials.
+- **PR attribution (host-derived).** Before refusing a PR deliverable for a
   missing PR, Argus binds the PR itself when exactly one PR of the project's
   repository is on the task's branch (`argus/task-<first 8 characters of the task
-  id>`) or at a head the attempt pushed. It records the artifact as `argus_event`
-  (host-derived), not `worker_reported`; an explicit report of the same PR is a
-  no-op, and with none or several candidates the refusal names what was searched
-  and found. State and checks still decide the gate
+  id>`) or at a head the attempt pushed, recording it as `argus_event`
   ([task deliverable](task-deliverable.spec.md) 3.4).
-- **Commit attribution (prompt plus enforcement).** The harness's system-level
-  instruction still forbids `Co-Authored-By:` (and other co-author or
-  attribution) trailers in commit messages workers create. It is installed into
-  NanoClaw's core canon `container/CLAUDE.md` (composed into `CLAUDE.md` for
-  the claude provider and `AGENTS.md` for codex on every spawn) and prepended
-  to every `argus-delegate` run. **Deterministic enforcement** (accident and
-  policy prevention, not a hostile-agent sandbox) applies on the worker image
-  normal paths only:
-  - **`/usr/local/lib/argus/bin/git`** is prepended to the session container
-    `PATH` (`patch-git-worker-attribution.py`). The composed `PATH` is that
-    directory, then the engine directory (`PNPM_HOME`, falling back to `/pnpm`;
-    skipped when the base `PATH` already lists it), then the base `PATH`, so
-    the engine CLIs the image installs resolve. Verify with
-    `docker exec <session> sh -c 'command -v codex'` (also `claude`,
-    `opencode`). The Codex harness app-server child
-    (`buildCodexProcessEnv`, patched by `patch-codex-cli-path.py`) gets the same
-    engine directory prepended to its forwarded `PATH` when that directory
-    exists and is not already listed; no `PATH` is fabricated otherwise.
-    **Login shells** (`bash -l` / `bash -lc`) re-read Debian `/etc/profile`,
-    which resets non-root `PATH` and would drop the wrapper and `/pnpm` without
-    a root-owned `/etc/profile.d/argus-worker-path.sh` initializer installed by
-    `Dockerfile.tools-layer` (same prepend order, idempotent, no duplicate
-    segments). Verify with `bash -lc 'command -v git'` as uid 1000 inside a
-    built tools-layer image.
-    Before spawning it, the harness creates `CODEX_HOME` and refuses with
-    `codex_credential_missing` when the gateway's sentinel `auth.json` is not
-    there ([Codex accounts](codex-accounts.spec.md), `patch-codex-credential.py`),
-    instead of letting the CLI exit with no credential.
-    Because the wrapper is first, `git commit`, `git push`,
-    `argus-task deliver`, and delegated executors that inherit `PATH` hit the
-    same wrapper. It refuses new commit messages that carry prohibited trailer
-    lines, and refuses a push when any **outgoing** commit (relative to the
-    remote ref being updated, or since the merge-base with the remote default
-    branch when the remote branch is new) still carries one. `git push --all`,
-    `--tags`, `--mirror`, and `--follow-tags` are rejected (fail closed).
-    Tag refspecs and other non-branch refspecs are rejected when the push
-    destination is a network URL (the remote's push URL, or the argument
-    itself when it is not a configured remote: http(s), ssh, scp-style, relative
-    paths, anything not local), because they would skip outgoing branch scans.
-    When the destination is a local path (an absolute path or `file:///`
-    URL), they are accepted, annotated tags included, with no tag-message or
-    history scan; branch refspecs to a local destination keep the outgoing
-    scan. Git errors while resolving the push range return an actionable error
-    instead of allowing the push. It does not rewrite messages, amend history on
-    its own, or strip trailers from commits that already exist on the remote.
-    **Open limitation:** if an engine executable is missing, NanoClaw's
-    upstream poll loop reports `Executable not found in $PATH` and acks the
-    batch as completed; this patch does not change upstream retry semantics, so
-    the task sees a generic run failure. Argus does not change this from this
-    repository.
-    The same wrapper pins the commit identity to the configured project
-    identity: `ARGUS_GIT_AUTHOR_NAME`/`ARGUS_GIT_AUTHOR_EMAIL` become author and
-    committer, and caller `GIT_AUTHOR_*`/`GIT_COMMITTER_*` variables, `--author`,
-    identity `-c` keys, and `git config` identity writes are rejected. The
-    reconciler passes the global `git.identity` setting into the pool container
-    as those two variables ([settings](settings.spec.md) 3.8). At claim the
-    task's effective project-over-global identity (`git_identity`) replaces
-    them in the worker's environment for that task only, then the pool value
-    returns; without either, the wrapper rejects commit-creating commands and
-    `push`.
-  - **`core.hooksPath`** on each task workspace points at
-    `/usr/local/lib/argus/git-hooks` (the image directory containing
-    `commit-msg`), so commits created without a `-m`/`-F` message (editor flow)
-    are checked too. Host-side workspace git keeps `core.hooksPath=/dev/null` on
-    every command so the channel never runs worker hooks.
-  - **Claude Code Bash** also runs `commit_attribution` through the existing
-    command guard when a one-liner passes `-m` text with a trailer
-    ([command guard](command-guard.spec.md)). The git wrapper rejects
-    `git commit --no-verify` and `-n`, and any `-c core.hooksPath=…` override
-    (fail closed). Host-side workspace git may still pass
-    `-c core.hooksPath=/dev/null`; that path does not use the worker wrapper.
-  - **Trust boundary:** production `argus-git` and the commit-msg hook use fixed
-    paths (`/usr/bin/git`, `/usr/local/lib/argus/commit_attribution.py`). Only
-    when `ARGUS_ATTRIBUTION_TEST_HOOKS=1` (tests and local harnesses) may
-    `ARGUS_GIT_REAL` or `ARGUS_COMMIT_ATTRIBUTION_PY` redirect execution; the
-    worker image does not set that flag.
-  - **Bypasses (documented, not fully preventable):** calling `/usr/bin/git`
-    directly, plumbing commands that create commits without going through
-    `commit`/`push`, non-Bash engines with no managed hook (Cursor, opencode,
-    Copilot, Codex without verified hooks), and any root-equivalent escape on
-    the host. Argus does not enforce this on human workflows outside the worker
-    image `PATH`. There is no supported worker opt-out environment variable.
-  - **Image permissions:** the tools layer creates `/etc/claude-code` and
-    `/usr/local/lib/argus` (including `bin/` and `git-hooks/`) with mode `0755`
-    so uid `1000` (`node`) can traverse them and read managed settings, run the
-    command guard, and source `argus-oom-priority.sh`. File modes stay `0644` /
-    `0755` as appropriate; credentials are not exposed.
-  Executor-only CLIs (Cursor/`agent`, `opencode`, `copilot`, and delegated
-  `codex`/`claude`) still rely on the `argus-delegate` prefix when they never
-  load the harness project document; the git wrapper and hook cover their shell
-  git use when `PATH` and the workspace hook apply.
-
-The Argus-installed NanoClaw overlay imposes no wall-clock or heartbeat-age
-ceiling on a running container: a quiet or long-running session remains valid
-to NanoClaw. Argus alone ends an attempt, and only after the task has shown no
-progress, output or activity for `ARGUS_STALL_FAIL_S` ([stall
-visibility](stall-visibility.spec.md) 3.6).
-The reconciliation sweep kills only for a stale message-scoped processing
-claim whose heartbeat has not advanced beyond that claim; a declared Bash
-timeout widens only that claim's tolerance. This is separate from Argus's
-wall-clock task/lease timeout in 3.2/3.3.
-
-A **vanished** session is different from a quiet one. Once the channel has seen
-a session container for the injected task, if none remain for 90 s and no reply
-has arrived (and it is not mid-recycle or mid-resend), it fails the attempt with
-`reason: session_lost`, naming the container, exit code and a short redacted log
-excerpt ([stall visibility](stall-visibility.spec.md) 3.1), and `oom_kill: true`
-only when Docker's structured state of that same container says `OOMKilled` with
-exit 137 ([failure classes](failure-classes.spec.md) 3.2.1). The full bounded
-tail is the `stderr-tail` artifact and the inline excerpt is capped at 2 KiB
-(3.12.1). On a transient error the channel keeps the task and the next
-heartbeat (which renews the lease) repeats the same fail, one in flight at a
-time, never after a `409` or once Argus ends the claim; Argus then applies the automatic resume rule
-([failure classes](failure-classes.spec.md) 3.2). Heartbeats also carry
-per-lease `activity_at` so Argus can flag a quiet claim without killing it.
-
-When Argus ends the channel's claim (a heartbeat rejects the pair: released,
-expired, reassigned), the channel stops the run: it forgets the task, so a late
-reply is dropped instead of reported, stops the session containers (the same
-stop as an account rotation) before it claims again, and leases its accounts
-afresh for the next task. It reports nothing for the abandoned attempt; a reply
-that does reach Argus first gets `409` and is dropped.
-
-When the channel rotates the engine account after a limit or expired auth, it
-stops the old session container and waits for its exit before resending the same
-task attempt, so the new container gets the new account's credential stubs
-([codex accounts spec](codex-accounts.spec.md)); a container that will not stop
-fails the attempt instead of receiving the task.
-
-For repository-backed tasks, NanoClaw is the execution/delivery plane. A task
-completion should include worker-reported repository, branch, base/head SHA,
-commit(s), PR number/URL/state, project-gate results, and CI/review status tied
-to that exact head. These are observations reported to Argus, not independently
-verified by the control plane. Non-code tasks need not carry PR metadata.
-
-### Repository credentials and Gitea delivery
-
-Repository access is separate from engine and executor accounts: it is the
-project's [forge integration](forge-integrations.spec.md). For any task whose
-project resolves a repository, NanoClaw fetches that credential for its attempt
-(`POST /tasks/{id}/repository/credential`), applies OneCLI secrets, and runs
-preflight before injection ([project code
-availability](project-code-availability.spec.md)). Preflight requires **write**
-when the task lists `repository:write`, otherwise **read**. Push, forge mutation,
-and checkpoints stay on `repository:write` only. The provider is `gitea`, or
-`github` for a github.com repository ([GitHub repositories](github-repositories.spec.md)).
-After the task, NanoClaw unassigns both OneCLI repository secrets; there is no
-Argus lease to release. Tasks on `global` or projects without a configured
-repository fetch no repository credential.
-
-Before the task is injected, the host proves the credential works in an ephemeral,
-model-free preflight session of the same agent group, driver, image and gateway lease as a
-worker session ([failure classes](failure-classes.spec.md) 3.3.1); the host process has no
-OneCLI proxy and probes nothing itself. Installing or upgrading a host (`install.sh`)
-copies `argus-repo-preflight.ts` (and its tests), exports `ensureGatewaySession` and `startupAdoptionDone` (`patch-gateway-session-export.py`, `patch-startup-adoption-gate.py`, both fail-closed on an upstream change), wires it in `fromEnv` (the host must be rebuilt: a `container-runner.js` without either export makes every preflight fail closed with an instruction to reinstall and rebuild), and places `gitea-api.mjs` and
-`github-api.mjs` in both `src/channels` and `dist/channels` (`tsc` copies no `.mjs`).
-The agent image must carry a helper that has `repo-preflight`, so a rollout rebuilds the
-image or tools layer first. Canary on one worker before the rest, with a real repository
-and a real OneCLI account: a task for the allowlisted repository must pass the preflight,
-a revoked or read-only credential must block with `env_repository_unreachable`, and no
-`preflight-*` container may remain (`docker ps -a --filter label=argus-preflight=1`).
-
-Least privilege is preferred: use a dedicated Gitea bot/service identity with
-permissions limited upstream to the configured repository when one is
-available. For the accepted deployment, the operator cannot create a bot
-account and has chosen the existing personal Gitea PAT for both REST and Git.
-This personal-PAT fallback is permitted by that operator decision; it is not a
-repo-scoped PAT and retains the user's Gitea account permissions. Do not imply
-that proxy path scoping narrows those upstream permissions.
-
-The operator adds the project's Gitea token as its forge integration (Setup →
-Integrations, kind forge: the username and the token; [forge
-integrations](forge-integrations.spec.md) 3.2). The username is required for Git
-smart-HTTP Basic authentication. The token goes to the SOPS-backed secret store
-and the row keeps only the `sops:` reference; the token field is a password input
-and is never shown again. The project's repository (its record, else the
-NanoClaw pool's `nanoclaw.repositories` map) decides the host.
-A github.com repository instead uses a `github.com` forge integration (a
-fine-grained token, no username), injected as Bearer on `api.github.com` and Basic
-on `github.com` Git; see [GitHub repositories](github-repositories.spec.md).
-The NanoClaw host writes two `generic` secrets to OneCLI 1.42, both scoped to the exact Gitea host:
-the REST secret matches only `/api/v1/repos/{owner}/{repository}/*` and injects
-`Authorization: token <PAT>`; the Git smart-HTTP secret matches only
-`/{owner}/{repository}.git/*` and injects `Authorization: Basic <base64(username:PAT)>`.
-The latter is created only in the trusted host-side lease mapper and is stored only in OneCLI's
-encrypted secret store. Both are injected only through the OneCLI egress proxy, for the exact
-configured Gitea host and allowlisted repository API/Git paths; the raw PAT never enters task data,
-model prompts, agent environment/files, process arguments, logs or artifacts. Base64 is encoding,
-not encryption. Path scoping is a compensating control at the trusted proxy boundary, not a
-restriction on the personal PAT itself; residual risk remains if that proxy/admin boundary is
-bypassed. The official API contract documents the
-`token` scheme, while Gitea's Git-over-HTTP flow uses Basic with the service username and PAT as
-password ([Gitea 1.26 API authentication](https://docs.gitea.com/api/1.26/)); the target
-deployment version is not configured in this repository and must be confirmed during operator
-provisioning.
-Both patterns are repository-specific, and the worker's API helper separately enforces its exact
-URL allowlist. Prefer the repo-limited bot identity when available; this deployment's personal PAT
-is explicitly accepted only through SOPS and exact OneCLI host/path injection for the allowlisted
-repository. Argus admin/API tokens and Hermes/model-provider credentials are forbidden for
-repository access.
-For repository identity, configuration may use either `/owner/repository` or
-`/owner/repository.git`. Normalize exactly one terminal `.git` from the
-repository component for REST API paths and allowlist comparisons; pass the
-worker a canonical HTTPS clone URL ending in one `.git`. The REST rule uses
-`/api/v1/repos/{owner}/{repository}/*`; the Git rule uses the exact normalized
-remote prefix `/{owner}/{repository}.git/*`. Never derive either rule from the
-un-normalized suffix or use a broad `repository*` match. Thus both configured
-forms yield the same REST identity and Git remote, while lookalike repositories
-remain rejected by exact normalized allowlist comparison.
-OneCLI's documented generic-secret field is `injectionConfig`, and its path
-matcher supports a single pattern with `*` wildcard forms ([OneCLI 1.42 secret
-service](https://github.com/onecli/onecli/blob/v1.42.0/packages/api/src/services/secret-service.ts),
-[path-matching contract](https://trybrowzer.com/docs/onecli/credential-injection/injection-modes-reference#path-matching)).
-Do not use a `/**` suffix for Git paths: OneCLI 1.42 `path_matches` treats that as segment
-wildcards and it does not match real smart-HTTP paths such as
-`/{owner}/{repo}.git/info/refs`; injection silently skips and Git sees no `Authorization`.
-Git also does not honor `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS` for HTTPS verification.
-The Argus NanoClaw install sets `GIT_SSL_CAINFO` to the same combined gateway CA bundle path
-as `SSL_CERT_FILE` when mounted (otherwise the gateway-only CA path from OneCLI container
-config), so `git clone`/`git fetch` through the proxy trust the MITM CA without disabling
-verification. The Codex agent-runner rebuilds child process env from
-`CODEX_ENV_ALLOWLIST` in `container/agent-runner`; the Argus install overlay must keep
-`GIT_HTTP_PROXY_AUTHMETHOD=basic` and `GIT_TERMINAL_PROMPT=0` alongside the gateway
-`GIT_SSL_CAINFO` and proxy variables so Git authenticates to the OneCLI SDK tunnel, plus
-`CURSOR_CONFIG_DIR` and `XDG_CONFIG_HOME` so `argus-delegate` can materialize the gateway's
-HTTP/1.1 Cursor stubs into a writable config dir, and `ARGUS_REPOSITORIES_JSON` so
-`argus-gitea-api` sees the same project-to-URL allowlist as the NanoClaw host, while still
-dropping raw provider secrets (API keys, tokens). The fleet sets `ARGUS_REPOSITORIES_JSON`
-on the NanoClaw host container only; `install.sh` copies it into the agent container's
-`contributedEnv` when composing a session. Inspecting `Docker` container `Config.Env` or
-running `docker exec git` is not sufficient: those see the container entry env, not the
-filtered env Codex passes to `tools.exec_command`; acceptance requires a `repository:write`
-task whose engine performs a native HTTPS `git clone`/`fetch` with no `git config` CA or
-proxy overrides. Repository credentials remain scoped to `…/repo.git/*`
-only while the `repository` lease is held; release removes OneCLI assignments (a post-task
-probe must not be mistaken for a live-task failure). Workers clone at runtime over HTTPS
-via the injected proxy; project toolchain images do not bake source repositories.
-It reconciles the complete currently-held engine/executor/repository lease set (including both
-repository secrets, and both alias secrets when a GitHub lease also covers GitHub's verified
-letter-case spelling, [GitHub repositories](github-repositories.spec.md) 3.3)
-because OneCLI's set-secrets endpoint replaces assignments, and the
-agent-list endpoint does not report assignments.
-Repository-write pools must also have managed engine accounts (an OneCLI URL)
-so the worker has a known base lease set; it fails closed rather than changing
-OneCLI assignments when that set is unavailable.
-The host retains OneCLI
-admin access; the agent container has only the existing egress-proxy route,
-never the OneCLI admin API or raw token. Git/REST use HTTPS through the proxy,
-not SSH credentials. The worker API helper has no token parameter, verifies an
-exact repository allowlist, supports PR create/read/update and CI status reads
-tied to the PR head SHA (`create --repository URL --title T --head BRANCH --base
-BASE [--body TEXT | --body-file PATH]`, `update --repository URL --number N
-[--title T] [--base BASE] [--body TEXT | --body-file PATH] [--state open|closed]`; `renderTask`
-tells workers these exist; `--body-file` reads a regular file of at most 256 KiB
-so long PR bodies need no shell quoting and `--body` together with it is refused), plus read-only `issue-get` (issue tracker item by
-number) and `list-prs` (paginated PR list with explicit `--state` and capped
-`--limit`). The `get` command is pull-request-only; a 404 on `get` does not
-imply auth failure when the tracker number is an issue — use `issue-get`.
-The helper also covers issues, labels, comments, PR commits/files/diff/reviews, commit
-statuses, Actions runs/jobs/logs/artifacts and `review-findings` (the agentic review for
-the exact head SHA), with classified exit codes, GET-only retries and readback after every
-mutation; see [the Gitea helper spec](gitea-helper.spec.md).
-A retry of PR creation returns an existing open PR for the same source branch and
-base rather than creating a duplicate. `updatePullRequest` does not accept a
-merge flag; authorized delivery merges use the Gitea pull-request merge REST
-endpoint through the same allowlisted OneCLI-proxied `GiteaApi.request` path as
-other helper calls. The helper uses an Undici proxy dispatcher for Node fetch
-(no direct-network fallback). The image overlay installs this helper and its
-pinned Undici dependency. Configure the same project-to-repository allowlist in
-the worker container as `ARGUS_REPOSITORIES_JSON`; without it the helper fails
-closed.
-
-The secret must not appear in task spec/result, model prompt, agent
-environment/files, process arguments, logs, or artifacts. Argus receives only
-non-secret delivery metadata. The injected task contract (`renderTask`) forbids
-merge by default and states preconditions when a task sets
-`input.delivery.allow_merge` to boolean `true` or when pinned project delivery
-policy in knowledge authorizes it (spec prose alone is not a programmatic grant).
-
-Consequences for Argus:
-
-- **The unit Argus provisions is a NanoClaw host, not an agent container.**
-  One Argus instance = one NanoClaw host container (with access to the Docker
-  daemon) running exactly **one** agent group, which registers with Argus as one
-  agent. **This is a decision, not a missing feature**: isolation is a goal, so
-  agents never share a NanoClaw host process, working directory, vault identity
-  or container namespace. `agents_per_instance` is therefore fixed at 1 for this
-  runtime (the pool validation enforces it); more capacity means more instances.
-- **The Docker socket is the remaining isolation gap, and sandboxing closes it.**
-  With `docker.runtime` set (e.g. `sysbox-runc`) the host gets no socket and runs
-  its own daemon, so each instance is isolated from the Docker host and from its
-  siblings. A dedicated Docker host per pool (`docker.host`) adds a VM boundary on
-  top and is the recommended hardening for untrusted workloads. Without
-  `docker.runtime` the socket is mounted and root-equivalent on that host.
-  Mounting the socket via `PUT`/`PATCH /api/pools/{name}` (or a template that
-  yields a socket pool) requires the process-level opt-in
-  `ARGUS_NANOCLAW_ALLOW_DOCKER_SOCKET=true`; without it the upsert is refused
-  (`403 docker_socket_not_allowed`). Configuring `docker.runtime` together with
-  `nanoclaw.docker_socket` (or `user`/`group_add`) is rejected (`422`).
-- **Every runtime container Argus starts is hardened on the Docker target:**
-  `--cap-drop=ALL`, `no-new-privileges`, a read-only root filesystem with small
-  tmpfs mounts (`/tmp`, `/run`, …; sandboxed NanoClaw also gets scratch for an
-  inner dockerd), and a PID limit (2048 plain, 4096 NanoClaw host). Per-instance
-  working directories are prepared on the host when the daemon shares this
-  filesystem; on a remote daemon a one-shot container mounts only the parent
-  directory and runs `mkdir`/`chown` as argv (no shell).
-- **Argus ships a NanoClaw channel** (`integrations/nanoclaw/argus.ts`,
-  TypeScript, installed into a NanoClaw checkout by `install.sh`; NanoClaw has no
-  plugin loader). It is a native channel adapter in the host process, modeled on
-  NanoClaw's CLI channel, and keeps the agent's Argus token host-side:
-  1. Registers with its bootstrap token and heartbeats, renewing the lease on the
-     task it holds.
-  2. Long-polls `POST /api/tasks/claim` in code (no LLM loop burns tokens
-     polling), one task at a time.
-  3. Injects the claimed task (spec, acceptance, pinned knowledge bodies,
-     reply instructions, repository delivery/merge rules when applicable, and
-     the mandatory `argus-delegate` implementation contract from `renderTask`)
-     as an inbound message, waking the agent container.
-     With a structured checklist, each acceptance criterion is rendered with its
-     `ac-*` id inside the untrusted task-data frame, and one trusted line states
-     the completion contract: the `COMPLETE` payload carries
-     `checklist: [{id, status, evidence}]`, one entry per listed id and no others;
-     `status: done` needs non-empty `evidence` naming the command and its real
-     output; prose in the summary is not evidence. Without a structured checklist
-     no ids are invented. A `COMPLETE` the server rejects as `acceptance_unmet` gets an
-     `[Argus]` message listing the ids still open (all ids when none is known) and
-     the same shape, to complete again in the same attempt.
-     A `COMPLETE` that carries no usable checklist entries (prose, or JSON without a
-     `checklist`) while a structured checklist has open items is not sent: the
-     channel replies once per attempt (and only below the resend limit) with the
-     open ids and the exact `COMPLETE:` JSON form. It never reads prose as
-     satisfaction. If the worker repeats it, or the limit is hit, the `COMPLETE`
-     goes through and the server leaves every item unverified.
-  4. Turns replies into Argus calls: a plain reply is a progress note;
-     `COMPLETE:`/`FAIL:`/`ASK:` prefixes complete, fail, or ask. The directive
-     is read at the start of the first non-blank line (a reply that is exactly
-     `<message to="argus">…</message>`, NanoClaw's outbound envelope, is unwrapped first
-     and its inner text read the same way; a reply starting with any other `<message`
-     tag that reads like a directive gets a corrective `[Argus]` message and a
-     warning log, never silent progress), tolerating markdown
-     decoration around it (`**FAIL:**`, `> FAIL:`, `- FAIL:`, `` `FAIL:` ``) and,
-     for an upper-case keyword, ` - `/` – `/` — ` as the separator (`FAIL - why`).
-     Also `ASSIST: [resource:] text` (technical assistance; the resource `pr-merge`
-     marks a request to merge the worker's PR, which Argus closes itself when the
-     PR merges elsewhere, [task delivery](task-delivery.spec.md) 3.7) and the scoped
-     `ASK on <task-id>:` for the task in flight only ([task
-     continuation](task-continuation.spec.md) 3.8).
-     The rest of the reply, including further paragraphs, is the text. A 409
-     drops the reply and moves on (the task is no longer ours). A turn that ends
-     with no directive at all is left to the server: the lease lapses or the
-     attempt deadline passes, and the reaper requeues it with a structured
-     reason (3.3).
-  **Results of any length.** `result.summary` holds at most 10 000 characters. A
-  `COMPLETE:` reply within that is sent as the summary. A longer one is never
-  truncated silently or dropped: the channel uploads the **whole** text as the
-  artifact `result-attempt-<n>.md` (UTF-8, `text/markdown`; existing artifact
-  contract, bound to the attempt it holds), then completes with a bounded summary:
-  the beginning of the response, a note giving the artifact id, size and SHA-256, and
-  `result.artifacts = [id]`. A retried delivery reuses the artifact already uploaded
-  for the attempt (same SHA-256; a different body under the same name gets a
-  `-<sha8>` name), so it never duplicates one. Errors are classified: a lost lease
-  (409) drops the reply; transient failures (network, 5xx, 429) are retried; a
-  permanent rejection (other 4xx) fails the attempt with the reason instead of
-  leaving the task claimed forever. **Attachments:** files the agent attaches to any
-  reply while a task is held (NanoClaw's outbox) are uploaded the same way, under
-  their own sanitized names, and listed in the completion's `result.artifacts`; one
-  that cannot be stored is named in the summary instead of vanishing. **Knowledge
-  pages:** a `knowledge` task's page is written by the worker with `argus-task
-  knowledge write`, served by the same host bridge as `argus-task attach` in both the
-  NanoClaw channel and the native worker, and recorded as the worker's own so the
-  deliverable gate is met ([task helpers 3.12](task-helpers.spec.md)). Error text is always the server's real message
-  (validation errors included), never `[object Object]`.
-- **MCP is the alternative reply path**: the Argus MCP endpoint (3.7) can be added
-  to an agent group as a user MCP server for richer tools (knowledge, accounts),
-  at the cost of giving the agent container an Argus token, which the channel's
-  text protocol avoids.
-- **Credentials never enter agent containers.** Argus is the source of truth
-  for credentials (3.9). When a session leases an account, the module loads
-  that credential into NanoClaw's gateway, which injects it at the HTTPS layer;
-  the gateway is a sink, not a second store. Raw secrets never travel through
-  task payloads.
-  An `anthropic` credential document is read as `api_key`, `oauth_token`, or Claude
-  Code's own `claudeAiOauth.accessToken`; an access token already past its
-  `expiresAt` is refused (the channel does not refresh OAuth tokens), never applied.
-
-*Native worker (Phase 3a).* `runtime: worker` with `worker` options
-(`agent_image`, `workspaces_root`, `checkpoint_dir`, `workspace_recovery_dir`,
-`keep_alive`, `repositories`) is a pool runtime beside `nanoclaw`
-([native worker](native-worker.spec.md) §3.3; SQLite check widened by migration
-0104, existing rows copied unchanged). It is defined and validated only:
-`_scale` starts no instance for it and `container_spec` refuses it with "native
-worker launch is not available in this build". Every NanoClaw-only branch
-(descendant labels, install-dir check, model policy env, workspace cleanup,
-disk-guard pause, retention, termination preserve) keeps its meaning for
-`nanoclaw` and takes no action for `worker` until the launcher exists.
-
-*Native worker (Phase 3b).* `apps/worker/` implements this lifecycle from the host
-side, over the REST API unchanged: register with a bootstrap token, heartbeat with
-`AgentRuntime` (`worker_version`, `node_id`, `features`), claim one task at a time,
-and report `complete`, `fail`, `block` and `ask` fenced by the claim's attempt. An
-answer of `stale_attempt`, `not_assignee` or `not_claimed` ends the attempt without
-another report; `409 already_paused` on a repeated ask keeps it, with the lease
-renewed by heartbeat, until the resume steer arrives. SIGTERM stops the container,
-flushes the session and calls `leave` last, so no heartbeat follows it; SIGUSR1
-drains. A restart removes containers still labelled for the instance. Engine
-sessions arrive in 3c.
+- **Commit attribution and git identity.** The standalone image installs
+  `/usr/local/lib/argus/bin/git` ahead of `/usr/bin/git` on `PATH` (including
+  login shells via `/etc/profile.d/argus-worker-path.sh`), sets
+  `core.hooksPath` to `/usr/local/lib/argus/git-hooks` on task workspaces, and
+  checks one-liners in `command_guard.py`. It rejects prohibited co-author or
+  attribution trailers on commit and outgoing push, pins author/committer
+  identity to `ARGUS_GIT_AUTHOR_NAME`/`ARGUS_GIT_AUTHOR_EMAIL`, and rejects
+  `--no-verify`, `-n`, and `-c core.hooksPath=…` overrides (host-side workspace
+  git runs with `-c core.hooksPath=/dev/null`).
+- **Hardened `plain` containers.** Every container the reconciler starts on the
+  Docker target (`plain` runtime) gets `--cap-drop=ALL`, `no-new-privileges`, a
+  read-only root filesystem with bounded tmpfs mounts, and a PID limit (2048).
 
 ## 3.9 Account pool and fallback
 
-*Built for NanoClaw* (`integrations/nanoclaw/argus-accounts.ts`): the channel
-leases an account, writes its credential into the OneCLI vault as one secret per
-agent group (selective mode), reports exhaustion when the agent's failure notice
-carries the provider's `Rate limit`/`Out of credits` message, switches the secret's
-value to the next account, and re-sends the task. Details and limits in
-`integrations/nanoclaw/README.md`.
+*Credential delivery*: native workers (`apps/worker/`) always request leases
+with `credential_delivery: "proxy"` ([credential proxy](credential-proxy.spec.md)
+3.1): the lease carries an empty `credential`, and `proxy` provides an opaque
+token and base/CONNECT URLs on the API's Credential Proxy (`409
+credential_proxy_disabled` when the proxy is off). The lease row has a `proxy`
+flag (migration 0103); such a lease is one per claim, is never reused, and ends
+with the lease paths below plus the end of the task's claim, each recording
+`account.lease_released`.
 
 Provider `custom` (an OpenAI-compatible endpoint) is specified in
 [custom accounts](custom-accounts.spec.md); `accounts.config` (migration 0027) holds
 its non-secret settings and a lease returns them as `settings`.
-
-A lease request may opt in with `credential_delivery: "proxy"`
-([credential proxy](credential-proxy.spec.md) 3.1): the lease then has an empty
-`credential`, and `proxy` carries an opaque token and a base URL on the API's
-credential proxy (`409 credential_proxy_disabled` when the proxy is off). The
-lease row has a `proxy` flag (migration 0103); such a lease is one per claim, is
-never reused, and ends with the lease paths below plus the end of the task's
-claim, each recording `account.lease_released`. The default and NanoClaw
-responses are unchanged.
 
 Agents run on subscription or API accounts (Claude, Codex, Cursor, …) that hit
 usage limits. Argus owns the **account registry and leasing** (in SQLite) and
@@ -1219,8 +834,9 @@ database never holds a secret.
   [global account selection](account-selection.spec.md)): Argus picks the
   highest-priority usable account across all providers (ties: least-leased, then
   provider, name, id; `runtime_providers` only states what the runtime can apply,
-  the retired `providers` list is ignored) and returns it **with its credential**. That response is how a plain-runtime worker gets
-  the secret; the NanoClaw module instead loads it into the gateway (3.8). An
+  the retired `providers` list is ignored) and returns it **with its credential**
+  (or, when `credential_delivery: "proxy"` is requested by native workers, with
+  an opaque Credential Proxy token instead of the raw secret). An
   agent holds at most one lease per role (`engine`, the default: the account its
   harness runs on; `executor`: the account a CLI it delegates to uses, see
   [codex accounts](codex-accounts.spec.md)); leasing again replaces the lease of
@@ -1348,7 +964,7 @@ inbox. Chat notifications are a later, optional integration (single-node 3.5).
 
 | Output | Example | Home |
 | --- | --- | --- |
-| Progress notes | "tests written, fixing 2 failures" | `POST /tasks/{id}/progress` with a message and optional percent. Latest note on the task row, history in `events` (`task.progress`), shown live on the dashboard. A progress post is a worker write (3.3) and also renews the lease. Rate-limited per task (one per 10 s, `429` otherwise). The NanoClaw channel reads a leading `NN%` in a plain reply as that percent ([task continuation](task-continuation.spec.md) 3.8). |
+| Progress notes | "tests written, fixing 2 failures" | `POST /tasks/{id}/progress` with a message and optional percent. Latest note on the task row, history in `events` (`task.progress`), shown live on the dashboard. A progress post is a worker write (3.3) and also renews the lease. Rate-limited per task (one per 10 s, `429` otherwise). |
 | Container log tail | last bytes of agent stdout/stderr | Bounded attempt-level artifact `stderr-tail` (3.12.1). Live streaming via `Target.logs` is unchanged and applies only while the container exists; the stored tail does not replace it. |
 | Artifacts | files, diffs, reports, transcripts | `POST /tasks/{id}/artifacts?attempt=&name=` with the raw body, by the lease holder, before completing; listed by id in `result.artifacts`. A worker without Argus credentials stores a report or delegate output with `argus-task attach`, which the channel uploads and verifies on its behalf and returns as a receipt ([task helpers 3.10](task-helpers.spec.md)); the channel lists the IDs it recorded in `result.artifacts`. Stored under `/data/artifacts/tasks/<task_id>/<attempt>/<name>`, immutable, with size (`ARGUS_ARTIFACT_MAX_BYTES`, default 100 MB) and SHA-256 recorded. Bytes are staged to a temporary file outside the write transaction; a short transaction then checks the lease, records the row, and renames the file into place (single-node 3.4). |
 | Attachments | orchestrator input or evidence | `POST /tasks/{id}/attachments` by an orchestrator or admin, no lease, task-level (attempt 0) ([MCP operations 3.2](mcp-operations.spec.md)). Readable by managers only unless attached with `worker_readable=true`; then any worker holding a lease grant on the task can list, read and verify it, list it in `GET /tasks/{id}/inputs` and post receipts (`POST /tasks/{id}/inputs/{artifact_id}/receipt`, attempt-fenced like progress). Never accepted in `result.artifacts`. A worker that materializes inputs advertises the `task-inputs` capability and feature ([task inputs](task-inputs.spec.md)). |
@@ -1357,9 +973,10 @@ inbox. Chat notifications are a later, optional integration (single-node 3.5).
 
 ([research](../research/2026-10-29.harness-stderr-tail.research.md))
 
-- **Artifact.** Name `stderr-tail`, attempt-level, written by the NanoClaw
-  runtime hook (3.8) when the container exits or the session is lost, and on
-  failure and completion paths that have a tail. Only the last bytes are kept.
+- **Artifact.** Name `stderr-tail`, attempt-level, written by the native worker
+  `stderr_tail` relay (`apps/worker/src/argus_worker/relays/stderr_tail.py`)
+  when a task container exits or a failure/completion path has a tail. Only the
+  last bytes are kept.
   Stored under the usual artifact path
   (`/data/artifacts/tasks/<task_id>/<attempt>/stderr-tail`) with `truncated`,
   `complete`, `bytes`, and `redaction_version` recorded as parameters of the
@@ -1392,25 +1009,16 @@ inbox. Chat notifications are a later, optional integration (single-node 3.5).
   record the log cause applies as before. The internal orchestrator's chat
   reply names it the same way, bounded by the turn's start
   ([internal orchestrator](internal-orchestrator.spec.md) 3.1).
-- **Verification boundary.** Implemented in the NanoClaw hook
-  (`integrations/nanoclaw/argus-stderr-tail.ts`) and covered offline: unit
-  tests for the caps, the code-point cut, and redaction before the cap, and
-  channel tests with a fake Docker runner and a scripted Argus
-  (`argus-stderr-tail.test.ts`); API tests for the read rule (holder and
+- **Verification boundary.** Implemented in `apps/worker/src/argus_worker/relays/stderr_tail.py`
+  and covered offline: unit tests for the caps, the code-point cut, and
+  redaction before the cap; API tests for the read rule (holder and
   managers read, a non-leased worker gets `403 not_leased`) and for the tail
   never reaching `/events` (`test_stderr_tail_read_scope.py`). Not yet verified
-  live: capture from a real Docker daemon and NanoClaw session (stream order,
-  `docker logs` limits on a real container).
+  live: capture from a real Docker daemon and live container session.
 
 # 4. Open Questions
 
-1. **NanoClaw** ([research](../research/2026-10-14.nanoclaw-integration.research.md)):
-   an Argus channel is feasible (messages can be injected without a chat
-   platform); credential switching is per agent group through OneCLI 1.42.0 and
-   unverified on a running session; a NanoClaw host needs the Docker CLI and
-   identical host/container paths for its mounts, and there is no Kubernetes
-   driver, so the `nanoclaw` runtime is Docker-target only for now.
-2. **Exhaustion signals per provider**: which errors and headers reliably mean
+1. **Exhaustion signals per provider**: which errors and headers reliably mean
    "quota exhausted until T" for Claude subscriptions, Codex, and Cursor?
 
 # 5. Constraints
@@ -1453,14 +1061,14 @@ Build order, each step shippable and testable on its own:
    and Argus restart during termination or an ambiguous start; unresolved
    instances retain capacity and replacements wait for confirmed termination.
 10. **MCP endpoint** over the same operations.
-11. **`nanoclaw` runtime + Argus module** (3.8), after a spike on 4.1.
+11. **Native `worker` runtime** (`apps/worker/`, 3.8 and [native worker](native-worker.spec.md)).
 12. **`kubernetes` target.**
 
 `argus_core` holds the state enums, transition table, and Pydantic models shared
-by the API, the MCP layer, and any Python worker SDK.
+by the API, the MCP layer, and `apps/worker`.
 
 ## Verification boundary
 
-- Commands: `uv run pytest -q -p no:cacheprovider packages/core/tests/test_transitions.py apps/api/tests/test_task_release.py apps/api/tests/test_reaper_resilience.py apps/api/tests/test_stderr_tail_read_scope.py`; `make test` runs the rest, including `integrations/nanoclaw/argus-stderr-tail.test.ts`.
-- Verified: unit and fake-API level for the state machine, release, reaper and stderr-tail read rule; the stderr-tail channel is tested with a fake Docker runner and a scripted Argus.
-- Not verified: the full lifecycle against a real Docker daemon (`make test-docker`) and live NanoClaw sessions, real harness CLIs, and production. Stderr-tail capture from a real container is not yet verified live.
+- Commands: `uv run pytest -q -p no:cacheprovider packages/core/tests/test_transitions.py apps/api/tests/test_task_release.py apps/api/tests/test_reaper_resilience.py apps/api/tests/test_stderr_tail_read_scope.py`; `make test` runs the rest, including `apps/worker/tests/`.
+- Verified: unit and fake-API level for the state machine, release, reaper, native worker relays, and stderr-tail read rule.
+- Not verified: the full lifecycle against a real Docker daemon (`make test-docker`), real harness CLIs, and production. Stderr-tail capture from a real container is not yet verified live.

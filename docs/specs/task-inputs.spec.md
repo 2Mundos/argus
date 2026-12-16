@@ -1,21 +1,18 @@
 ---
 status: implemented
 created: 2026-10-30
-updated: 2026-12-09
+updated: 2026-12-16
 ---
 
-# Task inputs: hand bytes to a later attempt through the NanoClaw channel
+# Task inputs: hand bytes to a later attempt through `argus-worker`
 
 # 1. Purpose and Scope
 
 [PR #80](mcp-operations.spec.md) lets an orchestrator attach a file to a task and
-mark it `worker_readable`. That proved the manager side only. In the incident
-that exposed the gap, a recovered 62,300-byte patch was attached by a model that
-transcribed Base64 fragments, and the real NanoClaw worker of the next attempt
-had no tool that read the attachment and nothing materialized in its workspace.
-The agent container never holds an Argus token
-([NanoClaw README](../../integrations/nanoclaw/README.md)), so "readable by
-workers" meant nothing to it.
+mark it `worker_readable`. That proved the manager side only. Because task
+containers never hold an Argus token ([native worker](native-worker.spec.md) 2),
+"readable by workers" meant nothing to the model inside the container until the
+host worker materialized the attachments on disk.
 
 This spec closes the loop end to end:
 
@@ -23,19 +20,20 @@ This spec closes the loop end to end:
    SHA-256 the server checks before it publishes anything.
 2. **Discovery**: the shared attachments of a task are listed as its *inputs*,
    with authoritative size, hash, provenance and the receipts below.
-3. **Materialization**: the NanoClaw *channel* (the host process, which holds
-   the worker's credential) downloads each input into a task-local directory the
-   session container already mounts, verifies size and SHA-256, and only then
-   shows it to the model.
+3. **Materialization**: the host `argus-worker` supervisor (`apps/worker/`,
+   which holds the worker's credential) downloads each input into a task-local
+   directory mounted into the task container, verifies size and SHA-256, and
+   only then shows it to the model.
 4. **Consumption**: the model reads files, not an API. Required inputs that
    cannot be materialized and verified block the task before any repository
    work.
 
 The scope is `attach` (REST and MCP), a read-only inputs view and a receipt
-endpoint in the API, `integrations/nanoclaw/argus-inputs.ts` with its calls in
-`runTask`, the `task-inputs` capability, and one operator-side upload helper.
-
-**Native worker.** `apps/worker/` materializes inputs and posts receipts with the same layout, limits and failure reasons (`argus_worker.workspace.inputs`; [native worker](native-worker.spec.md), Phase 3d).
+endpoint in the API, `apps/worker/src/argus_worker/workspace/inputs.py` wired
+into the attempt preflight (`hooks.py`), the `task-inputs` capability, and one
+operator-side upload helper (`scripts/attach_artifact.py`). The retired
+NanoClaw channel delivery (`integrations/nanoclaw/argus-inputs.ts`,
+`scripts/task-input-e2e.sh`) has been removed.
 
 # 2. Non-Goals
 
@@ -49,7 +47,7 @@ endpoint in the API, `integrations/nanoclaw/argus-inputs.ts` with its calls in
 - No widening of grants: only attachments an orchestrator shared with
   `worker_readable` are inputs. An attachment is never a worker result artifact
   and never appears in `result.artifacts`.
-- No cross-node transfer or caching: the channel downloads from Argus every
+- No cross-node transfer or caching: `argus-worker` downloads from Argus every
   time an attempt starts on an instance whose copy is absent or unverified.
 - No rollout. Merged API support does not make a worker capable (3.8).
 
@@ -95,8 +93,8 @@ An input is in one of these states, recorded as evidence and never inferred:
 | --- | --- | --- |
 | attached | the row exists with the size and SHA-256 Argus computed | the artifact |
 | worker_authorized | `worker_readable` was set at attach time | the artifact |
-| materialized | a channel wrote the file into a task-local directory | receipt `materialized` |
-| hash_verified | that channel re-read the file and its size and SHA-256 equal the artifact's | receipt `verified` |
+| materialized | `argus-worker` wrote the file into a task-local directory | receipt `materialized` |
+| hash_verified | `argus-worker` re-read the file and its size and SHA-256 equal the artifact's | receipt `verified` |
 | consumed | the in-session verifier re-hashed the file and the model was told it passed | receipt `consumed` |
 
 `receipts` holds, per attempt and per state, the latest receipt (attempt,
@@ -115,9 +113,9 @@ a receipt to a current-read claim.
 (attempt-fenced like [progress](worker-lifecycle.spec.md): `409 stale_attempt`,
 `403 not_leased`). Body: `attempt`, `state` (`materialized`, `verified`,
 `consumed`, `failed`), `sha256` and `size` (required for `verified` and
-`consumed`, optional otherwise; the channel sends them with `materialized`
+`consumed`, optional otherwise; the worker sends them with `materialized`
 too), and `reason` (only for `failed`: `unavailable`, `invalid`, `limit` or
-`corrupt`). The channel maps the block reasons of 3.6 onto these codes
+`corrupt`). The worker maps the block reasons of 3.6 onto these codes
 (`env_input_unavailable` → `unavailable`, `env_input_limit` → `limit`,
 `env_input_invalid` → `invalid`, or `corrupt` when bytes arrived that are not
 the artifact's: longer than its size or another hash). The server checks that the
@@ -128,42 +126,42 @@ have). An identical latest receipt is not written twice (idempotent retry).
 Receipts are `task.input` events `{artifact_id, attempt, state, reason?}`; they
 carry no name, hash or content. There is no table.
 
-## 3.4 Materialization by the channel
+## 3.4 Materialization by `argus-worker`
 
-Before the model starts and before the task workspace is prepared, `runTask`
-calls `materializeTaskInputs` (also for tasks without `repository:write`).
+Before the model starts and before the task workspace is prepared, attempt
+preflight (`argus_worker.workspace.inputs`) materializes task inputs (also for
+tasks without `repository:write`).
 
-- **Where:** `<agent group dir>/task-inputs/<task id>/`, seen in the session as
-  `/workspace/agent/task-inputs/<task id>/`. The task id must be a canonical
+- **Where:** `<instance dir>/task-inputs/<task id>/`, mounted at the same path
+  inside the task container. The task id must be a canonical
   lowercase UUID. The directory is created `0700` and each file `0400`, owned by
-  the user the channel runs as, which is also the user of the session
-  container; nothing is root-owned and nothing is world-readable. The `task-inputs`
-  root and the task directory must be real, private directories of that user
-  (opened with `O_DIRECTORY|O_NOFOLLOW`); otherwise the step fails with
-  `invalid`.
-- **Containment:** the session container runs as the same user and can rename
-  any directory below the group dir, so a checked path proves nothing a moment
-  later. The channel therefore holds the group dir, the `task-inputs` root, the
-  task directory and `.partial` open and performs every create, read, unlink,
-  rename and mode change relative to those handles (`/proc/self/fd/<fd>/<name>`
+  the user the worker runs as; nothing is root-owned and nothing is
+  world-readable. The `task-inputs` root and the task directory must be real,
+  private directories of that user (opened with `O_DIRECTORY|O_NOFOLLOW`);
+  otherwise the step fails with `invalid`.
+- **Containment:** the task container runs as the same uid and can rename
+  any directory below the instance dir, so a checked path proves nothing a
+  moment later. The worker therefore holds the instance dir, the `task-inputs`
+  root, the task directory and `.partial` open and performs every create, read,
+  unlink, rename and mode change relative to those handles (`/proc/self/fd/<fd>/<name>`
   on Linux, after checking that the handle path names the opened directory;
   where it does not, the step is `invalid`). An ancestor swapped for a link after
   the checks redirects nothing: writes land in the directory that was checked.
-  Before reporting success the channel checks that the task path still leads,
+  Before reporting success the worker checks that the task path still leads,
   without a link, to that same directory; if it does not, every input is
   `failed` and a required one blocks with `env_input_invalid`.
 - **Names:** the server's artifact name rule (letters, digits, `.`, `_`, `-`,
   at most 200, no leading `.`, `_`, `-`) is re-checked on the host. A name with a
   separator, a dot-only name, a Windows device name or a duplicate after case
   folding is `invalid`. Files are opened with `O_NOFOLLOW|O_NONBLOCK` and must be
-  regular, single-link files of the channel user. A planted entry at a final or
+  regular, single-link files of the worker user. A planted entry at a final or
   partial name is cleared without being followed and the input is downloaded
   again: a symlink or hard link loses only its name in the task directory (its
   target is never opened or changed), a directory is renamed into `.partial`
   as `<name>.displaced.<uuid>`. A planted entry never blocks later attempts.
-- **Authority:** the list comes from `GET /tasks/{id}/inputs` with the channel's
-  own worker token. Each entry must repeat the task id and be shared; its id,
-  size and hash are the only truth. The channel never trusts a name, path or hash
+- **Authority:** the list comes from `GET /tasks/{id}/inputs` with the worker's
+  own agent token. Each entry must repeat the task id and be shared; its id,
+  size and hash are the only truth. The worker never trusts a name, path or hash
   from the task text, the prompt or the continuation note.
 - **Transfer:** `GET /artifacts/{id}/content` streamed to
   `.partial/<artifact id>.part` with a bounded buffer (never the whole file in
@@ -192,11 +190,11 @@ calls `materializeTaskInputs` (also for tasks without `repository:write`).
   (default 256 MiB) and `ARGUS_TASK_INPUT_MAX_FILES` (default 20). Over a limit
   is `limit`. A response with more bytes than the artifact's size is `corrupt`
   and stops reading at `size + 1`.
-- **Verifier:** the channel writes `verify-inputs.mjs` (about 60 lines, only
+- **Verifier:** `argus-worker` writes `verify-inputs.mjs` (about 60 lines, only
   `node:fs` and `node:crypto`) next to the manifest. `node verify-inputs.mjs`
   re-hashes every file against the manifest, prints `name size sha256 ok|FAIL` and
   exits non-zero on any failure; on success it writes `consumed.json`. The
-  channel posts a `consumed` receipt for each entry in that file when the attempt
+  worker posts a `consumed` receipt for each entry in that file when the attempt
   ends. A model that never ran the verifier leaves the input at `hash_verified`.
 
 ## 3.5 What the model sees
@@ -207,7 +205,7 @@ verifier command, and the rules: read these files in place; do not re-download o
 fetch them from anywhere else; run the verifier before applying anything from
 them (for example `git apply --check` against the exact base commit); report a
 mismatch with `ASSIST`. The block never contains file content, a name the
-channel rejected, an Argus URL or a token. A task with no shared inputs has no
+worker rejected, an Argus URL or a token. A task with no shared inputs has no
 block.
 
 ## 3.6 Required inputs, retries and failure reasons
@@ -249,66 +247,44 @@ directory, content or a token.
   lease keeps the read grant); another task is `403 not_leased`, an unshared
   attachment `403 attachment_scope` (unchanged). Writes, receipts included, are
   fenced by the current lease: a released or expired holder gets `409`. The
-  channel asks for nothing else.
+  worker asks for nothing else.
 - Cross-project: the lease grant is per task, so a worker of another project's
-  task has no access. The channel writes only below the group dir of its own
-  instance and never reads another task's directory.
+  task has no access. `argus-worker` writes only below its own instance
+  directory and never reads another task's directory.
 - Another attempt or worker of the same task discovers the same inputs through
   the same list; it needs no host path, no affinity to the instance that
   attached or first materialized them, and no credential beyond its own.
 
 ## 3.8 Capability, upgrade and activation
 
-The channel advertises the `task-inputs` capability in its registration and
-`features: ["steer", "task-inputs"]` in its heartbeats. A worker without the
-current channel does neither, so a task that requires it is not claimed by an
-old instance and merged API support is never read as installed capability.
-Activation is an operator step this spec does not perform:
-
-1. Install the channel (`install.sh`) into the NanoClaw checkout and rebuild it
-   (`pnpm run build`); the session image does not change, because the files are
-   mounted from the group dir and the verifier is plain Node.
-2. Recreate the worker instances: running hosts keep the old channel.
-3. Add `task-inputs` to the pool's capabilities, so the scheduler can start
-   workers for tasks that require it.
-4. Check `GET /api/agents` shows `task-inputs` in `runtime.features`.
-
-Until then the orchestrator must not rely on a shared attachment for a retry.
+`argus-worker` advertises the `task-inputs` capability in its registration
+(`WORKER_CAPABILITIES`) and `features: ["steer", "task-inputs"]` in its
+heartbeats. A worker without input materialization does neither, so a task that
+requires it is not claimed by an incapable agent and merged API support is never
+read as installed capability.
 
 ## Verification boundary
 
 What the repository tests prove, and what they do not:
 
-- API tests: upload with expected size and hash, mismatch and truncation,
-  inputs view, receipts (every channel reason code, integrity of a
-  `materialized` receipt), isolation, reads by a former leaseholder,
-  required-reference validation.
-- Channel tests (vitest, in the installed NanoClaw checkout): materialization
-  with a real local HTTP server, resume, corruption, symlink and traversal,
+- API tests (`apps/api/tests/test_task_inputs.py`): upload with expected size
+  and hash, mismatch and truncation, inputs view, receipts (every reason code,
+  integrity of a `materialized` receipt), isolation, reads by a former
+  leaseholder, required-reference validation.
+- Native worker tests (`apps/worker/tests/test_workspace_inputs.py`):
+  materialization, resume, corruption, symlink and traversal containment,
   limits, idempotence, blocking before workspace preparation, prompt contents,
-  planted links and directories, and an ancestor swapped for a link after the
-  checks (a test hook) leaving every file outside the group dir unchanged.
-- Installed-runtime test (`scripts/task-input-e2e.sh`): a real Argus API on a
-  disposable database and the channel built by `provision.sh` in a disposable
-  NanoClaw checkout; worker A claims and is released, worker B claims the next
-  attempt in another group dir, materializes the same bytes, runs the verifier and
-  `git apply --check` in a disposable repository. It uses the channel code and
-  verifier that production installs, not a mock.
-- Not proven there: a Docker session container reading the mounted directory as
+  planted links and directories, and verifier/consumed receipt reporting.
+- Not proven there: a Docker task container reading the mounted directory as
   its non-root user. That needs a Docker host and is an operator-run step
-  ([task-inputs smoke](../runbooks/2026-10-30.task-inputs-smoke.ref.md)); the result of that step is recorded
-  separately and this spec does not claim it.
-- The resumability integration test
-  (`integrations/nanoclaw/argus-resumability.test.ts`) grounds preflight
-  availability classes against the real `materializeTaskInputs` consumer with a
-  local HTTP stand-in. It still cannot cover a real Docker session container as
-  its non-root user, or a real forge read.
+  ([task-inputs smoke](../runbooks/2026-10-30.task-inputs-smoke.ref.md)); the
+  result of that step is recorded separately and this spec does not claim it.
 
 # 4. Open Questions
 
 - Whether `consumed` should also be reachable by a model that cannot run Node.
   The agent image has Node today.
-- Whether inputs should be pruned from the group dir when the task finishes;
+- Whether inputs should be pruned from the instance dir when the task finishes;
   workspace cleanup ([workspace cleanup](workspace-cleanup.spec.md)) removes the
   whole instance directory, which covers it for now.
 
@@ -329,10 +305,9 @@ What the repository tests prove, and what they do not:
   generated client; MCP `attach_artifact.expected_sha256` and a manager
   `list_task_inputs` tool.
 - `packages/core`: three `env_input_*` reasons; dashboard labels.
-- `integrations/nanoclaw`: `argus-inputs.ts` and tests, `runTask` wiring,
-  `task-inputs` capability and feature, `install.sh` copies, `provision.sh check`
-  runs the tests, README upgrade section.
-- `scripts/attach_artifact.py` and `scripts/task-input-e2e.sh`.
+- `apps/worker`: `argus_worker/workspace/inputs.py` and tests, `hooks.py`
+  preflight wiring, `task-inputs` capability and feature.
+- `scripts/attach_artifact.py` (operator upload helper).
 - Docs: [MCP operations](mcp-operations.spec.md), [worker
   lifecycle](worker-lifecycle.spec.md), [task
   continuation](task-continuation.spec.md), [failure

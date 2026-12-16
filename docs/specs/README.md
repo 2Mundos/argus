@@ -104,17 +104,17 @@ Every spec in this directory with its status, kept in sync by
 | [Task finalization](task-finalization.spec.md) | `implemented` |
 | [Task graph](task-graph.spec.md) | `implemented` |
 | [Task helpers (`argus-task`)](task-helpers.spec.md) | `implemented` |
-| [Task inputs: hand bytes to a later attempt through the NanoClaw channel](task-inputs.spec.md) | `implemented` |
+| [Task inputs: hand bytes to a later attempt through `argus-worker`](task-inputs.spec.md) | `implemented` |
 | [Task live log](task-live-log.spec.md) | `implemented` |
 | [Task models](task-models.spec.md) | `implemented` |
 | [Task resumability preflight](task-resumability-preflight.spec.md) | `implemented` |
 | [Task steering](task-steering.spec.md) | `implemented` |
-| [Task workspace recovery: node-local preservation across NanoClaw instances](task-workspace-recovery.spec.md) | `implemented` |
+| [Task workspace recovery: node-local preservation across worker instances](task-workspace-recovery.spec.md) | `implemented` |
 | [Task workspace: a stable per-task git workspace, checked before the model](task-workspace.spec.md) | `implemented` |
 | [Test hygiene checks](test-hygiene.spec.md) | `implemented` |
 | [Desktop Tray](tray.spec.md) | `implemented` |
 | [Worker launch and node capabilities](worker-launch.spec.md) | `implemented` |
 | [Worker Lifecycle and Task Coordination Spec](worker-lifecycle.spec.md) | `implemented` |
 | [Worker Read Scope](worker-read-scope.spec.md) | `implemented` |
-| [Workspace cleanup: terminated NanoClaw instance directories](workspace-cleanup.spec.md) | `implemented` |
+| [Workspace cleanup: terminated worker instance directories](workspace-cleanup.spec.md) | `implemented` |
 | [Worktree dev isolation](worktree-dev-isolation.spec.md) | `implemented` |

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-18
-updated: 2026-12-13
+updated: 2026-12-16
 ---
 
 # Releases
@@ -34,18 +34,20 @@ publishes everything else.
   already exists it leaves the notes alone and re-attaches that asset.
 - Quality CI ignores pushes and PRs whose diff is only under `docs/releases/`
   (3.8): the notes commit that accompanies the tag does not re-run the suite.
-  On every other change, Quality still builds (without publishing) the NanoClaw
-  host and echo-worker images so those Dockerfiles cannot rot; the echo worker
-  is never published.
-- Further jobs build and push the worker images
-  `ghcr.io/<owner>/argus-nanoclaw-host:vX.Y.Z` and `…/argus-nanoclaw-agent:vX.Y.Z`
-  ([local workers](local-workers.spec.md) 3.1), and the standalone native agent image
-  `…/argus-worker-agent:vX.Y.Z` ([native worker](native-worker.spec.md) 3.2, built by
-  `deploy/worker-agent/build.sh` with the version, revision and source labels), with the same `latest` rule. Both
-  are multi-arch: each architecture builds natively on its own runner (the
-  ~6 GB agent image is impractical under QEMU) and pushes `vX.Y.Z-amd64` /
-  `vX.Y.Z-arm64`; a manifest job joins them into the `vX.Y.Z` manifests and
-  verifies them (3.9). The per-architecture tags remain in the registry.
+  On every other change, Quality still builds (without publishing) the
+  `echo-worker` companion image (`examples/echo-worker/`) and the standalone
+  `argus-worker-agent` image (`deploy/worker-agent/`) when their inputs change
+  so those Dockerfiles cannot rot; `echo-worker` is never published.
+- Further jobs build and push the standalone native agent image
+  `ghcr.io/<owner>/argus-worker-agent:vX.Y.Z` ([native worker](native-worker.spec.md)
+  3.2, [local workers](local-workers.spec.md) 3.1; built by
+  `deploy/worker-agent/build.sh` with the version, revision and source labels),
+  with the same `latest` rule. It is multi-arch: each architecture builds
+  natively on its own runner (the ~6 GB agent image is impractical under QEMU)
+  and pushes `vX.Y.Z-amd64` / `vX.Y.Z-arm64`; a manifest job joins them into
+  the `vX.Y.Z` manifest and verifies both images (3.9). The per-architecture
+  tags remain in the registry. (The retired `argus-nanoclaw-host` and
+  `argus-nanoclaw-agent` images are no longer built or published.)
 - A `worker-wheelhouse` job per architecture (amd64 and arm64, native runners) builds
   `argus-worker-wheelhouse-vX.Y.Z-<arch>.tar.gz` and its `.sha256` with
   `scripts/build_worker_wheelhouse.py` ([native worker](native-worker.spec.md) 3.1):
@@ -139,8 +141,8 @@ requires files there to be named `YYYY-MM-DD.vX-Y-Z.ref.md`.
 
 ## 3.7 `latest` follows the newest release
 
-The `finalize` job (3.9) tags the API image and all three worker images `latest`
-when the tag it builds is the highest
+The `finalize` job (3.9) tags both the API image (`argus`) and the worker agent
+image (`argus-worker-agent`) `latest` when the tag it builds is the highest
 `vX.Y.Z` in the repository, so a dispatch rebuild of an older tag never moves
 `latest` backwards. `latest` is for trying Argus; a deployment pins `vX.Y.Z`,
 because pulling `latest` can apply migrations that make the upgrade one-way (3.3)
@@ -162,27 +164,28 @@ to an advanced workflow with the same ignore.
 ## 3.9 A release is public only when it is ready
 
 A release is **ready** when `ghcr.io/<owner>/argus:vX.Y.Z` and
-`ghcr.io/<owner>/argus-nanoclaw-{host,agent}:vX.Y.Z` and
-`ghcr.io/<owner>/argus-worker-agent:vX.Y.Z` all exist with `linux/amd64`
+`ghcr.io/<owner>/argus-worker-agent:vX.Y.Z` both exist with `linux/amd64`
 and `linux/arm64` variants labelled `org.opencontainers.image.version=vX.Y.Z`, and
-the `argus-worker` wheelhouse tarball and checksum exist for both architectures.
+the `argus-worker` wheelhouse tarball and checksum exist for both architectures
+(`amd64` and `arm64`).
 Only a ready release may get a public GitHub release or move `latest`, because
 `install.sh` and the launcher pick the newest GitHub release and then need the
-same version of every image ([local workers](local-workers.spec.md) 3.5).
+same version of every artifact ([local workers](local-workers.spec.md) 3.4).
 
 The jobs run in this order, each `needs:` the one before:
 
 1. `publish`: checks the tag (3.1) and pushes the API image `vX.Y.Z` only.
-2. `worker-images`: builds `vX.Y.Z-amd64` and `vX.Y.Z-arm64` of all three worker
-   images, one runner per architecture, probes both `argus-nanoclaw-agent` and
-   `argus-worker-agent` offline as `uid=1000` (`probe-worker-tools.sh`, including
-   `gitleaks 8.30.1` and base delivery tools) before pushing, and pushes them.
-3. `worker-manifests`: joins them into the `vX.Y.Z` manifests, then inspects all
-   four images and fails unless both platforms and the version label are there.
-   In parallel with 2 and 3, `worker-wheelhouse` builds the wheelhouse per
-   architecture and hands it to `finalize`.
+2. `worker-images`: builds `vX.Y.Z-amd64` and `vX.Y.Z-arm64` of
+   `argus-worker-agent`, one runner per architecture, probes it offline as
+   `uid=1000` (`probe-worker-tools.sh`, including `gitleaks 8.30.1` and base
+   delivery tools) before pushing, and pushes both per-arch tags.
+3. `worker-manifests`: joins them into the `vX.Y.Z` manifest, then inspects
+   both `argus` and `argus-worker-agent` and fails unless both platforms and
+   the version label are there. In parallel with 2 and 3, `worker-wheelhouse`
+   builds the `argus-worker` wheelhouse per architecture (`amd64` and `arm64`)
+   and hands both pairs to `finalize`.
 4. `finalize`: first checks both wheelhouse tarballs against their checksums, then
-   moves `latest` for all four images when the tag is the newest (3.7), then creates
+   moves `latest` for both images when the tag is the newest (3.7), then creates
    the GitHub release with `install.sh` and the wheelhouses (or re-attaches them to an
    existing one). It is the only job that does either.
 

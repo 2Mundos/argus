@@ -1,14 +1,14 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-12-09
+updated: 2026-12-16
 ---
 
 # Engines, executors and the local model
 
 # 1. Purpose and Scope
 
-Say precisely **who does what** when a NanoClaw worker works, report what is
+Say precisely **who does what** when a worker works, report what is
 *really* available, and send cheap work to the model already running on the
 node without sending hard work there.
 
@@ -17,9 +17,9 @@ Four axes are kept apart because one string ("anthropic", "codex") hides them:
 | Axis | Question | Examples |
 |---|---|---|
 | model provider / model | whose model answers? | `openai/gpt-*`, `anthropic/claude-*`, `local/qwen3.8-flash-next-iq3_xxs` |
-| **engine** (harness/runtime) | what runs the agent loop of the worker? | NanoClaw provider `codex` or `claude`, whichever the best-priority leased account runs |
-| **executor** (CLI) | what a worker delegates non-interactive jobs to | `claude`, `codex`, `opencode`, `agent` (Cursor), `copilot`, `agy` (Antigravity), `dsh` (opt-in) |
-| account / auth | which credential or login makes it work? | Argus account (`provider` string), a native CLI login in a private volume |
+| **engine** (harness/runtime) | what runs the agent loop of the worker? | `argus-worker` session adapter `claude`, `codex`, `agy`, or `muse`, whichever the best-priority leased account runs |
+| **executor** (CLI) | what a worker delegates non-interactive jobs to | `claude`, `codex`, `opencode`, `agent` (Cursor), `agy` (Antigravity), `muse`, `dsh` (opt-in); `copilot` is deferred/retired ([copilot accounts](copilot-accounts.spec.md)) |
+| account / auth | which credential or login makes it work? | Argus account (`provider` string), delivered via the [Credential Proxy](credential-proxy.spec.md) |
 
 In scope:
 
@@ -30,10 +30,11 @@ In scope:
 - `POST /api/engines/local/run` and MCP `run_local`: one bounded, side-effect
   free completion on the local model, checked against caller-supplied
   criteria; the response says `accepted` or `escalate` and where to.
-- The NanoClaw side (`deploy/worker-agent/engines/`): the pinned Codex
-  provider payload, the four CLIs in the agent image, `argus-delegate` (the
-  non-interactive delegation entry) and the smoke that writes the readiness
-  ledger.
+- Engine delivery (`deploy/worker-agent/` and `packages/worker-tools/`): the
+  standalone `argus-worker-agent` Dockerfile and pinned engine installers under
+  `deploy/worker-agent/engines/`, `argus-delegate` (the non-interactive
+  delegation entry in `packages/worker-tools/`), and the smoke that writes the
+  readiness ledger.
 
 # 2. Non-Goals
 
@@ -49,18 +50,19 @@ In scope:
   model is optional and off unless `ARGUS_LOCAL_MODEL_URL` is set.
 - Running the cloud opencode account, or any paid smoke, without a login made
   for that container.
-- Replacing the NanoClaw provider contract: Codex is the upstream payload,
-  unmodified, applied through its documented seams.
+- Porting GitHub Copilot to the native worker: Copilot is deferred and never
+  leased ([copilot accounts](copilot-accounts.spec.md)).
 
 # 3. Decisions Made
 
 - **OpenAI-compatible endpoints** (OpenRouter first) are `custom` accounts, see
-  [custom accounts](custom-accounts.spec.md) and the NanoClaw [custom harness](custom-harness.spec.md).
+  [custom accounts](custom-accounts.spec.md) and [custom harness](custom-harness.spec.md).
   `engines/local.py::validate_url` and the account `base_url` share one URL rule.
   `argus-delegate` runs OpenCode (`base_url`, `model`, `provider` block) and Codex
   (`base_url`, `model`; no `provider` block) on executor leases from `settings`, with
   the key only in `ARGUS_ACCOUNT_API_KEY`; `claude` and `agent` are refused there.
-  The harness uses Claude Code against a host bridge, not the provider URL directly.
+  The harness uses Claude Code against a bridge (`sessions/bridge.py`), not the
+  provider URL directly.
 
 - **`dsh` (DeepSeek Harness) is an opt-in executor** ([draft](../drafts/2026-11-04.dsh-engine.draft.md)),
   off unless `ARGUS_DSH_ENABLED=true`: disabled, the catalogue does not list it
@@ -72,12 +74,12 @@ In scope:
   DeepSeek-native provider and never falling back to another provider):
   `argus-delegate dsh` takes `base_url` and `model` from the lease `settings` and
   the key only from `ARGUS_ACCOUNT_API_KEY` (never in a file or argv; in managed
-  NanoClaw sessions `custom` uses the scoped OpenRouter gateway sentinel and
+  worker sessions `custom` uses the scoped proxy sentinel and
   `local` uses the local harness placeholder). When a `custom` account leased for
   `dsh` has no `executor` model configured, the route uses the account's `engine`
   model; if neither model is configured, the route fails with an explicit reason
   (`executor_model_missing` / no usable account). Workers admit a `dsh` route only
-  when declaring `nanoclaw:executor:dsh:custom` (or `nanoclaw:executor:dsh:local`).
+  when declaring `worker:executor:dsh:custom` (or `worker:executor:dsh:local`).
   dsh reads its provider from a profile overlay, so the delegate writes a per-run
   overlay (no key) and runs `dsh --profile headless --patch OVERLAY --json -` in the
   task workspace, prompt on stdin, `DSH_HOME` a private per-run dir. Its ndjson `final` event is the summary;
@@ -92,15 +94,15 @@ In scope:
   Node 22, so `deploy/worker-agent/engines/install-dsh.sh` unpacks a pinned Node 24 (sha256
   per arch) and a pinned dsh (npm sha512 integrity) into their own prefixes with
   a `dsh` wrapper, failing closed before extracting on any mismatch or unsupported
-  arch. The image build runs it only as an opt-in, off by default: the Dockerfile
-  block from `patch-engines-dockerfile.py` has `ARG ARGUS_DSH_ENABLED=false`, and
-  only `--build-arg ARGUS_DSH_ENABLED=true` installs `xz-utils` and `openssl` (which
-  `install-dsh.sh` needs) and runs the script. Otherwise nothing of dsh, its Node
-  runtime or those packages is in the image and `dsh` is not on `PATH`; `smoke.sh`
-  probes it only when `ARGUS_DSH_ENABLED=true`. The live log and usage parsers read
-  its `--json` events; their fixture is synthetic until a real run is recorded, and
-  absent usage is `not_reported`, never zero. Not yet verified: an image built with
-  the flag and a live run. The ACP harness (draft step 2) stays open.
+  arch. `deploy/worker-agent/Dockerfile` runs it only as an opt-in, off by default:
+  `ARG ARGUS_DSH_ENABLED=false`, and only `--build-arg ARGUS_DSH_ENABLED=true`
+  installs `xz-utils` and `openssl` (which `install-dsh.sh` needs) and runs the
+  script. Otherwise nothing of dsh, its Node runtime or those packages is in the
+  image and `dsh` is not on `PATH`; `smoke.sh` probes it only when
+  `ARGUS_DSH_ENABLED=true`. The live log and usage parsers read its `--json`
+  events; their fixture is synthetic until a real run is recorded, and absent
+  usage is `not_reported`, never zero. Not yet verified: an image built with the
+  flag and a live run. The ACP harness (draft step 2) stays open.
   - **ACP verdict for dsh: drop for now.** Measured with dsh 0.2.2-alpha.3 under
     Node v24.22.2, run unchanged via `dsh --profile acp`: `initialize` ok (ACP v1,
     `authMethods []`); `session/new` ok (model and `reasoning_effort` config
@@ -133,12 +135,17 @@ In scope:
   changes nothing, so listing never runs a container. An entry is `usable` only if
   all three are `true`. Installed does not imply authenticated; the host's
   login proves nothing about a container.
-- **Two layers per engine.** An engine is a *harness* (the NanoClaw provider that
-  runs the agent loop) and/or an *executor* (the CLI `argus-delegate` runs for
-  the code). Matrix: Claude, Codex, Muse ([Muse accounts](muse-accounts.spec.md))
-  and Antigravity (`agy`, [Google accounts](google-accounts.spec.md))
-  are both; opencode, Cursor (`agent`), Copilot and
-  `dsh` are executors only; `local` is an executor only. Each layer has its own
+- **Two layers per engine.** An engine is a *harness* (the `argus-worker`
+  session adapter that runs the agent loop) and/or an *executor* (the CLI
+  `argus-delegate` runs for the code). Matrix: Claude, Codex, Muse
+  ([Muse accounts](muse-accounts.spec.md)) and Antigravity (`agy`,
+  [Google accounts](google-accounts.spec.md)) are both; opencode, Cursor
+  (`agent`), and `dsh` (opt-in) are executors only; `local` is an executor only.
+  **Copilot retirement:** GitHub Copilot has no native worker engine and was
+  retired with NanoClaw ([copilot accounts](copilot-accounts.spec.md)); stored
+  Copilot accounts remain encrypted, listed, and deletable, are never leased
+  (`NEVER_LEASED_PROVIDERS`), and `execution.chains` entries naming Copilot are
+  skipped with `copilot_retired`. Each layer has its own
   `readiness`, `accounts` and `usable` in `layers[]`: validating Claude as a
   harness proves nothing about Claude as an executor. The top-level `readiness`,
   `accounts` and `usable` are kept and equal the primary layer (the harness when
@@ -166,7 +173,8 @@ In scope:
   `agent` is `cursor-agent`) makes `installed` true (from either layer, the image is
   shared) and `validated` true (that layer only) with no ledger entry; (2) otherwise
   the ledger fact, but only when its row's `image` equals the image now serving the
-  pool (`ARGUS_NANOCLAW_AGENT_IMAGE`); a row recorded against another image has its
+  pool (`worker.agent_image` from the configured `worker` pool, when unique); a
+  row recorded against another image has its
   `installed`, `validated`, `tools`, per-layer facts and `version` dropped, and the
   facts read `ok: null` with a detail naming both images; (3) otherwise `ok: null`,
   `not checked`. `ok: null` is an absence of evidence and differs from `ok: false`,
@@ -186,17 +194,12 @@ In scope:
   Antigravity runs the worker loop, and which is the preferred executor, is decided
   by account priority ([global account selection](account-selection.spec.md)), not
   by a fixed role.
-- **Codex turn deadline is configurable for Argus delivery.** Upstream NanoClaw
-  hard-codes a ten-minute engine turn timeout in `container/agent-runner/src/providers/codex.ts`.
-  Argus installs `codex-turn-timeout.ts` (overlay via `integrations/nanoclaw/install.sh`)
-  and patches `codex.ts` to read `ARGUS_CODEX_TURN_TIMEOUT_MS` from the agent
-  environment (forwarded through `CODEX_ENV_ALLOWLIST`). Unset keeps the
-  ten-minute default; valid values are `60000`–`7200000` ms (two-hour delivery
-  ceiling). Invalid values fail the turn at resolution time. On expiry the runner
-  interrupts the active Codex turn before surfacing the error. Radar project
-  images set `ARGUS_CODEX_TURN_TIMEOUT_MS=7200000` in
-  `engines/projects/radar.Dockerfile`; other pools may set the same variable on
-  the agent image or session env without changing the global default.
+- **Codex turn deadline is configurable for Argus delivery.** `CodexEngine`
+  reads `ARGUS_CODEX_TURN_TIMEOUT_MS` (default ten minutes; valid range
+  `60000`–`7200000` ms, two-hour delivery ceiling). Invalid values fail the turn
+  at resolution time. On expiry the session interrupts the active Codex turn
+  before surfacing the error. Project runtime images may set
+  `ARGUS_CODEX_TURN_TIMEOUT_MS` without changing the global default.
 - **No silent fallback.** `argus-delegate` for an executor without
   credentials exits `78` and prints `{"blocked":"auth_missing"}`. It never
   substitutes another executor or provider. `argus-delegate EXECUTOR --auth-probe`
@@ -217,16 +220,16 @@ In scope:
   known, `cwd`, `exit_code`, `timed_out`, `duration_ms`, `artifacts`, and the
   run's `usage`, `run_key` and `usage_report`. Each attempt's token usage is
   parsed, spooled to `<out>/usage-*.json`, reported best-effort to the
-  executor's account or appended to `argus-usage.jsonl` for the NanoClaw host
-  when the child has no API env; it never changes the exit code
+  executor's account or appended to `argus-usage.jsonl` for the `argus-worker`
+  usage relay when the child has no API env; it never changes the exit code
   ([account usage](account-usage.spec.md) §3.8–3.9).
-  By default the Argus NanoClaw channel states this contract in every claimed task
-  body (`integrations/nanoclaw/argus.ts` `renderTask`; see
-  [prompt-data isolation](prompt-data-isolation.spec.md)): implementation must use
-  `/usr/local/bin/argus-delegate` (Cursor → `agent`); direct `cursor-agent` /
-  vendor CLIs are forbidden for delegated coding; materialized gateway stubs are
-  authorized non-secret metadata; the worker attaches the delegate JSON report
-  and resumes the same task on failure rather than inheriting another task's block.
+  By default `argus-worker` states this contract in every claimed task prompt
+  (see [prompt-data isolation](prompt-data-isolation.spec.md)): implementation
+  must use `/usr/local/bin/argus-delegate` (Cursor → `agent`); direct
+  `cursor-agent` / vendor CLIs are forbidden for delegated coding; materialized
+  proxy sentinels are authorized non-secret metadata; the worker attaches the
+  delegate JSON report and resumes the same task on failure rather than
+  inheriting another task's block.
   A single-layer route with no delegate is execution-chain configuration
   ([execution chains](execution-chains.spec.md)); the standalone A/B experiment is
   superseded and removed ([single-layer experiment](single-layer-experiment.spec.md)).
@@ -250,7 +253,7 @@ In scope:
   `run_local` completion: one chat completion without tools that act on the
   filesystem) fits only a single narrow change, so `multi_file` is rejected there
   (`multi-file change (single completion without tools)`). `run_local` itself
-  takes no file count. The NanoClaw local harness is different: it orchestrates
+  takes no file count. The local harness is different: it orchestrates
   only (small context, [local harness](local-harness.spec.md)) and delegates the
   file writes to the Cursor executor (`agent`, `composer-2.5`, see
   [task difficulty](task-difficulty.spec.md)), which makes multi-file edits. A
@@ -273,24 +276,24 @@ In scope:
   lives in one place. Concurrency is one at a time (the server has one slot);
   a waiting request that exceeds its budget fails with `busy`.
 - **Local harness failover** ([local harness](local-harness.spec.md)): a `local`
-  account provider leases after every cloud account; NanoClaw runs `claude` against
-  Strata via `host.docker.internal` with a strict `ANTHROPIC_BASE_URL` allowlist.
+  account provider leases after every cloud account; `argus-worker` runs `claude`
+  against Strata via `host.docker.internal` with a strict `ANTHROPIC_BASE_URL`
+  allowlist (`sessions/bridge.py`).
 - **Scopes:** `admin` and `orchestrator` read the catalogue and may route;
   `worker` tokens may call `run_local` (budgeted) and `list_engines`.
-
-Native worker (`runtime: worker`, [native worker](native-worker.spec.md) 3.4):
-for every engine here the catalog decision is "not offered yet". Phase 3c adds
-the engine session adapters (`claude`, `codex`, `paired`, `bridge`, `cursor`,
-`agy`, `muse`, opt-in `dsh` behind `ARGUS_DSH_ENABLED=true`, explicit Copilot
-refusal) with [credential proxy](credential-proxy.spec.md) wiring under
-`apps/worker/src/argus_worker/sessions/`. The engines catalog still lists the
-`nanoclaw:*` execution capabilities only; the `worker:*` ids resolve in chains
-and in claims and will be exposed in the catalog when Phases 3d–3e complete.
+- **Native worker sessions (`runtime: worker`, [native worker](native-worker.spec.md)
+  3.4):** `apps/worker/src/argus_worker/sessions/` implements the active session
+  adapters (`claude`, `codex`, `paired`, `bridge`, `cursor`, `agy`, `muse`,
+  opt-in `dsh` behind `ARGUS_DSH_ENABLED=true`, explicit Copilot refusal) wired
+  to the [Credential Proxy](credential-proxy.spec.md). All active engine and
+  tool assets ship via `deploy/worker-agent/` and `packages/worker-tools/`; the
+  retired NanoClaw installer/overlay (`install-engines.sh`,
+  `patch-engines-dockerfile.py`, `integrations/nanoclaw/`) has been removed.
 
 # 4. Open Questions
 
 - Codex credentials are Argus accounts (import or dedicated device login),
-  delivered through the OneCLI vault, see [codex accounts](codex-accounts.spec.md).
+  delivered through the Credential Proxy, see [codex accounts](codex-accounts.spec.md).
   Until an `openai` account exists, `authenticated` stays `false`.
 - Whether a Responses-streaming shim for the local server is worth owning.
   Not decided; this spec does not need it.
@@ -319,22 +322,17 @@ and in claims and will be exposed in the catalog when Phases 3d–3e complete.
   **restricted** `json_schema` subset (no `$ref`, `pattern`, or remote resolution).
   Legacy `must_match` (regex) is rejected with 422. Empty criteria are rejected
   with 422; answers are never `accepted` without an effective check.
-- `deploy/worker-agent/engines/`: installer for the Codex payload and the
-  CLI manifest, the image steps for opencode, the Cursor agent (checksum
-  pinned), Copilot CLI, and Antigravity CLI (`install-agy.sh`, SHA-512 pinned),
-  `install-dsh.sh` (and its test), `argus-delegate.mjs` and its tests, `smoke.sh`, and the tools layer
-  (`Dockerfile.tools-layer`, `apply-tools-layer.sh`: openssh-client, rsync, ripgrep (`rg`), jq, wget, patch (Debian packages via apt, so
-  every variant built through `apply-tools-layer.sh` and every project image derived from it has them;
-  probed offline as uid 1000 by `engines/probe-worker-tools.sh IMAGE`) and
-  `kubectl` (`install-kubectl.sh`: pinned version, SHA-256 checked, probed by
-  `image_tools`) on top of NanoClaw's image, applied by `provision.sh`; its build context is a
-  staged copy of `engines/` plus `../gitea-api.mjs`, and CI's `tools-layer` job
-  builds it on a minimal base and loads every `argus-delegate` import).
-  `patch-engines-dockerfile.py` (called by `install-engines.sh`) writes the
-  specialist CLIs block into NanoClaw's Dockerfile and upgrades blocks earlier
-  installs left: each module gets its install step, then the COPY line lists
-  every file the RUN step reads from `/tmp/argus-engines/`. Its tests run on
-  real Dockerfile states (`packages/worker-tools/fixtures/engines-dockerfile/`).
+- `deploy/worker-agent/` and `packages/worker-tools/`: standalone
+  `argus-worker-agent` Dockerfile (`deploy/worker-agent/Dockerfile`, `build.sh`),
+  CLI version pins (`deploy/worker-agent/engines/engine-pins.sh`), engine
+  installers (`install-cursor-agent.sh`, `install-agy.sh`, `install-muse.sh`,
+  `install-dsh.sh`, `install-gitleaks.sh`, `install-kubectl.sh`),
+  `argus-delegate.mjs` and its tests in `packages/worker-tools/engines/`,
+  `smoke.sh`, and the tools layer (`Dockerfile.tools-layer`,
+  `apply-tools-layer.sh`, probed offline as uid 1000 by
+  `deploy/worker-agent/engines/probe-worker-tools.sh`). The retired NanoClaw
+  overlay scripts (`install-engines.sh`, `patch-engines-dockerfile.py`) and
+  Dockerfile patch fixtures have been deleted.
 - The dashboard combo reads `GET /api/engines` (a later increment); the
   catalogue already carries everything it needs.
 
