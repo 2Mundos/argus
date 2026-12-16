@@ -11,8 +11,9 @@ from datetime import timedelta
 from typing import Any, Literal
 
 import aiosqlite
-from argus_core.accounts import AccountLease, LeaseRole
+from argus_core.accounts import NEVER_LEASED_PROVIDERS, AccountLease, LeaseRole
 from argus_core.execution_chains import (
+    COPILOT_ROUTE_SKIP_REASON,
     Alternative,
     ExecutionChains,
     ExecutionReport,
@@ -21,6 +22,7 @@ from argus_core.execution_chains import (
     PairedAlternative,
     ResolvedSelector,
     Selector,
+    alternative_uses_copilot,
     copilot_warnings,
     required_capabilities,
     resolve_chains,
@@ -534,6 +536,8 @@ async def reserve(
         alternative = policy.alternatives[index]
         try:
             async with tx.savepoint():
+                if alternative_uses_copilot(alternative):
+                    raise Unavailable(COPILOT_ROUTE_SKIP_REASON)
                 if _uses_dsh(alternative) and not is_dsh_enabled(dsh_enabled):
                     raise Unavailable("dsh_disabled")
                 if not required_capabilities(alternative) <= set(capabilities):
@@ -1228,6 +1232,8 @@ async def alternative_eligible(
     exclude_engine: Collection[str] = (),
     exclude_executor: Collection[str] = (),
 ) -> bool:
+    if alternative_uses_copilot(alternative):
+        return False
     if _uses_dsh(alternative) and not is_dsh_enabled(dsh_enabled):
         return False
     if not required_capabilities(alternative) <= set(capabilities):
@@ -1348,6 +1354,9 @@ async def _usable_accounts(
     available and serve `role`, ordered by priority/load/name/id."""
     from argus_api.accounts import service as accounts
     from argus_api.accounts.eligibility import LEASE_BLOCK_SQL
+
+    if selector.provider in NEVER_LEASED_PROVIDERS:
+        return []
 
     async with conn.execute(
         "SELECT a.*, (SELECT count(*) FROM account_leases l WHERE l.account_id=a.id AND l.released_at IS NULL) AS active "  # noqa: S608

@@ -951,7 +951,10 @@ Workers run coding agents in Docker on this machine:
 EOF
 }
 
-gateway_down() {
+# Self-contained cleanup of launcher-owned argus-onecli* containers, network and
+# volumes left behind by older NanoClaw installs (native-worker spec 3.6 item 7).
+# Independent of gateway_up and API fleet/onecli_cleanup.py.
+remove_onecli_containers() {
 	for c in "$GW" "$GW_DB"; do
 		if docker container inspect "$c" >/dev/null 2>&1; then
 			case $(launcher_owned_gateway container .Config.Labels "$c") in
@@ -973,6 +976,18 @@ gateway_down() {
 			;;
 		esac
 	fi
+}
+
+purge_onecli_leftovers() {
+	remove_onecli_containers
+	for vol in argus-onecli-data argus-onecli-pg; do
+		! docker volume inspect "$vol" >/dev/null 2>&1 || docker volume rm "$vol" >/dev/null
+	done
+	rm -f "$ARGUS_HOME/onecli.env"
+}
+
+gateway_down() {
+	remove_onecli_containers
 }
 
 # Best-effort gateway teardown for migrate: only gateway objects the launcher
@@ -1792,10 +1807,8 @@ worker_remove() {
 	save_config
 	restart_argus
 	if [ "$purge" = 1 ]; then
-		for vol in argus-onecli-data argus-onecli-pg; do
-			! docker volume inspect "$vol" >/dev/null 2>&1 || docker volume rm "$vol" >/dev/null
-		done
-		rm -rf "$(nc_root)" "$(ws_root)" "$(ckpt_root)" "$(wsr_root)" "$ARGUS_HOME/onecli.env" \
+		purge_onecli_leftovers
+		rm -rf "$(nc_root)" "$(ws_root)" "$(ckpt_root)" "$(wsr_root)" \
 			"$ARGUS_HOME/worker.env" "$ARGUS_HOME/worker.pid" "$ARGUS_HOME/worker.log" \
 			"$(native_venv)" "$(native_venv)".next-* "$(native_venv)".old
 		if [ "$was_native" = 1 ]; then

@@ -1,7 +1,7 @@
 ---
 status: draft
 created: 2026-12-08
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -596,7 +596,7 @@ functional until Phase 6:
    `deploy/nanoclaw-host/`, `fleet/onecli_cleanup.py`, `RuntimeKind.NANOCLAW`,
    `NanoclawOptions`, `ARGUS_NANOCLAW_*` and `ARGUS_ONECLI_CLEANUP_*` settings,
    and legacy CI/release jobs. Apply a non-destructive SQLite migration
-   (`NNNN_retire_nanoclaw.sql`) that preserves all historical `tasks`,
+   (`0108_retire_nanoclaw.sql`) that preserves all historical `tasks`,
    `instances`, `events`, and `model_executions` rows, archives/zeroes legacy
    `nanoclaw` pools, converts any `nanoclaw` orchestrator pool to `builtin`, and
    normalizes stored `execution.chains` / `review.chains` `"runtime": "nanoclaw"`
@@ -605,6 +605,19 @@ functional until Phase 6:
    with a visible reason, so re-adding the engine later needs no re-import.
    `argus worker remove --purge` retains cleanup of leftover `argus-onecli*`
    containers and volumes from older installs.
+   *Progress (2026-12-16, Phase 6 task 1/4):* migration
+   `0108_retire_nanoclaw.sql` is implemented (zeroes and marks retired non-system
+   NanoClaw pools while keeping rows readable; converts a NanoClaw system
+   orchestrator pool to `builtin`/`inprocess`; normalizes global and per-project
+   `execution.chains`, pool `nanoclaw:*` capabilities, and
+   `orchestrator.runtime = "nanoclaw"`; preserves all `tasks`, `instances`,
+   `events`, and `model_executions` rows; idempotent on re-run). Copilot
+   accounts are never leased (`NEVER_LEASED_PROVIDERS`) and Copilot chain
+   alternatives are skipped with `copilot_retired` in route skips and excluded
+   from admission and independent review. `argus worker remove --purge` calls
+   self-contained `purge_onecli_leftovers` in `deploy/argus`, independent of
+   `fleet/onecli_cleanup.py`. Remaining for Phase 6: delete NanoClaw (2/4),
+   delete `fleet/onecli_cleanup.py` (3/4), and close specs (4/4).
    *Owner waiver (2026-12-15, Pedro):* the Phase 6 start condition (one release
    cycle after the default flip, item 6) is waived by the owner on 2026-12-15.
    The default flip shipped in v0.37.0 (#743); v0.39.0 is the current release;

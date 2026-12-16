@@ -2,18 +2,17 @@
 executor-only lease and the quota reason (copilot accounts spec). Fake tokens only."""
 
 from collections.abc import Generator
-from datetime import timedelta
 from pathlib import Path
 
 import pytest
 from api_support import FakeClock, insert_agent
 from argus_api.accounts import service as accounts
 from argus_api.accounts.service import NoAccountError
-from argus_api.db import Database, ts
+from argus_api.db import Database
 from argus_api.main import app
 from argus_api.secrets import MemorySecretStore
 from argus_api.tasks import service as tasks
-from argus_core.accounts import AccountCreate, AccountUpdate
+from argus_core.accounts import AccountCreate
 from argus_core.tasks import ExecutorModel, TaskCreate
 from fastapi.testclient import TestClient
 
@@ -155,7 +154,7 @@ def test_a_leasing_agent_cannot_replace_a_copilot_credential(
         },
         headers=worker,
     )
-    assert leased.status_code == 200, leased.text
+    assert leased.status_code == 409, leased.text
     res = client.put(
         f"/api/accounts/{created['id']}/credential",
         json={
@@ -240,30 +239,31 @@ async def test_the_engine_role_alone_finds_no_copilot_account(
         await lease(db, seeded, "engine", ["copilot"])
 
 
-async def test_the_executor_role_leases_copilot_when_it_ranks_first(
+async def test_the_executor_role_skips_copilot_and_takes_the_next_provider(
     db: Database, seeded: MemorySecretStore
 ) -> None:
-    copilot = await add(db, seeded, "copilot-1", "copilot", CREDENTIAL, priority=10)
-    await add(db, seeded, "codex-1", "openai", {"OPENAI_API_KEY": "k"}, priority=1)
+    await add(db, seeded, "copilot-1", "copilot", CREDENTIAL, priority=10)
+    codex = await add(
+        db, seeded, "codex-1", "openai", {"OPENAI_API_KEY": "k"}, priority=1
+    )
     executor = await lease(db, seeded, "executor", ["copilot", "openai"])
     assert (executor.account_id, executor.role, executor.provider) == (
-        copilot,
+        codex,
         "executor",
-        "copilot",
+        "openai",
     )
-    assert executor.credential == CREDENTIAL
 
 
 COPILOT_PIN = ExecutorModel(executor="copilot", model="gpt-5")
 
 
-async def test_a_copilot_executor_pin_leases_only_the_copilot_account(
+async def test_a_copilot_executor_pin_is_never_leased_after_nanoclaw_retirement(
     db: Database, seeded: MemorySecretStore
 ) -> None:
-    copilot = await add(db, seeded, "copilot-1", "copilot", CREDENTIAL, priority=1)
+    await add(db, seeded, "copilot-1", "copilot", CREDENTIAL, priority=1)
     await add(db, seeded, "codex-1", "openai", {"OPENAI_API_KEY": "k"}, priority=10)
-    executor = await lease(db, seeded, "executor", ["copilot", "openai"], COPILOT_PIN)
-    assert (executor.account_id, executor.provider) == (copilot, "copilot")
+    with pytest.raises(NoAccountError, match="needs provider copilot"):
+        await lease(db, seeded, "executor", ["copilot", "openai"], COPILOT_PIN)
 
 
 async def test_a_copilot_executor_pin_without_a_copilot_account_is_refused(
@@ -277,20 +277,12 @@ async def test_a_copilot_executor_pin_without_a_copilot_account_is_refused(
         assert (await cur.fetchone())[0] == 0
 
 
-async def test_a_disabled_or_exhausted_copilot_account_is_skipped(
-    db: Database, seeded: MemorySecretStore, clock: FakeClock
+async def test_a_copilot_account_is_never_leased_even_when_it_is_the_only_one(
+    db: Database, seeded: MemorySecretStore
 ) -> None:
-    disabled = await add(db, seeded, "copilot-off", "copilot", CREDENTIAL, priority=9)
-    exhausted = await add(db, seeded, "copilot-out", "copilot", CREDENTIAL, priority=8)
-    ready = await add(db, seeded, "copilot-on", "copilot", CREDENTIAL, priority=1)
-    async with db.write() as tx:
-        await accounts.update_account(tx, disabled, AccountUpdate(enabled=False), "op")
-        await tx.conn.execute(
-            "UPDATE accounts SET state = 'exhausted', exhausted_until = ? WHERE id = ?",
-            (ts(clock.now + timedelta(hours=5)), exhausted),
-        )
-    executor = await lease(db, seeded, "executor", ["copilot"])
-    assert executor.account_id == ready
+    await add(db, seeded, "copilot-on", "copilot", CREDENTIAL, priority=1)
+    with pytest.raises(NoAccountError):
+        await lease(db, seeded, "executor", ["copilot"])
 
 
 async def test_a_copilot_account_reads_unknown_with_no_provider_source(

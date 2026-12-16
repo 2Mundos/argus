@@ -36,9 +36,9 @@ def test_rejections_name_the_rule_and_never_the_value(doc, needle: str) -> None:
     assert "sk-" not in str(err.value)
 
 
-def test_copilot_is_executor_only() -> None:
+def test_copilot_is_executor_only_but_never_leased() -> None:
     runtime = ["copilot"]
-    assert role_accepts("executor", "copilot", runtime)
+    assert not role_accepts("executor", "copilot", runtime)
     assert not role_accepts("engine", "copilot", runtime)
 
 

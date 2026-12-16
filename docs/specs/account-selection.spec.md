@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-12-09
+updated: 2026-12-16
 ---
 
 # Global account selection
@@ -46,7 +46,9 @@ isolation or sandbox/TLS restrictions.
 - **Eligibility is technical, never preference.** Forge (`gitea`, `github`)
   tokens are not accounts ([forge integrations](forge-integrations.spec.md)); a
   moved one is never leased; executor-only providers (`cursor`) cannot be a harness (`engine`
-  role). The lease request may carry `runtime_providers`: what the leasing
+  role); retired providers (`copilot`, [Copilot accounts](copilot-accounts.spec.md))
+  stay stored, listed and deletable, but are never leased for any role
+  (`NEVER_LEASED_PROVIDERS`). The lease request may carry `runtime_providers`: what the leasing
   runtime can technically apply (for NanoClaw, the providers with a vault
   mapping; engines exclude executor-only ones). It is required and non-empty
   for credential delivery, and narrows eligibility, never orders it. The optional

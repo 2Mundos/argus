@@ -253,8 +253,9 @@ def _validate_selector(
         )
 
 
-# Both runtimes stay valid while NanoClaw and the native worker coexist; a stored
-# "nanoclaw" value is never rewritten (native-worker spec 3.3).
+# Both runtimes stay valid while NanoClaw and the native worker coexist; live saves
+# do not rewrite `nanoclaw` to `worker` (native-worker spec 3.3). Migration
+# `0108_retire_nanoclaw.sql` normalizes stored chains once at upgrade.
 ChainRuntime = Literal["nanoclaw", "worker"]
 # Execution capability ids start with the runtime family that serves them. Old
 # `nanoclaw:*` ids and `worker:*` ids name the same role/adapter/provider triple.
@@ -508,6 +509,28 @@ def required_capabilities(alternative: Alternative) -> set[str]:
         f"{alternative.runtime}:{role}:{selector.adapter}:{selector.provider}"
         for role, selector in selectors
     }
+
+
+COPILOT_ROUTE_SKIP_REASON = (
+    "copilot_retired: Copilot has no native engine (retired with NanoClaw)"
+)
+
+
+def alternative_uses_copilot(alternative: Alternative | Mapping[str, Any]) -> bool:
+    """True when an alternative names Copilot as harness or executor."""
+    if isinstance(alternative, Mapping):
+        for role in ("harness", "executor"):
+            selector = alternative.get(role)
+            if isinstance(selector, Mapping) and "copilot" in (
+                selector.get("adapter"),
+                selector.get("provider"),
+            ):
+                return True
+        return False
+    selectors = [alternative.harness]
+    if isinstance(alternative, PairedAlternative):
+        selectors.append(alternative.executor)
+    return any("copilot" in (s.adapter, s.provider) for s in selectors)
 
 
 def copilot_warnings(levels: Mapping[str, Sequence[Mapping[str, Any]]]) -> list[str]:

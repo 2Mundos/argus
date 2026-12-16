@@ -1,14 +1,18 @@
 ---
 status: deferred
 created: 2026-10-30
-updated: 2026-12-09
+updated: 2026-12-16
 ---
 
-> **Deferred.** Copilot has no native engine ([native-worker 3.6](native-worker.spec.md)),
-> so Copilot accounts and `execution.chains` entries end with NanoClaw (Phase 6).
-> The behaviour below is unchanged until then; `GET /api/accounts` returns an
-> `ends_with_nanoclaw` notice, the Accounts view shows a badge, and saving a chain
-> with a Copilot entry returns a warning (it still saves).
+> **Deferred.** Copilot has no native engine ([native-worker 3.6](native-worker.spec.md)).
+> As of Phase 6 migration `0108_retire_nanoclaw.sql`, Copilot accounts remain
+> stored (encrypted), listed, and deletable, so re-adding the engine later needs
+> no re-import, but are **never leased** for any role (`NEVER_LEASED_PROVIDERS`).
+> `execution.chains` entries naming Copilot still save with a warning and are
+> **skipped** at admission with `copilot_retired` in task route evidence and the
+> dashboard Execution route disclosure (and excluded from claim eligibility and
+> independent review). `GET /api/accounts` returns the `ends_with_nanoclaw`
+> notice and the Accounts view shows a badge.
 
 # Copilot accounts: import, executor lease, delegated CLI
 
@@ -33,9 +37,10 @@ on create and replace, and deliver it to the **delegated** GitHub Copilot CLI
   Classic tokens (`ghp_…`) are rejected on import: the CLI silently ignores them,
   which would look like "no credential". Errors name fields and the rule broken,
   never a value.
-- **Lease**: the `executor` lease role selects a `copilot` account next to the
-  engine's account (for example Codex or Claude). Copilot is never an `engine`
-  lease and never replaces the primary harness.
+- **Lease**: **retired for new work.** Copilot is never an `engine` lease, and
+  after Phase 6 migration `0108_retire_nanoclaw.sql` the `executor` role never
+  leases Copilot either (`NEVER_LEASED_PROVIDERS`). Historical NanoClaw
+  behaviour below is kept for reference until integrations are removed.
 - **Delivery**: the NanoClaw channel (trusted host) writes the token into the
   OneCLI vault. The worker holds a **non-secret sentinel** only, and the gateway
   injects the real bearer token on the wire for the hosts the CLI authenticates

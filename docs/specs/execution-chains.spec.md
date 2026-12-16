@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-17
-updated: 2026-12-14
+updated: 2026-12-16
 ---
 
 # Execution chains
@@ -132,8 +132,15 @@ its client/agent loop; `provider` identifies the account lane. Thus
 Anthropic service, not a model named Claude, and not a standalone OpenCode loop.
 
 `runtime` accepts `nanoclaw` and `worker` (the native worker, [native
-worker](native-worker.spec.md) §3.3). A stored `nanoclaw` value is never
-rewritten. The capability id is `<runtime>:<role>:<adapter>:<provider>`, so a
+worker](native-worker.spec.md) §3.3). Live settings writes never rewrite a stored
+`nanoclaw` value to `worker`; upgrade migration `0108_retire_nanoclaw.sql`
+normalizes stored global and per-project `execution.chains` once (`"runtime":
+"nanoclaw"` to `"worker"` and `"nanoclaw:*"` capability prefixes to
+`"worker:*"`). Alternatives that name `copilot` as harness or executor still
+save with a warning and are skipped at admission with `copilot_retired` in route
+skips (visible in `GET /api/tasks/{id}/route` and the dashboard Execution route
+disclosure) and excluded from claim eligibility and independent review. The
+capability id is `<runtime>:<role>:<adapter>:<provider>`, so a
 `worker` alternative requires `worker:*` ids and a `nanoclaw` one still
 requires `nanoclaw:*`; agents advertise either family and the claim keeps both
 (`is_execution_capability`). The engines catalog still lists the NanoClaw ids
