@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any
 
 import aiosqlite
-from argus_core.accounts import LeaseRole
+from argus_core.accounts import NEVER_LEASED_PROVIDERS, LeaseRole
 from argus_core.delivery import Delivery
 from argus_core.difficulty import LEVELS
 from argus_core.execution_chains import (
@@ -17,6 +17,7 @@ from argus_core.execution_chains import (
     ExecutionSelection,
     PairedAlternative,
     Selector,
+    alternative_uses_copilot,
 )
 from argus_core.settings import ReviewMode
 from argus_core.tasks import (
@@ -187,6 +188,9 @@ async def _selector_usable(
     """True when at least one account serving `role` for `selector` is usable now."""
     from argus_api.accounts import service as accounts_svc
 
+    if selector.provider in NEVER_LEASED_PROVIDERS:
+        return False
+
     async with conn.execute(
         "SELECT * FROM accounts WHERE provider = ? AND (? IS NULL OR id = ?)"
         " AND state IN ('available', 'exhausted')",
@@ -276,6 +280,11 @@ async def review_route(
         if sig in seen_sigs:
             continue
         seen_sigs.add(sig)
+        if alternative_uses_copilot(alternative):
+            skipped.append(
+                routes.SkippedAlternative(id=alternative.id, reason="unavailable")
+            )
+            continue
         if alternative.id in exclude_alternatives or (
             exclude_accounts & {p for p in routes.pins(alternative) if p}
         ):
@@ -349,6 +358,8 @@ async def usable_providers(conn: aiosqlite.Connection, now_iso: str) -> set[str]
         rows = await cur.fetchall()
     out: set[str] = set()
     for r in rows:
+        if r["provider"] in NEVER_LEASED_PROVIDERS:
+            continue
         if r["state"] == "available" or (
             r["exhausted_until"] and r["exhausted_until"] <= now_iso
         ):

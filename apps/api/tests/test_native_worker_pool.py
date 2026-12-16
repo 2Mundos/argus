@@ -337,7 +337,9 @@ async def test_0104_keeps_pools_and_accepts_the_worker_runtime(tmp_path: Path) -
         before = [dict(r) for r in await cur.fetchall()]
     await db.close()
 
-    db = await Database.open(path, migrations=migrations)
+    db = await Database.open(
+        path, migrations=[m for m in migrations if m.version <= 104]
+    )
     try:
         async with db.read() as conn, conn.execute("SELECT * FROM pools") as cur:
             assert [dict(r) for r in await cur.fetchall()] == before

@@ -25,6 +25,9 @@ LeaseRole = Literal["engine", "executor"]
 GITHUB_HOST = "github.com"
 REPOSITORY_PROVIDERS = frozenset({"gitea", "github"})
 EXECUTOR_ONLY = frozenset({"cursor", "copilot"})
+# Stored, listed and deletable, but never leased after NanoClaw retirement
+# (docs/specs/copilot-accounts.spec.md).
+NEVER_LEASED_PROVIDERS = frozenset({"copilot"})
 # The node's own model, served on loopback (local harness spec): harness and/or
 # OpenCode executor, holding no real credential and no quota of its own.
 LOCAL_PROVIDER = "local"
@@ -47,6 +50,8 @@ def role_accepts(
     `runtime_providers` is what the leasing runtime reports it can technically
     apply. Credential-bearing leases require an explicit non-empty provider list."""
     if runtime_providers is None or provider not in runtime_providers:
+        return False
+    if provider in NEVER_LEASED_PROVIDERS:
         return False
     if provider in REPOSITORY_PROVIDERS:
         return False

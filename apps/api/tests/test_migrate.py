@@ -482,7 +482,7 @@ async def test_0075_keeps_pools_and_accepts_the_builtin_pair(tmp_path: Path) -> 
         before = [dict(r) for r in await cur.fetchall()]
     await db.close()
 
-    db = await Database.open(path, migrations=migrations)
+    db = await Database.open(path, migrations=migrations[:75])
     try:
         async with db.read() as conn:
             async with conn.execute("SELECT * FROM pools") as cur:
