@@ -43,7 +43,7 @@ vi.mock("./views/Activity", () => ({
 
 const liveWorker: Agent = {
   id: "agent-w1",
-  name: "nanoclaw-socket-abc12345",
+  name: "native-worker-abc12345",
   role: "worker",
   state: "active",
   capabilities: [],
@@ -81,7 +81,7 @@ describe("WorkersSidebar", () => {
     expect(await screen.findByRole("complementary", { name: "Active workers" })).toBeTruthy();
     expect(screen.getByText("Workers")).toBeTruthy();
     expect(
-      screen.getByRole("button", { name: /Open worker nanoclaw-socket-abc12345 \(running\)/i }),
+      screen.getByRole("button", { name: /Open worker native-worker-abc12345 \(running\)/i }),
     ).toBeTruthy();
     expect(screen.queryByText("Live log")).toBeNull();
     expect(document.querySelector(".rail-log")).toBeNull();
@@ -92,20 +92,20 @@ describe("WorkersSidebar", () => {
   it("collapses the rail and remembers it", async () => {
     renderRail();
     fireEvent.click(await screen.findByRole("button", { name: "Collapse workers" }));
-    const icon = screen.getByRole("button", { name: "Open worker nanoclaw-socket-abc12345" });
-    expect(icon.getAttribute("title")).toBe("nanoclaw-socket-abc12345");
+    const icon = screen.getByRole("button", { name: "Open worker native-worker-abc12345" });
+    expect(icon.getAttribute("title")).toBe("native-worker-abc12345");
     expect(screen.queryByText("1")).toBeNull();
     expect(localStorage.getItem("argus.workers-rail")).toBe("collapsed");
 
     cleanup();
     renderRail();
     expect(
-      await screen.findByRole("button", { name: "Open worker nanoclaw-socket-abc12345" }),
+      await screen.findByRole("button", { name: "Open worker native-worker-abc12345" }),
     ).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Expand workers" }));
     expect(
       await screen.findByRole("button", {
-        name: /Open worker nanoclaw-socket-abc12345 \(running\)/i,
+        name: /Open worker native-worker-abc12345 \(running\)/i,
       }),
     ).toBeTruthy();
     expect(localStorage.getItem("argus.workers-rail")).toBe("open");
@@ -115,7 +115,7 @@ describe("WorkersSidebar", () => {
     renderRail();
     fireEvent.click(
       await screen.findByRole("button", {
-        name: /Open worker nanoclaw-socket-abc12345 \(running\)/i,
+        name: /Open worker native-worker-abc12345 \(running\)/i,
       }),
     );
     expect(openWorker).toHaveBeenCalledWith("agent-w1");
@@ -127,7 +127,7 @@ describe("WorkersSidebar quiet and paused workers", () => {
     calls.agents = [{ ...liveWorker, quiet_since: "2026-10-29T14:35:00Z" }];
     renderRail();
     const chip = await screen.findByRole("button", {
-      name: /Open worker nanoclaw-socket-abc12345 \(quiet\)/i,
+      name: /Open worker native-worker-abc12345 \(quiet\)/i,
     });
     expect(chip.getAttribute("title")).toContain("quiet");
     expect(chip.querySelector(".worker-age")?.textContent).toBe("25m");
@@ -144,7 +144,7 @@ describe("WorkersSidebar quiet and paused workers", () => {
     ];
     renderRail();
     const chip = await screen.findByRole("button", {
-      name: /Open worker nanoclaw-socket-abc12345 \(paused\)/i,
+      name: /Open worker native-worker-abc12345 \(paused\)/i,
     });
     expect(chip.getAttribute("title")).toContain("paused");
     expect(chip.querySelector(".worker-age")?.textContent).toBe("10m");
@@ -173,7 +173,7 @@ describe("WorkersSidebar quiet and paused workers", () => {
       },
     ];
     renderRail();
-    await screen.findByRole("button", { name: /Open worker nanoclaw-socket-abc12345/i });
+    await screen.findByRole("button", { name: /Open worker native-worker-abc12345/i });
     expect(screen.queryByRole("button", { name: /draining-1/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /ended-1/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /gone-1/i })).toBeNull();
@@ -198,7 +198,7 @@ describe("WorkersSidebar quiet and paused workers", () => {
     ];
     renderRail();
     const chip = await screen.findByRole("button", {
-      name: /Open worker nanoclaw-socket-abc12345 \(running\)/i,
+      name: /Open worker native-worker-abc12345 \(running\)/i,
     });
     const card = chip.closest(".worker-chip-card");
     expect(card).toBeTruthy();
@@ -229,7 +229,7 @@ describe("WorkersSidebar quiet and paused workers", () => {
 
   it("omits the meta row when no project or model is reported", async () => {
     renderRail();
-    await screen.findByRole("button", { name: /Open worker nanoclaw-socket-abc12345/i });
+    await screen.findByRole("button", { name: /Open worker native-worker-abc12345/i });
     expect(document.querySelector(".worker-chip-meta")).toBeNull();
   });
 });

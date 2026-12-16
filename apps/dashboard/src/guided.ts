@@ -22,10 +22,9 @@ export function readinessFor(template: WorkerTemplate | undefined, node: string)
   return template?.readiness.find((r) => r.node === node);
 }
 
-/** Templates an operator may create as a worker pool. The internal orchestrator
- * is listed in the catalog for readiness, but is enabled via settings. */
+/** Templates an operator may create as a worker pool. */
 export function workerTemplates(catalog: TemplateCatalog): WorkerTemplate[] {
-  return catalog.templates.filter((t) => t.id !== "nanoclaw-orchestrator");
+  return catalog.templates;
 }
 
 /** Nothing is preselected unless it is safe and ready: the first ready template

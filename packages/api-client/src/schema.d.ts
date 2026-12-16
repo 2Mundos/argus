@@ -7260,21 +7260,6 @@ export interface components {
             expected_version: string;
         };
         /**
-         * Deprecation
-         * @description A notice that something an operator uses is deprecated. Nothing blocks:
-         *     the notice goes away when the operator fixes it (native-worker spec 3.6).
-         */
-        Deprecation: {
-            /** Code */
-            code: string;
-            /** Docs */
-            docs: string;
-            /** Message */
-            message: string;
-            /** Removal */
-            removal: string;
-        };
-        /**
          * Difficulty
          * @enum {string}
          */
@@ -7577,7 +7562,7 @@ export interface components {
              * @default [
              *       {
              *         "adapter": "claude",
-             *         "effort_interface": "NanoClaw container config effort -> Agent SDK query({effort})",
+             *         "effort_interface": "Worker Claude harness effort -> CLI --effort",
              *         "effort_model_rules": [
              *           {
              *             "efforts": [],
@@ -7628,7 +7613,7 @@ export interface components {
              *           "max"
              *         ],
              *         "excluded_harness_providers": [],
-             *         "id": "nanoclaw:harness:claude:anthropic",
+             *         "id": "worker:harness:claude:anthropic",
              *         "model_sources": [
              *           "explicit"
              *         ],
@@ -7638,7 +7623,7 @@ export interface components {
              *         ],
              *         "provider": "anthropic",
              *         "role": "harness",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": false
              *       },
              *       {
@@ -7646,7 +7631,7 @@ export interface components {
              *         "effort_model_rules": [],
              *         "efforts": [],
              *         "excluded_harness_providers": [],
-             *         "id": "nanoclaw:harness:claude:local",
+             *         "id": "worker:harness:claude:local",
              *         "model_sources": [
              *           "account"
              *         ],
@@ -7656,7 +7641,7 @@ export interface components {
              *         ],
              *         "provider": "local",
              *         "role": "harness",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": false
              *       },
              *       {
@@ -7664,7 +7649,7 @@ export interface components {
              *         "effort_model_rules": [],
              *         "efforts": [],
              *         "excluded_harness_providers": [],
-             *         "id": "nanoclaw:harness:claude:custom",
+             *         "id": "worker:harness:claude:custom",
              *         "model_sources": [
              *           "account"
              *         ],
@@ -7674,12 +7659,12 @@ export interface components {
              *         ],
              *         "provider": "custom",
              *         "role": "harness",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": false
              *       },
              *       {
              *         "adapter": "codex",
-             *         "effort_interface": "NanoClaw container config effort -> Codex model_reasoning_effort",
+             *         "effort_interface": "Worker Codex harness effort -> Codex model_reasoning_effort",
              *         "effort_model_rules": [
              *           {
              *             "efforts": [
@@ -7737,7 +7722,7 @@ export interface components {
              *           "xhigh"
              *         ],
              *         "excluded_harness_providers": [],
-             *         "id": "nanoclaw:harness:codex:openai",
+             *         "id": "worker:harness:codex:openai",
              *         "model_sources": [
              *           "explicit"
              *         ],
@@ -7747,12 +7732,12 @@ export interface components {
              *         ],
              *         "provider": "openai",
              *         "role": "harness",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": false
              *       },
              *       {
              *         "adapter": "muse",
-             *         "effort_interface": "NanoClaw muse provider effort",
+             *         "effort_interface": "Worker muse harness effort",
              *         "effort_model_rules": [],
              *         "effort_unlisted_models": "unverified",
              *         "efforts": [
@@ -7763,7 +7748,7 @@ export interface components {
              *           "max"
              *         ],
              *         "excluded_harness_providers": [],
-             *         "id": "nanoclaw:harness:muse:muse",
+             *         "id": "worker:harness:muse:muse",
              *         "model_sources": [
              *           "explicit"
              *         ],
@@ -7773,12 +7758,12 @@ export interface components {
              *         ],
              *         "provider": "muse",
              *         "role": "harness",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": false
              *       },
              *       {
              *         "adapter": "agy",
-             *         "effort_interface": "NanoClaw agy provider effort -> ACP session/set_config_option(thought_level)",
+             *         "effort_interface": "Worker agy harness effort -> ACP session/set_config_option(thought_level)",
              *         "effort_model_rules": [
              *           {
              *             "efforts": [
@@ -7828,7 +7813,7 @@ export interface components {
              *           "max"
              *         ],
              *         "excluded_harness_providers": [],
-             *         "id": "nanoclaw:harness:agy:google",
+             *         "id": "worker:harness:agy:google",
              *         "model_sources": [
              *           "explicit"
              *         ],
@@ -7838,7 +7823,7 @@ export interface components {
              *         ],
              *         "provider": "google",
              *         "role": "harness",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": false
              *       },
              *       {
@@ -7896,7 +7881,7 @@ export interface components {
              *         "excluded_harness_providers": [
              *           "local"
              *         ],
-             *         "id": "nanoclaw:executor:claude:anthropic",
+             *         "id": "worker:executor:claude:anthropic",
              *         "model_sources": [
              *           "explicit"
              *         ],
@@ -7905,7 +7890,7 @@ export interface components {
              *         ],
              *         "provider": "anthropic",
              *         "role": "executor",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": true
              *       },
              *       {
@@ -7972,7 +7957,7 @@ export interface components {
              *         "excluded_harness_providers": [
              *           "local"
              *         ],
-             *         "id": "nanoclaw:executor:codex:openai",
+             *         "id": "worker:executor:codex:openai",
              *         "model_sources": [
              *           "explicit"
              *         ],
@@ -7981,7 +7966,7 @@ export interface components {
              *         ],
              *         "provider": "openai",
              *         "role": "executor",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": true
              *       },
              *       {
@@ -7989,7 +7974,7 @@ export interface components {
              *         "effort_model_rules": [],
              *         "efforts": [],
              *         "excluded_harness_providers": [],
-             *         "id": "nanoclaw:executor:agent:cursor",
+             *         "id": "worker:executor:agent:cursor",
              *         "model_sources": [
              *           "explicit"
              *         ],
@@ -7998,7 +7983,7 @@ export interface components {
              *         ],
              *         "provider": "cursor",
              *         "role": "executor",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": true
              *       },
              *       {
@@ -8018,7 +8003,7 @@ export interface components {
              *         "excluded_harness_providers": [
              *           "local"
              *         ],
-             *         "id": "nanoclaw:executor:copilot:copilot",
+             *         "id": "worker:executor:copilot:copilot",
              *         "model_sources": [
              *           "explicit"
              *         ],
@@ -8027,7 +8012,7 @@ export interface components {
              *         ],
              *         "provider": "copilot",
              *         "role": "executor",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": true
              *       },
              *       {
@@ -8084,7 +8069,7 @@ export interface components {
              *         "excluded_harness_providers": [
              *           "local"
              *         ],
-             *         "id": "nanoclaw:executor:agy:google",
+             *         "id": "worker:executor:agy:google",
              *         "model_sources": [
              *           "explicit"
              *         ],
@@ -8093,7 +8078,7 @@ export interface components {
              *         ],
              *         "provider": "google",
              *         "role": "executor",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": true
              *       },
              *       {
@@ -8112,7 +8097,7 @@ export interface components {
              *         "excluded_harness_providers": [
              *           "local"
              *         ],
-             *         "id": "nanoclaw:executor:muse:muse",
+             *         "id": "worker:executor:muse:muse",
              *         "model_sources": [
              *           "explicit"
              *         ],
@@ -8121,7 +8106,7 @@ export interface components {
              *         ],
              *         "provider": "muse",
              *         "role": "executor",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": true
              *       },
              *       {
@@ -8129,7 +8114,7 @@ export interface components {
              *         "effort_model_rules": [],
              *         "efforts": [],
              *         "excluded_harness_providers": [],
-             *         "id": "nanoclaw:executor:opencode:local",
+             *         "id": "worker:executor:opencode:local",
              *         "model_sources": [
              *           "account"
              *         ],
@@ -8138,7 +8123,7 @@ export interface components {
              *         ],
              *         "provider": "local",
              *         "role": "executor",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": true
              *       },
              *       {
@@ -8146,7 +8131,7 @@ export interface components {
              *         "effort_model_rules": [],
              *         "efforts": [],
              *         "excluded_harness_providers": [],
-             *         "id": "nanoclaw:executor:opencode:custom",
+             *         "id": "worker:executor:opencode:custom",
              *         "model_sources": [
              *           "account",
              *           "explicit"
@@ -8156,7 +8141,7 @@ export interface components {
              *         ],
              *         "provider": "custom",
              *         "role": "executor",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": false
              *       },
              *       {
@@ -8164,7 +8149,7 @@ export interface components {
              *         "effort_model_rules": [],
              *         "efforts": [],
              *         "excluded_harness_providers": [],
-             *         "id": "nanoclaw:executor:dsh:local",
+             *         "id": "worker:executor:dsh:local",
              *         "model_sources": [
              *           "account"
              *         ],
@@ -8173,7 +8158,7 @@ export interface components {
              *         ],
              *         "provider": "local",
              *         "role": "executor",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": true
              *       },
              *       {
@@ -8181,7 +8166,7 @@ export interface components {
              *         "effort_model_rules": [],
              *         "efforts": [],
              *         "excluded_harness_providers": [],
-             *         "id": "nanoclaw:executor:dsh:custom",
+             *         "id": "worker:executor:dsh:custom",
              *         "model_sources": [
              *           "account",
              *           "explicit"
@@ -8191,7 +8176,7 @@ export interface components {
              *         ],
              *         "provider": "custom",
              *         "role": "executor",
-             *         "runtime": "nanoclaw",
+             *         "runtime": "worker",
              *         "same_provider_same_account": false
              *       }
              *     ]
@@ -8500,10 +8485,10 @@ export interface components {
             role: "harness" | "executor";
             /**
              * Runtime
-             * @default nanoclaw
-             * @enum {string}
+             * @default worker
+             * @constant
              */
-            runtime?: "nanoclaw" | "worker";
+            runtime?: "worker";
             /**
              * Same Provider Same Account
              * @default false
@@ -10401,102 +10386,6 @@ export interface components {
             used?: components["schemas"]["UsedModel"][];
         };
         /**
-         * NanoclawOptions
-         * @description The `nanoclaw` runtime (docs/research/2026-10-14.nanoclaw-integration).
-         *
-         *     NanoClaw bind-mounts paths from its own filesystem into agent containers, so
-         *     every path here is an absolute path **on the Docker host** and is mounted at
-         *     the identical path inside the NanoClaw host container.
-         */
-        "NanoclawOptions-Input": {
-            /** Agent Image */
-            agent_image: string;
-            /** Agent Image Archive */
-            agent_image_archive?: string | null;
-            /** Checkpoint Dir */
-            checkpoint_dir?: string | null;
-            /** Docker Socket */
-            docker_socket?: string | null;
-            /**
-             * Group Add
-             * @default []
-             */
-            group_add?: string[];
-            /** Install Dir */
-            install_dir: string;
-            /** Instances Root */
-            instances_root: string;
-            /**
-             * Keep Alive
-             * @default true
-             */
-            keep_alive?: boolean;
-            /**
-             * Onecli Url
-             * @default http://host.docker.internal:10254
-             */
-            onecli_url?: string;
-            /**
-             * Repositories
-             * @default {}
-             */
-            repositories?: {
-                [key: string]: string;
-            };
-            /** User */
-            user?: string | null;
-            /** Workspace Recovery Dir */
-            workspace_recovery_dir?: string | null;
-        };
-        /**
-         * NanoclawOptions
-         * @description The `nanoclaw` runtime (docs/research/2026-10-14.nanoclaw-integration).
-         *
-         *     NanoClaw bind-mounts paths from its own filesystem into agent containers, so
-         *     every path here is an absolute path **on the Docker host** and is mounted at
-         *     the identical path inside the NanoClaw host container.
-         */
-        "NanoclawOptions-Output": {
-            /** Agent Image */
-            agent_image: string;
-            /** Agent Image Archive */
-            agent_image_archive: string | null;
-            /** Checkpoint Dir */
-            checkpoint_dir: string | null;
-            /** Docker Socket */
-            docker_socket: string | null;
-            /**
-             * Group Add
-             * @default []
-             */
-            group_add: string[];
-            /** Install Dir */
-            install_dir: string;
-            /** Instances Root */
-            instances_root: string;
-            /**
-             * Keep Alive
-             * @default true
-             */
-            keep_alive: boolean;
-            /**
-             * Onecli Url
-             * @default http://host.docker.internal:10254
-             */
-            onecli_url: string;
-            /**
-             * Repositories
-             * @default {}
-             */
-            repositories: {
-                [key: string]: string;
-            };
-            /** User */
-            user: string | null;
-            /** Workspace Recovery Dir */
-            workspace_recovery_dir: string | null;
-        };
-        /**
          * NativeSessionReport
          * @description The engine's own session the ending attempt left behind (quota resume spec 3.2).
          *     Optional on a quota report and on a confirmed `session_lost` report; the server
@@ -10586,7 +10475,7 @@ export interface components {
             /** Orchestrator */
             orchestrator: boolean;
             /** Orchestrator Runtime */
-            orchestrator_runtime?: ("builtin" | "nanoclaw") | null;
+            orchestrator_runtime?: "builtin" | null;
             /** Worker */
             worker: boolean;
         };
@@ -10799,9 +10688,9 @@ export interface components {
             mode: "paired";
             /**
              * Runtime
-             * @enum {string}
+             * @constant
              */
-            runtime: "nanoclaw" | "worker";
+            runtime: "worker";
         };
         /** PendingItem */
         PendingItem: {
@@ -10856,7 +10745,6 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
-            readonly deprecation: components["schemas"]["Deprecation"] | null;
             /**
              * Desired Replicas
              * @default 0
@@ -10889,7 +10777,6 @@ export interface components {
             memory_mb: number | null;
             /** Name */
             name: string;
-            nanoclaw: components["schemas"]["NanoclawOptions-Output"] | null;
             /** @default plain */
             runtime: components["schemas"]["RuntimeKind"];
             status: components["schemas"]["PoolStatus"];
@@ -11018,7 +10905,6 @@ export interface components {
             max_replicas?: number | null;
             /** Memory Mb */
             memory_mb?: number | null;
-            nanoclaw?: components["schemas"]["NanoclawOptions-Input"] | null;
             worker?: components["schemas"]["WorkerOptions-Input"] | null;
         };
         /**
@@ -11071,7 +10957,6 @@ export interface components {
             max_replicas: number;
             /** Memory Mb */
             memory_mb?: number | null;
-            nanoclaw?: components["schemas"]["NanoclawOptions-Input"] | null;
             /** @default plain */
             runtime?: components["schemas"]["RuntimeKind"];
             /** @default docker */
@@ -12972,27 +12857,10 @@ export interface components {
             attempt: number;
         };
         /**
-         * RuntimeImage
-         * @description An image the operator configured for a NanoClaw template, with what was
-         *     measured about it on the node. `present` is None when it cannot be checked.
-         */
-        RuntimeImage: {
-            /** Detail */
-            detail: string;
-            /** Image */
-            image: string;
-            /** Present */
-            present: boolean | null;
-            /** Setting */
-            setting: string;
-            /** Source */
-            source: string;
-        };
-        /**
          * RuntimeKind
          * @enum {string}
          */
-        RuntimeKind: "plain" | "nanoclaw" | "worker" | "builtin";
+        RuntimeKind: "plain" | "worker" | "builtin";
         /** RuntimeSpec */
         RuntimeSpec: {
             /** Codex Turn Timeout S */
@@ -13325,9 +13193,9 @@ export interface components {
             mode: "single";
             /**
              * Runtime
-             * @enum {string}
+             * @constant
              */
-            runtime: "nanoclaw" | "worker";
+            runtime: "worker";
         };
         /** SkipFinding */
         SkipFinding: {
@@ -13529,9 +13397,9 @@ export interface components {
             reclaim_estimate_bytes: number;
             /**
              * Runtime
-             * @enum {string}
+             * @constant
              */
-            runtime: "nanoclaw" | "worker";
+            runtime: "worker";
             /** Shared Bytes */
             shared_bytes: number;
             /** Status */
@@ -15377,9 +15245,8 @@ export interface components {
         /**
          * WorkerOptions
          * @description The `worker` runtime (native-worker spec 3.3): `apps/worker` starts the agent
-         *     container itself, so there is no NanoClaw checkout, OneCLI URL, Docker socket
-         *     path or image archive to configure. Every path is an absolute path on the Docker
-         *     host, mounted at the identical path inside the worker container.
+         *     container itself. Every path is an absolute path on the Docker host, mounted at
+         *     the identical path inside the worker container.
          */
         "WorkerOptions-Input": {
             /** Agent Image */
@@ -15406,9 +15273,8 @@ export interface components {
         /**
          * WorkerOptions
          * @description The `worker` runtime (native-worker spec 3.3): `apps/worker` starts the agent
-         *     container itself, so there is no NanoClaw checkout, OneCLI URL, Docker socket
-         *     path or image archive to configure. Every path is an absolute path on the Docker
-         *     host, mounted at the identical path inside the worker container.
+         *     container itself. Every path is an absolute path on the Docker host, mounted at
+         *     the identical path inside the worker container.
          */
         "WorkerOptions-Output": {
             /** Agent Image */
@@ -15435,7 +15301,6 @@ export interface components {
         /** WorkerTemplate */
         WorkerTemplate: {
             defaults: components["schemas"]["TemplateDefaults"];
-            deprecation?: components["schemas"]["Deprecation"] | null;
             /** Description */
             description: string;
             /** Id */
@@ -15997,10 +15862,8 @@ export interface components {
         };
         /** Readiness */
         argus_core__fleet__Readiness: {
-            agent_image?: components["schemas"]["RuntimeImage"] | null;
             /** Checks */
             checks: components["schemas"]["Check"][];
-            host_image?: components["schemas"]["RuntimeImage"] | null;
             /** Images */
             images: components["schemas"]["ImageChoice"][];
             /** Missing */

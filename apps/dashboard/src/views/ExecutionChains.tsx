@@ -556,7 +556,7 @@ export function ExecutionChains({
                       {
                         id: `alternative-${(own?.length ?? 0) + 1}`,
                         mode: "single",
-                        runtime: "nanoclaw",
+                        runtime: "worker",
                         harness: blank(),
                       },
                     ])

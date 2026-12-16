@@ -118,14 +118,14 @@ const presence = (present: boolean | null | undefined): string =>
 /**
  * Host and agent image choices from the template catalog, for one runtime and target. Host
  * and agent images are different roles with different sources, never merged:
- * - nanoclaw host: the operator's ARGUS_NANOCLAW_HOST_IMAGE; nanoclaw agent: ARGUS_NANOCLAW_AGENT_IMAGE;
  * - plain host (the worker image): the images the catalog verified as Argus workers on the node;
+ * - native worker pools configure their worker and agent images directly;
  * - the kubernetes target has no image inventory at all.
  */
 export function imageChoices(
   catalog: TemplateCatalog,
   role: ImageRole,
-  where: { runtime: "plain" | "nanoclaw"; target: "docker" | "kubernetes"; dockerHost: string },
+  where: { runtime: "plain" | "worker"; target: "docker" | "kubernetes"; dockerHost: string },
 ): ImageChoices {
   if (where.target === "kubernetes") {
     return {
@@ -155,27 +155,19 @@ export function imageChoices(
     if (t.runtime !== where.runtime) continue;
     const r = t.readiness.find((x) => x.node === node);
     if (!r) continue;
-    if (where.runtime === "nanoclaw") {
-      const img = role === "host" ? r.host_image : r.agent_image;
-      if (img) {
-        add(img.image, `configured in ${img.setting}; ${presence(img.present)}`);
-      }
-    } else if (role === "host") {
+    if (role === "host") {
       for (const img of r.images) {
         add(img.image, `Argus worker image (${img.source}); present on the node`);
       }
     }
   }
   if (where.runtime === "plain" && role === "agent") {
-    return { kind: "manual-only", reason: "Only NanoClaw pools have an agent image." };
+    return { kind: "manual-only", reason: "Only native worker pools have an agent image." };
   }
   if (seen.size === 0) {
     return {
       kind: "empty",
-      reason:
-        where.runtime === "nanoclaw"
-          ? `No ${role} image is configured for NanoClaw on this node.`
-          : "No Argus worker image was found on this node.",
+      reason: "No Argus worker image was found on this node.",
     };
   }
   return { kind: "options", options: [...seen.values()] };
@@ -183,18 +175,10 @@ export function imageChoices(
 
 /** The image the catalog names for the OTHER role, to catch a host/agent mix-up. */
 export function otherRoleImages(
-  catalog: TemplateCatalog | undefined,
-  role: ImageRole,
+  _catalog: TemplateCatalog | undefined,
+  _role: ImageRole,
 ): Set<string> {
-  const out = new Set<string>();
-  for (const t of catalog?.templates ?? []) {
-    if (t.runtime !== "nanoclaw") continue;
-    for (const r of t.readiness) {
-      const img = role === "host" ? r.agent_image : r.host_image;
-      if (img) out.add(img.image);
-    }
-  }
-  return out;
+  return new Set<string>();
 }
 
 // -- form ----------------------------------------------------------------------------------
@@ -248,7 +232,7 @@ export function toForm(pool?: Pool): PoolForm {
   return {
     name: pool?.name ?? "",
     image: pool?.image ?? "",
-    agentImage: pool?.nanoclaw?.agent_image ?? "",
+    agentImage: pool?.worker?.agent_image ?? "",
     capabilities: pool?.capabilities.join(", ") ?? "",
     desired: String(pool?.desired_replicas ?? 0),
     max: String(pool?.max_replicas ?? 3),
@@ -286,7 +270,7 @@ export interface Built {
 /**
  * Turn the draft into a request. Edit sends only what differs from `base` (the pool as the
  * editor opened it); nested options are merged over the stored ones, so the options the form
- * does not show (nanoclaw paths, runtime, kubernetes extras, …) travel unchanged. Env values
+ * does not show (worker options, runtime, kubernetes extras, …) travel unchanged. Env values
  * are write-only: *** is never sent. Image roles are checked: a changed host image must not be
  * the catalog's agent image, nor the reverse. Pass the last successfully loaded catalog when
  * the live fetch failed so those checks still run; when `catalog` is absent, only the
@@ -300,7 +284,7 @@ export function buildPool(
   const errors: FieldErrors = {};
   const before = toForm(base);
   const changed = (f: keyof PoolForm) => !base || draft[f] !== before[f];
-  const nanoclaw = base?.runtime === "nanoclaw";
+  const workerRuntime = base?.runtime === "worker";
 
   const desired = wholeNumber(draft.desired, "Desired replicas", 0);
   const max = wholeNumber(draft.max, "Max replicas", 0, 1000);
@@ -327,19 +311,14 @@ export function buildPool(
   if (changed("image") || !base) {
     const why = imageRefError(draft.image);
     if (why) errors.image = why;
-    else if (otherRoleImages(catalog, "host").has(draft.image.trim())) {
-      errors.image = `${draft.image.trim()} is the NanoClaw agent image. The host image is the Docker image of the runtime host; set the agent image in its own field.`;
-    }
   } else if (!draft.image.trim()) errors.image = "Enter an image reference.";
-  if (nanoclaw && changed("agentImage")) {
+  if (workerRuntime && changed("agentImage")) {
     const why = imageRefError(draft.agentImage);
     if (why) errors.agentImage = why;
-    else if (otherRoleImages(catalog, "agent").has(draft.agentImage.trim())) {
-      errors.agentImage = `${draft.agentImage.trim()} is the NanoClaw host image. The agent image is what the host starts for each agent; set the host image in its own field.`;
-    }
   }
-  if (nanoclaw && draft.image.trim() && draft.image.trim() === draft.agentImage.trim()) {
-    errors.agentImage = "The host image and the agent image are different images; these are equal.";
+  if (workerRuntime && draft.image.trim() && draft.image.trim() === draft.agentImage.trim()) {
+    errors.agentImage =
+      "The worker image and the agent image are different images; these are equal.";
   }
 
   const parsed = parseEnv(draft.env, base?.env ?? {});
@@ -412,18 +391,18 @@ export function buildPool(
   if (kubernetes && (changed("k8sContext") || changed("k8sNamespace"))) {
     body.kubernetes = kubernetes;
   }
-  if (nanoclaw && base.nanoclaw && changed("agentImage")) {
-    body.nanoclaw = { ...base.nanoclaw, agent_image: draft.agentImage.trim() };
+  if (workerRuntime && base.worker && changed("agentImage")) {
+    body.worker = { ...base.worker, agent_image: draft.agentImage.trim() };
   }
   return { errors, body, unchanged: Object.keys(body).length === 0 };
 }
 
 // -- server errors -------------------------------------------------------------------------
 
-/** Server field path (`nanoclaw.agent_image`) → the form field it belongs to. */
+/** Server field path (`worker.agent_image`) → the form field it belongs to. */
 const SERVER_FIELD: Record<string, keyof PoolForm> = {
   image: "image",
-  "nanoclaw.agent_image": "agentImage",
+  "worker.agent_image": "agentImage",
   capabilities: "capabilities",
   desired_replicas: "desired",
   max_replicas: "max",

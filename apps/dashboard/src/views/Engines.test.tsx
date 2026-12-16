@@ -12,7 +12,7 @@ const sample = {
       axes: {
         model_provider: "openai",
         model: null,
-        harness: "nanoclaw provider codex",
+        harness: "worker codex",
         executor: "codex",
         account_provider: "openai",
       },

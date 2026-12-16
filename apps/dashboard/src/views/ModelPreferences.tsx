@@ -21,10 +21,10 @@ import {
 } from "../models";
 
 const TITLES: Record<Scope, string> = {
-  harness: "Harness (NanoClaw)",
+  harness: "Harness (worker)",
   implementation: "Implementation (argus-delegate)",
   trivial: "Trivial tasks and local leases (argus-delegate)",
-  hard_harness: "Hard tasks: harness (NanoClaw)",
+  hard_harness: "Hard tasks: harness (worker)",
   hard_implementation: "Hard tasks: implementation (argus-delegate)",
 };
 

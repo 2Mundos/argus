@@ -7,7 +7,6 @@ import {
   type TemplateCatalog,
   type WorkerTemplate,
 } from "../api";
-import { DeprecationNotice } from "../DeprecationNotice";
 import {
   blockingReason,
   buildRequest,
@@ -72,8 +71,7 @@ export function GuidedWorkerForm(props: {
           {catalog.launcher ? (
             <>
               Workers are not set up on this install. On the machine running Argus, run{" "}
-              <code>argus worker setup --native</code> (or <code>argus worker setup</code> for
-              NanoClaw).
+              <code>argus worker setup --native</code>.
             </>
           ) : (
             "ARGUS_PUBLIC_URL is not set: no worker can reach Argus. Set it to the address workers use to reach this Argus (README, Run with Docker)."
@@ -95,7 +93,6 @@ export function GuidedWorkerForm(props: {
 
       {!template && <p className="small muted">Choose a worker type to continue.</p>}
       {hostOnly && <HostLauncherGuidance />}
-      <DeprecationNotice message={template?.deprecation?.message} />
       {template && !hostOnly && template.warning && (
         <div className="warning" role="alert">
           <strong>{template.warning}</strong>
@@ -308,7 +305,6 @@ function TemplateChoice(props: {
             {ready ? "ready" : "not ready"}
           </span>
           {t.warning && <span className="badge agent-lost">not sandboxed</span>}
-          {t.deprecation && <span className="badge agent-lost">deprecated</span>}
         </span>
         <span id={`${id}-desc`} className="small muted">
           {t.description}
