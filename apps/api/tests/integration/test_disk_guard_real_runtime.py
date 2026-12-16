@@ -23,7 +23,7 @@ import pytest
 from api_support import FakeClock, FakeTarget
 from argus_api.config import Settings
 from argus_api.db import Database, ts
-from argus_api.disk_guard import DiskGuard
+from argus_api.disk_guard import DiskGuard, default_docker_root
 from argus_api.disk_guard_pause import PauseController, container_io_stat
 from argus_api.errors import ConflictError
 from argus_api.fleet.runtimes import descendant_label
@@ -77,7 +77,7 @@ HEAVY = (
 LIGHT = "i=0; while :; do i=$((i+1)); echo $i > /w/beat; sleep 1; done"
 STILL_UNVERIFIED = [
     "production thresholds and a real host disk (scaled 512 MiB filesystem only)",
-    "real NanoClaw host and session containers (busybox stand-ins with its labels)",
+    "real worker host and session containers (busybox stand-ins with its labels)",
     "the systemd cgroup driver path of container_io_stat (cgroupfs driver used)",
     "the failed-measurement pause and the stale snapshot (no injected faults)",
     "adoption of already-paused containers after an API restart",
@@ -133,14 +133,16 @@ class Run:
             disk_guard_interval_s=1.0,
             disk_guard_pause=True,
             disk_guard_shed_after_s=SHED_AFTER_S,
-            nanoclaw_instances_root=str(lay.instances),
-            nanoclaw_docker_socket=str(lay.socket),
         )
         self.controller = PauseController(
             self.settings, db, TargetRegistry(), clock=lambda: self.mono[0]
         )
         self.guard = DiskGuard(
-            self.settings, db, LoopStats("disk_guard", 1.0), pause=self.controller
+            self.settings,
+            db,
+            LoopStats("disk_guard", 1.0),
+            _docker_root=lambda: default_docker_root(socket_path=str(lay.socket)),
+            pause=self.controller,
         )
 
     async def guard_pass(self, step: str, free: int | None) -> dict[str, Any]:
@@ -264,11 +266,16 @@ async def scenario(h: Harness, ev: Evidence) -> None:
                 " ranking falls back to directory size"
             )
 
-        # 1. Baseline: every root measured on the bounded filesystem.
+        # 1. Baseline: data and docker roots measured on the bounded filesystem.
         p = await run.guard_pass("baseline", None)
         check(
-            "baseline measures data, instances and docker roots",
-            p["roots"] == dict.fromkeys(("data", "instances", "docker"), "measured"),
+            "baseline measures data and docker roots",
+            p["roots"]
+            == {
+                "data": "measured",
+                "instances": "not_applicable",
+                "docker": "measured",
+            },
             p,
         )
         if not check(

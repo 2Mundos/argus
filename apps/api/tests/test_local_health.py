@@ -829,7 +829,7 @@ def test_a_worker_lease_keeps_the_worker_endpoint_and_shape(
     client: TestClient, servers: Servers
 ) -> None:
     """Existing workers: a claim's engine lease carries the worker endpoint and only
-    the keys a deployed NanoClaw accepts, whatever the API endpoint is."""
+    the keys a deployed worker accepts, whatever the API endpoint is."""
     _create(client, model="spark-x2.6", api_base_url="http://127.0.0.1:8080")
     worker = {"Authorization": f"Bearer {register(client)}"}
     client.post("/api/tasks", json={"project": "demo", "title": "t"})

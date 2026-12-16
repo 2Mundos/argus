@@ -13,13 +13,11 @@ from pathlib import Path
 
 import pytest
 from argus_api.db import Database
-from argus_api.fleet import service as fleet
 from argus_api.fleet.task_workspace_recovery import (
     list_preservations,
     read_manifest,
 )
 from argus_api.fleet.termination_preserve import preserve_terminated
-from argus_core.fleet import NanoclawOptions, PoolUpsert
 from test_task_workspace_recovery import (
     BRANCH,
     INSTANCE,
@@ -43,26 +41,27 @@ async def fleet_db(db: Database) -> AsyncGenerator[tuple[Database, Path, Path, P
     group = instances / INSTANCE / "groups" / f"argus-{POOL}-{INSTANCE[:8]}"
     group.mkdir(parents=True)
     async with db.write() as tx:
-        await fleet.upsert_pool(
-            tx,
-            POOL,
-            PoolUpsert(
-                runtime="nanoclaw",
-                image="h:1",
-                max_replicas=1,
-                nanoclaw=NanoclawOptions(
-                    install_dir="/opt/nc",
-                    instances_root=str(instances),
-                    agent_image="a:1",
-                    workspace_recovery_dir=str(recovery),
-                ),
-            ),
-            "admin:test",
+        now = tx.now.isoformat()
+        config = json.dumps(
+            {
+                "nanoclaw": {
+                    "install_dir": "/opt/nc",
+                    "instances_root": str(instances),
+                    "agent_image": "a:1",
+                    "workspace_recovery_dir": str(recovery),
+                }
+            }
+        )
+        await tx.conn.execute(
+            "INSERT INTO pools (name, target, runtime, image, capabilities,"
+            " agents_per_instance, desired_replicas, max_replicas, config,"
+            " created_at, updated_at)"
+            " VALUES (?, 'docker', 'nanoclaw', 'h:1', '[]', 1, 0, 1, ?, ?, ?)",
+            (POOL, config, now, now),
         )
         await tx.conn.execute(
             "UPDATE projects SET repository_url = ? WHERE slug = 'demo'", (REPO,)
         )
-        now = tx.now.isoformat()
         await tx.conn.execute(
             "INSERT INTO instances (id, pool, provider_ref, state, created_at,"
             " terminated_at) VALUES (?, ?, 'ref', 'terminated', ?, ?)",

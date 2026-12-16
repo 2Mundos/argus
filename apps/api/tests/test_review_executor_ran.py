@@ -21,7 +21,7 @@ def _paired(model: str = "gemini-4-hydrogen") -> dict:
     return {
         "id": "hydrogen",
         "mode": "paired",
-        "runtime": "nanoclaw",
+        "runtime": "worker",
         "harness": {
             "adapter": "claude",
             "provider": "anthropic",

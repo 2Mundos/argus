@@ -631,7 +631,7 @@ async def test_seed_world_claims_one_task_per_descendant(db: Database) -> None:
         ) as cur,
     ):
         assert [r["state"] for r in await cur.fetchall()] == ["claimed", "claimed"]
-    assert all(s.group_folder == f"argus-web-{s.instance_id[:8]}" for s in sessions)
+    assert all(s.group_folder == s.instance_id for s in sessions)
 
 
 # -- create: a canonical parent, checked before anything exists --------------------

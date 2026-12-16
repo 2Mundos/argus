@@ -39,13 +39,12 @@ def setup_repository(client: TestClient) -> None:
     res = client.put(
         "/api/pools/web",
         json={
-            "runtime": "nanoclaw",
+            "runtime": "worker",
             "image": "h",
             "max_replicas": 1,
             "docker": {"runtime": "runsc"},
-            "nanoclaw": {
-                "install_dir": "/opt/nanoclaw",
-                "instances_root": "/srv/i",
+            "worker": {
+                "workspaces_root": "/srv/i",
                 "agent_image": "a:1",
                 "repositories": {"demo": f"https://{HOST}/{OWNER}/{REPO}"},
             },

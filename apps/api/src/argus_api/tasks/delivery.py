@@ -371,7 +371,7 @@ async def pool_repository_sets(
     (invalid legacy values and `global` skipped). One pool read for all projects."""
     found: dict[str, set[tuple[str, str, str]]] = {}
     for pool in await fleet.list_pools(conn):
-        options = pool.nanoclaw or pool.worker
+        options = pool.worker
         if options is None:
             continue
         for project, url in options.repositories.items():

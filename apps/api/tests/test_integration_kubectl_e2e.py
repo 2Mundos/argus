@@ -1,22 +1,20 @@
 """End to end, isolated: Argus delivers a Kubernetes integration to the attempt, the
-NanoClaw channel's own installer writes the kubeconfig and opens the channel's
-Kubernetes route, and a real kubectl uses it against a fake HTTPS Kubernetes API
-whose CA this test mints (docs/specs/integrations.spec.md 3.6). No real cluster, no
-real credential, and neither ~/.kube nor KUBECONFIG of the host is read.
+native worker's own installer writes the kubeconfig and opens its Kubernetes route,
+and a real kubectl uses it against a fake HTTPS Kubernetes API whose CA this test
+mints (docs/specs/integrations.spec.md 3.6). No real cluster, no real credential,
+and neither ~/.kube nor KUBECONFIG of the host is read.
 
-The channel runs in a node subprocess with the real route broker; every call it
-makes to Argus (status, delivery, and the authorization of each CONNECT) is answered
-here by the API's own `delivery.status` and `delivery.deliver`. The fake API listens
-on 127.0.0.1 behind a recording relay on this host's non-loopback IPv4, which is
-what the route's pinned lookup resolves the cluster's name to; the relay records
-every byte the route forwards. An intercepting CONNECT proxy stands in for the
-OneCLI gateway: it terminates TLS with its own CA, as OneCLI v1.42.0 does for every
-authenticated CONNECT.
+The channel runs in-process via `NativeChannelHost` (`argus_worker.integrations`);
+every call it makes to Argus (status, delivery, and the authorization of each
+CONNECT) is answered here by the API's own `delivery.status` and `delivery.deliver`.
+The fake API listens on 127.0.0.1 behind a recording relay on this host's
+non-loopback IPv4, which is what the route's pinned lookup resolves the cluster's
+name to; the relay records every byte the route forwards. An intercepting CONNECT
+proxy stands in for the OneCLI gateway: it terminates TLS with its own CA, as
+OneCLI v1.42.0 does for every authenticated CONNECT.
 
-kubectl comes from ARGUS_TEST_KUBECTL or PATH; without it, node, or a non-loopback
-IPv4, the test is skipped with a reason. With ARGUS_ACCEPTANCE_NANOCLAW naming an
-installed NanoClaw checkout, the channel modules are that checkout's built copies (what
-its host runs) instead of this repo's source (scripts/integrations_acceptance.py).
+kubectl comes from ARGUS_TEST_KUBECTL or PATH; without it or a non-loopback IPv4,
+the test is skipped with a reason.
 """
 
 import asyncio
@@ -30,7 +28,6 @@ import socketserver
 import ssl
 import threading
 import urllib.error
-import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -52,31 +49,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from native_channel_host import NativeChannelHost
-from test_integration_delivery import TOKEN, account, deliver, make_task, start, status
+from test_integration_delivery import TOKEN, account, deliver, make_task, start
 
 ROOT = Path(__file__).resolve().parents[3]
-INSTALLED = os.environ.get("ARGUS_ACCEPTANCE_NANOCLAW")
-
-
-def channel_module(name: str) -> Path:
-    if INSTALLED:
-        return Path(INSTALLED) / "dist" / "channels" / f"{name}.js"
-    return ROOT / "integrations" / "nanoclaw" / f"{name}.ts"
-
-
-CHANNEL = channel_module("argus-integrations")
-ROUTE = channel_module("argus-integrations-route")
-MCP_BROKER = channel_module("argus-integrations-mcp")
-# Source imports name each other `./x.js`; node transforms the types but does not map the
-# name (the broker's parameter properties need transform, not strip-only).
-_TS_RESOLVE = "--import=data:text/javascript," + urllib.parse.quote(
-    'import { register } from "node:module";'
-    'register("data:text/javascript," + encodeURIComponent('
-    '"export async function resolve(s, c, next) {'
-    " try { return await next(s, c); } catch (e) {"
-    " if (s.startsWith('.') && s.endsWith('.js')) return next(s.slice(0, -3) + '.ts', c);"
-    ' throw e; } }"));'
-)
 # The cluster's names; the certificate names HOST and HOST_B, never UNNAMED.
 HOST = "k8s.example.test"
 HOST_B = "k8s-b.example.test"
@@ -84,10 +59,6 @@ UNNAMED = "k8s-unnamed.example.test"
 MCP_HOST = "mcp.example.test"
 INTERNAL = "internal.example.test"  # resolves to loopback: the route refuses it
 KUBECTL = os.environ.get("ARGUS_TEST_KUBECTL") or shutil.which("kubectl")
-NODE = shutil.which("node")
-# ARGUS_ACCEPTANCE_WORKER=1: the channel is the native worker's (argus_worker), in this
-# process, instead of NanoClaw's in node (scripts/integrations_acceptance.py --worker).
-NATIVE = os.environ.get("ARGUS_ACCEPTANCE_WORKER") == "1"
 
 
 def _host_ipv4() -> str | None:
@@ -108,7 +79,6 @@ _MISSING = [
     why
     for why, missing in (
         ("no kubectl (set ARGUS_TEST_KUBECTL or put it on PATH)", KUBECTL is None),
-        ("node runs the channel and its route", NODE is None and not NATIVE),
         ("the route refuses loopback; no other IPv4 to relay on", HOST_IP is None),
     )
     if missing
@@ -434,242 +404,9 @@ def gateway(tmp_path: Path) -> Iterator[Gateway]:
         thread.join()
 
 
-_HOST_SCRIPT = """
-import * as m from %(channel)s;
-import { createKubernetesRoute } from %(route)s;
-import { createMcpBroker } from %(mcp)s;
-import { writeFileSync } from "node:fs";
-import { createInterface } from "node:readline";
-const hosts = %(hosts)s;
-const mcpCa = %(mcp_ca)s;
-const sessionFile = %(session)s;
-const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
-const pending = new Map();
-let next = 0;
-const call = (name, args) =>
-  new Promise((ok, no) => {
-    next += 1;
-    pending.set(next, { ok, no });
-    send({ rpc: next, call: name, args });
-  });
-const source = {
-  status: (taskId, attempt) => call("status", [taskId, attempt]),
-  credential: (taskId, id, attempt, version) =>
-    call("credential", [taskId, id, attempt, version]),
-};
-const lookup = async (host) => {
-  if (hosts[host]) return hosts[host];
-  throw Object.assign(new Error("not found"), { code: "ENOTFOUND" });
-};
-const route = createKubernetesRoute({ bindHost: async () => "127.0.0.1", lookup });
-// The MCP broker on this host's IPv4, as socket mode binds it: grant URLs name the
-// address literally. It trusts only the test's CA (production: the public roots).
-const mcp = mcpCa
-  ? createMcpBroker({
-      bindHost: async () => hosts[%(mcp_host)s][0],
-      publicHost: hosts[%(mcp_host)s][0],
-      ca: [mcpCa],
-      lookup,
-    })
-  : undefined;
-// The session's MCP config as NanoClaw stores it (the group's mcp_servers JSON).
-const sessionMcp = sessionFile
-  ? { set: async (servers) => writeFileSync(sessionFile, JSON.stringify(servers)) }
-  : undefined;
-const transports = { transport: route, mcp, sessionMcp };
-async function run(msg) {
-  if (msg.op === "install")
-    return m.installTaskIntegrations({ ...msg.opts, source, ...transports });
-  if (msg.op === "direct") return m.integrationMcpHosts(msg.servers);
-  return m.recheckTaskIntegrations(msg.groupDir, msg.installed, source, transports);
-}
-for await (const line of createInterface({ input: process.stdin })) {
-  const msg = JSON.parse(line);
-  if (msg.reply) {
-    const p = pending.get(msg.reply);
-    pending.delete(msg.reply);
-    if (msg.error) p.no(new Error(msg.error));
-    else p.ok(msg.result);
-    continue;
-  }
-  run(msg).then(
-    (result) => send({ cmd: msg.cmd, result }),
-    (err) => send({ cmd: msg.cmd, crash: String(err) }),
-  );
-}
-await route.close();
-await mcp?.close();
-"""
-
-
-_HOOK_BASE = ["127.0.0.1", "localhost"]
-# The installed OneCLI session hook (`withLocalHarnessRuntimeForGroup`) for one agent
-# group whose NanoClaw container config holds the session's MCP servers.
-_HOOK_SCRIPT = """
-const [root, servers, dataDir] = process.argv.slice(1);
-const d = (p) => import(`${root}/dist/${p}`);
-const db = await d("db/connection.js");
-await (await d("db/migrations/index.js")).runMigrations(await db.initTestDb());
-await (await d("db/agent-groups.js")).createAgentGroup({
-  id: "g", name: "g", folder: "g", agent_provider: null, created_at: new Date().toISOString(),
-});
-const configs = await d("db/container-configs.js");
-await configs.ensureContainerConfig("g");
-await configs.updateContainerConfigJson("g", "mcp_servers", JSON.parse(servers));
-const hook = await d("gateway-providers/argus-local-harness.js");
-const base = { env: { NO_PROXY: "127.0.0.1,localhost" } };
-const out = await hook.withLocalHarnessRuntimeForGroup(base, dataDir, "g");
-await db.closeDb();
-process.stdout.write("\\nenv " + JSON.stringify(out.env) + "\\n");
-"""
-
-
-class NodeChannelHost:
-    """One worker's channel: the installer and the route in node, its Argus calls
-    answered by the API as `agent`. `overrides` changes what delivery returns, as a
-    tampered or misconfigured integration would."""
-
-    def __init__(
-        self,
-        db: Database,
-        store: MemorySecretStore,
-        agent: str,
-        *,
-        mcp_ca: bytes | None = None,
-        session: Path | None = None,
-    ) -> None:
-        """`mcp_ca` starts the MCP broker trusting that CA; `session` is the file the
-        session's MCP config is written to."""
-        self.db, self.store, self.agent = db, store, agent
-        self.mcp_ca, self.session = mcp_ca, session
-        self.overrides: dict = {}
-        self.output = bytearray()  # everything the channel printed
-        self._waiting: dict[int, asyncio.Future] = {}
-        self._answers: set[asyncio.Task] = set()
-        self._seq = 0
-
-    async def __aenter__(self) -> "NodeChannelHost":
-        hosts = {HOST: [HOST_IP], HOST_B: [HOST_IP], UNNAMED: [HOST_IP]}
-        hosts[INTERNAL] = ["127.0.0.1"]
-        hosts[MCP_HOST] = [HOST_IP]
-        script = _HOST_SCRIPT % {
-            "channel": json.dumps(CHANNEL.as_uri()),
-            "route": json.dumps(ROUTE.as_uri()),
-            "mcp": json.dumps(MCP_BROKER.as_uri()),
-            "hosts": json.dumps(hosts),
-            "mcp_host": json.dumps(MCP_HOST),
-            "mcp_ca": json.dumps(self.mcp_ca.decode() if self.mcp_ca else None),
-            "session": json.dumps(str(self.session) if self.session else None),
-        }
-        self.proc = await asyncio.create_subprocess_exec(
-            NODE or "node",
-            *([] if INSTALLED else ["--experimental-transform-types", _TS_RESOLVE]),
-            "--input-type=module",
-            "-e",
-            script,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env={"PATH": os.environ["PATH"], "NODE_NO_WARNINGS": "1"},
-        )
-        self._reader = asyncio.create_task(self._read())
-        return self
-
-    async def __aexit__(self, *exc) -> None:
-        assert self.proc.stdin and self.proc.stderr
-        self.proc.stdin.close()
-        self.output += await self.proc.stderr.read()
-        await self.proc.wait()
-        await self._reader
-        assert TOKEN.encode() not in self.output
-        assert OTHER_TOKEN.encode() not in self.output
-
-    def _send(self, msg: dict) -> None:
-        assert self.proc.stdin
-        self.proc.stdin.write(json.dumps(msg).encode() + b"\n")
-
-    async def _read(self) -> None:
-        assert self.proc.stdout
-        async for raw in self.proc.stdout:
-            self.output += raw
-            msg = json.loads(raw)
-            if "rpc" in msg:
-                answer = asyncio.create_task(self._answer(msg))
-                self._answers.add(answer)
-                answer.add_done_callback(self._answers.discard)
-            else:
-                self._waiting.pop(msg["cmd"]).set_result(msg)
-        for done in self._waiting.values():  # the channel exited: fail, never hang
-            done.set_result({"crash": "the channel exited"})
-
-    async def _answer(self, msg: dict) -> None:
-        try:
-            if msg["call"] == "status":
-                task_id, attempt = msg["args"]
-                states = await status(self.db, self.store, task_id, attempt, self.agent)
-                result = [_jsonable(s) for s in states]
-            else:
-                task_id, iid, attempt, version = msg["args"]
-                cred = await deliver(
-                    self.db,
-                    self.store,
-                    task_id,
-                    iid,
-                    attempt,
-                    self.agent,
-                    version=version,
-                )
-                result = {**_jsonable(cred), **self.overrides}
-            self._send({"reply": msg["rpc"], "result": result})
-        except Exception as err:  # what the API client would raise to the channel
-            self._send({"reply": msg["rpc"], "error": getattr(err, "code", "error")})
-
-    async def _run(self, **msg) -> dict:
-        assert not self._reader.done(), "the channel exited"
-        self._seq += 1
-        done = asyncio.get_running_loop().create_future()
-        self._waiting[self._seq] = done
-        self._send({"cmd": self._seq, **msg})
-        out = await done
-        assert "crash" not in out, out
-        return out["result"]
-
-    async def install(
-        self, group: Path, task_id: str, iid: str, attempt=1, engine="anthropic"
-    ) -> dict:
-        group.mkdir(exist_ok=True)
-        opts = {
-            "groupDir": str(group),
-            "taskId": task_id,
-            "attempt": attempt,
-            "selected": [iid],
-            "engineProvider": engine,
-            "executorProvider": None,
-        }
-        return await self._run(op="install", opts=opts)
-
-    async def recheck(self, group: Path, installed: dict) -> dict:
-        return await self._run(op="recheck", groupDir=str(group), installed=installed)
-
-    async def direct_hosts(self, servers: str, tmp_path: Path) -> list[str]:
-        """The hosts the session reaches direct for these MCP servers: what the
-        OneCLI session hook adds to NO_PROXY. Installed, that is the built hook
-        itself over NanoClaw's own container config; from source, its helper."""
-        if not INSTALLED:
-            return await self._run(op="direct", servers=servers)
-        proc = await asyncio.create_subprocess_exec(
-            NODE, "--input-type=module", "-e", _HOOK_SCRIPT, INSTALLED, servers, str(tmp_path),
-            stdout=asyncio.subprocess.PIPE,
-        )  # fmt: skip
-        out, _ = await proc.communicate()
-        assert proc.returncode == 0, out
-        env = json.loads(out.decode().strip().splitlines()[-1].removeprefix("env "))
-        assert env["NO_PROXY"] == env["no_proxy"]
-        return [h for h in env["NO_PROXY"].split(",") if h not in _HOOK_BASE]
-
-
-class NativeHost(NativeChannelHost):
+class ChannelHost(NativeChannelHost):
     def __init__(self, db, store, agent, *, mcp_ca=None, session=None) -> None:
+        assert HOST_IP is not None
         hosts = {HOST: [HOST_IP], HOST_B: [HOST_IP], UNNAMED: [HOST_IP]}
         hosts[INTERNAL] = ["127.0.0.1"]
         hosts[MCP_HOST] = [HOST_IP]
@@ -677,9 +414,6 @@ class NativeHost(NativeChannelHost):
             db, store, agent, hosts=hosts, mcp_host=MCP_HOST, mcp_ca=mcp_ca,
             session=session,
         )  # fmt: skip
-
-
-ChannelHost = NativeHost if NATIVE else NodeChannelHost
 
 
 async def kubectl(

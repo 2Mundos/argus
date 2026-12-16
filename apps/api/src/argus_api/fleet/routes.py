@@ -116,8 +116,6 @@ async def create_worker(
     # Probed before the write: no target call inside a write transaction.
     cat = await templates.catalog(settings, pools, request.app.state.targets)
     name, upsert = templates.build_pool(settings, cat, body, pools)
-    policy.enforce_nanoclaw_image_roles(upsert, settings)
-    policy.enforce_nanoclaw_socket_policy(upsert, settings)
     policy.enforce_route_bind(upsert, settings)
     async with db.read() as conn:
         await require_not_internal_orchestrator(conn, caller, action="create_worker")
@@ -165,8 +163,6 @@ async def upsert_pool(
     `422 inprocess_system_only` for the in-process target: only enabling the
     built-in orchestrator writes one."""
     service.require_not_inprocess(body)
-    policy.enforce_nanoclaw_image_roles(body, settings)
-    policy.enforce_nanoclaw_socket_policy(body, settings)
     policy.enforce_route_bind(body, settings)
     from argus_api.errors import NotFoundError
 
@@ -192,8 +188,7 @@ async def patch_pool(
     """Change some of a pool's options (admin only), keeping the rest. Requires
     the `version` you read as `expected_version` (409 stale_version otherwise).
     Name, target and runtime cannot change. `env` merges; null removes a key."""
-    # Policy runs after merge inside patch_pool so a PATCH that introduces a
-    # socket-mounted NanoClaw config is refused the same way as PUT.
+    # Policy runs after merge inside patch_pool.
     async with db.write() as tx:
         return service.redact(
             await service.patch_pool(tx, name, body, caller.actor, settings)
@@ -430,7 +425,7 @@ async def run_workspace_cleanup(
         async with db.read() as conn:
             pools = await service.list_pools(conn)
         # Worker pools are not scanned yet: their cleanup lands with the launcher.
-        roots = [p.nanoclaw.instances_root for p in pools if p.nanoclaw]
+        roots = [p.worker.workspaces_root for p in pools if p.worker]
         problem = workspace_cleanup.check_archive_root(
             settings.workspace_cleanup_archive_root, roots
         )

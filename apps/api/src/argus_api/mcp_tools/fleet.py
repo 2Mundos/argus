@@ -190,13 +190,11 @@ async def update_pool(
     memory_mb: int | None = None,
     docker: dict | None = None,
     kubernetes: dict | None = None,
-    nanoclaw: dict | None = None,
 ) -> dict:
     """Change some of a pool's options, keeping the rest (admin only). Pass the
     pool's `version` as expected_version; 409 stale_version means it changed: read
-    it again. `env` merges (null removes a key). Name, target, runtime are fixed;
-    `nanoclaw` options belong to the nanoclaw runtime. A `worker` pool stays at
-    desired_replicas 0 (409 worker_launch_host_only)."""
+    it again. `env` merges (null removes a key). Name, target, runtime are fixed.
+    A `worker` pool stays at desired_replicas 0 (409 worker_launch_host_only)."""
     changes = {
         "image": image,
         "capabilities": capabilities,
@@ -208,7 +206,6 @@ async def update_pool(
         "memory_mb": memory_mb,
         "docker": docker,
         "kubernetes": kubernetes,
-        "nanoclaw": nanoclaw,
     }
     body = {k: v for k, v in changes.items() if v is not None}
     return await _call(
@@ -349,7 +346,7 @@ async def create_worker(
 
 @tool(MANAGERS)
 async def get_workspace_cleanup(ctx: Context) -> dict:
-    """Cleanup of terminated NanoClaw instance directories: settings in effect,
+    """Cleanup of terminated worker instance directories: settings in effect,
     last run, counts per status (eligible/preserved/blocked/cleaned/failed), bytes
     estimated vs freed (approximate), and the latest blocked or failed rows."""
     return await _call(ctx, "GET", "/fleet/workspace-cleanup")

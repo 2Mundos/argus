@@ -2,7 +2,6 @@
 
 import os
 from collections.abc import AsyncGenerator, Generator
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -656,26 +655,17 @@ async def test_chat_context_lists_origin_tasks(svc) -> None:
     assert tasks == [("t1", "title t1", "ready")]  # archived and foreign tasks left out
 
 
-def test_enable_and_reset_converge_the_system_pool(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    install = tmp_path / "nanoclaw"
-    install.mkdir()
-    monkeypatch.setattr(
-        client.app.state,
-        "settings",
-        replace(
-            client.app.state.settings,
-            nanoclaw_install_dir=str(install),
-            nanoclaw_instances_root="/tmp/argus-nc-instances",
-            nanoclaw_agent_image="nc-agent:1",
-        ),
+def test_enable_and_reset_converge_the_system_pool(client: TestClient) -> None:
+    acc = client.post(
+        "/api/accounts",
+        json={
+            "name": "orch-key",
+            "provider": "anthropic",
+            "credential": {"api_key": "sk-ant-api03-test"},
+        },
+        headers=ADMIN,
     )
-
-    async def ready(conn, settings, targets) -> bool:
-        return False
-
-    monkeypatch.setattr(orchestrator, "pick_sandboxed", ready)
+    assert acc.status_code == 201, acc.text
 
     def desired() -> int:
         pools = client.get("/api/pools", headers=ADMIN).json()

@@ -137,14 +137,14 @@ class PauseController:
     # -- discovery -------------------------------------------------------------
 
     async def _local_pools(self) -> list[tuple[Pool, str, Target, set[str]]]:
-        """(pool, label key, target, host refs) of nanoclaw pools on a local
-        unix-socket daemon; remote daemons and Kubernetes never pause."""
+        """(pool, label key, target, host refs) of pools with descendant containers on a
+        local unix-socket daemon; remote daemons and Kubernetes never pause."""
         async with self.db.read() as conn:
             pools = await service.list_pools(conn)
         found = []
         for pool in pools:
             key = runtimes.descendant_label(pool)
-            if pool.target != "docker" or key is None or pool.nanoclaw is None:
+            if pool.target != "docker" or key is None or pool.worker is None:
                 continue
             target = self.targets.get(pool.target, *runtimes.target_location(pool))
             try:
@@ -183,8 +183,8 @@ class PauseController:
         ids, claims_by_instance = await self._owners()
         fresh: list[_Paused] = []
         for pool, key, target, hosts in await self._local_pools():
-            assert pool.nanoclaw is not None
-            root = pool.nanoclaw.instances_root
+            assert pool.worker is not None
+            root = pool.worker.workspaces_root
             try:
                 containers = await target.list_by_label(key)
             except TargetError:

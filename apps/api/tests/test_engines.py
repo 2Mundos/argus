@@ -360,7 +360,7 @@ def test_multi_file_is_rejected_on_the_single_completion_path() -> None:
     assert "multi-file change (single completion without tools)" in d.local_rejections
 
 
-def test_trivial_multi_file_is_not_blocked_on_the_nanoclaw_harness() -> None:
+def test_trivial_multi_file_is_not_blocked_on_the_worker_harness() -> None:
     # The local harness orchestrates only; composer-2.5 (Cursor) makes the file writes.
     req = EASY.model_copy(
         update={"is_code": True, "multi_file": True, "difficulty": Difficulty.TRIVIAL}
@@ -1072,7 +1072,7 @@ def test_dsh_is_opt_in_and_a_version_never_authenticates_it() -> None:
 
 # -- readiness from current evidence (engines spec 3) -----------------------------------
 
-IMG = "argus-nanoclaw-agent:new"
+IMG = "argus-worker-agent:new"
 
 
 def _by_id(ledger: dict, **kw) -> dict:
@@ -1099,16 +1099,16 @@ def test_successful_run_on_current_image_proves_installed_and_validated() -> Non
 
 def test_ledger_recorded_against_another_image_is_not_evidence() -> None:
     ledger = full_ledger("claude")
-    ledger["claude"]["image"] = "argus-nanoclaw-agent:old"
+    ledger["claude"]["image"] = "argus-worker-agent:old"
     claude = _by_id(ledger, current_image=IMG)["claude"]
     assert claude.readiness.installed.ok is None
     assert claude.readiness.validated.ok is None
     assert IMG in claude.readiness.validated.detail
     assert "old" in claude.readiness.validated.detail
     # The same entry still stands for the image it was recorded against.
-    kept = _by_id(ledger, current_image="argus-nanoclaw-agent:old")["claude"]
+    kept = _by_id(ledger, current_image="argus-worker-agent:old")["claude"]
     assert kept.readiness.validated.ok is True
-    assert kept.readiness.validated.image == "argus-nanoclaw-agent:old"
+    assert kept.readiness.validated.image == "argus-worker-agent:old"
     assert kept.readiness.validated.evidence == f"smoke {NOW}"
 
 

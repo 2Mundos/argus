@@ -1,30 +1,94 @@
-# ruff: noqa: F811
 """Retention of workspace preservations (task-workspace-recovery.spec.md 3.10)."""
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
+import uuid
+from collections.abc import AsyncGenerator
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import pytest
 from argus_api.db import Database, ts
 from argus_api.fleet import preservation_retention as retention
+from argus_api.fleet import service as fleet
 from argus_api.fleet.task_workspace_recovery import (
     list_preservations,
     preserve_task_workspace,
 )
 from argus_api.fleet.workspace_archive import Git
 from argus_api.settings import service as settings_service
+from argus_core.fleet import PoolUpsert, WorkerOptions
 from test_task_workspace_recovery import (
+    INSTANCE,
     OTHER_TASK,
+    REPO,
     TASK_ID,
     _provenance,
     _wip_workspace,
 )
-from test_termination_preserve import fleet_db  # noqa: F401 - fixture
 
 Fleet = tuple[Database, Path, Path, Path]
+POOL = "w"
+
+
+@pytest.fixture
+async def fleet_db(db: Database) -> AsyncGenerator[Fleet]:
+    short = Path("/tmp") / f"pr{uuid.uuid4().hex[:8]}"
+    short.mkdir(mode=0o700)
+    instances = short / "i"
+    recovery = short / "r"
+    recovery.mkdir(mode=0o700)
+    group = instances / INSTANCE
+    group.mkdir(parents=True)
+    async with db.write() as tx:
+        await fleet.upsert_pool(
+            tx,
+            POOL,
+            PoolUpsert(
+                runtime="worker",
+                image="h:1",
+                max_replicas=1,
+                worker=WorkerOptions(
+                    workspaces_root=str(instances),
+                    agent_image="a:1",
+                    workspace_recovery_dir=str(recovery),
+                ),
+            ),
+            "admin:test",
+        )
+        await tx.conn.execute(
+            "UPDATE projects SET repository_url = ? WHERE slug = 'demo'", (REPO,)
+        )
+        now = tx.now.isoformat()
+        await tx.conn.execute(
+            "INSERT INTO instances (id, pool, provider_ref, state, created_at,"
+            " terminated_at) VALUES (?, ?, 'ref', 'terminated', ?, ?)",
+            (INSTANCE, POOL, now, now),
+        )
+        await tx.conn.execute(
+            "INSERT INTO agents (id, name, role, instance_id, capabilities, state,"
+            " last_heartbeat_at, created_at) VALUES ('ag', 'ag', 'worker', ?, '[]',"
+            " 'active', ?, ?)",
+            (INSTANCE, now, now),
+        )
+        await tx.conn.execute(
+            "INSERT INTO tasks (id, kind, title, spec, acceptance, input,"
+            " required_capabilities, priority, state, requires_approval, review,"
+            " lease_ttl_s, max_attempts, created_by, created_at, updated_at, project)"
+            " VALUES (?, 'generic', 't', '', '[]', '{}', '[]', 0, 'pending', 0,"
+            " 'none', 60, 3, 'test', ?, ?, 'demo')",
+            (TASK_ID, now, now),
+        )
+        await tx.conn.execute(
+            "INSERT INTO task_attempts (task_id, attempt, agent_id, claimed_at,"
+            " definition) VALUES (?, 1, 'ag', ?, '{}')",
+            (TASK_ID, now),
+        )
+    yield db, group, recovery, instances
+    shutil.rmtree(short, ignore_errors=True)
 
 
 def _make(group: Path, recovery: Path, count: int) -> list[str]:
@@ -159,11 +223,13 @@ async def test_path_refusals(fleet_db: Fleet, tmp_path: Path) -> None:
 async def test_checkpoint_dir_is_never_a_target(fleet_db: Fleet) -> None:
     db, _group, recovery, _ = fleet_db
     async with db.write() as tx:
-        async with tx.conn.execute("SELECT config FROM pools WHERE name = 'nc'") as c:
+        async with tx.conn.execute(
+            "SELECT config FROM pools WHERE name = ?", (POOL,)
+        ) as c:
             config = json.loads((await c.fetchone())["config"])
-        config["nanoclaw"]["checkpoint_dir"] = str(recovery)
+        config["worker"]["checkpoint_dir"] = str(recovery)
         await tx.conn.execute(
-            "UPDATE pools SET config = ? WHERE name = 'nc'", (json.dumps(config),)
+            "UPDATE pools SET config = ? WHERE name = ?", (json.dumps(config), POOL)
         )
     assert await retention._recovery_roots(db) == []
 
@@ -172,9 +238,9 @@ async def test_checkpoint_dir_is_never_a_target(fleet_db: Fleet) -> None:
     (checkpoints / TASK_ID).mkdir()
     (checkpoints / TASK_ID / "20260101000000-cccccccccccc").mkdir()
     async with db.write() as tx:
-        config["nanoclaw"]["checkpoint_dir"] = str(checkpoints)
+        config["worker"]["checkpoint_dir"] = str(checkpoints)
         await tx.conn.execute(
-            "UPDATE pools SET config = ? WHERE name = 'nc'", (json.dumps(config),)
+            "UPDATE pools SET config = ? WHERE name = ?", (json.dumps(config), POOL)
         )
     assert await retention._recovery_roots(db) == [os.path.abspath(recovery)]
     await _terminal(db, "failed", "2000-01-01T00:00:00.000000Z")

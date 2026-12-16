@@ -331,14 +331,12 @@ REGISTRY: dict[str, SettingDefinition] = {
     ),
     "orchestrator.runtime": SettingDefinition(
         key="orchestrator.runtime",
-        schema={"type": "string", "enum": ["auto", "builtin", "nanoclaw"]},
+        schema={"type": "string", "enum": ["auto", "builtin"]},
         default="auto",
         scopes=["global"],
         description=(
             "Where the internal orchestrator runs: builtin (inside Argus, on an"
-            " API-key, custom or local account), nanoclaw (a container; deprecated,"
-            " removed in Phase 6, run `argus worker migrate`), or auto."
-            " Applied when it is enabled."
+            " API-key, custom or local account) or auto. Applied when enabled."
         ),
     ),
     "orchestrator.model": SettingDefinition(

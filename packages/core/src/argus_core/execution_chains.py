@@ -55,10 +55,10 @@ class Selector(ClosedModel):
 
 # Closed static target matrix, NOT an advertised list of validated worker features.
 # Runtime conformance/readiness and account-role validation remain API concerns.
-# It mirrors what the NanoClaw worker can run: harness engines are claude (anthropic,
-# local, custom) and codex (openai); executors are the delegate CLIs, one per
-# provider (`EXECUTOR_BY_PROVIDER` in integrations/nanoclaw/argus-accounts.ts), plus
-# opt-in dsh on the custom/local account contract.
+# Supported harness/executor pairs for the native worker (`apps/worker`): harness
+# engines are claude (anthropic, local, custom), codex (openai), muse (muse) and
+# agy (google); executors are the delegate CLIs, plus opt-in dsh on the custom/local
+# account contract.
 _SELECTOR_SOURCES = {
     ("harness", "claude", "anthropic"): {"explicit"},
     ("harness", "claude", "local"): {"account"},
@@ -157,14 +157,14 @@ _AGY_RULES = [
 ]
 _EFFORT = {
     ("harness", "claude", "anthropic"): EffortSupport(
-        interface="NanoClaw container config effort -> Agent SDK query({effort})",
+        interface="Worker Claude harness effort -> CLI --effort",
         efforts=_CLAUDE_LEVELS,
         model_rules=_CLAUDE_RULES,
         unlisted_models="supported",
     ),
     # The agent-runner accepts none..xhigh; no catalogued model takes none/minimal.
     ("harness", "codex", "openai"): EffortSupport(
-        interface="NanoClaw container config effort -> Codex model_reasoning_effort",
+        interface="Worker Codex harness effort -> Codex model_reasoning_effort",
         efforts=["low", "medium", "high", "xhigh"],
         model_rules=_CODEX_RULES,
         unlisted_models="unverified",
@@ -193,7 +193,7 @@ _EFFORT = {
         unlisted_models="unverified",
     ),
     ("harness", "agy", "google"): EffortSupport(
-        interface="NanoClaw agy provider effort -> ACP session/set_config_option(thought_level)",
+        interface="Worker agy harness effort -> ACP session/set_config_option(thought_level)",
         efforts=["low", "medium", "high", "xhigh", "max"],
         model_rules=_AGY_RULES,
         unlisted_models="unverified",
@@ -206,7 +206,7 @@ _EFFORT = {
         unlisted_models="unverified",
     ),
     ("harness", "muse", "muse"): EffortSupport(
-        interface="NanoClaw muse provider effort",
+        interface="Worker muse harness effort",
         efforts=["low", "medium", "high", "xhigh", "max"],
         unlisted_models="unverified",
     ),
@@ -253,25 +253,42 @@ def _validate_selector(
         )
 
 
-# Both runtimes stay valid while NanoClaw and the native worker coexist; live saves
-# do not rewrite `nanoclaw` to `worker` (native-worker spec 3.3). Migration
-# `0108_retire_nanoclaw.sql` normalizes stored chains once at upgrade.
-ChainRuntime = Literal["nanoclaw", "worker"]
-# Execution capability ids start with the runtime family that serves them. Old
-# `nanoclaw:*` ids and `worker:*` ids name the same role/adapter/provider triple.
-CAPABILITY_FAMILIES = ("nanoclaw", "worker")
+# Native worker is the only execution chain runtime after Phase 6 removal of
+# NanoClaw. Legacy stored `"nanoclaw"` entries are normalized on load by
+# `normalize_legacy_chain_data` (loader tolerance for pre-migration backups).
+ChainRuntime = Literal["worker"]
+CAPABILITY_FAMILIES = ("worker",)
+# Loader tolerance: historical capability ids from before NanoClaw removal.
+_LEGACY_CAPABILITY_FAMILIES = ("worker", "nanoclaw")
 
 
 def is_execution_capability(capability: str) -> bool:
-    return capability.startswith(tuple(f"{f}:" for f in CAPABILITY_FAMILIES))
+    return capability.startswith(tuple(f"{f}:" for f in _LEGACY_CAPABILITY_FAMILIES))
 
 
 def capability_key(capability: str) -> str:
-    """`role:adapter:provider` of an execution capability id of either family."""
-    for family in CAPABILITY_FAMILIES:
+    """`role:adapter:provider` of an execution capability id."""
+    for family in _LEGACY_CAPABILITY_FAMILIES:
         if capability.startswith(f"{family}:"):
             return capability.removeprefix(f"{family}:")
     return capability
+
+
+def normalize_legacy_chain_data(value: Any) -> Any:
+    """Normalize legacy `runtime: "nanoclaw"` entries to `"worker"` when reading
+    pre-migration stored chains or routes."""
+    if isinstance(value, list):
+        return [normalize_legacy_chain_data(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            k: (
+                "worker"
+                if k == "runtime" and v == "nanoclaw"
+                else normalize_legacy_chain_data(v)
+            )
+            for k, v in value.items()
+        }
+    return value
 
 
 class SingleAlternative(ClosedModel):
@@ -449,7 +466,7 @@ class ExecutionReportResult(ClosedModel):
 
 class ExecutionCapability(ClosedModel):
     id: str
-    runtime: ChainRuntime = "nanoclaw"
+    runtime: ChainRuntime = "worker"
     role: Literal["harness", "executor"]
     adapter: str
     provider: str
@@ -496,9 +513,8 @@ def _capabilities(runtime: str) -> list[ExecutionCapability]:
     ]
 
 
-EXECUTION_CAPABILITIES = _capabilities("nanoclaw")
-# The same matrix under the native worker's prefix (native-worker spec 3.3).
-WORKER_EXECUTION_CAPABILITIES = _capabilities("worker")
+EXECUTION_CAPABILITIES = _capabilities("worker")
+WORKER_EXECUTION_CAPABILITIES = EXECUTION_CAPABILITIES
 
 
 def required_capabilities(alternative: Alternative) -> set[str]:

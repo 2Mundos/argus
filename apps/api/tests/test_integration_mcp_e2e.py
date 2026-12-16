@@ -1,19 +1,17 @@
-"""End to end, isolated: Argus delivers an MCP integration to the attempt, the NanoClaw
-channel's own installer grants it on the channel's real MCP broker and writes the
-session's MCP config, and a client consumes that config against a fake HTTPS Streamable
-HTTP MCP server whose private CA this test mints (docs/specs/integrations.spec.md 3.6).
+"""End to end, isolated: Argus delivers an MCP integration to the attempt, the native
+worker's installer grants it on the real MCP broker and writes the session's MCP
+config, and a client consumes that config against a fake HTTPS Streamable HTTP MCP
+server whose private CA this test mints (docs/specs/integrations.spec.md 3.6).
 No real MCP server, no real credential.
 
-The channel runs in a node subprocess (test_integration_kubectl_e2e.ChannelHost), its
-Argus calls answered by the API's own delivery service. The broker listens on this
-host's non-loopback IPv4, as socket mode binds it, so the grant URL names that address
-literally. The session's proxy env points at a recording gateway that answers 502: what
-it records is what OneCLI would see. The client is curl, which honours HTTP_PROXY and
-NO_PROXY as Codex does; with ARGUS_ACCEPTANCE_CODEX_RUNNER naming an installed NanoClaw
-runner root (container/agent-runner), the installed Codex provider consumes the same
-session config through the same proxy env (tests/e2e/installed-codex-mcp-e2e.ts).
+The channel runs in-process (`test_integration_kubectl_e2e.ChannelHost`), its Argus
+calls answered by the API's own delivery service. The broker listens on this host's
+non-loopback IPv4, as socket mode binds it, so the grant URL names that address
+literally. The session's proxy env points at a recording gateway that answers 502:
+what it records is what OneCLI would see. The client is curl, which honours
+HTTP_PROXY and NO_PROXY as Codex does.
 
-curl, node and a non-loopback IPv4 are required; without one the tests are skipped with
+curl and a non-loopback IPv4 are required; without one the tests are skipped with
 a reason.
 """
 
@@ -40,9 +38,6 @@ from test_integration_delivery import TOKEN, deliver, make_task, start
 from test_integration_kubectl_e2e import (
     HOST_IP,
     MCP_HOST,
-    NATIVE,
-    NODE,
-    ROOT,
     ChannelHost,
     _dedicated_ipv4,
     _serve,
@@ -51,15 +46,10 @@ from test_integration_kubectl_e2e import (
 )
 
 CURL = shutil.which("curl")
-BUN = shutil.which("bun")
-CODEX_RUNNER = os.environ.get("ARGUS_ACCEPTANCE_CODEX_RUNNER")
-CODEX_RECEIPT = os.environ.get("ARGUS_ACCEPTANCE_CODEX_RECEIPT")
-CODEX_E2E = ROOT / "integrations/nanoclaw/tests/e2e/installed-codex-mcp-e2e.ts"
 _MISSING = [
     why
     for why, missing in (
         ("curl is the session's MCP client here", CURL is None),
-        ("node runs the channel and its broker", NODE is None and not NATIVE),
         ("the broker refuses loopback; no other IPv4 to serve on", HOST_IP is None),
     )
     if missing
@@ -392,81 +382,3 @@ async def test_grants_are_fenced_by_attempt_and_end_on_revocation(
         assert out["state"] == "removed"
         assert _session(session) == {}
     assert gateway.heads == []
-
-
-@E2E
-@pytest.mark.skipif(
-    NATIVE or not (CODEX_RUNNER and BUN),
-    reason="NanoClaw only (the native worker has no TS Codex provider), or opt-in: ARGUS_ACCEPTANCE_CODEX_RUNNER names an installed runner root"
-    " (container/agent-runner with the Codex provider) and bun is on PATH",
-)
-async def test_installed_codex_consumes_the_session_through_the_broker(
-    db: Database,
-    clock: FakeClock,
-    tmp_path: Path,
-    upstream: Upstream,
-    gateway: Gateway,
-) -> None:
-    """The installed Codex provider renders the session's MCP config, calls `search`
-    through the broker under the session's proxy env, and the gateway sees none of it.
-    Negative control first: without the broker host in NO_PROXY the call fails and the
-    gateway is sent the grant URL (Codex 0.162.1 proxies plain-HTTP MCP)."""
-    store = MemorySecretStore()
-    await _world(db, store, "agent-a")
-    iid = await _mcp(db, store, clock, upstream.url)
-    task_id = await make_task(db, iid)
-    await start(db, store, "agent-a")
-    session = tmp_path / "mcp_servers.json"
-    async with ChannelHost(
-        db, store, "agent-a", mcp_ca=upstream.ca, session=session
-    ) as host:
-        _, url = await _installed(host, tmp_path, task_id, iid, engine="openai")
-        direct = await host.direct_hosts(json.dumps(_session(session)), tmp_path)
-
-        async def codex(env: dict[str, str], out: Path) -> tuple[int, dict, bytes]:
-            proc = await asyncio.create_subprocess_exec(
-                BUN or "bun",
-                str(CODEX_E2E),
-                str(CODEX_RUNNER),
-                str(session),
-                "search",
-                json.dumps({"query": "pods"}),
-                "--out",
-                str(out),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                env=env,
-            )
-            printed, _ = await proc.communicate()
-            assert proc.returncode is not None
-            return proc.returncode, json.loads(out.read_text()), printed
-
-        proxied = tmp_path / "proxied.json"
-        code, receipt, printed = await codex(_proxy_env(gateway, []), proxied)
-        assert code == 1, printed
-        assert any(url.encode() in head for head in gateway.heads)
-        gateway.heads.clear()
-
-        searches = FakeMcp.seen.count(("tools/call", "search", f"Bearer {TOKEN}"))
-        out = Path(CODEX_RECEIPT) if CODEX_RECEIPT else tmp_path / "codex.json"
-        code, receipt, printed = await codex(_proxy_env(gateway, direct), out)
-        assert code == 0, printed
-        assert receipt["status"] == "passed", receipt
-        [call] = receipt["toolCalls"]
-        assert (call["server"], call["tool"], call["status"]) == (
-            SERVER,
-            "search",
-            "completed",
-        )
-        assert call["result"] == 'found: {"query": "pods"}'
-        assert (
-            FakeMcp.seen.count(("tools/call", "search", f"Bearer {TOKEN}"))
-            == searches + 1
-        )
-        # Codex sends its own traffic (e.g. git to github.com) to the gateway; none of
-        # it names the broker.
-        broker = url.split("/")[2].encode()
-        assert not any(broker in head for head in gateway.heads), gateway.heads
-        for text in (out.read_text(), printed.decode()):
-            assert TOKEN not in text
-            assert url not in text  # the grant is a bearer: never in a receipt or log

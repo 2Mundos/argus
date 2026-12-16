@@ -36,7 +36,7 @@ def direct(id="direct", harness=None):
     return {
         "id": id,
         "mode": "single",
-        "runtime": "nanoclaw",
+        "runtime": "worker",
         "harness": harness or selector(),
     }
 
@@ -611,7 +611,7 @@ async def test_unrelated_difficulty_edit_keeps_cursor_and_ordinary_failure(db, f
 async def test_capability_and_provider_restrictions_never_use_hidden_legacy(db, fleet):
     await policy(db, [paired()])
     task = await make_task(db, account_providers=["local"])
-    caps = [c for c in CAPS if c != "nanoclaw:executor:opencode:custom"]
+    caps = [c for c in CAPS if c != "worker:executor:opencode:custom"]
     assert (await claim(db, fleet, caps))[0] is None
     row, route = await state(db, task.id)
     assert (
@@ -2391,7 +2391,7 @@ async def test_paired_executor_failure_fails_over_account_keeping_model_pair(db,
     pair = {
         "id": "paired-unpinned",
         "mode": "paired",
-        "runtime": "nanoclaw",
+        "runtime": "worker",
         "harness": anyone("local", "claude"),
         "executor": anyone(
             "custom", "opencode", {"source": "explicit", "id": "vendor/code"}

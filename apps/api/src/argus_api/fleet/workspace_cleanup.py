@@ -1,4 +1,4 @@
-"""Cleanup of terminated NanoClaw instance directories (workspace-cleanup.spec.md).
+"""Cleanup of terminated worker instance directories (workspace-cleanup.spec.md).
 
 Off by default. A run scans each validated instances root, records one audit
 row per entry, and deletes a directory only when its instance is stored as
@@ -761,8 +761,8 @@ class WorkspaceCleaner:
             if info.shares_filesystem:
                 local[pool.name] = target
         self._local_targets = list({id(t): t for t in local.values()}.values())
-        nanoclaw = [p for p in pools if p.runtime == "nanoclaw" and p.nanoclaw]
-        for p in nanoclaw:
+        workers = [p for p in pools if p.runtime == "worker" and p.worker]
+        for p in workers:
             if p.name not in local:
                 run.skipped.append(f"pool {p.name}: remote_target")
 
@@ -775,9 +775,9 @@ class WorkspaceCleaner:
         ]
         roots: list[str] = []
         local_roots = {
-            _norm(p.nanoclaw.instances_root)
-            for p in nanoclaw
-            if p.nanoclaw and p.name in local
+            _norm(p.worker.workspaces_root)
+            for p in workers
+            if p.worker and p.name in local
         }
         for root in sorted(local_roots):
             why = check_root(root, forbidden, mounts)
@@ -829,9 +829,9 @@ class WorkspaceCleaner:
                 elif inst is None or pool is None:
                     reason = "unknown_instance"
                 elif (
-                    pool.runtime != "nanoclaw"
-                    or pool.nanoclaw is None
-                    or _norm(pool.nanoclaw.instances_root) != root
+                    pool.runtime != "worker"
+                    or pool.worker is None
+                    or _norm(pool.worker.workspaces_root) != root
                 ):
                     reason = "pool_mismatch"
                 elif pool.name not in local:
@@ -1627,12 +1627,12 @@ def _list_dir(root: str) -> list[tuple[str, bool]]:
 def _pool_paths(pools: list[Pool], *, include_roots: bool) -> list[str]:
     paths: list[str] = []
     for p in pools:
-        n = p.nanoclaw
-        if n is None:
+        w = p.worker
+        if w is None:
             continue
-        candidates = [n.install_dir, n.agent_image_archive, n.docker_socket]
+        candidates = [w.checkpoint_dir, w.workspace_recovery_dir]
         if include_roots:
-            candidates.append(n.instances_root)
+            candidates.append(w.workspaces_root)
         paths += [os.path.normpath(c) for c in candidates if c]
     return paths
 

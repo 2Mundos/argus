@@ -437,8 +437,7 @@ class DiskGuard:
         self.thresholds = Thresholds.from_settings(self.settings)
         self.enabled = self.settings.disk_guard_enabled
         if self._docker_root is None:
-            socket_path = self.settings.nanoclaw_docker_socket
-            self._docker_root = lambda: default_docker_root(socket_path=socket_path)
+            self._docker_root = lambda: default_docker_root()
         if not self.enabled:
             self._machine = _Machine(
                 warn_episode=False,
@@ -503,16 +502,11 @@ class DiskGuard:
             )
 
     def _measure_sync(self) -> tuple[RootSample, ...]:
-        instances = (
-            Path(self.settings.nanoclaw_instances_root)
-            if self.settings.nanoclaw_instances_root
-            else None
-        )
         assert self._docker_root is not None
         docker = self._docker_root()
         return measure_roots(
             data_dir=self.settings.data_dir,
-            instances_root=instances,
+            instances_root=None,
             docker_root=docker,
             stat=self._stat,
             statvfs=self._statvfs,
@@ -520,11 +514,7 @@ class DiskGuard:
 
     def _all_unknown_samples(self) -> tuple[RootSample, ...]:
         """Synthetic fail-closed pass when measurement raises unexpectedly."""
-        instances: RootSample = (
-            RootSample("instances", "unknown")
-            if self.settings.nanoclaw_instances_root
-            else RootSample("instances", "not_applicable")
-        )
+        instances: RootSample = RootSample("instances", "not_applicable")
         return (
             RootSample("data", "unknown"),
             instances,

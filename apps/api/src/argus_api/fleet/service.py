@@ -47,7 +47,6 @@ _CONFIG_FIELDS = (
     "allow_mutable_images",
     "docker",
     "kubernetes",
-    "nanoclaw",
     "worker",
     "template",
 )
@@ -193,15 +192,12 @@ async def patch_pool(
             details=[pool.version],
         )
     changes = body.model_dump(exclude_unset=True, exclude={"expected_version", "env"})
-    if pool.system is not None:
-        # Internal orchestrator 3.1: only the image (host / agent) may change;
-        # the built-in has no image at all (builtin-orchestrator 3.2).
-        allowed = set() if pool.runtime == "builtin" else {"image", "nanoclaw"}
-        if body.env is not None or set(changes) - allowed:
-            raise ConflictError(
-                f"cannot change system pool {pool.name!r} except its image",
-                code="system_pool",
-            )
+    # Built-in orchestrator has no mutable image or pool fields (builtin-orchestrator 3.2).
+    if pool.system is not None and (body.env is not None or changes):
+        raise ConflictError(
+            f"cannot change system pool {pool.name!r}",
+            code="system_pool",
+        )
     current = PoolUpsert.model_validate(pool.model_dump()).model_dump()
     merged = {**current, **changes}
     if body.env is not None:
@@ -217,8 +213,6 @@ async def patch_pool(
     except ValueError as exc:  # a consistency rule across fields
         raise ValidationFailedError(str(exc), code="invalid_pool") from exc
     if settings is not None:
-        policy.enforce_nanoclaw_image_roles(upsert, settings)
-        policy.enforce_nanoclaw_socket_policy(upsert, settings)
         policy.enforce_route_bind(
             upsert, settings, previous=pool.env.get(policy.ROUTE_BIND_ENV)
         )
@@ -577,28 +571,43 @@ def _to_pool(row: aiosqlite.Row) -> Pool:
     data["capabilities"] = json.loads(data["capabilities"])
     data |= json.loads(data.pop("config"))
     data["version"] = row["updated_at"]
-    # Legacy sandboxed pools may still carry a docker_socket path; the runtime
-    # never mounts it, and PoolUpsert now rejects configuring both.
-    docker = data.get("docker") or {}
-    nanoclaw = data.get("nanoclaw")
-    if (
-        isinstance(docker, dict)
-        and docker.get("runtime")
-        and isinstance(nanoclaw, dict)
-    ):
-        nanoclaw.pop("docker_socket", None)
+    # Loader tolerance: retired or pre-migration `nanoclaw` pool rows stay readable
+    # and deletable without crashing after `RuntimeKind.NANOCLAW` is removed.
+    if data.get("runtime") == "nanoclaw":
+        data.pop("nanoclaw", None)
+        if data.get("system") == "orchestrator":
+            data["target"] = "inprocess"
+            data["runtime"] = "builtin"
+            data["image"] = "builtin"
+            data["capabilities"] = []
+            data["docker"] = {}
+            data["template"] = None
+        else:
+            data["runtime"] = "plain"
+            data["desired_replicas"] = 0
+            data["max_replicas"] = 0
+            data["capabilities"] = [
+                c.replace("nanoclaw:", "worker:", 1)
+                if isinstance(c, str) and c.startswith("nanoclaw:")
+                else c
+                for c in data["capabilities"]
+            ]
+            if isinstance(data.get("template"), str) and data["template"].startswith(
+                "nanoclaw"
+            ):
+                data["template"] = None
+    else:
+        data.pop("nanoclaw", None)
     return Pool.model_validate(data)
 
 
 async def pool_agent_images(conn: aiosqlite.Connection) -> set[str]:
-    """The agent images the NanoClaw and native worker pools declare now."""
+    """The agent images the native worker pools declare now."""
     images: set[str] = set()
-    async with conn.execute(
-        "SELECT runtime, config FROM pools WHERE runtime IN ('nanoclaw', 'worker')"
-    ) as cur:
+    async with conn.execute("SELECT config FROM pools WHERE runtime = 'worker'") as cur:
         for r in await cur.fetchall():
             cfg = json.loads(r["config"])
-            section = cfg.get("nanoclaw" if r["runtime"] == "nanoclaw" else "worker")
+            section = cfg.get("worker")
             if image := (section or {}).get("agent_image"):
                 images.add(image)
     return images

@@ -17,8 +17,8 @@ ADMIN_TOKEN = ADMIN["Authorization"].split()[1]
 KEY = "execution.chains"
 CAPS = [
     "execution-chains-v1",
-    "nanoclaw:harness:claude:anthropic",
-    "nanoclaw:harness:claude:custom",
+    "worker:harness:claude:anthropic",
+    "worker:harness:claude:custom",
 ]
 
 
@@ -65,7 +65,7 @@ def direct(account_id: str, provider: str, id: str = "direct") -> dict:
     return {
         "id": id,
         "mode": "single",
-        "runtime": "nanoclaw",
+        "runtime": "worker",
         "harness": {
             "account_id": account_id,
             "provider": provider,
@@ -109,10 +109,10 @@ def test_registry_and_capability_catalogue(client: TestClient) -> None:
         "execution_capabilities"
     ]
     ids = {c["id"] for c in catalogue}
-    assert "nanoclaw:harness:claude:anthropic" in ids
-    assert "nanoclaw:executor:opencode:custom" in ids
+    assert "worker:harness:claude:anthropic" in ids
+    assert "worker:executor:opencode:custom" in ids
     # An executor-only CLI is never advertised as a harness.
-    assert not any(c["id"].startswith("nanoclaw:harness:opencode") for c in catalogue)
+    assert not any(c["id"].startswith("worker:harness:opencode") for c in catalogue)
 
 
 def test_global_roundtrip_is_typed_and_persists(client: TestClient) -> None:
@@ -253,7 +253,7 @@ def test_invalid_documents_are_rejected(client: TestClient) -> None:
                     {
                         "id": "with-executor",
                         "mode": "single",
-                        "runtime": "nanoclaw",
+                        "runtime": "worker",
                         "harness": direct(cloud, "anthropic")["harness"],
                         "executor": direct(custom, "custom")["harness"],
                     }
@@ -267,7 +267,7 @@ def test_invalid_documents_are_rejected(client: TestClient) -> None:
                     {
                         "id": "missing-executor",
                         "mode": "paired",
-                        "runtime": "nanoclaw",
+                        "runtime": "worker",
                         "harness": direct(cloud, "anthropic")["harness"],
                     }
                 ]
@@ -298,7 +298,7 @@ def test_invalid_documents_are_rejected(client: TestClient) -> None:
                     {
                         "id": "bad-local-pair",
                         "mode": "paired",
-                        "runtime": "nanoclaw",
+                        "runtime": "worker",
                         "harness": {
                             "account_id": custom,
                             "provider": "custom",
@@ -569,7 +569,7 @@ def test_chain_quota_pause_in_place_when_no_next_and_steer(client: TestClient) -
 
 FAKE_GOOGLE_ACCESS = "ya29.FAKE_OAUTH_EXEC_CHAIN_0000000000"
 FAKE_GOOGLE_REFRESH = "1//FAKE_OAUTH_REFRESH_CHAIN_00000000"
-GOOGLE_CAPS = [*CAPS, "nanoclaw:executor:agy:google"]
+GOOGLE_CAPS = [*CAPS, "worker:executor:agy:google"]
 
 
 def _register_worker(client: TestClient) -> dict[str, str]:
@@ -609,7 +609,7 @@ def _paired_google(harness_id: str, google_id: str, id: str = "claude-agy") -> d
     return {
         "id": id,
         "mode": "paired",
-        "runtime": "nanoclaw",
+        "runtime": "worker",
         "harness": {
             "account_id": harness_id,
             "provider": "anthropic",
@@ -1084,7 +1084,7 @@ def _paired_dsh(
     return {
         "id": id,
         "mode": "paired",
-        "runtime": "nanoclaw",
+        "runtime": "worker",
         "harness": {
             "account_id": harness_id,
             "provider": "anthropic",
@@ -1181,8 +1181,8 @@ def test_dsh_routes_enabled_engine_model_fallback_and_missing_model_failure(
         assert "dsh" in {e["id"] for e in engines["engines"]}
         cap_ids = {c["id"] for c in engines["execution_capabilities"]}
         assert {
-            "nanoclaw:executor:dsh:custom",
-            "nanoclaw:executor:dsh:local",
+            "worker:executor:dsh:custom",
+            "worker:executor:dsh:local",
         } <= cap_ids
 
         # Model policy accepts dsh chains.
@@ -1247,7 +1247,7 @@ def test_dsh_routes_enabled_engine_model_fallback_and_missing_model_failure(
         worker = _register_worker(client)
         task_id = _create_ready_task(client, title="dsh chain task", difficulty="hard")
 
-        # Worker without nanoclaw:executor:dsh:custom cannot claim the dsh chain.
+        # Worker without worker:executor:dsh:custom cannot claim the dsh chain.
         denied = client.post(
             "/api/tasks/claim",
             json={"capabilities": CAPS, "runtime_providers": ["anthropic", "custom"]},
@@ -1255,9 +1255,9 @@ def test_dsh_routes_enabled_engine_model_fallback_and_missing_model_failure(
         )
         assert denied.status_code == 204
 
-        # Reset/unblock and claim with nanoclaw:executor:dsh:custom: lands cleanly with engine.model.
+        # Reset/unblock and claim with worker:executor:dsh:custom: lands cleanly with engine.model.
         client.post(f"/api/tasks/{task_id}/unblock", headers=ADMIN)
-        dsh_caps = [*CAPS, "nanoclaw:executor:dsh:custom"]
+        dsh_caps = [*CAPS, "worker:executor:dsh:custom"]
         claimed = client.post(
             "/api/tasks/claim",
             json={
@@ -1360,7 +1360,7 @@ def test_account_failover_reaches_normal_secret_delivery(client: TestClient):
         {
             "id": "single-opus",
             "mode": "single",
-            "runtime": "nanoclaw",
+            "runtime": "worker",
             "harness": {
                 "adapter": "claude",
                 "provider": "anthropic",

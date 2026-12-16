@@ -33,6 +33,7 @@ from argus_api.engines import router as routing
 from argus_api.engines.local import LocalModel, build_chat_completion_payload
 from argus_api.engines.local_readiness import local_identity, validated_from_events
 from argus_api.errors import ConflictError, DomainError
+from argus_api.fleet import service as fleet_service
 from argus_api.secrets import SecretStore, ref_name
 
 router = APIRouter(tags=["engines"])
@@ -125,6 +126,9 @@ async def _catalog(
     if local is not None and model is not None and info is not None:
         identity = local_identity(local.url, model, info.n_ctx)
         event_validated = await validated_from_events(db, identity)
+    async with db.read() as conn:
+        images = sorted(await fleet_service.pool_agent_images(conn))
+    current_image = images[0] if len(images) == 1 else None
     return catalog_mod.build(
         catalog_mod.read_ledger(settings.engines_ledger_path),
         info,
@@ -133,8 +137,8 @@ async def _catalog(
         local_validated_event=event_validated,
         accounts=await _account_summaries(db, secrets),
         dsh_enabled=settings.dsh_enabled,
-        current_image=settings.nanoclaw_agent_image,
-        runs=await _run_evidence(db, settings.nanoclaw_agent_image),
+        current_image=current_image,
+        runs=await _run_evidence(db, current_image),
     )
 
 

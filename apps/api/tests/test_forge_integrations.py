@@ -470,7 +470,7 @@ async def test_repository_credential_proxy_delivery_returns_lease_without_raw_to
             },
         ).json()
 
-        # NanoClaw inline path stays unchanged.
+        # Default inline path stays unchanged.
         inline_res = client.post(
             f"/api/tasks/{claimed['id']}/repository/credential",
             headers=wh,

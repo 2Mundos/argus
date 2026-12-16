@@ -8,11 +8,11 @@ set -eu
 INSTALL="$1"
 case "$INSTALL" in
   /*) ;;
-  *) echo "ARGUS_NANOCLAW_INSTALL_DIR must be an absolute path" >&2; exit 78 ;;
+  *) echo "ARGUS_INSTALL_DIR must be an absolute path" >&2; exit 78 ;;
 esac
 case "$INSTALL" in
   *\'* | *\"* | *$'\n'* | *$'\r'*)
-    echo "ARGUS_NANOCLAW_INSTALL_DIR must not contain quotes or newlines" >&2
+    echo "ARGUS_INSTALL_DIR must not contain quotes or newlines" >&2
     exit 78
     ;;
 esac

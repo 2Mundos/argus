@@ -13,12 +13,14 @@ from argus_api.config import Settings
 from argus_api.db import Database
 from argus_api.decisions import service as decisions
 from argus_api.errors import ConflictError
+from argus_api.fleet import service as fleet
 from argus_api.runtime import service as runtime_service
 from argus_api.runtime.service import RuntimeManager
 from argus_api.tasks import service as tasks
 from argus_core.auth import Scope
 from argus_core.continuation import ContinuationPhase
 from argus_core.decisions import Ask, DecisionAnswer
+from argus_core.fleet import PoolUpsert, WorkerOptions
 from argus_core.tasks import TaskCreate
 from argus_core.tasks import TaskState as S
 from test_project_runtime import (
@@ -45,9 +47,7 @@ def docker() -> FakeDocker:
 
 @pytest.fixture
 def manager(db: Database, docker: FakeDocker, tmp_path) -> RuntimeManager:
-    return RuntimeManager(
-        db, docker, Settings(data_dir=tmp_path, nanoclaw_agent_image=BASE_REF)
-    )
+    return RuntimeManager(db, docker, Settings(data_dir=tmp_path))
 
 
 @pytest.fixture(autouse=True)
@@ -55,6 +55,17 @@ async def world(db: Database) -> None:
     await insert_agent(db, A)
     await insert_agent(db, B)
     async with db.write() as tx:
+        await fleet.upsert_pool(
+            tx,
+            "workers",
+            PoolUpsert(
+                runtime="worker",
+                image="worker:test",
+                max_replicas=1,
+                worker=WorkerOptions(workspaces_root="/srv/w", agent_image=BASE_REF),
+            ),
+            "human:test",
+        )
         for slug in ("radar", "argus"):
             await tx.conn.execute(
                 "INSERT INTO projects (slug, name, description, created_at, updated_at) VALUES (?, ?, '', ?, ?)",
