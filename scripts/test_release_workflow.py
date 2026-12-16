@@ -112,11 +112,6 @@ def validate(wf: dict[str, Any]) -> list[str]:
     img_runs = "\n".join(str(s.get("run", "")) for s in jobs["worker-images"]["steps"])
     for label, probe_cmd, push_cmd in (
         (
-            "argus-nanoclaw-agent",
-            'deploy/worker-agent/engines/probe-worker-tools.sh "$agent:$TAG-$ARCH"',
-            'docker push "$agent:$TAG-$ARCH"',
-        ),
-        (
             "argus-worker-agent",
             'deploy/worker-agent/engines/probe-worker-tools.sh "$native:$TAG-$ARCH"',
             'docker push "$native:$TAG-$ARCH"',
@@ -128,6 +123,14 @@ def validate(wf: dict[str, Any]) -> list[str]:
             errs.append(f"worker-images does not probe {label} before push")
         elif push_idx >= 0 and probe_idx > push_idx:
             errs.append(f"worker-images probes {label} after push")
+    all_runs = "\n".join(
+        str(s.get("run", "")) for j in jobs.values() for s in j.get("steps", [])
+    )
+    errs.extend(
+        f"release workflow still references retired image {retired}"
+        for retired in ("argus-nanoclaw-host", "argus-nanoclaw-agent")
+        if retired in all_runs
+    )
     if not [
         s
         for s in jobs["finalize"]["steps"]
@@ -318,21 +321,6 @@ def mutate(wf: dict[str, Any], fn: Any) -> dict[str, Any]:
                 ]
             ),
             "worker-images does not probe argus-worker-agent before push",
-        ),
-        (
-            lambda j: j["worker-images"].update(
-                steps=[
-                    {
-                        **s,
-                        "run": str(s.get("run", "")).replace(
-                            'deploy/worker-agent/engines/probe-worker-tools.sh "$agent:$TAG-$ARCH"',
-                            "",
-                        ),
-                    }
-                    for s in j["worker-images"]["steps"]
-                ]
-            ),
-            "worker-images does not probe argus-nanoclaw-agent before push",
         ),
         (
             lambda j: j["worker-images"].update(

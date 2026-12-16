@@ -1,25 +1,12 @@
 """The transcript recorder, on a synthetic delegate log."""
 
 import json
-import shutil
 import sqlite3
 from pathlib import Path
 
 import pytest
 import record_transcript
 from record_transcript import MAX_BYTES, STDERR_MAX_BYTES, main, render, scrub, trim
-
-
-@pytest.fixture(autouse=True)
-def derive_through_the_patched_deriver(monkeypatch: pytest.MonkeyPatch) -> None:
-    """These tests stub `derive`; the default (native) deriver forwards to it, so the
-    recorder's own writing is what they test. The native deriver has its own tests
-    (test_derive_transcript.py)."""
-    monkeypatch.setattr(
-        record_transcript,
-        "derive_native",
-        lambda *a, **k: record_transcript.derive(*a, **k),
-    )
 
 
 def make_db(path: Path, lines: list[tuple[str, int, str, str]]) -> Path:
@@ -338,7 +325,7 @@ def test_absent_database_is_refused_and_not_created(
 def test_text_engine_writes_redacted_stdout_txt_not_parsed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # SYNTHETIC lines: no Copilot recording exists; this only checks the recorder.
+    # SYNTHETIC lines: checks the text-engine branch of the recorder.
     seen: list[tuple[str, str, str | None]] = []
 
     def fake_derive(engine: str, output: Path, stderr: Path | None = None) -> str:
@@ -348,6 +335,8 @@ def test_text_engine_writes_redacted_stdout_txt_not_parsed(
         return '{"d": 1}\n'
 
     monkeypatch.setattr(record_transcript, "derive", fake_derive)
+    monkeypatch.setattr(record_transcript, "NATIVE_ENGINES", ("claude", "plain"))
+    monkeypatch.setattr(record_transcript, "TEXT_ENGINES", frozenset({"plain"}))
     answer = '{"answer": 1,  "spaced":   true}'
     db = make_db(
         tmp_path / "a.db",
@@ -357,13 +346,12 @@ def test_text_engine_writes_redacted_stdout_txt_not_parsed(
             ("t1", 1, "delegate", "z" * 5000),
         ],
     )
-    case = tmp_path / "root" / "copilot" / "success"
+    case = tmp_path / "root" / "plain" / "success"
     case.mkdir(parents=True)
     (case / "events.jsonl").write_text("stale\n")
     err = tmp_path / "run.err"
     err.write_bytes(b"Error: boom for pedro@example.com\n")
-    argv = ["t1", "1", "copilot", "success", "--source", "task t1, copilot 1.0.105"]
-    argv += ["--derive", "nanoclaw"]
+    argv = ["t1", "1", "plain", "success", "--source", "task t1, plain 1.0.105"]
     argv += ["--db", str(db), "--root", str(tmp_path / "root"), "--stderr", str(err)]
     assert main(argv) == 0
     rows = (case / "stdout.txt").read_text().splitlines()
@@ -374,7 +362,7 @@ def test_text_engine_writes_redacted_stdout_txt_not_parsed(
     assert (case / "stderr.txt").read_text() == "Error: boom for [redacted email]\n"
     assert seen == [
         (
-            "copilot",
+            "plain",
             (case / "stdout.txt").read_text(),
             "Error: boom for [redacted email]\n",
         )
@@ -385,22 +373,7 @@ def test_text_engine_writes_redacted_stdout_txt_not_parsed(
 
 def test_source_without_an_engine_version_is_refused(tmp_path: Path) -> None:
     db = make_db(tmp_path / "a.db", [("t1", 1, "delegate", "OK")])
-    argv = ["t1", "1", "copilot", "c", "--source", "task t1, copilot", "--db", str(db)]
+    argv = ["t1", "1", "claude", "c", "--source", "task t1, claude", "--db", str(db)]
     with pytest.raises(SystemExit):
         main([*argv, "--root", str(tmp_path)])
-    assert not (tmp_path / "copilot").exists()
-
-
-@pytest.mark.skipif(shutil.which("bun") is None, reason="bun derives expected.json")
-def test_derive_drafts_the_text_engine_and_session_tail(tmp_path: Path) -> None:
-    # SYNTHETIC text: checks the real deriver's wiring, not Copilot behaviour.
-    out = tmp_path / "stdout.txt"
-    out.write_text("OK\n")
-    err = tmp_path / "stderr.txt"
-    err.write_text("exit=1\n")
-    derived = json.loads(record_transcript.derive("copilot", out, err))
-    assert derived["authRejected"] is False
-    assert derived["sessionTail"]["failure"] == {
-        "kind": "failed",
-        "reason": "the agent run failed (log: OK | exit=1)",
-    }
+    assert not (tmp_path / "claude").exists()

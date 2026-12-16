@@ -79,11 +79,9 @@ jobs:
             --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             -t "$IMAGE:$TAG" .
 
-  # Worker images for `argus worker setup` (docs/specs/local-workers.spec.md 3.1):
-  # the NanoClaw host with its built checkout, the ~6 GB NanoClaw agent image, and the
-  # standalone argus-worker-agent image of native workers. Each
-  # architecture builds natively (QEMU would take hours for the agent image) and
-  # pushes `<tag>-<arch>`; `worker-manifests` joins and verifies them under the
+  # Worker agent image for `argus worker setup` (docs/specs/native-worker.spec.md 3.2, 3.6):
+  # each architecture builds natively (QEMU would take hours for the agent image) and
+  # pushes `<tag>-<arch>`; `worker-manifests` joins and verifies it under the
   # release tag, and `finalize` publishes the release.
   worker-images:
     needs: publish
@@ -111,22 +109,13 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push the worker images
+      - name: Build and push the worker image
         env:
           TAG: ${{ needs.publish.outputs.tag }}
           OWNER: ${{ needs.publish.outputs.owner }}
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          host="$OWNER/argus-nanoclaw-host"
-          agent="$OWNER/argus-nanoclaw-agent"
-          IMAGE_LABELS="org.opencontainers.image.version=$TAG
-          org.opencontainers.image.revision=$(git rev-parse HEAD)
-          org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            deploy/nanoclaw-host/build-release.sh "$host:$TAG-$ARCH" "$agent:$TAG-$ARCH"
-          deploy/worker-agent/engines/probe-worker-tools.sh "$agent:$TAG-$ARCH"
-          docker push "$host:$TAG-$ARCH"
-          docker push "$agent:$TAG-$ARCH"
           # The standalone agent image of native workers (native-worker.spec.md 3.2, 3.6):
           # build.sh stages the context and resolves the engine pins; the labels are what
           # the launcher and the manifest verification check.
@@ -190,12 +179,12 @@ jobs:
         run: |
           set -euo pipefail
           # Re-running creates the same manifests again. `latest` is not touched here.
-          for image in "$OWNER/argus-nanoclaw-host" "$OWNER/argus-nanoclaw-agent" "$OWNER/argus-worker-agent"; do
+          for image in "$OWNER/argus-worker-agent"; do
             docker buildx imagetools create -t "$image:$TAG" "$image:$TAG-amd64" "$image:$TAG-arm64"
           done
-          # The release is ready only with all four images, each in both architectures
+          # The release is ready only with both images, each in both architectures
           # and labelled with this version (docs/specs/releases.spec.md 3.9).
-          for ref in "$IMAGE:$TAG" "$OWNER/argus-nanoclaw-host:$TAG" "$OWNER/argus-nanoclaw-agent:$TAG" "$OWNER/argus-worker-agent:$TAG"; do
+          for ref in "$IMAGE:$TAG" "$OWNER/argus-worker-agent:$TAG"; do
             docker buildx imagetools inspect "$ref" --raw |
               jq -e '[.manifests[].platform | "\(.os)/\(.architecture)"] | contains(["linux/amd64", "linux/arm64"])' >/dev/null ||
               { echo "$ref lacks linux/amd64 or linux/arm64" >&2; exit 1; }
@@ -251,7 +240,7 @@ jobs:
           if [ "$TAG" != "$newest" ]; then
             echo "Not tagging latest: $TAG is older than $newest"; exit 0
           fi
-          for image in "$IMAGE" "$OWNER/argus-nanoclaw-host" "$OWNER/argus-nanoclaw-agent" "$OWNER/argus-worker-agent"; do
+          for image in "$IMAGE" "$OWNER/argus-worker-agent"; do
             docker buildx imagetools create -t "$image:latest" "$image:$TAG"
           done
 
