@@ -1,7 +1,7 @@
 ---
 status: draft
 created: 2026-12-08
-updated: 2026-12-14
+updated: 2026-12-15
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -605,6 +605,14 @@ functional until Phase 6:
    with a visible reason, so re-adding the engine later needs no re-import.
    `argus worker remove --purge` retains cleanup of leftover `argus-onecli*`
    containers and volumes from older installs.
+   *Owner waiver (2026-12-15, Pedro):* the Phase 6 start condition (one release
+   cycle after the default flip, item 6) is waived by the owner on 2026-12-15.
+   The default flip shipped in v0.37.0 (#743); v0.39.0 is the current release;
+   a full release cycle did not elapse, and the Phase 4 50-task live run did not
+   happen. This is a waiver only, not a "Release cycle completed" record and not
+   evidence of parity. It does not waive the non-destructive migration, the
+   history-preservation requirements above, or the per-task owner approval of
+   each Phase 6 task, and the phase-6 tasks still require a reviewed PR.
 
 ## 3.7 Phase 4 decisions (2026-12-09)
 
