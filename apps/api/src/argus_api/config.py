@@ -1,7 +1,6 @@
 import ipaddress
 import json
 import os
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -59,23 +58,6 @@ class Settings:
     google_refresh_interval_s: float = 60.0
     # Worker templates (worker launch 3). Nothing here has a personal default: a
     # template that needs a value is simply not ready until it is set.
-    nanoclaw_install_dir: str | None = None
-    nanoclaw_instances_root: str | None = None
-    nanoclaw_agent_image: str | None = None
-    nanoclaw_host_image: str = "argus-nanoclaw-host:dev"
-    nanoclaw_docker_runtime: str | None = None
-    nanoclaw_agent_image_archive: str | None = None
-    nanoclaw_allow_docker_socket: bool = False
-    nanoclaw_docker_socket: str = "/var/run/docker.sock"
-    nanoclaw_user: str | None = None
-    nanoclaw_group_add: tuple[str, ...] = ()
-    # What a guided NanoClaw worker inherits so it joins the operator's gateway
-    # and account policy; unset keeps the pool defaults (no accounts, default URL).
-    nanoclaw_onecli_url: str | None = None
-    nanoclaw_network: str | None = None  # Docker network that reaches the gateway
-    # Where a socket-mode host's Kubernetes route listens (integrations 3.6 Route):
-    # an IPv4 literal or `if:<interface>` on the network its sessions share.
-    nanoclaw_integration_route_bind: str | None = None
     worker_images: tuple[str, ...] = ()  # trusted `argus-worker` images
     # Project runtime images (project runtime spec): derived per project, built on
     # this node's Docker daemon. Off: workers are told so and run on their base image.
@@ -244,32 +226,7 @@ class Settings:
             google_refresh_interval_s=float(
                 os.environ.get("ARGUS_GOOGLE_REFRESH_INTERVAL_S", 60)
             ),
-            nanoclaw_install_dir=os.environ.get("ARGUS_NANOCLAW_INSTALL_DIR") or None,
-            nanoclaw_instances_root=os.environ.get("ARGUS_NANOCLAW_INSTANCES_ROOT")
-            or None,
-            nanoclaw_agent_image=os.environ.get("ARGUS_NANOCLAW_AGENT_IMAGE") or None,
-            nanoclaw_host_image=os.environ.get("ARGUS_NANOCLAW_HOST_IMAGE")
-            or "argus-nanoclaw-host:dev",
-            nanoclaw_docker_runtime=os.environ.get("ARGUS_NANOCLAW_DOCKER_RUNTIME")
-            or None,
-            nanoclaw_agent_image_archive=os.environ.get(
-                "ARGUS_NANOCLAW_AGENT_IMAGE_ARCHIVE"
-            )
-            or None,
-            nanoclaw_allow_docker_socket=os.environ.get(
-                "ARGUS_NANOCLAW_ALLOW_DOCKER_SOCKET"
-            )
-            == "true",
-            nanoclaw_docker_socket=os.environ.get("ARGUS_NANOCLAW_DOCKER_SOCKET")
-            or "/var/run/docker.sock",
-            nanoclaw_user=os.environ.get("ARGUS_NANOCLAW_USER") or None,
-            nanoclaw_group_add=_csv("ARGUS_NANOCLAW_GROUP_ADD"),
-            nanoclaw_onecli_url=os.environ.get("ARGUS_NANOCLAW_ONECLI_URL") or None,
             launcher=os.environ.get("ARGUS_LAUNCHER") == "1",
-            nanoclaw_network=os.environ.get("ARGUS_NANOCLAW_NETWORK") or None,
-            nanoclaw_integration_route_bind=_route_bind(
-                "ARGUS_NANOCLAW_INTEGRATION_ROUTE_BIND"
-            ),
             worker_images=_csv("ARGUS_WORKER_IMAGES"),
             project_runtime=os.environ.get("ARGUS_PROJECT_RUNTIME", "on") != "off",
             runtime_image_repo=os.environ.get("ARGUS_RUNTIME_IMAGE_REPO")
@@ -499,45 +456,6 @@ def _difficulty_executors() -> dict[str, tuple[str, ...]]:
         return parse_difficulty_executors(json.loads(raw))
     except ValueError as exc:
         raise ValueError(f"ARGUS_DIFFICULTY_EXECUTORS: {exc}") from exc
-
-
-_IFNAME = re.compile(r"[A-Za-z0-9_.@-]{1,15}")
-_THIS_NETWORK = ipaddress.ip_network("0.0.0.0/8")
-
-
-def route_bind(value: str) -> str:
-    """The Kubernetes route's bind as the channel accepts it: `if:<interface>`, or
-    an IPv4 literal that is not a wildcard, loopback, link-local, multicast or
-    reserved address. The channel also checks the address is its own."""
-    if value.startswith("if:"):
-        if _IFNAME.fullmatch(value[3:]):
-            return value
-        raise ValueError(f"interface name {value[3:]!r} is not valid")
-    try:
-        ip = ipaddress.IPv4Address(value)
-    except ValueError:
-        raise ValueError(
-            f"{value!r} is neither an IPv4 address nor if:<interface>"
-        ) from None
-    if (
-        ip in _THIS_NETWORK
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-    ):
-        raise ValueError(f"{value!r} is a wildcard, loopback or non-routable address")
-    return value
-
-
-def _route_bind(name: str) -> str | None:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return None
-    try:
-        return route_bind(raw)
-    except ValueError as exc:
-        raise ValueError(f"{name}: {exc}") from None
 
 
 def parse_proxy_bind(value: str) -> tuple[str, int]:

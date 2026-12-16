@@ -13,7 +13,7 @@ import pytest
 from argus_api.fleet import service as fleet
 from argus_api.main import app
 from argus_api.tasks.pr_binding import task_branch
-from argus_core.fleet import NanoclawOptions, PoolUpsert
+from argus_core.fleet import PoolUpsert, WorkerOptions
 from fastapi.testclient import TestClient
 from test_list_reads import ask, create, ok, register
 from test_mcp import tool
@@ -250,11 +250,7 @@ def test_workspace_preservation_tools_match_rest(client: TestClient) -> None:
     instance = "11111111-2222-4333-8444-555555555555"
     task_id = create(client)["id"]
     client.put("/api/projects/alpha", json={"name": "alpha", "repository_url": WS_REPO})
-    ws = (
-        (instances / instance / "groups" / f"argus-nc-{instance.replace('-', '')[:8]}")
-        / "task-workspaces"
-        / task_id
-    )
+    ws = instances / instance / "task-workspaces" / task_id
     ws.mkdir(parents=True)
     git(ws, "init", "-q", "-b", task_branch(task_id))
     git(ws, "remote", "add", "origin", WS_REPO)
@@ -268,12 +264,11 @@ def test_workspace_preservation_tools_match_rest(client: TestClient) -> None:
                 tx,
                 "nc",
                 PoolUpsert(
-                    runtime="nanoclaw",
+                    runtime="worker",
                     image="h:1",
                     max_replicas=1,
-                    nanoclaw=NanoclawOptions(
-                        install_dir="/opt/nc",
-                        instances_root=str(instances),
+                    worker=WorkerOptions(
+                        workspaces_root=str(instances),
                         agent_image="a:1",
                         workspace_recovery_dir=str(recovery),
                     ),
@@ -358,12 +353,10 @@ def test_workspace_preservation_tools_match_rest(client: TestClient) -> None:
         tool(client, ADMIN_TOKEN, "list_workspace_preservations", task_id="nope")
     )
     pool = PoolUpsert(
-        runtime="nanoclaw",
+        runtime="worker",
         image="h:1",
         max_replicas=1,
-        nanoclaw=NanoclawOptions(
-            install_dir="/opt/nc", instances_root=str(instances), agent_image="a:1"
-        ),
+        worker=WorkerOptions(workspaces_root=str(instances), agent_image="a:1"),
     )
 
     async def unconfigure() -> None:

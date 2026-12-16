@@ -1,6 +1,6 @@
 import type { components } from "@argus/api-client";
 
-// The same lines the worker sees (integrations/nanoclaw/delivery-process.mjs); both tests
+// The same lines the worker sees (apps/worker); both tests
 // read packages/worker-tools/fixtures/delivery-process/.
 export type DeliveryProcess = components["schemas"]["DeliveryProcess"];
 

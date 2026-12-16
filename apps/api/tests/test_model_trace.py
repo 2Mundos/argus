@@ -55,7 +55,7 @@ def harness(key: str = "h1", **kw) -> dict:
         "key": key,
         "layer": "harness",
         "state": "running",
-        "runtime": "nanoclaw",
+        "runtime": "worker",
         "engine": "codex",
         "provider": "openai",
         "requested_model": "gpt-6-luna",

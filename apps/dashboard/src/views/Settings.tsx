@@ -1,7 +1,6 @@
 import { type ReactNode, useEffect, useState } from "react";
 import { ActionButton, useAction } from "../ActionButton";
 import { ApiError } from "../api";
-import { DeprecationNotice } from "../DeprecationNotice";
 import { useLiveData } from "../live";
 import { compactDraft, type Draft, emptyChains, toDraft } from "../models";
 import { PageHeader } from "../PageHeader";
@@ -148,7 +147,6 @@ export function Settings({
                 <OrchestratorSection
                   enabled={orchestratorEnabled?.value === true}
                   runtime={(orchestratorRuntime?.value as Runtime | undefined) ?? "auto"}
-                  notice={orchestratorRuntime?.notice}
                   onChanged={() => reload()}
                 />
                 <OrchestratorModelPicker
@@ -344,21 +342,15 @@ function JumpTo({ target, children }: { target: string; children: ReactNode }) {
   );
 }
 
-type Runtime = "auto" | "builtin" | "nanoclaw";
+type Runtime = "auto" | "builtin";
 const RUNTIMES: { value: Runtime; label: string }[] = [
   { value: "auto", label: "Automatic" },
   { value: "builtin", label: "Built-in (inside Argus)" },
-  { value: "nanoclaw", label: "NanoClaw (container)" },
 ];
 
 /** The internal orchestrator's switch and runtime (builtin-orchestrator spec 3.14). */
-function OrchestratorSection(props: {
-  enabled: boolean;
-  runtime: Runtime;
-  notice?: string | null;
-  onChanged: () => void;
-}) {
-  const { enabled, runtime, notice, onChanged } = props;
+function OrchestratorSection(props: { enabled: boolean; runtime: Runtime; onChanged: () => void }) {
+  const { enabled, runtime, onChanged } = props;
   const action = useAction();
   const [failure, setFailure] = useState<{ message: string; running: boolean }>();
 
@@ -384,10 +376,9 @@ function OrchestratorSection(props: {
       </div>
       <p className="muted small">
         {enabled ? "Enabled." : "Disabled."} The runtime applies when it is enabled: Built-in runs
-        inside Argus on an API-key, custom or local account; NanoClaw runs a container. Automatic
-        picks Built-in when such an account exists. Changing it needs a stopped orchestrator.
+        inside Argus on an API-key, custom or local account; Automatic picks Built-in when such an
+        account exists. Changing it needs a stopped orchestrator.
       </p>
-      <DeprecationNotice message={notice} />
       <div className="toolbar">
         <label>
           Runtime{" "}

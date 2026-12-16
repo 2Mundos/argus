@@ -73,7 +73,7 @@ describe("CustomAccount", () => {
     fireEvent.change(screen.getByLabelText(/^API key/), { target: { value: "sk-test" } });
     fireEvent.click(screen.getByRole("button", { name: "Save and check" }));
     expect(await screen.findByText(/2 models/)).toBeTruthy();
-    const harness = screen.getByRole("group", { name: "NanoClaw harness" });
+    const harness = screen.getByRole("group", { name: "Worker harness" });
     const model = harness.querySelector("input") as HTMLInputElement;
     const listId = model.getAttribute("list");
     expect(listId).toBeTruthy();

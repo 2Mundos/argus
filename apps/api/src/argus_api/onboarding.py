@@ -23,7 +23,7 @@ class OnboardingStatus(BaseModel):
     dismissed: bool
     # The runtime `orchestrator.runtime = auto` would pick now; null when neither
     # is accepted (builtin-orchestrator spec 3.1).
-    orchestrator_runtime: Literal["builtin", "nanoclaw"] | None = None
+    orchestrator_runtime: Literal["builtin"] | None = None
     # Best-ranked built-in-capable account, for "Runs inside Argus on <account>".
     builtin_account: str | None = None
 

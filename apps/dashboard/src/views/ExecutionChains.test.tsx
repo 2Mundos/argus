@@ -13,7 +13,7 @@ vi.mock("../settings", async (original) => ({
 const capabilities = vi.hoisted(() => {
   const all = [
     {
-      id: "nanoclaw:harness:claude:local",
+      id: "worker:harness:claude:local",
       role: "harness",
       adapter: "claude",
       provider: "local",
@@ -21,7 +21,7 @@ const capabilities = vi.hoisted(() => {
       modes: ["single", "paired"],
     },
     {
-      id: "nanoclaw:executor:opencode:custom",
+      id: "worker:executor:opencode:custom",
       role: "executor",
       adapter: "opencode",
       provider: "custom",
@@ -29,19 +29,19 @@ const capabilities = vi.hoisted(() => {
       modes: ["paired"],
     },
     {
-      id: "nanoclaw:harness:claude:anthropic",
+      id: "worker:harness:claude:anthropic",
       role: "harness",
       adapter: "claude",
       provider: "anthropic",
       model_sources: ["explicit"],
       modes: ["single", "paired"],
       efforts: ["low", "medium", "high", "xhigh", "max"],
-      effort_interface: "NanoClaw container config effort -> Agent SDK query({effort})",
+      effort_interface: "Worker Claude harness effort -> CLI --effort",
       effort_model_rules: [{ models: ["claude-opus-4-5"], efforts: ["low", "medium", "high"] }],
       effort_unlisted_models: "supported",
     },
     {
-      id: "nanoclaw:executor:codex:openai",
+      id: "worker:executor:codex:openai",
       role: "executor",
       adapter: "codex",
       provider: "openai",
@@ -74,7 +74,7 @@ vi.mock("../live", () => ({
 const direct = {
   id: "direct",
   mode: "single",
-  runtime: "nanoclaw",
+  runtime: "worker",
   harness: {
     adapter: "claude",
     provider: "local",
@@ -141,7 +141,7 @@ describe("execution chain editor", () => {
     const harnesses = screen.getAllByLabelText("harness account");
     fireEvent.change(harnesses[1]!, { target: { value: "local" } });
     fireEvent.change(screen.getByLabelText("executor adapter / provider"), {
-      target: { value: "nanoclaw:executor:opencode:custom" },
+      target: { value: "worker:executor:opencode:custom" },
     });
     fireEvent.change(screen.getByLabelText("executor account"), { target: { value: "custom" } });
     fireEvent.click(screen.getAllByRole("button", { name: "Move up" })[1]!);
@@ -201,7 +201,7 @@ describe("execution chain editor", () => {
         {
           id: "alternative-1",
           mode: "single",
-          runtime: "nanoclaw",
+          runtime: "worker",
           harness: { adapter: "claude", provider: "local", model: { source: "account" } },
         },
       ],
@@ -220,7 +220,7 @@ describe("execution chain editor", () => {
       target: { value: "paired" },
     });
     fireEvent.change(screen.getByLabelText("executor adapter / provider"), {
-      target: { value: "nanoclaw:executor:opencode:custom" },
+      target: { value: "worker:executor:opencode:custom" },
     });
     fireEvent.change(screen.getByLabelText("executor model source"), {
       target: { value: "explicit" },
@@ -274,7 +274,7 @@ describe("execution chain editor", () => {
       target: { value: "paired" },
     });
     fireEvent.change(screen.getByLabelText("harness adapter / provider"), {
-      target: { value: "nanoclaw:harness:claude:anthropic" },
+      target: { value: "worker:harness:claude:anthropic" },
     });
     fireEvent.change(screen.getByLabelText("harness model ID"), {
       target: { value: "claude-opus-5-5" },
@@ -290,7 +290,7 @@ describe("execution chain editor", () => {
     ]);
     fireEvent.change(harnessEffort, { target: { value: "max" } });
     fireEvent.change(screen.getByLabelText("executor adapter / provider"), {
-      target: { value: "nanoclaw:executor:codex:openai" },
+      target: { value: "worker:executor:codex:openai" },
     });
     fireEvent.change(screen.getByLabelText("executor model ID"), {
       target: { value: "gpt-6.1-sol" },

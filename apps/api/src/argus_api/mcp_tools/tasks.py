@@ -117,7 +117,7 @@ async def list_workspace_preservations(ctx: Context, task_id: str) -> list[dict]
     """A task's verified workspace preservations on the node's recovery store, newest
     first: preservation_id, verified, attempt, agent_id, source_instance_id,
     preserved_at, has_wip, branch. Metadata only, no file bytes. 422 when the task's
-    pool has no recovery directory or the task has no nanoclaw pool."""
+    pool has no recovery directory or the task has no worker pool."""
     return await _call(ctx, "GET", f"/tasks/{task_id}/workspace-preservations")
 
 

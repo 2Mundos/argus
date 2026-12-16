@@ -145,7 +145,6 @@ function orchestratorRegistration(
 function runtimeName(pools: Pool[] | undefined): string | undefined {
   const runtime = pools?.find((p) => p.system === "orchestrator")?.runtime;
   if (runtime === "builtin") return "Built-in";
-  if (runtime === "nanoclaw") return "NanoClaw";
   return undefined;
 }
 

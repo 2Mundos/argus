@@ -33,13 +33,12 @@ def test_every_native_engine_has_a_committed_case() -> None:
 
 
 def test_record_transcript_drafts_without_bun_and_refuses_copilot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     case = record_transcript.ROOT / "claude" / "failure-auth"
     out = tmp_path / "events.jsonl"
     out.write_text((case / "events.jsonl").read_text())
-    monkeypatch.setattr(record_transcript.shutil, "which", lambda _: None)
-    draft = json.loads(record_transcript.derive_native("claude", out))
+    draft = json.loads(record_transcript.derive("claude", out))
     assert draft["authExpiredFailure"] == {"provider": "claude", "kind": "auth_expired"}
     with pytest.raises(SystemExit):
         record_transcript.main(

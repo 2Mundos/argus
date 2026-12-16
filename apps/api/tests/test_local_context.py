@@ -63,7 +63,7 @@ async def test_a_worker_lease_keeps_the_worker_endpoint_and_drops_api_only_keys(
     got = await deliver(
         _health(server), _lease(api_base_url="http://127.0.0.1:9000"), "worker"
     )
-    # Exactly the keys a deployed NanoClaw accepts, on the worker endpoint.
+    # Exactly the keys a deployed worker accepts, on the worker endpoint.
     assert got.credential == {**BASE, "context_tokens": 65536}
     assert got.settings is not None
     assert got.settings.base_url == "http://host.docker.internal:8080"

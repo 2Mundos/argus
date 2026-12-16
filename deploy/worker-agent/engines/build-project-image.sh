@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Build a project layer (projects/<project>.Dockerfile) on top of an agent image:
 #   build-project-image.sh PROJECT BASE_TAG
-# BASE_TAG: the image to extend, e.g. argus-nanoclaw-agent:<hash>; it must already
+# BASE_TAG: the image to extend, e.g. argus-worker-agent:<hash>; it must already
 # carry the tools layer (apply-tools-layer.sh). The result is tagged
-# argus-nanoclaw-agent:<project>-<suffix of BASE_TAG> and that tag is the last line
-# printed, so `tag="$(build-project-image.sh radar argus-nanoclaw-agent:abc | tail -1)"` works.
+# argus-worker-agent:<project>-<suffix of BASE_TAG> and that tag is the last line
+# printed, so `tag="$(build-project-image.sh radar argus-worker-agent:abc | tail -1)"` works.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tools="$here/../../../packages/worker-tools"
@@ -15,7 +15,7 @@ dockerfile="$here/projects/$project.Dockerfile"
 [[ -f "$dockerfile" ]] || { echo "no Dockerfile for project '$project': $dockerfile not found" >&2; exit 2; }
 suffix="${base##*:}"   # no ':' -> the whole ref
 suffix="${suffix//[^A-Za-z0-9_.-]/-}"
-tag="argus-nanoclaw-agent:$project-$suffix"
+tag="argus-worker-agent:$project-$suffix"
 gitea_src="$tools/gitea-api.mjs"
 [[ -f "$gitea_src" ]] || { echo "missing Gitea helper: $gitea_src" >&2; exit 2; }
 cp "$gitea_src" "$here/gitea-api.mjs"

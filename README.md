@@ -150,8 +150,10 @@ The manual route (plain `docker run`, Compose, building from source) is under
 - `scripts/` — Repository checks (specs, paths, language), release and dev helpers.
 - `docs/` — Specs and drafts. Spec first: nothing is built before it is written
   down in `docs/specs/` (see [`docs/README.md`](docs/README.md)).
-- `integrations/nanoclaw/` — NanoClaw channel that makes a NanoClaw agent group an
-  Argus worker (installed into a NanoClaw checkout).
+- `apps/worker/` — Host-native worker (`argus-worker`) that runs coding agents in
+  ephemeral Docker containers behind the Credential Proxy.
+- `packages/worker-tools/` — In-container helper CLIs, engine wrappers, and sandbox
+  profiles shipped inside `argus-worker-agent`.
 - `examples/echo-worker/` — Minimal worker speaking the Argus API (reference and
   integration-test image).
 - `deploy/` — Dockerfiles and Compose (`compose.yaml`). `.github/` — CI.
@@ -254,7 +256,7 @@ it beyond this host. Exposure is the `-p` / Compose `ports` address.
 - Continuous backup: `-e LITESTREAM_REPLICA_URL=s3://bucket/argus` (plus
   `LITESTREAM_ACCESS_KEY_ID` / `LITESTREAM_SECRET_ACCESS_KEY`).
 
-CI builds and boots the control-plane image, and builds the NanoClaw host and
+CI builds and boots the control-plane image, and builds the `argus-worker-agent` and
 echo-worker images, on every `main` push and when their inputs change on a PR
 (`.github/workflows/quality.yaml`).
 

@@ -20,7 +20,7 @@ from argus_core.fleet import (
 from argus_core.runtime import RuntimeSpecError, recipe_digest, resolve
 
 from argus_api.fleet import runtimes
-from argus_api.fleet.runtimes import WORKER_LAUNCH_HOST_ONLY_MESSAGE, session_quota_env
+from argus_api.fleet.runtimes import WORKER_LAUNCH_HOST_ONLY_MESSAGE
 from argus_api.fleet.targets import Target, TargetError, TargetInfo, TargetRegistry
 from argus_api.runtime.gate import spec_of
 from argus_api.settings import service as settings_service
@@ -111,52 +111,6 @@ def path_check(
     )
 
 
-def install_dir_check(install_dir: str, shares_filesystem: bool) -> Check:
-    """The NanoClaw checkout a pool runs from: present and built (`dist`).
-    A missing one is a named problem here, not an exit 78 after the start."""
-    check = path_check(
-        "nanoclaw_install_dir", install_dir, shares_filesystem, is_dir=True
-    )
-    if check.ok and not (Path(install_dir) / "dist").is_dir():
-        return Check(
-            name=check.name,
-            ok=False,
-            detail=f"{install_dir} has no dist (the checkout is not built or was pruned)",
-        )
-    return check
-
-
-def session_quota_check(pool: Pool) -> Check | None:
-    """Evidence that a NanoClaw pool with cpus/memory will give sessions a quota.
-
-    Confirmed statically: Argus sets `CONTAINER_*_LIMIT` from the pool request
-    (worker-launch 3). Live `--cpus`/`--memory` on a spawned session is the
-    session-quota smoke runbook, not this probe. Omitted when the pool is not
-    NanoClaw or requests no quota.
-    """
-    if pool.runtime != RuntimeKind.NANOCLAW:
-        return None
-    if pool.cpus is None and pool.memory_mb is None:
-        return None
-    env = session_quota_env(pool)
-    if not env:
-        return Check(
-            name="session_quota",
-            ok=False,
-            detail="pool requests a quota but session env was not composed",
-        )
-    parts = [f"{k}={v}" for k, v in sorted(env.items())]
-    return Check(
-        name="session_quota",
-        ok=True,
-        detail=(
-            "sessions inherit the pool quota via "
-            + ", ".join(parts)
-            + " (composeSessionSpec.resources)"
-        ),
-    )
-
-
 # -- the environment tasks will run in (worker launch 3) ------------------------------
 
 
@@ -235,7 +189,7 @@ async def load_environment(
 
 def registers_command_guard(settings: Any) -> bool:
     """True when managed settings register `command_guard.py` as a PreToolUse Bash
-    hook (`registersCommandGuard` in integrations/nanoclaw/argus-guard.ts)."""
+    hook."""
     hooks = settings.get("hooks") if isinstance(settings, dict) else None
     pre = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
     if not isinstance(pre, list):
@@ -263,9 +217,9 @@ async def command_guard_check(
 ) -> Check | None:
     """Whether the agent image registers the command guard (command guard 3, Missing
     guard), read as the claim does. Omitted when the guard is off."""
-    if not env.guard_enabled or _guard_off(pool) or pool.nanoclaw is None:
+    if not env.guard_enabled or _guard_off(pool) or pool.worker is None:
         return None
-    image = pool.nanoclaw.agent_image
+    image = pool.worker.agent_image
     where = f"{MANAGED_SETTINGS_PATH} in image {image}"
     try:
         async with asyncio.timeout(PROBE_TIMEOUT_S):
@@ -343,8 +297,7 @@ def runtime_check(project: str, rt: ProjectRuntime, base: str) -> Check:
 def repository_check(project: str, pool: Pool, env: Environment) -> Check:
     """Whether a claim of the project's write tasks would name a repository: its
     record, the pools' agreed allowlist, else this pool's own map."""
-    options = pool.nanoclaw or pool.worker
-    allow = options.repositories if options else {}
+    allow = pool.worker.repositories if pool.worker else {}
     url = env.repositories.get(project) or allow.get(project)
     name = f"project_repository:{project}"
     if url:
@@ -361,11 +314,11 @@ async def environment_checks(
     pool: Pool, env: Environment, target: Target
 ) -> tuple[list[Check], list[Check]]:
     """(checks, those that block a start) for the environment a worker of `pool`
-    would claim into. Only NanoClaw worker pools are judged. The command guard is
+    would claim into. Only native worker pools are judged. The command guard is
     pool-wide, so its false blocks. A project check blocks only when every project
     with work this pool could claim is blocked: one broken project never stops a
     pool that can still serve the others."""
-    if pool.runtime != RuntimeKind.NANOCLAW or pool.nanoclaw is None or pool.system:
+    if pool.runtime != RuntimeKind.WORKER or pool.worker is None or pool.system:
         return [], []
     checks: list[Check] = []
     if (guard := await command_guard_check(pool, env, target)) is not None:
@@ -378,7 +331,7 @@ async def environment_checks(
             continue
         own: list[Check] = []
         if (rt := env.runtimes.get(project)) is not None:
-            own.append(runtime_check(project, rt, pool.nanoclaw.agent_image))
+            own.append(runtime_check(project, rt, pool.worker.agent_image))
         if any(REPOSITORY_WRITE in n for n in claimable):
             own.append(repository_check(project, pool, env))
         checks += own
@@ -438,8 +391,6 @@ async def judge_pool(
             detail=f"{pool.live_instances} of {pool.max_replicas} slots used",
         )
     )
-    if (quota := session_quota_check(pool)) is not None:
-        checks.append(quota)
     if info is not None:
         if pool.docker.runtime:
             have = pool.docker.runtime in info.runtimes
@@ -466,27 +417,6 @@ async def judge_pool(
                     )
                 )
         checks.append(await _image_check(targets, loc, pool.image, "image"))
-        if pool.runtime == RuntimeKind.NANOCLAW and pool.nanoclaw:
-            nc = pool.nanoclaw
-            fs = info.shares_filesystem
-            checks += [
-                install_dir_check(nc.install_dir, fs),
-                path_check(
-                    "nanoclaw_instances_root", nc.instances_root, fs, is_dir=True
-                ),
-                await _image_check(
-                    targets, loc, nc.agent_image, "nanoclaw_agent_image"
-                ),
-            ]
-            if not pool.docker.runtime:
-                checks.append(
-                    path_check(
-                        "docker_socket",
-                        nc.docker_socket or "/var/run/docker.sock",
-                        fs,
-                        is_dir=False,
-                    )
-                )
         if env is not None:
             found, blocking = await environment_checks(pool, env, targets.get(*loc))
             checks += found

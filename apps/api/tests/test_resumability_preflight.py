@@ -980,7 +980,7 @@ def test_reasons_prefer_required_when_truncated(
     assert body["decision"] == "not_resumable"
 
 
-# -- NanoClaw availability fixture (producer; vitest consumes) -----------------
+# -- Worker availability fixture (producer; vitest consumes) -------------------
 
 
 def _availability_cases() -> list[dict[str, Any]]:

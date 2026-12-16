@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ActionButton } from "../ActionButton";
 import { COPILOT_PROVIDER } from "../accountProviders";
-import { api, call, type OnboardingStatus, type TemplateCatalog } from "../api";
-import { DeprecationNotice } from "../DeprecationNotice";
+import { api, call, type OnboardingStatus } from "../api";
 import { useLiveData } from "../live";
 import { onboardingEvent } from "../liveEvents";
 import { AddAccountForm } from "./AccountDialogs";
@@ -26,14 +25,6 @@ export function firstIncompleteStep(status: OnboardingStatus): Step {
   return 3;
 }
 
-/** Why the orchestrator cannot start on this node, or undefined when its template is ready. */
-export function orchestratorBlockers(catalog: TemplateCatalog): string[] | undefined {
-  const orch = catalog.templates.find((t) => t.id === "nanoclaw-orchestrator");
-  if (orch?.ready) return undefined;
-  const missing = (orch?.readiness ?? []).flatMap((r) => r.missing);
-  return missing.length ? missing : ["The internal orchestrator template is not ready."];
-}
-
 async function dismissOnboarding(): Promise<void> {
   await call(
     api.PUT("/api/settings/{key}", {
@@ -52,17 +43,11 @@ export function OnboardingWizard({
   initialStep?: Step;
   onClose: () => void;
 }) {
-  // The closed wizard reads nothing: the shell already holds the status, and the
-  // template catalog is only needed once a person reaches the dialog.
+  // The closed wizard reads nothing: the shell already holds the status.
   const { data: status, reload } = useLiveData(
     (signal) => (open ? call(api.GET("/api/onboarding", { signal })) : Promise.resolve(undefined)),
     [open],
     { accepts: onboardingEvent },
-  );
-  const { data: catalog } = useLiveData(
-    (signal) =>
-      open ? call(api.GET("/api/fleet/templates", { signal })) : Promise.resolve(undefined),
-    [open],
   );
   const [step, setStep] = useState<Step>(initialStep ?? 1);
   const [addingClaude, setAddingClaude] = useState(false);
@@ -220,10 +205,10 @@ export function OnboardingWizard({
           {step === 3 && (
             <OrchestratorStep
               done={orchDone}
+              loaded={status !== undefined}
               runtime={status?.orchestrator_runtime}
               account={status?.builtin_account ?? undefined}
               workerDone={workerDone}
-              catalog={catalog}
               budget={budget}
               setBudget={setBudget}
               enabling={enabling}
@@ -360,16 +345,16 @@ function WorkerStep(props: { done: boolean; onDone: () => void; onSkip: () => vo
   );
 }
 
-/** Why no runtime can run: no built-in-capable account, and the template's blockers. */
+/** Why the built-in orchestrator cannot run: no built-in-capable account. */
 export const NO_BUILTIN_ACCOUNT =
   "No Anthropic or OpenAI API key, custom account with an engine model, or local model.";
 
 function OrchestratorStep(props: {
   done: boolean;
+  loaded: boolean;
   runtime: OnboardingStatus["orchestrator_runtime"] | undefined;
   account: string | undefined;
   workerDone: boolean;
-  catalog: TemplateCatalog | undefined;
   budget: string;
   setBudget: (v: string) => void;
   enabling: boolean;
@@ -378,9 +363,8 @@ function OrchestratorStep(props: {
   onAccount: () => void;
 }) {
   const builtin = props.runtime === "builtin";
-  // The built-in needs no template check (builtin-orchestrator spec 3.14).
-  const blockers = !builtin && props.catalog ? orchestratorBlockers(props.catalog) : undefined;
-  const checking = !builtin && !props.catalog;
+  const checking = !props.loaded;
+  const blocked = props.loaded && !builtin;
   const { data: settings, reload } = useLiveData(
     (signal) => call(api.GET("/api/settings", { signal })),
     [],
@@ -395,19 +379,11 @@ function OrchestratorStep(props: {
             Runs inside Argus on <strong>{props.account}</strong>: no container, image or gateway.
           </>
         ) : (
-          "Argus hosts a NanoClaw orchestrator as a system pool (size 1)."
+          "Add an Anthropic or OpenAI API key, a custom account with an engine model, or a local model account to run the built-in orchestrator."
         )}{" "}
         Chat with it becomes the main page. It spends against a daily USD budget; disable anytime in
         Settings.
       </p>
-      {!builtin && (
-        <DeprecationNotice
-          message={
-            props.catalog?.templates.find((t) => t.id === "nanoclaw-orchestrator")?.deprecation
-              ?.message
-          }
-        />
-      )}
       {!props.workerDone && !props.done && (
         <p className="muted small">Tasks it creates wait until a worker exists (step 2).</p>
       )}
@@ -425,20 +401,15 @@ function OrchestratorStep(props: {
           <span className="spinner" aria-hidden="true" />
           Checking whether the orchestrator can start on this node…
         </p>
-      ) : blockers ? (
+      ) : blocked ? (
         <>
           <p className="error">The orchestrator cannot start on this node yet:</p>
           <ul>
-            {props.runtime === null && <li>{NO_BUILTIN_ACCOUNT}</li>}
-            {blockers.map((b) => (
-              <li key={b}>{b}</li>
-            ))}
+            <li>{NO_BUILTIN_ACCOUNT}</li>
           </ul>
-          {props.runtime === null && (
-            <button type="button" className="link" onClick={props.onAccount}>
-              Add an API key or a local model (step 1)
-            </button>
-          )}
+          <button type="button" className="link" onClick={props.onAccount}>
+            Add an API key or a local model (step 1)
+          </button>
         </>
       ) : (
         <>

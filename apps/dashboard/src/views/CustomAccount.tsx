@@ -121,10 +121,10 @@ export function CustomAccount({
               {probe.models?.length ? ` (${probe.models.length} models)` : ""}
             </p>
             <p className="muted small">
-              Pick a model for the NanoClaw harness (and optionally the code executor). Suggestions
+              Pick a model for the worker harness (and optionally the code executor). Suggestions
               come from the provider catalogue when the check succeeded.
             </p>
-            {role("engine", "NanoClaw harness")}
+            {role("engine", "Worker harness")}
             {role("executor", "Code executor")}
             {error && (
               <p role="alert" className="error">

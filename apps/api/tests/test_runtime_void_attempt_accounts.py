@@ -21,7 +21,7 @@ from argus_core.tasks import TaskCreate, TaskResult
 from test_continuation_project_runtime_integration import (  # noqa: F401 - fixtures
     world,
 )
-from test_project_runtime import BASE_REF, A, B, FakeDocker, create, req, task_row
+from test_project_runtime import A, B, FakeDocker, create, req, task_row
 
 PROVIDERS = ["anthropic"]
 
@@ -33,9 +33,7 @@ def docker() -> FakeDocker:
 
 @pytest.fixture
 def manager(db: Database, docker: FakeDocker, tmp_path) -> RuntimeManager:
-    return RuntimeManager(
-        db, docker, Settings(data_dir=tmp_path, nanoclaw_agent_image=BASE_REF)
-    )
+    return RuntimeManager(db, docker, Settings(data_dir=tmp_path))
 
 
 @pytest.fixture

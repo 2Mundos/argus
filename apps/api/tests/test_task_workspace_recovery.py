@@ -26,7 +26,7 @@ from argus_api.fleet.task_workspace_recovery import (
 from argus_api.fleet.workspace_archive import Git
 from argus_api.main import app
 from argus_api.tasks.pr_binding import task_branch
-from argus_core.fleet import NanoclawOptions, PoolUpsert
+from argus_core.fleet import PoolUpsert, WorkerOptions
 from fastapi.testclient import TestClient
 
 TASK_ID = "7d5a9084-06b1-487c-bf2c-f8c6be9615c1"
@@ -327,13 +327,8 @@ def test_api_admin_preserve_then_manager_list(
     instances = short / "i"
     recovery = short / "r"
     recovery.mkdir(mode=0o700)
-    pool_name = "nc"
-    group = (
-        instances
-        / INSTANCE
-        / "groups"
-        / f"argus-{pool_name}-{INSTANCE.replace('-', '')[:8]}"
-    )
+    pool_name = "w"
+    group = instances / INSTANCE
 
     created = client.post("/api/tasks", json={"project": "demo", "title": "recover me"})
     assert created.status_code == 201, created.text
@@ -363,12 +358,11 @@ def test_api_admin_preserve_then_manager_list(
                 tx,
                 pool_name,
                 PoolUpsert(
-                    runtime="nanoclaw",
+                    runtime="worker",
                     image="h:1",
                     max_replicas=1,
-                    nanoclaw=NanoclawOptions(
-                        install_dir="/opt/nc",
-                        instances_root=str(instances),
+                    worker=WorkerOptions(
+                        workspaces_root=str(instances),
                         agent_image="a:1",
                         workspace_recovery_dir=str(recovery),
                     ),

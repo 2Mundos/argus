@@ -1,7 +1,7 @@
 """Forge agentic-review policy (docs/specs/settings.spec.md 3.12).
 
-Settings → claim payload → NanoClaw policy code → the real `argus-task pr-ready` against a
-fake forge, as one chain: Python resolves the effective value, Node consumes the claim."""
+Settings → claim payload → worker policy code → the real `argus-task pr-ready` against a
+fake forge, as one chain: Python resolves the effective value and policy, Node runs the helper."""
 
 import json
 import subprocess
@@ -10,13 +10,56 @@ from pathlib import Path
 
 import pytest
 from argus_api.main import app
+from argus_worker.delivery import forge_review_lines, scope_forge_review
 from fastapi.testclient import TestClient
 from test_mcp import ADMIN_TOKEN
 from test_task_deliverable import claim, create, worker
 from test_task_delivery import setup_repository
 
-NANOCLAW = Path(__file__).resolve().parents[3] / "integrations" / "nanoclaw"
-DRIVER = NANOCLAW / "tests" / "forge_review_chain.mjs"
+ARGUS_TASK = (
+    Path(__file__).resolve().parents[3] / "packages" / "worker-tools" / "argus-task.mjs"
+)
+_RUN_PR_READY = """
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const { modulePath, env, argv, routes, head_sequence: heads } = JSON.parse(
+  readFileSync(0, "utf8"),
+);
+const { main } = await import(pathToFileURL(modulePath).href);
+const API = "/api/v1/repos/team/project";
+const cwd = mkdtempSync(join(tmpdir(), "forge-review-chain-"));
+try {
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd });
+  let pullReads = 0;
+  const fetch = async (target, init = {}) => {
+    const url = new URL(target);
+    const key = `${init.method ?? "GET"} ${url.pathname.slice(API.length) || "/"}`;
+    let value = routes[key];
+    if (value === undefined) return new Response("{}", { status: 404 });
+    if (key === "GET /pulls/7" && heads) {
+      value = { ...value, head: { sha: heads[Math.min(pullReads++, heads.length - 1)] } };
+    }
+    return Response.json(value);
+  };
+  const out = [];
+  const code = await main(argv, env, {
+    fetch,
+    cwd,
+    retrySleep: async () => {},
+    stdout: { write: (s) => out.push(s) },
+    stderr: { write: () => {} },
+  });
+  console.log(
+    JSON.stringify({ code, out: out.length ? JSON.parse(out.join("")) : null }),
+  );
+} finally {
+  rmSync(cwd, { recursive: true, force: true });
+}
+"""
 FORGE = "/api/settings/review.forge_agentic"
 INDEPENDENT = "/api/settings/review.independent"
 HEAD = "a" * 40
@@ -92,21 +135,34 @@ CHANGES = [
 
 
 def run_chain(claim_payload: dict, routes: dict, *flags: str, heads=None) -> dict:
+    repo = "https://git.example.com/team/project"
+    env = {
+        "ARGUS_REPOSITORY_URL": repo,
+        "ARGUS_REPOSITORIES_JSON": json.dumps({"p": repo}),
+    }
+    scope_forge_review(env, claim_payload)
     stdin = {
-        "claim": claim_payload,
+        "modulePath": str(ARGUS_TASK),
+        "env": env,
         "argv": ["pr-ready", "--pr", "7", *flags],
         "routes": routes,
         "head_sequence": heads,
     }
     done = subprocess.run(
-        ["node", "--no-warnings", str(DRIVER)],
+        ["node", "--no-warnings", "--input-type=module", "-e", _RUN_PR_READY],
         input=json.dumps(stdin),
         capture_output=True,
         text=True,
         check=True,
         timeout=60,
     )
-    return json.loads(done.stdout)
+    parsed = json.loads(done.stdout)
+    return {
+        "env": env.get("ARGUS_FORGE_REVIEW"),
+        "lines": forge_review_lines(claim_payload),
+        "code": parsed["code"],
+        "out": parsed["out"],
+    }
 
 
 # (name, forge policy setting, routes, flags, heads, expected env, code, reasons)

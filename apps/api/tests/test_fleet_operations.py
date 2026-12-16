@@ -14,7 +14,7 @@ from argus_api.fleet.targets import TargetRegistry
 from argus_api.main import app
 from argus_api.tasks import service as tasks
 from argus_core.agents import AgentRegister, AgentRuntime
-from argus_core.fleet import NanoclawOptions, PoolUpsert
+from argus_core.fleet import PoolUpsert, WorkerOptions
 from argus_core.tasks import TaskCreate
 from fastapi.testclient import TestClient
 
@@ -168,20 +168,19 @@ async def test_recycle_only_running_instances(
 # -- stale agent image ------------------------------------------------------------
 
 
-async def nanoclaw_pool(db: Database, agent_image: str) -> None:
+async def worker_pool(db: Database, agent_image: str) -> None:
     async with db.write() as tx:
         await fleet.upsert_pool(
             tx,
-            "web",
+            "native",
             PoolUpsert(
-                runtime="nanoclaw",
-                image="argus-nanoclaw-host:dev",
+                runtime="worker",
+                image="argus-worker:dev",
                 capabilities=["py"],
-                desired_replicas=1,
+                desired_replicas=0,
                 max_replicas=2,
-                nanoclaw=NanoclawOptions(
-                    install_dir="/opt/nanoclaw",
-                    instances_root="/srv/nc-i",
+                worker=WorkerOptions(
+                    workspaces_root="/srv/w",
                     agent_image=agent_image,
                 ),
             ),
@@ -190,12 +189,18 @@ async def nanoclaw_pool(db: Database, agent_image: str) -> None:
 
 
 async def stale_host(db, registry, target):
-    await nanoclaw_pool(db, "nanoclaw-agent:1")
+    await worker_pool(db, "agent:1")
+    await make_pool(db)
     await tick(db, registry)
     await tick(db, registry)
     [inst] = await live(db)
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE instances SET agent_image = 'agent:1' WHERE id = ?", (inst.id,)
+        )
+    [inst] = await live(db)
     agent_id = await register_from(db, target, inst.provider_ref)
-    await nanoclaw_pool(db, "nanoclaw-agent:2")  # a release repoints the pool
+    await worker_pool(db, "agent:2")  # a release repoints the pool
     return inst, agent_id
 
 
@@ -203,7 +208,7 @@ async def test_stale_host_gets_no_claim_and_is_recycled_once_idle(
     db: Database, registry: TargetRegistry, target: FakeTarget
 ) -> None:
     inst, agent_id = await stale_host(db, registry, target)
-    assert inst.agent_image == "nanoclaw-agent:1" and not inst.stale
+    assert inst.agent_image == "agent:1" and not inst.stale
     assert [i.stale for i in await live(db)] == [True]
     async with db.write() as tx:
         await tasks.create_task(tx, TaskCreate(project="demo", title="t"), "admin:test")
@@ -216,7 +221,6 @@ async def test_stale_host_gets_no_claim_and_is_recycled_once_idle(
     assert (old.state, old.exit_reason) == ("terminated", "drained")
     [fresh] = await live(db)
     assert fresh.id != inst.id and not fresh.stale
-    assert fresh.agent_image == "nanoclaw-agent:2"
 
 
 async def test_stale_host_keeps_its_claimed_work(
@@ -224,10 +228,10 @@ async def test_stale_host_keeps_its_claimed_work(
 ) -> None:
     inst, agent_id = await stale_host(db, registry, target)
     async with db.write() as tx:  # claimed before the pool was repointed
-        await tx.conn.execute("UPDATE instances SET agent_image = 'nanoclaw-agent:2'")
+        await tx.conn.execute("UPDATE instances SET agent_image = 'agent:2'")
         await tasks.create_task(tx, TaskCreate(project="demo", title="t"), "admin:test")
         task = await tasks.claim(tx, agent_id, [])
-        await tx.conn.execute("UPDATE instances SET agent_image = 'nanoclaw-agent:1'")
+        await tx.conn.execute("UPDATE instances SET agent_image = 'agent:1'")
     assert task is not None
     for _ in range(3):
         await tick(db, registry)
@@ -326,7 +330,7 @@ def test_patch_refuses_fixed_fields_and_inconsistent_results(
     client: TestClient,
 ) -> None:
     version = client.get("/api/pools/web", headers=ADMIN).json()["version"]
-    for change in ({"target": "kubernetes"}, {"runtime": "nanoclaw"}, {"name": "x"}):
+    for change in ({"target": "kubernetes"}, {"runtime": "worker"}, {"name": "x"}):
         res = client.patch(
             "/api/pools/web",
             json={"expected_version": version, **change},
@@ -344,56 +348,6 @@ def test_patch_refuses_fixed_fields_and_inconsistent_results(
         "/api/pools/web", json={"expected_version": version}, headers=orch
     )
     assert res.status_code == 403
-
-
-def test_nanoclaw_pool_rejects_equal_or_swapped_host_and_agent_images(
-    client: TestClient,
-) -> None:
-    from dataclasses import replace
-
-    client.app.state.settings = replace(
-        client.app.state.settings,
-        nanoclaw_host_image="argus-nanoclaw-host:dev",
-        nanoclaw_agent_image="nc-agent:1",
-    )
-    body = {
-        "runtime": "nanoclaw",
-        "image": "argus-nanoclaw-host:dev",
-        "desired_replicas": 0,
-        "max_replicas": 1,
-        "docker": {"runtime": "sysbox-runc"},
-        "nanoclaw": {
-            "install_dir": "/opt/nanoclaw",
-            "instances_root": "/srv/nc-i",
-            "agent_image": "nc-agent:2",
-            "agent_image_archive": "/srv/agent.tar",
-        },
-    }
-    assert (
-        client.put("/api/pools/nc-roles", json=body, headers=ADMIN).status_code == 200
-    )
-    version = client.get("/api/pools/nc-roles", headers=ADMIN).json()["version"]
-    equal = client.patch(
-        "/api/pools/nc-roles",
-        json={"expected_version": version, "image": "nc-agent:2"},
-        headers=ADMIN,
-    )
-    assert equal.json()["detail"]["code"] == "invalid_pool"
-    assert "image" in equal.json()["detail"]["message"]
-    assert "nanoclaw.agent_image" in equal.json()["detail"]["message"]
-
-    swapped = client.put(
-        "/api/pools/nc-roles-swap",
-        json={
-            **body,
-            "image": "nc-agent:1",
-            "nanoclaw": {**body["nanoclaw"], "agent_image": "custom:1"},
-        },
-        headers=ADMIN,
-    )
-    assert swapped.json()["detail"]["code"] == "invalid_pool"
-    assert "image" in swapped.json()["detail"]["message"]
-    assert "nanoclaw.agent_image" in swapped.json()["detail"]["message"]
 
 
 def test_delete_pool_needs_admin_and_the_current_name(client: TestClient) -> None:

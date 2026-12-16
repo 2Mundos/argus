@@ -449,7 +449,7 @@ def test_receipt_cannot_claim_another_hash_or_size(
 def test_every_channel_failure_reason_is_accepted(
     client: TestClient, reason: str
 ) -> None:
-    # integrations/nanoclaw/argus-inputs.ts ReceiptFailure sends exactly these codes
+    # Worker input materializer sends exactly these failure reason codes
     task = new_task(client)
     art = share(client, task)
     worker = register(client)

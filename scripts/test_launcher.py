@@ -171,6 +171,11 @@ def run(args):
     if ep == "cat" and cmd == ["/app/bin/argus"]:
         with open(s["launcher_source"]) as f:
             return out(f.read() + "\n# fake launcher for " + version_of(img) + "\n")
+    if ep == "cat" and cmd == ["/usr/local/lib/argus/argus-codex-worker.seccomp.json"]:
+        content = s.get("agent_seccomp")
+        if content is None:
+            sys.exit(1)
+        return out(content)
     if ep == "sh":
         for name, body in s["notes"].items():
             out("@@@ /app/releases/" + name + "\n" + body + "\n")
@@ -1031,283 +1036,55 @@ def nc_root(env: Env) -> Path:
     return env.data_home / "argus" / "nanoclaw"
 
 
-@pytest.mark.parametrize(
-    ("engine", "bridge"), [("Ubuntu 24.04", True), ("Docker Desktop", False)]
-)
-def test_worker_setup_prepares_images_checkout_gateway_and_argus(
-    env: Env, engine: str, bridge: bool
-) -> None:
-    env.state["engine"] = engine
-    env.install("v0.7.0")
-    r = env.run("worker", "setup", "--nanoclaw", "-y")
-    assert "New worker" in r.stdout
-    assert {f"{HOST}:v0.7.0", f"{AGENT}:v0.7.0"} <= set(env.state["images"])
-    root = nc_root(env)
-    assert (root / "v0.7.0" / "src" / "dist" / "index.js").is_file()
-    assert (root / "i").is_dir()
-    assert list(root.glob(".v*")) == []  # no partial copy left
-    cfg = env.config()
-    assert (cfg["ARGUS_WORKERS"], cfg["ARGUS_DOCKER"]) == ("1", "1")
-
-    gw = env.state["containers"]["argus-onecli"]["args"]
-    assert gw[-1].startswith("ghcr.io/onecli/onecli:1.42.0@sha256:")
-    assert "127.0.0.1:10254:10254" in gw
-    assert gw[gw.index("--network-alias") + 1] == "onecli"  # the name Argus validates
-    assert not any(
-        p.endswith(":10254:10254") and not p.startswith("127.0.0.1:") for p in gw
-    )
-    assert ("172.17.0.1:10255:10255" in gw) is bridge
-    db = env.state["containers"]["argus-onecli-db"]["args"]
-    assert db[-1].startswith("postgres:18-alpine@sha256:") and "-p" not in db
-    assert "io.argus.launcher=1" in gw and "io.argus.launcher=1" in db
-    assert env.state["networks"] == ["argus-onecli-control"]
-    assert env.state["network_labels"]["argus-onecli-control"] == {
-        "io.argus.launcher": "1"
-    }
-    secrets = env.home / "onecli.env"
-    assert oct(secrets.stat().st_mode & 0o777) == "0o600"
-    password = next(
-        line.split("=", 1)[1]
-        for line in secrets.read_text().splitlines()
-        if line.startswith("POSTGRES_PASSWORD=")
-    )
-
-    args = env.run_args()
-    assert f"{root}:{root}" in args
-    e = arg_env(args)
-    assert e["ARGUS_LAUNCHER"] == "1"
-    assert e["ARGUS_NANOCLAW_INSTALL_DIR"] == f"{root}/v0.7.0/src"
-    assert e["ARGUS_NANOCLAW_INSTANCES_ROOT"] == f"{root}/i"
-    assert e["ARGUS_NANOCLAW_HOST_IMAGE"] == f"{HOST}:v0.7.0"
-    assert e["ARGUS_NANOCLAW_AGENT_IMAGE"] == f"{AGENT}:v0.7.0"
-    assert e["ARGUS_NANOCLAW_ONECLI_URL"] == "http://onecli:10254"
-    assert e["ARGUS_NANOCLAW_GROUP_ADD"] == "998"
-    assert password not in " ".join(args)  # gateway secrets never reach Argus
-
-
-def test_worker_setup_refuses_an_empty_gateway(env: Env) -> None:
-    env.install("v0.7.0")
-    env.state["gateway"] = "empty"
-    r = env.run("worker", "setup", "--nanoclaw", "-y", ok=False)
-    assert "no users and no API keys" in r.stderr
-    assert "http://127.0.0.1:10254" in r.stderr and "argus worker setup" in r.stderr
-    assert env.config()["ARGUS_WORKERS"] == "0"
-    assert "ARGUS_NANOCLAW_ONECLI_URL" not in arg_env(env.run_args())
-
-
-def test_worker_setup_refuses_a_token_the_gateway_rejects(env: Env) -> None:
-    env.install("v0.7.0")
-    env.state["gateway"] = "seeded"
-    r = env.run("worker", "setup", "--nanoclaw", "-y", ok=False)  # but no key given
-    assert "rejected the workers' token" in r.stderr
-    assert env.config()["ARGUS_WORKERS"] == "0"
-
-
-def test_worker_setup_on_a_seeded_gateway_is_idempotent(env: Env) -> None:
-    env.install("v0.7.0")
-    env.state["gateway"] = "seeded"
-    (env.home / "onecli-api-key").write_text("oc_test\n")
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    first = (env.config(), env.run_args(), sorted(env.state["containers"]))
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    assert (env.config(), env.run_args(), sorted(env.state["containers"])) == first
-    assert env.state["networks"] == ["argus-onecli-control"]
-
-
-def test_worker_setup_without_worker_images_changes_nothing(env: Env) -> None:
-    env.install("v0.7.0")
-    env.state["missing_images"] = [HOST]
-    r = env.run("worker", "setup", "--nanoclaw", "-y", ok=False)
-    assert "argus worker remove" in r.stderr or "argus update" in r.stderr
-    assert env.config()["ARGUS_WORKERS"] == "0"
-    assert "argus-onecli" not in env.state["containers"]
-    assert not any(c[0] == "stop" for c in env.state["calls"])
-
-
-def test_update_with_workers_prepares_first_and_prunes_after(env: Env) -> None:
-    env.install("v0.7.0")
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    env.state["calls"] = []
-    env.run("update", "-y")
-    calls = env.state["calls"]
-    pull = calls.index(["pull", f"{AGENT}:v0.8.0"])
-    assert pull < calls.index(["stop", "argus"])
-    root = nc_root(env)
-    assert sorted(p.name for p in root.iterdir()) == ["i", "v0.8.0"]
-    assert arg_env(env.run_args())["ARGUS_NANOCLAW_INSTALL_DIR"] == f"{root}/v0.8.0/src"
-
-
-def seed_pool(
-    env: Env, name: str, install_dir: str, version: str, **cfg: object
-) -> None:
-    """A pool row as the API stores it, pinned to `version`."""
-    config = {
-        "env": {"GIT_TOKEN": "real-secret"},
-        "nanoclaw": {
-            "install_dir": install_dir,
-            "agent_image": f"{AGENT}:{version}",
-            "instances_root": "/x/i",
-        },
-        **cfg,
-    }
-    env.state["volumes"]["argus-data"].setdefault("pools", []).append(
-        {
-            "name": name,
-            "image": f"{HOST}:{version}",
-            "config": json.dumps(config),
-            "updated_at": "2026-01-01T00:00:00.000000Z",
-        }
-    )
-
-
-def pool_rows(env: Env) -> dict[str, dict]:
-    rows = env.state["volumes"]["argus-data"]["pools"]
-    return {r["name"]: {**r, "config": json.loads(r["config"])} for r in rows}
-
-
-def test_update_repoints_the_pools_it_keeps(env: Env) -> None:
-    env.install("v0.7.0")
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    root = nc_root(env)
-    seed_pool(env, "nc", f"{root}/v0.7.0/src", "v0.7.0")
-    seed_pool(env, "elsewhere", "/opt/mine/src", "v0.7.0")
-    env.run("update", "-y")
-    rows = pool_rows(env)
-    nc = rows["nc"]
-    assert nc["image"] == f"{HOST}:v0.8.0"
-    assert nc["config"]["nanoclaw"]["install_dir"] == f"{root}/v0.8.0/src"
-    assert nc["config"]["nanoclaw"]["agent_image"] == f"{AGENT}:v0.8.0"
-    assert nc["config"]["nanoclaw"]["instances_root"] == "/x/i"  # the rest is kept
-    assert nc["config"]["env"] == {"GIT_TOKEN": "real-secret"}  # never redacted
-    assert nc["updated_at"] > "2026-01-01"  # the pool's version moves
-    assert rows["elsewhere"]["config"]["nanoclaw"]["install_dir"] == "/opt/mine/src"
-    assert rows["elsewhere"]["image"] == f"{HOST}:v0.7.0"
-    # Restarting at the same version leaves already-current pools untouched.
-    updated_at = nc["updated_at"]
-    env.run("up")
-    assert pool_rows(env)["nc"]["updated_at"] == updated_at
-
-
-def test_prune_keeps_a_checkout_a_pool_still_references(env: Env) -> None:
-    env.install("v0.7.0")
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    root = nc_root(env)
-    for d in ("v0.4.0", "v0.5.0/build", "v0.6.0/src"):
-        (root / d).mkdir(parents=True)
-    seed_pool(env, "direct", f"{root}/v0.4.0", "v0.4.0")
-    seed_pool(env, "custom", f"{root}/v0.5.0/build", "v0.5.0")
-    env.run("update", "-y")
-    assert sorted(p.name for p in root.iterdir()) == ["i", "v0.4.0", "v0.5.0", "v0.8.0"]
-
-
-def test_prune_removes_nothing_when_the_pools_cannot_be_listed(env: Env) -> None:
-    env.install("v0.7.0")
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    root = nc_root(env)
-    env.state["pools_fail"] = True
-    r = env.run("update", "-y")
-    assert "keeping them all" in r.stderr
-    assert (root / "v0.7.0" / "src").is_dir() and (root / "v0.8.0" / "src").is_dir()
-
-
-def test_update_reports_a_checkout_it_cannot_prune_and_still_succeeds(env: Env) -> None:
-    env.install("v0.7.0")
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    root = nc_root(env)
-    for d in ("v0.1.0/src", "v0.2.0/src", "v0.3.0/src", "v0.4.0/src", "v0.5.0/src"):
-        (root / d).mkdir(parents=True)
-    seed_pool(env, "direct", f"{root}/v0.4.0", "v0.4.0")
-    env.state["containers"]["worker-1"] = {
-        "image": "w",
-        "running": True,
-        "env": [],
-        "args": [],
-        "mounts": [f"bind:{root}/v0.5.0/src:/app"],
-    }
-    (root / "v0.1.0" / "src").chmod(0o555)
-    (root / "v0.1.0").chmod(0o555)
-    try:
-        r = env.run("update", "-y")
-    finally:
-        (root / "v0.1.0").chmod(0o755)
-        (root / "v0.1.0" / "src").chmod(0o755)
-    assert "is ready" in r.stdout
-    assert "stopped after an unexpected error" not in r.stderr
-    assert f"{root}/v0.1.0" in r.stderr and "owned by" in r.stderr
-    assert env.config()["ARGUS_VERSION"] == "v0.8.0"
-    left = sorted(p.name for p in root.iterdir())
-    assert "v0.2.0" not in left and "v0.3.0" not in left
-    assert {"v0.1.0", "v0.4.0", "v0.5.0", "v0.8.0"} <= set(left)
-
-
-def test_failed_update_with_workers_keeps_the_old_checkout_in_use(env: Env) -> None:
-    env.install("v0.7.0")
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    env.state["broken"] = ["v0.8.0"]
-    env.run("update", "-y", ok=False)
-    root = nc_root(env)
-    assert (root / "v0.7.0" / "src").is_dir()
-    assert arg_env(env.run_args())["ARGUS_NANOCLAW_INSTALL_DIR"] == f"{root}/v0.7.0/src"
-
-
-def test_update_to_a_release_without_worker_images_stops_before_any_change(
-    env: Env,
-) -> None:
-    env.install("v0.7.0")
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    env.state["missing_images"] = [f"{HOST}:v0.8.0"]
-    env.state["calls"] = []
-    env.run("update", "-y", ok=False)
-    assert not any(c[0] == "stop" for c in env.state["calls"])
-    assert env.config()["ARGUS_VERSION"] == "v0.7.0"
-
-
 @pytest.mark.parametrize("purge", [False, True])
 def test_worker_remove_undoes_setup(env: Env, purge: bool) -> None:
     env.install("v0.7.0")
-    env.run("worker", "setup", "--nanoclaw", "-y")
+    _install_fake_argus_worker(env)
+    nc_root(env).mkdir(parents=True)
+    (env.home / "onecli.env").write_text("POSTGRES_PASSWORD=x\n")
     env.state["volumes"]["argus-onecli-data"] = {"db": "", "files": []}
-    env.run("worker", "remove", *(["--purge"] if purge else []))
-    assert not {"argus-onecli", "argus-onecli-db"} & set(env.state["containers"])
-    assert env.state["networks"] == []
-    assert env.config()["ARGUS_WORKERS"] == "0"
-    assert not any(k.startswith("ARGUS_NANOCLAW_") for k in arg_env(env.run_args()))
-    assert nc_root(env).exists() is not purge
-    assert (env.home / "onecli.env").exists() is not purge
-    assert ("argus-onecli-data" in env.state["volumes"]) is not purge
-    assert "argus-data" in env.state["volumes"]  # Argus's own data is never touched
+    try:
+        env.run("worker", "setup", "-y")
+        env.run("worker", "remove", *(["--purge"] if purge else []))
+        assert not {"argus-onecli", "argus-onecli-db"} & set(env.state["containers"])
+        assert env.state["networks"] == []
+        assert env.config()["ARGUS_WORKERS"] == "0"
+        assert "ARGUS_CREDENTIAL_PROXY_PORT" not in arg_env(env.run_args())
+        assert nc_root(env).exists() is not purge
+        assert (env.home / "onecli.env").exists() is not purge
+        assert ("argus-onecli-data" in env.state["volumes"]) is not purge
+        assert "argus-data" in env.state["volumes"]  # Argus's own data is never touched
+    finally:
+        _stop_fake_worker(env)
 
 
 def test_workers_need_docker_access(env: Env) -> None:
     env.install("v0.7.0")
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    r = env.run("up", "--no-docker", ok=False)
-    assert "argus worker remove" in r.stderr
-    assert env.config()["ARGUS_DOCKER"] == "1"
-
-
-def test_a_long_data_home_is_refused(env: Env) -> None:
-    env.install("v0.7.0")
-    long_home = env.data_home / ("x" * 60)
-    cfg = (env.home / "argus.env").read_text()
-    (env.home / "argus.env").write_text(cfg + f"ARGUS_DATA_HOME='{long_home}'\n")
-    r = env.run("worker", "setup", "--nanoclaw", "-y", ok=False)
-    assert "56 characters" in r.stderr
-    assert env.state["images"].count(f"{HOST}:v0.7.0") == 0
+    _install_fake_argus_worker(env)
+    try:
+        env.run("worker", "setup", "-y")
+        r = env.run("up", "--no-docker", ok=False)
+        assert "argus worker remove" in r.stderr
+        assert env.config()["ARGUS_DOCKER"] == "1"
+    finally:
+        _stop_fake_worker(env)
 
 
 def test_restore_with_workers_uses_that_versions_workers(env: Env) -> None:
     env.install("v0.7.0")
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    env.run("update", "-y")
-    (backup,) = env.backups()
-    # The v0.7.0 checkout was pruned by the update; restore brings it back first.
-    env.state["calls"] = []
-    env.run("restore", backup)
-    calls = env.state["calls"]
-    assert calls.index(["create", f"{HOST}:v0.7.0"]) < calls.index(["stop", "argus"])
-    root = nc_root(env)
-    assert arg_env(env.run_args())["ARGUS_NANOCLAW_INSTALL_DIR"] == f"{root}/v0.7.0/src"
+    _install_fake_argus_worker(env)
+    try:
+        env.run("worker", "setup", "-y")
+        env.run("update", "-y")
+        (backup,) = env.backups()
+        env.state["calls"] = []
+        env.run("restore", backup)
+        assert (
+            arg_env(env.run_args())["ARGUS_WORKER_AGENT_IMAGE"]
+            == f"{NATIVE_AGENT}:v0.7.0"
+        )
+    finally:
+        _stop_fake_worker(env)
 
 
 # -- first run offers workers (local workers 3.7) -------------------------------
@@ -1382,22 +1159,14 @@ def test_a_failed_worker_step_still_starts_argus_without_workers(env: Env) -> No
     assert not (env.home / "lock").exists()
 
 
-def test_a_machine_that_cannot_run_workers_is_told_instead_of_asked(env: Env) -> None:
-    env.install()
-    long_home = str(env.data_home / ("x" * 60))
-    cfg = (env.home / "argus.env").read_text()
-    (env.home / "argus.env").write_text(cfg + f"ARGUS_DATA_HOME='{long_home}'\n")
-    r = env.run("worker", "setup", "--nanoclaw", "-y", ok=False)
-    assert "56 characters" in r.stderr
-
-
 # -- uninstall (launcher 3.9) ---------------------------------------------------
 
 
 def with_workers_and_two_versions(env: Env) -> None:
     """Workers set up, then an update: images and a backup of two versions."""
     env.install("v0.7.0")
-    env.run("worker", "setup", "--nanoclaw", "-y")
+    _install_fake_argus_worker(env)
+    env.run("worker", "setup", "-y")
     env.run("update", "-y")
     env.state["containers"]["unrelated"] = {
         "image": "nginx:1",
@@ -1415,28 +1184,30 @@ def test_uninstall_removes_only_what_the_launcher_named(
     env: Env, keep_data: bool
 ) -> None:
     with_workers_and_two_versions(env)
-    r = env.run("uninstall", "-y", *(["--keep-data"] if keep_data else []))
-    assert "database" in r.stdout or keep_data
-    assert set(env.state["containers"]) == {"unrelated"}
-    assert env.state["networks"] == []
-    assert env.state["images"] == ["nginx:1"]  # both versions, workers, gateway
-    assert not nc_root(env).exists()
-    assert not env.launcher.exists()
-    kept = {"argus-data", "argus-onecli-data", "argus-onecli-pg"} & set(
-        env.state["volumes"]
-    )
-    assert "unrelated-data" in env.state["volumes"]
-    if not keep_data:
-        assert kept == set() and not env.home.exists()
-        return
-    assert kept == {"argus-data", "argus-onecli-data", "argus-onecli-pg"}
-    assert env.home.exists()
-    # Reinstalling starts the same install, workers included.
-    shutil.copy(LAUNCHER, env.launcher)
-    env.run("up")
-    assert env.config()["ARGUS_VERSION"] == "v0.8.0"
-    assert "argus-onecli" in env.state["containers"]
-    assert arg_env(env.run_args())["ARGUS_NANOCLAW_INSTALL_DIR"].endswith("/v0.8.0/src")
+    try:
+        r = env.run("uninstall", "-y", *(["--keep-data"] if keep_data else []))
+        assert "database" in r.stdout or keep_data
+        assert set(env.state["containers"]) == {"unrelated"}
+        assert env.state["networks"] == []
+        assert env.state["images"] == ["nginx:1"]
+        assert not nc_root(env).exists()
+        assert not env.launcher.exists()
+        assert "unrelated-data" in env.state["volumes"]
+        if not keep_data:
+            assert "argus-data" not in env.state["volumes"] and not env.home.exists()
+            return
+        assert "argus-data" in env.state["volumes"]
+        assert env.home.exists()
+        # Reinstalling starts the same install, workers included.
+        shutil.copy(LAUNCHER, env.launcher)
+        env.run("up")
+        assert env.config()["ARGUS_VERSION"] == "v0.8.0"
+        assert (
+            arg_env(env.run_args())["ARGUS_WORKER_AGENT_IMAGE"]
+            == f"{NATIVE_AGENT}:v0.8.0"
+        )
+    finally:
+        _stop_fake_worker(env)
 
 
 def test_uninstall_leaves_an_image_in_use_and_can_run_again(env: Env) -> None:
@@ -1861,10 +1632,8 @@ def _native_seccomp_path(env: Env) -> Path:
     return (
         env.data_home
         / "argus"
-        / "nanoclaw"
-        / "v0.8.0"
-        / "src"
         / "security"
+        / "v0.8.0"
         / "argus-codex-worker.seccomp.json"
     )
 
@@ -1927,6 +1696,24 @@ def test_native_worker_env_enables_codex_bwrap_with_a_valid_seccomp_file(
     assert not (env.home / "worker.codex-refusal").exists()
 
 
+def test_native_worker_setup_extracts_codex_seccomp_from_agent_image(env: Env) -> None:
+    env.state["engine"] = "Ubuntu 24.04"
+    env.state["agent_seccomp"] = VALID_SECCOMP
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    path = _native_seccomp_path(env)
+    assert not path.exists()
+    try:
+        env.run("worker", "setup", "-y")
+        assert path.read_text() == VALID_SECCOMP
+        text = (env.home / "worker.env").read_text()
+        assert "ARGUS_WORKER_CODEX_BWRAP='1'\n" in text
+        assert f"ARGUS_WORKER_SECCOMP='{path}'\n" in text
+        assert "Codex sandbox: enabled" in env.run("worker", "status").stdout
+    finally:
+        _stop_fake_worker(env)
+
+
 @pytest.mark.parametrize(
     ("content", "reason"),
     [
@@ -1966,218 +1753,6 @@ def test_native_worker_setup_refused_on_docker_desktop(env: Env) -> None:
     assert "not supported on Docker Desktop" in r.stderr
     assert env.config().get("ARGUS_WORKER_MODE", "") == ""
     assert not any(":10256" in a for a in env.run_args())
-
-
-# -- NanoClaw and native side by side (native-worker.spec.md 3.3, --keep-nanoclaw) --
-
-
-def _gateway_touched(env: Env) -> list[list]:
-    """Calls that would stop, remove or recreate the OneCLI gateway."""
-    gw = {"argus-onecli", "argus-onecli-db", "argus-onecli-control"}
-    touched = []
-    for c in env.state["calls"]:
-        if c and c[0] in ("stop", "rm") and gw & set(c):
-            touched.append(c)
-        elif c and c[0] in ("run", "create") and "--name" in c:
-            if c[c.index("--name") + 1] in gw:
-                touched.append(c)
-        elif c[:2] in (["network", "rm"], ["network", "create"]):
-            touched.append(c)
-    return touched
-
-
-def _worker_pid(env: Env) -> int:
-    return int((env.home / "worker.pid").read_text().strip())
-
-
-def _coexist_env(env: Env, version: str = "v0.8.0") -> tuple[Path, dict]:
-    """A NanoClaw install with a pool, then the native worker added next to it."""
-    env.state["engine"] = "Ubuntu 24.04"
-    env.install(version)
-    captured = _install_fake_argus_worker(env)
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    gateway = dict(env.state["containers"]["argus-onecli"])
-    env.state["legacy_pools"] = [_legacy_pool("main", ["claude", "codex"], desired=2)]
-    env.state["calls"] = []
-    r = env.run("worker", "setup", "--native", "--keep-nanoclaw", "-y")
-    assert "next to NanoClaw" in r.stdout
-    return captured, gateway
-
-
-def test_keep_nanoclaw_runs_both_runtimes_without_touching_the_gateway(
-    env: Env,
-) -> None:
-    try:
-        captured, gateway = _coexist_env(env)
-        cfg = env.config()
-        assert (cfg["ARGUS_WORKERS"], cfg["ARGUS_WORKER_MODE"]) == ("1", "coexist")
-        # The gateway, its network and secrets are reused as they were.
-        assert _gateway_touched(env) == []
-        assert env.state["containers"]["argus-onecli"] == gateway
-        assert env.state["networks"] == ["argus-onecli-control"]
-        password = next(
-            line.split("=", 1)[1]
-            for line in (env.home / "onecli.env").read_text().splitlines()
-            if line.startswith("POSTGRES_PASSWORD=")
-        )
-        # The NanoClaw pool is neither scaled nor rewritten; only `native` is added.
-        assert env.state["legacy_pools"][0]["desired_replicas"] == 2
-        assert [c[1] for c in _writes(env) if "bootstrap" not in c[1]] == [
-            "/api/pools/native"
-        ]
-
-        args = env.run_args()
-        e = arg_env(args)
-        root = nc_root(env)
-        ws, wsr = (
-            env.data_home / "argus" / "workspaces",
-            env.data_home / "argus" / "workspace-recovery",
-        )
-        # Both backends, each at this version, with disjoint mounts and ports.
-        assert e["ARGUS_NANOCLAW_INSTALL_DIR"] == f"{root}/v0.8.0/src"
-        assert e["ARGUS_NANOCLAW_HOST_IMAGE"] == f"{HOST}:v0.8.0"
-        assert e["ARGUS_NANOCLAW_AGENT_IMAGE"] == f"{AGENT}:v0.8.0"
-        assert e["ARGUS_NANOCLAW_ONECLI_URL"] == "http://onecli:10254"
-        assert e["ARGUS_NANOCLAW_NETWORK"] == "argus-onecli-control"
-        assert e["ARGUS_CREDENTIAL_PROXY_PORT"] == "10256"
-        assert e["ARGUS_CREDENTIAL_PROXY_ADVERTISE"] == "172.17.0.1:10256"
-        assert e["ARGUS_WORKER_AGENT_IMAGE"] == f"{NATIVE_AGENT}:v0.8.0"
-        assert "ARGUS_CREDENTIAL_PROXY_BIND" not in e
-        for mount in (f"{root}:{root}", f"{ws}:{ws}", f"{wsr}:{wsr}"):
-            assert args.count(mount) == 1
-        assert "127.0.0.1:10256:10256" in args and "172.17.0.1:10256:10256" in args
-        assert password not in " ".join(args)
-        assert "argus_boot_fake" not in " ".join(args)
-
-        pool = env.state["pools"]["native"]
-        assert pool["runtime"] == "worker"
-        assert pool["image"] == f"{NATIVE_HOST}:v0.8.0"
-        worker_env = _wait_for(captured)
-        assert worker_env["ARGUS_AGENT_IMAGE"] == f"{NATIVE_AGENT}:v0.8.0"
-        assert worker_env["ARGUS_WORKER_INSTANCE"] == "native"
-        assert not any(k.startswith("ARGUS_NANOCLAW") for k in worker_env)
-
-        status = env.run("worker", "status").stdout
-        assert "Worker mode:   coexist (NanoClaw and native)" in status
-        assert f"Worker:        running (pid {_worker_pid(env)})" in status
-        assert f"Worker images: {HOST}:v0.8.0 {AGENT}:v0.8.0" in status
-        assert "Gateway:       argus-onecli " in status
-    finally:
-        _stop_fake_worker(env)
-
-
-def test_keep_nanoclaw_restart_and_update_keep_both_with_one_worker(env: Env) -> None:
-    try:
-        captured, _ = _coexist_env(env, "v0.7.0")
-        first = _worker_pid(env)
-        env.run("up")
-        second = _worker_pid(env)
-        assert second != first
-        with pytest.raises(ProcessLookupError):  # never two workers
-            os.kill(first, 0)
-        assert env.config()["ARGUS_WORKER_MODE"] == "coexist"
-        assert "ARGUS_NANOCLAW_ONECLI_URL" in arg_env(env.run_args())
-        assert _gateway_touched(env) == []
-
-        captured.unlink(missing_ok=True)
-        env.run("update", "-y")
-        with pytest.raises(ProcessLookupError):
-            os.kill(second, 0)
-        e = arg_env(env.run_args())
-        root = nc_root(env)
-        assert e["ARGUS_NANOCLAW_INSTALL_DIR"] == f"{root}/v0.8.0/src"
-        assert e["ARGUS_NANOCLAW_AGENT_IMAGE"] == f"{AGENT}:v0.8.0"
-        assert e["ARGUS_WORKER_AGENT_IMAGE"] == f"{NATIVE_AGENT}:v0.8.0"
-        assert e["ARGUS_CREDENTIAL_PROXY_PORT"] == "10256"
-        assert sorted(p.name for p in root.iterdir()) == ["i", "v0.8.0"]  # pruned
-        assert env.state["pools"]["native"]["image"] == f"{NATIVE_HOST}:v0.8.0"
-        assert _wait_for(captured)["ARGUS_AGENT_IMAGE"] == f"{NATIVE_AGENT}:v0.8.0"
-        assert env.config()["ARGUS_WORKER_MODE"] == "coexist"
-    finally:
-        _stop_fake_worker(env)
-
-
-def test_keep_nanoclaw_failed_update_rolls_back_both(env: Env) -> None:
-    try:
-        captured, _ = _coexist_env(env, "v0.7.0")
-        before = _worker_pid(env)
-        captured.unlink(missing_ok=True)
-        env.state["broken"] = ["v0.8.0"]
-        r = env.run("update", "-y", ok=False)
-        assert "Rolled back" in r.stderr
-        cfg = env.config()
-        assert (cfg["ARGUS_VERSION"], cfg["ARGUS_WORKER_MODE"]) == ("v0.7.0", "coexist")
-        e = arg_env(env.run_args())
-        assert e["ARGUS_NANOCLAW_INSTALL_DIR"] == f"{nc_root(env)}/v0.7.0/src"
-        assert e["ARGUS_WORKER_AGENT_IMAGE"] == f"{NATIVE_AGENT}:v0.7.0"
-        with pytest.raises(ProcessLookupError):
-            os.kill(before, 0)
-        assert _wait_for(captured)["ARGUS_AGENT_IMAGE"] == f"{NATIVE_AGENT}:v0.7.0"
-        assert "Worker:        running" in env.run("worker", "status").stdout
-    finally:
-        _stop_fake_worker(env)
-
-
-def test_keep_nanoclaw_refusals_change_nothing(env: Env) -> None:
-    env.state["engine"] = "Ubuntu 24.04"
-    env.install("v0.8.0")
-    _install_fake_argus_worker(env)
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    before = env.run_args()
-    r = env.run("worker", "setup", "--nanoclaw", "--keep-nanoclaw", "-y", ok=False)
-    assert "--keep-nanoclaw needs native mode" in r.stderr
-    # A gateway that fails its check stops the setup before Argus restarts.
-    env.state["gateway"] = "empty"
-    r = env.run("worker", "setup", "--native", "--keep-nanoclaw", "-y", ok=False)
-    assert "no users and no API keys" in r.stderr
-    env.state["gateway"] = "open"
-    env.state["engine"] = "Docker Desktop"
-    r = env.run("worker", "setup", "--native", "--keep-nanoclaw", "-y", ok=False)
-    assert "not supported on Docker Desktop" in r.stderr
-    assert env.config()["ARGUS_WORKER_MODE"] == ""
-    assert env.run_args() == before
-    assert not (env.home / "worker.pid").exists()
-    assert "native" not in env.state.get("pools", {})
-
-
-def test_keep_nanoclaw_native_start_failure_keeps_nanoclaw(env: Env) -> None:
-    env.state["engine"] = "Ubuntu 24.04"
-    env.install("v0.8.0")
-    _install_fake_argus_worker(env)
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    env.state["put_fails"] = "all"
-    env.run("worker", "setup", "--native", "--keep-nanoclaw", "-y", ok=False)
-    assert not (env.home / "worker.pid").exists()
-    e = arg_env(env.run_args())
-    assert e["ARGUS_NANOCLAW_ONECLI_URL"] == "http://onecli:10254"
-    assert env.state["containers"]["argus-onecli"]["running"]
-    # The way back works from here too.
-    env.state["put_fails"] = False
-    env.run("worker", "setup", "--nanoclaw", "-y")
-    assert env.config()["ARGUS_WORKER_MODE"] == ""
-
-
-def test_keep_nanoclaw_rolls_back_to_nanoclaw_only(env: Env) -> None:
-    try:
-        _coexist_env(env)
-        pid = _worker_pid(env)
-        env.state["calls"] = []
-        env.run("worker", "setup", "--nanoclaw", "-y")
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
-        assert not (env.home / "worker.pid").exists()
-        assert env.config()["ARGUS_WORKER_MODE"] == ""
-        assert _gateway_touched(env) == []
-        args = env.run_args()
-        e = arg_env(args)
-        assert e["ARGUS_NANOCLAW_ONECLI_URL"] == "http://onecli:10254"
-        assert "ARGUS_CREDENTIAL_PROXY_PORT" not in e
-        assert not any(":10256" in a for a in args)
-        # Workspaces and checkpoints stay for a later pilot.
-        assert (env.data_home / "argus" / "workspaces").is_dir()
-        assert "Worker mode" not in env.run("worker", "status").stdout
-    finally:
-        _stop_fake_worker(env)
 
 
 def test_native_worker_remove_and_purge_cleans_onecli_leftovers(env: Env) -> None:
@@ -2443,253 +2018,10 @@ def test_worker_remove_purge_deletes_the_venv(env: Env, purge: bool) -> None:
 # -- worker migrate ----------------------------------------------------------------
 
 
-def _legacy_pool(name: str, engines: list[str], desired: int = 1) -> dict:
-    return {
-        "name": name,
-        "runtime": "nanoclaw",
-        "capabilities": [f"nanoclaw:harness:cli:{e}" for e in engines],
-        "desired_replicas": desired,
-        "max_replicas": 2,
-        "nanoclaw": {"repositories": {"argus": "https://github.com/2Mundos/argus.git"}},
-    }
-
-
-def _migrate_env(env: Env, *pools: dict) -> None:
-    env.state["engine"] = "Ubuntu 24.04"
+def test_worker_migrate_is_a_noop_and_appears_in_usage(env: Env) -> None:
     env.install("v0.8.0")
-    _install_fake_argus_worker(env)
-    env.state["legacy_pools"] = list(pools)
-    env.state["accounts"] = [
-        {"name": "c1", "provider": "anthropic", "kind": "subscription"},
-        {"name": "cur", "provider": "cursor", "kind": "api_key"},
-    ]
-    env.state["calls"] = []
-
-
-def _writes(env: Env) -> list[list]:
-    return [c for c in env.state.get("api_calls", []) if c[0] != "GET"]
-
-
-def test_worker_migrate_dry_run_changes_nothing(env: Env) -> None:
-    _migrate_env(
-        env,
-        _legacy_pool("main", ["anthropic", "cursor"]),
-        _legacy_pool("gh", ["copilot"]),
-    )
-    env.state["api_calls"] = []
-    r = env.run("worker", "migrate")
-    assert "main -> main-native: engines anthropic,cursor" in r.stdout
-    assert "c1(subscription)" in r.stdout
-    assert "gh: not migratable: Copilot has no native engine" in r.stdout
-    assert "Cursor api_key" in r.stdout
-    assert "Dry run: nothing was changed" in r.stdout
-    assert _writes(env) == []
-    assert env.config()["ARGUS_WORKERS"] == "0"
-    assert not (env.home / "worker.pid").exists()
-
-
-NANOCLAW_NOTICE = (
-    "NanoClaw is deprecated and will be removed in Phase 6."
-    " Run `argus worker migrate` to move NanoClaw pools to native workers."
-)
-
-
-def test_nanoclaw_pools_print_the_deprecation_notice_once_per_run(env: Env) -> None:
-    # The API puts `deprecation` on a nanoclaw pool's view and not on a worker's.
-    deprecation = {
-        "code": "nanoclaw_deprecated",
-        "message": NANOCLAW_NOTICE,
-        "docs": "docs/specs/native-worker.spec.md",
-        "removal": "Phase 6",
-    }
-    legacy = [
-        dict(_legacy_pool("a", ["anthropic"]), deprecation=deprecation),
-        dict(_legacy_pool("b", ["anthropic"]), deprecation=deprecation),
-    ]
-    _migrate_env(env, *legacy)
-    status = env.run("worker", "status").stdout
-    assert status.count(f"Notice: {NANOCLAW_NOTICE}") == 1
-    assert env.run("up").stdout.count(f"Notice: {NANOCLAW_NOTICE}") == 1
-    env.state["legacy_pools"] = [
-        dict(_legacy_pool("w", ["anthropic"]), deprecation=None)
-    ]
-    assert "deprecated" not in env.run("worker", "status").stdout
-
-
-def test_worker_migrate_blocked_on_docker_desktop(env: Env) -> None:
-    _migrate_env(env, _legacy_pool("main", ["anthropic"]))
-    env.state["engine"] = "Docker Desktop"
-    r = env.run("worker", "migrate")
-    assert "Blocked: Docker Desktop" in r.stdout
-    r = env.run("worker", "migrate", "--apply", "-y", ok=False)
-    assert "cannot migrate" in r.stderr
-    assert _writes(env) == []
-
-
-def test_worker_migrate_apply_creates_native_first_then_zeroes_old(env: Env) -> None:
-    _migrate_env(env, _legacy_pool("main", ["anthropic"]))
-    env.state["api_calls"] = []
-    try:
-        r = env.run("worker", "migrate", "--apply", "-y")
-        assert "Migrated main -> main-native" in r.stdout
-        writes = [(c[0], c[1]) for c in _writes(env)]
-        put = writes.index(("PUT", "/api/pools/main-native"))
-        assert put < writes.index(("POST", "/api/pools/main/scale"))
-        pool = env.state["pools"]["main-native"]
-        assert pool["runtime"] == "worker"
-        assert pool["desired_replicas"] == 0
-        assert "worker:harness:cli:anthropic" in pool["capabilities"]
-        assert pool["worker"]["repositories"] == {
-            "argus": "https://github.com/2Mundos/argus.git"
-        }
-        data = env.data_home / "argus"
-        assert pool["worker"]["checkpoint_dir"] == str(data / "checkpoints")
-        assert pool["worker"]["workspace_recovery_dir"] == str(
-            data / "workspace-recovery"
-        )
-        assert env.state["legacy_pools"][0]["desired_replicas"] == 0
-        assert env.config()["ARGUS_WORKER_MODE"] == "native"
-        assert (env.home / "worker.pid").exists()
-
-        # A second run has nothing left to do and writes nothing.
-        before = len(_writes(env))
-        again = env.run("worker", "migrate", "--apply", "-y")
-        assert "already migrated" in again.stdout
-        assert "Nothing to migrate" in again.stdout
-        assert len(_writes(env)) == before
-    finally:
-        _stop_fake_worker(env)
-
-
-def test_worker_migrate_removes_launcher_owned_gateway_after_pools_hit_zero(
-    env: Env,
-) -> None:
-    _migrate_env(env, _legacy_pool("main", ["anthropic"]))
-    env.state["networks"].append("argus-onecli-control")
-    env.state["network_labels"] = {
-        "argus-onecli-control": dict(_LAUNCHER_GATEWAY_LABELS)
-    }
-    env.state["network_endpoints"] = ["nanoclaw-host", "onecli", "onecli-postgres-1"]
-    for c in ("argus-onecli", "argus-onecli-db"):
-        env.state["containers"][c] = {
-            "image": "x",
-            "running": True,
-            "mounts": [],
-            "labels": dict(_LAUNCHER_GATEWAY_LABELS),
-        }
-    try:
-        r = env.run("worker", "migrate", "--apply", "-y")
-        assert "Migrated main -> main-native" in r.stdout
-        assert "still has attached containers; left in place" in r.stdout
-        assert env.state["legacy_pools"][0]["desired_replicas"] == 0
-        assert "argus-onecli-control" in env.state["networks"]
-        teardown = env.state["teardown"]
-        assert teardown, (
-            "launcher-owned gateway containers are stopped once pools are at 0"
-        )
-        assert all(t[2] == [0] for t in teardown)
-        assert "argus-onecli" not in env.state["containers"]
-    finally:
-        _stop_fake_worker(env)
-
-
-def test_worker_migrate_leaves_pre_existing_unowned_gateway_untouched(env: Env) -> None:
-    _migrate_env(env, _legacy_pool("main", ["anthropic"]))
-    env.state["networks"].append("argus-onecli-control")
-    env.state["network_endpoints"] = ["nanoclaw-host"]
-    for c in ("argus-onecli", "argus-onecli-db"):
-        env.state["containers"][c] = {
-            "image": "x",
-            "running": True,
-            "mounts": [],
-            "labels": {},
-        }
-    try:
-        r = env.run("worker", "migrate", "--apply", "-y")
-        assert "Migrated main -> main-native" in r.stdout
-        assert r.stdout.count("not created by the launcher; left in place") >= 3
-        assert "argus-onecli" in env.state["containers"]
-        assert env.state["containers"]["argus-onecli"]["running"]
-        assert "argus-onecli-control" in env.state["networks"]
-        assert "teardown" not in env.state
-    finally:
-        _stop_fake_worker(env)
-
-
-def test_worker_migrate_skips_the_system_pool_and_continues(env: Env) -> None:
-    system = dict(_legacy_pool("orchestrator", ["anthropic"]), system="orchestrator")
-    _migrate_env(env, system, _legacy_pool("prometheus", ["anthropic"], 4))
-    env.state["api_calls"] = []
-    try:
-        r = env.run("worker", "migrate", "--apply", "-y")
-        assert "System pool orchestrator: not scaled" in r.stdout, r.stdout
-        assert "orchestrator.runtime" in r.stdout
-        assert "Migrated prometheus -> prometheus-native" in r.stdout
-        scaled = [c[1] for c in _writes(env) if c[1].endswith("/scale")]
-        assert scaled == ["/api/pools/prometheus/scale"]
-        assert "/api/pools/orchestrator-native" in [c[1] for c in _writes(env)]
-        assert env.state["legacy_pools"][0]["desired_replicas"] == 1
-        assert "OneCLI gateway was left running" in r.stdout
-        assert "teardown" not in env.state
-    finally:
-        _stop_fake_worker(env)
-
-
-def test_worker_migrate_one_failure_does_not_skip_the_others(env: Env) -> None:
-    _migrate_env(
-        env, _legacy_pool("a", ["anthropic"]), _legacy_pool("b", ["anthropic"])
-    )
-    env.state["pool_status"] = {"a-native": "failing"}
-    try:
-        r = env.run("worker", "migrate", "--apply", "-y", ok=False)
-        assert "Failed a:" in r.stderr
-        assert "Migrated b -> b-native" in r.stdout
-        assert env.state["legacy_pools"][0]["desired_replicas"] == 1
-        assert env.state["legacy_pools"][1]["desired_replicas"] == 0
-        assert "teardown" not in env.state
-    finally:
-        _stop_fake_worker(env)
-
-
-def test_worker_migrate_failure_leaves_the_old_pool_and_prints_rollback(
-    env: Env,
-) -> None:
-    _migrate_env(env, _legacy_pool("main", ["anthropic"]))
-    env.state["put_fails"] = True
-    try:
-        r = env.run("worker", "migrate", "--apply", "-y", ok=False)
-        assert "could not register the native pool main-native" in r.stderr
-        assert "argus worker remove" in r.stderr
-        assert env.state["legacy_pools"][0]["desired_replicas"] == 1
-    finally:
-        _stop_fake_worker(env)
-
-
-def test_worker_migrate_setup_failure_leaves_the_old_pool(env: Env) -> None:
-    _migrate_env(env, _legacy_pool("main", ["anthropic"]))
-    env.state["put_fails"] = "all"
-    try:
-        r = env.run("worker", "migrate", "--apply", "-y", ok=False)
-        assert "native setup failed; the old pools are unchanged" in r.stderr
-        assert "argus worker remove" in r.stderr
-        assert env.state["legacy_pools"][0]["desired_replicas"] == 1
-    finally:
-        _stop_fake_worker(env)
-
-
-def test_worker_migrate_unready_native_pool_keeps_the_old_pool(env: Env) -> None:
-    _migrate_env(env, _legacy_pool("main", ["anthropic"]))
-    env.state["pool_status"] = {"main-native": "failing"}
-    try:
-        r = env.run("worker", "migrate", "--apply", "-y", ok=False)
-        assert "main-native is not ready" in r.stderr
-        assert "argus worker remove" in r.stderr
-        assert env.state["legacy_pools"][0]["desired_replicas"] == 1
-        assert not any(c[1].endswith("/scale") for c in _writes(env))
-    finally:
-        _stop_fake_worker(env)
-
-
-def test_worker_migrate_appears_in_usage(env: Env) -> None:
+    for args in (("worker", "migrate"), ("worker", "migrate", "--apply", "-y")):
+        r = env.run(*args)
+        assert "nothing to migrate" in r.stdout.lower()
     r = env.run("worker", "bogus", ok=False)
-    assert "migrate [--apply]" in r.stderr
+    assert "migrate" in r.stderr

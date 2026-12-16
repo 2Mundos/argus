@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-12-10
+updated: 2026-12-16
 ---
 
 # Worker launch and node capabilities
@@ -37,7 +37,7 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
 
 - Replacing the low-level pool API. `PUT /pools/{name}` and the pool editor stay
   for anything a template does not cover (Kubernetes, custom images, remote Docker
-  hosts, bespoke NanoClaw options); templates only cover the common path.
+  hosts); templates only cover the common path.
 - A registry or image catalogue service. Templates are a small explicit list in
   the backend plus labels on images already installed on the node.
 - Kubernetes in the guided flow (use the pool editor).
@@ -66,11 +66,11 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
   the instance `reserved` with the reasons in `last_error`, marks the pool
   `failing` with them, and starts nothing; the start backoff paces the re-check.
   Only `ok: false` blocks; `ok: null` (not verifiable) never does, and the claim
-  keeps its own gates either way. The checks apply to NanoClaw worker pools
+  keeps its own gates either way. The checks apply to native `worker` pools
   (not system pools):
   - `command_guard`: when the guard is on (the global `command_guard.enabled`,
     or a project override that turns it on) and the pool does not set
-    `ARGUS_COMMAND_GUARD=0|off`, the agent image's
+    `ARGUS_COMMAND_GUARD=0|off`, the pool's `worker.agent_image`
     `/etc/claude-code/managed-settings.json` must register `command_guard.py` as
     a `PreToolUse` `Bash` hook, read as the claim reads it ([command
     guard](command-guard.spec.md), Missing guard). Missing or malformed is
@@ -79,7 +79,7 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
     omitted when the guard is off.
   - `project_runtime:<project>`, for each project with `ready` tasks the pool
     can claim (their capabilities within the pool's) and a declared runtime:
-    the latest build for the current recipe on the pool's agent image. `ready`
+    the latest build for the current recipe on the pool's `worker.agent_image`. `ready`
     is `true`; `preparing`, `building` or `verifying` is `false`
     (`runtime_preparing`); `failed`, or a declaration that no longer resolves,
     is `false` (`runtime_failed`). No build, or only builds of an older recipe,
@@ -88,7 +88,7 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
   - `project_repository:<project>`, for each such project with a ready task that
     needs `repository:write`: the claim must name a repository (the project's,
     the URL every pool's allowlist agrees on, else this pool's
-    `nanoclaw.repositories`); none is `false` (`env_repository_unconfigured`).
+    `worker.repositories`); none is `false` (`env_repository_unconfigured`).
 
   `command_guard` blocks whenever it is `false`. A project check blocks only
   when every project with work the pool can claim has a `false` one: a pool that
@@ -137,8 +137,7 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
   live agent names, other non-terminated instances' assigned names, and pool
   names, so two workers never share a word and a worker is never named after a
   pool. The name is stored on the instance row (stable across start retries) and
-  passed to NanoClaw as `ARGUS_AGENT_NAME`, which becomes the Argus agent name
-  and the OneCLI agent name. Rows that predate the column keep the legacy
+  passed as `ARGUS_AGENT_NAME`. Rows that predate the column keep the legacy
   `<pool>-<id[:8]>` form for cleanup matching. Pools are usually one per install;
   the worker name is what operators see on chips and in the rail.
 - **Discovery is measured, never configured.** A check is `ok: true`,
@@ -146,99 +145,59 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
   blocks. Docker targets report reachability, engine version, OCI runtimes,
   CPUs and memory; a pool is checked for: public URL set, target reachable,
   `docker.runtime` present on the daemon, requested CPU/memory within the node,
-  image (and NanoClaw agent image) present on the daemon, free slot under the
-  cap, that a NanoClaw pool with `cpus` and/or `memory` set gives its sessions
-  a quota (`session_quota`: `ok: true` when Argus sets `CONTAINER_CPU_LIMIT`
-  and/or `CONTAINER_MEMORY_LIMIT` from the pool request on the host env, which
-  NanoClaw's `composeSessionSpec` maps to `SessionSpec.resources` and the
-  Docker driver realizes as `--cpus`/`--memory`; omitted when the pool is not
-  NanoClaw or requests no quota). This check is static composition evidence,
-  not a live `docker inspect` of a spawned session — that remains the
-  [session quota smoke](../runbooks/2026-10-30.session-quota-smoke.ref.md)
-  runbook. The environment checks above. And, for NanoClaw on the local daemon
-  only, its host paths.
+  image (and `worker.agent_image` on `worker` pools) present on the daemon, free
+  slot under the cap, the `host_launcher` blocker on `worker` pools, and the
+  environment checks above.
   Anything about a remote daemon's filesystem is `null`, not guessed. An image
   that is absent but pullable is `null` ("will be pulled on start"), since a
   registry is not probed.
 - Probes time out after 5 s per target and are read-only.
 - **Templates are authoritative, small, explicit backend definitions**
-  (`fleet/templates.py`), one per supported integration:
-  - **Two NanoClaw templates, with different isolation, never merged or
-    substituted.** Both run a NanoClaw host (3.8), one agent per instance, and
-    share `ARGUS_NANOCLAW_INSTALL_DIR`, `ARGUS_NANOCLAW_INSTANCES_ROOT`,
-    `ARGUS_NANOCLAW_AGENT_IMAGE`, `ARGUS_NANOCLAW_HOST_IMAGE` (default tag
-    `argus-nanoclaw-host:dev`, what `deploy/nanoclaw-host` documents building).
-    The built checkout must register a gateway provider (its `dist/gateway-providers/
-    installed.js` imports the OneCLI adapter, which `provision.sh` installs): without
-    it the host exits at startup, so neither template is ready. Readiness covers
-    *bootstrap* only; the gateway **service** (upstream's dependency, not Argus's) is
-    needed later, when an agent session starts, and is not probed.
-    Each judges *its own* prerequisites independently, so a missing sandbox runtime
-    never blocks the socket template, and artifacts without the opt-in never make
-    the socket template ready:
-    - `nanoclaw-sandbox` ("NanoClaw, sandboxed"): the host runs under the OCI
-      runtime `ARGUS_NANOCLAW_DOCKER_RUNTIME` (e.g. `sysbox-runc`, which the
-      daemon must offer) with its own inner daemon and loads
-      `ARGUS_NANOCLAW_AGENT_IMAGE_ARCHIVE`. No Docker socket is mounted.
-    - `nanoclaw-socket` ("NanoClaw, host Docker socket"): the host gets the
-      node's Docker socket, which is **root-equivalent on that Docker host**.
-      Offered only when the operator opts in with
-      `ARGUS_NANOCLAW_ALLOW_DOCKER_SOCKET=true` (a process-level policy the
-      request cannot change). The same opt-in is enforced on every
-      `PUT`/`PATCH /api/pools/{name}` that would mount the socket, so the raw
-      pool editor cannot bypass the template gate. Needs the agent image on the
-      node's daemon, the socket (`ARGUS_NANOCLAW_DOCKER_SOCKET`, default
-      `/var/run/docker.sock`), and `ARGUS_NANOCLAW_USER` (`uid:gid`) /
-      `ARGUS_NANOCLAW_GROUP_ADD` (the socket's group id) so the unprivileged host
-      process can use it. Readiness measures, on a daemon sharing this
-      filesystem, that the socket exists, that the configured user can reach it
-      (root, group in `GROUP_ADD`, or world access), and that the install dir is
-      readable by that user. `integrations/nanoclaw/provision.sh env` derives
-      these ids from the host instead of hard-coding them.
-    The id `nanoclaw` (before the split) is **not accepted** for creation
-    (`unknown_template`): it did not say which isolation it meant, and picking one
-    would silently downgrade or upgrade it. Existing pools keep whatever they were
-    stored with; nothing rewrites them. The security note of each template is part
-    of the catalog (REST, MCP, and shown in the dashboard before submit).
+  (`fleet/templates.py`), one per supported integration. The retired NanoClaw
+  templates (`nanoclaw-socket`, `nanoclaw-sandbox`, `nanoclaw-orchestrator`),
+  `Deprecation` notices, `Readiness.host_image` / `Readiness.agent_image`, and
+  `Pool.nanoclaw` are removed from the catalog and models; requesting any
+  retired template id is rejected with `unknown_template`. The active templates
+  are:
   - `argus-worker`: an image that speaks the Argus API (`plain` runtime). Not
     every image qualifies. An image is offered only if it carries the label
     `argus.worker=plain` on the node's daemon (optionally
     `argus.worker.capabilities=a,b`, its capabilities) or is listed by the
     operator in `ARGUS_WORKER_IMAGES` and is present on the node. The reference
     `examples/echo-worker` image carries the label.
+  - `native-worker`: Argus's own host-native worker (`worker` runtime, with
+    `worker.agent_image` and `worker.workspaces_root`), launched by the host
+    launcher only (see below).
 - **Nodes.** `local` (this Argus process's Docker) is preselected; other nodes
   are only Docker hosts already configured (`ARGUS_FLEET_DOCKER_HOSTS` or used by
   an existing pool), never a host typed into a request. Each is probed.
 - **Readiness is derived, never claimed.** A template is `ready` on a node only
   if every prerequisite is verified true; false *and* unverifiable prerequisites
   both make it not ready and are listed under `missing` with how to fix them.
-  Host paths (NanoClaw install dir, instances root, archive) are verified only
-  when the Docker daemon is reached through a local unix socket (no `DOCKER_HOST`,
-  or `unix://`) and runs on this filesystem. That covers Docker Engine and Docker
-  Desktop for WSL 2. Docker Desktop on macOS runs its daemon in a VM with its own
-  paths (the socket sits under `$HOME`), so there the checks stay unverifiable, as
-  before. A remote daemon (`tcp://`, `ssh://`, `https://`) is unverifiable too, so
-  the guided flow refuses and points at the pool editor. (Launching an *existing*,
-  admin-defined pool still treats unverifiable checks as non-blocking and shows
-  them as unverified.)
+  Host paths are verified only when the Docker daemon is reached through a local
+  unix socket (no `DOCKER_HOST`, or `unix://`) and runs on this filesystem. That
+  covers Docker Engine and Docker Desktop for WSL 2. Docker Desktop on macOS
+  runs its daemon in a VM with its own paths (the socket sits under `$HOME`), so
+  there the checks stay unverifiable. A remote daemon (`tcp://`, `ssh://`,
+  `https://`) is unverifiable too, so the guided flow refuses and points at the
+  pool editor. (Launching an *existing*, admin-defined pool still treats
+  unverifiable checks as non-blocking and shows them as unverified.)
 - **Create is server-authoritative.** The request names a template, node,
   **required `name`** (the pool name), quantity (default 1) and, for `argus-worker`, an image chosen
   from the offered ones. The server rebuilds the whole pool from the template and
-  the node's facts; the client never supplies image, runtime, or NanoClaw options,
+  the node's facts; the client never supplies image or runtime,
   and an unknown template or image is rejected (`unknown_template`,
   `unknown_image`). Defaults (quantity 1, cap `max(quantity, 3)`, extra
   host `host.docker.internal:host-gateway`, template capabilities) come from the
-  catalog and are the same for UI and MCP. **Default capabilities.** A NanoClaw
-  worker template (not the orchestrator, not `argus-worker`) defaults to
-  `repository:write` and `task-inputs`, the two things the NanoClaw channel is
-  built to do, so a new worker claims eligible coding tasks with nothing listed.
-  A capability only makes a task claimable: the repository lease, preflight,
-  credential scope and isolation stay per task. `advanced.capabilities` replaces
-  the default (an empty list means none); `argus-worker` keeps its image label;
-  existing pools are never rewritten. A project's repository is not on the pool:
-  the worker resolves it at each claim ([knowledge](knowledge.spec.md) 3.1). The two
-  defaults are every capability the code checks (`repository:write` in the channel,
-  `task-inputs` in the API); a test fails if a new one is added without them. The catalog also *suggests* a free
+  catalog and are the same for UI and MCP. **Default capabilities.** Native
+  worker pools default to `WORKER_CAPABILITIES` (`repository:write` and
+  `task-inputs`), the two things `argus-worker` is built to do, so a new worker
+  claims eligible coding tasks with nothing listed. A capability only makes a
+  task claimable: the repository lease, preflight, credential scope and
+  isolation stay per task. `argus-worker` (`plain`) keeps its image label
+  capabilities (or `advanced.capabilities` when supplied). A project's
+  repository is not on the pool: the worker resolves it at each claim
+  ([knowledge](knowledge.spec.md) 3.1). The catalog also *suggests* a free
   pool name, which the dashboard fills in (editable); the server never picks one
   itself. The suggestion uses the same mythology/constellation word list as
   worker display names (about 170 entries: `atlas`, `nyx`, `lyra`, `orion`,
@@ -270,23 +229,17 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
   - Template choices are one native radio group in a fieldset; each choice is a
     full-width row: radio directly beside the name and status, description below.
   - **Nothing is preselected unless it is both safe and ready**: the first ready
-    template without a `warning`. A template with a warning (the Docker-socket one)
-    is never preselected, and a not-ready template is never the default. With no
-    safe ready option no template is chosen, a short prompt says so, and Create is
-    disabled. Selecting a not-ready template to read why is allowed; Create stays
-    blocked.
+    template without a `warning`. A template with a warning is never preselected,
+    and a not-ready template is never the default. With no safe ready option no
+    template is chosen, a short prompt says so, and Create is disabled. Selecting
+    a not-ready template to read why is allowed; Create stays blocked.
   - The chosen template shows one concise blocking reason; the raw prerequisite
     list, setup instructions and `ARGUS_*` names live in a collapsed "Setup
-    details". The security `warning` and its acceptance checkbox are always visible
-    before Create (never inside a disclosure), and the notes, including that task
-    execution needs the gateway service and credentials, which the catalog does not
-    verify, stay visible. Advanced is collapsed initially.
-- A template fixes its isolation: `nanoclaw-sandbox` always sets `docker.runtime`
-  and never mounts the socket; `nanoclaw-socket` never sets `docker.runtime`.
-  There is no request field, fallback, or global mode that changes it.
+    details". Any security `warning` and its acceptance checkbox are always
+    visible before Create (never inside a disclosure), and the template's notes
+    stay visible. Advanced is collapsed initially.
 - `docker.extra_networks` lists further existing Docker networks the instance
-  container joins in addition to `docker.network` (a NanoClaw host needs an address
-  on the default bridge, where its session containers run). Entries are non-empty,
+  container joins in addition to `docker.network`. Entries are non-empty,
   unique and not the primary network. The Docker target resolves every network
   before it creates the container, so an unknown name fails the start with a clear
   error in the instance's `last_error` and creates nothing; it connects each
@@ -295,8 +248,8 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
   it could not connect. Argus never creates or edits a network.
 - **Native worker pools are launched by the host launcher only**
   ([native worker](native-worker.spec.md) 3.7, decision 2). The `native-worker`
-  template (runtime `worker`) stays listed beside the others, never ready, with
-  one `host_launcher` check whose detail names `argus worker setup --native`.
+  template (runtime `worker`) stays listed beside `argus-worker`, never ready,
+  with one `host_launcher` check whose detail names `argus worker setup --native`.
   Every launch or scale-up of a `worker` pool is refused with `409
   worker_launch_host_only`, message "worker pools are launched only by the host
   launcher: run `argus worker setup --native` on the machine running Argus":
@@ -304,22 +257,19 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
   `POST /api/pools/{name}/scale` above 0, and `PUT` or `PATCH
   /api/pools/{name}` with `desired_replicas` above 0, plus the MCP tools over
   them. A refusal changes nothing and mints no bootstrap token. The launcher's
-  registration (`PUT` with `desired_replicas: 0`) and `PATCH` of other fields
-  still work. The capability report marks a `worker` pool not launchable with
-  that `host_launcher` blocker; the reconciler treats its desired count as 0, so
-  it reserves, starts and counts nothing for it and winds down any leftover
+  registration (`PUT` with `desired_replicas: 0`, setting `worker.agent_image`
+  and `worker.workspaces_root`) and `PATCH` of other fields still work. The
+  capability report marks a `worker` pool not launchable with that
+  `host_launcher` blocker; the reconciler treats its desired count as 0, so it
+  reserves, starts and counts nothing for it and winds down any leftover
   instance. Status (`GET /api/pools`, `GET /api/pools/{name}`, `inspect`) and
   `DELETE` work as for any pool; deleting removes only the definition, and
-  `argus worker remove` on the host stops the process. `argus worker migrate
-  --apply` is the other launcher path that registers worker pools (at
-  `desired_replicas: 0`, from the NanoClaw pools; native-worker spec 3.3). A `worker` object on a
-  pool of another runtime is refused. Removed: the API launch path with its
-  `credential_proxy_disabled` and `same_host` gating, the
-  `ARGUS_WORKER_WORKSPACES_ROOT`, `ARGUS_WORKER_AGENT_IMAGE` and
-  `ARGUS_WORKER_HOST_IMAGE` settings, and the MCP `update_pool` `worker` option.
+  `argus worker remove` on the host stops the process. A `worker` object on a
+  pool of another runtime is refused.
 - Pools record the `template` they came from (a field in the pool's config JSON,
   no migration). The pool editor preserves every field it does not show,
-  including `docker.runtime`, `docker.network`, `docker.extra_networks`, and `nanoclaw`.
+  including `docker.runtime`, `docker.network`, `docker.extra_networks`, and
+  `worker`.
 
 # 4. Open Questions
 
@@ -337,8 +287,6 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
   must already be on the node.
 - Should an orchestrator be allowed to create a *new* pool (from a template only)?
   Taken as yes, bounded as above; confirm before relying on it.
-- Kubernetes and remote-host NanoClaw templates need a way to verify the remote
-  filesystem; until then they are pool-editor only.
 
 # 5. Constraints
 
@@ -351,35 +299,28 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
 # 6. Implementation Consequences
 
 - `argus_core.fleet`: `Check`, `TargetCapability`, `PoolCapability`,
-  `FleetCapabilities`, `LaunchRequest`, `LaunchResult`.
+  `FleetCapabilities`, `LaunchRequest`, `LaunchResult`, `WorkerOptions`.
 - `fleet/targets.py`: `Target.probe()` and `Target.image_present()`.
 - `fleet/capabilities.py` (discovery), `fleet/service.launch`, two routes in
   `fleet/routes.py`, two tools in `mcp_server.py`, OpenAPI and client regenerated.
-- `fleet/runtimes.session_quota_env` / `container_spec`: a NanoClaw host whose
-  pool sets `cpus` / `memory_mb` receives `CONTAINER_CPU_LIMIT` /
-  `CONTAINER_MEMORY_LIMIT` so agent sessions inherit the same quota.
-- `fleet/capabilities.session_quota_check`: the `session_quota` readiness check
-  for NanoClaw pools that request a quota.
 - `fleet/capabilities.load_environment` / `environment_checks`: the environment
-  checks, shared by discovery, launch and the reconciler's `_act` start gate;
-  `registers_command_guard` mirrors `registersCommandGuard` in
-  `integrations/nanoclaw/argus-guard.ts`. `Target.read_image_file` (Docker: a
-  `--pull=never --network=none` throwaway `cat`; Kubernetes and in-process:
-  not verifiable).
+  checks for `worker` pools, shared by discovery, launch and the reconciler's
+  `_act` start gate; `registers_command_guard` checks managed settings.
+  `Target.read_image_file` (Docker: a `--pull=never --network=none` throwaway
+  `cat`; Kubernetes and in-process: not verifiable).
 - `fleet/templates.py`, `POST /fleet/workers`, `GET /fleet/templates`, MCP
   `list_worker_templates` / `create_worker`; `Target.probe` reports whether the
   daemon shares this filesystem; `Target.labeled_images`; `PoolUpsert.template`.
-- Dashboard: `views/Agents.tsx` (guided form, advanced foldout) and `Pools.tsx`
-  (editor preserves hidden settings).
-- Tests: scopes, discovery available/unavailable, `session_quota` evidence,
-  launch success and each refusal (including each environment check, the
+- Dashboard: `views/Agents.tsx` / `views/GuidedWorker.tsx` (guided form,
+  advanced foldout) and `Pools.tsx` / `PoolEditor.tsx` (editor preserves hidden
+  settings).
+- Tests: scopes, discovery available/unavailable, launch success and each
+  refusal (including `worker_launch_host_only`, each environment check, the
   per-project blocking rule, and the reconciler not starting), MCP, and the
   view's pure state logic.
-- Live Docker confirmation of session `--cpus`/`--memory` and OOM classification
-  signals: [session quota smoke](../runbooks/2026-10-30.session-quota-smoke.ref.md).
 
 ## Verification boundary
 
-- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_launch.py apps/api/tests/test_docker_target_probe.py apps/api/tests/test_templates.py packages/core/tests/test_docker_extra_networks.py`; `make test` also runs `apps/dashboard/src/launch.test.ts`.
+- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_launch.py apps/api/tests/test_docker_target_probe.py apps/api/tests/test_templates.py packages/core/tests/test_docker_extra_networks.py`; `make test` also runs `apps/dashboard/src/launch.test.ts` and `apps/dashboard/src/views/GuidedWorker.test.tsx`.
 - Verified: unit and fake-API level; launch success and refusals against a fake runtime and probe.
-- Not verified: launches on a real Docker daemon (`make test-docker` is not part of the commands above), Kubernetes, and production. Live Docker `--cpus`/`--memory` and OOM signals: [session quota smoke](../runbooks/2026-10-30.session-quota-smoke.ref.md).
+- Not verified: launches on a real Docker daemon (`make test-docker` is not part of the commands above), Kubernetes, and production.

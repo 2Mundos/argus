@@ -36,12 +36,12 @@ _DECLARED: list[tuple[str, str, tuple[EngineLayer, ...], Axes, list[str], str]] 
         Axes(
             model_provider="openai",
             model=None,
-            harness="nanoclaw provider codex (codex app-server)",
+            harness="worker codex (codex app-server)",
             executor="codex",
             account_provider="openai",
         ),
         ["chatgpt-device-login", "chatgpt-auth-json-import", "openai-api-key"],
-        "NanoClaw harness and code executor, chosen by account priority like any "
+        "Worker harness and code executor, chosen by account priority like any "
         "other. Its login "
         "is an Argus account (imported or made with the dedicated device login).",
     ),
@@ -52,12 +52,12 @@ _DECLARED: list[tuple[str, str, tuple[EngineLayer, ...], Axes, list[str], str]] 
         Axes(
             model_provider="anthropic",
             model=None,
-            harness="nanoclaw provider claude",
+            harness="worker claude",
             executor="claude",
             account_provider="anthropic",
         ),
         ["argus-account", "claude-login"],
-        "NanoClaw harness and code executor, chosen by account priority like any other.",
+        "Worker harness and code executor, chosen by account priority like any other.",
     ),
     (
         "muse",
@@ -66,12 +66,12 @@ _DECLARED: list[tuple[str, str, tuple[EngineLayer, ...], Axes, list[str], str]] 
         Axes(
             model_provider="meta",
             model=None,
-            harness="nanoclaw provider muse",
+            harness="worker muse",
             executor="muse",
             account_provider="muse",
         ),
         ["argus-account", "muse-login", "META_API_KEY"],
-        "NanoClaw harness and code executor, chosen by account priority like any "
+        "Worker harness and code executor, chosen by account priority like any "
         "other. Its login is an Argus account (imported or minted where authorised).",
     ),
     (
@@ -112,12 +112,12 @@ _DECLARED: list[tuple[str, str, tuple[EngineLayer, ...], Axes, list[str], str]] 
         Axes(
             model_provider="google",
             model=None,
-            harness="nanoclaw provider agy",
+            harness="worker agy",
             executor="agy",
             account_provider="google",
         ),
         ["argus-account", "GEMINI_API_KEY", "google-oauth"],
-        "NanoClaw harness and code executor, chosen by account priority like any "
+        "Worker harness and code executor, chosen by account priority like any "
         "other. An Argus google account (a Gemini API key or an imported Google "
         "OAuth subscription login) reaches it through the vault.",
     ),
@@ -388,7 +388,7 @@ def build(
                     model=local.model,
                     harness=(
                         "argus-router (chat completions, delegated); "
-                        "nanoclaw provider claude on the local Anthropic API "
+                        "worker claude on the local Anthropic API "
                         "when a local account is leased"
                     ),
                     executor="agent",

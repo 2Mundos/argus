@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-30
-updated: 2026-12-10
+updated: 2026-12-16
 ---
 
 # Internal Orchestrator
@@ -21,15 +21,16 @@ external one: the `orchestrator` scope, the Argus MCP tools and the
 not a new rule engine; deterministic recovery stays in
 [failure classes](failure-classes.spec.md), the reaper and the reconciler.
 
-It runs in one of two runtimes: **`nanoclaw`**, a NanoClaw host container (3.1),
-or **`builtin`**, an agent loop inside the Argus process that calls a model API
-with an API-key account ([built-in orchestrator](builtin-orchestrator.spec.md)).
-This spec holds for both unless it names one.
+It runs on the **`builtin`** runtime — an agent loop inside the Argus process
+that calls a model API with an API-key, `custom`, or `local` account
+([built-in orchestrator](builtin-orchestrator.spec.md)). The retired
+`nanoclaw-orchestrator` Docker runtime has been removed.
 
 In scope:
 
-- A system-owned orchestrator pool, its template, and its enable switch.
-- Conversations and messages: storage, the `argus` channel transport, the
+- A system-owned orchestrator pool (`runtime: builtin`, `target: inprocess`)
+  and its enable switch.
+- Conversations and messages: storage, the agent chat transport, the
   dashboard chat page and the **Updates** thread.
 - Its authority (the orchestrator scope, minus fleet scaling) and attribution.
 - Spend: usage per turn, a daily cap, cost per conversation.
@@ -64,41 +65,33 @@ Getting a first account, worker and orchestrator is the
 
 ## 3.1 Hosting: a system pool
 
-- The system pool's runtime is chosen by `orchestrator.runtime` (`auto`,
-  `builtin`, `nanoclaw`) when the orchestrator is enabled
-  ([built-in orchestrator](builtin-orchestrator.spec.md) 3.1). The `builtin`
-  runtime's pool, target, accounts and model calls are specified there. The
-  rest of this section is the `nanoclaw` runtime, except where a rule names
-  both.
-- A template **`nanoclaw-orchestrator`** in `fleet/templates.py`, with the same
-  readiness gating as the worker templates ([worker launch](worker-launch.spec.md)).
-  It builds a NanoClaw pool whose agents register with **`role: orchestrator`**:
-  the reconciler mints the instance's bootstrap token with the pool's role instead
-  of always `Role.WORKER`.
+- The system pool runs solely on the **`builtin`** in-process runtime
+  (`runtime: builtin`, `target: inprocess`;
+  [built-in orchestrator](builtin-orchestrator.spec.md) 3.1–3.2). The retired
+  `nanoclaw-orchestrator` template and Docker container orchestrator have been
+  removed; `orchestrator.runtime` accepts `auto` or `builtin` (both resolve to
+  `builtin`).
 - The pool is **system-owned** (`pools.system = 'orchestrator'`): `max_replicas: 1`,
-  it cannot be deleted, and `scale_pool`, `launch_worker` and pool deletion answer
-  `409 system_pool`, naming `orchestrator.enabled` as the way to stop it. The
-  Pools tab shows no scale controls for it, only a link to that switch in
-  Settings. An admin may change its image in the pool editor; nothing else.
-  It is excluded from the "first worker" fact in onboarding and from worker-pool
-  totals, and listed apart on the Pools tab.
-- **Enable switch (both runtimes):** the global setting `orchestrator.enabled`
-  (bool, default `false`) is the only source of truth. Writing `true` resolves the
-  runtime, creates or converges the pool for it and sets `desired_replicas` to 1;
-  writing `false` sets it to 0, which drains: the turn in flight finishes, new
-  messages queue (3.3).
+  it cannot be deleted, and `scale_pool`, `launch_worker`, pool updates, and
+  pool deletion answer `409 system_pool`, naming `orchestrator.enabled` as the
+  way to stop it. The Pools tab shows no scale or edit controls for it, only a
+  link to that switch in Settings. It is excluded from the "first worker" fact
+  in onboarding and from worker-pool totals, and listed apart on the Pools tab.
+- **Enable switch:** the global setting `orchestrator.enabled` (bool, default
+  `false`) is the only source of truth. Writing `true` checks for a
+  built-in-capable account, creates or converges the built-in system pool, and
+  sets `desired_replicas` to 1; writing `false` sets it to 0, which drains: the
+  turn in flight finishes, new messages queue (3.3).
 - The orchestrator **leases accounts like any agent**
   ([account selection](account-selection.spec.md)), preferring the setting
   `orchestrator.model` (a harness engine/model; default: the best-priority
-  harness-capable account's default model). If it cannot be served, ordinary
+  built-in-capable account's default model). If it cannot be served, ordinary
   fallback applies. Having no task, it leases its engine with no `task_id`
-  ([account selection](account-selection.spec.md)). The channel leases and
-  applies the account to its OneCLI agent (selective mode) before it claims the
-  first chat message, and retries with backoff while none is usable, so a turn
-  never runs on whatever the vault would inject by default.
+  ([account selection](account-selection.spec.md),
+  [built-in orchestrator](builtin-orchestrator.spec.md) 3.4).
 - **Model preference.** `orchestrator.model` is one of:
   - `<engine>/<model>` with a harness engine (`claude`, `codex`): the lease on
-    that engine's provider carries `model`, and the channel configures it;
+    that engine's provider carries `model`;
   - `local` or `custom`, optionally `/<model>`: the lease on that provider has
     the model in `settings.model` (and, for `local`, in the returned
     credential's `model`; nothing stored changes), replacing the account's own.
@@ -106,50 +99,28 @@ Getting a first account, worker and orchestrator is the
 
   The task-less lease first tries the preferred provider; when none of its
   accounts can serve, the ordinary ranking applies, with no preferred model.
-  Without a preferred model on the leased harness provider, the channel
-  configures the host model policy's default harness model for the leased
-  engine. Any other value is no preference.
-- **Failover.** A chat turn whose run fails on a provider limit reports the
-  account exhausted with no `task_id` (system pool engine only, like the lease),
-  leases the next account, applies it and sends that turn again once, prefixed
-  with a switch notice; the failure is not posted as the reply. If the switch
-  stopped sessions (a new harness or model), the other turns in flight are sent
-  again too, and a turn that started before the switch is only sent again. With
+  Without a preferred model on the leased harness provider, the built-in loop
+  uses the host model policy's default harness model for that engine. Any other
+  value is no preference.
+- **Failover.** On a provider limit (402/429), the built-in loop reports the
+  account exhausted with no `task_id`, leases the next built-in-capable
+  account, and continues the same step on it with a switch notice prefixed to
+  the reply ([built-in orchestrator](builtin-orchestrator.spec.md) 3.4). With
   no account left, the reply names the earliest reset and chat waits until a
-  lease succeeds (3.3, offline). The failover event is on the agent, not a task.
-  A rejected credential records `account.auth_rejected` (no task), does not
-  exhaust the account, and the reply names the account so an admin can sign it
-  in again. Any other failure is replied as it came, naming the provider's API
-  error when the session recorded one ([worker lifecycle](worker-lifecycle.spec.md)
-  3.12.1, "Provider API error").
-- The skill is loaded at session start from the server's
-  `skill://argus-orchestrator/SKILL.md` resource, not baked into the image, so it
-  always matches the running server.
-- **Wiring.** Argus starts system-pool instances with `ARGUS_AGENT_ROLE=orchestrator`.
-  The host then:
-  - gives the agent group an orchestrator persona (not the worker's): it acts
-    only through the Argus MCP tools, reads the skill resource before acting,
-    never reports an action that no tool result confirmed, and leaves launching
-    or scaling workers to an admin (3.5);
-  - registers the Argus MCP server in the group's container config as an HTTP
-    server at `<ARGUS_URL>/mcp`, with no credential in it. The agent token is a
-    OneCLI generic secret `argus-<group>-mcp` (host of `ARGUS_URL`, path `/mcp`,
-    `Authorization: Bearer`), kept assigned beside the leased accounts, so the
-    gateway adds it and the token never enters the session. A plain-HTTP
-    `ARGUS_URL` other than loopback or `host.docker.internal` is refused (no MCP,
-    logged), as NanoClaw refuses it;
-  - does both before the first chat claim, and retries with backoff like the
-    account lease.
-- NanoClaw's self-modifying tools (`create_agent`, `install_packages`,
-  `add_mcp_server`) are not offered to any Argus agent: they need a NanoClaw
-  owner's approval, which an Argus host has none of, and invite reporting work
-  that never happened.
+  lease succeeds (3.3, offline). The failover event is on the agent, not a
+  task. A rejected credential (401/403) records `account.auth_rejected` (no
+  task), does not exhaust the account, and the reply names the account so an
+  admin can sign it in again.
+- The skill is loaded at startup from the server's
+  `skill://argus-orchestrator/SKILL.md` resource via MCP `resources/read`, so
+  it always matches the running server.
 
 ## 3.2 Conversations and messages
 
 - Table **`conversations`**: `id`, `kind` (`chat` | `updates`), `title`,
   `title_source` (`orchestrator` | `admin`), `created_by`, `archived_at`,
-  `session_ref` (the NanoClaw chat id), `created_at`, `updated_at`. Exactly one
+  `session_ref` (kept nullable for historical compatibility; stays null on
+  `builtin`), `created_at`, `updated_at`. Exactly one
   `updates` conversation exists; it is created with the system pool and is never
   archived.
 - Table **`messages`**: `id`, `conversation_id`, `author` (`admin:<label>` |
@@ -169,7 +140,7 @@ Getting a first account, worker and orchestrator is the
 - **Titles:** a chat never shows a placeholder. The moment its first human message
   is stored, the title becomes that message's first line (whitespace collapsed, at
   most 60 characters). The orchestrator replaces it with a better one by starting a
-  reply with a `TITLE:` line ([3.3](#33-transport-the-argus-channel)); the reply's
+  reply with a `TITLE:` line ([3.3](#33-transport-agent-chat-routes)); the reply's
   `title` field carries it. An admin may rename (`PATCH /api/conversations/{id}`
   `{title}`), after which neither of the above changes it. `New chat` is only the
   name of the button that starts a conversation, never a conversation's title. A
@@ -201,23 +172,21 @@ Getting a first account, worker and orchestrator is the
   `chat.turn` (`started` | `finished`). The dashboard reads them over the existing
   SSE stream and resumes from `Last-Event-ID`.
 
-## 3.3 Transport: the `argus` channel
+## 3.3 Transport: agent chat routes
 
-- Chat travels only through the agent chat routes below. Their two consumers are
-  the NanoClaw `argus` channel (`integrations/nanoclaw/argus.ts`) and the built-in
-  loop ([built-in orchestrator](builtin-orchestrator.spec.md) 3.7), which follow
-  the same rules. **No MCP tools list or post conversations**; the orchestrator
+- Chat travels only through the agent chat routes below, consumed by the
+  built-in orchestrator loop ([built-in orchestrator](builtin-orchestrator.spec.md)
+  3.7). **No MCP tools list or post conversations**; the orchestrator
   never calls a tool to send chat. A claimed human message carries its
   `attachments`; the inbound prompt names each file (id, filename, type, size)
   and tells the orchestrator to read it with `read_chat_attachment` (text as
   UTF-8, other types as base64 slices).
-- **Inbound:** the channel long-polls `GET /api/agents/me/chat?wait_s≤30` (the
-  `claim_task` pattern) for messages of its conversations. Each is injected into
-  that conversation's session with `onInbound` and acknowledged
-  (`state: delivered`). Delivery is idempotent by message id.
-- **Outbound:** `deliver()` posts to `POST /api/agents/me/chat/{conversation_id}`,
+- **Inbound:** the loop long-polls `GET /api/agents/me/chat?wait_s≤30` (the
+  `claim_task` pattern) for messages of its conversations. Each claimed message
+  is acknowledged (`state: delivered`) idempotently by message id.
+- **Outbound:** replies post to `POST /api/agents/me/chat/{conversation_id}`,
   which stores the reply and marks the human messages of that turn `answered`.
-  A reply may begin with one line `TITLE: <2 to 6 words>`: the channel removes it
+  A reply may begin with one line `TITLE: <2 to 6 words>`: the loop removes it
   from the text and sends it as `title`. A line elsewhere, a title with nothing
   after it, or an empty one is ordinary text. Inbound prompts of a conversation
   whose title is still the orchestrator's to set (`title_source: orchestrator`) ask
@@ -236,20 +205,18 @@ Getting a first account, worker and orchestrator is the
 
 ## 3.4 Sessions and concurrency
 
-- `nanoclaw`: one container, **one NanoClaw session per conversation**
-  (`session_ref`), so contexts do not mix. `builtin`: no session; each turn is
-  built from the thread's messages and its originated tasks
-  ([built-in orchestrator](builtin-orchestrator.spec.md) 3.5), and `session_ref`
-  stays null.
-- `nanoclaw`: the **Updates** session runs the inbox loop of the skill:
-  `get_inbox` → work it → `wait_for_events(inbox=true)` → repeat. `builtin`: Updates
-  turns start only from queued notices (inbox wake, inbox sweep, task updates).
-  Proactive posts ("3 reviews wait on a human", "the tasks from *Fix login* are
-  done") are a reply to Updates.
-- **Task update notices (both runtimes).** When a task with an
-  `origin_conversation_id` ends, Argus queues one `Task update.` notice on that
-  conversation ([built-in orchestrator](builtin-orchestrator.spec.md) 3.10).
-  Updates also accepts admin messages. A reply the channel gets after its turn ended (a correction, a late result) or outside any turn is posted with no `turn_id`, never dropped.
+- Each turn is built from the thread's messages and its originated tasks
+  ([built-in orchestrator](builtin-orchestrator.spec.md) 3.5), with no
+  persistent container session (`session_ref` stays null), so restarts need no
+  session recovery.
+- Updates turns start from queued notices (inbox wake, inbox sweep, task
+  updates) or admin messages. Proactive posts ("3 reviews wait on a human",
+  "the tasks from *Fix login* are done") are a reply to Updates.
+- **Task update notices.** When a task with an `origin_conversation_id` ends,
+  Argus queues one `Task update.` notice on that conversation
+  ([built-in orchestrator](builtin-orchestrator.spec.md) 3.10). Updates also
+  accepts admin messages. A reply posted outside any active turn is stored with
+  no `turn_id`, never dropped.
 - **Inbox wake.** When a decision opens with audience `any` or `orchestrator` and
   `orchestrator.enabled` is true, Argus queues one message on Updates (`author:
   system`, `state: queued`) so the chat long-poll delivers it at once. The message
@@ -274,12 +241,6 @@ Getting a first account, worker and orchestrator is the
 - At most **one turn in flight per conversation**; later messages queue behind it.
   At most `orchestrator.max_concurrent_turns` (default 2) conversation turns run at
   once, plus the Updates loop.
-- **Restart continuity** (`nanoclaw`; the built-in rebuilds every turn from the
-  thread and needs none): after a container recreate (crash, account swap, image
-  roll), the channel resumes the native session if it is still valid. Otherwise it
-  starts a new session seeded with a bounded excerpt: the last 20 messages and the
-  list of tasks created from that conversation (3.6). The thread then shows a
-  `system` message "session restored from history".
 
 ## 3.5 Authority and attribution
 
@@ -325,11 +286,6 @@ Getting a first account, worker and orchestrator is the
   the spend as zero.
 - Each thread header shows its estimated cost; the Cost tab gets an
   **Orchestrator** row next to the projects ([cost view](cost-view.spec.md)).
-
-`nanoclaw` is deprecated: its registry description says so, the setting carries
-the shared notice ([native worker](native-worker.spec.md) 3.5) while it is set,
-the Settings view shows it, and startup logs one warning when it is set
-explicitly. Behaviour is unchanged.
 
 ## 3.8 Dashboard
 
@@ -397,7 +353,7 @@ fails on a tool name that does not exist. It gains:
 | Key | Type | Default |
 | --- | --- | --- |
 | `orchestrator.enabled` | bool | `false` |
-| `orchestrator.runtime` | `auto` \| `builtin` \| `nanoclaw` (deprecated) | `auto` ([built-in orchestrator](builtin-orchestrator.spec.md) 3.1) |
+| `orchestrator.runtime` | `auto` \| `builtin` | `auto` ([built-in orchestrator](builtin-orchestrator.spec.md) 3.1; stored `"nanoclaw"` loads as `"builtin"`) |
 | `orchestrator.model` | `<engine>/<model>`, `local[/<model>]`, `custom[/<model>]` or null | `null` (best-priority account) |
 | `orchestrator.daily_budget_usd` | number ≥ 0 | `5` |
 | `orchestrator.max_concurrent_turns` | int 1–4 | `2` |
@@ -410,17 +366,14 @@ All are global only, admin-written, and follow the [settings](settings.spec.md) 
 
 - **Fleet scaling.** When the internal orchestrator has a track record, lift the
   3.5 restriction (perhaps up to `max_replicas` only, as for external ones).
-- **Native resume validity.** Whether a NanoClaw/Claude/Codex session survives a
-  credential swap is unproven with real accounts
-  ([quota resume](quota-resume.spec.md) 4.2); 3.4 falls back to seeding either way.
 - **Mid-turn messages.** Whether a message sent during a turn should be injected
   into it (like a steer) instead of queuing behind it.
-- **Token streaming.** Would need a streaming path through `deliver()`.
+- **Token streaming.** Would need a streaming path through replies.
 - **More than one internal orchestrator** (per project) is not considered.
 
 # 5. Constraints
 
-- Single node: two new tables, one column, the existing channel, heartbeat, event
+- Single node: two new tables, one column, the existing heartbeat, event
   bus and SSE paths. No broker, no new service. The only model client in the API
   process is the built-in runtime's, which reaches Argus through REST and MCP like
   any agent ([built-in orchestrator](builtin-orchestrator.spec.md) 5).
@@ -434,12 +387,9 @@ All are global only, admin-written, and follow the [settings](settings.spec.md) 
 
 # 6. Implementation Consequences
 
-Phase 3 of the plan in [onboarding](onboarding.spec.md) 6 (after the spec PR and
-onboarding). One API + dashboard PR and one NanoClaw channel PR, then the skill PR.
-
-**API and dashboard:** migration for the tables and columns above; the
-`nanoclaw-orchestrator` template and the reconciler minting the pool's role;
-`system_pool` and `internal_orchestrator` refusals in the fleet routes; the six
+**API and dashboard:** migration for the tables and columns above; the built-in
+system pool (`orchestrator.py` and `orchestrator_builtin/`);
+`system_pool` and `internal_orchestrator` refusals in the fleet routes; the
 settings; conversation routes, agent chat routes, limits and redaction;
 chat attachments (`message_attachments`, upload/link/download/text, MCP
 `read_chat_attachment`);
@@ -453,10 +403,6 @@ on created tasks, an inbox decision of audience `any` or `orchestrator`
 waking Updates once while the orchestrator is enabled, and the inbox sweep
 (backlog, tasks blocked without a decision, each row announced once).
 
-**NanoClaw channel:** a session per conversation, inbound long-poll with
-idempotent ack, `deliver()` to the agent chat route, per-turn usage, resume then
-seed on restart; tests in `argus.test.ts`.
-
 **Skill:** 3.9 rewritten in `apps/api/src/argus_api/skills/argus-orchestrator/SKILL.md`;
 `apps/api/bench/mcp_inbox.py` gains a chat journey and a planning journey with
 deterministic checks on the tool trace: every accept follows an evidence read,
@@ -465,11 +411,12 @@ created tasks carry `origin_conversation_id`.
 
 ## Verification boundary
 
-- Commands: `make check`; the API tests above; `argus.test.ts`;
+- Commands: `make check`; `apps/api/tests/test_builtin_orchestrator.py`,
+  `apps/api/tests/test_conversations.py`, and
   `uv run python apps/api/bench/mcp_inbox.py`.
-- Verified: storage, routes, refusals, routing and channel behaviour at the unit
-  and fake-API level; skill behaviour only at the fixture level (scripted tool
-  traces against seeded data).
+- Verified: storage, routes, refusals, routing and built-in orchestrator
+  behaviour at the unit and fake-API level; skill behaviour only at the fixture
+  level (scripted tool traces against seeded data).
 - Not verified: orchestrator behaviour with real inference. A manual procedure
   (a runbook: enable on a disposable node, run the bench scenarios through a real
   session, record the traces) is required before the planning and confirmation

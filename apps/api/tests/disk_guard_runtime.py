@@ -33,7 +33,7 @@ MIB = 1024 * 1024
 FS_MIB = 512
 BACKING_SLACK_MIB = 16
 CAP_SYS_ADMIN = 21
-INSTANCES_ROOT_MAX = 56  # NanoclawOptions.instances_root
+INSTANCES_ROOT_MAX = 56  # keep harness socket/workspace paths short
 TMPDIR_ENV = "ARGUS_DISK_GUARD_RT_TMPDIR"
 BASE_PREFIX = "argus-dg-"
 MKDTEMP_RANDOM_CHARS = 8  # tempfile's random name length
@@ -807,68 +807,65 @@ class Session:
     attempt: int
 
     @property
-    def group_folder(self) -> str:  # the NanoClaw descendant label value
-        return f"argus-{POOL}-{self.instance_id[:8]}"
+    def group_folder(self) -> str:  # the worker descendant label value
+        return self.instance_id
 
 
 async def seed_world(
     db: Any, docker_host: str, instances_root: Path, sessions: int, fake_target: Any
 ) -> list[Session]:
-    """A NanoClaw pool on `docker_host` with one claimed task per instance.
+    """A worker pool on `docker_host` with one claimed task per instance.
 
-    Instance rows come from the real reconciler driven against `fake_target`, so
-    no host container is started; the caller starts the real containers."""
+    Host-launched worker pools are not started by the reconciler, so this seeds
+    the running instance rows directly; the caller starts the real containers."""
+    from uuid import uuid4
+
     from api_support import insert_agent
+    from argus_api.db import ts
     from argus_api.fleet import service as fleet
-    from argus_api.fleet.reconciler import FleetSettings, reconcile_pool
-    from argus_api.fleet.targets import TargetRegistry
+    from argus_api.fleet.targets import container_name
     from argus_api.tasks import service as tasks
-    from argus_core.fleet import DockerOptions, NanoclawOptions, PoolUpsert
+    from argus_core.fleet import DockerOptions, PoolUpsert, WorkerOptions
     from argus_core.tasks import TaskCreate
 
-    registry = TargetRegistry()
-    registry.override("docker", docker_host, fake_target)
+    _ = fake_target
     async with db.write() as tx:
         await fleet.upsert_pool(
             tx,
             POOL,
             PoolUpsert(
-                runtime="nanoclaw",
+                runtime="worker",
                 image="host:dev",
-                desired_replicas=sessions,
+                desired_replicas=0,
                 max_replicas=sessions,
                 docker=DockerOptions(host=docker_host),
-                nanoclaw=NanoclawOptions(
-                    install_dir="/opt/nc",
-                    instances_root=str(instances_root),
+                worker=WorkerOptions(
+                    workspaces_root=str(instances_root),
                     agent_image="a:1",
                 ),
             ),
             "admin:test",
         )
-    for _ in range(2):  # reserve, then confirm
-        await reconcile_pool(
-            db,
-            POOL,
-            registry,
-            FleetSettings(argus_url="http://x", max_starts_in_flight=9),
-        )
-    async with db.read() as conn:
-        insts = sorted(
-            await fleet.list_instances(conn, POOL, False), key=lambda i: i.id
-        )
+        now = ts(tx.now)
+        ids = sorted(str(uuid4()) for _ in range(sessions))
+        for iid in ids:
+            await tx.conn.execute(
+                "INSERT INTO instances (id, pool, provider_ref, state,"
+                " created_at, running_at) VALUES (?, ?, ?, 'running', ?, ?)",
+                (iid, POOL, container_name(iid), now, now),
+            )
     out = []
-    for i, inst in enumerate(insts):
+    for i, iid in enumerate(ids):
         agent = f"agent-{i}"
         await insert_agent(db, agent)
         async with db.write() as tx:
             await tx.conn.execute(
-                "UPDATE agents SET instance_id = ? WHERE id = ?", (inst.id, agent)
+                "UPDATE agents SET instance_id = ? WHERE id = ?", (iid, agent)
             )
             await tasks.create_task(
                 tx, TaskCreate(project="demo", title=f"t{i}"), "admin:test"
             )
             claimed = await tasks.claim(tx, agent, [])
         assert claimed is not None
-        out.append(Session(inst.id, claimed.id, claimed.attempt))
+        out.append(Session(iid, claimed.id, claimed.attempt))
     return out

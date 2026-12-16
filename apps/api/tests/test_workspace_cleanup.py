@@ -1,8 +1,8 @@
-"""Workspace cleanup of terminated NanoClaw instances (workspace-cleanup.spec.md).
+"""Workspace cleanup of terminated worker instances (workspace-cleanup.spec.md).
 
 Every test works on real directories and real git repositories under tmp_path.
-Pools carry a short placeholder instances root (the option is length-limited);
-`service.list_pools` is patched to swap in the tmp_path root.
+Pools carry a short placeholder workspaces root; `service.list_pools` is
+patched to swap in the tmp_path root.
 """
 
 import asyncio
@@ -30,7 +30,7 @@ from argus_api.fleet.workspace_restore import restore
 from argus_api.main import app
 from argus_api.ops import LoopStats
 from argus_api.tasks import service as tasks
-from argus_core.fleet import NanoclawOptions, PoolUpsert
+from argus_core.fleet import PoolUpsert, WorkerOptions
 from argus_core.tasks import TaskCreate
 from fastapi.testclient import TestClient
 from test_mcp import tool
@@ -159,10 +159,9 @@ class Env:
         return dict(row)
 
 
-async def add_pool(db: Database, name: str = "nc", **nanoclaw) -> None:
+async def add_pool(db: Database, name: str = "nc", **worker) -> None:
     opts = {
-        "install_dir": "/opt/nc",
-        "instances_root": PLACEHOLDER,
+        "workspaces_root": PLACEHOLDER,
         "agent_image": "a:1",
     }
     async with db.write() as tx:
@@ -170,10 +169,10 @@ async def add_pool(db: Database, name: str = "nc", **nanoclaw) -> None:
             tx,
             name,
             PoolUpsert(
-                runtime="nanoclaw",
+                runtime="worker",
                 image="h",
                 max_replicas=1,
-                nanoclaw=NanoclawOptions(**{**opts, **nanoclaw}),
+                worker=WorkerOptions(**{**opts, **worker}),
             ),
             "admin:test",
         )
@@ -188,10 +187,10 @@ async def env(tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch) -> 
         pools = await real(conn, *args, **kwargs)
         out = []
         for p in pools:
-            n = p.nanoclaw
-            if n is not None and n.instances_root == PLACEHOLDER:
-                n = n.model_copy(update={"instances_root": str(e.root)})
-                p = p.model_copy(update={"nanoclaw": n})
+            w = p.worker
+            if w is not None and w.workspaces_root == PLACEHOLDER:
+                w = w.model_copy(update={"workspaces_root": str(e.root)})
+                p = p.model_copy(update={"worker": w})
             out.append(p)
         return out
 
@@ -549,29 +548,29 @@ async def test_claimed_task_and_active_agent_block(env: Env) -> None:
     assert (await env.entry(A))["reason"] == "task_claimed"
 
 
-@pytest.mark.parametrize("field", ["install_dir", "instances_root"])
+@pytest.mark.parametrize("field", ["checkpoint_dir", "workspaces_root"])
 async def test_shared_pool_paths_block(env: Env, field: str) -> None:
-    """Another pool's install dir inside the root refuses the whole root; another
-    pool's instances root inside an instance directory blocks that directory."""
+    """Another pool's checkpoint dir inside the root refuses the whole root; another
+    pool's workspaces root inside an instance directory blocks that directory."""
     path = await env.instance(A)
     (path / "shared").mkdir()
     real = service.list_pools
 
     async def with_shared(conn, *args, **kwargs):
         pools = await real(conn, *args, **kwargs)
-        n = pools[0].nanoclaw
-        assert n is not None
-        shared = n.model_copy(update={field: str(path / "shared")})
+        w = pools[0].worker
+        assert w is not None
+        shared = w.model_copy(update={field: str(path / "shared")})
         return [
             *pools,
-            pools[0].model_copy(update={"name": "other", "nanoclaw": shared}),
+            pools[0].model_copy(update={"name": "other", "worker": shared}),
         ]
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(service, "list_pools", with_shared)
         run = await env.run()
     assert (path / "notes.txt").exists()
-    if field == "install_dir":
+    if field == "checkpoint_dir":
         assert any("overlaps_protected_path" in x for x in run.skipped)
     else:
         assert (await env.entry(A))["reason"] == "shared_path"

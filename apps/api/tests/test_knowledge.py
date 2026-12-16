@@ -537,11 +537,10 @@ async def test_0071_inherits_only_repositories_the_pools_agree_on(
         conn.execute("SELECT slug, repository_url FROM projects") as cur,
     ):
         got = dict(await cur.fetchall())
-        for slug, url in got.items():
+        for url in got.values():
             if url is None:
                 continue
             assert url == delivery.canonical_repository_url(url)
-            assert url == await delivery.pool_repository(conn, slug)
     await db.close()
     assert got == {
         "agreed": "https://git.example/a/agreed",
@@ -602,8 +601,6 @@ async def test_0071_semantic_spellings_agree_but_raw_distinct_would_not(
     tmp_path: Path,
 ) -> None:
     """Regression: raw COUNT(DISTINCT url) treats .git suffix as conflict."""
-    from argus_api.tasks import delivery
-
     path, migrations = tmp_path / "argus.db", load_migrations()
     t0 = "2026-10-01T00:00:00+00:00"
     db = await Database.open(path, migrations=migrations[:70])
@@ -641,7 +638,6 @@ async def test_0071_semantic_spellings_agree_but_raw_distinct_would_not(
         ) as cur:
             (url,) = await cur.fetchone()
         assert url == bare
-        assert url == await delivery.pool_repository(conn, "spell")
     await db.close()
 
 
@@ -649,16 +645,15 @@ async def test_a_new_project_inherits_the_pools_agreed_repository_but_never_gues
     db: Database,
 ) -> None:
     from argus_api.fleet import service as fleet
-    from argus_core.fleet import NanoclawOptions, PoolUpsert
+    from argus_core.fleet import PoolUpsert, WorkerOptions
 
     def pool(repos: dict[str, str]) -> PoolUpsert:
         return PoolUpsert(
-            runtime="nanoclaw",
+            runtime="worker",
             image="i",
             max_replicas=1,
-            nanoclaw=NanoclawOptions(
-                install_dir="/a",
-                instances_root="/b",
+            worker=WorkerOptions(
+                workspaces_root="/b",
                 agent_image="x",
                 repositories=repos,
             ),

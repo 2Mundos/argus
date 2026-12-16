@@ -96,7 +96,7 @@ async def put_global_setting(
     path = settings.model_policy_path
     targets = request.app.state.targets
     if key == orchestrator.ORCHESTRATOR_ENABLED:
-        runtime: orchestrator.Runtime = "nanoclaw"
+        runtime: orchestrator.Runtime = "builtin"
         sandboxed = False
         # Node probes run before the writer is taken; only turning it on resolves
         # the runtime (builtin-orchestrator 3.1).
@@ -141,7 +141,7 @@ async def _write_runtime(db, settings, targets, value: Any, actor: str) -> Setti
     async with db.read() as conn:
         if await orchestrator.is_enabled(conn, path):
             requested = "auto" if value is None else value
-            if requested in ("auto", "builtin", "nanoclaw"):
+            if requested in ("auto", "builtin"):
                 resolved = await orchestrator.resolve_runtime(
                     conn, settings, targets, requested
                 )

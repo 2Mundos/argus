@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CreateWorkerRequest, Pool } from "../api";
+import type { CreateWorkerRequest, TemplateCatalog, WorkerTemplate } from "../api";
 import { catalog } from "../catalogFixture";
 import { GuidedWorkerForm, NewWorker } from "./GuidedWorker";
 
@@ -27,6 +27,43 @@ const net = vi.hoisted(() => {
 afterEach(() => {
   cleanup();
 });
+
+function warnedTemplate(ready: boolean): WorkerTemplate {
+  return {
+    id: "privileged-worker",
+    name: "Privileged API worker",
+    description: "Plain worker with host Docker socket access",
+    runtime: "plain",
+    notes: [],
+    warning: "Not sandboxed: root-equivalent on this Docker host.",
+    setup: ["Opt in"],
+    defaults: {
+      name: "privileged-worker",
+      quantity: 1,
+      max_replicas: 3,
+      capabilities: ["repository:write", "task-inputs"],
+      extra_hosts: ["host.docker.internal:host-gateway"],
+    },
+    ready,
+    readiness: [
+      {
+        node: "local",
+        ready,
+        checks: [{ name: "operator_opt_in", ok: ready, detail: "operator opt-in required" }],
+        missing: ready ? [] : ["Enable ARGUS_PRIVILEGED_WORKER=true"],
+        images: [],
+      },
+    ],
+  } as WorkerTemplate;
+}
+
+function catalogWithWarning(over: { worker?: boolean; warned?: boolean } = {}): TemplateCatalog {
+  const base = catalog({ worker: over.worker ?? true });
+  return {
+    ...base,
+    templates: [...base.templates, warnedTemplate(over.warned ?? false)],
+  };
+}
 
 describe("guided form", () => {
   it("preselects the ready template, local node, name and quantity 1, advanced closed", async () => {
@@ -55,8 +92,9 @@ describe("guided form", () => {
     expect(screen.getByText("Choose a worker type to continue.")).toBeTruthy();
     const button = screen.getByRole("button", { name: /Create/ }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
-    await userEvent.click(screen.getByLabelText(/NanoClaw, sandboxed/));
-    expect(screen.getByRole("status").textContent).toMatch(/Not ready:.*sysbox-runc/);
+    await userEvent.click(screen.getByLabelText(/Argus API worker/));
+    expect(screen.getByRole("status").textContent).toMatch(/Not ready:/);
+    expect(screen.getByText(/Label an installed image/)).toBeTruthy();
     expect((screen.getByRole("button", { name: /Create/ }) as HTMLButtonElement).disabled).toBe(
       true,
     );
@@ -66,17 +104,22 @@ describe("guided form", () => {
 
   it("switching template shows its missing items and re-suggests an unedited name", async () => {
     const onCreate = vi.fn(async () => {});
-    render(<GuidedWorkerForm catalog={catalog()} onCreate={onCreate} />);
-    await userEvent.click(screen.getByLabelText(/NanoClaw, sandboxed/));
-    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("nanoclaw-sandbox");
-    expect(screen.getByText(/Install the sysbox-runc runtime/)).toBeTruthy();
+    render(
+      <GuidedWorkerForm
+        catalog={catalogWithWarning({ worker: true, warned: false })}
+        onCreate={onCreate}
+      />,
+    );
+    await userEvent.click(screen.getByLabelText(/Privileged API worker/));
+    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("privileged-worker");
+    expect(screen.getByText(/Enable ARGUS_PRIVILEGED_WORKER=true/)).toBeTruthy();
     expect((screen.getByRole("button", { name: /Create/ }) as HTMLButtonElement).disabled).toBe(
       true,
     );
     await userEvent.click(screen.getByLabelText(/Argus API worker/));
     await userEvent.clear(screen.getByLabelText("Name"));
     await userEvent.type(screen.getByLabelText("Name"), "mine");
-    await userEvent.click(screen.getByLabelText(/NanoClaw, sandboxed/));
+    await userEvent.click(screen.getByLabelText(/Privileged API worker/));
     expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("mine");
   });
 
@@ -164,34 +207,30 @@ describe("guided form", () => {
   });
 });
 
-describe("the two NanoClaw choices", () => {
-  it("lists both, with the socket's warning, and never preselects the warned one", async () => {
+describe("templates with a warning", () => {
+  it("never preselects a warned template, even when it is the only ready choice", () => {
     const onCreate = vi.fn(async (_: CreateWorkerRequest) => {});
     render(
-      <GuidedWorkerForm catalog={catalog({ worker: false, socket: true })} onCreate={onCreate} />,
+      <GuidedWorkerForm
+        catalog={catalogWithWarning({ worker: false, warned: true })}
+        onCreate={onCreate}
+      />,
     );
-    expect(screen.getByLabelText(/NanoClaw, sandboxed/)).toBeTruthy();
-    expect(screen.getByLabelText(/NanoClaw, host Docker socket/)).toBeTruthy();
-    expect(
-      (screen.getByLabelText(/NanoClaw, host Docker socket/) as HTMLInputElement).checked,
-    ).toBe(false);
+    expect((screen.getByLabelText(/Privileged API worker/) as HTMLInputElement).checked).toBe(
+      false,
+    );
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("shows the deprecation notice for a NanoClaw template and none for the others", async () => {
-    render(<GuidedWorkerForm catalog={catalog({ nanoclaw: true })} onCreate={vi.fn()} />);
-    await userEvent.click(screen.getByLabelText(/NanoClaw, sandboxed/));
-    expect(screen.getByRole("note").textContent).toMatch(/argus worker migrate/);
-    await userEvent.click(screen.getByLabelText(/Argus API worker/));
-    expect(screen.queryByRole("note")).toBeNull();
-  });
-
-  it("shows a NanoClaw worker's default capabilities and sends none unless edited", async () => {
+  it("shows a template's default capabilities and sends none unless edited", async () => {
     const onCreate = vi.fn(async (_: CreateWorkerRequest) => {});
     render(
-      <GuidedWorkerForm catalog={catalog({ worker: false, socket: true })} onCreate={onCreate} />,
+      <GuidedWorkerForm
+        catalog={catalogWithWarning({ worker: false, warned: true })}
+        onCreate={onCreate}
+      />,
     );
-    await userEvent.click(screen.getByLabelText(/NanoClaw, host Docker socket/));
+    await userEvent.click(screen.getByLabelText(/Privileged API worker/));
     await userEvent.click(screen.getByLabelText(/I understand and accept/));
     await userEvent.click(screen.getByText("Advanced"));
     expect((screen.getByLabelText(/Capabilities/) as HTMLInputElement).value).toBe(
@@ -206,12 +245,15 @@ describe("the two NanoClaw choices", () => {
     expect(onCreate.mock.calls[1]?.[0].advanced).toEqual({ capabilities: [] });
   });
 
-  it("shows the warning before submit and needs it accepted; sandbox stays blocked", async () => {
+  it("shows the warning before submit and needs it accepted", async () => {
     const onCreate = vi.fn(async (_: CreateWorkerRequest) => {});
     render(
-      <GuidedWorkerForm catalog={catalog({ worker: false, socket: true })} onCreate={onCreate} />,
+      <GuidedWorkerForm
+        catalog={catalogWithWarning({ worker: false, warned: true })}
+        onCreate={onCreate}
+      />,
     );
-    await userEvent.click(screen.getByLabelText(/NanoClaw, host Docker socket/));
+    await userEvent.click(screen.getByLabelText(/Privileged API worker/));
     expect(screen.getByRole("alert").textContent).toMatch(/root-equivalent/);
     const create = screen.getByRole("button", { name: /Create 1 worker/ }) as HTMLButtonElement;
     expect(create.disabled).toBe(true);
@@ -219,29 +261,23 @@ describe("the two NanoClaw choices", () => {
     expect(create.disabled).toBe(false);
     await userEvent.click(create);
     expect(onCreate.mock.calls[0]?.[0]).toMatchObject({
-      template: "nanoclaw-socket",
-      name: "nanoclaw-socket",
+      template: "privileged-worker",
+      name: "privileged-worker",
       quantity: 1,
     });
-    // The sandboxed choice is a separate template and is not ready: no fallback.
-    await userEvent.click(screen.getByLabelText(/NanoClaw, sandboxed/));
-    expect(screen.getByText(/Install the sysbox-runc runtime/)).toBeTruthy();
-    expect(
-      (screen.getByRole("button", { name: /Create 1 worker/ }) as HTMLButtonElement).disabled,
-    ).toBe(true);
   });
 
   it("asks again after switching away and back", async () => {
     render(
       <GuidedWorkerForm
-        catalog={catalog({ worker: true, socket: true })}
+        catalog={catalogWithWarning({ worker: true, warned: true })}
         onCreate={async () => {}}
       />,
     );
-    await userEvent.click(screen.getByLabelText(/NanoClaw, host Docker socket/));
+    await userEvent.click(screen.getByLabelText(/Privileged API worker/));
     await userEvent.click(screen.getByLabelText(/I understand and accept/));
     await userEvent.click(screen.getByLabelText(/Argus API worker/));
-    await userEvent.click(screen.getByLabelText(/NanoClaw, host Docker socket/));
+    await userEvent.click(screen.getByLabelText(/Privileged API worker/));
     expect((screen.getByLabelText(/I understand and accept/) as HTMLInputElement).checked).toBe(
       false,
     );

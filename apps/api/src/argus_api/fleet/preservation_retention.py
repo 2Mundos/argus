@@ -71,8 +71,7 @@ async def _recovery_roots(db: Database) -> list[str]:
     async with (
         db.read() as conn,
         conn.execute(
-            "SELECT runtime, config FROM pools"
-            " WHERE runtime IN ('nanoclaw', 'worker') ORDER BY name"
+            "SELECT runtime, config FROM pools WHERE runtime = 'worker' ORDER BY name"
         ) as cur,
     ):
         configs = [json.loads(r["config"]).get(r["runtime"]) or {} async for r in cur]

@@ -88,21 +88,14 @@ def guard_for(
     devs: dict[str, int] | None = None,
     docker: DockerRootQuery | None = None,
     clock: list[float] | None = None,
-    instances: Path | None = None,
 ) -> DiskGuard:
     """Build a guard with injectable stat/statvfs/docker/clock."""
     frees = frees or {}
     devs = devs or {}
     mono = clock if clock is not None else [1000.0]
-    s = settings_for(
-        tmp_path,
-        nanoclaw_instances_root=str(instances) if instances else None,
-    )
+    s = settings_for(tmp_path)
     g = DiskGuard(s, db, LoopStats("disk_guard", 5.0))
-    path_key = {
-        tmp_path.resolve(): "data",
-        **({instances.resolve(): "instances"} if instances else {}),
-    }
+    path_key = {tmp_path.resolve(): "data"}
 
     def stat(path: Path) -> FakeStat:
         role = path_key.get(Path(path).resolve(), "other")
@@ -538,19 +531,14 @@ async def test_concurrent_warn_entry_writes_once(db: Database, tmp_path: Path) -
 async def test_all_unknown_samples_instances_applicability(
     db: Database, tmp_path: Path
 ) -> None:
-    """Fail-closed synthetic samples: instances not_applicable when unset, else unknown."""
-    g_unset = guard_for(db, tmp_path)
-    samples_unset = g_unset._all_unknown_samples()
-    assert next(s for s in samples_unset if s.role == "instances").applicability == (
+    """Fail-closed synthetic samples: instances is not_applicable, data/docker unknown."""
+    g = guard_for(db, tmp_path)
+    samples = g._all_unknown_samples()
+    assert next(s for s in samples if s.role == "instances").applicability == (
         "not_applicable"
     )
-    instances = tmp_path / "instances"
-    instances.mkdir()
-    g_set = guard_for(db, tmp_path, instances=instances)
-    samples_set = g_set._all_unknown_samples()
-    assert next(s for s in samples_set if s.role == "instances").applicability == (
-        "unknown"
-    )
+    assert next(s for s in samples if s.role == "data").applicability == "unknown"
+    assert next(s for s in samples if s.role == "docker").applicability == "unknown"
 
 
 async def test_claim_refused_disk_low_no_attempt(db: Database, tmp_path: Path) -> None:
@@ -881,32 +869,6 @@ async def test_non_oserror_measurement_fails_closed(
     assert snap.measurement == "unknown"
     assert snap.claim_admission == "refused"
     assert snap.free_bytes is None
-
-
-async def test_configured_docker_socket_passed_to_resolver(
-    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    sock = tmp_path / "custom.sock"
-    sock.write_text("")
-    seen: list[str] = []
-
-    def capture(*, docker_host=None, socket_path="/var/run/docker.sock"):
-        seen.append(socket_path)
-        return DockerRootQuery("not_applicable")
-
-    monkeypatch.setattr(
-        "argus_api.disk_guard.default_docker_root", capture, raising=True
-    )
-    s = settings_for(tmp_path, nanoclaw_docker_socket=str(sock))
-    # Rebuild guard so __post_init__ binds the (patched) default resolver.
-    from argus_api.disk_guard import DiskGuard as DG
-
-    g = DG(s, db, LoopStats("disk_guard", 5.0))
-    g._stat = as_stat(lambda _p: FakeStat(1))
-    g._statvfs = as_statvfs(lambda _p: FakeVfs(10 * GiB))
-    g._clock = lambda: 1.0
-    await g.measure_once()
-    assert seen == [str(sock)]
 
 
 async def test_disabled_snapshot_is_not_measured(db: Database, tmp_path: Path) -> None:

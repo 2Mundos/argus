@@ -242,11 +242,9 @@ edit](task-edit.spec.md).
 
 # 4. Open Questions
 
-- **Mid-turn pickup.** This repo does not vendor NanoClaw's agent runner. The
-  channel queues the steer with `onInbound`; [the NanoClaw
-  README](../../integrations/nanoclaw/README.md) records that a running
-  `argus-delegate` process is not interrupted. Whether that runner feeds inbound
-  into a query already in progress is NanoClaw's behavior. 3.6 holds either way.
+- **Mid-turn pickup.** A running `argus-delegate` process is not interrupted by
+  an inbound steer; whether a harness CLI feeds inbound steers into a turn already
+  in progress depends on the harness. 3.6 holds either way.
 - **Delegated runs.** A steer cannot reach a running `argus-delegate` executor (its
   stdin is closed after the prompt). A follow-up could let the agent stop the
   delegate and resume it with the steer appended, where the executor supports a

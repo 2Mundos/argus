@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Pool, TemplateCatalog } from "../api";
-import { catalog, nanoclawCatalog } from "../catalogFixture";
+import { catalog } from "../catalogFixture";
 import { PoolEditor, resetSessionCatalogForTests } from "./PoolEditor";
 
 const net = vi.hoisted(() => {
@@ -31,11 +31,11 @@ afterEach(() => {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
-const pool = {
-  name: "nc",
+const plainPool = {
+  name: "plain-1",
   target: "docker",
-  runtime: "nanoclaw",
-  image: "argus-nanoclaw-host:dev",
+  runtime: "plain",
+  image: "echo:1",
   capabilities: [],
   agents_per_instance: 1,
   desired_replicas: 1,
@@ -49,31 +49,37 @@ const pool = {
     network: "br0",
     extra_networks: [],
     extra_hosts: ["h:host-gateway"],
-    runtime: "sysbox-runc",
+    runtime: null,
   },
   kubernetes: null,
-  nanoclaw: {
-    install_dir: "/i",
-    instances_root: "/r",
-    agent_image: "nc-agent:1",
-    onecli_url: "http://host.docker.internal:10254",
-    docker_socket: null,
-    agent_image_archive: "/a.tar",
-    repositories: {},
-    user: null,
-    group_add: [],
-  },
-  template: "nanoclaw-sandbox",
+  worker: null,
+  template: "argus-worker",
   status: "ok",
   last_error: null,
   live_instances: 0,
   version: "v1",
 } as unknown as Pool;
 
+const workerPool = {
+  ...plainPool,
+  name: "native",
+  runtime: "worker",
+  image: "argus-worker:dev",
+  worker: {
+    agent_image: "worker-agent:1",
+    checkpoint_dir: null,
+    keep_alive: true,
+    repositories: {},
+    workspace_recovery_dir: null,
+    workspaces_root: "/srv/workspaces",
+  },
+  template: "native-worker",
+} as unknown as Pool;
+
 /** Serve the catalog for GET /api/fleet/templates; hand every other request to `other`. */
 function serve(
   cat: TemplateCatalog | Response,
-  other: (req: Request) => Response | Promise<Response> = () => json(pool),
+  other: (req: Request) => Response | Promise<Response> = () => json(plainPool),
 ) {
   const seen: Request[] = [];
   net.handler = (input) => {
@@ -86,57 +92,50 @@ function serve(
   return seen;
 }
 const writes = (seen: Request[]) => seen.filter((r) => r.method !== "GET");
-const open = (p: Pool | undefined = pool) => render(<PoolEditor pool={p} onClose={() => {}} />);
-const ready = () => screen.findByRole("option", { name: "nc-agent:1" });
+const open = (p: Pool | undefined = plainPool) =>
+  render(<PoolEditor pool={p} onClose={() => {}} />);
+const ready = () => screen.findByRole("option", { name: "echo:1" });
 const save = () => userEvent.click(screen.getByRole("button", { name: "Save" }));
 
 describe("PoolEditor images", () => {
-  it("labels the host image and the NanoClaw agent image separately, from the pool", async () => {
-    serve(nanoclawCatalog());
-    open();
-    await ready();
-    const host = screen.getByLabelText("Host image") as HTMLSelectElement;
-    const agent = screen.getByLabelText("NanoClaw agent image") as HTMLSelectElement;
-    expect(host.value).toBe("argus-nanoclaw-host:dev");
-    expect(agent.value).toBe("nc-agent:1");
-    expect(screen.getByText(/Docker image of the runtime host.*Not the agent image/)).toBeTruthy();
-    expect(screen.getByText(/agent containers the host starts.*Not the host image/)).toBeTruthy();
-    // Each field lists only its own role's choices.
+  it("labels the worker image and the worker agent image separately on a native worker pool", async () => {
+    serve(catalog());
+    open(workerPool);
+    const workerImg = (await screen.findByLabelText("Worker image")) as HTMLInputElement;
+    const agent = screen.getByLabelText("Worker agent image") as HTMLInputElement;
+    expect(workerImg.value).toBe("argus-worker:dev");
+    expect(agent.value).toBe("worker-agent:1");
     expect(
-      await within(host).findByRole("option", { name: "argus-nanoclaw-host:dev" }),
+      screen.getByText(/worker image identifier recorded for this native worker pool/),
     ).toBeTruthy();
-    expect(within(host).queryByRole("option", { name: "nc-agent:1" })).toBeNull();
-    expect(within(agent).queryByRole("option", { name: "argus-nanoclaw-host:dev" })).toBeNull();
+    expect(screen.getByText(/task agent containers the native worker starts/)).toBeTruthy();
   });
 
-  it("changing only the agent image patches nanoclaw whole, with the version, and nothing else", async () => {
-    const seen = serve(nanoclawCatalog());
-    open();
-    await ready();
-    const agent = screen.getByLabelText("NanoClaw agent image");
-    await userEvent.selectOptions(agent, "Other: type a reference…");
-    const typed = screen.getByLabelText("NanoClaw agent image (typed reference)");
-    await userEvent.clear(typed);
-    await userEvent.type(typed, "nc-agent:2");
+  it("changing only the agent image patches worker whole, with the version, and nothing else", async () => {
+    const seen = serve(catalog(), () => json(workerPool));
+    open(workerPool);
+    const agent = (await screen.findByLabelText("Worker agent image")) as HTMLInputElement;
+    await userEvent.clear(agent);
+    await userEvent.type(agent, "worker-agent:2");
     await save();
     await waitFor(() => expect(writes(seen).length).toBe(1));
     const [req] = writes(seen);
     expect(req?.method).toBe("PATCH");
     expect(await req?.json()).toEqual({
       expected_version: "v1",
-      nanoclaw: { ...pool.nanoclaw, agent_image: "nc-agent:2" },
+      worker: { ...workerPool.worker, agent_image: "worker-agent:2" },
     });
   });
 
   it("keeps a stored value that the catalog does not list and sends nothing for it", async () => {
-    const odd = { ...pool, nanoclaw: { ...pool.nanoclaw, agent_image: "legacy-agent:9" } } as Pool;
-    const seen = serve(nanoclawCatalog());
+    const odd = { ...plainPool, image: "legacy-worker:9" } as Pool;
+    const seen = serve(catalog({ images: ["echo:1"] }));
     open(odd);
-    await screen.findByRole("option", { name: /legacy-agent:9/ });
-    const agent = (await screen.findByLabelText("NanoClaw agent image")) as HTMLSelectElement;
-    expect(agent.value).toBe("legacy-agent:9");
+    await screen.findByRole("option", { name: /legacy-worker:9/ });
+    const host = (await screen.findByLabelText("Host image")) as HTMLSelectElement;
+    expect(host.value).toBe("legacy-worker:9");
     expect(
-      within(agent).getByRole("option", { name: /legacy-agent:9 \(current, not in the catalog\)/ }),
+      within(host).getByRole("option", { name: /legacy-worker:9 \(current, not in the catalog\)/ }),
     ).toBeTruthy();
     fireEvent.change(screen.getByLabelText(/Max replicas/), { target: { value: "5" } });
     await save();
@@ -147,13 +146,13 @@ describe("PoolEditor images", () => {
 
   it("shows an error state, keeps the value, and offers manual entry and retry", async () => {
     const seen = serve(json({ detail: "boom" }, 500));
-    open();
+    open(workerPool);
     expect(await screen.findAllByText(/image catalog could not be loaded/)).toHaveLength(2);
-    expect((screen.getByLabelText("Host image") as HTMLInputElement).value).toBe(
-      "argus-nanoclaw-host:dev",
+    expect((screen.getByLabelText("Worker image") as HTMLInputElement).value).toBe(
+      "argus-worker:dev",
     );
-    expect((screen.getByLabelText("NanoClaw agent image") as HTMLInputElement).value).toBe(
-      "nc-agent:1",
+    expect((screen.getByLabelText("Worker agent image") as HTMLInputElement).value).toBe(
+      "worker-agent:1",
     );
     const reads = seen.length;
     await userEvent.click(screen.getAllByRole("button", { name: "Retry loading the catalog" })[0]!);
@@ -161,82 +160,45 @@ describe("PoolEditor images", () => {
   });
 
   it("explains an empty catalog and keeps the stored value", async () => {
-    const plain = {
-      ...pool,
-      runtime: "plain",
-      nanoclaw: null,
-      docker: { ...pool.docker, runtime: null },
-    } as unknown as Pool;
     serve(catalog({ images: [] }));
-    open(plain);
+    open(plainPool);
     expect(await screen.findByText(/No Argus worker image was found on this node/)).toBeTruthy();
-    expect((screen.getByLabelText("Host image") as HTMLInputElement).value).toBe(
-      "argus-nanoclaw-host:dev",
-    );
-    expect(screen.queryByLabelText("NanoClaw agent image")).toBeNull();
+    expect((screen.getByLabelText("Host image") as HTMLInputElement).value).toBe("echo:1");
+    expect(screen.queryByLabelText("Worker agent image")).toBeNull();
   });
 
   it("is manual-only on Kubernetes and says there is no verified list", async () => {
     const k8s = {
-      ...pool,
+      ...plainPool,
       target: "kubernetes",
-      runtime: "plain",
-      nanoclaw: null,
       kubernetes: { context: "c", namespace: "default" },
       docker: { host: null, network: null, extra_networks: [], extra_hosts: [], runtime: null },
     } as unknown as Pool;
-    serve(nanoclawCatalog());
+    serve(catalog());
     open(k8s);
     expect(await screen.findByText(/does not list images in a Kubernetes cluster/)).toBeTruthy();
     expect(screen.getByLabelText("Host image").tagName).toBe("INPUT");
   });
 
-  it("refuses to save the NanoClaw agent image as the host image", async () => {
-    const seen = serve(nanoclawCatalog());
-    open();
-    await screen.findByRole("option", { name: "argus-nanoclaw-host:dev" });
-    await userEvent.selectOptions(screen.getByLabelText("Host image"), "Other: type a reference…");
-    const typed = screen.getByLabelText("Host image (typed reference)");
-    await userEvent.clear(typed);
-    await userEvent.type(typed, "nc-agent:1");
-    await save();
-    expect(await screen.findByText(/is the NanoClaw agent image/)).toBeTruthy();
-    expect(writes(seen)).toHaveLength(0);
-  });
-
-  it("still refuses a host/agent mix-up when the catalog is in error, using a previously loaded catalog", async () => {
-    serve(nanoclawCatalog());
-    open();
-    await screen.findByRole("option", { name: "argus-nanoclaw-host:dev" });
-    cleanup();
-    // Session keeps the last successful catalog; a fresh mount that fails to load still uses it
-    // for cross-role checks (and does not show the unverified-roles hint).
-    const seen = serve(json({ detail: "boom" }, 500));
-    open();
-    expect(await screen.findAllByText(/image catalog could not be loaded/)).toHaveLength(2);
-    expect(
-      screen.queryByText(/role names cannot be verified against configured images/),
-    ).toBeNull();
-    const host = screen.getByLabelText("Host image") as HTMLInputElement;
-    await userEvent.clear(host);
-    await userEvent.type(host, "nc-agent:1");
-    const agent = screen.getByLabelText("NanoClaw agent image") as HTMLInputElement;
+  it("refuses equal worker and agent images on a native worker pool", async () => {
+    const seen = serve(catalog(), () => json(workerPool));
+    open(workerPool);
+    const agent = (await screen.findByLabelText("Worker agent image")) as HTMLInputElement;
     await userEvent.clear(agent);
-    await userEvent.type(agent, "nc-agent:2");
+    await userEvent.type(agent, "argus-worker:dev");
     await save();
-    expect(await screen.findByText(/is the NanoClaw agent image/)).toBeTruthy();
+    expect(
+      await screen.findByText(/The worker image and the agent image are different images/),
+    ).toBeTruthy();
     expect(writes(seen)).toHaveLength(0);
   });
 
   it("rejects an invalid typed reference before sending", async () => {
-    const seen = serve(nanoclawCatalog());
+    const seen = serve(catalog({ images: ["echo:1"] }));
     open();
     await ready();
-    await userEvent.selectOptions(
-      screen.getByLabelText("NanoClaw agent image"),
-      "Other: type a reference…",
-    );
-    const typed = screen.getByLabelText("NanoClaw agent image (typed reference)");
+    await userEvent.selectOptions(screen.getByLabelText("Host image"), "Other: type a reference…");
+    const typed = screen.getByLabelText("Host image (typed reference)");
     await userEvent.clear(typed);
     await userEvent.type(typed, "not valid");
     await save();
@@ -247,7 +209,7 @@ describe("PoolEditor images", () => {
 
 describe("PoolEditor env", () => {
   it("initialises env as *** and never sends it when unchanged or kept", async () => {
-    const seen = serve(nanoclawCatalog());
+    const seen = serve(catalog());
     open();
     const env = screen.getByLabelText(/Environment/) as HTMLTextAreaElement;
     expect(env.value).toBe("TOKEN=***");
@@ -260,7 +222,7 @@ describe("PoolEditor env", () => {
   });
 
   it("does not save a *** value for a key that has no stored value", async () => {
-    const seen = serve(nanoclawCatalog());
+    const seen = serve(catalog());
     open();
     fireEvent.change(screen.getByLabelText(/Environment/), {
       target: { value: "TOKEN=***\nOTHER=***" },
@@ -271,9 +233,9 @@ describe("PoolEditor env", () => {
   });
 
   it("sends a pure no-op as no request", async () => {
-    const seen = serve(nanoclawCatalog());
+    const seen = serve(catalog());
     const onClose = vi.fn();
-    render(<PoolEditor pool={pool} onClose={onClose} />);
+    render(<PoolEditor pool={plainPool} onClose={onClose} />);
     await save();
     expect(onClose).toHaveBeenCalled();
     expect(writes(seen)).toHaveLength(0);
@@ -294,9 +256,9 @@ describe("PoolEditor concurrency and server errors", () => {
     );
 
   it("on a stale version keeps the draft, explains it, and re-bases on request", async () => {
-    let latest = { ...pool, version: "v2", max_replicas: 9, desired_replicas: 2 } as Pool;
+    let latest = { ...plainPool, version: "v2", max_replicas: 9, desired_replicas: 2 } as Pool;
     let patches = 0;
-    const seen = serve(nanoclawCatalog(), (req) => {
+    const seen = serve(catalog(), (req) => {
       if (req.method === "PATCH") {
         patches += 1;
         return patches === 1 ? stale() : json({ ...latest, version: "v3" });
@@ -328,7 +290,7 @@ describe("PoolEditor concurrency and server errors", () => {
   });
 
   it("sends the version read when the editor opened", async () => {
-    const seen = serve(nanoclawCatalog(), () => stale());
+    const seen = serve(catalog(), () => stale());
     open();
     fireEvent.change(screen.getByLabelText(/Max replicas/), { target: { value: "5" } });
     await save();
@@ -337,8 +299,8 @@ describe("PoolEditor concurrency and server errors", () => {
   });
 
   it("discard-and-reload replaces the draft with the latest pool", async () => {
-    const latest = { ...pool, version: "v2", max_replicas: 9 } as Pool;
-    serve(nanoclawCatalog(), (req) => (req.method === "PATCH" ? stale() : json(latest)));
+    const latest = { ...plainPool, version: "v2", max_replicas: 9 } as Pool;
+    serve(catalog(), (req) => (req.method === "PATCH" ? stale() : json(latest)));
     open();
     fireEvent.change(screen.getByLabelText(/Max replicas/), { target: { value: "5" } });
     await save();
@@ -350,71 +312,58 @@ describe("PoolEditor concurrency and server errors", () => {
     );
   });
 
-  it("after Discard, the agent-image control matches the restored catalog value, not a stale Other input", async () => {
-    const latest = {
-      ...pool,
-      version: "v2",
-      nanoclaw: { ...pool.nanoclaw, agent_image: "nc-agent:1" },
-    } as Pool;
-    serve(nanoclawCatalog(), (req) => (req.method === "PATCH" ? stale() : json(latest)));
+  it("after Discard, the image control matches the restored catalog value, not a stale Other input", async () => {
+    const latest = { ...plainPool, version: "v2", image: "echo:1" } as Pool;
+    serve(catalog({ images: ["echo:1"] }), (req) =>
+      req.method === "PATCH" ? stale() : json(latest),
+    );
     open();
     await ready();
-    await userEvent.selectOptions(
-      screen.getByLabelText("NanoClaw agent image"),
-      "Other: type a reference…",
-    );
-    const typed = screen.getByLabelText("NanoClaw agent image (typed reference)");
+    await userEvent.selectOptions(screen.getByLabelText("Host image"), "Other: type a reference…");
+    const typed = screen.getByLabelText("Host image (typed reference)");
     await userEvent.clear(typed);
-    await userEvent.type(typed, "custom-agent:9");
+    await userEvent.type(typed, "custom-worker:9");
     await save();
     await userEvent.click(
       await screen.findByRole("button", { name: "Discard my edits and reload" }),
     );
     await waitFor(() => {
-      const agent = screen.getByLabelText("NanoClaw agent image") as HTMLSelectElement;
-      expect(agent.tagName).toBe("SELECT");
-      expect(agent.value).toBe("nc-agent:1");
+      const host = screen.getByLabelText("Host image") as HTMLSelectElement;
+      expect(host.tagName).toBe("SELECT");
+      expect(host.value).toBe("echo:1");
     });
-    expect(screen.queryByLabelText("NanoClaw agent image (typed reference)")).toBeNull();
+    expect(screen.queryByLabelText("Host image (typed reference)")).toBeNull();
   });
 
-  it("after Keep, a genuinely custom typed agent image stays in the Other input", async () => {
-    const latest = {
-      ...pool,
-      version: "v2",
-      max_replicas: 9,
-      nanoclaw: { ...pool.nanoclaw, agent_image: "nc-agent:1" },
-    } as Pool;
-    serve(nanoclawCatalog(), (req) => (req.method === "PATCH" ? stale() : json(latest)));
+  it("after Keep, a genuinely custom typed image stays in the Other input", async () => {
+    const latest = { ...plainPool, version: "v2", max_replicas: 9, image: "echo:1" } as Pool;
+    serve(catalog({ images: ["echo:1"] }), (req) =>
+      req.method === "PATCH" ? stale() : json(latest),
+    );
     open();
     await ready();
-    await userEvent.selectOptions(
-      screen.getByLabelText("NanoClaw agent image"),
-      "Other: type a reference…",
-    );
-    const typed = screen.getByLabelText("NanoClaw agent image (typed reference)");
+    await userEvent.selectOptions(screen.getByLabelText("Host image"), "Other: type a reference…");
+    const typed = screen.getByLabelText("Host image (typed reference)");
     await userEvent.clear(typed);
-    await userEvent.type(typed, "custom-agent:9");
+    await userEvent.type(typed, "custom-worker:9");
     await save();
     await userEvent.click(
       await screen.findByRole("button", { name: "Keep my edits on the latest version" }),
     );
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-    expect(
-      (screen.getByLabelText("NanoClaw agent image (typed reference)") as HTMLInputElement).value,
-    ).toBe("custom-agent:9");
-    expect((screen.getByLabelText("NanoClaw agent image") as HTMLSelectElement).value).toBe(
-      "\u0000custom",
+    expect((screen.getByLabelText("Host image (typed reference)") as HTMLInputElement).value).toBe(
+      "custom-worker:9",
     );
+    expect((screen.getByLabelText("Host image") as HTMLSelectElement).value).toBe("\u0000custom");
   });
 
   it("shows API validation errors next to the field and keeps the draft", async () => {
-    serve(nanoclawCatalog(), () =>
+    serve(catalog(), () =>
       json(
         {
           detail: [
             {
-              loc: ["body", "nanoclaw", "agent_image"],
+              loc: ["body", "worker", "agent_image"],
               msg: "String should have at least 1 character",
               type: "string_too_short",
             },
@@ -423,27 +372,18 @@ describe("PoolEditor concurrency and server errors", () => {
         422,
       ),
     );
-    open();
-    await ready();
-    await userEvent.selectOptions(
-      screen.getByLabelText("NanoClaw agent image"),
-      "Other: type a reference…",
-    );
-    const typed = screen.getByLabelText("NanoClaw agent image (typed reference)");
-    await userEvent.clear(typed);
-    await userEvent.type(typed, "nc-agent:3");
+    open(workerPool);
+    const agent = (await screen.findByLabelText("Worker agent image")) as HTMLInputElement;
+    await userEvent.clear(agent);
+    await userEvent.type(agent, "worker-agent:3");
     await save();
     const message = await screen.findByText(/at least 1 character/);
-    expect(message.id).toBe(
-      `${(screen.getByLabelText("NanoClaw agent image (typed reference)") as HTMLElement).id.replace("-manual", "")}-error`,
-    );
-    expect(
-      (screen.getByLabelText("NanoClaw agent image (typed reference)") as HTMLInputElement).value,
-    ).toBe("nc-agent:3");
+    expect(message.id).toBe(`${agent.id}-error`);
+    expect(agent.value).toBe("worker-agent:3");
   });
 
   it("shows a policy refusal (403) as a form message and keeps the draft", async () => {
-    serve(nanoclawCatalog(), () =>
+    serve(catalog(), () =>
       json({ detail: { code: "forbidden", message: "admin token required" } }, 403),
     );
     open();
@@ -460,7 +400,7 @@ describe("PoolEditor create", () => {
     render(<PoolEditor onClose={() => {}} />);
     await userEvent.type(screen.getByLabelText("Name"), "p1");
     await userEvent.selectOptions(await screen.findByLabelText("Host image"), "echo:1");
-    expect(screen.queryByLabelText("NanoClaw agent image")).toBeNull();
+    expect(screen.queryByLabelText("Worker agent image")).toBeNull();
     await save();
     await waitFor(() => expect(writes(seen).length).toBe(1));
     const [req] = writes(seen);

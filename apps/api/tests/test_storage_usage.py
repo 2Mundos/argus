@@ -1,8 +1,8 @@
 """Read-only storage usage telemetry (storage-usage.spec.md).
 
-Every test scans real directories under tmp_path. Pools carry placeholder roots
-(the NanoClaw option is length-limited); `service.list_pools` is patched to swap
-in the tmp_path roots, as in test_workspace_cleanup.
+Every test scans real directories under tmp_path. Pools carry placeholder roots;
+`service.list_pools` is patched to swap in the tmp_path roots, as in
+test_workspace_cleanup.
 """
 
 import errno
@@ -20,11 +20,11 @@ from argus_api.fleet import service
 from argus_api.fleet import storage_usage as su
 from argus_api.fleet.targets import TargetRegistry
 from argus_api.main import app
-from argus_core.fleet import NanoclawOptions, PoolUpsert, WorkerOptions
+from argus_core.fleet import PoolUpsert, WorkerOptions
 from fastapi.testclient import TestClient
 
-NC_PLACEHOLDER = "/srv/su-nc"
-NATIVE_PLACEHOLDER = "/srv/su-native"
+PRIMARY_PLACEHOLDER = "/srv/su-primary"
+SECONDARY_PLACEHOLDER = "/srv/su-secondary"
 SECRET = "sk-test-SECRETVALUE-1234567890"
 INST = "11111111-1111-4111-8111-111111111111"
 T1 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -50,10 +50,10 @@ class Env:
         self.tmp = tmp_path
         self.db = db
         self.clock = clock
-        self.nc_root = tmp_path / "instances"
-        self.nc_root.mkdir()
-        self.native_root = tmp_path / "workspaces"
-        self.native_root.mkdir()
+        self.primary_root = tmp_path / "instances"
+        self.primary_root.mkdir()
+        self.secondary_root = tmp_path / "workspaces"
+        self.secondary_root.mkdir()
         self.mounts: list[str] = []
         self.target = FakeTarget()
         self.target.shares_filesystem = True
@@ -71,13 +71,13 @@ class Env:
             self.db, self.registry, settings, clock=self.tick, mounts=mounts
         )
 
-    def nc_task(self, task: str, group: str = "argus-nc-11111111") -> Path:
-        path = self.nc_root / INST / "groups" / group / "task-workspaces" / task
+    def primary_task(self, task: str) -> Path:
+        path = self.primary_root / INST / "task-workspaces" / task
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def native_task(self, task: str) -> Path:
-        path = self.native_root / NATIVE / "task-workspaces" / task
+    def secondary_task(self, task: str) -> Path:
+        path = self.secondary_root / NATIVE / "task-workspaces" / task
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -86,28 +86,26 @@ async def add_pools(db: Database) -> None:
     async with db.write() as tx:
         await service.upsert_pool(
             tx,
-            "nc",
+            "primary",
             PoolUpsert(
-                runtime="nanoclaw",
+                runtime="worker",
                 image="h",
                 max_replicas=1,
-                nanoclaw=NanoclawOptions(
-                    install_dir="/opt/nc",
-                    instances_root=NC_PLACEHOLDER,
-                    agent_image="a:1",
+                worker=WorkerOptions(
+                    workspaces_root=PRIMARY_PLACEHOLDER, agent_image="a:1"
                 ),
             ),
             "admin:test",
         )
         await service.upsert_pool(
             tx,
-            "native",
+            "secondary",
             PoolUpsert(
                 runtime="worker",
                 image="h",
                 max_replicas=1,
                 worker=WorkerOptions(
-                    workspaces_root=NATIVE_PLACEHOLDER, agent_image="a:1"
+                    workspaces_root=SECONDARY_PLACEHOLDER, agent_image="a:1"
                 ),
             ),
             "admin:test",
@@ -124,11 +122,13 @@ async def env(
     async def swapped(conn, *args, **kwargs):
         out = []
         for p in await real(conn, *args, **kwargs):
-            if p.nanoclaw and p.nanoclaw.instances_root == NC_PLACEHOLDER:
-                n = p.nanoclaw.model_copy(update={"instances_root": str(e.nc_root)})
-                p = p.model_copy(update={"nanoclaw": n})
-            if p.worker and p.worker.workspaces_root == NATIVE_PLACEHOLDER:
-                w = p.worker.model_copy(update={"workspaces_root": str(e.native_root)})
+            if p.worker and p.worker.workspaces_root == PRIMARY_PLACEHOLDER:
+                w = p.worker.model_copy(update={"workspaces_root": str(e.primary_root)})
+                p = p.model_copy(update={"worker": w})
+            if p.worker and p.worker.workspaces_root == SECONDARY_PLACEHOLDER:
+                w = p.worker.model_copy(
+                    update={"workspaces_root": str(e.secondary_root)}
+                )
                 p = p.model_copy(update={"worker": w})
             out.append(p)
         return out
@@ -138,15 +138,15 @@ async def env(
     return e
 
 
-def root(usage, runtime: str):
-    return next(r for r in usage.roots if r.runtime == runtime)
+def root(usage, pool: str):
+    return next(r for r in usage.roots if pool in r.pools)
 
 
 # -- attribution ---------------------------------------------------------------
 
 
 async def test_bytes_by_worker_task_and_family(env: Env) -> None:
-    t1 = env.nc_task(T1)
+    t1 = env.primary_task(T1)
     files = {
         "venv": write(t1 / "repo" / ".venv" / "lib" / "x.py"),
         "node_modules": write(t1 / "repo" / "node_modules" / "pkg" / "i.js"),
@@ -156,17 +156,29 @@ async def test_bytes_by_worker_task_and_family(env: Env) -> None:
     }
     # A .git inside node_modules is node_modules: the outermost family wins.
     write(t1 / "repo" / "node_modules" / "dep" / ".git" / "HEAD")
-    write(env.nc_root / INST / "data" / "state.db", 4096)  # worker, not a task
-    write(env.native_task(T2) / "repo" / "node_modules" / "a.js", 16384)
+    write(env.primary_root / INST / "data" / "state.db", 4096)  # worker, not a task
+    write(env.secondary_task(T2) / "repo" / "node_modules" / "a.js", 16384)
 
     scanner = env.scanner()
     await scanner.scan()
     usage = await su.usage(scanner)
 
     assert usage.status == "complete"
-    nc = root(usage, "nanoclaw")
-    assert (nc.pools, nc.status, nc.reasons, nc.errors) == (["nc"], "complete", [], 0)
-    [worker] = nc.workers
+    primary = root(usage, "primary")
+    assert (
+        primary.runtime,
+        primary.pools,
+        primary.status,
+        primary.reasons,
+        primary.errors,
+    ) == (
+        "worker",
+        ["primary"],
+        "complete",
+        [],
+        0,
+    )
+    [worker] = primary.workers
     assert worker.worker == INST and worker.tasks_total == 1
     [task] = worker.tasks
     assert task.task_id == T1
@@ -180,39 +192,39 @@ async def test_bytes_by_worker_task_and_family(env: Env) -> None:
         == fams["venv"] + fams["node_modules"] + fams["cache"]
     )
     assert worker.bytes > task.bytes  # worker state outside any task
-    assert nc.bytes == worker.bytes  # the root holds only this worker
+    assert primary.bytes == worker.bytes  # the root holds only this worker
 
-    native = root(usage, "worker")
-    assert native.pools == ["native"]
-    assert [w.worker for w in native.workers] == [NATIVE]
-    assert native.workers[0].tasks[0].task_id == T2
-    assert native.families.node_modules >= 16384
+    secondary = root(usage, "secondary")
+    assert secondary.pools == ["secondary"]
+    assert [w.worker for w in secondary.workers] == [NATIVE]
+    assert secondary.workers[0].tasks[0].task_id == T2
+    assert secondary.families.node_modules >= 16384
 
-    assert usage.bytes == nc.bytes + native.bytes
+    assert usage.bytes == primary.bytes + secondary.bytes
     assert usage.reclaim_estimate_bytes == (
-        nc.reclaim_estimate_bytes + native.reclaim_estimate_bytes
+        primary.reclaim_estimate_bytes + secondary.reclaim_estimate_bytes
     )
-    assert nc.capacity_bytes and nc.available_bytes is not None
+    assert primary.capacity_bytes and primary.available_bytes is not None
     # One filesystem, counted once (each root's statvfs is its own reading).
-    assert usage.available_bytes in (nc.available_bytes, native.available_bytes)
+    assert usage.available_bytes in (primary.available_bytes, secondary.available_bytes)
     # Estimates are not frees: nothing ran a cleanup.
     assert usage.reclaim_estimate_bytes > 0
     assert usage.cleanup_freed_bytes == 0
 
 
 async def test_shared_inodes_count_once(env: Env) -> None:
-    a = write(env.nc_task(T1) / "big.bin", 65536)
-    os.link(a, env.nc_task(T2) / "big.bin")
-    os.link(a, env.native_task(T1) / "big.bin")  # and across roots
+    a = write(env.primary_task(T1) / "big.bin", 65536)
+    os.link(a, env.primary_task(T2) / "big.bin")
+    os.link(a, env.secondary_task(T1) / "big.bin")  # and across roots
     scanner = env.scanner()
     await scanner.scan()
     usage = await su.usage(scanner)
-    nc = root(usage, "nanoclaw")
-    tasks = {t.task_id: t.bytes for t in nc.workers[0].tasks}
+    primary = root(usage, "primary")
+    tasks = {t.task_id: t.bytes for t in primary.workers[0].tasks}
     assert tasks[T1] >= blocks(a)
     assert tasks[T2] < blocks(a)  # the first task seen owns the inode
-    assert nc.shared_bytes == blocks(a)
-    assert root(usage, "worker").workers[0].tasks[0].bytes < blocks(a)
+    assert primary.shared_bytes == blocks(a)
+    assert root(usage, "secondary").workers[0].tasks[0].bytes < blocks(a)
     assert usage.bytes < 2 * blocks(a)
 
 
@@ -222,7 +234,7 @@ async def test_shared_inodes_count_once(env: Env) -> None:
 async def test_inaccessible_directory_is_partial_and_counted_around(
     env: Env,
 ) -> None:
-    t1 = env.nc_task(T1)
+    t1 = env.primary_task(T1)
     write(t1 / "ok.bin", 8192)
     locked = t1 / "locked"
     write(locked / "hidden.bin", 8192)
@@ -235,55 +247,59 @@ async def test_inaccessible_directory_is_partial_and_counted_around(
         usage = await su.usage(scanner)
     finally:
         locked.chmod(0o755)
-    nc = root(usage, "nanoclaw")
-    assert nc.status == "partial" and usage.status == "partial"
-    assert nc.reasons == ["permission_denied"]
-    assert nc.errors == 1
-    assert nc.workers[0].tasks[0].bytes >= blocks(t1 / "ok.bin")
+    primary = root(usage, "primary")
+    assert primary.status == "partial" and usage.status == "partial"
+    assert primary.reasons == ["permission_denied"]
+    assert primary.errors == 1
+    assert primary.workers[0].tasks[0].bytes >= blocks(t1 / "ok.bin")
 
 
 async def test_symlinks_are_not_followed(env: Env, tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     write(outside / "huge.bin", 1 << 20)
-    t1 = env.nc_task(T1)
+    t1 = env.primary_task(T1)
     (t1 / "link").symlink_to(outside)
-    (env.nc_root / "linked-worker").symlink_to(outside)
+    (env.primary_root / "linked-worker").symlink_to(outside)
     scanner = env.scanner()
     await scanner.scan()
-    nc = root(await su.usage(scanner), "nanoclaw")
-    assert nc.status == "complete"
-    assert nc.bytes < 1 << 20
-    assert [w.worker for w in nc.workers] == [INST]  # a symlink is no worker
+    primary = root(await su.usage(scanner), "primary")
+    assert primary.status == "complete"
+    assert primary.bytes < 1 << 20
+    assert [w.worker for w in primary.workers] == [INST]  # a symlink is no worker
 
 
 async def test_symlinked_root_is_refused(env: Env, tmp_path: Path) -> None:
-    write(env.nc_task(T1) / "a.bin")
-    real = env.nc_root.rename(tmp_path / "real-instances")
-    env.nc_root.symlink_to(real)
+    write(env.primary_task(T1) / "a.bin")
+    real = env.primary_root.rename(tmp_path / "real-instances")
+    env.primary_root.symlink_to(real)
     scanner = env.scanner()
     await scanner.scan()
-    nc = root(await su.usage(scanner), "nanoclaw")
-    assert (nc.status, nc.reasons, nc.bytes) == ("error", ["root_invalid"], 0)
+    primary = root(await su.usage(scanner), "primary")
+    assert (primary.status, primary.reasons, primary.bytes) == (
+        "error",
+        ["root_invalid"],
+        0,
+    )
 
 
 async def test_missing_root_is_an_error_not_a_crash(env: Env) -> None:
-    env.native_root.rmdir()
+    env.secondary_root.rmdir()
     scanner = env.scanner()
     await scanner.scan()
     usage = await su.usage(scanner)
-    assert root(usage, "worker").reasons == ["root_missing"]
+    assert root(usage, "secondary").reasons == ["root_missing"]
     assert usage.status == "partial"  # the other root still measured
 
 
 async def test_mount_boundary_is_not_crossed(env: Env) -> None:
-    t1 = env.nc_task(T1)
+    t1 = env.primary_task(T1)
     write(t1 / "mnt" / "data.bin", 65536)
     env.mounts = [str(t1 / "mnt"), "/proc"]
     scanner = env.scanner()
     await scanner.scan()
-    nc = root(await su.usage(scanner), "nanoclaw")
-    assert (nc.status, nc.reasons) == ("partial", ["mount_boundary"])
-    assert nc.bytes < 65536
+    primary = root(await su.usage(scanner), "primary")
+    assert (primary.status, primary.reasons) == ("partial", ["mount_boundary"])
+    assert primary.bytes < 65536
 
 
 async def test_unreadable_mount_table_is_reported(env: Env) -> None:
@@ -292,8 +308,8 @@ async def test_unreadable_mount_table_is_reported(env: Env) -> None:
 
     scanner = env.scanner(mounts=broken)
     await scanner.scan()
-    nc = root(await su.usage(scanner), "nanoclaw")
-    assert nc.reasons == ["mounts_unreadable"]
+    primary = root(await su.usage(scanner), "primary")
+    assert primary.reasons == ["mounts_unreadable"]
 
 
 async def test_remote_target_is_skipped(env: Env) -> None:
@@ -301,9 +317,10 @@ async def test_remote_target_is_skipped(env: Env) -> None:
     scanner = env.scanner()
     await scanner.scan()
     usage = await su.usage(scanner)
-    assert {(r.runtime, r.status, tuple(r.reasons)) for r in usage.roots} == {
-        ("nanoclaw", "skipped", ("remote_target",)),
-        ("worker", "skipped", ("remote_target",)),
+    assert {
+        (r.runtime, tuple(r.pools), r.status, tuple(r.reasons)) for r in usage.roots
+    } == {
+        ("worker", ("primary", "secondary"), "skipped", ("remote_target",)),
     }
 
 
@@ -312,8 +329,8 @@ async def test_remote_target_is_skipped(env: Env) -> None:
 
 async def test_entry_budget_makes_the_scan_partial(env: Env) -> None:
     for i in range(5):
-        write(env.nc_task(T1) / f"f{i}")
-    write(env.native_task(T2) / "f")
+        write(env.primary_task(T1) / f"f{i}")
+    write(env.secondary_task(T2) / "f")
     scanner = env.scanner(storage_usage_max_entries=4)
     await scanner.scan()
     usage = await su.usage(scanner)
@@ -329,7 +346,7 @@ async def test_time_budget_makes_the_scan_partial(
 ) -> None:
     monkeypatch.setattr(su, "CLOCK_EVERY", 1)
     for i in range(5):
-        write(env.nc_task(T1) / f"f{i}")
+        write(env.primary_task(T1) / f"f{i}")
     scanner = env.scanner(storage_usage_max_seconds=10)
     real_tick = env.tick
 
@@ -339,18 +356,18 @@ async def test_time_budget_makes_the_scan_partial(
 
     scanner.clock = advancing
     await scanner.scan()
-    assert "time_limit" in root(await su.usage(scanner), "nanoclaw").reasons
+    assert "time_limit" in root(await su.usage(scanner), "primary").reasons
 
 
 async def test_report_lists_are_bounded(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(su, "REPORT_TASKS", 1)
-    write(env.nc_task(T1) / "small", 4096)
-    write(env.nc_task(T2) / "large", 65536)
+    write(env.primary_task(T1) / "small", 4096)
+    write(env.primary_task(T2) / "large", 65536)
     scanner = env.scanner()
     await scanner.scan()
-    [worker] = root(await su.usage(scanner), "nanoclaw").workers
+    [worker] = root(await su.usage(scanner), "primary").workers
     assert worker.tasks_total == 2
     assert [t.task_id for t in worker.tasks] == [T2]  # largest first
 
@@ -374,9 +391,9 @@ async def test_stale_after_the_limit(env: Env) -> None:
 
 
 async def test_scan_is_read_only(env: Env) -> None:
-    t1 = env.nc_task(T1)
+    t1 = env.primary_task(T1)
     write(t1 / "node_modules" / "a.js")
-    (env.nc_root / ".argus-gc-x").mkdir()
+    (env.primary_root / ".argus-gc-x").mkdir()
 
     def tree() -> list[tuple[str, int, float]]:
         return sorted(
@@ -395,15 +412,15 @@ async def test_scan_is_read_only(env: Env) -> None:
 
 
 async def test_reports_carry_no_paths_contents_or_odd_names(env: Env) -> None:
-    write(env.nc_task(T1) / ".env", text=f"TOKEN={SECRET}\n")
-    write(env.nc_root / "Jane Doe home" / "notes.txt", text="private")
-    write(env.nc_root / ".argus-gc-" / "x.bin", 8192)
+    write(env.primary_task(T1) / ".env", text=f"TOKEN={SECRET}\n")
+    write(env.primary_root / "Jane Doe home" / "notes.txt", text="private")
+    write(env.primary_root / ".argus-gc-" / "x.bin", 8192)
     scanner = env.scanner()
     await scanner.scan()
     usage = await su.usage(scanner)
-    nc = root(usage, "nanoclaw")
-    assert [w.worker for w in nc.workers] == [INST]
-    assert nc.unrecognized_bytes > 0
+    primary = root(usage, "primary")
+    assert [w.worker for w in primary.workers] == [INST]
+    assert primary.unrecognized_bytes > 0
     body = usage.model_dump_json()
     for leaked in (str(env.tmp), SECRET, "Jane", ".env", "notes.txt", ".argus-gc"):
         assert leaked not in body

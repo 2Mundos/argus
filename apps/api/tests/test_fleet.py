@@ -1,10 +1,8 @@
-import json
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from api_support import DONE, FakeClock, FakeTarget
-from argus_api import model_policy
 from argus_api.agents import service as agents
 from argus_api.auth import Identity
 from argus_api.db import Database, ts
@@ -350,115 +348,6 @@ async def test_crash_looping_instances_back_off(
     assert len(target.started) == started + 1
 
 
-def test_nanoclaw_options_validation() -> None:
-    from argus_core.fleet import NanoclawOptions
-    from pydantic import ValidationError
-
-    ok = {"install_dir": "/opt/nc", "agent_image": "img:1"}
-    NanoclawOptions(instances_root="/srv/nc-i", **ok)
-    NanoclawOptions(
-        instances_root="/srv/nc-i",
-        repositories={"argus": "https://git.example.test/team/argus"},
-        **ok,
-    )
-    NanoclawOptions(
-        instances_root="/srv/nc-i",
-        repositories={"argus": "https://git.example.test/team/argus.git"},
-        **ok,
-    )
-    with pytest.raises(ValidationError):
-        NanoclawOptions(
-            instances_root="/srv/nc-i",
-            repositories={"argus": "http://git.example.test/team/argus"},
-            **ok,
-        )
-    with pytest.raises(ValidationError):
-        NanoclawOptions(
-            instances_root="/srv/nc-i",
-            repositories={"argus": "https://git.example.test/team/argus/extra"},
-            **ok,
-        )
-    with pytest.raises(ValidationError):  # a socket path would exceed the OS limit
-        NanoclawOptions(instances_root="/" + "x" * 60, **ok)
-    with pytest.raises(ValidationError):  # must be absolute
-        NanoclawOptions(instances_root="relative", **ok)
-    with pytest.raises(ValidationError):  # one agent per host for now
-        PoolUpsert(
-            runtime="nanoclaw",
-            image="h",
-            max_replicas=1,
-            agents_per_instance=2,
-            nanoclaw=NanoclawOptions(instances_root="/srv/i", **ok),
-        )
-    with pytest.raises(ValidationError):  # needs its options
-        PoolUpsert(runtime="nanoclaw", image="h", max_replicas=1)
-
-
-async def test_nanoclaw_runtime_spec(
-    db: Database, registry: TargetRegistry, target: FakeTarget
-) -> None:
-    from argus_core.fleet import NanoclawOptions
-
-    async with db.write() as tx:
-        await fleet.upsert_pool(
-            tx,
-            "web",
-            PoolUpsert(
-                runtime="nanoclaw",
-                image="argus-nanoclaw-host:dev",
-                desired_replicas=1,
-                max_replicas=2,
-                nanoclaw=NanoclawOptions(
-                    install_dir="/opt/nanoclaw",
-                    instances_root="/srv/nc-i",
-                    agent_image="nanoclaw-agent:1",
-                    user="1000:1000",
-                    group_add=["999"],
-                    repositories={"argus": "https://git.example.test/team/argus"},
-                ),
-            ),
-            "admin:test",
-        )
-    await tick(db, registry)
-    [spec] = target.specs.values()
-    # Identical host and container paths for everything NanoClaw hands to Docker;
-    # only this instance's own directory, created for the host's user.
-    workdir = f"/srv/nc-i/{spec.instance_id}"
-    assert [(m.host, m.container, m.mode) for m in spec.mounts] == [
-        ("/opt/nanoclaw", "/opt/nanoclaw", "ro"),
-        (workdir, workdir, "rw"),
-        ("/var/run/docker.sock", "/var/run/docker.sock", "rw"),
-    ]
-    assert spec.mounts[1].create_owner == "1000:1000"
-    assert spec.cap_drop == ["ALL"] and spec.read_only is True
-    assert "no-new-privileges:true" in spec.security_opt
-    assert spec.pids_limit == 4096
-    assert spec.env["CONTAINER_IMAGE"] == "nanoclaw-agent:1"
-    # Selection is global by account priority: no provider list reaches the worker.
-    assert "ARGUS_ACCOUNT_PROVIDERS" not in spec.env
-    assert "ARGUS_EXECUTOR_PROVIDERS" not in spec.env
-    assert (
-        spec.env["ARGUS_REPOSITORIES_JSON"]
-        == '{"argus": "https://git.example.test/team/argus"}'
-    )
-    assert spec.env["ARGUS_NANOCLAW_INSTANCES_ROOT"] == "/srv/nc-i"
-    assert spec.env["ARGUS_BOOTSTRAP_TOKENS"].startswith("argus_boot_")
-    assert (spec.user, spec.group_add) == ("1000:1000", ["999"])
-    # Worker display name: a mythology word stored on the instance, not pool-hash.
-    from argus_api.fleet.names import WORDS
-
-    async with (
-        db.read() as conn,
-        conn.execute(
-            "SELECT agent_name FROM instances WHERE id = ?", (spec.instance_id,)
-        ) as cur,
-    ):
-        assigned = (await cur.fetchone())["agent_name"]
-    assert assigned in WORDS
-    assert spec.env["ARGUS_AGENT_NAME"] == assigned
-    assert not assigned.startswith("web-")
-
-
 def test_agent_name_prefers_assigned_mythology_word() -> None:
     from argus_api.fleet.runtimes import agent_name
 
@@ -466,148 +355,19 @@ def test_agent_name_prefers_assigned_mythology_word() -> None:
     assert agent_name("web", "deadbeef-1", None) == "web-deadbeef"
 
 
-def test_nanoclaw_host_env_carries_assigned_worker_name() -> None:
-    from argus_api.fleet.runtimes import container_spec
-
-    pool = _pool_from_upsert("sbx", _sandboxed_pool(agent_image_archive="/srv/a.tar"))
-    named = container_spec(
-        pool, "i-1", ["argus_boot_x"], "http://argus", worker_name="nyx"
-    )
-    assert named.env["ARGUS_AGENT_NAME"] == "nyx"
-    legacy = container_spec(pool, "deadbeef-xxxx", ["argus_boot_x"], "http://argus")
-    assert legacy.env["ARGUS_AGENT_NAME"] == "sbx-deadbeef"
-
-
-def test_nanoclaw_host_env_carries_git_identity_only_when_given() -> None:
-    from argus_api.fleet.runtimes import container_spec
-
-    pool = _pool_from_upsert("sbx", _sandboxed_pool(agent_image_archive="/srv/a.tar"))
-    given = container_spec(
-        pool,
-        "i-1",
-        ["argus_boot_x"],
-        "http://argus",
-        git_identity=("Ada", "ada@example.invalid"),
-    )
-    assert given.env["ARGUS_GIT_AUTHOR_NAME"] == "Ada"
-    assert given.env["ARGUS_GIT_AUTHOR_EMAIL"] == "ada@example.invalid"
-    bare = container_spec(pool, "i-1", ["argus_boot_x"], "http://argus")
-    assert not [k for k in bare.env if k.startswith("ARGUS_GIT_AUTHOR")]
-
-
 async def test_two_workers_get_distinct_mythology_names(
-    db: Database, registry: TargetRegistry, target: FakeTarget
+    db: Database, registry: TargetRegistry
 ) -> None:
     from argus_api.fleet.names import WORDS
-    from argus_core.fleet import NanoclawOptions
 
-    async with db.write() as tx:
-        await fleet.upsert_pool(
-            tx,
-            "web",
-            PoolUpsert(
-                runtime="nanoclaw",
-                image="argus-nanoclaw-host:dev",
-                desired_replicas=2,
-                max_replicas=2,
-                nanoclaw=NanoclawOptions(
-                    install_dir="/opt/nanoclaw",
-                    instances_root="/srv/nc-i",
-                    agent_image="nanoclaw-agent:1",
-                ),
-            ),
-            "admin:test",
-        )
+    await make_pool(db, desired=2, max_replicas=2)
     await tick(db, registry)
-    names = {s.env["ARGUS_AGENT_NAME"] for s in target.specs.values()}
+    async with (
+        db.read() as conn,
+        conn.execute("SELECT agent_name FROM instances WHERE pool = 'web'") as cur,
+    ):
+        names = {r["agent_name"] for r in await cur.fetchall()}
     assert len(names) == 2 and names <= set(WORDS)
-
-
-def test_retired_provider_lists_are_dropped_not_enforced() -> None:
-    from argus_core.fleet import NanoclawOptions
-
-    ok = {"install_dir": "/opt/nc", "instances_root": "/srv/i", "agent_image": "a:1"}
-    opts = NanoclawOptions(
-        account_providers=["openai"], executor_providers=["cursor"], **ok
-    )
-    dumped = opts.model_dump()
-    assert "account_providers" not in dumped
-    assert "executor_providers" not in dumped
-    # Even values the old validation rejected no longer matter: nothing filters.
-    NanoclawOptions(account_providers=["cursor"], **ok)
-
-
-async def test_a_persisted_legacy_pool_cannot_keep_filtering_accounts(
-    db: Database, registry: TargetRegistry, target: FakeTarget
-) -> None:
-    await _nanoclaw_pool(db)
-    async with db.write() as tx:
-        async with tx.conn.execute(
-            "SELECT config FROM pools WHERE name = 'web'"
-        ) as cur:
-            config = json.loads((await cur.fetchone())["config"])
-        config["nanoclaw"] |= {
-            "account_providers": ["openai"],
-            "executor_providers": ["cursor", "anthropic"],
-        }
-        await tx.conn.execute(
-            "UPDATE pools SET config = ? WHERE name = 'web'", (json.dumps(config),)
-        )
-    await tick(db, registry)
-    [spec] = target.specs.values()
-    assert "ARGUS_ACCOUNT_PROVIDERS" not in spec.env
-    assert "ARGUS_EXECUTOR_PROVIDERS" not in spec.env
-    async with db.read() as conn:
-        pool = await fleet.get_pool(conn, "web")
-    assert pool.nanoclaw is not None
-    assert "account_providers" not in pool.nanoclaw.model_dump()
-
-
-async def test_nanoclaw_instance_gets_the_effective_model_policy(
-    db: Database,
-    registry: TargetRegistry,
-    target: FakeTarget,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("ARGUS_MODEL_POLICY", raising=False)
-    path = tmp_path / "model-policy.json"
-    policy = {
-        "implementation": {"codex": ["b-2", "b-1"]},
-        "harness": {"claude": ["a-1"]},
-    }
-    path.write_text(json.dumps(policy, indent=2))
-    settings = replace(SETTINGS, model_policy_path=path)
-    await _nanoclaw_pool(db)
-    await tick(db, registry, settings)
-    [spec] = target.specs.values()
-    env = spec.env["ARGUS_MODEL_POLICY"]
-    assert env == (
-        '{"harness":{"claude":["a-1"]},"implementation":{"codex":["b-2","b-1"]}}'
-    )
-    # The same policy and revision GET /api/models reports.
-    served = model_policy._read(path)
-    assert model_policy.revision(json.loads(env)) == served.revision
-    assert (env, served.revision) == model_policy.effective_env(path)
-
-
-async def test_invalid_model_policy_fails_the_start_with_a_named_error(
-    db: Database,
-    registry: TargetRegistry,
-    target: FakeTarget,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("ARGUS_MODEL_POLICY", raising=False)
-    path = tmp_path / "model-policy.json"
-    path.write_text('{"harness":{"codex":[]},"implementation":{}}')
-    await _nanoclaw_pool(db)
-    await tick(db, registry, replace(SETTINGS, model_policy_path=path))
-    assert target.specs == {}
-    [inst] = await instances(db)
-    assert inst.last_error is not None
-    assert "model policy is invalid" in inst.last_error
-    assert "harness.codex" in inst.last_error
 
 
 async def test_plain_pool_gets_no_model_policy_env(
@@ -618,91 +378,6 @@ async def test_plain_pool_gets_no_model_policy_env(
     await tick(db, registry, settings)
     [spec] = target.specs.values()
     assert "ARGUS_MODEL_POLICY" not in spec.env
-
-
-async def _nanoclaw_pool(db: Database) -> None:
-    from argus_core.fleet import NanoclawOptions
-
-    async with db.write() as tx:
-        await fleet.upsert_pool(
-            tx,
-            "web",
-            PoolUpsert(
-                runtime="nanoclaw",
-                image="host:dev",
-                desired_replicas=1,
-                max_replicas=2,
-                nanoclaw=NanoclawOptions(
-                    install_dir="/opt/nc", instances_root="/srv/i", agent_image="a:1"
-                ),
-            ),
-            "admin:test",
-        )
-
-
-def _child(target: FakeTarget, name: str, instance_id: str) -> None:
-    # What NanoClaw labels its agent containers with: argus-<pool>-<instance8>.
-    target.children[name] = {
-        "label": "nanoclaw-group-folder",
-        "value": f"argus-web-{instance_id[:8]}",
-    }
-
-
-async def test_descendants_must_be_gone_before_an_instance_is_confirmed(
-    db: Database, registry: TargetRegistry, target: FakeTarget
-) -> None:
-    await _nanoclaw_pool(db)
-    await tick(db, registry)
-    [inst] = await instances(db)
-    _child(target, "ncl-agent-1", inst.id)
-
-    async with db.write() as tx:
-        await fleet.request_termination(tx, inst.id, "test")
-    target.fail_stop = True  # nothing can be stopped yet
-    await tick(db, registry)
-    target.containers.pop(inst.provider_ref)  # the host dies on its own
-    await tick(db, registry)
-    [still] = await instances(db)
-    assert still.id == inst.id and still.state == "terminating"  # agent still alive
-    assert "ncl-agent-1" in target.children
-
-    target.fail_stop = False
-    await tick(db, registry)  # stops the child
-    await tick(db, registry)  # now nothing of it remains: confirmed
-    assert [i.state for i in await instances(db, True) if i.id == inst.id] == [
-        "terminated"
-    ]
-    assert target.children == {}
-
-
-async def test_host_exit_with_live_agents_stops_them_before_confirming(
-    db: Database, registry: TargetRegistry, target: FakeTarget
-) -> None:
-    await _nanoclaw_pool(db)
-    await tick(db, registry)
-    await tick(db, registry)  # confirmed running
-    [inst] = await instances(db)
-    _child(target, "ncl-agent-1", inst.id)
-    target.exit(inst.provider_ref, code=1)
-    await tick(db, registry)
-    assert "ncl-agent-1" in target.stopped  # an unexpected host exit does not leak it
-    await tick(db, registry)
-    assert [i.state for i in await instances(db, True) if i.id == inst.id] == [
-        "terminated"
-    ]
-
-
-async def test_orphaned_agents_of_unknown_instances_are_stopped(
-    db: Database, registry: TargetRegistry, target: FakeTarget
-) -> None:
-    await _nanoclaw_pool(db)
-    await tick(db, registry)
-    _child(target, "ncl-orphan", "deadbeef-0000-0000-0000-000000000000")
-    _child(target, "ncl-other-pool", "x")  # not ours: wrong shape, left alone
-    target.children["ncl-other-pool"]["value"] = "argus-someone-else-12345678"
-    await tick(db, registry)
-    assert "ncl-orphan" in target.stopped
-    assert "ncl-other-pool" in target.children
 
 
 async def test_exits_after_a_drain_are_not_crashes(
@@ -746,23 +421,6 @@ async def test_operator_recycle_is_not_a_crash(
     assert pool.last_error is None
 
 
-def _sandboxed_pool(**nanoclaw: object) -> PoolUpsert:
-    from argus_core.fleet import DockerOptions, NanoclawOptions
-
-    return PoolUpsert(
-        runtime="nanoclaw",
-        image="argus-nanoclaw-host:dev",
-        max_replicas=2,
-        docker=DockerOptions(runtime="sysbox-runc"),
-        nanoclaw=NanoclawOptions(
-            install_dir="/opt/nanoclaw",
-            instances_root="/srv/nc-i",
-            agent_image="nanoclaw-agent:1",
-            **nanoclaw,
-        ),
-    )
-
-
 def _pool_from_upsert(name: str, upsert: PoolUpsert, **overrides: object) -> Pool:
     from datetime import UTC, datetime
 
@@ -777,175 +435,6 @@ def _pool_from_upsert(name: str, upsert: PoolUpsert, **overrides: object) -> Poo
         version="v1",
         **{**upsert.model_dump(), **overrides},
     )
-
-
-def test_session_quota_env_formats_pool_cpus_and_memory() -> None:
-    from argus_api.fleet.runtimes import session_quota_env
-
-    bare = _pool_from_upsert("sbx", _sandboxed_pool())
-    assert session_quota_env(bare) == {}
-    capped = _pool_from_upsert("sbx", _sandboxed_pool(), cpus=2.0, memory_mb=512)
-    assert session_quota_env(capped) == {
-        "CONTAINER_CPU_LIMIT": "2",
-        "CONTAINER_MEMORY_LIMIT": "512m",
-    }
-    fractional = _pool_from_upsert("sbx", _sandboxed_pool(), cpus=0.5)
-    assert session_quota_env(fractional) == {"CONTAINER_CPU_LIMIT": "0.5"}
-
-
-def test_sandboxed_nanoclaw_has_no_docker_socket() -> None:
-    from argus_api.fleet.runtimes import container_spec
-    from argus_api.fleet.targets import SANDBOX_TMPFS
-
-    pool = _pool_from_upsert(
-        "sbx", _sandboxed_pool(agent_image_archive="/srv/agent.tar")
-    )
-    spec = container_spec(pool, "i-1", ["argus_boot_x"], "http://argus")
-    assert spec.runtime == "sysbox-runc"
-    assert all("docker.sock" not in m.container for m in spec.mounts)
-    assert ("/srv/agent.tar", "/srv/agent.tar", "ro") in [
-        (m.host, m.container, m.mode) for m in spec.mounts
-    ]
-    assert spec.env["ARGUS_NANOCLAW_INNER_DOCKER"] == "1"
-    assert spec.user is None and spec.group_add == []
-    assert spec.cap_drop == ["ALL"]
-    assert "no-new-privileges:true" in spec.security_opt
-    assert spec.read_only is True
-    assert spec.pids_limit == 4096
-    assert spec.tmpfs == SANDBOX_TMPFS
-    assert "CONTAINER_CPU_LIMIT" not in spec.env
-    assert "CONTAINER_MEMORY_LIMIT" not in spec.env
-
-
-def test_nanoclaw_checkpoint_dir_wires_env_and_shared_mount() -> None:
-    from argus_api.fleet.runtimes import container_spec
-
-    upsert = _sandboxed_pool(checkpoint_dir="/srv/nc-ckpt")
-    pool = _pool_from_upsert("sbx", upsert, env={"ARGUS_NODE_ID": "n1"})
-    specs = [
-        container_spec(pool, i, ["argus_boot_x"], "http://argus")
-        for i in ("i-1", "i-2")
-    ]
-    for spec in specs:
-        assert spec.env["ARGUS_CHECKPOINT_DIR"] == "/srv/nc-ckpt"
-        assert spec.env["ARGUS_NODE_ID"] == "n1"  # the pool's own id wins
-        assert ("/srv/nc-ckpt", "/srv/nc-ckpt", "rw") in [
-            (m.host, m.container, m.mode) for m in spec.mounts
-        ]
-    default_id = container_spec(
-        _pool_from_upsert("sbx", upsert), "i-1", ["t"], "http://argus"
-    )
-    assert default_id.env["ARGUS_NODE_ID"] == "argus-pool-sbx"
-
-
-def test_nanoclaw_checkpoint_dir_uses_worker_uid_in_socket_mode() -> None:
-    from argus_api.fleet.runtimes import container_spec
-    from argus_core.fleet import NanoclawOptions
-
-    nc = NanoclawOptions(
-        install_dir="/opt/nanoclaw",
-        instances_root="/srv/nc-i",
-        agent_image="nanoclaw-agent:1",
-        checkpoint_dir="/srv/nc-ckpt",
-        user="1000:1000",
-    )
-    pool = _pool_from_upsert(
-        "sock",
-        PoolUpsert(runtime="nanoclaw", image="h:1", max_replicas=1, nanoclaw=nc),
-    )
-    spec = container_spec(pool, "i-1", ["t"], "http://argus")
-    (mount,) = [m for m in spec.mounts if m.host == "/srv/nc-ckpt"]
-    assert (mount.container, mount.mode, mount.create_owner) == (
-        "/srv/nc-ckpt",
-        "rw",
-        "1000:1000",
-    )
-
-
-def test_nanoclaw_without_checkpoint_dir_is_unchanged() -> None:
-    from argus_api.fleet.runtimes import container_spec
-
-    pool = _pool_from_upsert("sbx", _sandboxed_pool())
-    assert pool.nanoclaw is not None and pool.nanoclaw.checkpoint_dir is None
-    spec = container_spec(pool, "i-1", ["t"], "http://argus")
-    assert "ARGUS_CHECKPOINT_DIR" not in spec.env
-    assert "ARGUS_NODE_ID" not in spec.env
-    assert [m.host for m in spec.mounts] == ["/opt/nanoclaw", "/srv/nc-i/i-1"]
-
-
-def test_nanoclaw_checkpoint_dir_must_be_absolute() -> None:
-    with pytest.raises(ValueError, match=r"checkpoint_dir"):
-        _sandboxed_pool(checkpoint_dir="relative/ckpt")
-
-
-def test_nanoclaw_workspace_recovery_dir_mounts_shared_store() -> None:
-    from argus_api.fleet.runtimes import container_spec
-
-    upsert = _sandboxed_pool(workspace_recovery_dir="/srv/nc-wsr")
-    pool = _pool_from_upsert("sbx", upsert)
-    spec = container_spec(pool, "i-1", ["t"], "http://argus")
-    assert spec.env["ARGUS_WORKSPACE_RECOVERY_DIR"] == "/srv/nc-wsr"
-    assert ("/srv/nc-wsr", "/srv/nc-wsr", "rw") in [
-        (m.host, m.container, m.mode) for m in spec.mounts
-    ]
-
-
-def test_nanoclaw_host_propagates_session_cpu_and_memory_quota() -> None:
-    from argus_api.fleet.runtimes import container_spec
-
-    pool = _pool_from_upsert(
-        "sbx",
-        _sandboxed_pool(agent_image_archive="/srv/agent.tar"),
-        cpus=2,
-        memory_mb=1024,
-    )
-    spec = container_spec(pool, "i-1", ["argus_boot_x"], "http://argus")
-    assert (spec.cpus, spec.memory_mb) == (2, 1024)  # host container still capped
-    assert spec.env["CONTAINER_CPU_LIMIT"] == "2"
-    assert spec.env["CONTAINER_MEMORY_LIMIT"] == "1024m"
-
-
-def test_sandboxed_nanoclaw_runs_as_root_in_its_sandbox() -> None:
-    with pytest.raises(ValueError, match=r"docker\.runtime"):
-        _sandboxed_pool(user="1000:1000")
-
-
-def test_sandboxed_nanoclaw_rejects_docker_socket() -> None:
-    with pytest.raises(ValueError, match=r"docker\.runtime.*docker_socket"):
-        _sandboxed_pool(docker_socket="/var/run/docker.sock")
-
-
-async def test_nanoclaw_runtime_spec_is_hardened(
-    db: Database, registry: TargetRegistry, target: FakeTarget
-) -> None:
-    from argus_api.fleet.targets import RUNTIME_TMPFS
-    from argus_core.fleet import NanoclawOptions
-
-    async with db.write() as tx:
-        await fleet.upsert_pool(
-            tx,
-            "web",
-            PoolUpsert(
-                runtime="nanoclaw",
-                image="argus-nanoclaw-host:dev",
-                desired_replicas=1,
-                max_replicas=2,
-                nanoclaw=NanoclawOptions(
-                    install_dir="/opt/nanoclaw",
-                    instances_root="/srv/nc-i",
-                    agent_image="nanoclaw-agent:1",
-                    user="1000:1000",
-                ),
-            ),
-            "admin:test",
-        )
-    await tick(db, registry)
-    [spec] = target.specs.values()
-    assert spec.cap_drop == ["ALL"]
-    assert spec.security_opt == ["no-new-privileges:true"]
-    assert spec.read_only is True
-    assert spec.pids_limit == 4096
-    assert spec.tmpfs == RUNTIME_TMPFS
 
 
 # -- termination notifications (workspace-cleanup.spec.md 3.2) --------------------------
@@ -1036,7 +525,7 @@ def test_only_the_system_pool_runs_as_orchestrator() -> None:
     """internal-orchestrator.spec.md 3.1: the host picks persona and MCP by role."""
     from argus_api.fleet.runtimes import container_spec
 
-    pool = _pool_from_upsert("sbx", _sandboxed_pool(agent_image_archive="/srv/a.tar"))
+    pool = _pool_from_upsert("web", PoolUpsert(image="worker:1", max_replicas=1))
     worker = container_spec(pool, "i-1", ["argus_boot_x"], "http://argus")
     assert "ARGUS_AGENT_ROLE" not in worker.env
     system = pool.model_copy(update={"system": "orchestrator"})
@@ -1105,27 +594,17 @@ def test_container_spec_carries_the_pools_extra_networks() -> None:
     from argus_api.fleet.runtimes import container_spec
     from argus_core.fleet import DockerOptions
 
-    upsert = _sandboxed_pool(agent_image_archive="/srv/agent.tar")
-    upsert.docker = DockerOptions(
-        runtime="sysbox-runc", network="onecli", extra_networks=["bridge"]
+    upsert = PoolUpsert(
+        image="worker:1",
+        max_replicas=1,
+        docker=DockerOptions(
+            runtime="sysbox-runc", network="onecli", extra_networks=["bridge"]
+        ),
     )
     spec = container_spec(
-        _pool_from_upsert("sbx", upsert), "i-1", ["argus_boot_x"], "http://argus"
+        _pool_from_upsert("web", upsert), "i-1", ["argus_boot_x"], "http://argus"
     )
     assert (spec.network, spec.extra_networks) == ("onecli", ["bridge"])
-
-
-def test_container_spec_keep_alive_env_defaults_on_and_is_selectable() -> None:
-    from argus_api.fleet.runtimes import container_spec
-
-    def env_for(**nc: object) -> str:
-        spec = container_spec(
-            _pool_from_upsert("sbx", _sandboxed_pool(**nc)), "i-1", ["t"], "http://a"
-        )
-        return spec.env["ARGUS_KEEP_ALIVE"]
-
-    assert env_for() == "true"
-    assert env_for(keep_alive=False) == "false"
 
 
 async def test_idle_persistent_instance_is_neither_a_crash_nor_replaced(

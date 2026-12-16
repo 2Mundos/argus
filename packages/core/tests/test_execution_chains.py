@@ -10,6 +10,7 @@ from argus_core.execution_chains import (
     capability_key,
     copilot_warnings,
     is_execution_capability,
+    normalize_legacy_chain_data,
     required_capabilities,
     resolve_chains,
 )
@@ -22,7 +23,7 @@ def single(id="direct", provider="local", adapter="claude", model=None):
     return {
         "id": id,
         "mode": "single",
-        "runtime": "nanoclaw",
+        "runtime": "worker",
         "harness": {
             "adapter": adapter,
             "provider": provider,
@@ -338,7 +339,7 @@ def native_pair(harness_effort=None, executor_effort=None, executor="codex"):
     route = {
         "id": "native",
         "mode": "paired",
-        "runtime": "nanoclaw",
+        "runtime": "worker",
         "harness": {
             "adapter": "claude",
             "provider": "anthropic",
@@ -455,44 +456,41 @@ def test_model_rules_allow_supported_levels_and_unlisted_models():
 
 def test_capabilities_publish_effort_support_per_role():
     caps = {c.id: c for c in EXECUTION_CAPABILITIES}
-    assert caps["nanoclaw:harness:claude:anthropic"].efforts[-1] == "max"
-    assert caps["nanoclaw:harness:codex:openai"].efforts == [
+    assert caps["worker:harness:claude:anthropic"].efforts[-1] == "max"
+    assert caps["worker:harness:codex:openai"].efforts == [
         "low",
         "medium",
         "high",
         "xhigh",
     ]
-    assert caps["nanoclaw:executor:codex:openai"].effort_unlisted_models == "unverified"
+    assert caps["worker:executor:codex:openai"].effort_unlisted_models == "unverified"
     assert (
-        "--reasoning-effort"
-        in caps["nanoclaw:executor:copilot:copilot"].effort_interface
+        "--reasoning-effort" in caps["worker:executor:copilot:copilot"].effort_interface
     )
-    assert (
-        caps["nanoclaw:executor:agy:google"].effort_interface == "agy --effort <level>"
-    )
-    assert caps["nanoclaw:executor:agy:google"].efforts == [
+    assert caps["worker:executor:agy:google"].effort_interface == "agy --effort <level>"
+    assert caps["worker:executor:agy:google"].efforts == [
         "low",
         "medium",
         "high",
         "xhigh",
         "max",
     ]
-    assert "thought_level" in caps["nanoclaw:harness:agy:google"].effort_interface
-    assert caps["nanoclaw:harness:agy:google"].efforts == [
+    assert "thought_level" in caps["worker:harness:agy:google"].effort_interface
+    assert caps["worker:harness:agy:google"].efforts == [
         "low",
         "medium",
         "high",
         "xhigh",
         "max",
     ]
-    assert caps["nanoclaw:harness:agy:google"].modes == ["single", "paired"]
+    assert caps["worker:harness:agy:google"].modes == ["single", "paired"]
     agy_single = policy(
         "standard",
         [
             {
                 "id": "agy-direct",
                 "mode": "single",
-                "runtime": "nanoclaw",
+                "runtime": "worker",
                 "harness": {
                     "adapter": "agy",
                     "provider": "google",
@@ -504,53 +502,53 @@ def test_capabilities_publish_effort_support_per_role():
     )
     assert agy_single.difficulties["standard"][0].harness.effort == "xhigh"
     for id in [
-        "nanoclaw:harness:claude:local",
-        "nanoclaw:harness:claude:custom",
-        "nanoclaw:executor:agent:cursor",
-        "nanoclaw:executor:opencode:local",
-        "nanoclaw:executor:opencode:custom",
-        "nanoclaw:executor:dsh:local",
-        "nanoclaw:executor:dsh:custom",
+        "worker:harness:claude:local",
+        "worker:harness:claude:custom",
+        "worker:executor:agent:cursor",
+        "worker:executor:opencode:local",
+        "worker:executor:opencode:custom",
+        "worker:executor:dsh:local",
+        "worker:executor:dsh:custom",
     ]:
         assert caps[id].efforts == [] and caps[id].effort_interface is None
 
 
-def test_worker_runtime_chains_need_worker_capabilities_and_nanoclaw_is_unchanged():
-    legacy = single()
-    native = {**single("native"), "runtime": "worker"}
+def test_worker_runtime_chains_require_worker_capabilities_and_legacy_loader_normalizes():
+    native = single("native")
     chains = ExecutionChains.model_validate(
-        {"version": 1, "difficulties": {"standard": [native, legacy]}}
+        {"version": 1, "difficulties": {"standard": [native]}}
     )
-    native_alt, legacy_alt = chains.difficulties["standard"]
-    assert native_alt.runtime == "worker" and legacy_alt.runtime == "nanoclaw"
+    (native_alt,) = chains.difficulties["standard"]
+    assert native_alt.runtime == "worker"
     assert required_capabilities(native_alt) == {
         "execution-chains-v1",
         "worker:harness:claude:local",
     }
-    assert required_capabilities(legacy_alt) == {
-        "execution-chains-v1",
-        "nanoclaw:harness:claude:local",
-    }
     assert ExecutionChains.model_validate(chains.model_dump()) == chains
-    with pytest.raises(ValidationError):
-        ExecutionChains.model_validate(
-            {
-                "version": 1,
-                "difficulties": {"standard": [{**single(), "runtime": "docker"}]},
-            }
-        )
+    for bad in ("nanoclaw", "docker"):
+        with pytest.raises(ValidationError):
+            ExecutionChains.model_validate(
+                {
+                    "version": 1,
+                    "difficulties": {"standard": [{**single(), "runtime": bad}]},
+                }
+            )
+    legacy = {
+        "version": 1,
+        "difficulties": {"standard": [{**single("old"), "runtime": "nanoclaw"}]},
+    }
+    normalized = ExecutionChains.model_validate(normalize_legacy_chain_data(legacy))
+    assert normalized.difficulties["standard"][0].runtime == "worker"
 
 
-def test_both_capability_families_resolve_and_old_ids_keep_their_names():
+def test_capability_helpers_tolerate_legacy_nanoclaw_prefix():
     assert is_execution_capability("nanoclaw:harness:claude:local")
     assert is_execution_capability("worker:harness:claude:local")
     assert not is_execution_capability("python")
     assert capability_key("nanoclaw:executor:dsh:custom") == "executor:dsh:custom"
     assert capability_key("worker:executor:dsh:custom") == "executor:dsh:custom"
-    assert next(c.id for c in EXECUTION_CAPABILITIES).startswith("nanoclaw:")
-    assert [capability_key(c.id) for c in EXECUTION_CAPABILITIES] == [
-        capability_key(c.id) for c in WORKER_EXECUTION_CAPABILITIES
-    ]
+    assert next(c.id for c in EXECUTION_CAPABILITIES).startswith("worker:")
+    assert EXECUTION_CAPABILITIES == WORKER_EXECUTION_CAPABILITIES
 
 
 def test_copilot_warnings_name_each_entry_and_ignore_other_providers():

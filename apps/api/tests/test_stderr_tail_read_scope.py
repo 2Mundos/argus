@@ -34,7 +34,7 @@ def register(client: TestClient, role: str = "worker") -> dict[str, str]:
 
 
 def lose_session(client: TestClient, worker: dict[str, str]) -> tuple[dict, dict]:
-    """Claim, store the tail as the NanoClaw hook does, then fail session_lost."""
+    """Claim, store the tail as the worker does, then fail session_lost."""
     res = client.post(
         "/api/tasks", json={"title": "t", "project": "alpha", "spec": "s"}
     )

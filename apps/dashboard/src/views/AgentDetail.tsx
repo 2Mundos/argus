@@ -281,7 +281,7 @@ export function AgentDetail({
     </div>
   );
 
-  // Prefer the task live log (NanoClaw/delegate stream). Container stdout is only
+  // Prefer the task live log (worker/delegate stream). Container stdout is only
   // the worker process lifecycle, and only when no claimed task is held.
   const held = data?.work[0];
   const output =

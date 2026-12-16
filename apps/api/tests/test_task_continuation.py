@@ -153,7 +153,7 @@ def _stabilize_fixture_ids(value: Any, ids: dict[str, str] | None = None) -> Any
 
 
 def fixture_payload(task) -> dict[str, Any]:
-    """Canonical claim JSON for NanoClaw continuation tests (semantic equality)."""
+    """Canonical claim JSON for worker continuation tests (semantic equality)."""
     got = claimed(task)
     for volatile in (
         "created_at",

@@ -605,19 +605,26 @@ functional until Phase 6:
    with a visible reason, so re-adding the engine later needs no re-import.
    `argus worker remove --purge` retains cleanup of leftover `argus-onecli*`
    containers and volumes from older installs.
-   *Progress (2026-12-16, Phase 6 task 1/4):* migration
-   `0108_retire_nanoclaw.sql` is implemented (zeroes and marks retired non-system
-   NanoClaw pools while keeping rows readable; converts a NanoClaw system
-   orchestrator pool to `builtin`/`inprocess`; normalizes global and per-project
-   `execution.chains`, pool `nanoclaw:*` capabilities, and
-   `orchestrator.runtime = "nanoclaw"`; preserves all `tasks`, `instances`,
-   `events`, and `model_executions` rows; idempotent on re-run). Copilot
-   accounts are never leased (`NEVER_LEASED_PROVIDERS`) and Copilot chain
-   alternatives are skipped with `copilot_retired` in route skips and excluded
-   from admission and independent review. `argus worker remove --purge` calls
-   self-contained `purge_onecli_leftovers` in `deploy/argus`, independent of
-   `fleet/onecli_cleanup.py`. Remaining for Phase 6: delete NanoClaw (2/4),
-   delete `fleet/onecli_cleanup.py` (3/4), and close specs (4/4).
+   *Progress (2026-12-16, Phase 6 tasks 1/4 and 2/4):*
+   - Phase 6 (1/4) shipped in `v0.40.0`: migration `0108_retire_nanoclaw.sql`
+     (zeroes and marks retired non-system NanoClaw pools while keeping rows
+     readable; converts a NanoClaw system orchestrator pool to
+     `builtin`/`inprocess`; normalizes global and per-project
+     `execution.chains`, pool `nanoclaw:*` capabilities, and
+     `orchestrator.runtime = "nanoclaw"`; preserves all `tasks`, `instances`,
+     `events`, and `model_executions` rows; idempotent on re-run), Copilot
+     never-lease (`NEVER_LEASED_PROVIDERS`) and `copilot_retired` route skips,
+     and self-contained `purge_onecli_leftovers` in `deploy/argus`.
+   - Phase 6 (2/4) deleted NanoClaw: `integrations/nanoclaw/`,
+     `deploy/nanoclaw-host/`, `RuntimeKind.NANOCLAW`, `NanoclawOptions`,
+     `ARGUS_NANOCLAW_*`, and NanoClaw fleet, orchestrator, dashboard, launcher,
+     CI, and release paths. Loader tolerance (for pre-migration `nanoclaw` pool
+     rows and `orchestrator.runtime = "nanoclaw"`), Copilot account
+     storage/notice, `argus worker remove --purge`, and
+     `fleet/onecli_cleanup.py` (with `onecli_url_ok`) are kept in place for now.
+   - Remaining for Phase 6: delete `fleet/onecli_cleanup.py` and
+     `ARGUS_ONECLI_CLEANUP_*` (3/4), then close `native-worker.spec.md` and
+     `credential-proxy.spec.md` (4/4).
    *Owner waiver (2026-12-15, Pedro):* the Phase 6 start condition (one release
    cycle after the default flip, item 6) is waived by the owner on 2026-12-15.
    The default flip shipped in v0.37.0 (#743); v0.39.0 is the current release;

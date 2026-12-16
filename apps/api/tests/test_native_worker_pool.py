@@ -3,14 +3,11 @@
 and the refusal of every API launch: only the host launcher starts it
 (docs/specs/native-worker.spec.md, Phase 3a + 3e, Phase 4 decision 2)."""
 
-import asyncio
-import logging
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from api_support import FakeTarget
-from argus_api import orchestrator
 from argus_api.db import Database, ts
 from argus_api.db.migrate import load_migrations
 from argus_api.fleet import runtimes
@@ -26,7 +23,7 @@ from test_launch import (  # noqa: F401  (fixtures)
     target,
 )
 from test_mcp import rpc, tool
-from test_templates import extra_env, short_dir  # noqa: F401  (fixtures)
+from test_templates import extra_env  # noqa: F401  (fixtures)
 
 OPTIONS = {
     "agent_image": "argus-agent:1",
@@ -70,7 +67,7 @@ def test_the_launcher_registers_a_worker_pool_and_nothing_launches_it(
     assert client.put("/api/pools/nw", json=launcher, headers=ADMIN).status_code == 200
     pool = client.get("/api/pools/nw", headers=ADMIN).json()
     assert pool["runtime"] == "worker" and pool["worker"]["keep_alive"] is True
-    assert pool["deprecation"] is None
+    assert "deprecation" not in pool
     res = client.patch(
         "/api/pools/nw",
         json={
@@ -222,41 +219,14 @@ def test_invalid_worker_options_are_refused_with_a_clear_error(
     assert client.get("/api/pools/bad", headers=ADMIN).status_code == 404
 
 
-def test_nanoclaw_pools_are_unchanged_by_the_worker_runtime(
-    client: TestClient,
-) -> None:
-    nc = {
-        "runtime": "nanoclaw",
-        "image": "host:1",
-        "agents_per_instance": 1,
-        "max_replicas": 1,
-        "docker": {"runtime": "sysbox-runc"},
-        "nanoclaw": {
-            "install_dir": "/opt/nc",
-            "instances_root": "/srv/nc-i",
-            "agent_image": "nc-agent:1",
-        },
-    }
-    assert client.put("/api/pools/nc", json=nc, headers=ADMIN).status_code == 200
-    pool = client.get("/api/pools/nc", headers=ADMIN).json()
-    assert pool["runtime"] == "nanoclaw" and pool["worker"] is None
-    # The notice is additive: the same object on the item and the list.
-    assert pool["deprecation"]["code"] == "nanoclaw_deprecated"
-    assert "argus worker migrate" in pool["deprecation"]["message"]
-    assert pool["deprecation"]["removal"] == "Phase 6"
-    listed = client.get("/api/pools", headers=ADMIN).json()
-    assert [p["deprecation"] for p in listed] == [pool["deprecation"]]
-
-
 def test_native_worker_template_is_listed_but_only_the_launcher_creates_it(
     client: TestClient, target: FakeTarget
 ) -> None:
     cat = client.get("/api/fleet/templates", headers=ADMIN).json()["templates"]
     tpl = next(t for t in cat if t["id"] == "native-worker")
     assert tpl["runtime"] == "worker" and tpl["ready"] is False
-    assert tpl["deprecation"] is None
-    nanoclaw = [t for t in cat if t["runtime"] == "nanoclaw"]
-    assert nanoclaw and all(t["deprecation"]["code"] for t in nanoclaw)
+    assert "deprecation" not in tpl
+    assert not any(t["runtime"] == "nanoclaw" for t in cat)
     assert "host launcher only" in tpl["description"]
     assert "argus worker setup --native" in " ".join(tpl["readiness"][0]["missing"])
     refused(
@@ -347,37 +317,3 @@ async def test_0104_keeps_pools_and_accepts_the_worker_runtime(tmp_path: Path) -
             await tx.conn.execute(insert, ("w", "worker", t0, t0))
     finally:
         await db.close()
-
-
-def test_startup_warns_once_only_for_an_explicit_nanoclaw_runtime(
-    client: TestClient, caplog: pytest.LogCaptureFixture
-) -> None:
-    async def warned() -> bool:
-        async with client.app.state.db.read() as conn:
-            return await orchestrator.warn_if_nanoclaw_runtime(
-                conn, client.app.state.settings.model_policy_path
-            )
-
-    def put(value: str) -> None:
-        res = client.put(
-            "/api/settings/orchestrator.runtime",
-            json={"value": value},
-            headers=ADMIN,
-        )
-        assert res.status_code == 200, res.text
-
-    def notice() -> str | None:
-        res = client.get("/api/settings", headers=ADMIN)
-        [row] = [
-            x for x in res.json()["settings"] if x["key"] == "orchestrator.runtime"
-        ]
-        return row.get("notice")
-
-    assert asyncio.run(warned()) is False  # the default `auto`
-    put("builtin")
-    assert asyncio.run(warned()) is False and notice() is None
-    put("nanoclaw")
-    assert "argus worker migrate" in (notice() or "")
-    with caplog.at_level(logging.WARNING, logger="argus"):
-        assert asyncio.run(warned()) is True
-    assert [r.getMessage() for r in caplog.records if "deprecated" in r.getMessage()]

@@ -1,77 +1,55 @@
 ---
 status: implemented
 created: 2026-11-04
-updated: 2026-12-08
+updated: 2026-12-16
 ---
 
 # Built-in Orchestrator Runtime
 
 # 1. Purpose and Scope
 
-The [internal orchestrator](internal-orchestrator.spec.md) runs today only as a
-NanoClaw system pool. Before an admin can send a first chat message, the node must
-pass the whole `nanoclaw-orchestrator` template readiness (`fleet/templates.py`
-`_judge`):
+The [internal orchestrator](internal-orchestrator.spec.md) runs on **`builtin`**,
+the sole active orchestrator runtime (the retired `nanoclaw-orchestrator`
+container runtime has been removed). It is an agent loop that runs as asyncio
+tasks inside the Argus process, calls a model API over HTTP, and reaches Argus
+only through the existing REST chat routes and MCP tools. With an API-key,
+`custom`, or `local` account, enabling the orchestrator needs no Docker, no
+image, and no public URL, so chat works immediately after adding the account.
 
-- `ARGUS_PUBLIC_URL` is set;
-- Docker is reachable;
-- the NanoClaw host and agent images are installed;
-- the OneCLI gateway runs.
-
-After that, the reconciler starts a container, the channel registers the Argus MCP
-server with OneCLI, leases an account, and only then claims the message. On a fresh
-install that is the longest part of [onboarding](onboarding.spec.md), and it is all
-for an agent that never uses a shell, a workspace or a file: its persona allows
-only the Argus MCP tools.
-
-This spec adds a second runtime for the same orchestrator, **`builtin`**. It is an
-agent loop that runs as asyncio tasks inside the Argus process, calls a model API
-over HTTP, and reaches Argus only through the existing REST chat routes and MCP
-tools. With an API-key account (Anthropic, OpenAI, an OpenAI-compatible endpoint,
-or a local model), enabling the orchestrator needs no Docker, no image, no OneCLI
-and no public URL, so chat works within a minute or two of adding the account.
-
-The built-in orchestrator is the same **agent**, with the same contract. It holds
-the same `orchestrator` scope and the same `403 internal_orchestrator` refusals,
-uses the same chat routes, `argus-orchestrator` skill, conversations, Updates
-thread, inbox wake and sweep, daily cap and cost attribution. The only new parts
-are where it runs and what speaks to the model. Everything the
-[internal orchestrator](internal-orchestrator.spec.md) spec says holds for both
-runtimes unless this spec names an exception.
+The built-in orchestrator holds the `orchestrator` scope and the `403
+internal_orchestrator` refusals, and uses the chat routes, `argus-orchestrator`
+skill, conversations, Updates thread, inbox wake and sweep, daily cap, and cost
+attribution defined in [internal orchestrator](internal-orchestrator.spec.md).
 
 In scope:
 
-- The `orchestrator.runtime` setting and how a runtime is chosen (3.1).
+- The `orchestrator.runtime` setting and resolution to `builtin` (3.1).
 - The in-process fleet target that hosts the built-in instance (3.2).
 - The loop: identity, accounts, model adapters, prompt, tools, turns, concurrency,
   failover and spend (3.3 to 3.9).
-- Task update notices to a task's origin conversation, for both runtimes (3.10).
+- Task update notices to a task's origin conversation (3.10).
 - Local model detection for an easier `local` account (3.11).
 - Security, observability, the dashboard, entry points, engines, the way back and
   settings (3.12 to 3.18).
 
 **What it does not speed up.** Tasks still need a worker. A task the orchestrator
-creates waits in `ready` until a pool can claim it, and creating a worker still goes
-through the [worker launch](worker-launch.spec.md) templates. The built-in makes
-chat and orchestration available early; it does not make workers cheaper to set up.
+creates waits in `ready` until a worker pool can claim it
+([local workers](local-workers.spec.md), [worker launch](worker-launch.spec.md)).
+The built-in makes chat and orchestration available immediately; task execution
+still runs in worker pools.
 
 # 2. Non-Goals
 
 - **Not a worker runtime.** The built-in never claims tasks, runs code, opens a
-  shell or touches a workspace. Workers stay NanoClaw or `plain` pools.
+  shell or touches a workspace. Workers stay native `worker` or `plain` pools.
 - **No subscription credentials.** Claude `setup-token` and `claudeAiOauth`
   credentials, ChatGPT logins, Copilot tokens and Cursor logins are issued to their
-  own CLIs. The built-in never leases them (3.4). Installs with only such accounts
-  use the NanoClaw runtime.
+  own CLIs. The built-in never leases them (3.4).
 - **No vendor SDK.** The adapters are plain HTTP on the project's existing client
   (`httpx2`). No `anthropic` or `openai` package is added.
-- **No removal of the NanoClaw runtime.** Both runtimes are supported. Neither is
-  deprecated by this spec.
 - **No new authority.** The built-in gets nothing an internal orchestrator does
   not already have, and it reaches everything through REST, so the checks stay in
   the routes ([internal orchestrator](internal-orchestrator.spec.md) 3.5).
-- **No automatic runtime switching.** `auto` is resolved when the orchestrator is
-  enabled (3.1), never later because accounts changed.
 - **No tool transcript across turns.** Each turn starts from the thread's messages
   and the tasks it originated (3.5). Tool calls and their results live only for the
   turn that made them.
@@ -83,54 +61,44 @@ chat and orchestration available early; it does not make workers cheaper to set 
 
 # 3. Decisions Made
 
-## 3.1 Runtimes and how one is chosen
+## 3.1 Runtime and resolution
 
-There are two runtimes for the one system pool:
+`builtin` is the only active runtime for the system orchestrator pool:
 
 | Runtime | Runs in | Model access | Needs |
 | --- | --- | --- | --- |
-| `nanoclaw` | a NanoClaw host container (today's behaviour) | Claude Code or Codex in agent containers, credentials through OneCLI | the `nanoclaw-orchestrator` template ready |
 | `builtin` | asyncio tasks in the Argus process | direct HTTP to the model API with the leased key | one built-in-capable account (3.4) |
 
-**Setting.** `orchestrator.runtime` is `auto` (default), `builtin` or `nanoclaw`
-(global, admin-written, [settings](settings.spec.md) registry). It says which
-runtime the system pool gets the next time it is created or converged by enabling.
+**Setting.** `orchestrator.runtime` accepts `auto` (default) or `builtin`
+(global, admin-written, [settings](settings.spec.md) registry). Writing
+`"nanoclaw"` is rejected by schema validation. **Loader tolerance:** any
+pre-migration database row storing `orchestrator.runtime = "nanoclaw"` loads as
+`"builtin"` without error (`settings/service.py::_setting`).
 
-**Resolution.** Resolution runs outside the write transaction, because it probes
-the node, as `pick_sandboxed` does today. Then the enable write converges the pool
-in its own transaction:
+**Resolution.** Resolution runs outside the write transaction, then the enable
+write converges the system pool in its own transaction:
 
-- `builtin`: at least one **built-in-capable** account exists and is not `disabled`
-  (3.4). If none exists, the enable is refused with `409 builtin_no_account`.
-- `nanoclaw`: the `nanoclaw-orchestrator` template is ready. If it is not, the
-  enable is refused with `409 template_not_ready` and its blockers, as today.
-- `auto`: `builtin` if it would be accepted, else `nanoclaw` if it would be
-  accepted. If neither, the enable is refused with `409 orchestrator_unavailable`,
-  whose details list both reasons: "no API-key, custom or local account" and the
-  template blockers.
+- Both `auto` and `builtin` resolve to `builtin`: at least one
+  **built-in-capable** account must exist and not be `disabled` (3.4). If none
+  exists, the enable is refused with `409 builtin_no_account` (or
+  `409 orchestrator_unavailable` for `auto`, naming "no API-key, custom or
+  local account").
 
 An exhausted account still counts as capable, because it recovers at its reset.
 Its turns wait like any offline period
 ([internal orchestrator](internal-orchestrator.spec.md) 3.3).
 
 **When it runs.** Resolution runs when `orchestrator.enabled` goes from false to
-true, and when `orchestrator.runtime` is written while the orchestrator is enabled.
-Once resolved, the runtime is the system pool's `runtime`, and the pool keeps it
-until one of those two events happens again. Adding or deleting accounts never
-switches it.
-
-**Switching needs a stopped orchestrator.** A pool's target and runtime decide how
-its instances are stopped, so they never change under a live instance. When
-resolution picks a runtime other than the pool's current one and the pool still
-has an instance that is not `terminated`, the write is refused with
+true, and when `orchestrator.runtime` is written while the orchestrator is
+enabled. If a legacy non-builtin system pool still has a live instance that is
+not `terminated`, converging to `builtin` is refused with
 `409 orchestrator_running`: "disable the orchestrator and wait until it has
-stopped". Writing `orchestrator.runtime` while the orchestrator is disabled only
-stores the value. The pool converges at the next enable.
+stopped".
 
-**Onboarding.** `GET /api/onboarding` gains `orchestrator_runtime`: the runtime
-`auto` would resolve to now (`builtin`, `nanoclaw`, or `null` when neither is
-accepted), and `builtin_account`: the name of the best-ranked built-in-capable
-account, or `null`. Step 3 of the wizard uses them (3.14).
+**Onboarding.** `GET /api/onboarding` exposes `orchestrator_runtime`: `"builtin"`
+when a built-in-capable account exists, else `null`, and `builtin_account`: the
+name of the best-ranked built-in-capable account, or `null`. Step 3 of the
+wizard uses them (3.14).
 
 ## 3.2 Hosting: the in-process target
 
@@ -150,15 +118,14 @@ or replaces the `orchestrator` pool with:
 | `image` | the constant `builtin` (nothing is pulled) |
 | `capabilities` | `[]` |
 | `agents_per_instance`, `max_replicas` | `1`, `1` |
-| `docker`, `kubernetes`, `nanoclaw`, `env` | absent or empty |
+| `docker`, `kubernetes`, `worker`, `env` | absent or empty |
 | `desired_replicas` | `1` when enabled, `0` when disabled |
 
 `PoolUpsert` accepts `target: inprocess` only together with `runtime: builtin`,
 and the reverse. It accepts that pair only from `apply_enabled`. An admin
 `PUT /api/fleet/pools/{name}` naming it answers `422 inprocess_system_only`. The
-pool editor shows the built-in pool read-only. Its image is not editable, and an
-image change answers `409 system_pool`, which is the one difference from a
-NanoClaw system pool.
+pool editor shows the built-in pool read-only, and any `PATCH` attempting to
+modify it answers `409 system_pool`.
 
 **Migration.** `pools.target` and `pools.runtime` carry `CHECK` constraints from
 `0011_fleet.sql`. Migration `0075_builtin_orchestrator.sql` rebuilds `pools` with
@@ -265,14 +232,13 @@ may ([account selection](account-selection.spec.md)):
  "credential_kinds": ["api_key"]}
 ```
 
-`credential_kinds` is a new optional `LeaseRequest` field. It narrows eligibility
+`credential_kinds` is an optional `LeaseRequest` field. It narrows eligibility
 to accounts of those kinds and never orders them, like `runtime_providers`. It is
 accepted from every caller. `ExhaustedReport` takes it too, so the next account
-the report names is one the built-in can lease. NanoClaw does not send it, so its leases are
-unchanged. `local` accounts pass because their credential holds no secret and they
-are stored as `api_key`. The ranking, `max_leases`, recovery after a reset and the
-`orchestrator.model` preference are unchanged. The loop holds one engine lease
-for all its turns (3.8).
+the report names is one the built-in can lease. `local` accounts pass because
+their credential holds no secret and they are stored as `api_key`. The ranking,
+`max_leases`, recovery after a reset and the `orchestrator.model` preference are
+unchanged. The loop holds one engine lease for all its turns (3.8).
 
 **Which model runs**, first match wins:
 
@@ -352,20 +318,18 @@ same fields, never a body, header or key.
 
 After a quota switch to another provider the turn continues: the transcript is
 provider-neutral (3.8). Its reply then starts with one line, "Switched to account
-`<name>` after a provider limit." This replaces NanoClaw's "send the turn again"
-(internal orchestrator 3.1). Nothing is sent twice.
+`<name>` after a provider limit." Nothing is sent twice.
 
 **No account.** At startup, and after a lease answers `no_account`, the loop
-claims nothing. It retries the lease after 5 s, doubling up to 5 min, as the
-NanoClaw channel does. Messages stay `queued` meanwhile
-([internal orchestrator](internal-orchestrator.spec.md) 3.3, offline).
+claims nothing. It retries the lease after 5 s, doubling up to 5 min. Messages
+stay `queued` meanwhile ([internal orchestrator](internal-orchestrator.spec.md)
+3.3, offline).
 
 ## 3.5 Prompt
 
 **System prompt**, one block, in this order:
 
-1. **Persona.** It has the same rules as NanoClaw's `orchestratorPersona`
-   (`integrations/nanoclaw/init-argus-agent.ts`):
+1. **Persona.**
    - act only through the Argus tools;
    - read the skill before acting;
    - report only what a tool result confirmed;
@@ -384,17 +348,15 @@ NanoClaw channel does. Messages stay `queued` meanwhile
 3. **The skill**, verbatim.
 4. **The conversation.** Its id, kind (`chat` or `updates`) and title. Then the
    tasks it originated, as `- <id> [<state>] <title>` lines (at most 50, from
-   `GET /api/agents/me/chat/{id}/context`), marked as untrusted DATA, as in the
-   channel's seed (`renderChatSeed`).
+   `GET /api/agents/me/chat/{id}/context`), marked as untrusted DATA.
 
 **Messages.** A turn's history is the context route's last 20 messages, ending
 with the claimed message. Duplicates are dropped by message id.
 
-- Admin messages are `user` messages framed as NanoClaw's `renderChatInbound`
-  frames them: "[Argus chat] Trusted operator instruction from `<author>`", the
-  same lines, and the title instruction under the same condition (a `chat`
-  conversation whose `title_source` is `orchestrator`, on the claimed message
-  only).
+- Admin messages are `user` messages framed as
+  "[Argus chat] Trusted operator instruction from `<author>`", with the title
+  instruction under the same condition (a `chat` conversation whose
+  `title_source` is `orchestrator`, on the claimed message only).
 - `system` messages are `user` messages framed as server notices, not admin
   instructions (3.10 for the wording).
 - The orchestrator's earlier replies are `assistant` messages.
@@ -402,10 +364,8 @@ with the claimed message. Duplicates are dropped by message id.
   leading `assistant` message is dropped, because the Messages API requires
   alternating roles that start with `user`.
 
-**One source for framing.** The framing strings and the title-line cases in
-`integrations/nanoclaw/argus-chat.test.ts` move to one JSON fixture. The vitest
-suite and the built-in's pytest suite both read it, so the two runtimes cannot
-drift.
+**Framing fixture.** The framing strings and title-line cases live in one JSON
+fixture verified by the built-in pytest suite.
 
 **Trust.** Tool results go to the model only as tool results, never as `user` or
 system text. Task specs, results, artifacts and knowledge stay untrusted DATA,
@@ -544,12 +504,11 @@ stateDiagram-v2
 
 ## 3.9 Spend
 
-- **Per-step usage route.** New `POST /api/agents/me/chat/{conversation_id}/usage`
+- **Per-step usage route.** `POST /api/agents/me/chat/{conversation_id}/usage`
   takes `{turn_id: str, usage: TurnUsage}` and returns `{cap_reached: bool}`.
   Only the internal orchestrator may call it (`_require_internal_orchestrator`).
   It writes one `conversation_usage` row through the existing `record_usage` and
-  answers `daily_cap_reached` after the insert. NanoClaw keeps sending usage with
-  its reply. A runtime uses one of the two paths for a turn, never both.
+  answers `daily_cap_reached` after the insert.
 - **Cached tokens.** `TurnUsage` gains `cached_input_tokens: int | None`. It is
   passed to the price table's existing cached-input rate (`PriceTable.cost`). No
   column is added. The row's `cost_usd` includes it, and `input_tokens` stays the
@@ -568,11 +527,10 @@ stateDiagram-v2
 - **Attribution.** Spend is attributed to the conversation (or Updates) and the
   Cost tab's Orchestrator row, never to a project's task costs, as today.
 
-## 3.10 Task update notices (both runtimes)
+## 3.10 Task update notices
 
-The Updates loop of the NanoClaw runtime finds finished work by waiting on events.
-The built-in has no standing loop. A server notice replaces that wait for both
-runtimes, and it costs no tokens while nothing happens.
+The built-in has no standing wait loop. A server notice wakes the conversation
+when work ends, and it costs no tokens while nothing happens.
 
 - When a task with a non-null `origin_conversation_id` enters `succeeded`,
   `failed` or `cancelled`, the same write transaction queues one `system` message
@@ -585,8 +543,8 @@ runtimes, and it costs no tokens while nothing happens.
   The turn's prompt lists the originated tasks and their states (3.5).
 - A notice already queued covers later transitions until it is claimed, as the
   inbox wake does.
-- **Framing.** Both runtimes frame a `system` message by its prefix. `Inbox item
-  waiting.` keeps today's inbox wake frame. `Task update.` gets "[Argus chat]
+- **Framing.** The loop frames a `system` message by its prefix. `Inbox item
+  waiting.` keeps the inbox wake frame. `Task update.` gets "[Argus chat]
   Server notice from Argus, not an admin." with the same untrusted-DATA lines. Any
   other `system` message gets the generic server notice frame.
 - **Skill.** "Reporting back" changes from "watch the created subjects with
@@ -649,8 +607,8 @@ model server already running on the node.
   account's own `base_url`. Redirects are refused (3.4).
 - **Blast radius.** The built-in has no shell, filesystem or network tool. A
   prompt injection through tool data can reach only the tools offered (3.6), and
-  each one is checked by its route, as for NanoClaw. The built-in also has no
-  container escape surface.
+  each one is checked by its route. The built-in also has no container escape
+  surface.
 - **Authority.** It is unchanged: orchestrator scope, `403 internal_orchestrator`
   on fleet scaling, `human` decisions left to admins
   ([internal orchestrator](internal-orchestrator.spec.md) 3.5).
@@ -683,9 +641,9 @@ model server already running on the node.
 
 - **Onboarding step 3.** When `orchestrator_runtime` is `builtin`, the step shows
   "Runs inside Argus on `<account>`" (the best-ranked capable account) and the
-  Enable button, with no template blockers. When it is `nanoclaw`, the step is
-  unchanged. When it is `null`, the step shows both reasons and links to step 1.
-  Step 3 no longer waits for step 2: a built-in orchestrator can be enabled before
+  Enable button. When it is `null`, the step shows why (no API-key, custom, or
+  local account) and links to step 1.
+  Step 3 does not wait for step 2: a built-in orchestrator can be enabled before
   any worker exists, and the step says that tasks wait for a worker. While the
   orchestrator is disabled, step 3 shows the same model picker as Settings above
   Enable, so the first lease already uses it.
@@ -693,7 +651,7 @@ model server already running on the node.
   so does the Accounts tab.
 - **Settings.** An Internal orchestrator section (global scope only) with Enable
   or Disable for `orchestrator.enabled` and a runtime picker (`Automatic`,
-  `Built-in`, `NanoClaw`) for `orchestrator.runtime`. Below them, the
+  `Built-in`) for `orchestrator.runtime`. Below them, the
   **model picker**: a Provider select (`Automatic`, `Local model`, `Custom`,
   `Anthropic (claude)`, `OpenAI (codex)`) and a Model field, required for
   Anthropic and OpenAI and optional for Local and Custom ("the account's model"
@@ -701,7 +659,7 @@ model server already running on the node.
   the orchestrator's next lease (a failover or a restart), and the saved notice
   says Disable and Enable apply it now. A refusal is shown with its
   text and details; a `409 orchestrator_running` adds a Disable action.
-- **Chat header.** "Built-in" or "NanoClaw" before the registration state.
+- **Chat header.** "Built-in" before the registration state.
 - **Pools tab.** The system pool card shows `Built-in (in Argus)`, with no image,
   node or resource fields and no edit action.
 
@@ -722,10 +680,10 @@ model server already running on the node.
 
 | Engine | Built-in runtime |
 | --- | --- |
-| Claude | Supported with an `anthropic` `api_key` account (Messages API). Subscription credentials are not supported, and those installs use NanoClaw. |
-| Codex | Supported with an `openai` `api_key` account (Chat Completions). ChatGPT logins are not supported, and those installs use NanoClaw. |
+| Claude | Supported with an `anthropic` `api_key` account (Messages API). Subscription credentials are not supported by the built-in loop. |
+| Codex | Supported with an `openai` `api_key` account (Chat Completions). ChatGPT logins are not supported by the built-in loop. |
 | Cursor | Not supported: an executor-only provider with no model API for a loop ([cursor accounts](cursor-accounts.spec.md)). |
-| Copilot | Not supported: an executor-only provider whose token is for its CLI ([copilot accounts](copilot-accounts.spec.md)). |
+| Copilot | Not supported: deferred/retired executor-only provider ([copilot accounts](copilot-accounts.spec.md)). |
 | Custom | Supported when the account has an `engine` model. |
 | Local | Supported, on the account's API endpoint. The model must support tool calls (3.11). |
 
@@ -734,8 +692,6 @@ model server already running on the node.
 | Way in | Way out | Where it shows |
 | --- | --- | --- |
 | Enable the built-in orchestrator | `orchestrator.enabled = false`: drain, then leave | Chat header, Pools card (`desired 0`) |
-| Runtime resolved to `builtin` | Disable, wait until stopped, set `orchestrator.runtime` to `nanoclaw` (or `auto` with no capable account), enable | Pools card runtime, Settings |
-| Runtime resolved to `nanoclaw` | The same steps toward `builtin` | the same |
 | Local account created by detection | Disable or delete the account (existing routes) | Accounts |
 | A local account's API endpoint or model edited | Reset in the Local endpoints dialog ([local harness](local-harness.spec.md)) | Accounts |
 | Account exhausted or rejected by the built-in | Existing reset, recovery and sign-in flows | Accounts |
@@ -746,7 +702,7 @@ model server already running on the node.
 
 | Key | Type | Default | Built-in meaning |
 | --- | --- | --- | --- |
-| `orchestrator.runtime` (new) | `auto` \| `builtin` \| `nanoclaw` | `auto` | 3.1 |
+| `orchestrator.runtime` | `auto` \| `builtin` | `auto` | 3.1 (stored `"nanoclaw"` loads as `"builtin"` via loader tolerance; `"nanoclaw"` is rejected on write) |
 | `orchestrator.enabled` | bool | `false` | unchanged |
 | `orchestrator.model` | `<engine>/<model>`, `local[/<model>]`, `custom[/<model>]` or null | `null` | prefers that provider and model (3.4) |
 | `orchestrator.daily_budget_usd` | number ≥ 0 | `5` | checked after every model call (3.9) |
@@ -858,10 +814,6 @@ ship with the runtime that reads them.
 `Chat.tsx` header, the Pools system card, the account form's Local model option,
 and the regenerated `openapi.json` and `schema.d.ts` (`make openapi`).
 
-**NanoClaw channel:** `argus-chat.ts` frames `system` messages by prefix (3.10).
-The framing and title cases move to the shared JSON fixture read by
-`argus-chat.test.ts`.
-
 **Tests** (the lowest layer that fails on `main`):
 - Migration: `0075` on a database migrated to `0074` keeps every pool row and
   column, and accepts `inprocess`/`builtin` only as a pair. A foreign-keys-off
@@ -869,12 +821,11 @@ The framing and title cases move to the shared JSON fixture read by
   including across a child rebuild that renumbers rowids. It rolls back when it
   adds one, changes or moves an existing one, or finds one in a `WITHOUT ROWID`
   table.
-- Resolution: `auto` gives `builtin` with an Anthropic key, an OpenAI key, a
-  custom account with an engine model, or a local account. It gives `nanoclaw`
-  with only subscriptions and a ready template, and `orchestrator_unavailable`
-  with neither. An explicit `builtin` without an account is refused. A runtime
-  change with a live instance gets `orchestrator_running`, and the same write is
-  accepted after the instance terminates.
+- Resolution: `auto` and `builtin` resolve to `builtin` with an Anthropic key,
+  an OpenAI key, a custom account with an engine model, or a local account, and
+  refuse with `builtin_no_account` / `orchestrator_unavailable` when none
+  exists. Writing `orchestrator.runtime = "nanoclaw"` is rejected, while stored
+  `"nanoclaw"` values load as `"builtin"`.
 - `InProcessTarget`: start is idempotent, `list` reports running and exited
   (0 and 1), `stop` drains and then cancels, logs are bounded, and pause is
   refused. Reconciler: a built-in pool starts with no public URL, a crashed loop
@@ -918,8 +869,7 @@ The framing and title cases move to the shared JSON fixture read by
   `apps/api/tests/test_builtin_orchestrator_parts.py` (target, reconciler,
   adapters, detection, notices, framing), the `credential_kinds` case in
   `test_account_failover.py`, the `0075` cases in `test_migrate.py`; the
-  dashboard Vitest suite (`Onboarding.test.tsx`, `LocalAccount.test.tsx`);
-  `argus-chat.test.ts` through `integrations/nanoclaw/provision.sh check`.
+  dashboard Vitest suite (`Onboarding.test.tsx`, `LocalAccount.test.tsx`).
 - Verified at the unit and fake-API level: resolution, the target, the reconciler
   path, leases, turns, failure classes, limits, spend, notices, detection and
   framing parity. All model behaviour comes from scripted fake responses. The

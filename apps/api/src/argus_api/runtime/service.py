@@ -216,7 +216,7 @@ class RuntimeManager:
             return await self._hold_invalid(agent_id, req, project, declared, e)
         if req.base_ref not in bases:
             message = (
-                f"{req.base_ref} is not the agent image of any worker or NanoClaw pool; "
+                f"{req.base_ref} is not the agent image of any worker pool; "
                 "a project image is only derived from a pool's agent image"
             )
             # A host still on an image no pool declares (a release repointed the
@@ -758,12 +758,10 @@ async def _claimed(
 
 
 async def _agent_images(conn: aiosqlite.Connection, settings: Settings) -> set[str]:
-    """The agent images Argus itself knows: pools' `nanoclaw.agent_image` and the
-    node setting. A worker cannot ask for a build on an arbitrary local image."""
-    images = await pool_agent_images(conn)
-    if settings.nanoclaw_agent_image:
-        images.add(settings.nanoclaw_agent_image)
-    return images
+    """The agent images Argus itself knows from configured worker pools. A worker
+    cannot ask for a build on an arbitrary local image."""
+    _ = settings
+    return await pool_agent_images(conn)
 
 
 def _selection(recipe: Recipe, declared: bool, row: aiosqlite.Row) -> Selection:

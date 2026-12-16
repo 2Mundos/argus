@@ -17,10 +17,12 @@ import pytest
 from api_support import insert_agent
 from argus_api.config import Settings
 from argus_api.db import Database
+from argus_api.fleet import service as fleet
 from argus_api.runtime import service
 from argus_api.runtime.docker import CliDocker
 from argus_api.runtime.service import RuntimeManager
 from argus_api.tasks import service as tasks
+from argus_core.fleet import PoolUpsert, WorkerOptions
 from argus_core.runtime import (
     ComponentRef,
     PrepareRequest,
@@ -97,11 +99,22 @@ async def world(tmp_path: Path, repo: str) -> AsyncGenerator[dict]:
     manager = RuntimeManager(
         db,
         cli,
-        Settings(data_dir=tmp_path, nanoclaw_agent_image=BASE, runtime_image_repo=repo),
+        Settings(data_dir=tmp_path, runtime_image_repo=repo),
     )
     for agent in ("agent-a", "agent-b"):
         await insert_agent(db, agent)
     async with db.write() as tx:
+        await fleet.upsert_pool(
+            tx,
+            "workers",
+            PoolUpsert(
+                runtime="worker",
+                image="worker:test",
+                max_replicas=1,
+                worker=WorkerOptions(workspaces_root="/srv/w", agent_image=BASE),
+            ),
+            "human:test",
+        )
         for slug in ("radar", "argus"):
             await tx.conn.execute(
                 "INSERT INTO projects (slug, name, description, created_at, updated_at) VALUES (?, ?, '', ?, ?)",

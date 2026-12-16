@@ -107,7 +107,7 @@ def test_google_leases_for_engine_and_executor_and_updates_catalogue(
     # Engine catalogue reflects the registered google account on both antigravity layers.
     cat = client.get("/api/engines", headers=ADMIN).json()
     agy = next(e for e in cat["engines"] if e["id"] == "antigravity")
-    assert agy["axes"]["harness"] == "nanoclaw provider agy"
+    assert agy["axes"]["harness"] == "worker agy"
     assert agy["axes"]["executor"] == "agy"
     assert agy["axes"]["account_provider"] == "google"
     assert [layer["layer"] for layer in agy["layers"]] == ["harness", "executor"]
@@ -554,7 +554,7 @@ def test_execution_chain_claim_refreshes_expired_google_oauth_executor(
                 {
                     "id": "claude-agy",
                     "mode": "paired",
-                    "runtime": "nanoclaw",
+                    "runtime": "worker",
                     "harness": {
                         "account_id": eng_id,
                         "provider": "anthropic",
@@ -596,8 +596,8 @@ def test_execution_chain_claim_refreshes_expired_google_oauth_executor(
         json={
             "capabilities": [
                 "execution-chains-v1",
-                "nanoclaw:harness:claude:anthropic",
-                "nanoclaw:executor:agy:google",
+                "worker:harness:claude:anthropic",
+                "worker:executor:agy:google",
             ],
             "runtime_providers": ["anthropic", "openai", "local", "custom"],
         },
@@ -659,7 +659,7 @@ def test_single_layer_agy_execution_chain_claim_refreshes_google_oauth(
                 {
                     "id": "agy-single",
                     "mode": "single",
-                    "runtime": "nanoclaw",
+                    "runtime": "worker",
                     "harness": {
                         "account_id": goog_id,
                         "provider": "google",
@@ -696,7 +696,7 @@ def test_single_layer_agy_execution_chain_claim_refreshes_google_oauth(
         json={
             "capabilities": [
                 "execution-chains-v1",
-                "nanoclaw:harness:agy:google",
+                "worker:harness:agy:google",
             ],
             "runtime_providers": ["anthropic", "openai", "google", "local", "custom"],
         },

@@ -53,11 +53,6 @@ def test_results_reads_outcomes_and_skip_reasons(tmp_path: Path) -> None:
     ]
 
 
-def test_refuses_a_checkout_without_a_build_or_the_live_app(tmp_path: Path) -> None:
-    assert main(["--nanoclaw", str(tmp_path)]) == EXIT_USAGE
-    assert main(["--codex-runner", "/app"]) == EXIT_USAGE
-
-
 def test_failure_text_never_carries_a_grant_or_proxy_credential(tmp_path: Path) -> None:
     junit = tmp_path / "j.xml"
     junit.write_text(
@@ -73,11 +68,9 @@ def test_failure_text_never_carries_a_grant_or_proxy_credential(tmp_path: Path) 
     )
 
 
-def test_worker_target_refuses_nanoclaw_options_and_a_missing_install(
+def test_worker_target_refuses_a_missing_install(
     tmp_path: Path,
 ) -> None:
-    assert main(["--worker", "--nanoclaw", str(tmp_path)]) == EXIT_USAGE
-    assert main(["--worker", "--codex-runner", str(tmp_path)]) == EXIT_USAGE
     assert main(["--worker", str(tmp_path)]) == EXIT_USAGE  # no argus_worker there
 
 

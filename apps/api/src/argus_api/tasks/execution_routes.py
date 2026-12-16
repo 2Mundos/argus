@@ -24,6 +24,7 @@ from argus_core.execution_chains import (
     Selector,
     alternative_uses_copilot,
     copilot_warnings,
+    normalize_legacy_chain_data,
     required_capabilities,
     resolve_chains,
 )
@@ -61,7 +62,10 @@ async def policy_setting(
         "SELECT scope, value FROM settings WHERE key = ? AND scope IN ('global', ?)",
         (key, scope),
     ) as cur:
-        stored = {r["scope"]: json.loads(r["value"]) for r in await cur.fetchall()}
+        stored = {
+            r["scope"]: normalize_legacy_chain_data(json.loads(r["value"]))
+            for r in await cur.fetchall()
+        }
     base = stored.get("global", {"version": 1, "difficulties": {}})
     own = stored.get(scope)
     levels = {**base["difficulties"], **(own or {}).get("difficulties", {})}
@@ -261,7 +265,9 @@ def explicit_route(alternatives: list[Alternative], review: ReviewRoute) -> str:
 
 async def resolve(conn: aiosqlite.Connection, row: aiosqlite.Row) -> RoutePolicy | None:
     if row["execution_route"]:
-        policy = RoutePolicy.model_validate_json(row["execution_route"])
+        policy = RoutePolicy.model_validate(
+            normalize_legacy_chain_data(json.loads(row["execution_route"]))
+        )
     else:
         setting = await policy_setting(conn, row["project"])
         alternatives = setting.value["difficulties"].get(row["difficulty"])
@@ -296,8 +302,8 @@ async def resolve(conn: aiosqlite.Connection, row: aiosqlite.Row) -> RoutePolicy
                 json.loads(state["failed_accounts"]) if state["failed_accounts"] else {}
             )
         if state["selection"]:
-            policy.selection = ExecutionSelection.model_validate_json(
-                state["selection"]
+            policy.selection = ExecutionSelection.model_validate(
+                normalize_legacy_chain_data(json.loads(state["selection"]))
             )
     return policy
 

@@ -35,10 +35,8 @@ import aiosqlite
 from argus_core.agents import BootstrapTokenCreate, Role
 from argus_core.fleet import Pool
 
-from argus_api import model_policy
 from argus_api.agents import service as agents
 from argus_api.db import Database, Tx, ts
-from argus_api.errors import ValidationFailedError
 from argus_api.events import record
 from argus_api.fleet import capabilities, runtimes
 from argus_api.fleet import service as fleet
@@ -143,8 +141,12 @@ async def reconcile_pool(
 async def _observe_descendants(
     target: Target, pool: Pool
 ) -> dict[str, list[LabeledContainer]]:
-    """The runtime's own containers (e.g. NanoClaw agents), keyed by the id
-    prefix of the instance that owns them."""
+    """The runtime's own containers, keyed by the id prefix of the instance
+    that owns them. Host-launched `worker` pools reap their own task containers
+    without reconciler-managed `instances` rows, so the reconciler leaves them
+    alone."""
+    if pool.runtime == "worker":
+        return {}
     key = runtimes.descendant_label(pool)
     if key is None:
         return {}
@@ -496,7 +498,7 @@ async def _act(
             (
                 ts(tx.now),
                 pool.image,
-                pool.nanoclaw.agent_image if pool.nanoclaw else None,
+                pool.worker.agent_image if pool.worker else None,
                 action.instance_id,
             ),
         )
@@ -509,15 +511,6 @@ async def _act(
             conn, project_runtime=settings.project_runtime
         )
     _, blocking = await capabilities.environment_checks(pool, env, target)
-    if pool.runtime == "nanoclaw" and pool.nanoclaw and not pool.system:
-        # A missing checkout would only surface as host instances exiting 78.
-        try:
-            shares = (await target.probe()).shares_filesystem
-        except TargetError:
-            shares = False
-        gone = capabilities.install_dir_check(pool.nanoclaw.install_dir, shares)
-        if gone.ok is False:
-            blocking.append(gone)
     if blocking:
         reason = "; ".join(c.detail for c in blocking)
         async with db.write() as tx:
@@ -561,14 +554,8 @@ async def _act(
 
 def _model_policy(pool: Pool, settings: FleetSettings) -> str | None:
     """The canonical policy JSON for a new instance; only its revision is logged."""
-    if pool.runtime != "nanoclaw" or settings.model_policy_path is None:
-        return None
-    try:
-        policy, rev = model_policy.effective_env(settings.model_policy_path)
-    except ValidationFailedError as exc:
-        raise TargetError(f"model policy is invalid, not starting: {exc}") from exc
-    log.info("pool %s: new instance gets model policy %s", pool.name, rev[:8])
-    return policy
+    _ = pool, settings
+    return None
 
 
 async def begin_terminating(

@@ -51,9 +51,9 @@ REPORT_TASKS = 20
 CLOCK_EVERY = 1024  # entries between two reads of the budget clock
 TASK_DIR = "task-workspaces"
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-# Instance directories: NanoClaw instance UUIDs and native instance ids.
+# Instance directories: native worker instance ids.
 WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
-Runtime = Literal["nanoclaw", "worker"]
+Runtime = Literal["worker"]
 RootStatus = Literal["complete", "partial", "error", "skipped"]
 ScanStatus = Literal["complete", "partial", "error"]
 FAMILIES = ("venv", "node_modules", "git", "cache", "other")
@@ -450,9 +450,7 @@ class StorageScanner:
         remote: dict[Runtime, list[str]] = {}
         runtime: Runtime
         for pool in pools:
-            if pool.nanoclaw is not None and pool.runtime == "nanoclaw":
-                runtime, root = "nanoclaw", pool.nanoclaw.instances_root
-            elif pool.worker is not None and pool.runtime == "worker":
+            if pool.worker is not None and pool.runtime == "worker":
                 runtime, root = "worker", pool.worker.workspaces_root
             else:
                 continue

@@ -283,9 +283,9 @@ def test_pool_validation_for_the_kubernetes_target() -> None:
     with pytest.raises(ValidationError, match=r"plain runtime"):
         PoolUpsert(
             **ok,
-            runtime="nanoclaw",
+            runtime="worker",
             kubernetes={"context": "c"},
-            nanoclaw={"install_dir": "/a", "instances_root": "/b", "agent_image": "i"},
+            worker={"workspaces_root": "/b", "agent_image": "i"},
         )
     with pytest.raises(ValidationError):  # namespace must be DNS-1123
         PoolUpsert(**ok, kubernetes={"context": "c", "namespace": "Bad_NS"})

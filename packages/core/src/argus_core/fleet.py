@@ -10,7 +10,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    computed_field,
     field_validator,
     model_validator,
 )
@@ -19,12 +18,10 @@ from argus_core.agents import AgentRuntime
 
 POOL_NAME_PATTERN = r"^[a-z0-9][a-z0-9-]{0,39}$"
 
-# What a NanoClaw worker is built to do, so a new one claims it without the admin
-# listing anything (worker launch spec): push to a project's repository when the
-# task holds a repository lease, and materialize task inputs. A capability only
-# makes a task claimable; the lease, preflight and isolation stay per task.
-NANOCLAW_WORKER_CAPABILITIES = ("repository:write", "task-inputs")
-# The native worker is built to do the same (native-worker spec 3.3).
+# What a native worker is built to do, so a new one claims it without the admin
+# listing anything: push to a project's repository when the task holds a
+# repository lease, and materialize task inputs. A capability only makes a task
+# claimable; the lease, preflight and isolation stay per task.
 WORKER_CAPABILITIES = ("repository:write", "task-inputs")
 
 
@@ -56,7 +53,6 @@ class TargetKind(StrEnum):
 
 class RuntimeKind(StrEnum):
     PLAIN = "plain"  # any image that speaks the Argus API itself
-    NANOCLAW = "nanoclaw"
     WORKER = "worker"  # the native worker (native-worker spec 3.3)
     BUILTIN = "builtin"  # the built-in orchestrator loop (builtin-orchestrator 3.2)
 
@@ -81,12 +77,10 @@ class DockerOptions(BaseModel):
 
     host: str | None = None  # None: the Argus process's DOCKER_HOST / local socket
     network: str | None = None
-    # Further existing networks the container joins after it starts (the NanoClaw
-    # host needs an address on the default bridge where its sessions run).
+    # Further existing networks the container joins after it starts.
     extra_networks: list[str] = []
     extra_hosts: list[str] = []  # e.g. "host.docker.internal:host-gateway"
-    # OCI runtime for the container, e.g. "sysbox-runc". For the nanoclaw runtime
-    # it replaces the shared Docker socket with a daemon inside the instance.
+    # Optional OCI runtime for the container, e.g. "sysbox-runc".
     runtime: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_.-]*$")
 
     @field_validator("host")
@@ -136,10 +130,6 @@ class KubernetesOptions(BaseModel):
     service_account: str | None = None
     image_pull_secrets: list[str] = []
     node_selector: dict[str, str] = {}
-
-
-# 107 (sun_path limit) - 1 ("/") - 36 (instance uuid) - len("/data/ncl.sock") = 56.
-NANOCLAW_MAX_ROOT_LEN = 107 - 1 - 36 - len("/data/ncl.sock")
 
 
 _ONECLI_HTTP_HOSTS = frozenset(
@@ -205,98 +195,14 @@ def onecli_url_ok(url: str) -> bool:
     return False
 
 
-class NanoclawOptions(BaseModel):
-    """The `nanoclaw` runtime (docs/research/2026-10-14.nanoclaw-integration).
-
-    NanoClaw bind-mounts paths from its own filesystem into agent containers, so
-    every path here is an absolute path **on the Docker host** and is mounted at
-    the identical path inside the NanoClaw host container.
-    """
-
-    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
-
-    # A NanoClaw checkout, built (`pnpm run build`) with the Argus channel installed.
-    install_dir: str = Field(pattern=r"^/")
-    # Parent of the per-instance working directories (data/, groups/, store/).
-    # Short: NanoClaw binds Unix sockets at <root>/<instance id>/data/ncl.sock and
-    # the OS limits socket paths to ~107 bytes (longer fails as "EADDRINUSE").
-    instances_root: str = Field(pattern=r"^/", max_length=NANOCLAW_MAX_ROOT_LEN)
-    # The NanoClaw agent image, already present on that Docker daemon.
-    agent_image: str = Field(min_length=1)
-    onecli_url: str = "http://host.docker.internal:10254"
-    # Absolute path on the Docker host. Unset in sandboxed mode (`docker.runtime`);
-    # unset in socket mode means `/var/run/docker.sock`.
-    docker_socket: str | None = Field(default=None, pattern=r"^/")
-    # A `docker save` archive on the Docker host, loaded into the instance's own
-    # daemon when `docker.runtime` is set (that daemon starts without images).
-    # Absent: `agent_image` is pulled from its registry.
-    agent_image_archive: str | None = Field(default=None, pattern=r"^/")
-    # Node-local checkpoint store for unpublished WIP: an absolute path on the
-    # Docker host, mounted rw at the same path in every instance of the pool and
-    # passed as ARGUS_CHECKPOINT_DIR. Absent: no store (checkpoints disabled).
-    checkpoint_dir: str | None = Field(default=None, pattern=r"^/")
-    # Node-local task workspace preservation store (task-workspace-recovery.spec.md):
-    # shared across instances; ARGUS_WORKSPACE_RECOVERY_DIR. Absent: disabled.
-    workspace_recovery_dir: str | None = Field(default=None, pattern=r"^/")
-    # The instance stays alive across tasks and claims the next one on the same agent;
-    # off: one task per container (the agent leaves after a clean attempt).
-    keep_alive: bool = True
-    # Explicit project -> HTTPS repository allowlist; values are not secrets.
-    repositories: dict[str, str] = {}
-    user: str | None = None  # "uid:gid" to run the host container as
-    group_add: list[str] = []  # e.g. the docker socket's group id
-
-    @field_validator("onecli_url")
-    @classmethod
-    def onecli_url_scheme(cls, value: str) -> str:
-        if not onecli_url_ok(value):
-            raise ValueError(
-                "onecli_url must be https://, or http:// to localhost /"
-                " 127.0.0.1 / host.docker.internal / http://onecli:10254 on a"
-                " private Docker network, without embedded credentials"
-            )
-        return value
-
-    @model_validator(mode="before")
-    @classmethod
-    def drop_retired_provider_lists(cls, data: object) -> object:
-        """`account_providers` / `executor_providers` were allowlists that narrowed
-        account selection. Persisted pools may still carry them; they are dropped
-        on read so they can no longer restrict anything (account selection spec)."""
-        if isinstance(data, dict):
-            return {
-                k: v
-                for k, v in data.items()
-                if k not in ("account_providers", "executor_providers")
-            }
-        return data
-
-    @model_validator(mode="after")
-    def validate_repositories(self) -> "NanoclawOptions":
-        for project, raw in self.repositories.items():
-            try:
-                validate_repository_url(raw)
-            except ValueError:
-                raise ValueError(
-                    "repositories must map project names to HTTPS owner/repository URLs"
-                ) from None
-            if not project:
-                raise ValueError(
-                    "repositories must map project names to HTTPS owner/repository URLs"
-                )
-        return self
-
-
 class WorkerOptions(BaseModel):
     """The `worker` runtime (native-worker spec 3.3): `apps/worker` starts the agent
-    container itself, so there is no NanoClaw checkout, OneCLI URL, Docker socket
-    path or image archive to configure. Every path is an absolute path on the Docker
-    host, mounted at the identical path inside the worker container."""
+    container itself. Every path is an absolute path on the Docker host, mounted at
+    the identical path inside the worker container."""
 
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
 
-    # Parent of the per-instance working directories. No length limit: nothing binds
-    # a Unix socket below it (NanoClaw's 56-character cap does not apply).
+    # Parent of the per-instance working directories.
     workspaces_root: str = Field(pattern=r"^/")
     # The task agent image, already present on that Docker daemon.
     agent_image: str = Field(min_length=1)
@@ -341,7 +247,6 @@ class PoolUpsert(BaseModel):
     allow_mutable_images: bool = False
     docker: DockerOptions = DockerOptions()
     kubernetes: KubernetesOptions | None = None  # required for the kubernetes target
-    nanoclaw: NanoclawOptions | None = None  # required for the nanoclaw runtime
     worker: WorkerOptions | None = None  # required for the worker runtime
     template: str | None = Field(default=None, max_length=40)  # worker launch 3
 
@@ -355,21 +260,6 @@ class PoolUpsert(BaseModel):
             raise ValueError(
                 "target inprocess and runtime builtin go together, and only together"
             )
-        if (
-            self.runtime == RuntimeKind.NANOCLAW
-            and self.nanoclaw is not None
-            and onecli_is_private_docker_service_url(self.nanoclaw.onecli_url)
-        ):
-            if self.target != TargetKind.DOCKER:
-                raise ValueError(
-                    "http://onecli:10254 requires target=docker with a user-defined"
-                    " docker.network (e.g. onecli-control)"
-                )
-            if not _docker_user_defined_network_ok(self.docker.network):
-                raise ValueError(
-                    "http://onecli:10254 requires a user-defined docker.network"
-                    " (not bridge, default, host, or none; e.g. onecli-control)"
-                )
         if self.target == TargetKind.KUBERNETES:
             if self.kubernetes is None:
                 raise ValueError("the kubernetes target needs the `kubernetes` options")
@@ -388,58 +278,9 @@ class PoolUpsert(BaseModel):
                 )
         elif self.worker is not None:
             raise ValueError("`worker` options need the worker runtime")
-        if self.runtime == RuntimeKind.NANOCLAW:
-            if self.nanoclaw is None:
-                raise ValueError("the nanoclaw runtime needs the `nanoclaw` options")
-            if self.agents_per_instance != 1:
-                raise ValueError("the nanoclaw runtime runs one agent per instance")
-            if self.image == self.nanoclaw.agent_image:
-                raise ValueError(
-                    "image and nanoclaw.agent_image must differ: "
-                    f"image={self.image!r} equals nanoclaw.agent_image "
-                    "(host image vs NanoClaw agent image)"
-                )
-            if self.docker.runtime:
-                if self.nanoclaw.user or self.nanoclaw.group_add:
-                    raise ValueError(
-                        "with docker.runtime the host runs as root inside its sandbox:"
-                        " leave nanoclaw.user and nanoclaw.group_add empty"
-                    )
-                if self.nanoclaw.docker_socket is not None:
-                    raise ValueError(
-                        "with docker.runtime the host has no Docker socket:"
-                        " leave nanoclaw.docker_socket unset"
-                    )
-        elif self.docker.runtime and self.target == TargetKind.KUBERNETES:
+        if self.docker.runtime and self.target == TargetKind.KUBERNETES:
             raise ValueError("docker.runtime applies to the docker target")
         return self
-
-
-class Deprecation(BaseModel):
-    """A notice that something an operator uses is deprecated. Nothing blocks:
-    the notice goes away when the operator fixes it (native-worker spec 3.6)."""
-
-    code: str
-    message: str
-    docs: str  # repository path of the spec that explains the move
-    removal: str  # the roadmap phase that removes it
-
-
-# The one definition API, launcher text and dashboard share. The message holds no
-# quote or backslash, so the host launcher can lift it from JSON with sed.
-NANOCLAW_DEPRECATION = Deprecation(
-    code="nanoclaw_deprecated",
-    message=(
-        "NanoClaw is deprecated and will be removed in Phase 6."
-        " Run `argus worker migrate` to move NanoClaw pools to native workers."
-    ),
-    docs="docs/specs/native-worker.spec.md",
-    removal="Phase 6",
-)
-
-
-def runtime_deprecation(runtime: RuntimeKind | str) -> Deprecation | None:
-    return NANOCLAW_DEPRECATION if runtime == RuntimeKind.NANOCLAW else None
 
 
 class PoolStatus(StrEnum):
@@ -462,11 +303,6 @@ class Pool(PoolUpsert):
     version: str  # updated_at as stored; PATCH takes it as expected_version
     # Set only by the server for the internal orchestrator pool; never via upsert.
     system: Literal["orchestrator"] | None = None
-
-    @computed_field  # type: ignore[prop-decorator]
-    @property
-    def deprecation(self) -> Deprecation | None:
-        return runtime_deprecation(self.runtime)
 
 
 REDACTED = "***"
@@ -491,7 +327,6 @@ class PoolPatch(BaseModel):
     allow_mutable_images: bool | None = None
     docker: DockerOptions | None = None
     kubernetes: KubernetesOptions | None = None
-    nanoclaw: NanoclawOptions | None = None
     worker: WorkerOptions | None = None
 
 
@@ -538,7 +373,7 @@ class Instance(BaseModel):
     terminated_at: datetime | None
     image: str | None = None  # what it was started with
     image_digest: str | None = None  # as the target reported it once running
-    agent_image: str | None = None  # NanoClaw agent image it was started with
+    agent_image: str | None = None  # worker agent image it was started with
     # Started with an agent image no pool declares any more: offered no work, and
     # recycled once idle.
     stale: bool = False
@@ -665,27 +500,12 @@ class ImageChoice(BaseModel):
     source: str  # "label" (on the node's daemon) or "config" (operator list)
 
 
-class RuntimeImage(BaseModel):
-    """An image the operator configured for a NanoClaw template, with what was
-    measured about it on the node. `present` is None when it cannot be checked."""
-
-    image: str
-    source: str  # "config": the ARGUS_NANOCLAW_* setting named in `setting`
-    setting: str
-    present: bool | None
-    detail: str
-
-
 class Readiness(BaseModel):
     node: str
     ready: bool
     checks: list[Check]
     missing: list[str]  # what to fix, for every check that is not verified true
     images: list[ImageChoice]  # argus-worker only: the offered images
-    # NanoClaw templates only: the Docker image of the runtime host, and the
-    # NanoClaw agent image the host starts. Two different images; None if unset.
-    host_image: RuntimeImage | None = None
-    agent_image: RuntimeImage | None = None
 
 
 class TemplateDefaults(BaseModel):
@@ -709,7 +529,6 @@ class WorkerTemplate(BaseModel):
     defaults: TemplateDefaults
     readiness: list[Readiness]  # one per node
     ready: bool  # ready on at least one node
-    deprecation: Deprecation | None = None
 
 
 class TemplateCatalog(BaseModel):
@@ -875,7 +694,7 @@ class StorageWorkerUsage(BaseModel):
 class StorageRootUsage(BaseModel):
     """One scanned workspaces root, named by its pools, never by its path."""
 
-    runtime: Literal["nanoclaw", "worker"]
+    runtime: Literal["worker"]
     pools: list[str]
     status: StorageScanStatus | Literal["skipped"]
     # Fixed codes only: entry_limit, time_limit, depth_limit, permission_denied,

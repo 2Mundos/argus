@@ -105,14 +105,14 @@ beforeEach(() => {
   mock.fetchText = vi.fn(async () => "claimed task-1\nsession started");
   mock.agent = {
     id: "agent-1",
-    name: "nanoclaw-1",
+    name: "worker-1",
     role: "worker",
     state: "active",
     last_heartbeat_at: NOW,
     capabilities: ["git"],
     instance_id: "inst-1",
     end_reason: null,
-    runtime: { worker_version: "nanoclaw/1.2", engine: "codex", executor: null },
+    runtime: { worker_version: "worker/1.2", engine: "codex", executor: null },
   };
   mock.tasks = [task];
   mock.events = [
@@ -164,7 +164,7 @@ describe("AgentDetail", () => {
     render(<AgentDetail agentId="agent-1" onClose={() => {}} />);
     await flush(); // agent + work
     await flush(); // TaskLog backfill
-    expect(screen.getByText("nanoclaw/1.2 · codex · unknown")).toBeTruthy();
+    expect(screen.getByText("worker/1.2 · codex · unknown")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Open Global task graph" })).toBeTruthy();
     expect(screen.getByText("Finance canary")).toBeTruthy();
     expect(screen.getByText("running the tests")).toBeTruthy();

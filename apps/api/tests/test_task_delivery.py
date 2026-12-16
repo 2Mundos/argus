@@ -305,13 +305,12 @@ def test_repository_url_parsing() -> None:
 @pytest.mark.asyncio
 async def test_repositories_omits_global_even_when_configured(db: Database) -> None:
     from argus_api.fleet import service as fleet_svc
-    from argus_core.fleet import NanoclawOptions, PoolUpsert
+    from argus_core.fleet import PoolUpsert, WorkerOptions
 
     demo = f"https://{HOST}/{OWNER}/{REPO}"
     global_url = f"https://{HOST}/team/knowledge"
-    opts = NanoclawOptions(
-        install_dir="/a",
-        instances_root="/b",
+    opts = WorkerOptions(
+        workspaces_root="/b",
         agent_image="x",
         repositories={"global": global_url, "demo": demo},
     )
@@ -319,7 +318,7 @@ async def test_repositories_omits_global_even_when_configured(db: Database) -> N
         await fleet_svc.upsert_pool(
             tx,
             "map",
-            PoolUpsert(runtime="nanoclaw", image="i", max_replicas=1, nanoclaw=opts),
+            PoolUpsert(runtime="worker", image="i", max_replicas=1, worker=opts),
             "t",
         )
         await tx.conn.execute(
@@ -335,28 +334,26 @@ async def test_repositories_omits_global_even_when_configured(db: Database) -> N
 @pytest.mark.asyncio
 async def test_pool_repository_agrees_on_equivalent_url_spellings(db: Database) -> None:
     from argus_api.fleet import service as fleet_svc
-    from argus_core.fleet import NanoclawOptions, PoolUpsert
+    from argus_core.fleet import PoolUpsert, WorkerOptions
 
     bare = f"https://{HOST}/{OWNER}/{REPO}"
     suffixed = f"{bare}.git"
 
-    def nc(repos: dict[str, str]) -> NanoclawOptions:
-        return NanoclawOptions(
-            install_dir="/a", instances_root="/b", agent_image="x", repositories=repos
-        )
+    def wk(repos: dict[str, str]) -> WorkerOptions:
+        return WorkerOptions(workspaces_root="/b", agent_image="x", repositories=repos)
 
-    base = {"runtime": "nanoclaw", "image": "i", "max_replicas": 1}
+    base = {"runtime": "worker", "image": "i", "max_replicas": 1}
     async with db.write() as tx:
         await fleet_svc.upsert_pool(
             tx,
             "one",
-            PoolUpsert(**base, nanoclaw=nc({"acme": bare})),
+            PoolUpsert(**base, worker=wk({"acme": bare})),
             "t",
         )
         await fleet_svc.upsert_pool(
             tx,
             "two",
-            PoolUpsert(**base, nanoclaw=nc({"acme": suffixed})),
+            PoolUpsert(**base, worker=wk({"acme": suffixed})),
             "t",
         )
     async with db.read() as conn:
@@ -368,7 +365,7 @@ async def test_project_repository_url_rejects_malformed_record_and_falls_back(
     db: Database,
 ) -> None:
     from argus_api.fleet import service as fleet_svc
-    from argus_core.fleet import NanoclawOptions, PoolUpsert
+    from argus_core.fleet import PoolUpsert, WorkerOptions
 
     good = f"https://{HOST}/{OWNER}/{REPO}"
     async with db.write() as tx:
@@ -376,12 +373,11 @@ async def test_project_repository_url_rejects_malformed_record_and_falls_back(
             tx,
             "one",
             PoolUpsert(
-                runtime="nanoclaw",
+                runtime="worker",
                 image="i",
                 max_replicas=1,
-                nanoclaw=NanoclawOptions(
-                    install_dir="/a",
-                    instances_root="/b",
+                worker=WorkerOptions(
+                    workspaces_root="/b",
                     agent_image="x",
                     repositories={"acme": good},
                 ),
@@ -1042,13 +1038,12 @@ def setup_repository(client: TestClient) -> None:
     res = client.put(
         "/api/pools/web",
         json={
-            "runtime": "nanoclaw",
+            "runtime": "worker",
             "image": "h",
             "max_replicas": 1,
             "docker": {"runtime": "runsc"},
-            "nanoclaw": {
-                "install_dir": "/opt/nanoclaw",
-                "instances_root": "/srv/i",
+            "worker": {
+                "workspaces_root": "/srv/i",
                 "agent_image": "a:1",
                 "repositories": {"demo": f"https://{HOST}/{OWNER}/{REPO}"},
             },

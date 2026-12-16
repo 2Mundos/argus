@@ -21,7 +21,6 @@ SCAN_DIRS = ("apps/api", "apps/worker", "packages/core", "scripts")
 # TS/JS tests: a line scan (no parser), same rules where they apply.
 SCRIPT_DIRS = (
     "deploy/worker-agent",
-    "integrations/nanoclaw",
     "packages/worker-tools",
     "apps/dashboard/src",
 )

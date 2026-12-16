@@ -322,7 +322,7 @@ def test_a_copilot_chain_entry_warns_but_saves(client: TestClient) -> None:
     entry = {
         "id": "pair",
         "mode": "paired",
-        "runtime": "nanoclaw",
+        "runtime": "worker",
         "harness": {
             "adapter": "claude",
             "provider": "anthropic",

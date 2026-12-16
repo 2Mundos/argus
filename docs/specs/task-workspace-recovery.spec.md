@@ -1,14 +1,14 @@
 ---
 status: implemented
 created: 2026-11-28
-updated: 2026-12-12
+updated: 2026-12-16
 ---
 
-# Task workspace recovery: node-local preservation across NanoClaw instances
+# Task workspace recovery: node-local preservation across worker instances
 
 # 1. Purpose and Scope
 
-When a task retries on another NanoClaw instance on the same node, its unpublished
+When a task retries on another worker instance on the same node, its unpublished
 work stays in the first instance's directory. [Task workspace](task-workspace.spec.md)
 3.7 refuses to start empty without proof, which is correct but blocks operators
 when work is still on disk and no shared [checkpoint](task-checkpoint.spec.md)
@@ -19,10 +19,21 @@ authorization, and fail-closed behaviour. It complements checkpoints; it does
 not replace them.
 
 The scope is the Argus API (preserve/list/verify routes and operator CLI), the
-shared pool mount and channel restore (`integrations/nanoclaw/argus-workspace-recovery.ts`),
-and the extension to [task workspace](task-workspace.spec.md) 3.7 fencing.
+native worker recovery implementation (`apps/worker/src/argus_worker/workspace/recovery.py`,
+`.checkpoint`, `.checkout`; [native worker](native-worker.spec.md)), and the
+extension to [task workspace](task-workspace.spec.md) 3.7 fencing.
 
-**Native worker.** `apps/worker/` ports the checkpoint, restore, preservation restore, fence and attest-side calls (`argus_worker.workspace.checkpoint`, `.recovery`, `.checkout`) with the same server-visible calls, refusal reasons and fencing outcomes ([native worker](native-worker.spec.md), Phase 3d). The store of a native worker is the `worker` pool's `workspace_recovery_dir`, which the host launcher sets to `<Argus home>/workspace-recovery`. Native agents register without an instance, so the API resolves their attempts to the `worker` pools' single recovery store (distinct stores across `worker` pools are refused) and finds the source workspace under `<workspaces_root>/<instance>/task-workspaces/<task>`; `source_instance_id` is then that directory name (`native` from the launcher). Retention sweeps the `worker` pools' stores too.
+The active store of a worker is the `worker` pool's
+`worker.workspace_recovery_dir` (which the host launcher sets to
+`<Argus home>/workspace-recovery`). Native agents register without an instance,
+so the API resolves their attempts to the `worker` pools' single recovery store
+(distinct stores across `worker` pools are refused) and finds the source
+workspace under `<worker.workspaces_root>/<instance>/task-workspaces/<task>`;
+`source_instance_id` is then that directory name (`native` from the launcher).
+Retention sweeps the `worker` pools' stores. The retired NanoClaw TypeScript
+channel (`integrations/nanoclaw/argus-workspace-recovery.ts`) has been removed;
+the archive format (`format: 1`) is unchanged, so existing preservations
+created before NanoClaw retirement remain readable and restorable.
 
 # 2. Non-Goals
 
@@ -32,17 +43,15 @@ and the extension to [task workspace](task-workspace.spec.md) 3.7 fencing.
 - No secrets in manifests, responses or logs; sensitive paths follow
   [workspace cleanup](workspace-cleanup.spec.md) 3.5 rules via `workspace_archive`.
 - No replacement of checkpoints when a pool already shares `checkpoint_dir`.
-- No Python on the NanoClaw host: restore is pure TypeScript (the host image is
-  `node:22-trixie-slim` and has neither Python nor `apps/api/src`).
 
 # 3. Decisions Made
 
-## 3.1 Store layout and pool mount
+## 3.1 Store layout and pool configuration
 
 - Store: an absolute directory on the Docker host, configured as
-  `nanoclaw.workspace_recovery_dir` or `worker.workspace_recovery_dir` on a pool (optional). Every instance of the
-  pool mounts it read-write at the same path and receives
-  `ARGUS_WORKSPACE_RECOVERY_DIR`.
+  `worker.workspace_recovery_dir` on a `worker` pool (optional). The host
+  launcher passes it to `argus-worker` as `ARGUS_WORKSPACE_RECOVERY_DIR` and
+  bind-mounts it into the API container at the same path.
 - Layout: `<recovery_dir>/<task id>/<preservation id>/`, where `preservation id`
   is `YYYYMMDDhhmmss-<12 hex>` (same shape as a checkpoint id prefix).
 - A directory without a verified manifest is ignored on list and restore.
@@ -70,7 +79,7 @@ Provenance fields:
 | `claim_id` | `task_attempts.id` row when known |
 | `agent_id` | Holder of the source workspace |
 | `owner_node_id` | Last reported node id, or null |
-| `source_instance_id` | Instance directory name (NanoClaw instance, or `native`) |
+| `source_instance_id` | Instance directory name (`native`, or historical instance id) |
 | `repository_url` | Normalized URL, no credentials |
 | `branch` | Task branch at preservation time |
 | `preserved_at` | ISO timestamp |
@@ -87,19 +96,18 @@ any mismatch is discarded and the API returns fail-closed.
 | --- | --- |
 | Preserve from a source instance path | Admin only (REST/CLI on the host) |
 | List preservations for a task | Manager or worker with task read grant |
-| Restore into the local instance | The channel on claim, when the directory is set |
+| Restore into the local instance | `argus-worker` on claim, when `ARGUS_WORKSPACE_RECOVERY_DIR` is set |
 | Verify one preservation | Manager or admin (metadata + re-hash) |
 
 Preserve refuses when the source path does not resolve under the pool's
-`instances_root`, the task id directory name is not a canonical uuid, or the
-group folder is not `argus-<pool>-<instance id prefix>`.
+`worker.workspaces_root` or the task id directory name is not a canonical uuid.
 
 ## 3.4 Preserve (API host, Python)
 
-1. Resolve `<instances_root>/<source instance>/groups/<group>/task-workspaces/<task id>`.
+1. Resolve `<worker.workspaces_root>/<source instance>/task-workspaces/<task id>`.
 2. Scan **only** that directory (`workspace_archive.scan` with `base` = the task
-   workspace and its single repo at `rel == "."`); never the whole group and never
-   a sibling task. Refuse `workspace_missing` when it is not a git repository.
+   workspace and its single repo at `rel == "."`); never the whole instance and
+   never a sibling task. Refuse `workspace_missing` when it is not a git repository.
 3. Archive under `<recovery_dir>/<task id>/<preservation id>/`, rewrite the
    manifest with `kind`, `provenance`, `repository_url`, `branch`, `has_wip`,
    write `manifest.sha256`, verify, `0700`. The source tree is never modified.
@@ -110,10 +118,10 @@ group folder is not `argus-<pool>-<instance id prefix>`.
 If there is no WIP, the archive still records the empty repository state
 (`has_wip: false`).
 
-## 3.5 Restore (channel, pure TypeScript)
+## 3.5 Restore (`argus-worker`, Python)
 
 On attempt > 1, after [checkpoint](task-checkpoint.spec.md) restore and before
-`fencePriorWorkspaces`, when `ARGUS_WORKSPACE_RECOVERY_DIR` is set, the local
+the prior-workspace fence, when `ARGUS_WORKSPACE_RECOVERY_DIR` is set, the local
 task workspace was absent before this claim, and checkpoint restore did not
 create one:
 
@@ -122,12 +130,12 @@ create one:
 2. The newest verified entry must match this claim or the restore refuses
    (`env_workspace_prior_unavailable`, redacted reason):
    - `provenance.task_id` equals the claim task id (canonical uuid)
-   - `repository_url` matches via `sameRepositoryRemote`
-   - `branch`, when present, equals `taskBranch(taskId)`
+   - `repository_url` matches the normalized repository URL
+   - `branch`, when present, equals `argus/task-<id8>`
    - `provenance.attempt <` this claim's attempt (never same or newer)
    - destination must not already exist; workspace root must resolve under
-     `<groupDir>/task-workspaces`
-3. If none is verified, return `{ok:true, restored:false}` (no silent apply).
+     `<instance_dir>/task-workspaces`
+3. If none is verified, return not-restored without silently applying anything.
 4. Rebuild into a `.tmp-restore-<taskId>-<hex>` sibling with hardened `git`
    (`GIT_*` stripped, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CEILING_DIRECTORIES`,
    `core.hooksPath=/dev/null`) and `tar` for the untracked archive:
@@ -140,8 +148,8 @@ create one:
 5. Re-check HEAD against the manifest head when present; discard the temp dir
    on any mismatch.
 6. `rename(tmp, dest)`; remove the temp dir on every failure path.
-7. Return `{ok:true, restored:true, preservationId, proof}` with the
-   `PreservationProof` below. A refused restore blocks the claim.
+7. Return the verified `PreservationProof` (3.6). A refused restore blocks the
+   claim.
 
 ## 3.6 Fencing proof integration
 
@@ -218,14 +226,14 @@ A regression test pins this.
 
 ## 3.11 Restore reports a wip observation
 
-After a channel restore returns `restored: true`, `workspacePreflight` POSTs
+After `argus-worker` restores a preservation, preflight POSTs
 `/tasks/<id>/observations` for this attempt with a `wip` claim:
 `ref = preservation:<preservation id>:<manifest sha256>` and a summary saying the
 workspace was restored from that preservation. The call is best effort: a failure is
-logged and the restore stands. Nothing is posted when `restored` is false.
+logged and the restore stands. Nothing is posted when nothing was restored.
 `deriveWorkspaceWip` leaves a `preservation:` ref alone, like `checkpoint:` and input
 refs. The continuation schema is unchanged, and there is no CLI, dashboard or MCP
-equivalent: only the channel restore reports it.
+equivalent: only the worker restore reports it.
 
 # 4. Open Questions
 
@@ -255,24 +263,19 @@ None.
 - `apps/dashboard/src/views/TaskWorkspacePreservations.tsx`, shown on the task
   detail page: the list (hidden on 403, muted when unconfigured, reloaded on
   events about the task) and an admin preserve action (hidden after a 403).
-- `packages/core/src/argus_core/fleet.py`: optional `workspace_recovery_dir`;
-  `apps/api/src/argus_api/fleet/runtimes.py`: mount and env.
-- `integrations/nanoclaw/argus-workspace-recovery.ts` + test (pure TypeScript
-  restore); `argus-workspace.ts` `PreservationProof` /
-  `priorReconciledByPreservationProof`; `argus.ts` `workspacePreflight` calls
-  restore after checkpoint restore and before the fence, then reports the wip
-  observation (3.11); `argus-checkpoint.ts` `preservationRef`.
+- `packages/core/src/argus_core/fleet.py`: optional `WorkerOptions.workspace_recovery_dir`.
+- `apps/worker/src/argus_worker/workspace/`: `recovery.py` (preservation
+  restore and `PreservationProof`), `checkpoint.py`, `checkout.py` (calls
+  restore after checkpoint restore and before the fence, then posts the `wip`
+  observation in 3.11).
 - [Task workspace](task-workspace.spec.md): cross-instance open item narrows to
   cross-node transfer (still out of scope).
 
 ## Verification boundary
 
-- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_workspace_recovery.py apps/api/tests/test_preservation_retention.py`;
-  `integrations/nanoclaw/provision.sh check` for `argus-workspace-recovery.test.ts`
-  and the preservation-proof cases in `argus-workspace.test.ts`, plus the restore
-  observation cases in `argus-accounts.test.ts`.
+- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_workspace_recovery.py apps/api/tests/test_preservation_retention.py apps/worker/tests/test_workspace_recovery.py`.
 - Verified: disposable git fixtures, shared recovery directory on a temporary
-  filesystem; API preserve/list with in-memory database.
+  filesystem; API preserve/list with in-memory database; native worker restore,
+  fencing proof, and `wip` observation reporting.
 - Not verified (operator and out-of-CI limits, not open implementation items):
   production pool mounts, multi-node, or a full worker image claim loop.
-  Node / pnpm suites cannot run in every API-only checkout.

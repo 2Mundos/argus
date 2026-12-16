@@ -10,7 +10,6 @@ import aiosqlite
 from argus_core.delivery_process import resolve_field
 from argus_core.difficulty import as_jsonable, parse_difficulty_executors
 from argus_core.execution_chains import ExecutionChains
-from argus_core.fleet import NANOCLAW_DEPRECATION
 from argus_core.settings import (
     IndependentReviewSetting,
     ReviewPolicySetting,
@@ -199,16 +198,16 @@ async def _setting(
     if row is None or source == "task" or source == "default":
         return SettingValue(key=key, value=defn.default, source="default")
     value = json.loads(row["value"])
+    # Loader tolerance: pre-migration backups storing `orchestrator.runtime = "nanoclaw"`
+    # read as `builtin` without failing (native-worker spec 3.6 item 7).
+    if key == "orchestrator.runtime" and value == "nanoclaw":
+        value = "builtin"
     return SettingValue(
         key=key,
         value=value,
         source=source,
         updated_at=datetime.fromisoformat(row["updated_at"]),
         updated_by=row["updated_by"],
-        # The deprecated `nanoclaw` orchestrator runtime (native-worker spec 3.6).
-        notice=NANOCLAW_DEPRECATION.message
-        if key == "orchestrator.runtime" and value == "nanoclaw"
-        else None,
     )
 
 

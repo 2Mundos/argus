@@ -8,7 +8,6 @@ import {
   type PoolUpsert,
   type TemplateCatalog,
 } from "../api";
-import { DeprecationNotice } from "../DeprecationNotice";
 import {
   buildPool,
   type FieldErrors,
@@ -200,12 +199,9 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
   const set = <K extends keyof PoolForm>(key: K, value: PoolForm[K]) =>
     setForm((f) => ({ ...f, [key]: value }));
   const id = (name: string) => `${uid}-${name}`;
-  const nanoclaw = base?.runtime === "nanoclaw";
-  const runtime = base?.runtime === "nanoclaw" ? "nanoclaw" : "plain";
-  // Prefer the live catalog; if a reload failed, keep using the last successful one for
-  // host/agent cross-role checks so a catalog outage cannot skip that guard.
+  const workerRuntime = base?.runtime === "worker";
+  const runtime = workerRuntime ? "worker" : "plain";
   const roleCatalog = catalog.status === "ready" ? catalog.catalog : lastKnownCatalog;
-  const rolesUnverified = nanoclaw && catalog.status !== "loading" && roleCatalog === undefined;
 
   function choices(role: ImageRole) {
     if (catalog.status === "loading") return { kind: "loading" } as const;
@@ -320,19 +316,17 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
             {errors.form}
           </p>
         )}
-        <DeprecationNotice message={base?.deprecation?.message} />
         {!base && (
           <p className="hint">
-            This form creates a plain worker pool. NanoClaw pools are created with New worker, which
-            builds their options from the vetted template.
+            This form creates a plain worker pool. Native workers are launched from the host
+            launcher (<code>argus worker setup --native</code>).
           </p>
         )}
         {base && (
           <p className="hint">
             {base.target}/{base.runtime}
-            {nanoclaw && ` · ${mode}`}
-            {base.template && ` · template ${base.template}`}. Runtime, target and the NanoClaw
-            install, socket and gateway options cannot be changed here; they are kept as stored.
+            {base.template && ` · template ${base.template}`}. Runtime and target cannot be changed
+            here; they are kept as stored.
           </p>
         )}
         <Field id={id("name")} label="Name" error={errors.name}>
@@ -350,22 +344,14 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
 
         <fieldset>
           <legend>Images</legend>
-          {rolesUnverified && (
-            <p className="hint" role="status">
-              The image catalog is unavailable, so host and agent role names cannot be verified
-              against configured images. The two fields must still differ; the server also rejects
-              equal or swapped role images. Retry loading the catalog to verify before saving when
-              you can.
-            </p>
-          )}
           <ImageField
             key={`image-${rebaseKey}`}
             id={id("image")}
-            label="Host image"
+            label={workerRuntime ? "Worker image" : "Host image"}
             role="host"
             help={
-              nanoclaw
-                ? "The Docker image of the runtime host Argus starts for each instance (pool image): the NanoClaw host image. Not the agent image."
+              workerRuntime
+                ? "The worker image identifier recorded for this native worker pool. Not the agent image."
                 : "The Docker image Argus starts for each instance (pool image). It must speak the Argus worker API."
             }
             value={form.image}
@@ -375,19 +361,15 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
             onRetry={reloadCatalog}
             error={errors.image}
           />
-          {nanoclaw && (
+          {workerRuntime && (
             <ImageField
               key={`agentImage-${rebaseKey}`}
               id={id("agentImage")}
-              label="NanoClaw agent image"
+              label="Worker agent image"
               role="agent"
-              help={
-                base?.docker.runtime
-                  ? "The image of the agent containers the host starts (nanoclaw.agent_image). Sandboxed pools load it from the image archive into the instance's own daemon. Not the host image."
-                  : "The image of the agent containers the host starts (nanoclaw.agent_image). It must already be on the host's Docker daemon. Not the host image."
-              }
+              help="The image of the task agent containers the native worker starts (worker.agent_image). It must already be on the host's Docker daemon. Not the worker image."
               value={form.agentImage}
-              stored={base?.nanoclaw?.agent_image ?? ""}
+              stored={base?.worker?.agent_image ?? ""}
               onChange={(v) => set("agentImage", v)}
               choices={choices("agent")}
               onRetry={reloadCatalog}
@@ -431,7 +413,7 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
                 />
               )}
             </Field>
-            {!nanoclaw && (
+            {!workerRuntime && (
               <Field id={id("per")} label="Agents per instance" error={errors.agentsPerInstance}>
                 {(d) => (
                   <input

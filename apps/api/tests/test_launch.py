@@ -1,7 +1,6 @@
 """Worker launch and node capabilities (docs/specs/worker-launch.spec.md)."""
 
 import os
-import tempfile
 from collections.abc import Callable, Generator
 from pathlib import Path
 
@@ -58,7 +57,6 @@ def client(
     for name in list(os.environ):
         if name.startswith(
             (
-                "ARGUS_NANOCLAW_",
                 "ARGUS_WORKER_",
                 "ARGUS_FLEET_",
                 "ARGUS_CREDENTIAL_PROXY_",
@@ -135,63 +133,6 @@ def test_discovery_available(client: TestClient, target: FakeTarget) -> None:
     assert (node["available"], node["runtimes"], node["cpus"]) == (True, ["runc"], 4)
     [pool] = caps["pools"]
     assert (pool["launchable"], pool["free_slots"], pool["blockers"]) == (True, 2, [])
-    # Plain workers are the capped container; session_quota is NanoClaw-only.
-    assert all(c["name"] != "session_quota" for c in pool["checks"])
-
-
-def test_nanoclaw_session_quota_check_is_ok_when_pool_requests_cpus_or_memory(
-    client: TestClient, tmp_path: Path, target: FakeTarget
-) -> None:
-    from dataclasses import replace
-
-    client.app.state.settings = replace(
-        client.app.state.settings, nanoclaw_allow_docker_socket=True
-    )
-    target.shares_filesystem = True
-    target.images = {"argus-nanoclaw-host:dev", "nc-agent:1"}
-    # instances_root is length-limited: keep these short (see NanoclawOptions).
-    with tempfile.TemporaryDirectory(prefix="a") as d:
-        root = Path(d)
-        (root / "i").mkdir()
-        (root / "dist").mkdir()
-        sock = root / "s.sock"
-        sock.write_text("")
-        nc = {
-            "install_dir": str(root),
-            "instances_root": str(root / "i"),
-            "agent_image": "nc-agent:1",
-            "docker_socket": str(sock),
-            "user": "1000:1000",
-            "group_add": ["0"],
-        }
-        make_pool(
-            client,
-            "nc",
-            runtime="nanoclaw",
-            image="argus-nanoclaw-host:dev",
-            cpus=2,
-            memory_mb=512,
-            nanoclaw=nc,
-        )
-        make_pool(
-            client,
-            "nc-free",
-            runtime="nanoclaw",
-            image="argus-nanoclaw-host:dev",
-            nanoclaw=nc,
-        )
-        by = {
-            p["name"]: p
-            for p in client.get("/api/fleet/capabilities", headers=ADMIN).json()[
-                "pools"
-            ]
-        }
-        quota = next(c for c in by["nc"]["checks"] if c["name"] == "session_quota")
-        assert quota["ok"] is True
-        assert "CONTAINER_CPU_LIMIT=2" in quota["detail"]
-        assert "CONTAINER_MEMORY_LIMIT=512m" in quota["detail"]
-        assert by["nc"]["launchable"]
-        assert all(c["name"] != "session_quota" for c in by["nc-free"]["checks"])
 
 
 def test_discovery_unavailable(client: TestClient, target: FakeTarget) -> None:
@@ -228,93 +169,6 @@ def test_discovery_reports_images_and_unverifiable_paths(
     assert image["ok"] is None and pool["launchable"]  # pullable: not a blocker
 
 
-def test_nanoclaw_local_paths_are_checked(
-    client: TestClient, tmp_path: Path, target: FakeTarget
-) -> None:
-    from dataclasses import replace
-
-    client.app.state.settings = replace(
-        client.app.state.settings, nanoclaw_allow_docker_socket=True
-    )
-    target.shares_filesystem = True
-    (tmp_path / "dist").mkdir()
-    nc = {  # instances_root is length-limited: keep these short
-        "install_dir": str(tmp_path),
-        "instances_root": "/nonexistent-argus-test",
-        "agent_image": "nc-agent:1",
-        "docker_socket": "/nonexistent-argus-test.sock",
-    }
-    make_pool(client, "nc", runtime="nanoclaw", nanoclaw=nc)
-    [pool] = client.get("/api/fleet/capabilities", headers=ADMIN).json()["pools"]
-    assert not pool["launchable"]
-    assert len(pool["blockers"]) == 2  # instances_root and docker socket
-    assert (
-        client.post("/api/pools/nc/launch", json=FIRST, headers=ADMIN).status_code
-        == 409
-    )
-
-
-@pytest.mark.parametrize("built", [False, True])
-def test_a_pool_without_its_checkout_is_named_and_never_started(
-    client: TestClient,
-    target: FakeTarget,
-    passes: Callable[[int], None],
-    built: bool,
-) -> None:
-
-    with tempfile.TemporaryDirectory(prefix="a") as d:  # instances_root is short
-        _check_missing_checkout(client, target, passes, Path(d), built)
-
-
-def _check_missing_checkout(
-    client: TestClient,
-    target: FakeTarget,
-    passes: Callable[[int], None],
-    tmp_path: Path,
-    built: bool,
-) -> None:
-    from dataclasses import replace
-
-    client.app.state.settings = replace(
-        client.app.state.settings, nanoclaw_allow_docker_socket=True
-    )
-    target.shares_filesystem = True
-    install = tmp_path / "v0.27.0" / "src"
-    if built:  # a checkout directory without dist is as unusable as a missing one
-        install.mkdir(parents=True)
-    root = tmp_path / "i"
-    root.mkdir()
-    nc = {
-        "install_dir": str(install),
-        "instances_root": str(root),
-        "agent_image": "nc-agent:1",
-        "docker_socket": str(tmp_path),
-    }
-    make_pool(client, "nc", runtime="nanoclaw", nanoclaw=nc)
-    [pool] = client.get("/api/fleet/capabilities", headers=ADMIN).json()["pools"]
-    check = next(c for c in pool["checks"] if c["name"] == "nanoclaw_install_dir")
-    assert check["ok"] is False and str(install) in check["detail"]
-    assert not pool["launchable"]
-    res = client.post("/api/pools/nc/launch", json=FIRST, headers=ADMIN)
-    assert res.status_code == 409
-    assert any(str(install) in d for d in res.json()["detail"]["details"])
-    # A pool already asking for instances is refused at the start, too.
-    client.patch(
-        "/api/pools/nc",
-        json={
-            "expected_version": client.get("/api/pools/nc", headers=ADMIN).json()[
-                "version"
-            ],
-            "desired_replicas": 1,
-        },
-        headers=ADMIN,
-    )
-    passes(3)
-    assert target.started == []
-    got = client.get("/api/pools/nc", headers=ADMIN).json()
-    assert got["status"] == "failing" and str(install) in got["last_error"]
-
-
 def test_pool_env_never_persists_the_redaction_sentinel(client: TestClient) -> None:
     make_pool(client, "web", env={"TOKEN": "real"})
     shown = client.get("/api/pools/web", headers=ADMIN).json()
@@ -342,28 +196,19 @@ def test_pool_env_never_persists_the_redaction_sentinel(client: TestClient) -> N
     assert res.status_code == 200 and set(res.json()["env"]) == {"TOKEN", "OTHER"}
 
 
-def test_remote_daemon_paths_are_unverified_not_ok(client: TestClient) -> None:
-    from dataclasses import replace
+def test_remote_daemon_paths_are_unverified_not_ok(tmp_path: Path) -> None:
+    from argus_api.fleet.capabilities import path_check
 
-    client.app.state.settings = replace(
-        client.app.state.settings, nanoclaw_allow_docker_socket=True
-    )
-    # The paths exist here, but the daemon does not share this filesystem:
+    # The path exists here, but a remote daemon does not share this filesystem:
     # existing here proves nothing about the daemon's host.
-    with tempfile.TemporaryDirectory(
-        prefix="a"
-    ) as d:  # instances_root is length-limited
-        nc = {
-            "install_dir": d,
-            "instances_root": d,
-            "agent_image": "nc-agent:1",
-            "docker_socket": d,
-        }
-        make_pool(client, "nc", runtime="nanoclaw", nanoclaw=nc)
-        [pool] = client.get("/api/fleet/capabilities", headers=ADMIN).json()["pools"]
-    names = ("nanoclaw_install_dir", "nanoclaw_instances_root", "docker_socket")
-    paths = [c for c in pool["checks"] if c["name"] in names]
-    assert len(paths) == 3 and all(c["ok"] is None for c in paths)
+    remote = path_check("workspaces_root", str(tmp_path), False, is_dir=True)
+    assert remote.ok is None
+    local = path_check("workspaces_root", str(tmp_path), True, is_dir=True)
+    assert local.ok is True
+    missing = path_check(
+        "workspaces_root", str(tmp_path / "missing"), True, is_dir=True
+    )
+    assert missing.ok is False
 
 
 # -- launching ----------------------------------------------------------------------
@@ -556,34 +401,38 @@ SHIPPED_GUARD = (
 ).read_text()
 
 
-def nanoclaw_pool(client: TestClient, **kw) -> None:
-    from dataclasses import replace
-
-    client.app.state.settings = replace(
-        client.app.state.settings, nanoclaw_allow_docker_socket=True
-    )
-    nc = {  # instances_root is length-limited: keep these short
-        "install_dir": "/nc",
-        "instances_root": "/nc/i",
-        "agent_image": "nc-agent:1",
-        "docker_socket": "/nc.sock",
-        **kw.pop("nanoclaw", {}),
+def worker_pool(client: TestClient, **kw) -> None:
+    worker = {
+        "workspaces_root": "/srv/w",
+        "agent_image": "agent:1",
+        **kw.pop("worker", {}),
     }
-    make_pool(client, "nc", runtime="nanoclaw", nanoclaw=nc, **kw)
+    make_pool(client, "w", runtime="worker", worker=worker, **kw)
 
 
-def nc_caps(client: TestClient) -> dict:
-    [pool] = client.get("/api/fleet/capabilities", headers=ADMIN).json()["pools"]
-    return pool
+def worker_env(client: TestClient, target: FakeTarget) -> dict:
+    from argus_api.fleet import capabilities
+    from argus_api.fleet import service as fleet_service
+
+    async def run() -> dict:
+        async with client.app.state.db.read() as conn:
+            pool = await fleet_service.get_pool(conn, "w")
+            env = await capabilities.load_environment(
+                conn, project_runtime=client.app.state.settings.project_runtime
+            )
+        checks, blocking = await capabilities.environment_checks(pool, env, target)
+        return {
+            "checks": [c.model_dump() for c in checks],
+            "blockers": [c.detail for c in blocking],
+            "launchable": not blocking,
+        }
+
+    return client.portal.call(run)
 
 
 def check(pool: dict, name: str) -> dict:
     """The named check; {} when it is not reported."""
     return next((c for c in pool["checks"] if c["name"] == name), {})
-
-
-def launch_nc(client: TestClient):
-    return client.post("/api/pools/nc/launch", json=FIRST, headers=ADMIN)
 
 
 def ready_task(client: TestClient, project: str, caps: list[str]) -> None:
@@ -594,39 +443,34 @@ def ready_task(client: TestClient, project: str, caps: list[str]) -> None:
     assert res.status_code in (200, 201) and res.json()["state"] == "ready", res.text
 
 
-def test_missing_command_guard_blocks_launch(
+def test_missing_command_guard_blocks_environment(
     client: TestClient, target: FakeTarget
 ) -> None:
-    nanoclaw_pool(client)
+    worker_pool(client)
     for files in (
         {},
-        {("nc-agent:1", GUARD): "{not json"},
-        {("nc-agent:1", GUARD): "{}"},
+        {("agent:1", GUARD): "{not json"},
+        {("agent:1", GUARD): "{}"},
     ):
         target.image_files = files
-        pool = nc_caps(client)
+        pool = worker_env(client, target)
         guard = check(pool, "command_guard")
         assert guard["ok"] is False and guard["detail"].startswith("env_guard_missing:")
         assert not pool["launchable"] and guard["detail"] in pool["blockers"]
-        res = launch_nc(client)
-        assert res.status_code == 409, res.text
-        assert any("env_guard_missing" in d for d in res.json()["detail"]["details"])
-    assert client.get("/api/pools/nc", headers=ADMIN).json()["desired_replicas"] == 0
 
 
 def test_registered_command_guard_is_ok(client: TestClient, target: FakeTarget) -> None:
-    nanoclaw_pool(client)
-    target.image_files = {("nc-agent:1", GUARD): SHIPPED_GUARD}
-    pool = nc_caps(client)
+    worker_pool(client)
+    target.image_files = {("agent:1", GUARD): SHIPPED_GUARD}
+    pool = worker_env(client, target)
     assert check(pool, "command_guard")["ok"] is True and pool["launchable"]
-    assert launch_nc(client).status_code == 200
 
 
 def test_unverifiable_command_guard_does_not_block(
     client: TestClient, target: FakeTarget
 ) -> None:
-    nanoclaw_pool(client)  # image_files None: the target cannot read the image
-    pool = nc_caps(client)
+    worker_pool(client)  # image_files None: the target cannot read the image
+    pool = worker_env(client, target)
     assert check(pool, "command_guard")["ok"] is None and pool["launchable"]
     from argus_api.fleet.targets import TargetError
 
@@ -634,7 +478,7 @@ def test_unverifiable_command_guard_does_not_block(
         raise TargetError("daemon went away")
 
     target.read_image_file = failing  # the read fails: unverified, not missing
-    pool = nc_caps(client)
+    pool = worker_env(client, target)
     guard = check(pool, "command_guard")
     assert guard["ok"] is None and "daemon went away" in guard["detail"]
     assert pool["launchable"]
@@ -644,15 +488,15 @@ def test_command_guard_off_skips_the_check(
     client: TestClient, target: FakeTarget
 ) -> None:
     target.image_files = {}  # would be missing
-    nanoclaw_pool(client, env={"ARGUS_COMMAND_GUARD": "off"})
-    assert check(nc_caps(client), "command_guard") == {}
-    nanoclaw_pool(client)
-    assert check(nc_caps(client), "command_guard")["ok"] is False
+    worker_pool(client, env={"ARGUS_COMMAND_GUARD": "off"})
+    assert check(worker_env(client, target), "command_guard") == {}
+    worker_pool(client)
+    assert check(worker_env(client, target), "command_guard")["ok"] is False
     res = client.put(
         "/api/settings/command_guard.enabled", json={"value": False}, headers=ADMIN
     )
     assert res.status_code == 200, res.text
-    pool = nc_caps(client)
+    pool = worker_env(client, target)
     assert check(pool, "command_guard") == {} and pool["launchable"]
     ready_task(client, "demo", [])  # a project turning it back on is checked again
     res = client.put(
@@ -661,7 +505,7 @@ def test_command_guard_off_skips_the_check(
         headers=ADMIN,
     )
     assert res.status_code == 200, res.text
-    assert check(nc_caps(client), "command_guard")["ok"] is False
+    assert check(worker_env(client, target), "command_guard")["ok"] is False
 
 
 def declare_runtime(client: TestClient, project: str, state: str | None) -> None:
@@ -688,7 +532,7 @@ def declare_runtime(client: TestClient, project: str, state: str | None) -> None
                 "INSERT INTO runtime_builds (project, build_key, host_id, run_as,"
                 " recipe_digest, state, reason, recipe, base_ref, base_id, platform,"
                 " image_ref, image_id, created_at, updated_at, finished_at)"
-                " VALUES (?, 'k', 'h', 'u', ?, ?, ?, '{}', 'nc-agent:1', 'b',"
+                " VALUES (?, 'k', 'h', 'u', ?, ?, ?, '{}', 'agent:1', 'b',"
                 " 'linux/amd64', 'img', ?, ?, ?, ?)",
                 (
                     project,
@@ -709,87 +553,75 @@ def declare_runtime(client: TestClient, project: str, state: str | None) -> None
     ("state", "reason"),
     [("building", "runtime_preparing"), ("preparing", "runtime_preparing"), ("failed", "runtime_failed")],
 )  # fmt: skip
-def test_project_runtime_not_ready_blocks_launch(
-    client: TestClient, state: str, reason: str
+def test_project_runtime_not_ready_blocks_environment(
+    client: TestClient, target: FakeTarget, state: str, reason: str
 ) -> None:
-    nanoclaw_pool(client)
+    worker_pool(client)
     ready_task(client, "demo", [])
     declare_runtime(client, "demo", state)
-    pool = nc_caps(client)
+    pool = worker_env(client, target)
     rt = check(pool, "project_runtime:demo")
     assert rt["ok"] is False and rt["detail"].startswith(f"{reason}: demo")
     assert pool["blockers"] == [rt["detail"]]
-    res = launch_nc(client)
-    assert res.status_code == 409 and res.json()["detail"]["details"] == [rt["detail"]]
 
 
-def test_unbuilt_runtime_is_reported_not_blocking(client: TestClient) -> None:
-    nanoclaw_pool(client)
+def test_unbuilt_runtime_is_reported_not_blocking(
+    client: TestClient, target: FakeTarget
+) -> None:
+    worker_pool(client)
     ready_task(client, "demo", [])
     declare_runtime(client, "demo", None)
-    pool = nc_caps(client)
+    pool = worker_env(client, target)
     assert check(pool, "project_runtime:demo")["ok"] is None and pool["launchable"]
 
 
-def test_unconfigured_repository_blocks_launch(client: TestClient) -> None:
-    nanoclaw_pool(client, capabilities=["repository:write"])
+def test_unconfigured_repository_blocks_environment(
+    client: TestClient, target: FakeTarget
+) -> None:
+    worker_pool(client, capabilities=["repository:write"])
     ready_task(client, "demo", ["repository:write"])
-    pool = nc_caps(client)
+    pool = worker_env(client, target)
     repo = check(pool, "project_repository:demo")
     assert repo["ok"] is False
     assert repo["detail"].startswith("env_repository_unconfigured:")
-    assert pool["blockers"] == [repo["detail"]] and launch_nc(client).status_code == 409
+    assert pool["blockers"] == [repo["detail"]]
     # The pool's own map names it: the claim would too.
-    nanoclaw_pool(
+    worker_pool(
         client,
         capabilities=["repository:write"],
-        nanoclaw={"repositories": {"demo": "https://github.com/acme/demo"}},
+        worker={"repositories": {"demo": "https://github.com/acme/demo"}},
     )
-    assert check(nc_caps(client), "project_repository:demo")["ok"] is True
+    assert check(worker_env(client, target), "project_repository:demo")["ok"] is True
 
 
 def test_one_broken_project_does_not_stop_a_pool_serving_others(
-    client: TestClient,
+    client: TestClient, target: FakeTarget
 ) -> None:
-    nanoclaw_pool(client, capabilities=["repository:write"])
+    worker_pool(client, capabilities=["repository:write"])
     ready_task(client, "demo", ["repository:write"])
     ready_task(client, "other", [])
-    pool = nc_caps(client)
+    pool = worker_env(client, target)
     assert check(pool, "project_repository:demo")["ok"] is False
     assert pool["launchable"] and pool["blockers"] == []
     # Work the pool cannot claim is not its environment.
     ready_task(client, "gpu", ["gpu", "repository:write"])
-    assert check(nc_caps(client), "project_repository:gpu") == {}
+    assert check(worker_env(client, target), "project_repository:gpu") == {}
 
 
 def test_ready_environment_is_launchable_with_every_check_ok(
     client: TestClient, target: FakeTarget
 ) -> None:
-    target.images = {"worker:1", "nc-agent:1"}
-    target.image_files = {("nc-agent:1", GUARD): SHIPPED_GUARD}
-    nanoclaw_pool(
+    target.images = {"worker:1", "agent:1"}
+    target.image_files = {("agent:1", GUARD): SHIPPED_GUARD}
+    worker_pool(
         client,
         image="worker:1",
         capabilities=["repository:write"],
-        nanoclaw={"repositories": {"demo": "https://github.com/acme/demo"}},
+        worker={"repositories": {"demo": "https://github.com/acme/demo"}},
     )
     ready_task(client, "demo", ["repository:write"])
     declare_runtime(client, "demo", "ready")
-    pool = nc_caps(client)
+    pool = worker_env(client, target)
     names = ("command_guard", "project_runtime:demo", "project_repository:demo")
     assert all(check(pool, n)["ok"] is True for n in names)
-    assert pool["launchable"] and launch_nc(client).status_code == 200
-
-
-def test_reconciler_does_not_start_into_a_broken_environment(
-    client: TestClient, target: FakeTarget, passes: Callable[[int], None]
-) -> None:
-    target.image_files = {}
-    nanoclaw_pool(client, desired_replicas=1)
-    passes(2)
-    assert target.started == []
-    pool = client.get("/api/pools/nc", headers=ADMIN).json()
-    assert pool["status"] == "failing"
-    assert pool["last_error"].startswith("env_guard_missing:")
-    [inst] = client.get("/api/instances", headers=ADMIN).json()
-    assert inst["state"] == "reserved" and "env_guard_missing" in inst["last_error"]
+    assert pool["launchable"]

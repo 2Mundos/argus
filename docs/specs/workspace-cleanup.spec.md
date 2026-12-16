@@ -1,27 +1,32 @@
 ---
 status: implemented
 created: 2026-10-24
-updated: 2026-12-09
+updated: 2026-12-16
 ---
 
-# Workspace cleanup: terminated NanoClaw instance directories
+# Workspace cleanup: terminated worker instance directories
 
 # 1. Purpose and Scope
 
-Every NanoClaw instance gets a persistent working directory
-`<nanoclaw.instances_root>/<instance id>` ([worker lifecycle](worker-lifecycle.spec.md)
-3.8). Nothing removes it when the instance ends, so the directories of
-terminated instances keep growing. On one host this reached about 209
-directories and 617 GiB and filled the disk. Some of them held git work that
-was never published.
+Worker pools store per-instance working directories under
+`<worker.workspaces_root>/<instance id>` ([native worker](native-worker.spec.md)
+3.3, [worker lifecycle](worker-lifecycle.spec.md) 3.8). Nothing removes an
+instance directory on its own when the instance ends, so directories of
+terminated instances can keep growing and may hold git work that was never
+published.
 
-This spec adds a conservative, opt-in cleanup. It deletes the directory of an
-instance whose stored state is `terminated`, and only after any unpublished git
-work in it has been archived outside the instances root and verified. It also
-adds the audit trail, the operator surfaces (REST, MCP, dashboard) and a
-restore tool.
+This spec defines a conservative, opt-in cleanup. It deletes the directory of
+an instance whose stored state is `terminated`, and only after any unpublished
+git work in it has been archived outside the workspaces root and verified. It
+also defines the audit trail, the operator surfaces (REST, MCP, dashboard), and
+a restore tool.
 
-**Native worker.** Native worker task workspaces live under `WorkerOptions.workspaces_root` (no 56-character limit) in the same layout, so this cleanup reads them unchanged ([native worker](native-worker.spec.md), Phase 3d).
+Historical terminated NanoClaw instance directory cleanup (`nanoclaw.instances_root`)
+is retired with the removal of the `nanoclaw` runtime. Active cleanup targets
+`worker` pools (`worker.workspaces_root`, excluding `worker.checkpoint_dir` and
+`worker.workspace_recovery_dir`); for live native workers, per-task workspace
+retention is also enforced by `argus-worker` itself after
+`task_workspace.retain_days` ([task workspace](task-workspace.spec.md) 3.8).
 
 # 2. Non-Goals
 
@@ -31,8 +36,8 @@ restore tool.
 - No Docker prune, no image, volume or network cleanup, no global cache prune.
 - No cleanup on remote Docker daemons or Kubernetes. Argus only deletes paths on
   a filesystem it provably shares (`TargetInfo.shares_filesystem`).
-- No archive of non-git content. NanoClaw state outside git repositories
-  (conversations, logs, caches) is deleted with the directory.
+- No archive of non-git content. Worker state outside git repositories
+  (logs, caches) is deleted with the directory.
 - No rewrite of git history. Committed content goes into the bundle as it is.
 - No new external service and no new dependency. The `git` CLI is required only
   when a repository has to be archived; without it the instance is blocked.
@@ -92,8 +97,8 @@ An instance is eligible only when all of these hold:
 
 - its name is a canonical lowercase UUID;
 - an `instances` row exists with that id, and its state is `terminated`;
-- its pool uses the `nanoclaw` runtime, with an `instances_root` equal to the
-  root being scanned;
+- its pool uses the `worker` runtime, with a `worker.workspaces_root` equal to
+  the root being scanned;
 - its pool's target is `docker` and `probe()` reports `shares_filesystem`
   (remote and Kubernetes targets are skipped with a reason);
 - `terminated_at` is at least the minimum age in the past.
@@ -163,9 +168,8 @@ Rules for runs:
   …) or to `$HOME`;
 - not inside `/var/lib/docker`;
 - it neither contains nor lies inside any of: the Argus data directory (DB,
-  secrets, backups), the archive root, or any pool's `install_dir`,
-  `agent_image_archive` or `docker_socket` (pool repositories are URLs, not
-  paths).
+  secrets, backups), the archive root, or any pool's `worker.checkpoint_dir`
+  or `worker.workspace_recovery_dir` (pool repositories are URLs, not paths).
 
 A root that fails is reported once as `root_invalid` in the run's `skipped`
 list. Nothing inside it is touched.
@@ -212,24 +216,11 @@ too. The check fails closed. No new reason code exists, and Argus never
 changes the owner or mode of an existing directory to unblock it. Such a
 directory is retried on the bounded schedule of 3.2.
 
-**Root-owned session directories.** The NanoClaw host runs as
-`nanoclaw.user` when set (socket mode), and Argus creates the instance
-directory with that owner (`Mount.create_owner`). Inside it, NanoClaw
-bind-mounts each session directory
-`<instance>/data/v2-sessions/<agent>/sess-*` at `/workspace` in an agent
-container. It also bind-mounts the group folder at `/workspace/agent`, and the
-agent image has `WORKDIR /workspace/group`. The OCI runtime runs as root.
-When a nested mount point or the workdir is missing it creates it inside the
-session directory, so `sess-*/agent` and `sess-*/group` end up owned by
-`0:0` with mode `0755`. The agent's `--user` cannot change that.
-These stubs stay empty, so the rule above makes them removable.
-
-Argus's NanoClaw install now pre-creates `agent/` and `group/` in each new
-session directory as the host uid before the container starts, so the runtime
-reuses them and never creates root-owned stubs. The empty-stub tolerance and
-the fail-closed rule for non-empty foreign directories remain. A root-owned
-stub that is not empty, for example a group workdir a root process wrote into,
-still blocks with `permission_denied`.
+**Empty foreign-owned mount stubs.** When a container runtime creates an empty
+root-owned mount-point stub directory (`0:0`, mode `0755`) inside an instance
+directory, the empty-directory exemption above makes it removable without
+weakening the fail-closed rule: any non-empty foreign-owned directory that
+Argus cannot empty still blocks with `permission_denied`.
 
 ## 3.4 Locking, revalidation and races
 
@@ -242,7 +233,7 @@ A real run handles each candidate in this order:
    another run holds an unexpired lease, the candidate is skipped and nothing
    is overwritten.
 2. **Tombstone rename.** The directory is renamed atomically, inside the root,
-   to `.argus-gc-<id>`. From then on a NanoClaw start for that id would get a
+   to `.argus-gc-<id>`. From then on a new start for that id would get a
    fresh, empty directory, never the one being deleted. A missing source means
    another run already finished it, and the run moves on (idempotent).
 3. **Revalidation, in a fresh DB read.** The instance must still be
@@ -250,8 +241,8 @@ A real run handles each candidate in this order:
    it as `blocked` (`state_changed`). The run then checks references:
    - no agent of the instance is `active` or `draining`, and none holds a
      `claimed` task (`agent_active`, `task_claimed`);
-   - no pool path (`instances_root`, `install_dir`, `agent_image_archive`,
-     `docker_socket`) lies at or under the directory (`shared_path`);
+   - no pool path (`worker.workspaces_root`, `worker.checkpoint_dir`,
+     `worker.workspace_recovery_dir`) lies at or under the directory (`shared_path`);
    - no container on the shared Docker daemon, in any state, mounts a source at
      or under the directory, and no running container mounts one of its
      ancestors (`container_mount`). A stopped container that still mounts the
@@ -308,10 +299,9 @@ never paths or contents.
 
 **Gitfiles.** A `.git` *file* (a linked worktree, or a submodule's
 `gitdir: ../.git/modules/<name>`) is read without following a symlink, as a
-regular file of at most 4096 bytes holding one `gitdir: <path>` line. NanoClaw
-creates worktrees inside its container, where the instance directory is
-mounted at `/workspace/agent` (`CONTAINER_MOUNT`), so an absolute path is
-resolved as follows:
+regular file of at most 4096 bytes holding one `gitdir: <path>` line. For
+container-created worktrees (including historical `/workspace/agent`
+`CONTAINER_MOUNT` paths), an absolute path is resolved as follows:
 
 - under `/workspace/agent`, that prefix is replaced by the scanned directory;
 - under the scanned directory, it is used as it is;
@@ -527,8 +517,8 @@ directory it accepts can still fail at delete time (`permission_denied`).
 
 # 4. Open Questions
 
-- Should NanoClaw state outside git (group memory, conversation logs) be
-  archived too? Today it is deleted with the directory.
+- Should worker state outside git (logs, caches) be archived too? Today it is
+  deleted with the directory.
 - Should committed secrets block cleanup instead of being bundled as they are?
 - Should an orphan folder with no instance row ever be eligible? It is not, by
   design. Today it is reported as `orphan_unreferenced` and an operator

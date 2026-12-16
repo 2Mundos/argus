@@ -87,8 +87,8 @@ export function TaskWorkspacePreservations({
       <header className="task-section-label">Workspace preservations</header>
       {data.kind === "unconfigured" && (
         <p className="muted small">
-          Workspace recovery is not configured for this task's pool, or the task has no nanoclaw
-          pool.
+          Workspace recovery is not configured for this task's pool, or the task has no compatible
+          worker pool.
         </p>
       )}
       {data.kind === "error" && (

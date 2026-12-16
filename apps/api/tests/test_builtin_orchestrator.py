@@ -8,7 +8,7 @@ import json
 import os
 import socket
 from collections.abc import Callable, Generator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -321,9 +321,8 @@ def test_with_no_runtime_available_enabling_is_refused(env: Env) -> None:
     res = put_setting(env, "orchestrator.enabled", True)
     assert res.status_code == 409, res.text
     detail = res.json()["detail"]
-    assert detail["code"] == "orchestrator_unavailable"
-    assert orchestrator.NO_BUILTIN_ACCOUNT in detail["details"]
-    assert len(detail["details"]) > 1  # and the template's blockers
+    assert detail["code"] == "builtin_no_account"
+    assert detail["details"] == [orchestrator.NO_BUILTIN_ACCOUNT]
     put_setting(env, "orchestrator.runtime", "builtin")
     res = put_setting(env, "orchestrator.enabled", True)
     assert res.json()["detail"]["code"] == "builtin_no_account"
@@ -372,70 +371,14 @@ def test_auto_resolves_to_builtin_with_a_capable_account(
     assert pool["desired_replicas"] == 1
 
 
-def _nanoclaw_ready(env: Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    install = tmp_path / "nanoclaw"
-    install.mkdir()
-    monkeypatch.setattr(
-        app.state,
-        "settings",
-        replace(
-            app.state.settings,
-            nanoclaw_install_dir=str(install),
-            nanoclaw_instances_root="/tmp/argus-nc-instances",
-            nanoclaw_agent_image="nc-agent:1",
-        ),
-    )
-
-    async def ready(conn, settings, targets) -> bool:
-        return False  # ready, not sandboxed
-
-    monkeypatch.setattr(orchestrator, "pick_sandboxed", ready)
-
-
-def test_only_subscriptions_resolve_to_nanoclaw(
-    env: Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _nanoclaw_ready(env, monkeypatch, tmp_path)
+def test_subscription_only_account_cannot_enable_builtin_orchestrator(env: Env) -> None:
     add_account(
         env, "sub", kind="subscription", credential={"oauth_token": "sk-ant-oat-x"}
     )
-    enable(env)
-    assert system_pool(env)["runtime"] == "nanoclaw"
-
-
-def test_a_runtime_change_waits_for_the_orchestrator_to_stop(
-    env: Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _nanoclaw_ready(env, monkeypatch, tmp_path)
-    add_account(env, "a")
-    enable(env)
-    assert system_pool(env)["runtime"] == "builtin"
-
-    async def instance(state: str) -> None:
-        async with app.state.db.write() as tx:
-            await tx.conn.execute(
-                "INSERT INTO instances (id, pool, provider_ref, state, created_at,"
-                " terminated_at) VALUES ('i1', 'orchestrator', 'inprocess:i1', ?, ?, ?)"
-                " ON CONFLICT (id) DO UPDATE SET state = excluded.state,"
-                " terminated_at = excluded.terminated_at",
-                (
-                    state,
-                    "2026-11-01T00:00:00+00:00",
-                    "2026-11-01T00:01:00+00:00" if state == "terminated" else None,
-                ),
-            )
-
-    env.call(instance, "running")
-    res = put_setting(env, "orchestrator.runtime", "nanoclaw")
+    res = put_setting(env, "orchestrator.enabled", True)
     assert res.status_code == 409, res.text
-    assert res.json()["detail"]["code"] == "orchestrator_running"
-    assert system_pool(env)["runtime"] == "builtin"
-
-    env.call(instance, "terminated")
-    res = put_setting(env, "orchestrator.runtime", "nanoclaw")
-    assert res.status_code == 200, res.text
-    pool = system_pool(env)
-    assert (pool["runtime"], pool["target"]) == ("nanoclaw", "docker")
+    assert res.json()["detail"]["code"] == "builtin_no_account"
+    assert put_setting(env, "orchestrator.runtime", "nanoclaw").status_code == 422
 
 
 def test_only_enabling_writes_an_inprocess_pool(env: Env) -> None:

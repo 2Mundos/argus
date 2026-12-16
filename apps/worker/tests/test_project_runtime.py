@@ -631,48 +631,11 @@ async def test_missing_browser_fails_verification_and_holds_task_as_runtime_fail
             await db.close()
 
 
-async def test_nanoclaw_pool_preserved_and_unrelated_project_has_no_chromium_layer(
+async def test_unrelated_project_has_no_chromium_layer(
     tmp_path: Path,
 ) -> None:
-    """NanoClaw pools keep working with conditional browser preservation, while
-    unrelated projects without `chromium` get no Chromium or pnpm layers."""
+    """Unrelated projects without `chromium` get no Chromium or pnpm layers."""
     from argus_core.runtime import PrepareRequest
-
-    ncl_ref = "ghcr.io/2mundos/argus-nanoclaw-agent:v0.35.0"
-    ncl_id = "sha256:" + "9" * 64
-    ncl_dir = tmp_path / "ncl"
-    ncl_dir.mkdir()
-    db, manager, docker = await _setup_runtime_db(
-        ncl_dir,
-        project="argus",
-        spec=RuntimeSpec(components=_deployed_argus_components(with_pnpm=True)),
-        pool_runtime="nanoclaw",
-        base_ref=ncl_ref,
-        base_id=ncl_id,
-    )
-    try:
-        async with db.write() as tx:
-            first = await tasks_service.claim(tx, "agent-rt", [])
-        assert first is not None
-        await manager.prepare(
-            "agent-rt",
-            PrepareRequest(
-                task_id=first.id,
-                attempt=first.attempt,
-                host_id="daemon-native",
-                run_as="1000:1000",
-                base_ref=ncl_ref,
-                base_id=ncl_id,
-                platform="linux/amd64",
-            ),
-        )
-        assert await manager.work_once()
-        async with db.read() as conn:
-            view = await runtime_service.view(conn, "argus")
-        assert view.builds[0].state == "ready"
-        assert "if ! command -v chromium >/dev/null 2>&1" in docker.built_dockerfiles[0]
-    finally:
-        await db.close()
 
     unrel_dir = tmp_path / "unrelated"
     unrel_dir.mkdir()

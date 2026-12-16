@@ -11,7 +11,7 @@ from argus_api.fleet import service as fleet
 from argus_api.knowledge import service as kn
 from argus_api.main import app
 from argus_api.tasks import delivery
-from argus_core.fleet import NanoclawOptions, PoolUpsert
+from argus_core.fleet import PoolUpsert, WorkerOptions
 from argus_core.knowledge import ProjectUpsert
 from fastapi.testclient import TestClient
 from test_list_reads import create, ok, register
@@ -111,13 +111,12 @@ def test_stats_are_for_managers_and_the_pools_repository_is_labelled(
     worker = register(client)
     assert client.get("/api/projects/stats", headers=worker).status_code == 403
     pool = {
-        "runtime": "nanoclaw",
+        "runtime": "worker",
         "image": "i",
         "max_replicas": 1,
         "docker": {"runtime": "runsc"},
-        "nanoclaw": {
-            "install_dir": "/a",
-            "instances_root": "/b",
+        "worker": {
+            "workspaces_root": "/b",
             "agent_image": "x",
             "repositories": {"web": "https://git.example/a/web"},
         },
@@ -208,12 +207,10 @@ def test_repository_change_refuses_bad_input_without_writing(
 
 def pool(repos: dict[str, str]) -> PoolUpsert:
     return PoolUpsert(
-        runtime="nanoclaw",
+        runtime="worker",
         image="i",
         max_replicas=1,
-        nanoclaw=NanoclawOptions(
-            install_dir="/a", instances_root="/b", agent_image="x", repositories=repos
-        ),
+        worker=WorkerOptions(workspaces_root="/b", agent_image="x", repositories=repos),
     )
 
 
@@ -371,13 +368,12 @@ def test_a_valid_pool_mapping_still_stands_in_for_an_unusable_record(
     force_record(client, "legacy", LEGACY)
     force_record(client, "pooled", None)
     pool_body = {
-        "runtime": "nanoclaw",
+        "runtime": "worker",
         "image": "i",
         "max_replicas": 1,
         "docker": {"runtime": "runsc"},
-        "nanoclaw": {
-            "install_dir": "/a",
-            "instances_root": "/b",
+        "worker": {
+            "workspaces_root": "/b",
             "agent_image": "x",
             "repositories": {
                 "legacy": "https://git.example/a/fallback",

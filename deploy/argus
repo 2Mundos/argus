@@ -15,14 +15,11 @@ POLL=${ARGUS_POLL_INTERVAL:-1}
 SECRETS=/data/secrets.sops.yaml
 TTY=${ARGUS_TTY:-/dev/tty} # where questions are read from (tests point it at a file)
 
-# Local workers (docs/specs/local-workers.spec.md): the OneCLI gateway NanoClaw
-# needs, pinned by digest (1.43+ drops the secret-assignment API the channel uses).
-ONECLI_IMAGE=ghcr.io/onecli/onecli:1.42.0@sha256:8d4a3300e915259a2fcff13614ecd7394bfd35c75d6a64d69f28a28dd23f30fe
-ONECLI_DB_IMAGE=postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+# Leftover OneCLI gateway names from retired NanoClaw installs; used only for
+# cleanup on `worker remove --purge` and `uninstall`.
 GW=argus-onecli
 GW_DB=argus-onecli-db
 GW_NET=argus-onecli-control
-GW_API=http://127.0.0.1:10254
 
 # Backup and restore run in an Argus container as its user, so files keep the
 # volume's ownership. Backups are named argus-<UTC timestamp>-<version>.db and
@@ -61,106 +58,6 @@ print(os.path.getsize(db) if os.path.exists(db) else 0)
 print("yes" if os.path.exists("/data/secrets.sops.yaml") else "no")
 for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
     print(f)
-'
-
-# Pools that run from a launcher checkout (under ARGUS_DATA_HOME/nanoclaw/<v>/src).
-# `dirs ROOT` prints the install dirs the pool rows reference. `repoint ROOT SRC
-# HOST AGENT` moves every such pool to one release: install dir, host image and
-# agent image. `env` and every other field stay as stored.
-PY_POOLS='
-import datetime, json, os, sqlite3, sys
-if not os.path.exists("/data/argus.db"):
-    sys.exit(0)
-mode, root = sys.argv[1], sys.argv[2]
-db = sqlite3.connect("/data/argus.db", timeout=30)
-if not db.execute(
-    "SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?", ("table", "pools")
-).fetchone():
-    sys.exit(0)
-rows = db.execute("SELECT name, image, config FROM pools").fetchall()
-if mode == "dirs":
-    for _, _, cfg in rows:
-        d = (json.loads(cfg).get("nanoclaw") or {}).get("install_dir")
-        if d:
-            print(d)
-else:
-    src, host, agent = sys.argv[3:6]
-    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    with db:
-        for name, image, cfg in rows:
-            cfg = json.loads(cfg)
-            nc = cfg.get("nanoclaw") or {}
-            d = nc.get("install_dir") or ""
-            if not (d.startswith(root + "/") and d.endswith("/src")):
-                continue
-            if image == host and d == src and nc.get("agent_image") == agent:
-                continue
-            nc.update(install_dir=src, agent_image=agent)
-            db.execute(
-                "UPDATE pools SET image = ?, config = ?, updated_at = ? WHERE name = ?",
-                (host, json.dumps(cfg), now, name),
-            )
-'
-
-# Plans `argus worker migrate` from the API's own JSON (stdin: pools, accounts,
-# settings), one tab-separated line per fact:
-#   pool NAME NATIVE STATE ENGINES ACCOUNTS PROJECTS REPLICAS REASON
-#   put NATIVE JSON      (the PUT body of the native pool; only for STATE=migrate)
-#   note TEXT
-# STATE: migrate | done (native pool exists and the old one is at 0) | skip.
-PY_MIGRATE='
-import json, sys
-suffix, host_img, agent_img, ws, ckpt, wsr = sys.argv[1:7]
-d = json.load(sys.stdin)
-pools = {p["name"]: p for p in d.get("pools", [])}
-accounts = d.get("accounts", [])
-def tab(*f):
-    print("\t".join(str(x) for x in f))
-for name, p in sorted(pools.items()):
-    if p.get("runtime") != "nanoclaw":
-        continue
-    caps = p.get("capabilities") or []
-    engines = sorted({c.rsplit(":", 1)[1] for c in caps if c.startswith("nanoclaw:") and c.count(":") >= 3})
-    accts = [a for a in accounts if a.get("provider") in engines]
-    names = ",".join("%s(%s)" % (a["name"], a.get("kind", "?")) for a in accts) or "-"
-    nc = p.get("nanoclaw") or {}
-    repos = nc.get("repositories") or {}
-    projects = ",".join(sorted(repos)) or "any"
-    native = name + suffix
-    want = p.get("desired_replicas", 0)
-    eng = ",".join(engines) or "-"
-    if engines and set(engines) <= {"copilot"}:
-        tab("pool", name, native, "skip", eng, names, projects, want, "Copilot has no native engine (native-worker.spec.md non-goals)")
-        continue
-    if native in pools and want == 0:
-        tab("pool", name, native, "done", eng, names, projects, want, "already migrated")
-        continue
-    if "copilot" in engines:
-        tab("note", "pool %s also serves Copilot, which has no native engine; the native pool leaves it out" % name)
-    if any(a.get("provider") == "cursor" and a.get("kind") == "api_key" for a in accts):
-        tab("note", "pool %s serves Cursor api_key accounts; they lease to native workers through the key exchange (native-worker.spec.md 3.6)" % name)
-    ncaps = [("worker:" + c[len("nanoclaw:"):]) if c.startswith("nanoclaw:") else c for c in caps if not c.endswith(":copilot")]
-    for c in ("repository:write", "task-inputs"):
-        if c not in ncaps:
-            ncaps.append(c)
-    wopt = {"workspaces_root": ws, "agent_image": agent_img, "checkpoint_dir": ckpt, "workspace_recovery_dir": wsr, "keep_alive": nc.get("keep_alive", True)}
-    if repos:
-        wopt["repositories"] = repos
-    body = {"target": "docker", "runtime": "worker", "image": host_img, "capabilities": ncaps, "agents_per_instance": 1, "desired_replicas": 0, "max_replicas": max(1, p.get("max_replicas", 1)), "template": "native-worker", "worker": wopt}
-    tab("pool", name, native, "migrate", eng, names, projects, want, "system" if p.get("system") else "")
-    tab("put", native, json.dumps(body, separators=(",", ":")))
-def walk(x):
-    if isinstance(x, dict):
-        if "key" in x and "value" in x:
-            yield x["key"], x["value"]
-        for v in x.values():
-            yield from walk(v)
-    elif isinstance(x, list):
-        for v in x:
-            yield from walk(v)
-for k, v in walk(d.get("settings", {})):
-    if k in ("orchestrator.runtime", "execution.chains") and "nanoclaw" in json.dumps(v):
-        tab("note", "global setting %s still mentions nanoclaw; migrate does not change it" % k)
 '
 
 say() { printf '%s\n' "$*"; }
@@ -227,16 +124,11 @@ Usage: argus <command>
   logs [-f]          container logs
   down               stop and remove the container (never the volume)
   unlock             remove a stale lock left by a command that died
-  worker setup [--native|--nanoclaw] [--keep-nanoclaw] [-y]
-                     run workers on this machine (native argus-worker with the
-                     Credential Proxy by default; --nanoclaw selects the fallback;
-                     --keep-nanoclaw keeps NanoClaw pools and the OneCLI gateway)
+  worker setup [-y]  run native argus-worker with the Credential Proxy on this machine
   worker status      what `worker setup` set up
-  worker migrate [--apply] [-y]
-                     plan moving NanoClaw pools to native worker pools (dry run);
-                     --apply does it, then scales the old pools to 0 (nothing is deleted)
+  worker migrate     check for legacy worker migration (no-op; NanoClaw is removed)
   worker remove [--purge]
-                     undo `worker setup` (--purge also deletes workspaces, gateway data, and checkouts)
+                     undo `worker setup` (--purge also deletes workspaces, leftover gateway data, and checkouts)
   uninstall [--keep-data] [-y]
                      remove everything the launcher created (--keep-data keeps
                      the volumes and config for a later `argus up`)
@@ -392,20 +284,15 @@ recipient() {
 desktop_engine() { docker info --format '{{.OperatingSystem}}' 2>/dev/null | grep -qi 'docker desktop'; }
 bridge_ip() { docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'; }
 
-# -- local workers (docs/specs/local-workers.spec.md) ---------------------------
+# -- local workers (docs/specs/native-worker.spec.md) ---------------------------
 
-# ARGUS_WORKER_MODE: '' runs NanoClaw, `native` runs argus-worker, `coexist` runs
-# both (opt-in with `worker setup --native --keep-nanoclaw`, native-worker.spec.md 3.3).
-nanoclaw_enabled() { [ "$ARGUS_WORKERS" = 1 ] && [ "$ARGUS_WORKER_MODE" != native ]; }
-native_enabled() {
-	[ "$ARGUS_WORKERS" = 1 ] && { [ "$ARGUS_WORKER_MODE" = native ] || [ "$ARGUS_WORKER_MODE" = coexist ]; }
-}
+native_enabled() { [ "$ARGUS_WORKERS" = 1 ]; }
 
-worker_image() { printf '%s/argus-nanoclaw-%s:%s' "${ARGUS_IMAGE%/*}" "$1" "${2:-$ARGUS_VERSION}"; }
 native_agent_image() { printf '%s/argus-worker-agent:%s' "${ARGUS_IMAGE%/*}" "${1:-$ARGUS_VERSION}"; }
 native_host_image() { printf '%s/argus-worker:%s' "${ARGUS_IMAGE%/*}" "${1:-$ARGUS_VERSION}"; }
 nc_root() { printf '%s/nanoclaw' "$ARGUS_DATA_HOME"; }
-nc_src() { printf '%s/%s/src' "$(nc_root)" "$1"; }
+seccomp_root() { printf '%s/security' "$ARGUS_DATA_HOME"; }
+native_codex_seccomp_path() { printf '%s/%s/argus-codex-worker.seccomp.json' "$(seccomp_root)" "${1:-$ARGUS_VERSION}"; }
 ws_root() { printf '%s/workspaces' "$ARGUS_DATA_HOME"; }
 # The native worker's checkpoint store and task workspace recovery store
 # (task-checkpoint.spec.md, task-workspace-recovery.spec.md): siblings of the
@@ -508,7 +395,7 @@ ensure_native_worker_venv() {
 			die "the worker venv $venv is version '$(native_venv_version "$venv")', not $want, and the wheelhouse of $v could not be downloaded ($url); check the network and retry, or remove the venv ($venv) to use argus-worker from PATH"
 		fi
 		[ -n "$(command -v argus-worker 2>/dev/null)" ] ||
-			die "argus-worker was not found on PATH and no worker wheelhouse of $v could be downloaded ($url); install it from an Argus checkout with \`uv tool install ./apps/worker\` and rerun \`argus worker setup --native\`"
+			die "argus-worker was not found on PATH and no worker wheelhouse of $v could be downloaded ($url); install it from an Argus checkout with \`uv tool install ./apps/worker\` and rerun \`argus worker setup\`"
 		say "Using argus-worker from PATH: no worker wheelhouse of $v for this machine."
 		return 0
 	fi
@@ -551,11 +438,29 @@ native_worker_venv_commit() {
 	rm -rf "$venv".next-*
 }
 
+# Extract the Codex seccomp profile bundled inside argus-worker-agent into
+# $ARGUS_DATA_HOME/security/<version>/argus-codex-worker.seccomp.json.
+# Non-fatal when the image does not carry one: Codex stays refused fail-closed.
+extract_native_codex_seccomp() {
+	ref=$1
+	v=$2
+	dst=$(native_codex_seccomp_path "$v")
+	[ ! -e "$dst" ] || return 0
+	mkdir -p "$(dirname "$dst")"
+	part=$dst.part.$$
+	if docker run --rm --entrypoint cat "$ref" /usr/local/lib/argus/argus-codex-worker.seccomp.json >"$part" 2>/dev/null && [ -s "$part" ]; then
+		mv "$part" "$dst"
+	else
+		rm -f "$part"
+	fi
+}
+
 prepare_native_workers() {
 	v=$1
 	ref=$(native_agent_image "$v")
 	ensure_native_agent_image "$ref" "$v"
 	ensure_native_worker_venv "$v"
+	extract_native_codex_seccomp "$ref" "$v"
 	mkdir -p "$(ws_root)" "$(ckpt_root)" "$(wsr_root)"
 	# argus-worker refuses a checkpoint store other users can open.
 	chmod 700 "$(ckpt_root)"
@@ -590,20 +495,6 @@ admin_token() {
 	fi
 }
 
-# Print the NanoClaw deprecation notice once per run when a NanoClaw pool exists
-# (native-worker.spec.md 3.6). The text is the API's shared definition, lifted from
-# the pool views; a stopped Argus or an unreadable pool list prints nothing.
-nanoclaw_notice() {
-	[ -z "${NANOCLAW_NOTICED:-}" ] || return 0
-	[ "${HAVE_CONFIG:-0}" = 1 ] || return 0
-	tok=$(admin_token) && [ -n "$tok" ] || return 0
-	pools=$(curl -fsS -H "Authorization: Bearer $tok" "http://127.0.0.1:$ARGUS_PORT/api/pools" 2>/dev/null) || return 0
-	msg=$(printf '%s' "$pools" | sed -n 's/.*"code":"nanoclaw_deprecated","message":"\([^"]*\)".*/\1/p' | head -n 1)
-	[ -n "$msg" ] || return 0
-	NANOCLAW_NOTICED=1
-	say "Notice: $msg"
-}
-
 # Create/update the native pool and mint a one-time bootstrap token via the API.
 native_provision_pool_and_token() {
 	tok=$(admin_token)
@@ -630,10 +521,10 @@ native_provision_pool_and_token() {
 }
 
 # Codex needs the bwrap sandbox profile on the agent container (native-worker.spec.md 3.9).
-# Prints the absolute seccomp path of the running release when the installed checkout's
-# file validates; otherwise prints the reason and fails. Never a partial profile.
+# Prints the absolute seccomp path of the running release when the extracted file
+# validates; otherwise prints the reason and fails. Never a partial profile.
 native_codex_seccomp() {
-	f=$(nc_src "$ARGUS_VERSION")/security/argus-codex-worker.seccomp.json
+	f=$(native_codex_seccomp_path "$ARGUS_VERSION")
 	if [ ! -f "$f" ] || [ ! -r "$f" ]; then
 		printf 'seccomp profile missing or unreadable: %s' "$f"
 		return 1
@@ -670,7 +561,7 @@ native_worker_start() {
 	native_worker_venv_commit
 	worker_bin=$(native_worker_bin)
 	[ -n "$worker_bin" ] ||
-		die "argus-worker was not found on PATH; install it from an Argus checkout with \`uv tool install ./apps/worker\` and rerun \`argus worker setup --native\`"
+		die "argus-worker was not found on PATH; install it from an Argus checkout with \`uv tool install ./apps/worker\` and rerun \`argus worker setup\`"
 	if [ "$worker_bin" = "$(native_venv)/bin/argus-worker" ] && [ "$(native_venv_version "$(native_venv)")" != "${ARGUS_VERSION#v}" ]; then
 		die "the worker venv $(native_venv) is version '$(native_venv_version "$(native_venv)")', not ${ARGUS_VERSION#v}; run \`argus up\` to rebuild it from the ${ARGUS_VERSION} release"
 	fi
@@ -718,242 +609,30 @@ explain_native_workers() {
 	cat <<EOF
 Native workers run coding agents in ephemeral Docker containers on this machine:
   - Runs argus-worker as a host process (no Docker socket inside any container), from a private venv ($(native_venv)) installed offline from the $ARGUS_VERSION release wheelhouse with uv.
-  - Enables the Credential Proxy inside Argus (no OneCLI or PostgreSQL).
-  - Enables Codex only when the release's seccomp profile ($(nc_src "$ARGUS_VERSION")/security/argus-codex-worker.seccomp.json) validates; otherwise Codex stays refused (see \`argus worker status\`).
+  - Enables the Credential Proxy inside Argus.
+  - Enables Codex only when the release's seccomp profile ($(native_codex_seccomp_path "$ARGUS_VERSION")) validates; otherwise Codex stays refused (see \`argus worker status\`).
   - Uses the worker agent image $(native_agent_image) (pulled from the release registry, or built locally with \`deploy/worker-agent/build.sh $(native_agent_image)\` when it is not published).
 EOF
 }
 
-explain_coexist() {
-	cat <<EOF
-With --keep-nanoclaw, NanoClaw stays as it is:
-  - The OneCLI gateway ($GW, $GW_DB) is kept, or started if missing, and its token is checked first.
-  - NanoClaw pools, their settings and the $ARGUS_VERSION NanoClaw images and checkout stay; no pool or chain is changed.
-EOF
-}
-
-# Prints why workers cannot run under ARGUS_DATA_HOME, if they cannot (3.2).
-data_home_problem() {
-	root=$(nc_root)
-	[ "${#root}" -gt 54 ] || return 1
-	printf 'the instances root %s/i is longer than 56 characters; set ARGUS_DATA_HOME in %s to a shorter path' "$root" "$CONF"
-}
-
-# Pull a version's worker images and put its checkout on the host (3.1, 3.2).
-prepare_workers() {
-	v=$1
-	root=$(nc_root)
-	! why=$(data_home_problem) || die "$why"
-	for kind in host agent; do
-		ref=$(worker_image "$kind" "$v")
-		ensure_image "$ref" 2>/dev/null ||
-			die "no worker image $ref (releases before local workers have none); \`argus update\` to a newer release, or \`argus worker remove\` to run $v without workers"
-	done
-	mkdir -p "$root/i"
-	if [ ! -d "$(nc_src "$v")" ]; then
-		say "Copying the NanoClaw checkout for $v to $root/$v..."
-		part=$root/.$v.part.$$
-		rm -rf "$part"
-		mkdir -p "$part"
-		cid=$(docker create "$(worker_image host "$v")")
-		if ! docker cp "$cid:/opt/nanoclaw" "$part/src" >/dev/null; then
-			docker rm "$cid" >/dev/null
-			rm -rf "$part"
-			die "could not copy the NanoClaw checkout out of $(worker_image host "$v")"
-		fi
-		docker rm "$cid" >/dev/null
-		mv "$part" "$root/$v"
-	fi
-}
-
-# A new install's default worker path is native and subscription-capable. Keep
-# this separate from the explicit NanoClaw fallback setup above: no existing
-# pools or workspaces are migrated during first-run setup.
+# A new install's default worker path is native and subscription-capable.
 prepare_initial_native_workers() {
 	native_proxy_require_engine
 	prepare_native_workers "$1"
 }
-
-# Move the pools that run from a launcher checkout to the current version's
-# release, in the stopped database of IMAGE. A failure only warns: the prune
-# below keeps whatever a pool still references.
-repoint_pools() {
-	nanoclaw_enabled || return 0
-	with_volume "$1" python -c "$PY_POOLS" repoint "$(nc_root)" "$(nc_src "$ARGUS_VERSION")" \
-		"$(worker_image host)" "$(worker_image agent)" ||
-		say "argus: could not repoint the worker pools to $ARGUS_VERSION; their checkouts are kept" >&2
-}
-
-# Source paths every running container mounts, one per line.
-running_mount_sources() {
-	for id in $(docker ps -q); do
-		docker container inspect -f '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' "$id"
-	done
-}
-
-# Keep this version's checkout, any a pool row still references and any a
-# running container still mounts, once the version is the one in use. Without
-# the pool or mount list, remove nothing. Removal is best-effort: a leftover
-# that cannot be removed is reported and never fails the update.
-prune_checkouts() {
-	root=$(nc_root)
-	[ -d "$root" ] || return 0
-	if ! used=$(docker exec "$ARGUS_CONTAINER" python -c "$PY_POOLS" dirs "$root"); then
-		say "argus: could not list the checkouts the pools use; keeping them all" >&2
-		return 0
-	fi
-	if ! mounted=$(running_mount_sources); then
-		say "argus: could not list the checkouts running containers mount; keeping them all" >&2
-		return 0
-	fi
-	used="$used
-$mounted"
-	for d in "$root"/v* "$root"/.v*; do
-		[ -e "$d" ] || continue
-		[ "$d" != "$root/$1" ] || continue
-		case "
-$used
-" in *"
-$d/"* | *"
-$d
-"*) continue ;; esac
-		run_step "remove the old checkout $d" rm -rf "$d"
-		[ "$STEP_OK" = 1 ] || [ ! -e "$d" ] || {
-			owner=$(stat -c %U "$d" 2>/dev/null || stat -f %Su "$d" 2>/dev/null || echo unknown)
-			say "argus: $d is owned by $owner; remove it as that owner (the update itself succeeded)" >&2
-		}
-	done
-	return 0
-}
-
-random_hex() { od -An -tx1 -N24 /dev/urandom | tr -d ' \n'; }
 
 # Same label as the Argus container; marks gateway objects the launcher created.
 launcher_owned_gateway() {
 	docker "$1" inspect -f "{{index $2 \"io.argus.launcher\"}}" "$3" 2>/dev/null || true
 }
 
-# The OneCLI gateway and its database (3.3). Idempotent.
-gateway_up() {
-	genv=$ARGUS_HOME/onecli.env
-	if [ ! -s "$genv" ]; then
-		pw=$(random_hex)
-		part=$genv.part.$$
-		(
-			umask 077
-			printf '%s\n' "POSTGRES_USER=onecli" "POSTGRES_DB=onecli" "POSTGRES_PASSWORD=$pw" \
-				"DATABASE_URL=postgresql://onecli:$pw@$GW_DB:5432/onecli" \
-				"NEXTAUTH_SECRET=$(random_hex)" >"$part"
-		)
-		mv "$part" "$genv"
-	fi
-	if ! docker network inspect "$GW_NET" >/dev/null 2>&1; then
-		docker network create --label io.argus.launcher=1 "$GW_NET" >/dev/null
-	fi
-	if ! docker container inspect "$GW_DB" >/dev/null 2>&1; then
-		docker run -d --name "$GW_DB" --restart unless-stopped --network "$GW_NET" \
-			--label io.argus.launcher=1 -v argus-onecli-pg:/var/lib/postgresql --env-file "$genv" \
-			"$ONECLI_DB_IMAGE" >/dev/null
-	fi
-	start=$(date +%s)
-	until docker exec "$GW_DB" pg_isready -U onecli >/dev/null 2>&1; do
-		[ $(($(date +%s) - start)) -lt "$READY_TIMEOUT" ] ||
-			die "the gateway database did not start; see \`docker logs $GW_DB\`"
-		sleep "$POLL"
-	done
-	if ! docker container inspect "$GW" >/dev/null 2>&1; then
-		# The management API (10254) stays on loopback and the private network;
-		# agents reach the proxy (10255) as host.docker.internal (runbook 3).
-		# The alias is the private Docker name Argus accepts for the admin API
-		# (http://onecli:10254 on a user-defined network).
-		set -- run -d --name "$GW" --restart unless-stopped --network "$GW_NET" \
-			--label io.argus.launcher=1 --network-alias onecli \
-			--add-host host.docker.internal:host-gateway \
-			-p 127.0.0.1:10254:10254 -p 127.0.0.1:10255:10255 \
-			-v argus-onecli-data:/app/data --env-file "$genv" \
-			-e APP_URL=http://127.0.0.1:10254 -e GATEWAY_API_URL=http://127.0.0.1:10255 \
-			-e INTERNAL_API_URL=http://localhost:10254
-		desktop_engine || set -- "$@" -p "$(bridge_ip):10255:10255"
-		docker "$@" "$ONECLI_IMAGE" >/dev/null
-	fi
-}
-
-# The token workers use against the gateway's agents endpoint: the operator's
-# API key from $ARGUS_HOME/onecli-api-key, else ONECLI_API_KEY in $ARGUS_EXTRA_ENV.
-# Empty means the gateway runs without login.
-gateway_token() {
-	if [ -s "$ARGUS_HOME/onecli-api-key" ]; then
-		tr -d ' \r\n' <"$ARGUS_HOME/onecli-api-key"
-	elif [ -s "$ARGUS_EXTRA_ENV" ]; then
-		sed -n 's/^ONECLI_API_KEY=//p' "$ARGUS_EXTRA_ENV" | tail -n 1
-	fi
-}
-
-# GET /api/agents with the workers' token; prints the HTTP status (000: no answer).
-gateway_agents_status() {
-	tok=$(gateway_token)
-	set -- -s -o /dev/null -w '%{http_code}'
-	[ -z "$tok" ] || set -- "$@" -H "Authorization: Bearer $tok"
-	curl "$@" "$GW_API/api/agents" 2>/dev/null || true
-}
-
-# Refuse to wire workers to a gateway they cannot authenticate against: every
-# lease would fail with a 401 and tasks would wait for an account forever.
-gateway_verify() {
-	start=$(date +%s)
-	code=$(gateway_agents_status)
-	while [ "$code" = 000 ] || [ -z "$code" ]; do
-		[ $(($(date +%s) - start)) -lt "$READY_TIMEOUT" ] ||
-			die "the gateway did not answer at $GW_API; see \`docker logs $GW\`"
-		sleep "$POLL"
-		code=$(gateway_agents_status)
-	done
-	case $code in 2??) return 0 ;; esac
-	counts=$(docker exec "$GW_DB" psql -U onecli -d onecli -tA -F ' ' -c \
-		'select (select count(*) from users), (select count(*) from api_keys)' 2>/dev/null || true)
-	if [ "$counts" = "0 0" ]; then
-		die "the gateway has no users and no API keys, so workers could not lease accounts (HTTP $code).
-Open $GW_API in a browser, create the first user, copy its API key into
-$ARGUS_HOME/onecli-api-key, then run \`argus worker setup\` again."
-	fi
-	die "the gateway rejected the workers' token (HTTP $code from $GW_API/api/agents).
-Put a valid OneCLI API key in $ARGUS_HOME/onecli-api-key and run \`argus worker setup\` again."
-}
-
-# What a version needs before Argus stops: each enabled runtime's images and
-# checkouts. With NanoClaw on, `up` (WITH_GATEWAY=1) also starts and checks the gateway.
+# What a version needs before Argus stops: the native worker image, venv and seccomp profile.
 prepare_enabled_workers() {
 	! native_enabled || prepare_native_workers "$1"
-	if nanoclaw_enabled; then
-		if [ "${2:-}" = gateway ]; then
-			worker_steps "$1"
-		else
-			prepare_workers "$1"
-		fi
-	fi
-}
-
-# Everything `worker setup` needs for a version: images, checkout, gateway.
-worker_steps() {
-	prepare_workers "$1"
-	say "Starting the gateway..."
-	gateway_up
-	say "Checking the gateway accepts the workers' token..."
-	gateway_verify
-}
-
-explain_workers() {
-	cat <<EOF
-Workers run coding agents in Docker on this machine:
-  - Argus gets the Docker socket: ROOT-EQUIVALENT on this Docker host.
-  - Pulls the worker images for $ARGUS_VERSION (about 7 GB) and starts the
-    OneCLI gateway ($GW, $GW_DB) on loopback and a private network.
-EOF
 }
 
 # Self-contained cleanup of launcher-owned argus-onecli* containers, network and
 # volumes left behind by older NanoClaw installs (native-worker spec 3.6 item 7).
-# Independent of gateway_up and API fleet/onecli_cleanup.py.
 remove_onecli_containers() {
 	for c in "$GW" "$GW_DB"; do
 		if docker container inspect "$c" >/dev/null 2>&1; then
@@ -990,41 +669,9 @@ gateway_down() {
 	remove_onecli_containers
 }
 
-# Best-effort gateway teardown for migrate: only gateway objects the launcher
-# created (io.argus.launcher=1). Pre-existing or external gateways stay, with a note.
-gateway_down_best_effort() {
-	for c in "$GW" "$GW_DB"; do
-		if ! docker container inspect "$c" >/dev/null 2>&1; then
-			continue
-		fi
-		case $(launcher_owned_gateway container .Config.Labels "$c") in
-		1)
-			docker stop "$c" >/dev/null 2>&1 && docker rm "$c" >/dev/null 2>&1 ||
-				say "Note: could not remove the gateway container $c; left in place."
-			;;
-		*)
-			say "Note: the gateway container $c was not created by the launcher; left in place."
-			;;
-		esac
-	done
-	if ! docker network inspect "$GW_NET" >/dev/null 2>&1; then
-		return 0
-	fi
-	case $(launcher_owned_gateway network .Labels "$GW_NET") in
-	1)
-		docker network rm "$GW_NET" >/dev/null 2>&1 ||
-			say "Note: the network $GW_NET still has attached containers; left in place (remove it once they are gone)."
-		;;
-	*)
-		say "Note: the network $GW_NET was not created by the launcher; left in place."
-		;;
-	esac
-}
-
 # (Re)start Argus from the config and wait for it.
 restart_argus() {
 	stop_and_remove
-	repoint_pools "$(image)"
 	start_container
 	if ! wait_ready; then
 		print_failure
@@ -1067,21 +714,6 @@ start_container() {
 				-e "ARGUS_CREDENTIAL_PROXY_ADVERTISE=$advertise" \
 				-e "ARGUS_WORKER_WORKSPACES_ROOT=$ws" \
 				-e "ARGUS_WORKER_AGENT_IMAGE=$(native_agent_image)"
-		fi
-		if nanoclaw_enabled; then
-			# The settings provision.sh prints, for this version's images and checkout.
-			root=$(nc_root)
-			set -- "$@" -v "$root:$root" \
-				-e "ARGUS_NANOCLAW_INSTALL_DIR=$(nc_src "$ARGUS_VERSION")" \
-				-e "ARGUS_NANOCLAW_INSTANCES_ROOT=$root/i" \
-				-e "ARGUS_NANOCLAW_HOST_IMAGE=$(worker_image host)" \
-				-e "ARGUS_NANOCLAW_AGENT_IMAGE=$(worker_image agent)" \
-				-e "ARGUS_NANOCLAW_ONECLI_URL=http://onecli:10254" \
-				-e "ARGUS_NANOCLAW_NETWORK=$GW_NET" \
-				-e ARGUS_NANOCLAW_ALLOW_DOCKER_SOCKET=true \
-				-e ARGUS_NANOCLAW_DOCKER_SOCKET=/var/run/docker.sock \
-				-e "ARGUS_NANOCLAW_USER=$(id -u):$(id -g)" \
-				-e "ARGUS_NANOCLAW_GROUP_ADD=$gid"
 		fi
 	fi
 	say "Starting Argus $ARGUS_VERSION..."
@@ -1295,7 +927,7 @@ cmd_up() {
 			workers_failed=1
 		fi
 	else
-		prepare_enabled_workers "$ARGUS_VERSION" gateway
+		prepare_enabled_workers "$ARGUS_VERSION"
 	fi
 	save_config
 	! native_enabled || native_worker_stop
@@ -1305,7 +937,6 @@ cmd_up() {
 	if newest=$(latest_version 2>/dev/null) && version_lt "$ARGUS_VERSION" "$newest"; then
 		say "Argus $newest is available: run \`argus update\`."
 	fi
-	nanoclaw_notice
 	if [ "$workers_failed" = 1 ]; then
 		REPORTED=1
 		say "Argus runs without workers because native setup failed (above); fix that and run \`argus worker setup\`." >&2
@@ -1313,7 +944,7 @@ cmd_up() {
 	elif [ "$want_workers" = 1 ]; then
 		say "Native workers are set up (argus-worker running on this host; pool: native)."
 	elif [ "$want_workers" = 0 ]; then
-		say "Workers are not set up, so tasks cannot run yet: run \`argus worker setup\` when you want native workers, or \`argus worker setup --nanoclaw\` for the NanoClaw fallback."
+		say "Workers are not set up, so tasks cannot run yet: run \`argus worker setup\` when you want native workers."
 	fi
 }
 
@@ -1396,12 +1027,10 @@ cmd_apply_update() {
 	say "Backed up the database: $backup"
 	ARGUS_VERSION=$target
 	save_config
-	repoint_pools "$old_image"
 	start_container
 	if wait_ready; then
 		rm -f "$self.prev"
 		! native_enabled || native_worker_start
-		! nanoclaw_enabled || prune_checkouts "$target"
 		print_access
 		return 0
 	fi
@@ -1455,7 +1084,6 @@ cmd_restore() {
 	restore_offline "$cur_image" "$name"
 	ARGUS_VERSION=$version
 	save_config
-	repoint_pools "$cur_image"
 	start_container
 	if ! wait_ready; then
 		print_failure
@@ -1473,60 +1101,24 @@ cmd_worker() {
 	status) worker_status ;;
 	migrate) worker_migrate "$@" ;;
 	remove) worker_remove "$@" ;;
-	*) die "usage: argus worker setup [--native|--nanoclaw] [--keep-nanoclaw] [-y] | status | migrate [--apply] [-y] | remove [--purge]" ;;
+	*) die "usage: argus worker setup [-y] | status | migrate | remove [--purge]" ;;
 	esac
 }
 
 worker_setup() {
 	assume_yes=0
-	native=1
-	native_explicit=0
-	keep=0
 	for a in "$@"; do
 		case $a in
 		-y | --yes) assume_yes=1 ;;
-		--native) native=1; native_explicit=1 ;;
-		--nanoclaw) native=0 ;;
-		--keep-nanoclaw) keep=1 ;;
+		--native) ;;
 		*) die "worker setup: unknown argument $a" ;;
 		esac
 	done
-	[ "$keep" = 0 ] || [ "$native" = 1 ] || die "worker setup: --keep-nanoclaw needs native mode"
-	if [ "$native" = 1 ]; then
-		# On the default path, preserve an existing NanoClaw install as a fallback.
-		# Setup itself never migrates pools, chains, or workspace data.
-		if [ "$native_explicit" = 0 ] && [ "$keep" = 0 ]; then
-			load_config
-			if [ "$ARGUS_WORKERS" = 1 ] && nanoclaw_enabled; then keep=1; fi
-		fi
-		native_worker_setup "$assume_yes" "$keep"
-		return
-	fi
-	take_lock
-	load_config
-	[ "$HAVE_CONFIG" = 1 ] || die "no install found at $ARGUS_HOME; run \`argus up\` first"
-	if [ "$assume_yes" != 1 ]; then
-		have_tty || die "no terminal to confirm on; rerun with -y"
-		explain_workers
-		printf 'Continue? [y/N] '
-		read -r ans <"$TTY"
-		case $ans in y | Y | yes) ;; *) die "cancelled" ;; esac
-	fi
-	native_worker_stop
-	worker_steps "$ARGUS_VERSION"
-	ARGUS_DOCKER=1
-	ARGUS_WORKERS=1
-	ARGUS_WORKER_MODE=
-	save_config
-	restart_argus
-	say "Workers are set up. In the dashboard: Agents > New worker > \"NanoClaw, host Docker socket\"."
+	native_worker_setup "$assume_yes"
 }
 
-# KEEP=1 (--keep-nanoclaw) adds the native worker next to NanoClaw: the gateway,
-# NanoClaw pools and their settings stay; nothing is routed to the native pool.
 native_worker_setup() {
 	assume_yes=$1
-	keep=${2:-0}
 	take_lock
 	load_config
 	[ "$HAVE_CONFIG" = 1 ] || die "no install found at $ARGUS_HOME; run \`argus up\` first"
@@ -1534,223 +1126,44 @@ native_worker_setup() {
 	if [ "$assume_yes" != 1 ]; then
 		have_tty || die "no terminal to confirm on; rerun with -y"
 		explain_native_workers
-		[ "$keep" != 1 ] || explain_coexist
 		printf 'Continue? [y/N] '
 		read -r ans <"$TTY"
 		case $ans in y | Y | yes) ;; *) die "cancelled" ;; esac
 	fi
 	# Everything that can fail before Argus restarts: a failure leaves the install as it was.
 	prepare_native_workers "$ARGUS_VERSION"
-	if [ "$keep" = 1 ]; then
-		worker_steps "$ARGUS_VERSION"
-	fi
 	native_worker_stop
-	[ "$keep" = 1 ] || gateway_down
-	ARGUS_DOCKER=1
-	ARGUS_WORKERS=1
-	if [ "$keep" = 1 ]; then
-		ARGUS_WORKER_MODE=coexist
-	else
-		ARGUS_WORKER_MODE=native
-	fi
-	save_config
-	restart_argus
-	native_worker_start
-	if [ "$keep" = 1 ]; then
-		say "Native worker is set up next to NanoClaw (pool: native; NanoClaw pools and the gateway are unchanged)."
-		say "No execution chain uses it yet; add a \"runtime\": \"worker\" alternative to pilot it. \`argus worker setup --nanoclaw -y\` goes back to NanoClaw only."
-	else
-		say "Native worker is set up (argus-worker running on this host; pool: native)."
-	fi
-}
-
-# -- worker migrate (native-worker.spec.md 3.3) ---------------------------------
-
-# A native pool serves the same work as the NanoClaw pool it replaces; the old
-# name plus this suffix lets both exist during the cycle.
-MIGRATE_SUFFIX=-native
-
-# migrate_api METHOD PATH [JSON]: the response body, failing on a non-2xx answer.
-migrate_api() {
-	m=$1
-	path=$2
-	if [ $# -ge 3 ]; then
-		curl -fsS -X "$m" -H "Authorization: Bearer $MIGRATE_TOKEN" -H "Content-Type: application/json" \
-			-d "$3" "http://127.0.0.1:$ARGUS_PORT$path"
-	else
-		curl -fsS -H "Authorization: Bearer $MIGRATE_TOKEN" "http://127.0.0.1:$ARGUS_PORT$path"
-	fi
-}
-
-# The plan lines of PY_MIGRATE for this install, or a failure with nothing changed.
-migrate_plan() {
-	pools=$(migrate_api GET /api/pools) || return 1
-	accts=$(migrate_api GET /api/accounts) || accts='[]'
-	sett=$(migrate_api GET /api/settings) || sett='{}'
-	printf '{"pools":%s,"accounts":%s,"settings":%s}' "$pools" "$accts" "$sett" |
-		docker exec -i "$ARGUS_CONTAINER" python -c "$PY_MIGRATE" "$MIGRATE_SUFFIX" \
-			"$(native_host_image)" "$(native_agent_image)" "$(ws_root)" \
-			"$(ckpt_root)" "$(wsr_root)"
-}
-
-migrate_native_setup() {
-	native_proxy_require_engine
-	prepare_native_workers "$ARGUS_VERSION"
-	native_worker_stop
+	gateway_down
 	ARGUS_DOCKER=1
 	ARGUS_WORKERS=1
 	ARGUS_WORKER_MODE=native
 	save_config
 	restart_argus
 	native_worker_start
-}
-
-migrate_rollback_hint() {
-	say "To roll back: \`argus worker remove\` stops the native worker, then scale each old pool back (dashboard Pools, or POST /api/pools/<name>/scale). Nothing was deleted." >&2
+	say "Native worker is set up (argus-worker running on this host; pool: native)."
 }
 
 worker_migrate() {
-	apply=0
-	assume_yes=0
 	for a in "$@"; do
 		case $a in
-		--apply) apply=1 ;;
-		-y | --yes) assume_yes=1 ;;
+		--apply | -y | --yes) ;;
 		*) die "worker migrate: unknown argument $a" ;;
 		esac
 	done
-	[ "$apply" != 1 ] || take_lock
 	load_config
 	[ "$HAVE_CONFIG" = 1 ] || die "no install found at $ARGUS_HOME; run \`argus up\` first"
-	MIGRATE_TOKEN=$(admin_token)
-	[ -n "$MIGRATE_TOKEN" ] || die "no admin token found to read the pools"
-	plan=$(migrate_plan) || die "could not read the pools from Argus; nothing was changed"
-
-	blocked=
-	if desktop_engine; then
-		blocked="Docker Desktop: no single address reaches the Credential Proxy from the host worker and task containers (native-worker.spec.md 4)"
-	fi
-	agent_img=$(native_agent_image)
-
-	say "NanoClaw pools and their native equivalents (name suffix $MIGRATE_SUFFIX):"
-	n_migrate=0
-	n_pools=0
-	TAB=$(printf '\t')
-	while IFS=$TAB read -r kind a1 a2 a3 a4 a5 a6 a7 a8; do
-		case $kind in
-		pool)
-			n_pools=$((n_pools + 1))
-			case $a3 in
-			migrate) say "  $a1 -> $a2: engines $a4; accounts $a5; projects $a6; replicas $a7, native pool starts at 0" ;;
-			done) say "  $a1 -> $a2: already migrated" ;;
-			*) say "  $a1: not migratable: $a8 (engines $a4)" ;;
-			esac
-			;;
-		note) say "  note: $a1" ;;
-		esac
-	done <<EOF
-$plan
-EOF
-	[ "$n_pools" -gt 0 ] || say "  no NanoClaw pools"
-	docker image inspect "$agent_img" >/dev/null 2>&1 ||
-		say "  note: the agent image $agent_img is not on this host; apply pulls it, or build it with deploy/worker-agent/build.sh $agent_img"
-	say "Execution chains, project settings and orchestrator.runtime are not changed (only global settings are scanned for NanoClaw)."
-	if [ -n "$blocked" ]; then
-		say "Blocked: $blocked"
-		[ "$apply" != 1 ] || die "cannot migrate; nothing was changed"
-	fi
-	if [ "$apply" != 1 ]; then
-		say "Dry run: nothing was changed. \`argus worker migrate --apply\` does it."
-		return 0
-	fi
-	n_migrate=$(printf '%s\n' "$plan" | awk -F'\t' '$1 == "pool" && $4 == "migrate"' | wc -l | tr -d ' ')
-	if [ "$n_migrate" = 0 ]; then
-		say "Nothing to migrate."
-		return 0
-	fi
-	if [ "$assume_yes" != 1 ]; then
-		have_tty || die "no terminal to confirm on; rerun with -y"
-		say "Applying runs the native worker setup if needed, registers the native pools, scales the old pools to 0, then removes the launcher's OneCLI gateway if nothing else is attached."
-		printf 'Continue? [y/N] '
-		read -r ans <"$TTY"
-		case $ans in y | Y | yes) ;; *) die "cancelled" ;; esac
-	fi
-
-	if ! native_enabled; then
-		run_step "set up the native worker" migrate_native_setup
-		if [ "$STEP_OK" != 1 ]; then
-			migrate_rollback_hint
-			die "native setup failed; the old pools are unchanged"
-		fi
-		load_config
-		MIGRATE_TOKEN=$(admin_token)
-	fi
-	native_worker_pid >/dev/null || native_worker_start
-
-	# Native pools first, at 0 replicas; every old pool is untouched so far.
-	while IFS=$TAB read -r kind a1 a2; do
-		[ "$kind" = put ] || continue
-		migrate_api PUT "/api/pools/$a1" "$a2" >/dev/null || {
-			migrate_rollback_hint
-			die "could not register the native pool $a1; the old pools are unchanged"
-		}
-	done <<EOF
-$plan
-EOF
-	# Only a ready native pool lets its old pool go to 0. A system pool is not
-	# scaled (it follows orchestrator.enabled/runtime). One failure does not skip
-	# the others; each pool's outcome is printed.
-	n_failed=0
-	n_system=0
-	while IFS=$TAB read -r kind a1 a2 a3 a4 a5 a6 a7 a8; do
-		[ "$kind" = pool ] && [ "$a3" = migrate ] || continue
-		if [ "$a8" = system ]; then
-			n_system=$((n_system + 1))
-			say "System pool $a1: not scaled; it follows orchestrator.enabled and orchestrator.runtime ($a2 registered)."
-			continue
-		fi
-		st=$(migrate_api GET "/api/pools/$a2" 2>/dev/null | sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' | head -n 1)
-		if [ "$st" != ok ] || ! native_worker_pid >/dev/null; then
-			n_failed=$((n_failed + 1))
-			say "Failed $a1: the native pool $a2 is not ready (status '${st:-unknown}'); $a1 was left as it was." >&2
-			continue
-		fi
-		if migrate_api POST "/api/pools/$a1/scale" '{"desired_replicas":0}' >/dev/null; then
-			say "Migrated $a1 -> $a2 ($a1 scaled to 0, was $a7; nothing deleted)."
-		else
-			n_failed=$((n_failed + 1))
-			say "Failed $a1: could not scale $a1 to 0; it keeps running next to $a2." >&2
-		fi
-	done <<EOF
-$plan
-EOF
-	if [ "$n_failed" != 0 ]; then
-		migrate_rollback_hint
-		die "$n_failed pool(s) were not migrated; the others are reported above"
-	fi
-	if [ "$ARGUS_WORKER_MODE" = coexist ]; then
-		say "Note: NanoClaw is kept next to the native worker (--keep-nanoclaw); the OneCLI gateway was left running."
-	elif [ "$n_system" = 0 ]; then
-		gateway_down_best_effort
-	else
-		say "Note: a system pool still follows orchestrator.runtime; the OneCLI gateway was left running."
-	fi
-	migrate_rollback_hint
+	say "NanoClaw has been removed; nothing to migrate."
+	say "Native workers are the default (\`argus worker setup\`); \`argus worker remove --purge\` removes any leftover gateway containers and checkouts."
 }
 
 worker_status() {
 	load_config
-	nanoclaw_notice
 	if [ "$ARGUS_WORKERS" != 1 ]; then
 		say "Workers are not set up; run \`argus worker setup\`."
 		return 0
 	fi
-	case $ARGUS_WORKER_MODE in
-	native) say "Worker mode:   native" ;;
-	coexist) say "Worker mode:   coexist (NanoClaw and native)" ;;
-	esac
-	! native_enabled || native_status
-	! nanoclaw_enabled || nanoclaw_status
+	say "Worker mode:   native"
+	native_status
 }
 
 native_status() {
@@ -1780,16 +1193,6 @@ native_status() {
 	fi
 }
 
-nanoclaw_status() {
-	say "Worker images: $(worker_image host) $(worker_image agent)"
-	src=$(nc_src "$ARGUS_VERSION")
-	[ -d "$src" ] && say "Checkout:      $src" || say "Checkout:      missing ($src); run \`argus up\`"
-	for c in "$GW" "$GW_DB"; do
-		state=$(docker container inspect -f '{{.State.Status}}' "$c" 2>/dev/null || echo missing)
-		say "Gateway:       $c $state"
-	done
-}
-
 worker_remove() {
 	purge=0
 	for a in "$@"; do
@@ -1798,8 +1201,6 @@ worker_remove() {
 	take_lock
 	load_config
 	[ "$HAVE_CONFIG" = 1 ] || die "no install found at $ARGUS_HOME"
-	was_native=0
-	[ "$ARGUS_WORKER_MODE" = native ] && was_native=1
 	native_worker_stop
 	gateway_down
 	ARGUS_WORKERS=0
@@ -1808,26 +1209,17 @@ worker_remove() {
 	restart_argus
 	if [ "$purge" = 1 ]; then
 		purge_onecli_leftovers
-		rm -rf "$(nc_root)" "$(ws_root)" "$(ckpt_root)" "$(wsr_root)" \
+		rm -rf "$(nc_root)" "$(seccomp_root)" "$(ws_root)" "$(ckpt_root)" "$(wsr_root)" \
 			"$ARGUS_HOME/worker.env" "$ARGUS_HOME/worker.pid" "$ARGUS_HOME/worker.log" \
+			"$ARGUS_HOME/worker.codex-refusal" \
 			"$(native_venv)" "$(native_venv)".next-* "$(native_venv)".old
-		if [ "$was_native" = 1 ]; then
-			say "Removed the native worker, workspaces and leftover gateway data."
-		else
-			say "Removed the workers, the gateway data and the NanoClaw checkouts."
-		fi
+		say "Removed the native worker, workspaces and leftover gateway data."
 	else
-		if [ "$was_native" = 1 ]; then
-			say "Removed the native worker. Workspaces stay for a later setup (--purge deletes them)."
-		else
-			say "Removed the workers. Gateway data and checkouts stay for a later setup (--purge deletes them)."
-		fi
+		say "Removed the native worker. Workspaces stay for a later setup (--purge deletes them)."
 	fi
 }
 
 # -- uninstall (3.9) -----------------------------------------------------------
-
-digest_ref() { printf '%s@%s' "${1%%:*}" "${1#*@}"; } # name:tag@digest -> name@digest
 
 remove_containers() {
 	native_worker_stop
@@ -1865,15 +1257,16 @@ cmd_uninstall() {
 	for v in $(printf '%s\n' "$summary" | sed -n 's/^argus-.*-\(v[0-9.]*\)\.db$/\1/p' | sort -u); do
 		case " $versions " in *" $v "*) ;; *) versions="$versions $v" ;; esac
 	done
-	refs="$(digest_ref "$ONECLI_IMAGE") $(digest_ref "$ONECLI_DB_IMAGE")"
+	refs=
 	for v in $versions; do
-		refs="$refs $(image "$v") $(worker_image host "$v") $(worker_image agent "$v") $(native_agent_image "$v")"
+		refs="$refs $(image "$v") $(native_agent_image "$v")"
 	done
 	images=
 	for ref in $refs; do
 		if docker image inspect "$ref" >/dev/null 2>&1; then images="$images $ref"; fi
 	done
 	root=$(nc_root)
+	sec=$(seccomp_root)
 	ws=$(ws_root)
 	volumes=
 	if [ "$keep" = 0 ]; then
@@ -1936,10 +1329,12 @@ cmd_uninstall() {
 			left=$((left + 1))
 		fi
 	done
-	if [ -d "$root" ]; then
-		run_step "remove $root" rm -rf "$root"
-		[ "$STEP_OK" = 1 ] || left=$((left + 1))
-	fi
+	for d in "$root" "$sec"; do
+		if [ -d "$d" ]; then
+			run_step "remove $d" rm -rf "$d"
+			[ "$STEP_OK" = 1 ] || left=$((left + 1))
+		fi
+	done
 	for d in "$ws" "$(ckpt_root)" "$(wsr_root)"; do
 		if [ "$keep" = 0 ] && [ -d "$d" ]; then
 			run_step "remove $d" rm -rf "$d"

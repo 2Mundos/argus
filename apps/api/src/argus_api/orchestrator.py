@@ -15,8 +15,6 @@ import aiosqlite
 from argus_core.accounts import LOCAL_PROVIDER
 from argus_core.custom_accounts import CustomConfig, serves_role
 from argus_core.fleet import (
-    NANOCLAW_DEPRECATION,
-    DockerOptions,
     Pool,
     PoolUpsert,
     RuntimeKind,
@@ -31,7 +29,6 @@ from argus_api.db import Tx, ts
 from argus_api.errors import ConflictError, ForbiddenError
 from argus_api.events import record
 from argus_api.fleet import service as fleet
-from argus_api.fleet import templates
 from argus_api.fleet.targets import TargetRegistry
 from argus_api.settings import service as settings_service
 
@@ -44,7 +41,7 @@ UPDATES_TITLE = "Updates"
 BUILTIN_IMAGE = "builtin"  # nothing is pulled
 NO_BUILTIN_ACCOUNT = "no API-key, custom or local account"
 
-Runtime = Literal["builtin", "nanoclaw"]
+Runtime = Literal["builtin"]
 
 
 async def agent_system_pool(
@@ -128,29 +125,6 @@ async def get_system_pool(conn: aiosqlite.Connection) -> Pool | None:
     return fleet._to_pool(row) if row else None
 
 
-def _orchestrator_upsert(
-    settings: Settings, *, sandboxed: bool, desired: int
-) -> PoolUpsert:
-    return PoolUpsert(
-        runtime=RuntimeKind.NANOCLAW,
-        image=settings.nanoclaw_host_image,
-        capabilities=[],
-        agents_per_instance=1,
-        docker=DockerOptions(
-            host=None,
-            network=settings.nanoclaw_network,
-            extra_hosts=list(templates.EXTRA_HOSTS),
-            runtime=settings.nanoclaw_docker_runtime if sandboxed else None,
-        ),
-        nanoclaw=templates._nanoclaw_options(settings, sandboxed),
-        target=TargetKind.DOCKER,
-        desired_replicas=desired,
-        max_replicas=1,
-        env={},
-        template="nanoclaw-orchestrator",
-    )
-
-
 def _builtin_upsert(desired: int) -> PoolUpsert:
     """The built-in system pool (builtin-orchestrator spec 3.2)."""
     return PoolUpsert(
@@ -200,10 +174,6 @@ async def builtin_accounts(conn: aiosqlite.Connection) -> list[CapableAccount]:
     return found
 
 
-def _blockers(exc: ConflictError) -> list[str]:
-    return [str(d) for d in (exc.details or [])] or [str(exc)]
-
-
 async def resolve_runtime(
     conn: aiosqlite.Connection,
     settings: Settings,
@@ -211,27 +181,16 @@ async def resolve_runtime(
     requested: str,
 ) -> tuple[Runtime, bool]:
     """(runtime, sandboxed) for `orchestrator.runtime` = `requested` (3.1), or a
-    409: `builtin_no_account`, `template_not_ready` or `orchestrator_unavailable`.
-    Probes the node, so call it before opening the write transaction."""
-    if requested in ("builtin", "auto") and await builtin_accounts(conn):
+    409: `builtin_no_account`."""
+    _ = settings, targets, requested
+    if await builtin_accounts(conn):
         return "builtin", False
-    if requested == "builtin":
-        raise ConflictError(
-            "the built-in orchestrator needs an Anthropic or OpenAI API key, a custom"
-            " account with an engine model, or a local model account",
-            code="builtin_no_account",
-            details=[NO_BUILTIN_ACCOUNT],
-        )
-    try:
-        return "nanoclaw", await pick_sandboxed(conn, settings, targets)
-    except ConflictError as exc:
-        if requested == "nanoclaw":
-            raise
-        raise ConflictError(
-            "no orchestrator runtime is available on this node",
-            code="orchestrator_unavailable",
-            details=[NO_BUILTIN_ACCOUNT, *_blockers(exc)],
-        ) from exc
+    raise ConflictError(
+        "the built-in orchestrator needs an Anthropic or OpenAI API key, a custom"
+        " account with an engine model, or a local model account",
+        code="builtin_no_account",
+        details=[NO_BUILTIN_ACCOUNT],
+    )
 
 
 async def auto_runtime(
@@ -255,18 +214,6 @@ async def stored_runtime(conn: aiosqlite.Connection, path: Path) -> str:
     )
 
 
-async def warn_if_nanoclaw_runtime(conn: aiosqlite.Connection, path: Path) -> bool:
-    """Log the NanoClaw deprecation once at startup when `orchestrator.runtime` is
-    set to `nanoclaw` explicitly; `auto` and `builtin` stay quiet."""
-    value = await settings_service.get_setting(
-        conn, path, settings_service.GLOBAL, ORCHESTRATOR_RUNTIME
-    )
-    if value.source == "default" or value.value != "nanoclaw":
-        return False
-    log.warning("orchestrator.runtime = nanoclaw: %s", NANOCLAW_DEPRECATION.message)
-    return True
-
-
 async def is_enabled(conn: aiosqlite.Connection, path: Path) -> bool:
     return bool(
         (
@@ -275,30 +222,6 @@ async def is_enabled(conn: aiosqlite.Connection, path: Path) -> bool:
             )
         ).value
     )
-
-
-async def pick_sandboxed(
-    conn: aiosqlite.Connection, settings: Settings, targets: TargetRegistry
-) -> bool:
-    """Prefer sandboxed NanoClaw when that worker template is ready.
-
-    Probes the node, so call it before opening the write transaction.
-    """
-    pools = await fleet.list_pools(conn)
-    cat = await templates.catalog(settings, pools, targets)
-    orch = next((t for t in cat.templates if t.id == "nanoclaw-orchestrator"), None)
-    if orch is None or not orch.ready:
-        missing = []
-        if orch is not None:
-            for readiness in orch.readiness:
-                missing.extend(readiness.missing)
-        raise ConflictError(
-            "the nanoclaw-orchestrator template is not ready on this node",
-            code="template_not_ready",
-            details=missing or ["template not ready"],
-        )
-    sandbox = next((t for t in cat.templates if t.id == "nanoclaw-sandbox"), None)
-    return bool(sandbox and sandbox.ready)
 
 
 async def ensure_updates_conversation(tx: Tx, actor: str) -> str:
@@ -333,12 +256,12 @@ async def apply_enabled(
     enabled: bool,
     actor: str,
     *,
-    runtime: Runtime = "nanoclaw",
+    runtime: Runtime = "builtin",
     sandboxed: bool = False,
 ) -> None:
     """Create or converge the system pool when `orchestrator.enabled` changes, or
-    when the runtime is written while enabled. A pool on another runtime is
-    replaced only once it has no live instance (`409 orchestrator_running`)."""
+    when the runtime is written while enabled."""
+    _ = settings, sandboxed
     pools = await fleet.list_pools(tx.conn)
     existing = next((p for p in pools if p.system == SYSTEM_MARKER), None)
     if not enabled:
@@ -357,11 +280,7 @@ async def apply_enabled(
             )
         return
 
-    body = (
-        _builtin_upsert(1)
-        if runtime == "builtin"
-        else _orchestrator_upsert(settings, sandboxed=sandboxed, desired=1)
-    )
+    body = _builtin_upsert(1)
     if existing is not None and existing.runtime != runtime:
         if existing.live_instances:
             raise ConflictError(
@@ -395,7 +314,7 @@ async def put_enabled_setting(
     value: Any,
     actor: str,
     *,
-    runtime: Runtime = "nanoclaw",
+    runtime: Runtime = "builtin",
     sandboxed: bool = False,
 ) -> SettingValue:
     """Write `orchestrator.enabled` and converge the system pool in the same tx."""

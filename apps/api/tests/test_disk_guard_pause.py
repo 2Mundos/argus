@@ -19,11 +19,10 @@ from argus_api.disk_guard_pause import PauseController
 from argus_api.disk_guard_writer_ranking import DirectorySizeSample, IoStatSnapshot
 from argus_api.errors import ConflictError
 from argus_api.fleet import service as fleet
-from argus_api.fleet.reconciler import FleetSettings, reconcile_pool
-from argus_api.fleet.targets import TargetRegistry
+from argus_api.fleet.targets import TargetRegistry, container_name
 from argus_api.tasks import service as tasks
 from argus_api.tasks.views import read_task
-from argus_core.fleet import NanoclawOptions, PoolUpsert
+from argus_core.fleet import PoolUpsert, WorkerOptions
 from argus_core.tasks import TaskCreate
 from test_disk_guard import REFUSE, RESUME, WARN, guard_for, settings_for
 
@@ -138,33 +137,39 @@ async def make_world(
             **settings,
         ),
     )
-    (tmp_path / "dist").mkdir(
-        exist_ok=True
-    )  # the shared filesystem has a built checkout
+    from uuid import uuid4
+
     async with db.write() as tx:
         await fleet.upsert_pool(
             tx,
             "web",
             PoolUpsert(
-                runtime="nanoclaw",
+                runtime="worker",
                 image="host:dev",
-                desired_replicas=sessions,
+                desired_replicas=0,
                 max_replicas=sessions,
-                nanoclaw=NanoclawOptions(
-                    install_dir=str(tmp_path),
-                    instances_root="/srv/i",
+                worker=WorkerOptions(
+                    workspaces_root="/srv/i",
                     agent_image="a:1",
                 ),
             ),
             "admin:test",
         )
-    for _ in range(2):
-        await reconcile_pool(
-            db,
-            "web",
-            registry,
-            FleetSettings(argus_url="http://x", max_starts_in_flight=9),
-        )
+        now = ts(tx.now)
+        ids = sorted(str(uuid4()) for _ in range(sessions))
+        for iid in ids:
+            ref = container_name(iid)
+            await tx.conn.execute(
+                "INSERT INTO instances (id, pool, provider_ref, state,"
+                " created_at, running_at) VALUES (?, 'web', ?, 'running', ?, ?)",
+                (iid, ref, now, now),
+            )
+            target.containers[ref] = {
+                "instance_id": iid,
+                "pool": "web",
+                "status": "running",
+                "exit_code": None,
+            }
     async with db.read() as conn:
         insts = await fleet.list_instances(conn, "web", False)
     assert len(insts) == sessions
@@ -182,8 +187,8 @@ async def make_world(
         assert claimed is not None
         child, cid = f"ncl-{i}", f"cid{i}" + "0" * 20
         target.children[child] = {
-            "label": "nanoclaw-group-folder",
-            "value": f"argus-web-{inst.id[:8]}",
+            "label": "argus.worker.instance",
+            "value": inst.id,
             "container_id": cid,
         }
         world.sessions.append(Session(inst.id, child, claimed.id, claimed.attempt, cid))
@@ -208,8 +213,8 @@ async def test_refuse_band_pauses_session_containers_not_the_host(
     host = next(iter(world.target.containers))
     # A host container that happens to carry the descendant label is still safe.
     world.target.children[host] = {
-        "label": "nanoclaw-group-folder",
-        "value": "argus-web-" + world.sessions[0].instance_id[:8],
+        "label": "argus.worker.instance",
+        "value": world.sessions[0].instance_id,
     }
     ctrl = world.controller()
     await ctrl.step(view(DEAD))  # not below refuse: nothing

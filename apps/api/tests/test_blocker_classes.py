@@ -145,12 +145,12 @@ async def test_an_account_whose_capability_is_on_no_live_pool_is_reported(
         pool = PoolUpsert(
             image="w:1",
             max_replicas=2,
-            capabilities=["nanoclaw:harness:codex:openai"],
+            capabilities=["worker:harness:codex:openai"],
         )
         await fleet.upsert_pool(tx, "web", pool, "admin:test")
         # Carries the anthropic capability, but is neither wanted nor running.
         idle = pool.model_copy(
-            update={"capabilities": ["nanoclaw:harness:claude:anthropic"]}
+            update={"capabilities": ["worker:harness:claude:anthropic"]}
         )
         await fleet.upsert_pool(tx, "idle", idle, "admin:test")
         await fleet.upsert_pool(
@@ -159,7 +159,7 @@ async def test_an_account_whose_capability_is_on_no_live_pool_is_reported(
     async with db.read() as conn:
         drift = (await fleet.inspect(conn, "web")).capability_drift
     assert [(d.provider, d.accounts) for d in drift] == [("anthropic", ["work-claude"])]
-    assert "nanoclaw:harness:claude:anthropic" in drift[0].missing
+    assert "worker:harness:claude:anthropic" in drift[0].missing
     async with db.write() as tx:
         await fleet.upsert_pool(
             tx,
@@ -168,7 +168,7 @@ async def test_an_account_whose_capability_is_on_no_live_pool_is_reported(
                 image="w:1",
                 max_replicas=2,
                 desired_replicas=1,
-                capabilities=["nanoclaw:harness:claude:anthropic"],
+                capabilities=["worker:harness:claude:anthropic"],
             ),
             "admin:test",
         )

@@ -1,24 +1,13 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { OnboardingStatus, TemplateCatalog } from "../api";
+import type { OnboardingStatus } from "../api";
 import {
   firstIncompleteStep,
   NO_BUILTIN_ACCOUNT,
   OnboardingWizard,
-  orchestratorBlockers,
   shouldAutoOpen,
 } from "./Onboarding";
-
-function orchestratorCatalog(ready: boolean, missing: string[][] = []): TemplateCatalog {
-  return {
-    templates: [
-      { id: "nanoclaw-orchestrator", ready, readiness: missing.map((m) => ({ missing: m })) },
-    ],
-    nodes: [],
-    public_url_configured: true,
-  } as unknown as TemplateCatalog;
-}
 
 const mock = vi.hoisted(() => ({
   status: {
@@ -27,7 +16,6 @@ const mock = vi.hoisted(() => ({
     orchestrator: false,
     dismissed: false,
   } as OnboardingStatus,
-  catalog: undefined as unknown as TemplateCatalog,
   reads: [] as string[],
   refresh: [] as (() => Promise<unknown>)[],
   statusGate: undefined as Promise<void> | undefined,
@@ -53,9 +41,6 @@ vi.mock("../api", () => ({
       return { ...mock.status };
     }
     if (path === "/api/settings/{key}") return mock.put();
-    if (path === "/api/fleet/templates") {
-      return mock.catalog;
-    }
     return {};
   },
 }));
@@ -111,7 +96,6 @@ afterEach(() => {
 });
 
 beforeEach(() => {
-  mock.catalog = orchestratorCatalog(true);
   mock.status = {
     account: false,
     worker: false,
@@ -151,26 +135,6 @@ describe("firstIncompleteStep", () => {
   });
 });
 
-describe("orchestratorBlockers", () => {
-  it("is undefined when the orchestrator template is ready", () => {
-    expect(orchestratorBlockers(orchestratorCatalog(true))).toBeUndefined();
-  });
-
-  it("lists the missing facts of every readiness entry", () => {
-    expect(
-      orchestratorBlockers(
-        orchestratorCatalog(false, [["no docker socket"], ["image absent", "no gateway"]]),
-      ),
-    ).toEqual(["no docker socket", "image absent", "no gateway"]);
-  });
-
-  it("falls back to a generic message when nothing is listed", () => {
-    expect(orchestratorBlockers(orchestratorCatalog(false))).toEqual([
-      "The internal orchestrator template is not ready.",
-    ]);
-  });
-});
-
 describe("OnboardingWizard", () => {
   it("reads nothing while closed", async () => {
     mock.reads.length = 0;
@@ -202,14 +166,28 @@ describe("OnboardingWizard", () => {
   });
 
   it("shows the orchestrator step when account and worker are done", async () => {
-    mock.status = { account: true, worker: true, orchestrator: false, dismissed: false };
+    mock.status = {
+      account: true,
+      worker: true,
+      orchestrator: false,
+      dismissed: false,
+      orchestrator_runtime: "builtin",
+      builtin_account: "anthropic-key",
+    };
     render(<OnboardingWizard open initialStep={3} onClose={() => {}} />);
     expect(await screen.findByRole("button", { name: "Enable orchestrator" })).toBeTruthy();
     expect(screen.getByLabelText(/Daily budget/)).toBeTruthy();
   });
 
   it("enables the orchestrator with the daily budget", async () => {
-    mock.status = { account: true, worker: true, orchestrator: false, dismissed: false };
+    mock.status = {
+      account: true,
+      worker: true,
+      orchestrator: false,
+      dismissed: false,
+      orchestrator_runtime: "builtin",
+      builtin_account: "anthropic-key",
+    };
     render(<OnboardingWizard open initialStep={3} onClose={() => {}} />);
     await screen.findByRole("button", { name: "Enable orchestrator" });
     fireEvent.click(screen.getByRole("button", { name: "Enable orchestrator" }));
@@ -217,17 +195,22 @@ describe("OnboardingWizard", () => {
     expect(mock.put.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 
-  it("shows the blockers instead of the enable form when the template is not ready", async () => {
-    mock.status = { account: true, worker: true, orchestrator: false, dismissed: false };
-    mock.catalog = orchestratorCatalog(false, [["no docker socket"]]);
+  it("shows the missing-account blocker instead of the enable form when no built-in account exists", async () => {
+    mock.status = {
+      account: true,
+      worker: true,
+      orchestrator: false,
+      dismissed: false,
+      orchestrator_runtime: null,
+    };
     render(<OnboardingWizard open initialStep={3} onClose={() => {}} />);
-    expect(await screen.findByText("no docker socket")).toBeTruthy();
+    expect(await screen.findByText(NO_BUILTIN_ACCOUNT)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Enable orchestrator" })).toBeNull();
     expect(screen.queryByLabelText(/Daily budget/)).toBeNull();
     expect(mock.put).not.toHaveBeenCalled();
   });
 
-  it("offers the built-in runtime with no template check", async () => {
+  it("offers the built-in runtime with its account name and worker reminder", async () => {
     mock.status = {
       account: true,
       worker: false,
@@ -236,15 +219,13 @@ describe("OnboardingWizard", () => {
       orchestrator_runtime: "builtin",
       builtin_account: "anthropic-key",
     };
-    mock.catalog = orchestratorCatalog(false, [["no docker socket"]]);
     render(<OnboardingWizard open initialStep={3} onClose={() => {}} />);
     expect(await screen.findByRole("button", { name: "Enable orchestrator" })).toBeTruthy();
     expect(screen.getByText("anthropic-key")).toBeTruthy();
-    expect(screen.queryByText("no docker socket")).toBeNull();
     expect(screen.getByText(/wait until a worker exists/)).toBeTruthy();
   });
 
-  it("names both reasons when neither runtime can run", async () => {
+  it("links back to step 1 when no built-in account exists", async () => {
     mock.status = {
       account: false,
       worker: false,
@@ -252,10 +233,8 @@ describe("OnboardingWizard", () => {
       dismissed: false,
       orchestrator_runtime: null,
     };
-    mock.catalog = orchestratorCatalog(false, [["no docker socket"]]);
     render(<OnboardingWizard open initialStep={3} onClose={() => {}} />);
-    expect(await screen.findByText("no docker socket")).toBeTruthy();
-    expect(screen.getByText(NO_BUILTIN_ACCOUNT)).toBeTruthy();
+    expect(await screen.findByText(NO_BUILTIN_ACCOUNT)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /step 1/ }));
     expect(await screen.findByRole("button", { name: "Add local model" })).toBeTruthy();
   });
@@ -268,9 +247,8 @@ describe("OnboardingWizard", () => {
       dismissed: false,
       orchestrator_runtime: null,
     };
-    mock.catalog = orchestratorCatalog(false, [["no docker socket"]]);
     render(<OnboardingWizard open initialStep={3} onClose={() => {}} />);
-    await screen.findByText("no docker socket");
+    await screen.findByText(NO_BUILTIN_ACCOUNT);
     fireEvent.click(screen.getByRole("button", { name: /step 1/ }));
     await screen.findByRole("button", { name: "Add local model" });
     const reads = mock.reads.length;
@@ -279,7 +257,7 @@ describe("OnboardingWizard", () => {
     });
     expect(mock.reads.length).toBeGreaterThan(reads);
     expect(screen.getByRole("button", { name: "Add local model" })).toBeTruthy();
-    expect(screen.queryByText("no docker socket")).toBeNull();
+    expect(screen.queryByText(NO_BUILTIN_ACCOUNT)).toBeNull();
   });
 
   it("keeps a step picked before the first onboarding status arrives", async () => {
@@ -290,7 +268,6 @@ describe("OnboardingWizard", () => {
       dismissed: false,
       orchestrator_runtime: null,
     };
-    mock.catalog = orchestratorCatalog(false, [["no docker socket"]]);
     let release = () => {};
     mock.statusGate = new Promise<void>((resolve) => {
       release = resolve;

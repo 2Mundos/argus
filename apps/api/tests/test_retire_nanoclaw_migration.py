@@ -251,9 +251,10 @@ async def test_retire_nanoclaw_migration_preserves_history_and_is_idempotent(
             after = await _snapshot_tables(conn)
             assert after == before
 
-            # 2. Non-system NanoClaw pool: zeroed, retired, normalized caps, readable via Pool.
+            # 2. Non-system NanoClaw pool: zeroed, retired, normalized caps, readable via Pool
+            #    (loader tolerance exposes retired `runtime='nanoclaw'` rows as `plain`).
             prom = await fleet.get_pool(conn, "prometheus")
-            assert prom.runtime == "nanoclaw"
+            assert prom.runtime == "plain"
             assert prom.desired_replicas == 0
             assert prom.max_replicas == 0
             assert prom.capabilities == [
@@ -276,7 +277,6 @@ async def test_retire_nanoclaw_migration_preserves_history_and_is_idempotent(
                 "builtin",
                 "builtin",
             )
-            assert orch.nanoclaw is None
             assert orch.template is None
             assert orch.capabilities == []
             assert orch.system == "orchestrator"
@@ -485,3 +485,48 @@ async def test_copilot_chain_entries_are_skipped_with_visible_reason_and_never_l
             s.id == "copilot-pair" and s.reason == "unavailable"
             for s in rev_meta.skipped
         )
+
+
+async def test_loader_tolerates_unmigrated_nanoclaw_rows_and_settings(
+    tmp_path: Path,
+) -> None:
+    """Even before migration 0108 runs (or on a restored backup), stored
+    `nanoclaw` pool rows, `orchestrator.runtime = "nanoclaw"`, and legacy
+    `"runtime": "nanoclaw"` chains load cleanly without crashing."""
+    from argus_api.settings import service as settings_service
+
+    db_path = tmp_path / "pre108.db"
+    await _seed_pre108(db_path)
+
+    migrations = [m for m in load_migrations() if m.version < 108]
+    db = await Database.open(db_path, migrations=migrations)
+    try:
+        async with db.read() as conn:
+            prom = await fleet.get_pool(conn, "prometheus")
+            assert prom.runtime == "plain"
+            assert prom.desired_replicas == 0
+            assert prom.max_replicas == 0
+            assert "worker:harness:claude:anthropic" in prom.capabilities
+
+            orch = await fleet.get_pool(conn, "orchestrator")
+            assert (orch.target, orch.runtime, orch.image) == (
+                "inprocess",
+                "builtin",
+                "builtin",
+            )
+
+            assert (
+                await settings_service.global_value(conn, "orchestrator.runtime")
+                == "builtin"
+            )
+
+            global_chains = await routes.policy_setting(conn, "global")
+            assert (
+                global_chains.value["difficulties"]["simple"][0]["runtime"] == "worker"
+            )
+            demo_chains = await routes.policy_setting(conn, "demo")
+            assert (
+                demo_chains.value["difficulties"]["standard"][0]["runtime"] == "worker"
+            )
+    finally:
+        await db.close()

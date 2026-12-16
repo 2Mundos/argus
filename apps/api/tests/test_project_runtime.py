@@ -13,6 +13,7 @@ from api_support import FakeClock, insert_agent
 from argus_api.config import Settings
 from argus_api.db import Database, ts
 from argus_api.errors import ConflictError, ValidationFailedError
+from argus_api.fleet import service as fleet
 from argus_api.ops import LoopStats
 from argus_api.runtime import service
 from argus_api.runtime.docker import (
@@ -25,6 +26,7 @@ from argus_api.runtime.docker import (
 from argus_api.runtime.service import RuntimeManager
 from argus_api.tasks import service as tasks
 from argus_api.tasks.reasons import RUNTIME_PREPARING_NOTE
+from argus_core.fleet import PoolUpsert, WorkerOptions
 from argus_core.runtime import (
     ComponentRef,
     PrepareRequest,
@@ -34,7 +36,7 @@ from argus_core.runtime import (
 )
 from argus_core.tasks import TaskCreate
 
-BASE_REF = "nanoclaw-agent:test"
+BASE_REF = "worker-agent:test"
 BASE_ID = "sha256:" + "1" * 64
 A, B = "agent-a", "agent-b"
 
@@ -137,9 +139,7 @@ def docker() -> FakeDocker:
 
 @pytest.fixture
 def manager(db: Database, docker: FakeDocker, tmp_path: Path) -> RuntimeManager:
-    return RuntimeManager(
-        db, docker, Settings(data_dir=tmp_path, nanoclaw_agent_image=BASE_REF)
-    )
+    return RuntimeManager(db, docker, Settings(data_dir=tmp_path))
 
 
 @pytest.fixture(autouse=True)
@@ -147,6 +147,17 @@ async def world(db: Database) -> None:
     await insert_agent(db, A)
     await insert_agent(db, B)
     async with db.write() as tx:
+        await fleet.upsert_pool(
+            tx,
+            "workers",
+            PoolUpsert(
+                runtime="worker",
+                image="worker:test",
+                max_replicas=1,
+                worker=WorkerOptions(workspaces_root="/srv/w", agent_image=BASE_REF),
+            ),
+            "human:test",
+        )
         for slug in ("radar", "argus"):
             await tx.conn.execute(
                 "INSERT INTO projects (slug, name, description, created_at, updated_at) VALUES (?, ?, '', ?, ?)",
@@ -680,9 +691,7 @@ async def test_disabled_runtime_says_so(db, docker, tmp_path) -> None:
     off = RuntimeManager(
         db,
         docker,
-        Settings(
-            data_dir=tmp_path, nanoclaw_agent_image=BASE_REF, project_runtime=False
-        ),
+        Settings(data_dir=tmp_path, project_runtime=False),
     )
     await create(db, "radar")
     t = await claim(db)
