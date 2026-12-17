@@ -909,8 +909,10 @@ identified four gaps and their ownership boundaries:
    missing/Corepack-shim runtime binaries while keeping workspace-sync and offline-network
    diagnostics distinct.
    A session with no network to the package index cannot run that bootstrap, so the gate
-   fails closed there by design; only an operator-declared `pnpm` and a host-prepared
-   dependency layer could change that ([finding](../reports/2026-12-17.native-deliver-gate-offline.ref.md)).
+   fails closed there by design; an operator-declared `pnpm` and, for projects
+   that declare ecosystems, the host-prepared dependency layer of
+   [dependency cache](dependency-cache.spec.md) 3.6 change that. Everything else
+   still fails closed ([finding](../reports/2026-12-17.native-deliver-gate-offline.ref.md)).
 4. **CI and release gates.** `.github/workflows/quality.yaml` (`worker-agent` job) builds
    derived Argus project runtimes from `argus-worker-agent:ci` for both the deployed
    declaration (`python 3.13`, `node 22`, `git`, required `chromium`, `gitleaks 8.30.1`)
@@ -938,8 +940,10 @@ Reproduced on v0.42.0 inside a native task container:
   `base_env` now sets `UV_CACHE_DIR` in the task-scoped `HOME` tmpfs and `UV_PYTHON_DOWNLOADS=never`,
   so the image's pinned interpreters are still found offline and a missing one is a clean "no
   interpreter found" error, never an EROFS or a download attempt. Packages are not installable
-  without network: the sanctioned path is the per-attempt wheelhouse of the dependency cache
-  (`ARGUS_DEP_CACHE_DIR`, `UV_FIND_LINKS`); with the cache off and an empty `.venv`, `uv sync`
+  without network: the sanctioned paths are the per-attempt wheelhouse of the dependency cache
+  (`ARGUS_DEP_CACHE_DIR`, `UV_FIND_LINKS`) and, for a declared ecosystem, its host-prepared
+  cache (`UV_CACHE_DIR` at the attempt's private copy, `UV_OFFLINE=1`, `UV_FROZEN=true`;
+  dependency-cache 3.6). With both off and an empty `.venv`, `uv sync`
   fails offline and the worker must report that as an environment finding.
 - **No patch hand-off.** `argus-task attach` looked for its bridge in `/workspace/agent`, which
   the native worker does not have. `container_env` now sets `ARGUS_TASK_BRIDGE_DIR` and

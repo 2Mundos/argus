@@ -7436,6 +7436,26 @@ export interface components {
             /** Window Hours */
             window_hours: number;
         };
+        /**
+         * EcosystemRef
+         * @description One host-prepared dependency ecosystem (dependency cache spec 3.6): an
+         *     approved id and the workspace-relative lockfile the supervisor prepares from
+         *     the checked-out workspace. It never changes the project image.
+         */
+        EcosystemRef: {
+            /**
+             * Id
+             * @enum {string}
+             */
+            id: "uv" | "pnpm";
+            /** Lockfile */
+            lockfile: string;
+            /**
+             * Required
+             * @default true
+             */
+            required?: boolean;
+        };
         /** Effect */
         Effect: {
             /** Choice */
@@ -12988,6 +13008,8 @@ export interface components {
             codex_turn_timeout_s?: number | null;
             /** Components */
             components?: components["schemas"]["ComponentRef"][];
+            /** Ecosystems */
+            ecosystems?: components["schemas"]["EcosystemRef"][];
             /** Services */
             services?: components["schemas"]["ServiceRef"][];
         };
@@ -16146,6 +16168,8 @@ export interface components {
             build_key?: string | null;
             /** Declared */
             declared: boolean;
+            /** Ecosystems */
+            ecosystems?: components["schemas"]["EcosystemRef"][];
             /** Gaps */
             gaps?: components["schemas"]["GapView"][];
             image?: components["schemas"]["SelectedImage"] | null;

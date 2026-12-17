@@ -30,6 +30,7 @@ from argus_worker.sessions.wiring import CA_CONTAINER_PATH
 from argus_worker.supervisor import SupervisorSettings, serve_supervisor
 from argus_worker.workspace.depcache import DepCache
 from argus_worker.workspace.depcache import from_env as depcache_from_env
+from argus_worker.workspace.depprep import DepPrep
 from argus_worker.workspace.pressure import PressureSettings
 from argus_worker.workspace.pressure import settings_from_env as pressure_from_env
 
@@ -74,6 +75,7 @@ async def serve(
         dep_cache=dep_cache,
     )
     project_runtime = ProjectRuntimeResolver(docker, client, opts.agent_image)
+    dep_prep = DepPrep(dep_cache, docker) if dep_cache is not None else None
     worker = Worker(
         settings,
         client,
@@ -83,6 +85,7 @@ async def serve(
         ca=ca,
         runtime=project_runtime,
         dep_cache=dep_cache,
+        dep_prep=dep_prep,
     )
     install_signals(worker, asyncio.get_running_loop())
     try:

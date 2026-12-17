@@ -1554,8 +1554,33 @@ async def _rebuild(
         await g(["apply", "--index", "--binary", os.path.join(cdir, "staged.patch")])
     if m["unstaged"]:
         await g(["apply", "--binary", os.path.join(cdir, "unstaged.patch")])
+    await _normalize_index_modes(tmp, git, ceiling)
     for u in m["untracked"]:
         _restore_untracked(tmp, cdir, u)
+
+
+async def _normalize_index_modes(tmp: str, git: GitRunner, ceiling: str) -> None:
+    """Clear group/other write bits on rebuilt tracked files. Git materializes
+    them through this process's umask (an executable arrives group-writable
+    under umask 002), while the checkpoint carries only the git mode
+    (100644/100755); the restored tree must not depend on who rebuilds it.
+    Read and execute bits stay as git applied them, so an unstaged mode
+    change survives; untracked files are not in the index and keep their
+    recorded modes."""
+    out = await git(["ls-files", "-s", "-z"], tmp, ceiling)
+    for rec in _z(out):
+        path, entry = _split_entry(rec, 2)
+        if entry.split(" ", 1)[0] not in ("100644", "100755"):
+            continue
+        full = os.path.join(tmp, path)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        with contextlib.suppress(OSError):
+            os.chmod(full, (st.st_mode & 0o777) & ~0o022)
 
 
 def _published_proof_error(

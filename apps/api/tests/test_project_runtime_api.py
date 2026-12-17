@@ -49,6 +49,31 @@ def test_admin_declares_and_everyone_reads_the_effective_view(
     assert client.get("/api/projects/argus/runtime").json()["declared"] is False
 
 
+def test_ecosystems_declaration_round_trips_and_bad_paths_are_422(
+    client: TestClient,
+) -> None:
+    body = {
+        "components": [{"id": "python"}],
+        "ecosystems": [
+            {"id": "uv", "lockfile": "uv.lock"},
+            {"id": "pnpm", "lockfile": "pnpm-lock.yaml", "required": False},
+        ],
+    }
+    res = client.put("/api/projects/argus/runtime", json=body)
+    assert res.status_code == 200, res.text
+    assert res.json()["spec"]["ecosystems"] == [
+        {"id": "uv", "lockfile": "uv.lock", "required": True},
+        {"id": "pnpm", "lockfile": "pnpm-lock.yaml", "required": False},
+    ]
+    bad = client.put(
+        "/api/projects/argus/runtime",
+        json={"ecosystems": [{"id": "uv", "lockfile": "../uv.lock"}]},
+    )
+    assert bad.status_code == 422
+    assert bad.json()["detail"]["code"] == "runtime_invalid"
+    assert "lockfile" in " ".join(bad.json()["detail"]["details"])
+
+
 def test_only_admins_may_declare(client: TestClient) -> None:
     for role in ("worker", "orchestrator"):
         res = client.put(
@@ -169,8 +194,12 @@ def test_mcp_declares_reads_and_is_listed_by_scope(client: TestClient) -> None:
         project="radar",
         components=BODY["components"],
         services=BODY["services"],
+        ecosystems=[{"id": "uv", "lockfile": "uv.lock"}],
     )
     assert set_["declared"] and set_["services"][0]["kind"] == "postgres"
+    assert set_["spec"]["ecosystems"] == [
+        {"id": "uv", "lockfile": "uv.lock", "required": True}
+    ]
     assert tool(client, ADMIN_TOKEN, "get_project_runtime", project="radar") == set_
     bad = tool(
         client,

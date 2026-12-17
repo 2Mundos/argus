@@ -144,7 +144,10 @@ def snapshot(directory: str | Path, skip_git: bool = True) -> dict[str, str]:
                 walk(p / name)
         else:
             sha = hashlib.sha256(p.read_bytes()).hexdigest()
-            out[rel] = f"file:{st.st_mode & 0o777:o}:{sha}"
+            # Group/other write bits are a umask artifact: git materializes
+            # tracked files through the restoring process's umask, and a
+            # checkpoint records only the git mode for them.
+            out[rel] = f"file:{st.st_mode & 0o755:o}:{sha}"
 
     walk(root)
     return out

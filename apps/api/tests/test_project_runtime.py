@@ -29,6 +29,8 @@ from argus_api.tasks.reasons import RUNTIME_PREPARING_NOTE
 from argus_core.fleet import PoolUpsert, WorkerOptions
 from argus_core.runtime import (
     ComponentRef,
+    EcosystemRef,
+    HoldRequest,
     PrepareRequest,
     RuntimeSpec,
     ServiceRef,
@@ -244,6 +246,38 @@ async def test_declaration_is_refused_with_every_problem(db: Database) -> None:
     assert "'minio' is required" in text and "needs component 'valkey'" in text
     async with db.read() as conn:
         assert (await service.view(conn, "radar")).spec == RADAR  # unchanged
+
+
+async def test_selection_carries_ecosystems_and_changing_them_wakes_holds(
+    db, manager
+) -> None:
+    argus_eco = RuntimeSpec(
+        components=[ComponentRef(id="python", version="3.12")],
+        ecosystems=[
+            EcosystemRef(id="uv", lockfile="uv.lock"),
+            EcosystemRef(id="pnpm", lockfile="pnpm-lock.yaml", required=False),
+        ],
+    )
+    async with db.write() as tx:
+        await service.put_spec(tx, "argus", argus_eco, "human:test")
+    task, sel = await ready_for(db, manager, "argus")
+    assert sel.state == "ready"
+    assert [(e.id, e.lockfile, e.required) for e in sel.ecosystems] == [
+        ("pnpm", "pnpm-lock.yaml", False),
+        ("uv", "uv.lock", True),
+    ]
+    # A preparation hold wakes when only the ecosystems declaration changes,
+    # even though the image digest does not.
+    await manager.hold(
+        A, HoldRequest(task_id=task.id, attempt=task.attempt, error="prep down")
+    )
+    assert (await task_row(db, task.id))["block_reason"] == "runtime_failed"
+    changed = argus_eco.model_copy(
+        update={"ecosystems": [EcosystemRef(id="uv", lockfile="uv.lock")]}
+    )
+    async with db.write() as tx:
+        await service.put_spec(tx, "argus", changed, "human:test")
+    assert (await task_row(db, task.id))["state"] == "ready"
 
 
 async def test_view_shows_requirement_gaps_and_services(db: Database) -> None:

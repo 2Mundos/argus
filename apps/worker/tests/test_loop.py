@@ -7,13 +7,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from argus_core.runtime import EcosystemRef, SelectedImage, Selection
 from argus_core.tasks import TaskResult
+from argus_worker.loop import Worker
+from argus_worker.runtime import RuntimeOutcome
 from argus_worker.sessions.base import Call, Directive, ScriptedSession, Wait
 from argus_worker.workspace.depcache import DepCache, DepScope
+from argus_worker.workspace.depprep import DepPrep
 from worker_support import (
     AGENT_TOKEN,
     BOOTSTRAP,
     FakeArgus,
+    ScriptedFactory,
     StubDocker,
     err,
     lease_json,
@@ -412,3 +417,144 @@ async def test_dependency_cache_mounts_a_private_copy_and_harvests_after(
     assert str(cache.root / "scopes") not in " ".join(args)
     assert not scratch.exists()  # discarded after the attempt
     assert cache.blob_path(DepScope("demo", "orchestrator"), "sha256", digest).exists()
+
+
+class PrepDocker(StubDocker):
+    """StubDocker that also plays the prep container: fills the out mount."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        super().__init__()
+        self.fail = fail
+        self.prep_calls: list[tuple[str, ...]] = []
+
+    async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
+        if "--rm" in args:
+            self.prep_calls.append(args)
+            if self.fail:
+                return 3, "", "index unreachable"
+            mounts = {
+                args[i + 1].split(":")[1]: Path(args[i + 1].split(":")[0])
+                for i, a in enumerate(args)
+                if a == "-v"
+            }
+            store = mounts["/prep/out"] / "cache"
+            store.mkdir(parents=True, exist_ok=True)
+            (store / "marker").write_bytes(b"x")
+            return 0, "", ""
+        return await super().run(*args)
+
+
+class StubResolver:
+    def __init__(self, ecosystems: list[EcosystemRef]) -> None:
+        self.selection = Selection(
+            state="ready",
+            project="demo",
+            declared=True,
+            image=SelectedImage(
+                ref="argus-agent:test",
+                id="sha256:" + "a" * 64,
+                base_ref="argus-agent:test",
+                base_id="sha256:" + "b" * 64,
+                platform="linux/amd64",
+            ),
+            ecosystems=ecosystems,
+        )
+        self.holds: list[str] = []
+
+    async def prepare(self, task: object) -> RuntimeOutcome:
+        return RuntimeOutcome(image="argus-agent:test", selection=self.selection)
+
+    async def hold(self, task: object, error: str) -> None:
+        self.holds.append(error)
+
+    async def verify_used(
+        self, task: object, container: str, selection: object
+    ) -> bool:
+        return True
+
+
+def _eco_worker(
+    tmp_path: Path,
+    docker: PrepDocker,
+    ecosystems: list[EcosystemRef],
+    session: ScriptedSession,
+) -> tuple[Worker, ScriptedFactory, StubResolver]:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "x"\nrequires-python = ">=3.12"\n'
+    )
+    (ws / "uv.lock").write_text('version = 1\nrequires-python = ">=3.12"\n')
+    cache = DepCache(tmp_path / "store")
+
+    class Hooks:
+        async def before_start(self, task: object) -> None:
+            return None
+
+        async def after_attempt(self, task: object, *, completed: bool) -> None:
+            return None
+
+        def session_workdir(self) -> str:
+            return str(ws)
+
+    worker, _, factory = make_worker(fake_with_task(), [session], docker=docker)
+    resolver = StubResolver(ecosystems)
+    worker.hooks = Hooks()
+    worker.project_runtime = resolver  # type: ignore[assignment] -- stub resolver stands in for the API resolver
+    worker.dep_cache = cache
+    worker.dep_prep = DepPrep(cache, docker)
+    return worker, factory, resolver
+
+
+async def test_required_prep_failure_holds_before_any_container_starts(
+    tmp_path: Path,
+) -> None:
+    docker = PrepDocker(fail=True)
+    session = ScriptedSession([done()])
+    worker, factory, resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session
+    )
+    await worker.run()
+
+    assert factory.created == 0  # no session, no model work was spent
+    assert len(resolver.holds) == 1 and "uv" in resolver.holds[0]
+    assert "sleep" not in " ".join(" ".join(c) for c in docker.calls)
+    fake_seen = [c[0] for c in docker.calls]
+    assert fake_seen  # prep ran at least once
+
+
+async def test_optional_prep_failure_runs_cold(tmp_path: Path) -> None:
+    docker = PrepDocker(fail=True)
+    session = ScriptedSession([done()])
+    worker, factory, resolver = _eco_worker(
+        tmp_path,
+        docker,
+        [EcosystemRef(id="uv", lockfile="uv.lock", required=False)],
+        session,
+    )
+    await worker.run()
+    assert factory.created == 1
+    assert resolver.holds == []
+    assert session.env.get("UV_OFFLINE") is None  # cold: no prepared env
+
+
+async def test_successful_prep_env_and_mount_reach_the_session(
+    tmp_path: Path,
+) -> None:
+    docker = PrepDocker()
+    session = ScriptedSession([done()])
+    worker, factory, resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session
+    )
+    await worker.run()
+
+    assert factory.created == 1
+    assert resolver.holds == []
+    assert session.env["UV_OFFLINE"] == "1" and session.env["UV_FROZEN"] == "true"
+    cache_dir = Path(session.env["UV_CACHE_DIR"])
+    assert cache_dir.name == "cache"
+    session_runs = [c for c in docker.calls if "sleep" in c]
+    assert session_runs and f"{cache_dir.parent}:{cache_dir.parent}" in session_runs[0]
+    flat = " ".join(" ".join(c) for c in session_runs)
+    assert "/preps/" not in flat  # the published store is never mounted
+    assert not cache_dir.parent.exists()  # the private copy is discarded afterwards

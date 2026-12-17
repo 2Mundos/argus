@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2026-12-14
+updated: 2026-12-17
 ---
 
 # Dependency download cache for native workers
@@ -14,7 +14,9 @@ This spec adds an opt-in, supervisor-owned cache of **verified package
 downloads** that the [native worker](native-worker.spec.md) hands to an attempt
 as a private copy. It reuses downloads only. Installed trees (`.venv`,
 `node_modules`), credentials, registry auth config and any writable cache stay
-per attempt.
+per attempt. For ecosystems a project declares, 3.6 additionally prepares a
+locked store once per lockfile digest in an isolated prep container, so a
+session with no network to the package index can still install offline.
 
 It is separate from [task workspace](task-workspace.spec.md) retention and
 [workspace cleanup](workspace-cleanup.spec.md): the store lives outside the
@@ -24,8 +26,10 @@ workspaces root and has its own quota and eviction.
 
 - No sharing of `.venv`, `node_modules`, `~/.npmrc`, `pip.conf`, tokens or any
   directory a task can write.
-- No new network access. The supervisor never downloads a package; a miss is a
-  normal cold install through the task's own proxy path.
+- No downloads by the supervisor process and no registry credentials anywhere
+  in preparation. An undeclared miss is a normal cold install through the
+  task's own proxy path; declared preparation (3.6) runs the ecosystem's tool
+  in a credential-free prep container instead.
 - No broader sandbox: the task container gets one extra private bind mount and
   nothing else (no store mount, no new capabilities).
 - No package manager whose download format cannot be served from a plain file
@@ -116,6 +120,52 @@ the same scope lock, below the quota.
   refuses to start otherwise.
 - `ARGUS_DEP_CACHE_MAX_BYTES`: per-scope quota, positive.
 
+## 3.6 Host-prepared ecosystems (declared lockfiles)
+
+A project may declare up to one entry per approved ecosystem (`uv`, `pnpm`) in
+its runtime spec ([project runtime](project-runtime.spec.md) 3): `id`,
+workspace-relative `lockfile` ending in the ecosystem's lockfile name, and
+`required`. The declaration is admin state in `project_runtimes`, validated
+like components; it never changes the project image or its recipe digest.
+`Selection` carries it to the worker.
+
+When the dependency cache is on (`ARGUS_DEP_CACHE_DIR`), after the checkout
+preflight and before the session container starts, the supervisor prepares
+each declared ecosystem once per key: a sha256 over the lockfile and every
+manifest of that ecosystem in the workspace (all `pyproject.toml` for uv; all
+`package.json` and `pnpm-workspace.yaml` for pnpm), the platform, the selected
+image id, and the prep schema — inside the trust scope of 3.2, under
+`preps/<scope>/<ecosystem>/<digest>/`.
+
+Preparation never runs in the supervisor process. It runs
+`uv sync --frozen --all-packages` (uv) or `pnpm fetch` (pnpm) in a one-shot
+container from the selected project image: read-only root, all capabilities
+dropped, `no-new-privileges`, uid 1000, tmpfs `/tmp`, a copy of the workspace
+mounted read-only (generated trees and `.env*`/`.npmrc` excluded), the output
+scratch as the only writable mount, and no credential env. A second run with
+`--network none` must reproduce the install offline from the produced store
+(`uv sync --frozen --offline --all-packages`; `pnpm install
+--frozen-lockfile --offline --ignore-scripts`) before anything is published.
+Publish is atomic under the scope flock (stage, `meta.json`, rename); an
+incomplete directory is reprepared. The quota of 3.4 (the same
+`ARGUS_DEP_CACHE_MAX_BYTES`, per scope) evicts least recently published
+preparations; the just-published one always stays.
+
+Each attempt receives a private hardlinked copy of the published store,
+mounted read-write at the same path, plus the adapter env: uv
+`UV_CACHE_DIR=<copy>/cache`, `UV_OFFLINE=1`, `UV_FROZEN=true` (a read-only uv
+cache refuses to initialise, because uv writes locks in it); pnpm
+`npm_config_store_dir=<copy>/store`, `npm_config_offline=true`. The published
+store is never mounted. A required ecosystem that fails preparation holds the
+task (`runtime_failed`, via the runtime hold) before the container starts; an
+optional one logs and the install runs cold. Changing the ecosystems
+declaration wakes held tasks, like a recipe change does.
+
+Prep reads the checked-out workspace at prep time (on the first attempt that
+is the base commit). Private indexes are not served: no credentials enter the
+prep container, so a lockfile pinning private artifacts fails prep instead of
+receiving secrets.
+
 # 4. Open Questions
 
 - Should a scope also include the repository, for projects that span
@@ -123,15 +173,20 @@ the same scope lock, below the quota.
 
 ## Open items
 
-- `uv sync` / `uv.lock` installs ignore find-links and uv keeps no wheel bytes
-  in its cache, so they neither read nor fill the store; serving them needs a
-  local index or uv cache seeding.
-- pnpm (`pnpm-lock.yaml`) is not supported: its store is per-file, not per
-  tarball.
-- Only root lockfiles are read; nested workspaces are cold.
+- Prepared stores are not yet in disk-pressure reclaim or storage-usage
+  reporting; only the per-scope quota evicts them.
+- Prep reads the checked-out workspace as-is; manifests a later attempt
+  inherited from an earlier one re-prepare under their own digest instead of
+  being pinned to the base commit.
+- `uv` seeding covers what `uv sync --frozen --all-packages` resolves; a
+  session install that needs more (extras, a changed lockfile) still misses
+  offline and fails closed.
+- Undeclared lockfiles: only workspace-root lockfiles are read for the
+  download cache (3.1); nested ones are cold unless declared per 3.6.
 - No metrics, API or dashboard surface; the per-attempt counts are only logged.
   [Storage usage](storage-usage.spec.md) does not measure the store yet.
-- Launcher settings (`argus worker setup --native`) do not set the variables.
+- Launcher settings (`argus worker setup --native`) do not set the variables,
+  so preparation is available only where the operator configured the cache.
 
 # 5. Constraints
 
@@ -143,18 +198,28 @@ the same scope lock, below the quota.
 # 6. Implementation Consequences
 
 - **Worker:** `apps/worker/src/argus_worker/workspace/depcache.py` (scope,
-  lockfile parsing, prepare, harvest, quota), wired in `loop.py`
-  (`_run_container` prepares before the container and harvests after it) and
-  configured in `cli.py`.
+  lockfile parsing, prepare, harvest, quota) and `depprep.py` (3.6 adapters,
+  prep container, publish, eviction), wired in `loop.py` (`_run_container`
+  prepares before the container and harvests after it) and configured in
+  `cli.py`. The declaration lives in `argus_core.runtime` (`EcosystemRef`,
+  `Selection.ecosystems`); the API carries it in the selection and wakes held
+  tasks when it changes.
 - **Tests:** `apps/worker/tests/test_depcache.py` (two isolated fixture
   installs per manager with real `uv pip` and `npm ci` offline, scope, platform
   and lockfile boundaries, integrity, symlinks, concurrent writers, offline
-  miss, quota and eviction) and one wiring test in `test_loop.py`.
+  miss, quota and eviction), `test_depprep.py` (keying, reuse, scope, failure
+  kinds, quota, prep-container isolation, and an opt-in real-Docker prep), and
+  wiring tests in `test_loop.py`.
 
 ## Verification boundary
 
-- Commands: `uv run pytest -q -p no:cacheprovider apps/worker/tests/test_depcache.py apps/worker/tests/test_loop.py`.
+- Commands: `uv run pytest -q -p no:cacheprovider apps/worker/tests/test_depcache.py apps/worker/tests/test_depprep.py apps/worker/tests/test_loop.py`;
+  `ARGUS_DEPPREP_DOCKER_TESTS=1 uv run pytest -q -p no:cacheprovider apps/worker/tests/test_depprep.py`
+  for the real prep container.
 - Verified: fixture wheels and npm tarballs from a local origin directory, real
   `uv pip install --offline --no-index` and `npm ci --offline` against the
-  private copies, a stub Docker for the mount and environment.
-- Not verified: a real registry, a real task container, or a fleet node.
+  private copies, a stub Docker for the mount and environment, and one real
+  Docker prep (seed plus `--network none` probe, then an offline session sync
+  from the attempt's cache copy in the same image).
+- Not verified: a real registry beyond the public index, a pnpm prep inside a
+  project image, a real task container, or a fleet node.

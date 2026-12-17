@@ -5,6 +5,7 @@ import pytest
 from argus_core.runtime import (
     CATALOG,
     ComponentRef,
+    EcosystemRef,
     RuntimeSpec,
     RuntimeSpecError,
     ServiceRef,
@@ -352,3 +353,68 @@ def test_helper_is_shipped_and_has_no_network_or_root_needs() -> None:
     assert text.startswith("#!/usr/bin/env python3")
     assert "0.0.0.0" not in text  # loopback only
     assert json.loads(json.dumps({"ok": 1}))  # stdlib import sanity
+
+
+def _eco_spec(*refs: EcosystemRef) -> RuntimeSpec:
+    return RuntimeSpec(ecosystems=list(refs))
+
+
+def test_ecosystems_resolve_sorted_and_do_not_change_the_image() -> None:
+    plain = resolve("argus", spec("python", "node"))
+    with_eco = resolve(
+        "argus",
+        RuntimeSpec(
+            components=[ComponentRef(id="python"), ComponentRef(id="node")],
+            ecosystems=[
+                EcosystemRef(id="pnpm", lockfile="pnpm-lock.yaml", required=False),
+                EcosystemRef(id="uv", lockfile="uv.lock"),
+            ],
+        ),
+    )
+    assert [e.id for e in with_eco.ecosystems] == ["pnpm", "uv"]
+    assert with_eco.ecosystems[1].required is True
+    assert recipe_digest(with_eco) == recipe_digest(plain)
+    assert build_key(with_eco, BASE, "linux/amd64") == build_key(
+        plain, BASE, "linux/amd64"
+    )
+    assert render_dockerfile(with_eco) == render_dockerfile(plain)
+    nested = resolve("p", _eco_spec(EcosystemRef(id="uv", lockfile="apps/api/uv.lock")))
+    assert nested.ecosystems[0].lockfile == "apps/api/uv.lock"
+
+
+def test_unknown_ecosystem_id_is_refused() -> None:
+    with pytest.raises(ValidationError):
+        EcosystemRef(id="cargo", lockfile="Cargo.lock")  # type: ignore[arg-type] -- deliberately not an approved ecosystem
+
+
+@pytest.mark.parametrize(
+    "eco_id,lockfile",
+    [
+        ("uv", "/abs/uv.lock"),
+        ("uv", "../uv.lock"),
+        ("uv", "a/../../uv.lock"),
+        ("uv", "a//uv.lock"),
+        ("uv", "a\\uv.lock"),
+        ("uv", "uv.lock/"),
+        ("uv", "./uv.lock"),
+        ("uv", "pnpm-lock.yaml"),
+        ("pnpm", "uv.lock"),
+        ("uv", "apps/api/pyproject.toml"),
+    ],
+)
+def test_bad_ecosystem_lockfile_paths_are_refused(eco_id: str, lockfile: str) -> None:
+    with pytest.raises(RuntimeSpecError) as err:
+        resolve("p", _eco_spec(EcosystemRef(id=eco_id, lockfile=lockfile)))  # type: ignore[arg-type] -- parametrized over both approved ids
+    assert "lockfile" in str(err.value)
+
+
+def test_an_ecosystem_declared_twice_is_refused() -> None:
+    with pytest.raises(RuntimeSpecError) as err:
+        resolve(
+            "p",
+            _eco_spec(
+                EcosystemRef(id="uv", lockfile="uv.lock"),
+                EcosystemRef(id="uv", lockfile="apps/api/uv.lock"),
+            ),
+        )
+    assert "declared twice" in str(err.value)

@@ -363,12 +363,14 @@ async def set_project_runtime(
     components: list[dict],
     services: list[dict] | None = None,
     codex_turn_timeout_s: int | None = None,
+    ecosystems: list[dict] | None = None,
 ) -> dict:
     """Declare what a project's tasks need in their image. `components` are
     {id, version?, required?} from GET /runtime/catalog (python, pytest, pango, graft, psql,
     postgres-server, valkey, gitleaks, pnpm, node, git, chromium; sops-age, minio, elasticsearch
     are recorded as gaps with required=false). `services` are disposable test services
-    {kind: postgres|valkey, env: {VARIABLE: "{url}"}}. Never Dockerfile text: an
+    {kind: postgres|valkey, env: {VARIABLE: "{url}"}}. `ecosystems` are host-prepared
+    dependency lockfiles {id: uv|pnpm, lockfile, required?}. Never Dockerfile text: an
     unapproved declaration is refused with every problem (422 runtime_invalid)."""
     return await _call(
         ctx,
@@ -378,6 +380,7 @@ async def set_project_runtime(
             "components": components,
             "services": services or [],
             "codex_turn_timeout_s": codex_turn_timeout_s,
+            "ecosystems": ecosystems or [],
         },
     )
 

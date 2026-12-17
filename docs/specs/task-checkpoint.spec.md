@@ -82,7 +82,10 @@ accepted and stay verifiable: their files are checked against the manifest hashe
 any other, and the rebuilt workspace is compared with the stored patches after dropping
 the object ids from the `index` lines (path, mode, hunk and binary payload still have to
 match byte for byte). Stored checkpoints are never rewritten. Any other format is
-`env_checkpoint_invalid`. The resolution record keeps its own format (1).
+`env_checkpoint_invalid`. The resolution record keeps its own format (1). Rebuilt
+tracked files have group/other write bits cleared: git materializes them
+through the restoring process's umask, which would otherwise leak into the
+restored tree.
 
 Restore verifies, in order: the manifest parses and is within limits; every file
 exists with the recorded size and hash; task id, branch, repository URL and node id
