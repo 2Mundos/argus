@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-21
-updated: 2026-12-11
+updated: 2026-12-17
 ---
 
 # Model observability
@@ -11,7 +11,7 @@ updated: 2026-12-11
 Answer, for every task, **which model really ran** and **why that one**, in two
 layers that are never merged:
 
-- **harness**: the NanoClaw agent runtime (`runtime`, `engine`);
+- **harness**: the task runtime (`runtime`, `engine`; native worker `worker`);
 - **delegate**: the CLI implementer run by `argus-delegate`
   (`executor`: `claude | codex | opencode | agent | copilot`).
 
@@ -23,8 +23,8 @@ initial selection, alternatives considered, coded reason, from/to, outcome.
 
 Readable by any valid token, like every task read. Written only by the agent
 holding the lease of the attempt. Phase 1 shipped the API; phase 2 adds the
-producers (the NanoClaw channel for the harness, `argus-delegate` relayed
-through it for the delegate) and the dashboard views.
+producers (the native worker for the harness, `argus-delegate` records
+relayed by the worker for the delegate) and the dashboard views.
 
 # 2. Non-Goals
 
@@ -131,33 +131,40 @@ therefore can never be labelled a model switch.
 
 ## 3.6 Producers (phase 2)
 
-The agent container holds no Argus token, so it never posts. The NanoClaw
-channel on the host, which holds the agent token and the leases, reports both
-layers for the attempt it holds; every post is lease-fenced by the API and
-best effort (a refused or failed report never fails the task).
+The native worker host holds the agent token and the leases, so the container
+never posts. The worker reports both layers for the attempt it holds; every
+post is lease-fenced by the API and best effort (a refused or failed report
+never fails the task).
 
-- **Harness.** One execution per harness session of the attempt, key
-  `nanoclaw:<attempt>:<n>` (`n` counts sessions within the attempt): runtime
-  `nanoclaw`, `engine` the harness the leased account selected, the account's
-  `provider` and `account_id`, `requested_model` / `configured_model` /
-  `policy_revision` from the pinned harness model policy. It is posted
-  `running` when the task is handed to the agent and ends before the reply is
-  sent to Argus: `succeeded` on COMPLETE or ASK, `failed` on FAIL
-  (`agent_failed`) or a provider failure notice (`quota` when the account was
-  exhausted, else `provider_failure`). After an account failover the task is
-  resent on a new session with `resumed_from` the previous one; Argus itself
-  records the `account_switch` / `provider_switch` (3.3). The first session of
-  an attempt carries an `initial` selection (reason `policy`, the model chain
-  position); when the harness chain moved on because of earlier failures or
-  review it is a `model_switch` (reason `error`) from the previous chain model,
-  or `retry_no_fallback` when the chain has no other model. The model that
-  served the session is taken only from the engine's own output: the harness
-  usage records the host already relays ([account usage](account-usage.spec.md) 3.9) carry the
-  Claude Agent SDK result's `modelUsage` model, which sets `observed_model` with
-  evidence `reported_by_runtime` when the session ends. Codex records carry the
-  configured model, which is not evidence, so they leave `not_reported`
-  (`engine_not_verified`); a Claude session without such a record is
-  `engine_output_has_no_model`.
+- **Harness.** Every engine wiring of an attempt is one execution, key
+  `worker:<attempt>:<n>` (`n` counts wirings within the attempt): runtime
+  `worker`, `engine` the harness adapter, the account's `provider` and
+  `account_id` and the `requested_model` / `configured_model` from the
+  execution contract when the task has one (legacy tasks use the leased engine
+  account and model), `policy_revision` the execution route revision (null on
+  legacy tasks). It is posted `running` when the engine is wired and ends
+  before the terminal directive: `succeeded` on COMPLETE (after the checklist
+  is accepted), `failed` on quota, auth failure, unrecovered error or a lease
+  swap. A lease swap ends the previous execution `failed` and starts the next
+  one with `resumed_from` the previous key; Argus itself records the
+  `account_switch` / `provider_switch` (3.3). Each execution carries a selection:
+  `initial` (reason `policy`), `model_switch` when the model changed on a new
+  wiring, or `retry_no_fallback` when it did not. The served model is observed
+  only from Claude's `stream-json` output: the `system/init` event `model`,
+  else the dominant `modelUsage` entry of the result, evidence `cli_output`.
+  Other engines report `not_reported` (`engine_not_verified`); a Claude run
+  without a model reports `engine_output_has_no_model`. The session queues these
+  records in its model-report feed and the worker's model relay posts them.
+- **Policy snapshot.** Before the session starts and again when a lease changes,
+  the worker atomically writes `<group_dir>/argus-model-policy.json` (mounted in
+  the container as `/workspace/agent/argus-model-policy.json`) with the
+  canonical policy and revision from the claim (`model_policy` /
+  `model_policy_revision`), or a valid policy derived from the exact execution
+  harness and executor models when the task uses execution chains. Its context
+  carries `task_id`, `attempt`, `engine`, account ids and providers,
+  `preferred_executor`, the executor pin and settings, `complexity`,
+  `model_switch`, and the exact execution selection when present. It contains
+  no credentials, and a revision mismatch is not pinned.
 - **Delegate.** Every `argus-delegate` model attempt is one execution, key
   `dlg:<hash of run_key>`, `delegation_id` the invocation's id, `run_key` the
   account usage key: runtime `argus-delegate`, the `executor`, the executor
@@ -180,14 +187,17 @@ best effort (a refused or failed report never fails the task).
 - **Relay.** The delegate appends one JSON line `{v, task_id, attempt, at,
   models: {executions, selections}, usage?}` to the live log relay file
   ([task live log](task-live-log.spec.md) 3.7) next to its log records; a
-  record without `lines` is not a log record. The channel takes only records
-  of the task and attempt it holds, only `delegate`-layer entries, at most 20
-  of each, sets `account_id` / `to_account_id` to the executor account it
-  leased itself (a container cannot name another account), posts
-  `POST /api/tasks/{id}/models`, then the usage (`role` executor, the same
-  `run_key`) to `POST /api/accounts/{that account}/usage`. The relay is
-  drained before COMPLETE, FAIL or ASK, so the last run is recorded while the
-  lease still holds.
+  record without `lines` is not a log record. The worker's model relay takes only
+  records of the task and attempt it holds, only `delegate`-layer entries, at
+  most 20 of each, sets `account_id` / `to_account_id` to the executor account
+  it leased itself (or the engine account when no executor lease is held; a
+  container cannot name another account), and posts
+  `POST /api/tasks/{id}/models` for the queued harness feed and delegate file
+  records. Its usage relay posts the usage separately ([account
+  usage](account-usage.spec.md) 3.9). A transient failure backs off and retries;
+  `401` or a lost claim stops the relay; `409` and permanent refusals drop the
+  record. The relay is drained before COMPLETE, FAIL or ASK, so the last run is
+  recorded while the lease still holds.
 
 ## 3.7 Dashboard
 
@@ -272,16 +282,18 @@ none; see 3.1). Usage rows (`account_usage`) are self-reported and never feed it
   hook and three MCP tools. Regenerated `openapi.json` and `schema.d.ts`.
 - Phase 2: `ModelsSummary.used` and account names on reads (no migration);
   `argus-delegate` writes model records to the relay file
-  (`engines/argus-delegate.mjs`, `engines/livelog.mjs`); the channel posts
-  them and its own harness executions (`argus.ts`); dashboard chips, the task
-  drawer timeline and the agent drawer models. Regenerated `openapi.json` and
-  `schema.d.ts`. The channel change needs a NanoClaw reinstall; the delegate
-  change a new agent image.
+  (`engines/argus-delegate.mjs`, `engines/livelog.mjs`); the native worker
+  writes the policy snapshot, reports its harness executions
+  (`sessions/engine.py`) and relays delegate records
+  (`relays/model_trace.py`, `hooks.py`); dashboard chips, the task drawer
+  timeline and the agent drawer models. Regenerated `openapi.json` and
+  `schema.d.ts`. The delegate change needs a new agent image.
 
 ## Verification boundary
 
 - Commands:
   - `uv run pytest -q -p no:cacheprovider packages/core/tests/test_model_trace.py apps/api/tests/test_model_trace.py`
+  - `uv run pytest -q -p no:cacheprovider apps/worker/tests/test_relays_model_trace.py apps/worker/tests/test_model_policy_snapshot.py apps/worker/tests/sessions/test_harness_model_trace.py`
   - `make test` runs the whole Python and Node suite.
-- Verified: unit and fake-API level only: model trace parsing and the models summary against recorded fixtures and an in-memory database.
-- Not verified: traces from real harness CLIs and real inference, and the NanoClaw channel and delegate changes on a real node (they need a reinstall and a new agent image); the dashboard drawer in a real browser; production.
+- Verified: unit and fake-API level only: model trace parsing, the models summary against recorded fixtures and an in-memory database, worker harness reporting, policy snapshot writing and delegate relay validation against fake APIs.
+- Not verified: traces from real harness CLIs and real inference, and delegate/worker model records on a real node; the dashboard drawer in a real browser; production.

@@ -333,6 +333,14 @@ upstream NanoClaw checkout:
   (`native-worker` template) stays refused with `409 worker_launch_host_only`
   ([worker launch](worker-launch.spec.md)). All transports call the same
   service functions.
+- **Model observability** ([model observability](model-observability.spec.md) 3.6):
+  `EngineSession` reports one harness execution per engine wiring (runtime
+  `worker`, key `worker:<attempt>:<n>`) with its initial/switch/retry selection and
+  Claude's stream-json observed model when it ends; `ModelTraceRelay` reads
+  delegate records from the live log relay file and queues harness reports, drained
+  before the terminal report. The hooks write `argus-model-policy.json` in the group
+  directory before the session starts and after a lease change, pinning the claimed
+  policy revision (or exact execution route) and task/account/execution context.
 - **`argus worker migrate [--apply] [-y]`** (opt-in, reversible, never deletes):
   - Default is a dry run that changes nothing. It lists the `nanoclaw` pools
     (`GET /api/pools`), per pool the engines (the provider of its

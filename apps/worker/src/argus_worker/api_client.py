@@ -29,6 +29,7 @@ from argus_core.fleet import (
     WorkspaceRetentionVerdicts,
 )
 from argus_core.logging import register_redacted_secret, unregister_redacted_secret
+from argus_core.model_trace import ModelTrace, ModelTraceReport
 from argus_core.runtime import (
     HoldRequest,
     PrepareRequest,
@@ -443,6 +444,14 @@ class ArgusClient:
             "POST", f"/tasks/{task_id}/execution", report.model_dump(mode="json")
         )
         return ExecutionReportResult.model_validate(data or {})
+
+    async def report_models(
+        self, task_id: str, report: ModelTraceReport
+    ) -> ModelTrace | None:
+        data = await self._call(
+            "POST", f"/tasks/{task_id}/models", report.model_dump(mode="json")
+        )
+        return ModelTrace.model_validate(data) if data else None
 
     async def progress(
         self,
