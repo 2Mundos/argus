@@ -74,26 +74,25 @@ Related: [single-node](single-node.spec.md), [worker lifecycle](worker-lifecycle
 8. **Docker host schemes.** `DockerOptions.host` accepts `unix://`, `ssh://`, and
    `tcp://` only with TLS (`?tls=true` or equivalent). Plain `tcp://` is rejected.
    An `https://` form is accepted.
-9. **OneCLI URL helper (temporary).** `NanoclawOptions.onecli_url` and the
-   NanoClaw `OneCliClient` were removed with NanoClaw. `argus_core.fleet.onecli_url_ok`
-   remains temporarily only for `fleet/onecli_cleanup.py` until Phase 6 (3/4)
-   deletes OneCLI cleanup ([native worker](native-worker.spec.md) 3.6).
-10. **Task size caps.** `TaskCreate.spec` max 200_000 characters; `TaskCreate.input`
-    max 100_000 characters of canonical JSON (same order of magnitude as knowledge
-    body). `TaskChanges.spec` shares the spec cap.
-11. **Artifact quota.** `ARGUS_ARTIFACT_AGENT_QUOTA_BYTES` (default 2 GiB) caps the
+   *(Retired: `NanoclawOptions.onecli_url`, the NanoClaw `OneCliClient`, and
+   `argus_core.fleet.onecli_url_ok` were removed in Phase 6 alongside NanoClaw
+   and OneCLI cleanup.)*
+9. **Task size caps.** `TaskCreate.spec` max 200_000 characters; `TaskCreate.input`
+   max 100_000 characters of canonical JSON (same order of magnitude as knowledge
+   body). `TaskChanges.spec` shares the spec cap.
+10. **Artifact quota.** `ARGUS_ARTIFACT_AGENT_QUOTA_BYTES` (default 2 GiB) caps the
     sum of artifact sizes created by one agent. Exceeding it returns a domain
     error with code `artifact_quota`.
-12. **Admin token file.** `ensure_admin_token` opens with
+11. **Admin token file.** `ensure_admin_token` opens with
     `O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW` and mode `0o600`, then `fchmod` to
     `0o600` before writing. No post-write `chmod`.
     *(Retired: `deploy/nanoclaw-host/entrypoint.sh` path handling was removed
     when `deploy/nanoclaw-host/` was deleted.)*
-13. **MCP DNS rebinding.** Streamable HTTP enables
+12. **MCP DNS rebinding.** Streamable HTTP enables
     `enable_dns_rebinding_protection` with `allowed_hosts` / `allowed_origins`
     derived from localhost names plus the host (and port) of `ARGUS_PUBLIC_URL`,
     and `host.docker.internal` when that public URL is local-facing.
-14. **Agent token TTL.** `ARGUS_AGENT_TOKEN_TTL_S` (default 7 days) sets
+13. **Agent token TTL.** `ARGUS_AGENT_TOKEN_TTL_S` (default 7 days) sets
     `tokens.expires_at` at agent registration. Auth rejects expired agent tokens
     with `401` / `token_expired`. Heartbeat slides `expires_at` forward by a full
     TTL when less than half the TTL remains. Bootstrap tokens keep their own TTL.
@@ -119,9 +118,9 @@ Related: [single-node](single-node.spec.md), [worker lifecycle](worker-lifecycle
 - Spec and `docs/README.md` link land first; each finding is its own
   `fix(security): …` commit with a negative test.
 - Dashboard vitest covers sessionStorage migration and Markdown HTML escaping.
-- Fleet/core tests cover Docker host schemes, image pull refusal, `onecli_url_ok`
-  accept/reject (until Phase 6 3/4), task size validation, artifact quota,
-  admin-token mode, MCP Host rejection, and agent token expiry/renewal.
+- Fleet/core tests cover Docker host schemes, image pull refusal,
+  task size validation, artifact quota, admin-token mode, MCP Host rejection,
+  and agent token expiry/renewal.
 - Deferred items (rate limiting, pool env encryption, bootstrap-via-file, admin
   token entropy/env policy, high quick-wins) are listed in the PR body, not
   half-implemented.
@@ -129,7 +128,7 @@ Related: [single-node](single-node.spec.md), [worker lifecycle](worker-lifecycle
 ## Verification boundary
 
 - Commands:
-  - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_security_headers.py apps/api/tests/test_agent_token_expiry.py apps/api/tests/test_mcp.py packages/core/tests/test_docker_host.py packages/core/tests/test_onecli_url.py packages/core/tests/test_task_size_caps.py`
+  - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_security_headers.py apps/api/tests/test_agent_token_expiry.py apps/api/tests/test_mcp.py packages/core/tests/test_docker_host.py packages/core/tests/test_task_size_caps.py`
   - `pnpm --filter @argus/dashboard test` runs the dashboard vitest suite (`apps/dashboard/src/api.test.ts`, `apps/dashboard/src/Markdown.test.tsx`).
 - Verified: unit and fake-API level negative tests for the findings the spec lists; no real attack or penetration testing.
 - Not verified: the deferred items the spec names, behaviour behind a real reverse proxy or TLS terminator, the dashboard in a real browser, and any production node.

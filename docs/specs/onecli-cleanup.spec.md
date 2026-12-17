@@ -1,10 +1,12 @@
 ---
-status: implemented
+status: superseded
 created: 2026-10-31
-updated: 2026-11-01
+updated: 2026-12-16
 ---
 
 # OneCLI cleanup: vault entries of terminated NanoClaw instances
+
+> Superseded by [credential-proxy.spec.md](credential-proxy.spec.md) and [native-worker.spec.md](native-worker.spec.md). `apps/api/src/argus_api/fleet/onecli_cleanup.py`, `ARGUS_ONECLI_CLEANUP_*`, and `onecli_url_ok` were deleted in Phase 6 (3/4); `argus worker remove --purge` in `deploy/argus` retains self-contained cleanup of leftover `argus-onecli*` containers, network, and volumes from older installs.
 
 # 1. Purpose and Scope
 
