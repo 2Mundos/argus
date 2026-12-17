@@ -4,7 +4,7 @@ import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Literal
-from urllib.parse import SplitResult, parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from pydantic import (
     BaseModel,
@@ -130,69 +130,6 @@ class KubernetesOptions(BaseModel):
     service_account: str | None = None
     image_pull_secrets: list[str] = []
     node_selector: dict[str, str] = {}
-
-
-_ONECLI_HTTP_HOSTS = frozenset(
-    {"localhost", "127.0.0.1", "::1", "[::1]", "host.docker.internal"}
-)
-
-# Private Docker DNS for the OneCLI admin service on a user-defined network
-# (e.g. `onecli-control`). Not reachable from the public internet; HTTP is
-# confined to this exact origin (host `onecli`, port 10254).
-_ONECLI_DOCKER_SERVICE_HOST = "onecli"
-_ONECLI_DOCKER_SERVICE_PORT = 10254
-
-_DOCKER_BUILTIN_NETWORKS = frozenset({"bridge", "default", "host", "none"})
-
-
-def _parsed_port(parsed: SplitResult) -> int | None:
-    try:
-        return parsed.port
-    except ValueError:
-        return None
-
-
-def _docker_user_defined_network_ok(network: str | None) -> bool:
-    name = (network or "").strip()
-    if not name:
-        return False
-    return name.casefold() not in _DOCKER_BUILTIN_NETWORKS
-
-
-def _onecli_private_docker_service_http_ok(parsed: SplitResult) -> bool:
-    """``http://onecli:10254`` (optional trailing ``/``) on the pool Docker network."""
-    if parsed.scheme != "http":
-        return False
-    if parsed.username is not None or parsed.password is not None:
-        return False
-    host = (parsed.hostname or "").lower()
-    if host != _ONECLI_DOCKER_SERVICE_HOST:
-        return False
-    if _parsed_port(parsed) != _ONECLI_DOCKER_SERVICE_PORT:
-        return False
-    path = parsed.path or ""
-    if path not in ("", "/"):
-        return False
-    return not (parsed.query or parsed.fragment)
-
-
-def onecli_is_private_docker_service_url(url: str) -> bool:
-    return _onecli_private_docker_service_http_ok(urlsplit(url))
-
-
-def onecli_url_ok(url: str) -> bool:
-    """https anywhere, or http to loopback / host.docker.internal / private Docker OneCLI."""
-    parsed = urlsplit(url)
-    if parsed.username is not None or parsed.password is not None:
-        return False
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme == "https":
-        return bool(host)
-    if parsed.scheme == "http":
-        if host in _ONECLI_HTTP_HOSTS:
-            return True
-        return _onecli_private_docker_service_http_ok(parsed)
-    return False
 
 
 class WorkerOptions(BaseModel):
