@@ -26,7 +26,11 @@ export function launchStatus(pool: Pool, instances: Instance[]): string {
   const failing = live.find((i) => i.state === "reserved" && i.last_error);
   if (failing) return `failed to start (attempt ${failing.start_attempts}): ${failing.last_error}`;
   if (live.some((i) => i.state === "reserved")) return "starting…";
-  if (pool.desired_replicas > live.length) return "requested, waiting for the reconciler…";
+  if (pool.desired_replicas > live.length) {
+    return pool.runtime === "worker"
+      ? "requested, waiting for the host supervisor…"
+      : "requested, waiting for the reconciler…";
+  }
   if (pool.status === "unreachable") return `target unreachable: ${pool.last_error ?? ""}`;
   return "up to date";
 }

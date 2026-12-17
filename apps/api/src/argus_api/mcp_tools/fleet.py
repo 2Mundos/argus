@@ -193,8 +193,7 @@ async def update_pool(
 ) -> dict:
     """Change some of a pool's options, keeping the rest (admin only). Pass the
     pool's `version` as expected_version; 409 stale_version means it changed: read
-    it again. `env` merges (null removes a key). Name, target, runtime are fixed.
-    A `worker` pool stays at desired_replicas 0 (409 worker_launch_host_only)."""
+    it again. `env` merges (null removes a key). Name, target, runtime are fixed."""
     changes = {
         "image": image,
         "capabilities": capabilities,

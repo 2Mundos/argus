@@ -1,14 +1,13 @@
 # ruff: noqa: F811  (fixtures imported from test_launch are redefined as arguments)
-"""The native worker runtime: validation, status and removal through REST/MCP,
-and the refusal of every API launch: only the host launcher starts it
-(docs/specs/native-worker.spec.md, Phase 3a + 3e, Phase 4 decision 2)."""
+"""The native worker runtime and host worker supervisor
+(docs/specs/host-worker-supervisor.spec.md, docs/specs/native-worker.spec.md)."""
 
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from api_support import FakeTarget
-from argus_api.db import Database, ts
+from argus_api.db import Database
 from argus_api.db.migrate import load_migrations
 from argus_api.fleet import runtimes
 from argus_api.fleet.targets import TargetError
@@ -42,7 +41,7 @@ def body(**kw) -> dict:
         "image": "argus-worker:1",
         "capabilities": list(WORKER_CAPABILITIES),
         "agents_per_instance": 1,
-        "max_replicas": 2,
+        "max_replicas": 4,
         "worker": OPTIONS,
     } | kw
 
@@ -51,133 +50,244 @@ HOST_ONLY = "worker_launch_host_only"
 ADMIN_TOKEN = ADMIN["Authorization"].removeprefix("Bearer ")
 
 
-def refused(res) -> None:
+def refused_host_only(res) -> None:
     assert res.status_code == 409, res.text
     detail = res.json()["detail"]
     assert detail["code"] == HOST_ONLY
-    assert "argus worker setup --native" in detail["message"]
+    assert "argus worker setup" in detail["message"]
 
 
-def test_the_launcher_registers_a_worker_pool_and_nothing_launches_it(
+def test_worker_pool_fails_closed_without_supervisor_and_scales_when_supervised(
     client: TestClient, target: FakeTarget, passes: Callable[[int], None]
 ) -> None:
-    # The shape deploy/argus `native_provision_pool_and_token` PUTs.
-    launcher = body(desired_replicas=0, max_replicas=1, template="native-worker")
-    assert client.put("/api/pools/nw", json=launcher, headers=ADMIN).status_code == 200
+    launcher = body(desired_replicas=1, max_replicas=4, template="native-worker")
     assert client.put("/api/pools/nw", json=launcher, headers=ADMIN).status_code == 200
     pool = client.get("/api/pools/nw", headers=ADMIN).json()
     assert pool["runtime"] == "worker" and pool["worker"]["keep_alive"] is True
+    assert pool["supervisor_alive"] is False
     assert "deprecation" not in pool
-    res = client.patch(
-        "/api/pools/nw",
+
+    # Without a live host supervisor, launch fails closed with not_launchable.
+    caps = client.get("/api/fleet/capabilities", headers=ADMIN).json()
+    nw_cap = next(p for p in caps["pools"] if p["name"] == "nw")
+    assert nw_cap["launchable"] is False
+    assert any(
+        c["name"] == "host_supervisor" and c["ok"] is False for c in nw_cap["checks"]
+    )
+    launch_offline = client.post(
+        "/api/pools/nw/launch",
+        json={"expected_desired_replicas": 1},
+        headers=ADMIN,
+    )
+    assert launch_offline.status_code == 409
+    assert launch_offline.json()["detail"]["code"] == "not_launchable"
+
+    # Reconciler never calls Docker for worker pools; marks unreachable when offline.
+    passes(2)
+    assert target.started == []
+    pool = client.get("/api/pools/nw", headers=ADMIN).json()
+    assert pool["status"] == "unreachable"
+
+    # Supervisor syncs: brings pool online and reserves slot 1 (`native`).
+    sync1 = client.post(
+        "/api/pools/nw/supervisor/sync",
+        json={"node_id": "host-a", "pid": 4242, "version": "0.41.0", "children": []},
+        headers=ADMIN,
+    )
+    assert sync1.status_code == 200, sync1.text
+    data1 = sync1.json()
+    assert data1["status"] == "ok"
+    assert len(data1["start"]) == 1
+    cmd1 = data1["start"][0]
+    assert cmd1["slot"] == "native"
+    assert cmd1["bootstrap_token"].startswith("argus_boot_")
+    assert cmd1["agent_image"] == OPTIONS["agent_image"]
+
+    # Pool now reports supervisor_alive=True and launchable=True.
+    pool = client.get("/api/pools/nw", headers=ADMIN).json()
+    assert pool["supervisor_alive"] is True
+    assert pool["status"] == "ok"
+    caps = client.get("/api/fleet/capabilities", headers=ADMIN).json()
+    nw_cap = next(p for p in caps["pools"] if p["name"] == "nw")
+    assert nw_cap["launchable"] is True
+
+    # Redeeming the bootstrap token binds the agent to the host-managed instance.
+    reg = client.post(
+        "/api/agents/register",
         json={
-            "expected_version": pool["version"],
-            "worker": {**OPTIONS, "keep_alive": False},
+            "bootstrap_token": cmd1["bootstrap_token"],
+            "name": cmd1["agent_name"],
+            "capabilities": list(WORKER_CAPABILITIES),
+        },
+    )
+    assert reg.status_code == 201, reg.text
+    agent1 = reg.json()["agent"]
+    assert agent1["instance_id"] == cmd1["instance_id"]
+
+    # Launch a second worker via REST and scale to 3 via MCP.
+    launch_ok = client.post(
+        "/api/pools/nw/launch",
+        json={"expected_desired_replicas": 1},
+        headers=ADMIN,
+    )
+    assert launch_ok.status_code == 200, launch_ok.text
+    assert launch_ok.json()["desired_replicas"] == 2
+
+    mcp_scale = tool(client, ADMIN_TOKEN, "scale_pool", name="nw", desired_replicas=3)
+    assert "error" not in mcp_scale, mcp_scale
+    assert mcp_scale["pool"]["desired_replicas"] == 3
+
+    # Supervisor reports slot 1 running with log tail and gets start commands for slots 2 & 3.
+    sync2 = client.post(
+        "/api/pools/nw/supervisor/sync",
+        json={
+            "node_id": "host-a",
+            "pid": 4242,
+            "version": "0.41.0",
+            "children": [
+                {
+                    "instance_id": cmd1["instance_id"],
+                    "slot": "native",
+                    "state": "running",
+                    "pid": 4243,
+                    "log_tail": "worker started\nclaiming tasks",
+                }
+            ],
         },
         headers=ADMIN,
     )
-    assert res.status_code == 200, res.text
-    assert res.json()["worker"]["keep_alive"] is False
-    version = res.json()["version"]
+    assert sync2.status_code == 200, sync2.text
+    data2 = sync2.json()
+    assert [c["slot"] for c in data2["start"]] == ["native-2", "native-3"]
+    cmd2, cmd3 = data2["start"]
 
-    refused(client.put("/api/pools/nw", json=body(desired_replicas=1), headers=ADMIN))
-    refused(
-        client.patch(
-            "/api/pools/nw",
-            json={"expected_version": version, "desired_replicas": 1},
-            headers=ADMIN,
-        )
-    )
-    refused(
+    # Host worker logs are served from HostLogStore without touching Docker.
+    logs = client.get(f"/api/instances/{cmd1['instance_id']}/logs", headers=ADMIN)
+    assert logs.status_code == 200
+    assert "claiming tasks" in logs.text
+
+    # Report all 3 running, then scale down to 2 gracefully: slot 3 drains first.
+    running_all = [
+        {
+            "instance_id": cmd1["instance_id"],
+            "slot": "native",
+            "state": "running",
+            "pid": 4243,
+        },
+        {
+            "instance_id": cmd2["instance_id"],
+            "slot": "native-2",
+            "state": "running",
+            "pid": 4244,
+        },
+        {
+            "instance_id": cmd3["instance_id"],
+            "slot": "native-3",
+            "state": "running",
+            "pid": 4245,
+        },
+    ]
+    assert (
         client.post(
-            "/api/pools/nw/launch",
-            json={"expected_desired_replicas": 0},
+            "/api/pools/nw/supervisor/sync",
+            json={"node_id": "host-a", "children": running_all},
             headers=ADMIN,
-        )
+        ).status_code
+        == 200
     )
-    refused(
-        client.post("/api/pools/nw/launch", json={"unconditional": True}, headers=ADMIN)
+    assert (
+        client.post(
+            "/api/pools/nw/scale", json={"desired_replicas": 2}, headers=ADMIN
+        ).status_code
+        == 200
     )
-    refused(
-        client.post("/api/pools/nw/scale", json={"desired_replicas": 1}, headers=ADMIN)
+    sync3 = client.post(
+        "/api/pools/nw/supervisor/sync",
+        json={"node_id": "host-a", "children": running_all},
+        headers=ADMIN,
     )
+    assert sync3.status_code == 200
+    assert sync3.json()["stop"] == [
+        {"instance_id": cmd3["instance_id"], "slot": "native-3", "mode": "drain"}
+    ]
+
+    # Force scale down to 1 terminates slot 2 immediately (mode="terminate").
+    assert (
+        client.post(
+            "/api/pools/nw/scale",
+            json={"desired_replicas": 1, "force": True},
+            headers=ADMIN,
+        ).status_code
+        == 200
+    )
+    sync4 = client.post(
+        "/api/pools/nw/supervisor/sync",
+        json={
+            "node_id": "host-a",
+            "children": [
+                running_all[0],
+                running_all[1],
+                {
+                    "instance_id": cmd3["instance_id"],
+                    "slot": "native-3",
+                    "state": "exited",
+                    "exit_reason": "drained",
+                },
+            ],
+        },
+        headers=ADMIN,
+    )
+    assert sync4.status_code == 200
+    assert sync4.json()["stop"] == [
+        {"instance_id": cmd2["instance_id"], "slot": "native-2", "mode": "terminate"}
+    ]
+
+    # Confirm all exited and delete pool cleanly.
     assert (
         client.post(
             "/api/pools/nw/scale", json={"desired_replicas": 0}, headers=ADMIN
         ).status_code
         == 200
     )
-    mcp_launch = tool(
-        client, ADMIN_TOKEN, "launch_worker", pool="nw", expected_desired_replicas=0
+    assert (
+        client.post(
+            "/api/pools/nw/supervisor/sync",
+            json={"node_id": "host-a", "children": []},
+            headers=ADMIN,
+        ).status_code
+        == 200
     )
-    assert HOST_ONLY in mcp_launch["error"]
-    mcp_scale = tool(client, ADMIN_TOKEN, "scale_pool", name="nw", desired_replicas=2)
-    assert HOST_ONLY in mcp_scale["error"]
-
-    passes(2)
     assert target.started == []
-    pool = client.get("/api/pools/nw", headers=ADMIN).json()
-    assert pool["desired_replicas"] == 0 and pool["status"] == "ok"
-    # Status stays: the pool is listed and inspectable.
-    assert "nw" in {p["name"] for p in client.get("/api/pools", headers=ADMIN).json()}
-    inspect = client.get("/api/pools/nw/inspect", headers=ADMIN)
-    assert inspect.status_code == 200, inspect.text
-    deleted = client.delete(
-        "/api/pools/nw", params={"confirm_name": "nw"}, headers=ADMIN
+    assert (
+        client.delete(
+            "/api/pools/nw", params={"confirm_name": "nw"}, headers=ADMIN
+        ).status_code
+        == 204
     )
-    assert deleted.status_code == 204
-    assert client.get("/api/pools/nw", headers=ADMIN).status_code == 404
 
 
-@pytest.mark.parametrize(
-    "extra_env",
-    [{"ARGUS_CREDENTIAL_PROXY_BIND": "127.0.0.1:10256"}],
-    indirect=True,
-)
-def test_the_reconciler_starts_nothing_for_a_worker_pool_row_that_wants_replicas(
-    client: TestClient,
-    target: FakeTarget,
-    passes: Callable[[int], None],
-    extra_env: dict[str, str],
-) -> None:
-    """A row written before launch became host-only (or by hand) still wants
-    replicas: no instance is reserved, started or given a bootstrap token, and a
-    leftover reservation is wound down."""
-    assert client.put("/api/pools/nw", json=body(), headers=ADMIN).status_code == 200
-    db = client.app.state.db
-
-    async def want_two() -> None:
-        async with db.write() as tx:
-            await tx.conn.execute(
-                "UPDATE pools SET desired_replicas = 2 WHERE name = 'nw'"
-            )
-            await tx.conn.execute(
-                "INSERT INTO instances (id, pool, provider_ref, state, created_at)"
-                " VALUES ('old', 'nw', 'argus-old', 'reserved', ?)",
-                (ts(tx.now),),
-            )
-
-    async def rows() -> tuple[list[str], int]:
-        async with db.read() as conn:
-            async with conn.execute(
-                "SELECT state FROM instances WHERE pool = 'nw'"
-            ) as cur:
-                states = [r["state"] for r in await cur.fetchall()]
-            async with conn.execute(
-                "SELECT count(*) AS n FROM tokens WHERE kind = 'bootstrap'"
-            ) as cur:
-                row = await cur.fetchone()
-        return states, row["n"] if row else 0
-
-    client.portal.call(want_two)
-    passes(3)
-    assert target.started == []
-    assert client.portal.call(rows) == (["terminated"], 0)
-    caps = client.get("/api/fleet/capabilities", headers=ADMIN).json()
-    nw = next(p for p in caps["pools"] if p["name"] == "nw")
-    assert nw["launchable"] is False
-    assert [c["name"] for c in nw["checks"]] == ["host_launcher"]
-    assert "argus worker setup --native" in nw["blockers"][0]
+def test_force_scale_requires_admin_scope(client: TestClient) -> None:
+    assert (
+        client.put(
+            "/api/pools/nw", json=body(desired_replicas=1), headers=ADMIN
+        ).status_code
+        == 200
+    )
+    boot = client.post(
+        "/api/agents/bootstrap-tokens",
+        json={"role": "orchestrator"},
+        headers=ADMIN,
+    ).json()["token"]
+    orch_tok = client.post(
+        "/api/agents/register",
+        json={"bootstrap_token": boot, "name": "orch-1", "capabilities": []},
+    ).json()["token"]
+    res = client.post(
+        "/api/pools/nw/scale",
+        json={"desired_replicas": 0, "force": True},
+        headers={"Authorization": f"Bearer {orch_tok}"},
+    )
+    assert res.status_code == 403
 
 
 def test_runtimes_build_no_container_for_a_worker_pool() -> None:
@@ -193,7 +303,7 @@ def test_runtimes_build_no_container_for_a_worker_pool() -> None:
             "updated_at": "2026-12-09T00:00:00+00:00",
         }
     )
-    with pytest.raises(TargetError, match="argus worker setup --native"):
+    with pytest.raises(TargetError, match="argus worker setup"):
         runtimes.container_spec(pool, "i", ["argus_boot_x"], "http://argus.test")
 
 
@@ -227,9 +337,9 @@ def test_native_worker_template_is_listed_but_only_the_launcher_creates_it(
     assert tpl["runtime"] == "worker" and tpl["ready"] is False
     assert "deprecation" not in tpl
     assert not any(t["runtime"] == "nanoclaw" for t in cat)
-    assert "host launcher only" in tpl["description"]
-    assert "argus worker setup --native" in " ".join(tpl["readiness"][0]["missing"])
-    refused(
+    assert "host launcher" in tpl["description"]
+    assert "argus worker setup" in " ".join(tpl["readiness"][0]["missing"])
+    refused_host_only(
         client.post(
             "/api/fleet/workers",
             json={"template": "native-worker", "name": "nw"},
@@ -244,8 +354,8 @@ def test_native_worker_template_is_listed_but_only_the_launcher_creates_it(
     assert target.started == []
 
 
-def test_mcp_manages_a_worker_pool_without_launching_it(client: TestClient) -> None:
-    client.put("/api/pools/nw", json=body(), headers=ADMIN)
+def test_mcp_manages_a_worker_pool_cleanly(client: TestClient) -> None:
+    client.put("/api/pools/nw", json=body(desired_replicas=0), headers=ADMIN)
     version = client.get("/api/pools/nw", headers=ADMIN).json()["version"]
     done = tool(
         client,
@@ -254,19 +364,12 @@ def test_mcp_manages_a_worker_pool_without_launching_it(client: TestClient) -> N
         name="nw",
         expected_version=version,
         image="argus-worker:2",
+        desired_replicas=1,
     )
     assert "error" not in done, done
     pool = client.get("/api/pools/nw", headers=ADMIN).json()
     assert pool["image"] == "argus-worker:2"
-    more = tool(
-        client,
-        ADMIN_TOKEN,
-        "update_pool",
-        name="nw",
-        expected_version=pool["version"],
-        desired_replicas=1,
-    )
-    assert HOST_ONLY in more["error"]
+    assert pool["desired_replicas"] == 1
     assert "worker" not in tool_schema(client, ADMIN_TOKEN, "update_pool")
     templates = tool(client, ADMIN_TOKEN, "list_worker_templates")
     assert "native-worker" in {t["id"] for t in templates["templates"]}
@@ -299,21 +402,20 @@ async def test_0104_keeps_pools_and_accepts_the_worker_runtime(tmp_path: Path) -
         path, migrations=[m for m in migrations if m.version < 104]
     )
     async with db.write() as tx:
-        await tx.conn.execute(insert, ("nc", "nanoclaw", t0, t0))
-    with pytest.raises(aiosqlite.IntegrityError):
-        async with db.write() as tx:
-            await tx.conn.execute(insert, ("w", "worker", t0, t0))
-    async with db.read() as conn, conn.execute("SELECT * FROM pools") as cur:
-        before = [dict(r) for r in await cur.fetchall()]
+        await tx.conn.execute(insert, ("legacy", "nanoclaw", t0, t0))
     await db.close()
 
-    db = await Database.open(
-        path, migrations=[m for m in migrations if m.version <= 104]
-    )
-    try:
-        async with db.read() as conn, conn.execute("SELECT * FROM pools") as cur:
-            assert [dict(r) for r in await cur.fetchall()] == before
-        async with db.write() as tx:
-            await tx.conn.execute(insert, ("w", "worker", t0, t0))
-    finally:
-        await db.close()
+    db = await Database.open(path)
+    async with db.write() as tx:
+        await tx.conn.execute(insert, ("native", "worker", t0, t0))
+        with pytest.raises(aiosqlite.IntegrityError):
+            await tx.conn.execute(insert, ("bad", "other", t0, t0))
+    async with (
+        db.read() as conn,
+        conn.execute("SELECT name, runtime FROM pools ORDER BY name") as cur,
+    ):
+        assert [(r["name"], r["runtime"]) for r in await cur.fetchall()] == [
+            ("legacy", "nanoclaw"),
+            ("native", "worker"),
+        ]
+    await db.close()

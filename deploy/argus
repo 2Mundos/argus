@@ -124,8 +124,13 @@ Usage: argus <command>
   logs [-f]          container logs
   down               stop and remove the container (never the volume)
   unlock             remove a stale lock left by a command that died
-  worker setup [-y]  run native argus-worker with the Credential Proxy on this machine
-  worker status      what `worker setup` set up
+  worker setup [--count N] [-y]
+                     run host-supervised native argus-worker(s) with the Credential Proxy
+  worker scale <N> [--force]
+                     scale native workers to N (graceful drain, or --force for immediate stop)
+  worker logs [slot|supervisor] [-f]
+                     show logs for a worker slot (1, 2, ..., or native-2) or supervisor
+  worker status      show supervisor and worker slot status
   worker migrate     check for legacy worker migration (no-op; NanoClaw is removed)
   worker remove [--purge]
                      undo `worker setup` (--purge also deletes workspaces, leftover gateway data, and checkouts)
@@ -149,6 +154,7 @@ load_config() {
 	ARGUS_EXTRA_ENV=$ARGUS_HOME/extra.env
 	ARGUS_WORKERS=0
 	ARGUS_WORKER_MODE=
+	ARGUS_WORKER_COUNT=1
 	ARGUS_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}/argus
 	HAVE_CONFIG=0
 	if [ -f "$CONF" ]; then
@@ -173,6 +179,7 @@ ARGUS_DOCKER='$ARGUS_DOCKER'
 ARGUS_EXTRA_ENV='$ARGUS_EXTRA_ENV'
 ARGUS_WORKERS='$ARGUS_WORKERS'
 ARGUS_WORKER_MODE='$ARGUS_WORKER_MODE'
+ARGUS_WORKER_COUNT='$ARGUS_WORKER_COUNT'
 ARGUS_DATA_HOME='$ARGUS_DATA_HOME'
 EOF
 	mv "$tmp" "$CONF"
@@ -467,24 +474,45 @@ prepare_native_workers() {
 }
 
 native_worker_pid() {
-	[ -s "$ARGUS_HOME/worker.pid" ] || return 1
-	pid=$(cat "$ARGUS_HOME/worker.pid" 2>/dev/null || true)
-	case $pid in '' | *[!0-9]*) return 1 ;; esac
-	kill -0 "$pid" 2>/dev/null || return 1
-	printf '%s' "$pid"
+	for pf in "$ARGUS_HOME/worker-supervisor.pid" "$ARGUS_HOME/worker.pid"; do
+		[ -s "$pf" ] || continue
+		pid=$(cat "$pf" 2>/dev/null || true)
+		case $pid in '' | *[!0-9]*) continue ;; esac
+		if kill -0 "$pid" 2>/dev/null; then
+			printf '%s' "$pid"
+			return 0
+		fi
+	done
+	return 1
+}
+
+native_stop_pidfile() {
+	pf=$1
+	[ -s "$pf" ] || {
+		rm -f "$pf"
+		return 0
+	}
+	pid=$(cat "$pf" 2>/dev/null || true)
+	case $pid in
+	'' | *[!0-9]*) ;;
+	*)
+		if kill -0 "$pid" 2>/dev/null; then
+			kill -TERM "$pid" 2>/dev/null || true
+			i=0
+			while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do
+				sleep 0.1 2>/dev/null || sleep 1
+				i=$((i + 1))
+			done
+			! kill -0 "$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+		fi
+		;;
+	esac
+	rm -f "$pf"
 }
 
 native_worker_stop() {
-	if pid=$(native_worker_pid); then
-		kill -TERM "$pid" 2>/dev/null || true
-		i=0
-		while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do
-			sleep 0.1 2>/dev/null || sleep 1
-			i=$((i + 1))
-		done
-		! kill -0 "$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
-	fi
-	rm -f "$ARGUS_HOME/worker.pid"
+	native_stop_pidfile "$ARGUS_HOME/worker-supervisor.pid"
+	native_stop_pidfile "$ARGUS_HOME/worker.pid"
 }
 
 admin_token() {
@@ -495,15 +523,31 @@ admin_token() {
 	fi
 }
 
-# Create/update the native pool and mint a one-time bootstrap token via the API.
-native_provision_pool_and_token() {
+# Create/update the native pool via the API, preserving existing desired_replicas
+# on restart/update unless an explicit count was given. Prints the admin token.
+native_provision_pool() {
+	explicit_count=${1:-}
 	tok=$(admin_token)
 	[ -n "$tok" ] ||
 		die "no admin token found in $ARGUS_CONTAINER:/data/admin-token or $ARGUS_EXTRA_ENV to provision the native worker"
+	existing=$(curl -fsS -H "Authorization: Bearer $tok" \
+		"http://127.0.0.1:$ARGUS_PORT/api/pools/native" 2>/dev/null || true)
+	cur_desired=$(printf '%s' "$existing" | sed -n 's/.*"desired_replicas"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+	cur_max=$(printf '%s' "$existing" | sed -n 's/.*"max_replicas"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+	if [ -n "$explicit_count" ]; then
+		desired=$explicit_count
+	elif [ -n "$cur_desired" ] && [ "$cur_desired" -gt 0 ]; then
+		desired=$cur_desired
+	else
+		desired=${ARGUS_WORKER_COUNT:-1}
+	fi
+	max_rep=4
+	[ -z "$cur_max" ] || [ "$cur_max" -le "$max_rep" ] || max_rep=$cur_max
+	[ "$desired" -le "$max_rep" ] || max_rep=$desired
 	ws=$(ws_root)
 	agent_img=$(native_agent_image)
 	host_img=$(native_host_image)
-	pool_json=$(printf '{"target":"docker","runtime":"worker","image":"%s","capabilities":["repository:write","task-inputs"],"agents_per_instance":1,"desired_replicas":0,"max_replicas":1,"template":"native-worker","worker":{"workspaces_root":"%s","agent_image":"%s","checkpoint_dir":"%s","workspace_recovery_dir":"%s","keep_alive":true}}' "$host_img" "$ws" "$agent_img" "$(ckpt_root)" "$(wsr_root)")
+	pool_json=$(printf '{"target":"docker","runtime":"worker","image":"%s","capabilities":["repository:write","task-inputs"],"agents_per_instance":1,"desired_replicas":%s,"max_replicas":%s,"template":"native-worker","worker":{"workspaces_root":"%s","agent_image":"%s","checkpoint_dir":"%s","workspace_recovery_dir":"%s","keep_alive":true}}' "$host_img" "$desired" "$max_rep" "$ws" "$agent_img" "$(ckpt_root)" "$(wsr_root)")
 	code=$(curl -sS -o /dev/null -w '%{http_code}' -X PUT \
 		-H "Authorization: Bearer $tok" -H "Content-Type: application/json" \
 		-d "$pool_json" "http://127.0.0.1:$ARGUS_PORT/api/pools/native" 2>/dev/null || true)
@@ -511,13 +555,7 @@ native_provision_pool_and_token() {
 	2??) ;;
 	*) die "could not create the native worker pool (HTTP ${code:-000})" ;;
 	esac
-	resp=$(curl -fsS -X POST \
-		-H "Authorization: Bearer $tok" -H "Content-Type: application/json" \
-		-d '{"role":"worker"}' "http://127.0.0.1:$ARGUS_PORT/api/agents/bootstrap-tokens" 2>/dev/null) ||
-		die "could not mint a bootstrap token for argus-worker"
-	boot=$(printf '%s' "$resp" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-	[ -n "$boot" ] || die "bootstrap token response had no token field"
-	printf '%s' "$boot"
+	printf '%s' "$tok"
 }
 
 # Codex needs the bwrap sandbox profile on the agent container (native-worker.spec.md 3.9).
@@ -557,6 +595,7 @@ if d.get("defaultAction") not in ("SCMP_ACT_ERRNO", "SCMP_ACT_KILL", "SCMP_ACT_K
 }
 
 native_worker_start() {
+	explicit_count=${1:-}
 	native_worker_stop
 	native_worker_venv_commit
 	worker_bin=$(native_worker_bin)
@@ -565,9 +604,12 @@ native_worker_start() {
 	if [ "$worker_bin" = "$(native_venv)/bin/argus-worker" ] && [ "$(native_venv_version "$(native_venv)")" != "${ARGUS_VERSION#v}" ]; then
 		die "the worker venv $(native_venv) is version '$(native_venv_version "$(native_venv)")', not ${ARGUS_VERSION#v}; run \`argus up\` to rebuild it from the ${ARGUS_VERSION} release"
 	fi
-	boot_tok=$(native_provision_pool_and_token)
-	wenv=$ARGUS_HOME/worker.env
-	wlog=$ARGUS_HOME/worker.log
+	sup_tok=$(native_provision_pool "$explicit_count")
+	wenv=$ARGUS_HOME/worker-supervisor.env
+	wlog=$ARGUS_HOME/worker-supervisor.log
+	wdir=$ARGUS_HOME/workers
+	mkdir -p "$wdir"
+	chmod 700 "$wdir"
 	part=$wenv.part.$$
 	codex_env=
 	if seccomp=$(native_codex_seccomp); then
@@ -582,14 +624,10 @@ ARGUS_WORKER_SECCOMP='$seccomp'"
 		umask 077
 		cat >"$part" <<EOF
 ARGUS_URL='http://127.0.0.1:$ARGUS_PORT'
-ARGUS_BOOTSTRAP_TOKEN='$boot_tok'
-ARGUS_WORKSPACES_ROOT='$(ws_root)'
-ARGUS_CHECKPOINT_DIR='$(ckpt_root)'
-ARGUS_WORKSPACE_RECOVERY_DIR='$(wsr_root)'
-ARGUS_AGENT_IMAGE='$(native_agent_image)'
-ARGUS_WORKER_NAME='native-worker'
-ARGUS_WORKER_INSTANCE='native'
-ARGUS_KEEP_ALIVE='1'
+ARGUS_SUPERVISOR_TOKEN='$sup_tok'
+ARGUS_POOL_NAME='native'
+ARGUS_WORKERS_DIR='$wdir'
+ARGUS_WORKER_BIN='$worker_bin'
 EOF
 		[ -z "$codex_env" ] || printf '%s\n' "$codex_env" >>"$part"
 	)
@@ -600,8 +638,8 @@ EOF
 		# shellcheck disable=SC1090
 		. "$wenv"
 		set +a
-		nohup "$worker_bin" </dev/null >>"$wlog" 2>&1 &
-		echo $! >"$ARGUS_HOME/worker.pid"
+		nohup "$worker_bin" supervisor </dev/null >>"$wlog" 2>&1 &
+		echo $! >"$ARGUS_HOME/worker-supervisor.pid"
 	)
 }
 
@@ -1098,27 +1136,41 @@ cmd_worker() {
 	[ $# -eq 0 ] || shift
 	case $sub in
 	setup) worker_setup "$@" ;;
+	scale) worker_scale "$@" ;;
+	logs) worker_logs "$@" ;;
 	status) worker_status ;;
 	migrate) worker_migrate "$@" ;;
 	remove) worker_remove "$@" ;;
-	*) die "usage: argus worker setup [-y] | status | migrate | remove [--purge]" ;;
+	*) die "usage: argus worker setup [--count N] [-y] | scale <N> [--force] | logs [slot|supervisor] [-f] | status | migrate | remove [--purge]" ;;
 	esac
 }
 
 worker_setup() {
 	assume_yes=0
-	for a in "$@"; do
-		case $a in
+	explicit_count=
+	while [ $# -gt 0 ]; do
+		case $1 in
 		-y | --yes) assume_yes=1 ;;
 		--native) ;;
-		*) die "worker setup: unknown argument $a" ;;
+		--count)
+			[ $# -ge 2 ] || die "worker setup: --count requires a number"
+			shift
+			explicit_count=$1
+			;;
+		--count=*) explicit_count=${1#--count=} ;;
+		*) die "worker setup: unknown argument $1" ;;
 		esac
+		shift
 	done
-	native_worker_setup "$assume_yes"
+	if [ -n "$explicit_count" ]; then
+		case $explicit_count in '' | *[!0-9]*) die "worker setup: --count must be a non-negative integer" ;; esac
+	fi
+	native_worker_setup "$assume_yes" "$explicit_count"
 }
 
 native_worker_setup() {
 	assume_yes=$1
+	explicit_count=${2:-}
 	take_lock
 	load_config
 	[ "$HAVE_CONFIG" = 1 ] || die "no install found at $ARGUS_HOME; run \`argus up\` first"
@@ -1137,10 +1189,90 @@ native_worker_setup() {
 	ARGUS_DOCKER=1
 	ARGUS_WORKERS=1
 	ARGUS_WORKER_MODE=native
+	[ -z "$explicit_count" ] || ARGUS_WORKER_COUNT=$explicit_count
 	save_config
 	restart_argus
-	native_worker_start
-	say "Native worker is set up (argus-worker running on this host; pool: native)."
+	native_worker_start "$explicit_count"
+	say "Native workers are set up (supervisor running on this host; pool: native, count: ${explicit_count:-$ARGUS_WORKER_COUNT})."
+}
+
+worker_scale() {
+	count=
+	force=false
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--force) force=true ;;
+		-*) die "worker scale: unknown argument $1" ;;
+		*)
+			[ -z "$count" ] || die "worker scale: expected one count"
+			count=$1
+			;;
+		esac
+		shift
+	done
+	case $count in '' | *[!0-9]*) die "usage: argus worker scale <N> [--force]" ;; esac
+	take_lock
+	load_config
+	[ "$HAVE_CONFIG" = 1 ] || die "no install found at $ARGUS_HOME; run \`argus up\` first"
+	[ "$ARGUS_WORKERS" = 1 ] || die "native workers are not set up; run \`argus worker setup\` first"
+	running || die "Argus is not running; run \`argus up\` first"
+	tok=$(admin_token)
+	[ -n "$tok" ] || die "no admin token found to scale the native pool"
+	if [ "$count" -gt 0 ] && ! native_worker_pid >/dev/null; then
+		native_worker_start "$count"
+	fi
+	scale_json=$(printf '{"desired_replicas":%s,"force":%s}' "$count" "$force")
+	code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+		-H "Authorization: Bearer $tok" -H "Content-Type: application/json" \
+		-d "$scale_json" "http://127.0.0.1:$ARGUS_PORT/api/pools/native/scale" 2>/dev/null || true)
+	case $code in
+	2??) ;;
+	*) die "could not scale the native worker pool (HTTP ${code:-000})" ;;
+	esac
+	ARGUS_WORKER_COUNT=$count
+	save_config
+	if pid=$(native_worker_pid); then
+		kill -USR2 "$pid" 2>/dev/null || true
+	fi
+	if [ "$force" = true ]; then
+		say "Scaled native worker pool to $count (stopping excess workers immediately)."
+	else
+		say "Scaled native worker pool to $count (excess workers drain gracefully)."
+	fi
+}
+
+worker_logs() {
+	follow=0
+	slot=1
+	slot_set=0
+	while [ $# -gt 0 ]; do
+		case $1 in
+		-f | --follow) follow=1 ;;
+		-*) die "worker logs: unknown argument $1" ;;
+		*)
+			[ "$slot_set" = 0 ] || die "usage: argus worker logs [slot|supervisor] [-f]"
+			slot=$1
+			slot_set=1
+			;;
+		esac
+		shift
+	done
+	load_config
+	case $slot in
+	supervisor) log_file=$ARGUS_HOME/worker-supervisor.log ;;
+	1 | native) log_file=$ARGUS_HOME/workers/native.log ;;
+	*[!0-9]*) log_file=$ARGUS_HOME/workers/$slot.log ;;
+	*) log_file=$ARGUS_HOME/workers/native-$slot.log ;;
+	esac
+	if [ ! -f "$log_file" ] && [ "$slot" = 1 ] && [ -f "$ARGUS_HOME/worker.log" ]; then
+		log_file=$ARGUS_HOME/worker.log
+	fi
+	[ -f "$log_file" ] || die "no log file at $log_file"
+	if [ "$follow" = 1 ]; then
+		exec tail -n 100 -f "$log_file"
+	else
+		exec tail -n 100 "$log_file"
+	fi
 }
 
 worker_migrate() {
@@ -1187,9 +1319,40 @@ native_status() {
 		say "Codex sandbox: refused ($cs); Codex attempts fail closed"
 	fi
 	if pid=$(native_worker_pid); then
-		say "Worker:        running (pid $pid)"
+		say "Supervisor:    running (pid $pid, target count: ${ARGUS_WORKER_COUNT:-1})"
 	else
-		say "Worker:        stopped"
+		say "Supervisor:    stopped (target count: ${ARGUS_WORKER_COUNT:-1})"
+	fi
+	if [ -s "$ARGUS_HOME/workers/state.json" ]; then
+		py=$(native_venv)/bin/python
+		[ -x "$py" ] || py=$(command -v python3 2>/dev/null || true)
+		if [ -n "$py" ]; then
+			"$py" -I -c '
+import json, os, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+except (OSError, ValueError):
+    sys.exit(0)
+workers = data.get("workers") or []
+if not workers:
+    print("Workers:       none running")
+else:
+    print(f"Workers:       {len(workers)} running")
+    for w in workers:
+        pid = w.get("pid")
+        alive = False
+        if isinstance(pid, int):
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except OSError:
+                alive = False
+        state = "draining" if w.get("draining") else ("running" if alive else "stopped")
+        slot = w.get("slot")
+        name = w.get("agent_name")
+        print(f"  - {slot} ({name}) pid={pid} state={state}")
+' "$ARGUS_HOME/workers/state.json"
+		fi
 	fi
 }
 
@@ -1203,6 +1366,15 @@ worker_remove() {
 	[ "$HAVE_CONFIG" = 1 ] || die "no install found at $ARGUS_HOME"
 	native_worker_stop
 	gateway_down
+	if running; then
+		tok=$(admin_token)
+		if [ -n "$tok" ]; then
+			curl -sS -o /dev/null -X POST \
+				-H "Authorization: Bearer $tok" -H "Content-Type: application/json" \
+				-d '{"desired_replicas":0,"force":true}' \
+				"http://127.0.0.1:$ARGUS_PORT/api/pools/native/scale" 2>/dev/null || true
+		fi
+	fi
 	ARGUS_WORKERS=0
 	ARGUS_WORKER_MODE=
 	save_config
@@ -1210,12 +1382,14 @@ worker_remove() {
 	if [ "$purge" = 1 ]; then
 		purge_onecli_leftovers
 		rm -rf "$(nc_root)" "$(seccomp_root)" "$(ws_root)" "$(ckpt_root)" "$(wsr_root)" \
+			"$ARGUS_HOME/workers" \
+			"$ARGUS_HOME/worker-supervisor.env" "$ARGUS_HOME/worker-supervisor.pid" "$ARGUS_HOME/worker-supervisor.log" \
 			"$ARGUS_HOME/worker.env" "$ARGUS_HOME/worker.pid" "$ARGUS_HOME/worker.log" \
 			"$ARGUS_HOME/worker.codex-refusal" \
 			"$(native_venv)" "$(native_venv)".next-* "$(native_venv)".old
-		say "Removed the native worker, workspaces and leftover gateway data."
+		say "Removed the native workers, workspaces and leftover gateway data."
 	else
-		say "Removed the native worker. Workspaces stay for a later setup (--purge deletes them)."
+		say "Removed the native workers. Workspaces stay for a later setup (--purge deletes them)."
 	fi
 }
 

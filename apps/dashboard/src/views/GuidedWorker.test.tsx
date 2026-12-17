@@ -181,7 +181,7 @@ describe("guided form", () => {
     render(<GuidedWorkerForm catalog={catalog()} onCreate={onCreate} />);
     await userEvent.click(screen.getByLabelText(/Native worker/));
     const note = screen.getByRole("note").textContent ?? "";
-    expect(note).toMatch(/argus worker setup --native/);
+    expect(note).toMatch(/argus worker setup/);
     expect(note).toMatch(/ARGUS_PUBLIC_URL/);
     expect(screen.queryByRole("button", { name: /Create/ })).toBeNull();
     expect(screen.queryByLabelText("Name")).toBeNull();

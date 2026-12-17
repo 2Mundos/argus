@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import shutil
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -163,11 +165,14 @@ async def test_custom_bridge_wires_opaque_token_and_launches_with_bridge_key(
             runner_file.write_text(ex.files[f"{BRIDGE_DIR}/runner.mjs"][0])
             port_file = tmp_path / "port"
             bridge_proc = await asyncio.create_subprocess_exec(
-                "node",
+                shutil.which("node") or "node",
                 str(runner_file),
                 str(port_file),
                 cwd=str(tmp_path),
-                env={"PATH": "/usr/local/bin:/usr/bin:/bin", **env},
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                    **env,
+                },
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )

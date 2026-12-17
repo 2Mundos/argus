@@ -8,6 +8,8 @@ from argus_core.fleet import (
     CreateWorkerRequest,
     CreateWorkerResult,
     FleetCapabilities,
+    HostSupervisorSyncRequest,
+    HostSupervisorSyncResponse,
     Instance,
     LaunchRequest,
     LaunchResult,
@@ -15,6 +17,7 @@ from argus_core.fleet import (
     PoolInspection,
     PoolPatch,
     PoolUpsert,
+    RuntimeKind,
     ScaleRequest,
     ScaleResult,
     StorageScanRequest,
@@ -33,6 +36,7 @@ from argus_api.deps import AdminDep, DbDep, ManagerDep, SettingsDep
 from argus_api.errors import DomainError, ForbiddenError
 from argus_api.fleet import (
     capabilities,
+    host_supervisor,
     policy,
     runtimes,
     service,
@@ -40,6 +44,7 @@ from argus_api.fleet import (
     templates,
     workspace_cleanup,
 )
+from argus_api.fleet.host_supervisor import HostLogStore
 from argus_api.fleet.storage_usage import StorageScanner
 from argus_api.fleet.targets import TargetError, TargetRegistry
 from argus_api.fleet.workspace_cleanup import WorkspaceCleaner
@@ -156,12 +161,10 @@ async def upsert_pool(
     caller: AdminDep,
 ) -> Pool:
     """Create or replace a pool definition, including its replica cap (admin only).
-    The reconciler converges instances to it within seconds. A `worker` pool
-    (registered by the host launcher) needs `desired_replicas` 0, else
-    `409 worker_launch_host_only`. This replaces `env`
-    whole; PATCH changes single variables without resending the others.
-    `422 inprocess_system_only` for the in-process target: only enabling the
-    built-in orchestrator writes one."""
+    The reconciler (or host supervisor for `worker` pools) converges instances to
+    it within seconds. This replaces `env` whole; PATCH changes single variables
+    without resending the others. `422 inprocess_system_only` for the in-process
+    target: only enabling the built-in orchestrator writes one."""
     service.require_not_inprocess(body)
     policy.enforce_route_bind(body, settings)
     from argus_api.errors import NotFoundError
@@ -226,14 +229,50 @@ async def scale_pool(
 ) -> ScaleResult:
     """Set desired replicas. Orchestrators may scale up to `max_replicas`; asking
     for more opens a decision for a human (`decision_id`) instead of failing.
-    Scaling a `worker` pool above 0 is `409 worker_launch_host_only`."""
+    With `force=true` (admin only, `worker` pools), excess instances terminate
+    immediately instead of draining gracefully."""
     async with db.read() as conn:
         await require_not_internal_orchestrator(conn, caller, action="scale_pool")
     async with db.write() as tx:
         pool, decision_id = await service.scale(
-            tx, name, body.desired_replicas, caller.actor, caller.scope
+            tx,
+            name,
+            body.desired_replicas,
+            caller.actor,
+            caller.scope,
+            force=body.force,
         )
     return ScaleResult(pool=service.redact(pool), decision_id=decision_id)
+
+
+@router.post("/pools/{name}/supervisor/sync")
+async def sync_host_supervisor(
+    name: PoolName,
+    body: HostSupervisorSyncRequest,
+    request: Request,
+    db: DbDep,
+    caller: AdminDep,
+) -> HostSupervisorSyncResponse:
+    """Host worker supervisor reconciliation sync (host-worker-supervisor.spec.md 3.2)."""
+    async with db.write() as tx:
+        result, terminated_ids = await host_supervisor.sync(
+            tx, name, body, caller.actor
+        )
+    logs: HostLogStore | None = getattr(request.app.state, "host_logs", None)
+    if logs is None:
+        logs = HostLogStore()
+        request.app.state.host_logs = logs
+    for child in body.children:
+        if child.log_tail is not None and child.state == "running":
+            logs.update(child.instance_id, child.log_tail)
+    cleaner: WorkspaceCleaner | None = getattr(
+        request.app.state, "workspace_cleanup", None
+    )
+    for inst_id in terminated_ids:
+        logs.drop(inst_id)
+        if cleaner is not None:
+            cleaner.notify_terminated(inst_id)
+    return result
 
 
 @router.post("/pools/{name}/launch")
@@ -246,9 +285,9 @@ async def launch_worker(
     caller: ManagerDep,
 ) -> LaunchResult:
     """Request one more worker from the pool. Refused (nothing changes) when the
-    node cannot start it now. Success means *requested*: the reconciler starts
-    the instance next pass; follow it in `/instances`. A `worker` runtime pool
-    is `409 worker_launch_host_only`: only the host launcher starts it."""
+    node or host supervisor cannot start it now. Success means *requested*: the
+    reconciler (or host supervisor for `worker` pools) starts the instance next
+    pass; follow it in `/instances`."""
     service.require_launch_precondition(
         body.expected_desired_replicas, body.unconditional
     )
@@ -258,7 +297,6 @@ async def launch_worker(
         env = await capabilities.load_environment(
             conn, project_runtime=settings.project_runtime
         )
-    service.require_not_worker_launch(pool.runtime)
     # Probed before the write: no target call inside a write transaction.
     verdict = await capabilities.discover_pool(
         pool, request.app.state.targets, settings.public_url, env
@@ -360,6 +398,9 @@ async def instance_logs(
     async with db.read() as conn:
         instance = await service.get_instance(conn, instance_id)
         pool = await service.get_pool(conn, instance.pool)
+    if pool.runtime == RuntimeKind.WORKER:
+        logs: HostLogStore | None = getattr(request.app.state, "host_logs", None)
+        return PlainTextResponse(logs.tail(instance_id, tail) if logs else "")
     targets: TargetRegistry = request.app.state.targets
     try:
         text = await targets.get(pool.target, *runtimes.target_location(pool)).logs(

@@ -2175,12 +2175,10 @@ export interface paths {
         /**
          * Upsert Pool
          * @description Create or replace a pool definition, including its replica cap (admin only).
-         *     The reconciler converges instances to it within seconds. A `worker` pool
-         *     (registered by the host launcher) needs `desired_replicas` 0, else
-         *     `409 worker_launch_host_only`. This replaces `env`
-         *     whole; PATCH changes single variables without resending the others.
-         *     `422 inprocess_system_only` for the in-process target: only enabling the
-         *     built-in orchestrator writes one.
+         *     The reconciler (or host supervisor for `worker` pools) converges instances to
+         *     it within seconds. This replaces `env` whole; PATCH changes single variables
+         *     without resending the others. `422 inprocess_system_only` for the in-process
+         *     target: only enabling the built-in orchestrator writes one.
          */
         put: operations["upsert_pool_api_pools__name__put"];
         post?: never;
@@ -2238,9 +2236,9 @@ export interface paths {
         /**
          * Launch Worker
          * @description Request one more worker from the pool. Refused (nothing changes) when the
-         *     node cannot start it now. Success means *requested*: the reconciler starts
-         *     the instance next pass; follow it in `/instances`. A `worker` runtime pool
-         *     is `409 worker_launch_host_only`: only the host launcher starts it.
+         *     node or host supervisor cannot start it now. Success means *requested*: the
+         *     reconciler (or host supervisor for `worker` pools) starts the instance next
+         *     pass; follow it in `/instances`.
          */
         post: operations["launch_worker_api_pools__name__launch_post"];
         delete?: never;
@@ -2262,9 +2260,30 @@ export interface paths {
          * Scale Pool
          * @description Set desired replicas. Orchestrators may scale up to `max_replicas`; asking
          *     for more opens a decision for a human (`decision_id`) instead of failing.
-         *     Scaling a `worker` pool above 0 is `409 worker_launch_host_only`.
+         *     With `force=true` (admin only, `worker` pools), excess instances terminate
+         *     immediately instead of draining gracefully.
          */
         post: operations["scale_pool_api_pools__name__scale_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/pools/{name}/supervisor/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sync Host Supervisor
+         * @description Host worker supervisor reconciliation sync (host-worker-supervisor.spec.md 3.2).
+         */
+        post: operations["sync_host_supervisor_api_pools__name__supervisor_sync_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -9021,6 +9040,106 @@ export interface components {
             /** Task Id */
             task_id: string;
         };
+        /**
+         * HostChildReport
+         * @description One host-supervised `argus-worker` child process reported to the API.
+         */
+        HostChildReport: {
+            /** Exit Reason */
+            exit_reason?: string | null;
+            /** Instance Id */
+            instance_id: string;
+            /** Log Tail */
+            log_tail?: string | null;
+            /** Pid */
+            pid?: number | null;
+            /** Slot */
+            slot: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "running" | "exited";
+        };
+        /**
+         * HostSupervisorSyncRequest
+         * @description Periodic or event-driven state report from `argus-worker supervisor`.
+         */
+        HostSupervisorSyncRequest: {
+            /**
+             * Children
+             * @default []
+             */
+            children?: components["schemas"]["HostChildReport"][];
+            /** Node Id */
+            node_id: string;
+            /** Pid */
+            pid?: number | null;
+            /** Version */
+            version?: string | null;
+        };
+        /** HostSupervisorSyncResponse */
+        HostSupervisorSyncResponse: {
+            /** Desired Replicas */
+            desired_replicas: number;
+            /** Max Replicas */
+            max_replicas: number;
+            /** Pool */
+            pool: string;
+            /**
+             * Start
+             * @default []
+             */
+            start?: components["schemas"]["HostWorkerStart"][];
+            status: components["schemas"]["PoolStatus"];
+            /**
+             * Stop
+             * @default []
+             */
+            stop?: components["schemas"]["HostWorkerStop"][];
+        };
+        /**
+         * HostWorkerStart
+         * @description Command from the API telling the host supervisor to spawn one `argus-worker`.
+         */
+        HostWorkerStart: {
+            /** Agent Image */
+            agent_image: string;
+            /** Agent Name */
+            agent_name: string;
+            /** Bootstrap Token */
+            bootstrap_token: string;
+            /** Checkpoint Dir */
+            checkpoint_dir?: string | null;
+            /** Instance Id */
+            instance_id: string;
+            /**
+             * Keep Alive
+             * @default true
+             */
+            keep_alive?: boolean;
+            /** Slot */
+            slot: string;
+            /** Workspace Recovery Dir */
+            workspace_recovery_dir?: string | null;
+            /** Workspaces Root */
+            workspaces_root: string;
+        };
+        /**
+         * HostWorkerStop
+         * @description Command from the API telling the host supervisor to drain or stop one child.
+         */
+        HostWorkerStop: {
+            /** Instance Id */
+            instance_id: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "drain" | "terminate";
+            /** Slot */
+            slot: string;
+        };
         /** HygieneGroup */
         HygieneGroup: {
             /** Count */
@@ -10780,6 +10899,8 @@ export interface components {
             /** @default plain */
             runtime: components["schemas"]["RuntimeKind"];
             status: components["schemas"]["PoolStatus"];
+            /** Supervisor Alive */
+            supervisor_alive: boolean | null;
             /** System */
             system: "orchestrator" | null;
             /** @default docker */
@@ -12904,6 +13025,11 @@ export interface components {
         ScaleRequest: {
             /** Desired Replicas */
             desired_replicas: number;
+            /**
+             * Force
+             * @default false
+             */
+            force?: boolean;
         };
         /** ScaleResult */
         ScaleResult: {
@@ -19919,6 +20045,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ScaleResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sync_host_supervisor_api_pools__name__supervisor_sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostSupervisorSyncRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostSupervisorSyncResponse"];
                 };
             };
             /** @description Validation Error */

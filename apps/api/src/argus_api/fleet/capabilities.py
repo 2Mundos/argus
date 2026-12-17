@@ -20,7 +20,6 @@ from argus_core.fleet import (
 from argus_core.runtime import RuntimeSpecError, recipe_digest, resolve
 
 from argus_api.fleet import runtimes
-from argus_api.fleet.runtimes import WORKER_LAUNCH_HOST_ONLY_MESSAGE
 from argus_api.fleet.targets import Target, TargetError, TargetInfo, TargetRegistry
 from argus_api.runtime.gate import spec_of
 from argus_api.settings import service as settings_service
@@ -352,19 +351,43 @@ async def judge_pool(
     cap, info = probed
     loc = _location(pool)
     if pool.runtime == RuntimeKind.WORKER:
-        # Native worker 3.6, decision 2: the host launcher runs these; the API
-        # only shows them.
-        host_only = Check(
-            name="host_launcher", ok=False, detail=WORKER_LAUNCH_HOST_ONLY_MESSAGE
+        alive = bool(pool.supervisor_alive)
+        checks = [
+            Check(
+                name="host_supervisor",
+                ok=alive,
+                detail="host worker supervisor is running"
+                if alive
+                else "host worker supervisor is not running: run `argus worker setup`"
+                " on the host",
+            ),
+        ]
+        free = max(pool.max_replicas - pool.live_instances, 0)
+        checks.append(
+            Check(
+                name="capacity",
+                ok=free > 0,
+                detail=f"{pool.live_instances} of {pool.max_replicas} slots used",
+            )
         )
+        blocking_env: list[Check] = []
+        if info is not None and env is not None:
+            found, blocking_env = await environment_checks(pool, env, targets.get(*loc))
+            checks += found
+        env_names = {c.name for c in checks if ":" in c.name}
+        blockers = [
+            c.detail
+            for c in checks
+            if c.ok is False and (c.name not in env_names or c in blocking_env)
+        ]
         return PoolCapability(
             name=pool.name,
             target=pool.target,
             runtime=pool.runtime,
-            launchable=False,
-            free_slots=0,
-            checks=[host_only],
-            blockers=[host_only.detail],
+            launchable=not blockers,
+            free_slots=free,
+            checks=checks,
+            blockers=blockers,
         )
     blocking: list[Check] = []
     checks = [

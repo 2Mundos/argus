@@ -115,6 +115,9 @@ async def reconcile_pool(
 ) -> None:
     async with db.read() as conn:
         pool = await fleet.get_pool(conn, name)
+    if pool.runtime == "worker":
+        await _reconcile_host_worker_pool(db, pool)
+        return
     try:
         target = targets.get(pool.target, *runtimes.target_location(pool))
         observed = {
@@ -136,6 +139,26 @@ async def reconcile_pool(
     if on_terminated is not None:
         for instance_id in terminated:
             on_terminated(instance_id)
+
+
+async def _reconcile_host_worker_pool(db: Database, pool: Pool) -> None:
+    """Host-supervised `worker` pools never use the API Docker target
+    (host-worker-supervisor.spec.md 3.1): mark the pool `unreachable` only if
+    its host supervisor goes stale while workers are wanted or live."""
+    from argus_api.fleet import host_supervisor
+
+    async with db.write() as tx:
+        info = await host_supervisor.get_supervisor(tx.conn, pool.name)
+        if host_supervisor.is_alive(info, tx.now):
+            return
+        if pool.desired_replicas > 0 or pool.live_instances > 0:
+            await _set_status(
+                tx,
+                pool.name,
+                "unreachable",
+                "Host worker supervisor is not running (run `argus worker setup`"
+                " on the host)",
+            )
 
 
 async def _observe_descendants(

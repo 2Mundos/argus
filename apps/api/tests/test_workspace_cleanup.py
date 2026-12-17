@@ -1832,17 +1832,20 @@ async def test_notifications_coalesce_into_one_follow_up_run(
 
 
 async def _terminate_via_reconciler(env: Env, cleaner: wc.WorkspaceCleaner) -> None:
-    from argus_api.fleet.reconciler import FleetSettings, reconcile_pool
+    from argus_api.fleet import host_supervisor
+    from argus_core.fleet import HostSupervisorSyncRequest
 
-    # The instance's container is gone from the listing: the reconciler
-    # confirms it terminated, commits, then notifies the cleaner.
-    await reconcile_pool(
-        env.db,
-        "nc",
-        env.registry,
-        FleetSettings(argus_url="http://x"),
-        cleaner.notify_terminated,
-    )
+    # The host supervisor reports no live children: sync confirms termination,
+    # commits, then notifies the cleaner (mirroring POST /pools/{name}/supervisor/sync).
+    async with env.db.write() as tx:
+        _, terminated_ids = await host_supervisor.sync(
+            tx,
+            "nc",
+            HostSupervisorSyncRequest(node_id="host", children=[]),
+            "admin:test",
+        )
+    for inst_id in terminated_ids:
+        cleaner.notify_terminated(inst_id)
 
 
 async def _settle(cleaner: wc.WorkspaceCleaner) -> None:

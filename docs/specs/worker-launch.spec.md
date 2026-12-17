@@ -247,25 +247,25 @@ pools is not stranded. The dashboard form (Agents view) and the MCP tools
   `created` state), tolerates an already attached network, and removes a container
   it could not connect. Argus never creates or edits a network.
 - **Native worker pools are launched by the host launcher only**
-  ([native worker](native-worker.spec.md) 3.7, decision 2). The `native-worker`
+  ([native worker](native-worker.spec.md) 3.7, decision 2;
+  [host worker supervisor](host-worker-supervisor.spec.md)). The `native-worker`
   template (runtime `worker`) stays listed beside `argus-worker`, never ready,
-  with one `host_launcher` check whose detail names `argus worker setup --native`.
-  Every launch or scale-up of a `worker` pool is refused with `409
-  worker_launch_host_only`, message "worker pools are launched only by the host
-  launcher: run `argus worker setup --native` on the machine running Argus":
-  `POST /api/fleet/workers` for `native-worker`, `POST /api/pools/{name}/launch`,
-  `POST /api/pools/{name}/scale` above 0, and `PUT` or `PATCH
-  /api/pools/{name}` with `desired_replicas` above 0, plus the MCP tools over
-  them. A refusal changes nothing and mints no bootstrap token. The launcher's
-  registration (`PUT` with `desired_replicas: 0`, setting `worker.agent_image`
-  and `worker.workspaces_root`) and `PATCH` of other fields still work. The
-  capability report marks a `worker` pool not launchable with that
-  `host_launcher` blocker; the reconciler treats its desired count as 0, so it
-  reserves, starts and counts nothing for it and winds down any leftover
-  instance. Status (`GET /api/pools`, `GET /api/pools/{name}`, `inspect`) and
-  `DELETE` work as for any pool; deleting removes only the definition, and
-  `argus worker remove` on the host stops the process. A `worker` object on a
-  pool of another runtime is refused.
+  with one `host_launcher` check whose detail names `argus worker setup`:
+  `POST /api/fleet/workers` for `native-worker` is refused with `409
+  worker_launch_host_only` because initial host setup runs on the host. Once
+  a `worker` pool exists and its host supervisor is alive (`host_supervisors`
+  heartbeat fresh), `GET /api/fleet/capabilities` marks it launchable (subject
+  to capacity and environment checks), and `POST /api/pools/{name}/launch`,
+  `POST /api/pools/{name}/scale`, `PUT`/`PATCH /api/pools/{name}`, and the MCP
+  tools over them manage its desired replicas while the host supervisor starts
+  and stops host `argus-worker` processes; when the host supervisor is offline,
+  `launch` fails closed with `409 not_launchable` (`host_supervisor`). The
+  API reconciler never calls Docker for a `worker` pool and only marks it
+  `unreachable` if its supervisor goes stale while workers are wanted or live.
+  Status (`GET /api/pools`, `GET /api/pools/{name}`, `inspect`) and `DELETE`
+  work as for any pool; deleting removes only the definition once instances are
+  terminated, and `argus worker remove` on the host stops the supervisor and
+  its children. A `worker` object on a pool of another runtime is refused.
 - Pools record the `template` they came from (a field in the pool's config JSON,
   no migration). The pool editor preserves every field it does not show,
   including `docker.runtime`, `docker.network`, `docker.extra_networks`, and

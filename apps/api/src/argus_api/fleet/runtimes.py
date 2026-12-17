@@ -16,12 +16,13 @@ from argus_api.fleet.targets import (
 DEFAULT_DOCKER_SOCKET = "/var/run/docker.sock"
 # What a built-in instance gets as ARGUS_URL: it never uses a URL.
 BUILTIN_URL = "inprocess"
-# Native worker 3.6, decision 2: `worker` pools run as host processes the host
-# launcher supervises; the API, MCP and dashboard never start one.
+# Creating a new `worker` pool from scratch is host-launcher-only; once set up,
+# the host worker supervisor reconciles desired_replicas for it
+# (host-worker-supervisor.spec.md).
 WORKER_LAUNCH_HOST_ONLY = "worker_launch_host_only"
 WORKER_LAUNCH_HOST_ONLY_MESSAGE = (
-    "worker pools are launched only by the host launcher: run"
-    " `argus worker setup --native` on the machine running Argus"
+    "worker pools must be initialized by the host launcher: run"
+    " `argus worker setup` on the machine running Argus"
 )
 
 

@@ -11,7 +11,7 @@ const defaults = (name: string, capabilities: string[] = []) => ({
 });
 
 const HOST_ONLY =
-  "worker pools are launched only by the host launcher: run `argus worker setup --native` on the machine running Argus";
+  "worker pools must be initialized by the host launcher: run `argus worker setup` on the machine running Argus";
 
 export function catalog(over: { worker?: boolean; images?: string[] } = {}): TemplateCatalog {
   const images = (over.images ?? ["echo:1"]).map((image) => ({
@@ -63,14 +63,14 @@ export function catalog(over: { worker?: boolean; images?: string[] } = {}): Tem
         id: "native-worker",
         name: "Native worker",
         description:
-          "Argus's own native worker, with Credential Proxy access and no OneCLI or PostgreSQL. Launched by the host launcher only.",
+          "Argus's own native worker, with Credential Proxy access and no OneCLI or PostgreSQL. Initialized by the host launcher.",
         runtime: "worker",
         notes: [
-          "Launched by the host launcher only: create_worker and launch_worker refuse it (worker_launch_host_only); the pool shows its status and can be removed.",
+          "Initial setup runs on the host (`argus worker setup`); once running, scale via `argus worker scale <N>`, the dashboard, or MCP.",
         ],
         warning: null,
         setup: [
-          "Run `argus worker setup --native` on the machine running Argus; keep ARGUS_PUBLIC_URL set to the address workers use to reach Argus.",
+          "Run `argus worker setup` on the machine running Argus; keep ARGUS_PUBLIC_URL set to the address workers use to reach Argus.",
         ],
         defaults: defaults("native-worker", WORKER_CAPABILITIES),
         ready: false,

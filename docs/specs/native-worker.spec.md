@@ -323,20 +323,16 @@ upstream NanoClaw checkout:
   stopped, gateway kept) and `--native` without `--keep-nanoclaw` stays the
   native-only switch that removes the gateway. The pilot and rollback steps are in
   the [Phase 4 runbook](../runbooks/2026-12-09.native-worker-phase4.ref.md).
-- Entry points: launch is host-launcher-only (3.7, decision 2). The launcher
-  (`argus worker setup --native`, `status`, `remove`, `migrate`) starts and
-  stops the host process and registers the pool with `PUT /api/pools/{name}` at
-  `desired_replicas: 0`. REST (`GET /api/pools`, `GET /api/pools/{name}`,
-  `PATCH /api/pools/{name}`, `DELETE /api/pools/{name}`,
-  `GET /api/fleet/templates`), MCP (`list_pools`, `list_worker_templates`,
-  `update_pool`, `delete_pool`) and the dashboard (Pools, `GuidedWorker`,
-  `Onboarding`) show status and offer removal. Every launch or scale-up of a
-  `worker` pool (`POST /api/fleet/workers`, `POST /api/pools/{name}/launch`,
-  `POST /api/pools/{name}/scale`, `PUT`/`PATCH` with `desired_replicas > 0`, and
-  the MCP tools over them) is refused with `409 worker_launch_host_only`, whose
-  message names `argus worker setup --native`
-  ([worker launch](worker-launch.spec.md)). All of them call the same service
-  functions.
+- Entry points: initial host setup is host-launcher-only (`argus worker setup`),
+  while scaling, launch, drain, and termination of an existing supervised
+  `worker` pool work across CLI (`argus worker scale <N> [--force]`), REST
+  (`POST /api/pools/{name}/scale`, `POST /api/pools/{name}/launch`,
+  `POST /api/instances/{id}/terminate`), MCP (`scale_pool`, `launch_worker`),
+  and the dashboard via the [host worker supervisor](host-worker-supervisor.spec.md).
+  Creating a brand-new `worker` pool from `POST /api/fleet/workers`
+  (`native-worker` template) stays refused with `409 worker_launch_host_only`
+  ([worker launch](worker-launch.spec.md)). All transports call the same
+  service functions.
 - **`argus worker migrate [--apply] [-y]`** (opt-in, reversible, never deletes):
   - Default is a dry run that changes nothing. It lists the `nanoclaw` pools
     (`GET /api/pools`), per pool the engines (the provider of its
@@ -635,10 +631,15 @@ functional until Phase 6:
    built from the release wheelhouse (3.1), not a single-file binary. The Phase 4
    `uv tool install ./apps/worker` from a checkout remains the fallback for
    source/dev installs.
-2. **Host-launcher-only launch.** Worker pools are launched only by the host
-   launcher (`argus worker setup --native`); the API, MCP and dashboard show
-   their status and offer removal (3.3, Entry points). `argus worker remove`
-   stops the host process; deleting the pool only removes its definition.
+2. **Host-side supervision & multi-worker scaling.** Initial setup stays
+   host-launcher-only (`argus worker setup`), and a host-side supervisor
+   (`argus-worker supervisor`) reconciles `0..N` child `argus-worker` processes
+   against the `native` pool's `desired_replicas` and managed `instances` rows
+   ([host worker supervisor](host-worker-supervisor.spec.md)), enabling
+   Dashboard/MCP/CLI scaling without mounting `/var/run/docker.sock` into the
+   API container. `argus worker remove` stops the supervisor and all child
+   workers; deleting the pool removes its definition once all instances are
+   terminated.
 3. **Dogfooding order.** Phase 4 dogfooding starts with Claude and Codex in
    Mode A once tasks A and B have merged; Mode B proceeds in parallel (3.6,
    item 5).

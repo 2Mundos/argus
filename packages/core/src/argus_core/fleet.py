@@ -240,6 +240,8 @@ class Pool(PoolUpsert):
     version: str  # updated_at as stored; PATCH takes it as expected_version
     # Set only by the server for the internal orchestrator pool; never via upsert.
     system: Literal["orchestrator"] | None = None
+    # For `worker` pools: whether a host supervisor heartbeat is fresh; None otherwise.
+    supervisor_alive: bool | None = None
 
 
 REDACTED = "***"
@@ -269,6 +271,61 @@ class PoolPatch(BaseModel):
 
 class ScaleRequest(BaseModel):
     desired_replicas: int = Field(ge=0)
+    # Admin-only for `worker` pools: stop excess instances immediately (SIGTERM)
+    # instead of draining them gracefully (SIGUSR1).
+    force: bool = False
+
+
+class HostChildReport(BaseModel):
+    """One host-supervised `argus-worker` child process reported to the API."""
+
+    instance_id: str = Field(min_length=1, max_length=128)
+    slot: str = Field(min_length=1, max_length=64)
+    state: Literal["running", "exited"]
+    pid: int | None = Field(default=None, ge=1)
+    exit_reason: str | None = Field(default=None, max_length=500)
+    # Bounded redacted tail sent only when the child's log changed since last sync.
+    log_tail: str | None = Field(default=None, max_length=32_768)
+
+
+class HostSupervisorSyncRequest(BaseModel):
+    """Periodic or event-driven state report from `argus-worker supervisor`."""
+
+    node_id: str = Field(min_length=1, max_length=200)
+    pid: int | None = Field(default=None, ge=1)
+    version: str | None = Field(default=None, max_length=128)
+    children: list[HostChildReport] = []
+
+
+class HostWorkerStart(BaseModel):
+    """Command from the API telling the host supervisor to spawn one `argus-worker`."""
+
+    instance_id: str
+    slot: str
+    agent_name: str
+    bootstrap_token: str
+    agent_image: str
+    workspaces_root: str
+    checkpoint_dir: str | None = None
+    workspace_recovery_dir: str | None = None
+    keep_alive: bool = True
+
+
+class HostWorkerStop(BaseModel):
+    """Command from the API telling the host supervisor to drain or stop one child."""
+
+    instance_id: str
+    slot: str
+    mode: Literal["drain", "terminate"]
+
+
+class HostSupervisorSyncResponse(BaseModel):
+    pool: str
+    status: PoolStatus
+    desired_replicas: int
+    max_replicas: int
+    start: list[HostWorkerStart] = []
+    stop: list[HostWorkerStop] = []
 
 
 class ScaleResult(BaseModel):

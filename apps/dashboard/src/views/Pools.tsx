@@ -133,14 +133,7 @@ function PoolCard({
             ? "Built-in (in Argus)"
             : `${pool.image} · ${pool.target}/${pool.runtime}`}
         </span>
-        {pool.runtime === "worker" ? (
-          <span className="scale">
-            <strong>{pool.desired_replicas}</strong>
-            <span className="muted small">
-              Launched by the host launcher (<code>argus worker setup --native</code>)
-            </span>
-          </span>
-        ) : pool.system ? (
+        {pool.system ? (
           <span className="scale">
             <strong>
               {pool.live_instances} / {pool.desired_replicas}
@@ -153,7 +146,7 @@ function PoolCard({
           <span className="scale">
             <ActionButton
               pending={action.is("scale-down")}
-              disabled={action.busy}
+              disabled={action.busy || pool.desired_replicas <= 0}
               action={() => scale(pool.desired_replicas - 1, "scale-down")}
             >
               −
@@ -163,12 +156,21 @@ function PoolCard({
             </strong>
             <ActionButton
               pending={action.is("scale-up")}
-              disabled={action.busy || pool.desired_replicas >= pool.max_replicas}
+              disabled={
+                action.busy ||
+                pool.desired_replicas >= pool.max_replicas ||
+                (pool.runtime === "worker" && pool.supervisor_alive === false)
+              }
               action={() => scale(pool.desired_replicas + 1, "scale-up")}
             >
               +
             </ActionButton>
             <span className="muted small">max {pool.max_replicas}</span>
+            {pool.runtime === "worker" && pool.supervisor_alive === false && (
+              <span className="muted small">
+                Host supervisor offline (<code>argus worker setup</code>)
+              </span>
+            )}
           </span>
         )}
         {onEdit && (
