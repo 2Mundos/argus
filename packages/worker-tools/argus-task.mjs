@@ -1828,6 +1828,7 @@ export function artifactName(filename) {
 
 /** The directory the host and this helper share (where argus-delegate writes its relay files). */
 export function bridgeDir(env) {
+  if (env.ARGUS_TASK_BRIDGE_DIR) return env.ARGUS_TASK_BRIDGE_DIR;
   if (env.ARGUS_TASK_LOG_FILE) return dirname(env.ARGUS_TASK_LOG_FILE);
   return dirname(env.ARGUS_MODEL_POLICY_FILE || "/workspace/agent/argus-model-policy.json");
 }
@@ -2426,9 +2427,57 @@ async function exchange(ctx, dir, bridge, { temp, want, fields, check, pending, 
 const requestId = (...parts) =>
   createHash("sha256").update(parts.join("\n")).digest("hex").slice(0, 32);
 
+/**
+ * `attach --diff REF`: the diff of the working tree against REF (`git diff --binary`),
+ * written into the spool directory and opened as the source. Nothing the worker names is
+ * read, so the allowed roots do not apply; the bridge's own limits do.
+ */
+function diffSource(ref, spool, maxBytes) {
+  if (!/^[A-Za-z0-9._/@^~+-]+$/.test(ref) || ref.startsWith("-"))
+    throw usage("--diff must be a git ref such as origin/main");
+  const raw = join(spool, `.diff-${randomBytes(8).toString("hex")}`);
+  let out;
+  try {
+    out = openSync(raw, "wx", 0o600);
+  } catch {
+    throw new BridgeError("prerequisite_missing", `the spool directory ${spool} is not writable`);
+  }
+  try {
+    const r = spawnSync("git", ["diff", "--binary", ref, "--"], {
+      stdio: ["ignore", out, "pipe"],
+      encoding: "utf8",
+    });
+    if (r.status !== 0)
+      throw new BridgeError(
+        "git_failed",
+        `git diff ${ref} failed: ${String(r.stderr || r.error || "").trim().slice(0, 300)}`,
+      );
+  } catch (error) {
+    closeSync(out);
+    rmSync(raw, { force: true });
+    throw error;
+  }
+  closeSync(out);
+  const fd = openSync(raw, fsc.O_RDONLY | fsc.O_NOFOLLOW);
+  rmSync(raw, { force: true });
+  const st = fstatSync(fd);
+  if (st.size === 0) {
+    closeSync(fd);
+    throw new BridgeError("empty_file", `no tracked changes against ${ref}; nothing to send`);
+  }
+  if (st.size > maxBytes) {
+    closeSync(fd);
+    throw new BridgeError("too_large", `the diff is ${st.size} bytes; the limit is ${maxBytes}`);
+  }
+  return { fd, st };
+}
+
 async function attach(_api, o, ctx) {
-  if (o.file === undefined) throw usage("attach requires --file ABSOLUTE_PATH");
-  if (!isAbsolute(o.file)) throw usage("--file must be an absolute path");
+  if (o.diff !== undefined && o.file !== undefined)
+    throw usage("attach takes --file or --diff, not both");
+  if (o.file === undefined && o.diff === undefined)
+    throw usage("attach requires --file ABSOLUTE_PATH or --diff REF");
+  if (o.file !== undefined && !isAbsolute(o.file)) throw usage("--file must be an absolute path");
   if (o.role !== undefined && !ATTACH_ROLES.includes(o.role))
     throw usage(`--role must be one of ${ATTACH_ROLES.join(", ")}`);
   const capS =
@@ -2437,17 +2486,14 @@ async function attach(_api, o, ctx) {
       : waitCap(o.max, ctx.env);
   const dir = bridgeDir(ctx.env);
   const status = readBridgeStatus(dir, ATTACH_BRIDGE);
-  const name = artifactName(o.name ?? basename(o.file));
+  const name = artifactName(o.name ?? (o.diff !== undefined ? "changes.diff" : basename(o.file)));
   const role = o.role ?? null;
   const start = ctx.now();
-  const { fd, st } = openSource(
-    o.file,
-    allowedRoots(ctx.env),
-    dir,
-    status.max_bytes,
-    ATTACH_BRIDGE,
-  );
   const spool = join(dir, ATTACH_SPOOL_DIR);
+  const { fd, st } =
+    o.diff !== undefined
+      ? diffSource(o.diff, spool, status.max_bytes)
+      : openSource(o.file, allowedRoots(ctx.env), dir, status.max_bytes, ATTACH_BRIDGE);
   const temp = join(spool, `.tmp-${randomBytes(8).toString("hex")}`);
   let sha;
   try {
@@ -2945,14 +2991,17 @@ commit), 1 error (no host bridge support or git failure), 2 usage.
 
 // ---- CLI ----
 
-const ATTACH_HELP = `usage: argus-task attach --file ABSOLUTE_PATH [--name NAME] [--role ROLE] [--max SECONDS]
+const ATTACH_HELP = `usage: argus-task attach (--file ABSOLUTE_PATH | --diff REF) [--name NAME] [--role ROLE] [--max SECONDS]
 
 Store a file as a task artifact of the attempt you are running. Do this BEFORE you reply
 COMPLETE: the artifacts are fixed when the attempt ends, and an unattached file is lost.
 
   --file   absolute path of a regular file under /workspace (no symbolic link; at most the
            size the channel offers, 25 MiB by default; not empty)
-  --name   artifact name (default: the file name); sanitized to [A-Za-z0-9._-]
+  --diff   instead of a file, the tracked changes of the working tree against REF
+           (git diff --binary REF, for example origin/main), the hand-off for a task that
+           cannot push; untracked files are not in it; use --file for those
+  --name   artifact name (default: the file name, or changes.diff); sanitized to [A-Za-z0-9._-]
   --role   ${ATTACH_ROLES.join(" | ")} (default: none)
   --max    seconds to wait for the receipt (default ${ATTACH_DEFAULT_WAIT_S}, at most ARGUS_TASK_WAIT_MAX_S)
 
@@ -2960,11 +3009,12 @@ The channel stores the file, reads it back and writes a receipt. Success is only
 {"stored":true,"task_id":...,"attempt":...,"artifact_id":...,"name":...,"bytes":...,"sha256":...};
 that is your proof. COMPLETE then lists every artifact you attached; do not paste IDs yourself.
 The same file, name and role again returns the same receipt (no duplicate). The same name with
-other bytes is stored under a hashed name ("renamed":true). send_file is a chat attachment, not a receipt.
+other bytes is stored under a hashed name ("renamed":true). The native worker has no send_file tool.
 
 Examples:
   argus-task attach --file /workspace/agent/report.md --name report.md --role report
   argus-task attach --file /workspace/project/.argus-delegate/report.md --role delegate_report
+  argus-task attach --diff origin/main --name fix.patch
 
 Exit codes: 0 stored (receipt printed), 10 no receipt yet (run it again; nothing duplicates),
 12 refused (symlink, not a regular file, outside /workspace, empty, too large, stale or ended
@@ -3095,8 +3145,8 @@ const COMMANDS = {
   },
   attach: {
     summary:
-      "attach --file PATH [--name N] [--role R]: store a report or delegate output as an artifact before COMPLETE; exits 0 only with the channel's receipt",
-    options: { file: "string", name: "string", role: "string", max: "int" },
+      "attach (--file PATH | --diff REF) [--name N] [--role R]: store a report, delegate output or the diff against REF as an artifact before COMPLETE; exits 0 only with the channel's receipt",
+    options: { file: "string", diff: "string", name: "string", role: "string", max: "int" },
     local: true,
     help: ATTACH_HELP,
     run: attach,
@@ -3189,10 +3239,9 @@ Nothing to change: when the task allows a no-op (allow_noop) and the correct res
 no branch; send COMPLETE with data {"outcome":"noop","reason":"...","evidence":["<command and what it showed>"]}. Both
 reason and evidence are required, and it is refused when a PR, pushed branch or WIP exists.
 \`wait\` returns after at most the cap with exit 10: that is not a failure, run the same command again.
-There is no completion subcommand: finish by sending COMPLETE: with the send_message tool to
-the argus destination (plain text, then the JSON object). On a task run the runner delivers only
-explicit tool sends, so a COMPLETE written as reply text stays in the run log. Do not run
-argus-task to complete, and do not wrap the reply in <message> blocks: a task run drops them.
+There is no completion subcommand: your final reply is the completion (plain text, then the
+JSON object when the task asks for one). There is no send_message or send_file tool. Do not run
+argus-task to complete.
 Output: one JSON line on stdout. Exit codes: 0 done/ready/stored, 10 still pending,
 11 interrupted by a steer, 12 not ready, rebase conflict or attach/knowledge refused, 1 error, 2 usage.
 Run argus-task attach --help for storing a report or delegate output as an artifact.

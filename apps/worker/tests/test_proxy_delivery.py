@@ -250,3 +250,13 @@ def test_host_side_git_gets_the_per_attempt_url_and_ca() -> None:
         {"engine": AccountLease.model_validate(lease_json(connect_url=other))},
     )
     assert env["HTTPS_PROXY"] == other
+
+
+def test_attach_bridge_env_points_at_the_native_group_dir() -> None:
+    """`argus-task attach` defaults to the retired `/workspace/agent`; the native worker
+    must say where its bridge and the allowed files are."""
+    hooks = NativeAttemptHooks(None, group_dir="/g")  # type: ignore[arg-type]
+    env: dict[str, str] = {}
+    hooks.container_env(ClaimedTask.model_validate(task_json()), env, {})
+    assert env["ARGUS_TASK_BRIDGE_DIR"] == "/g"
+    assert env["ARGUS_TASK_ATTACH_ROOTS"] == "/g"

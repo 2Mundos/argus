@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-02
-updated: 2026-12-13
+updated: 2026-12-17
 ---
 
 # Task helpers (`argus-task`)
@@ -372,17 +372,13 @@ the channel may authorize to merge (`taskMayMerge`) is told to finish with `argu
 any other task is told `wait merge` only observes and never merges.
 
 `argus-task` has no completion subcommand (only `wait`, `pr-ready`, `ci-digest`, `deliver`, `merge`, `attach`).
-A worker completes by sending `COMPLETE:` followed by the JSON object with the send_message tool to
-the `argus` destination; the Argus channel submits it to `/tasks/{id}/complete`. On a task run the
-runner delivers only explicit tool sends, so a `COMPLETE:` written as plain reply text stays in the
-run log and never reaches Argus, and a `<message to="argus">` block in the final text is dropped
-(`dispatchResultText`, the `routing.taskRun` branch). An unwrapped final reply gets a nudge that
-names `send_message` and quotes the reply (`patch-task-unwrapped-nudge.py`), so a worker that
-replied in plain text can still send the completion in the same attempt.
+A native worker completes with its final reply (summary text, then the JSON object when the task
+asks for one); it has no `send_message` or `send_file` tool, and `argus-task --help` and the task
+specs Argus generates (review and verification children) say so.
 
 ## 3.10 `attach`: store a report or delegate output as an artifact
 
-`argus-task attach --file ABSOLUTE_PATH [--name NAME] [--role ROLE] [--max SECONDS]` stores
+`argus-task attach (--file ABSOLUTE_PATH | --diff REF) [--name NAME] [--role ROLE] [--max SECONDS]` stores
 a worker's file as an artifact of the attempt it runs, with no orchestrator and no
 credential in the container. Before this, a worker's report or an `argus-delegate --out`
 file reached Argus only if the orchestrator read it from the worker, which it cannot.
@@ -400,6 +396,24 @@ hashes what it read, uploads with the host's token through the lease-holder uplo
 reads the artifact back and calls the server-side verify, and only then appends the
 receipt. The bytes cross the bridge once, as a file; no log line, request or receipt
 carries them.
+
+**Patch hand-off (`--diff REF`).** A worker without `repository:write` cannot commit or push.
+`attach --diff origin/<base>` runs `git diff --binary REF --` in the current directory, writes the
+output into the spool directory (never a path the worker names, so the allowed roots do not apply),
+and sends it like a file: default name `changes.diff`, same receipt, size limit, idempotence and
+refusals. `REF` must look like a ref (a leading `-` is a usage error, exit 2); a diff with no
+tracked changes is `empty_file` (exit 12) and stores nothing; untracked files are not in it (use
+`--file`). The temporary diff file is unlinked as soon as it is opened.
+
+**Native bridge location.** The native worker sets `ARGUS_TASK_BRIDGE_DIR` (the bridge directory,
+the instance's group directory) and `ARGUS_TASK_ATTACH_ROOTS` (the task checkout) in the container;
+`attach` prefers `ARGUS_TASK_BRIDGE_DIR` over `ARGUS_TASK_LOG_FILE`'s directory and the retired
+`/workspace/agent` default. Without them `attach` looked in a directory that does not exist on a
+native worker and reported `prerequisite_missing`. The Codex `read-only` sandbox (read-only
+tasks) leaves no writable path, so the spool cannot be written there: the attach hand-off works
+for engines whose sandbox lets the worker write under the group directory (the container's
+`/tmp` and the workspace mount); for Codex read-only the narrowest fix is a Codex
+`workspace-write` profile whose only writable root is the attach spool, not yet built.
 
 **Receipt.** One JSON line, built by the channel from values it holds:
 `{stored, task_id, attempt, artifact_id, name, role, bytes, sha256, duplicate, renamed,
@@ -453,9 +467,9 @@ success without a receipt.
 **Guidance.** Every task prompt (read-only ones too) carries the order: attach each report
 or delegate output with `argus-task attach` BEFORE replying `COMPLETE:`; the printed
 receipt is the proof; completion then lists the recorded artifacts; no receipt means not
-stored. `argus-task attach --help` carries the examples and the exit codes. NanoClaw's
-`send_file` is unchanged: it posts a chat attachment to the user, is not a receipt, and
-does not create an artifact.
+stored. `argus-task attach --help` carries the examples and the exit codes. The native
+worker's prompt adds, for a task without `repository:write`, the `attach --diff` hand-off, that
+there is no `send_file` or `send_message` tool, and the offline `uv` gate command.
 
 ## 3.11 `merge`: the authorized delivery end
 

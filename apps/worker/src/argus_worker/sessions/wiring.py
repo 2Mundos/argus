@@ -107,6 +107,11 @@ def base_env(proxy: ProxySettings, home: str = HOME) -> dict[str, str]:
         "XDG_DATA_HOME": f"{home}/.local/share",
         "XDG_STATE_HOME": f"{home}/.local/state",
         "TMPDIR": f"{home}/tmp",  # noqa: S108 - container tmpfs
+        # The image pins UV_PYTHON_INSTALL_DIR to its read-only root so `uv python find`
+        # works offline. Any uv call that falls through to an install there fails with
+        # EROFS; never download, and keep uv's cache in the task-scoped home.
+        "UV_CACHE_DIR": f"{home}/.cache/uv",
+        "UV_PYTHON_DOWNLOADS": "never",
         "NODE_USE_ENV_PROXY": "1",
         "GIT_HTTP_PROXY_AUTHMETHOD": "basic",
         "NO_PROXY": "127.0.0.1,localhost",

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-08
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -919,6 +919,34 @@ identified four gaps and their ownership boundaries:
    architecture on `probe-worker-tools.sh` (enforced by
    `scripts/test_release_workflow.py`; `argus-nanoclaw-agent` was removed in
    Phase 6).
+
+## 3.12 Response tasks: gates and patch hand-off (2026-12-17)
+
+Four read-only `response` tasks on v0.41.0 ended with unrun tests and an unpublished diff.
+Reproduced on v0.42.0 inside a native task container:
+
+- **Read-only uv Python directory.** The container root is read-only (`runner.py`; only `/tmp`
+  and the workspace mount are writable) and the project runtime image pins
+  `UV_PYTHON_INSTALL_DIR=/home/node/.local/share/uv/python` on that root (3.10 item 2). Any
+  `uv` call that falls through to a Python install (`uv python install 3.12`,
+  `uv venv --python 3.12`, `uv sync` for a version the image lacks) tries a temporary file
+  there: `Could not create temporary file ... Read-only file system (os error 30)`. This is the
+  same for tasks with and without `repository:write`; Codex adds nothing for `/home/node`.
+  `base_env` now sets `UV_CACHE_DIR` in the task-scoped `HOME` tmpfs and `UV_PYTHON_DOWNLOADS=never`,
+  so the image's pinned interpreters are still found offline and a missing one is a clean "no
+  interpreter found" error, never an EROFS or a download attempt. Packages are not installable
+  without network: the sanctioned path is the per-attempt wheelhouse of the dependency cache
+  (`ARGUS_DEP_CACHE_DIR`, `UV_FIND_LINKS`); with the cache off and an empty `.venv`, `uv sync`
+  fails offline and the worker must report that as an environment finding.
+- **No patch hand-off.** `argus-task attach` looked for its bridge in `/workspace/agent`, which
+  the native worker does not have. `container_env` now sets `ARGUS_TASK_BRIDGE_DIR` and
+  `ARGUS_TASK_ATTACH_ROOTS`, `attach --diff` stores `git diff --binary <ref>` with a receipt
+  ([task helpers 3.10](task-helpers.spec.md)), and the prompt of a task without
+  `repository:write` explains it. A worker reply is its completion; there is no `send_file` tool.
+- **Open.** The Codex `read-only` sandbox has no writable root, so a Codex response task cannot
+  write the attach spool or a uv cache. The narrowest option (not built, it changes the sandbox
+  and needs its own decision): `workspace-write` with `writable_roots` limited to the attach
+  spool and a task-scoped uv cache directory.
 
 ## Verification boundary
 

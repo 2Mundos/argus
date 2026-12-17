@@ -1,11 +1,15 @@
 """The attach host bridge: ownership, validation, spool integrity, receipts."""
 
+import asyncio
 import hashlib
 import json
+import os
+import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
+from argus_worker.relays._common import reset_relay_file
 from argus_worker.relays.attach import (
     ATTACH_RECEIPTS_FILE,
     ATTACH_REQUESTS_FILE,
@@ -201,3 +205,88 @@ def test_parses_requests_with_every_role_the_cli_accepts(role: str) -> None:
 
 def test_a_line_that_is_not_json_parses_to_none() -> None:
     assert parse_attach_request("not json", "t1", 2) is None
+
+
+ARGUS_TASK_MJS = (
+    Path(__file__).resolve().parents[3] / "packages/worker-tools/argus-task.mjs"
+)
+
+
+def _git(cwd: Path, *args: str) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env |= {
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    }
+    return subprocess.run(
+        ["git", *args], cwd=cwd, env=env, capture_output=True, text=True, check=True
+    ).stdout
+
+
+async def test_a_worker_without_push_rights_attaches_its_diff_and_gets_a_receipt(
+    tmp_path: Path,
+) -> None:
+    """The real `argus-task attach --diff` against the real relay: the stored bytes are
+    `git diff --binary <base>` and the receipt carries id, name, bytes and sha256."""
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "a.txt").write_text("one\n")
+    _git(repo, "add", "a.txt")
+    _git(repo, "commit", "-q", "-m", "base")
+    (repo / "a.txt").write_text("one\ntwo\n")
+    want = _git(repo, "diff", "--binary", "HEAD").encode()
+
+    stored: list[bytes] = []
+
+    async def store(req: dict[str, Any]) -> dict[str, Any]:
+        stored.append(bytes(req["data"]))
+        return stored_ok(req) | {"artifact_id": "art-diff"}
+
+    reset_attach_spool(bridge)
+    for name in (ATTACH_REQUESTS_FILE, ATTACH_RECEIPTS_FILE):
+        reset_relay_file(bridge / name)
+    relay = AttachRelay(bridge, "t1", 2, lambda: True, store)
+    relay.open()
+    relay.start(0.02)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["ARGUS_TASK_BRIDGE_DIR"] = str(bridge)
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["node", str(ARGUS_TASK_MJS), "attach", *args],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    try:
+        ok = await asyncio.to_thread(run, "--diff", "HEAD", "--name", "fix.patch")
+        flag = await asyncio.to_thread(run, "--diff", "--output=/tmp/x")
+        both = await asyncio.to_thread(run, "--diff", "HEAD", "--file", "/x")
+        _git(repo, "checkout", "-q", "a.txt")
+        empty = await asyncio.to_thread(run, "--diff", "HEAD")
+    finally:
+        await relay.stop()
+
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    receipt = json.loads(ok.stdout)
+    assert stored == [want]
+    assert receipt["stored"] is True
+    assert receipt["artifact_id"] == "art-diff"
+    assert receipt["name"] == "fix.patch"
+    assert receipt["bytes"] == len(want)
+    assert receipt["sha256"] == hashlib.sha256(want).hexdigest()
+    assert flag.returncode == 2  # a flag is never read as a ref
+    assert both.returncode == 2
+    assert empty.returncode == 12  # nothing to hand back is refused, not stored
+    assert len(stored) == 1
+    assert list((bridge / ATTACH_SPOOL_DIR).glob(".diff-*")) == []

@@ -724,7 +724,7 @@ def test_independent_review_spawns_child_on_delivery(client: TestClient) -> None
     assert detail["harness_model"]["model"] == "claude-opus-5-5"
     # The reviewer gets the exact COMPLETE envelope, so its result validates (3.5).
     assert '"data":{"verdict":"approve"' in detail["spec"]
-    assert 'to `to: "argus"`' in detail["spec"]
+    assert "as your final reply" in detail["spec"]
 
 
 def test_independent_review_skips_without_delivery(client: TestClient) -> None:
