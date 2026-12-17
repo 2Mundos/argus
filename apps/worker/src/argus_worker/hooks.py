@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -81,6 +82,7 @@ from argus_worker.relays.knowledge import (
 )
 from argus_worker.relays.live_log import TASK_LOG_RELAY_FILE, LiveLogRelay
 from argus_worker.relays.milestones import MILESTONE_RELAY_FILE, MilestoneRelay
+from argus_worker.relays.model_trace import ModelTraceRelay
 from argus_worker.relays.pr_urls import pull_requests_of
 from argus_worker.relays.provisional_usage import (
     PROVISIONAL_RELAY_FILE,
@@ -122,6 +124,133 @@ from argus_worker.workspace.repository import has_credentials, normalize_reposit
 from argus_worker.workspace.retention import WorkspaceRetention
 
 log = logging.getLogger("argus_worker.hooks")
+
+MODEL_POLICY_FILE = "argus-model-policy.json"
+_POLICY_SCOPES = ("harness", "implementation")
+_OPTIONAL_POLICY_SCOPES = ("trivial", "hard_harness", "hard_implementation")
+_BY_PROVIDER = {
+    "anthropic": "claude",
+    "custom": "claude",
+    "local": "claude",
+    "openai": "codex",
+    "cursor": "agent",
+    "google": "agy",
+    "muse": "muse",
+}
+_EXECUTOR_BY_PROVIDER = {
+    **_BY_PROVIDER,
+    "copilot": "copilot",
+}
+
+
+def _canonical_policy(raw: dict[str, dict[str, list[str]]]) -> tuple[dict, str] | None:
+    if not set(_POLICY_SCOPES) <= raw.keys() or not raw.keys() <= {
+        *_POLICY_SCOPES,
+        *_OPTIONAL_POLICY_SCOPES,
+    }:
+        return None
+    policy: dict[str, dict[str, list[str]]] = {}
+    for scope in (*_POLICY_SCOPES, *(s for s in _OPTIONAL_POLICY_SCOPES if s in raw)):
+        chains = raw[scope]
+        if not isinstance(chains, dict):
+            return None
+        policy[scope] = {name: list(chains[name]) for name in sorted(chains)}
+    text = json.dumps(policy, separators=(",", ":"), ensure_ascii=True)
+    return policy, hashlib.sha256(text.encode()).hexdigest()
+
+
+def _preferred_executor(
+    engine_provider: str | None, executor_provider: str | None
+) -> str | None:
+    if executor_provider is not None:
+        if engine_provider == "local" and executor_provider == "anthropic":
+            return None
+        return _EXECUTOR_BY_PROVIDER.get(executor_provider)
+    if engine_provider in (None, "local", "custom"):
+        return None
+    return _EXECUTOR_BY_PROVIDER.get(engine_provider)
+
+
+def _model_policy_snapshot(
+    task: ClaimedTask, leases: Mapping[Role, AccountLease]
+) -> dict[str, Any] | None:
+    execution = task.execution
+    if task.model_policy is not None:
+        canonical = _canonical_policy(task.model_policy)
+        if canonical is None:
+            log.warning("model policy snapshot skipped: invalid claim policy")
+            return None
+        policy, revision = canonical
+        if task.model_policy_revision and revision != task.model_policy_revision:
+            log.warning(
+                "model policy snapshot skipped: revision mismatch (claim %s, computed %s)",
+                task.model_policy_revision,
+                revision,
+            )
+            return None
+    elif execution is not None:
+        policy: dict[str, dict[str, list[str]]] = {
+            "harness": {execution.harness.selector.adapter: [execution.harness.model]},
+            "implementation": {},
+        }
+        if execution.executor is not None:
+            policy["implementation"][execution.executor.selector.adapter] = [
+                execution.executor.model
+            ]
+        canonical = _canonical_policy(policy)
+        if canonical is None:
+            return None
+        policy, revision = canonical
+    else:
+        return None
+
+    engine_lease = leases.get("engine")
+    executor_lease = leases.get("executor")
+    executor_account = executor_lease or engine_lease
+    engine_provider = engine_lease.provider if engine_lease else None
+    executor_provider = executor_account.provider if executor_account else None
+    adapter = (
+        execution.harness.selector.adapter
+        if execution is not None
+        else _BY_PROVIDER.get(engine_provider or "")
+        or (task.harness_model.engine if task.harness_model else None)
+    )
+    context: dict[str, Any] = {
+        "task_id": task.id,
+        "attempt": task.attempt,
+        "engine": adapter,
+        "account_provider": engine_provider,
+        "executor_account_provider": executor_provider,
+        "engine_account_id": engine_lease.account_id if engine_lease else None,
+        "executor_account_id": executor_account.account_id
+        if executor_account
+        else None,
+        "preferred_executor": (
+            task.executor_model.executor
+            if task.executor_model is not None
+            else _preferred_executor(engine_provider, executor_provider)
+        ),
+        "executor_model": (
+            task.executor_model.model_dump(mode="json", exclude_none=True)
+            if task.executor_model is not None
+            else None
+        ),
+        "model_switch": task.model_switch,
+        "complexity": task.complexity,
+        "engine_settings": (
+            engine_lease.settings.model_dump(mode="json", exclude_none=True)
+            if engine_lease is not None and engine_lease.settings is not None
+            else None
+        ),
+        "executor_settings": (
+            executor_lease.settings.model_dump(mode="json", exclude_none=True)
+            if executor_lease is not None and executor_lease.settings is not None
+            else None
+        ),
+    }
+    if execution is not None:
+        context["execution"] = execution.model_dump(mode="json", exclude_none=True)
+    return {"policy": policy, "revision": revision, "context": context}
 
 
 def docker_run_adapter(docker: DockerCli) -> DockerRun:
@@ -433,6 +562,8 @@ class NativeAttemptHooks:
             with contextlib.suppress(OSError):
                 reset_relay_file(root / name)
         with contextlib.suppress(OSError):
+            (root / MODEL_POLICY_FILE).unlink()
+        with contextlib.suppress(OSError):
             reset_attach_spool(root)
         with contextlib.suppress(OSError):
             reset_knowledge_spool(root)
@@ -512,6 +643,32 @@ class NativeAttemptHooks:
         """The loop hands over the attempt's session: its engine turns feed the usage relay."""
         self._session = session
 
+    async def before_session_start(
+        self, task: ClaimedTask, leases: Mapping[Role, AccountLease]
+    ) -> None:
+        await self._write_model_policy(task, leases)
+
+    async def _write_model_policy(
+        self, task: ClaimedTask, leases: Mapping[Role, AccountLease]
+    ) -> None:
+        if not await asyncio.to_thread(os.path.isdir, self.group_dir):
+            return
+        root = Path(self.group_dir)
+        path = root / MODEL_POLICY_FILE
+        snapshot = _model_policy_snapshot(task, leases)
+        if snapshot is None:
+            with contextlib.suppress(OSError):
+                path.unlink()
+            return
+        tmp = root / f"{MODEL_POLICY_FILE}.tmp"
+        try:
+            await asyncio.to_thread(
+                tmp.write_text, json.dumps(snapshot, separators=(",", ":")) + "\n"
+            )
+            await asyncio.to_thread(os.replace, tmp, path)
+        except OSError as err:
+            log.warning("model policy snapshot write failed: %s", err)
+
     async def on_started(
         self,
         task: ClaimedTask,
@@ -543,7 +700,17 @@ class NativeAttemptHooks:
         self._live_logs[0].start(self.relay_interval_s)
         if not await asyncio.to_thread(os.path.isdir, self.group_dir):
             return
+        await self._write_model_policy(task, leases)
         root = Path(self.group_dir)
+
+        def held() -> HeldAccountIds:
+            eng = self._leases.get("engine")
+            exe = self._leases.get("executor")
+            return HeldAccountIds(
+                engine=eng.account_id if eng else None,
+                executor=exe.account_id if exe else None,
+            )
+
         git_bridge: GitBridgeRelay | None = None
         if (
             self._git_bridge_ready
@@ -593,14 +760,6 @@ class NativeAttemptHooks:
             with contextlib.suppress(OSError):
                 git_bridge.open()
         self._live_logs.append(live_log("delegate", file=root / TASK_LOG_RELAY_FILE))
-
-        def held() -> HeldAccountIds:
-            eng = self._leases.get("engine")
-            exe = self._leases.get("executor")
-            return HeldAccountIds(
-                engine=eng.account_id if eng else None,
-                executor=exe.account_id if exe else None,
-            )
 
         async def store_attach(req: dict[str, Any]) -> AttachStored:
             res = await self.client.attach(
@@ -745,6 +904,18 @@ class NativeAttemptHooks:
 
         relays: list[PollingRelay] = [
             *self._live_logs,
+            ModelTraceRelay(
+                task.id,
+                task.attempt,
+                held,
+                lambda report: self.client.report_models(task.id, report),
+                file=root / TASK_LOG_RELAY_FILE,
+                generation=(
+                    task.execution.generation if task.execution is not None else None
+                ),
+                feed=lambda: getattr(self._session, "model_reports", ()),
+                now=self.clock,
+            ),
             ChangesRelay(
                 root / CHANGES_RELAY_FILE,
                 task.id,
@@ -839,9 +1010,10 @@ class NativeAttemptHooks:
                 self._installed = res.installed
 
     async def on_lease_changed(
-        self, _task: ClaimedTask, leases: Mapping[Role, AccountLease]
+        self, task: ClaimedTask, leases: Mapping[Role, AccountLease]
     ) -> None:
         self._leases.update(leases)
+        await self._write_model_policy(task, self._leases)
 
     # -- before_terminal & after_attempt ----------------------------------------
 

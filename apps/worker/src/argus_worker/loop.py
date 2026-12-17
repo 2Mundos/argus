@@ -785,6 +785,8 @@ class Worker:
         starting: asyncio.Future[None] | None = None
         try:
             env = self._container_env(task, leases) | dep_env
+            if before := getattr(self.hooks, "before_session_start", None):
+                await before(task, leases)
             starting = asyncio.ensure_future(cur.session.start(task, env))
             kind, _ = await self._race(cur, starting)
             if kind in ("lost", "stop"):

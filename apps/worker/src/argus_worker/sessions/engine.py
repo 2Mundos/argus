@@ -11,9 +11,10 @@ the engine's own session id where the CLI has one. The session derives only
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 from argus_core.accounts import (
@@ -31,7 +32,7 @@ from argus_worker.delivery import delivery_contract_lines
 from argus_worker.runner import DockerError
 from argus_worker.sessions.base import Directive, Reporter, SessionContext
 from argus_worker.sessions.exec import ExecResult
-from argus_worker.sessions.failures import STRUCTURED_AGY_AUTH_REASON
+from argus_worker.sessions.failures import STRUCTURED_AGY_AUTH_REASON, json_objects
 from argus_worker.sessions.livelog import FORMATTERS, LiveLines
 from argus_worker.sessions.usage import Usage, engine_usage_record
 from argus_worker.sessions.wiring import Wiring, WiringError
@@ -57,6 +58,68 @@ COMMIT_BRIDGE_HINT = (
 # serve is a failed runtime switch; a missing prerequisite is the worker environment.
 UNSUPPORTED = "runtime_switch_failed"
 ENVIRONMENT = "worker_env"
+
+_HARNESS_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,99}")
+
+
+def _valid_model(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value if _HARNESS_MODEL.fullmatch(value) else None
+
+
+def _usage_weight(value: object) -> float:
+    if not isinstance(value, dict):
+        return 0.0
+    return sum(
+        n
+        for key in (
+            "inputTokens",
+            "outputTokens",
+            "cacheReadInputTokens",
+            "cacheCreationInputTokens",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        )
+        if isinstance((n := value.get(key)), (int, float))
+        and not isinstance(n, bool)
+        and n >= 0
+    )
+
+
+def observed_harness_model(engine: str, stdout: str) -> str | None:
+    """The model Claude's stream-json printed for a turn, if it named one.
+
+    Claude's `system/init` model is preferred; otherwise the dominant `modelUsage`
+    entry of its result event. Other engines print no verified served model.
+    """
+    if engine != "claude":
+        return None
+    try:
+        events = json_objects(stdout)
+    except (TypeError, ValueError):
+        return None
+    init = next(
+        (e for e in events if e.get("type") == "system" and e.get("subtype") == "init"),
+        None,
+    )
+    if init is not None and (model := _valid_model(init.get("model"))) is not None:
+        return model
+    result = next(
+        (e for e in reversed(events) if e.get("type") == "result"),
+        None,
+    )
+    per_model = result.get("modelUsage") if result else None
+    if isinstance(per_model, dict) and per_model:
+        name, _ = max(
+            per_model.items(),
+            key=lambda item: _usage_weight(item[1]),
+        )
+        return _valid_model(name)
+    return None
 
 
 class EngineError(Exception):
@@ -308,6 +371,158 @@ class EngineSession:
         self._checklist_guided = False
         # The live log lines of the turns; the live log relay takes them (hooks.py).
         self.live = LiveLines()
+        # Harness model-observability reports in the shape ModelTraceRelay posts. Each
+        # execution is one engine session of the attempt; a lease swap resumes it.
+        self.model_reports: list[dict[str, Any]] = []
+        self._harness_count = 0
+        self._harness_current: dict[str, Any] | None = None
+        self._harness_previous: tuple[str, str | None] | None = None
+        self._harness_observed: str | None = None
+
+    def _now_iso(self) -> str:
+        try:
+            now = self._ctx().now()
+        except EngineError:
+            now = datetime.now(UTC)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=UTC)
+        return now.isoformat()
+
+    def _emit_model_report(
+        self,
+        executions: list[dict[str, Any]],
+        selections: list[dict[str, Any]],
+    ) -> None:
+        body: dict[str, Any] = {
+            "attempt": self.task.attempt,
+            "executions": executions,
+            "selections": selections,
+        }
+        if self.task.execution is not None:
+            body["execution_generation"] = self.task.execution.generation
+        self.model_reports.append(body)
+
+    def _harness_model_fields(
+        self, lease: AccountLease
+    ) -> tuple[str | None, str | None, str | None, str | None]:
+        sel = self.task.execution
+        if sel is not None:
+            resolved = sel.harness
+            selector = resolved.selector
+            source = getattr(selector.model, "source", None)
+            requested = (
+                getattr(selector.model, "id", None)
+                if source == "explicit"
+                else resolved.model
+            )
+            return (
+                selector.provider,
+                resolved.account_id,
+                requested,
+                resolved.model,
+            )
+        model = self.model
+        return lease.provider, lease.account_id, model, model
+
+    def _start_harness(self, lease: AccountLease) -> None:
+        if self._harness_current is not None:
+            self._end_harness("failed")
+        self._harness_count += 1
+        key = f"worker:{self.task.attempt}:{self._harness_count}"
+        prev_key, prev_model = self._harness_previous or (None, None)
+        provider, account_id, requested, configured = self._harness_model_fields(lease)
+        revision = (
+            self.task.execution.revision if self.task.execution is not None else None
+        )
+        engine = self.engine.name if self.engine is not None else None
+        execution: dict[str, Any] = {
+            "key": key,
+            "layer": "harness",
+            "state": "running",
+            "runtime": "worker",
+            "engine": engine,
+            "provider": provider,
+            "account_id": account_id,
+            "requested_model": requested,
+            "configured_model": configured,
+            "policy_revision": revision,
+            "evidence": "not_reported",
+            "started_at": self._now_iso(),
+            "resumed_from": prev_key,
+        }
+        selection: dict[str, Any] = {
+            "key": f"{key}:initial",
+            "layer": "harness",
+            "kind": "initial",
+            "reason_code": "policy",
+            "to_model": configured,
+            "to_provider": provider,
+            "to_account_id": account_id,
+            "execution_key": key,
+            "policy_revision": revision,
+            "outcome": "unknown",
+        }
+        if (
+            prev_model is not None
+            and configured is not None
+            and prev_model != configured
+        ):
+            selection = {
+                "key": f"{key}:switch",
+                "layer": "harness",
+                "kind": "model_switch",
+                "reason_code": "error",
+                "from_model": prev_model,
+                "to_model": configured,
+                "to_provider": provider,
+                "to_account_id": account_id,
+                "execution_key": key,
+                "policy_revision": revision,
+                "outcome": "unknown",
+            }
+        elif prev_model is not None and prev_model == configured:
+            selection = {
+                "key": f"{key}:retry",
+                "layer": "harness",
+                "kind": "retry_no_fallback",
+                "reason_code": "error",
+                "from_model": prev_model,
+                "to_model": configured,
+                "to_provider": provider,
+                "to_account_id": account_id,
+                "execution_key": key,
+                "policy_revision": revision,
+                "outcome": "unknown",
+            }
+        self._harness_current = execution
+        self._harness_observed = None
+        self._harness_previous = (key, configured)
+        self._emit_model_report([execution], [selection])
+
+    def _end_harness(self, state: str, error_code: str | None = None) -> None:
+        if self._harness_current is None:
+            return
+        execution = dict(self._harness_current)
+        execution["state"] = state
+        execution["ended_at"] = self._now_iso()
+        if error_code is not None:
+            execution["error_code"] = error_code
+        engine = execution.get("engine")
+        observed = self._harness_observed
+        if observed is not None:
+            execution["observed_model"] = observed
+            execution["evidence"] = "cli_output"
+            execution["evidence_reason"] = None
+        else:
+            execution["evidence"] = "not_reported"
+            execution["evidence_reason"] = (
+                "engine_output_has_no_model"
+                if engine == "claude"
+                else "engine_not_verified"
+            )
+        self._harness_current = None
+        self._harness_observed = None
+        self._emit_model_report([execution], [])
 
     def attach(self, ctx: SessionContext) -> None:
         self.ctx = ctx
@@ -318,6 +533,7 @@ class EngineSession:
         try:
             await self._wire()
         except (_RoleRefusal, EngineError, WiringError, DockerError) as err:
+            self._end_harness("failed")
             self._out.put_nowait(self._refusal(err))
             return
         self._launch(build_prompt(task))
@@ -337,6 +553,7 @@ class EngineSession:
         try:
             await self._wire()
         except (_RoleRefusal, EngineError, WiringError, DockerError) as err:
+            self._end_harness("failed")
             self._out.put_nowait(self._refusal(err))
             return
         self._awaiting_lease = False
@@ -394,6 +611,7 @@ class EngineSession:
             await ctx.exec.write_file(f.path, f.content, f.mode)
         self.env = {**task_env(self.task), **w.env}
         await self.engine.prepare(ctx, self.env)
+        self._start_harness(lease)
 
     def _take_pending(self) -> str:
         text = "\n\n".join(self._pending)
@@ -415,6 +633,7 @@ class EngineSession:
         self._turn_account = lease.account_id if lease else None
         try:
             assert self.engine is not None
+            engine_name = self.engine.name
             cmd = self.engine.command(
                 Run(
                     prompt,
@@ -440,11 +659,16 @@ class EngineSession:
                     cmd.argv, env=env, stdin=cmd.stdin, cwd=ctx.workdir
                 )
             outcome = self.engine.parse(result, ctx.now())
+            observed = observed_harness_model(engine_name, result.stdout)
+            if observed is not None and self._harness_current is not None:
+                self._harness_observed = observed
         except (EngineError, DockerError) as err:
+            self._end_harness("failed")
             self._out.put_nowait(self._refusal(err))
             return
         except Exception:
             log.exception("engine turn crashed")
+            self._end_harness("failed")
             self._out.put_nowait(None)
             return
         finally:
@@ -474,6 +698,7 @@ class EngineSession:
             return
         if o.kind == "quota" and o.quota is not None:
             self._awaiting_lease = True
+            self._end_harness("failed")
             self._out.put_nowait(
                 Directive("quota", o.quota.reason, until=o.quota.until, quota=o.quota)
             )
@@ -487,6 +712,7 @@ class EngineSession:
                 await self._recover_agy_auth(lease)
                 return
             await self._report_auth()
+            self._end_harness("failed")
             self._out.put_nowait(Directive("fail", o.text, reason="provider_failure"))
         elif o.kind == "complete":
             summary, checklist = parse_checklist(o.text)
@@ -494,6 +720,7 @@ class EngineSession:
                 self._checklist_guided = True
                 self._launch(missing_checklist_guidance(open_ids))
                 return
+            self._end_harness("succeeded")
             self._out.put_nowait(
                 Directive(
                     "complete",
@@ -502,6 +729,7 @@ class EngineSession:
                 )
             )
         else:
+            self._end_harness("failed")
             self._out.put_nowait(
                 Directive("fail", o.text, reason=o.reason or "worker_fail")
             )
@@ -525,6 +753,7 @@ class EngineSession:
         mark the account `auth_rejected` on a first 401."""
         ctx = self._ctx()
         if self._agy_auth_retried or ctx.reporter is None:
+            self._end_harness("failed")
             self._out.put_nowait(
                 Directive(
                     "fail",
@@ -548,6 +777,7 @@ class EngineSession:
             self._launch(self._last_prompt or build_prompt(self.task))
             return
         if outcome.status == "rejected":
+            self._end_harness("failed")
             self._out.put_nowait(
                 Directive(
                     "fail",
@@ -558,8 +788,10 @@ class EngineSession:
             )
             return
         if outcome.status == "gone" and outcome.claim_lost:
+            self._end_harness("failed")
             self._out.put_nowait(None)
             return
+        self._end_harness("failed")
         self._out.put_nowait(
             Directive(
                 "fail",
