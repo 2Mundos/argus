@@ -64,12 +64,131 @@ say() { printf '%s\n' "$*"; }
 have_tty() { (: <"$TTY") 2>/dev/null; }
 self_path() { case $0 in */*) printf '%s' "$0" ;; *) command -v "$0" ;; esac; }
 
+# -- terminal progress ---------------------------------------------------------
+# Fancy output (spinner, step lines, notes) goes to stderr and only on a
+# terminal: both streams a TTY, no NO_COLOR, TERM not dumb (3.11).
+# ARGUS_FANCY=1/0 overrides the terminal check; NO_COLOR always wins. Piped
+# output stays byte-identical to the plain `say` lines, and stdout keeps
+# carrying only the results other tools read.
+FANCY=0
+case ${ARGUS_FANCY:-} in
+1) FANCY=1 ;;
+0) FANCY=0 ;;
+'') [ -t 1 ] && [ -t 2 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ] && FANCY=1 ;;
+esac
+[ -z "${NO_COLOR:-}" ] || FANCY=0
+CMD_START=$(date +%s)
+SPIN_PID=
+STEP_LABEL=
+STEP_START=0
+SPIN_UTF8=1
+SPIN_OK='✓'
+SPIN_FAIL='✗'
+case ${LC_ALL:-${LANG:-}} in
+*[Uu][Tt][Ff]-8 | *[Uu][Tt][Ff]8) ;;
+'') ;;
+*) SPIN_UTF8=0; SPIN_OK='ok'; SPIN_FAIL='x' ;;
+esac
+
+fmt_elapsed() {
+	if [ "$1" -lt 60 ]; then
+		printf '%ss' "$1"
+	elif [ "$1" -lt 3600 ]; then
+		printf '%dm%02ds' $(( $1 / 60 )) $(( $1 % 60 ))
+	else
+		printf '%dh%02dm' $(( $1 / 3600 )) $(( $1 % 3600 / 60 ))
+	fi
+}
+
+total_elapsed() { fmt_elapsed $(( $(date +%s) - CMD_START )); }
+
+spin_frame() {
+	if [ "$SPIN_UTF8" = 1 ]; then
+		case $(( $1 % 10 )) in
+		0) printf '⠋' ;;
+		1) printf '⠙' ;;
+		2) printf '⠹' ;;
+		3) printf '⠸' ;;
+		4) printf '⠼' ;;
+		5) printf '⠴' ;;
+		6) printf '⠦' ;;
+		7) printf '⠧' ;;
+		8) printf '⠇' ;;
+		*) printf '⠏' ;;
+		esac
+	else
+		case $(( $1 % 4 )) in
+		0) printf '|' ;;
+		1) printf '/' ;;
+		2) printf '-' ;;
+		*) printf '%s' '\' ;;
+		esac
+	fi
+}
+
+spin_stop() {
+	[ -n "$SPIN_PID" ] || return 0
+	kill "$SPIN_PID" 2>/dev/null || true
+	wait "$SPIN_PID" 2>/dev/null || true
+	SPIN_PID=
+	printf '\r\033[K' >&2
+}
+
+# step_begin LABEL: start the spinner for a long step; step_done/step_fail end
+# it with an elapsed-time line. All progress is stderr; plain mode is silent.
+step_begin() {
+	[ "$FANCY" = 1 ] || return 0
+	spin_stop
+	first=$(printf '%.1s' "$1" | tr '[:lower:]' '[:upper:]')
+	STEP_LABEL="$first${1#?}"
+	STEP_START=$(date +%s)
+	printf '\r\033[2m%s\033[0m %s' "$(spin_frame 0)" "$STEP_LABEL" >&2
+	(
+		i=1
+		while :; do
+			printf '\r\033[2m%s\033[0m %s' "$(spin_frame "$i")" "$STEP_LABEL" >&2
+			i=$((i + 1))
+			sleep 0.1 2>/dev/null || sleep 1
+		done
+	) &
+	SPIN_PID=$!
+}
+
+step_done() {
+	[ "$FANCY" = 1 ] || return 0
+	spin_stop
+	printf '\033[32m%s\033[0m %s' "$SPIN_OK" "$STEP_LABEL" >&2
+	[ $# -eq 0 ] || printf ' \033[2m%s\033[0m' "$1" >&2
+	printf ' \033[2m(%s)\033[0m\n' "$(fmt_elapsed $(( $(date +%s) - STEP_START )))" >&2
+	STEP_LABEL=
+}
+
+step_fail() {
+	[ "$FANCY" = 1 ] || return 0
+	[ -n "$STEP_LABEL" ] || return 0
+	spin_stop
+	printf '\033[31m%s\033[0m %s \033[2mfailed\033[0m\n' "$SPIN_FAIL" "$STEP_LABEL" >&2
+	STEP_LABEL=
+}
+
+note() {
+	[ "$FANCY" = 1 ] || return 0
+	printf '  \033[2m%s\033[0m\n' "$*" >&2
+}
+
+header() {
+	[ "$FANCY" = 1 ] || return 0
+	printf '\033[1m%s\033[0m\n' "$*" >&2
+}
+
 # run_step WHAT CMD...: run CMD with `set -e` in a subshell and set STEP_OK,
 # so a failed step is reported and the caller carries on. (`set -e` is ignored
-# inside `if` and `||`, so the subshell runs as a plain command.)
+# inside `if` and `||`, so the subshell runs as a plain command.) On a fancy
+# terminal the step spins while CMD runs and ends with a ✓/✗ line.
 run_step() {
 	what=$1
 	shift
+	step_begin "$what"
 	set +e
 	(
 		set -e
@@ -80,11 +199,15 @@ run_step() {
 	STEP_OK=1
 	if [ "$rc" != 0 ]; then
 		STEP_OK=0
+		step_fail
 		printf 'argus: could not %s\n' "$what" >&2
+	else
+		step_done
 	fi
 }
 die() {
 	REPORTED=1
+	step_fail
 	printf 'argus: %s\n' "$*" >&2
 	exit 1
 }
@@ -94,6 +217,10 @@ REPORTED=0
 LOCK_OWNED=0
 on_exit() {
 	rc=$?
+	spin_stop
+	if [ "$rc" -ne 0 ] && [ -n "$STEP_LABEL" ] && [ "$FANCY" = 1 ]; then
+		printf '\033[31m%s\033[0m %s \033[2mfailed\033[0m\n' "$SPIN_FAIL" "$STEP_LABEL" >&2
+	fi
 	[ "$LOCK_OWNED" = 0 ] || rm -rf "$LOCK"
 	if [ "$rc" -ne 0 ] && [ "$REPORTED" = 0 ]; then
 		printf 'argus: stopped after an unexpected error (exit %s); rerun with ARGUS_DEBUG=1 to trace it\n' "$rc" >&2
@@ -221,7 +348,10 @@ running() {
 }
 
 ensure_image() {
-	docker image inspect "$1" >/dev/null 2>&1 || docker pull "$1" >/dev/null
+	docker image inspect "$1" >/dev/null 2>&1 && return 0
+	step_begin "pulling $1"
+	docker pull "$1" >/dev/null
+	step_done
 }
 
 # with_volume IMAGE ENTRYPOINT ARGS...: a one-off container with the volume at /data.
@@ -369,6 +499,7 @@ ensure_native_agent_image() {
 	ref=$1
 	v=$2
 	docker image inspect "$ref" >/dev/null 2>&1 && return 0
+	step_begin "pulling $ref"
 	docker pull "$ref" >/dev/null 2>&1 ||
 		die "no worker agent image $ref (not published for $v, or the registry is unreachable); build it locally from an Argus checkout with \`deploy/worker-agent/build.sh $ref\` (or \`argus worker remove\` to run $v without workers)"
 	label=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$ref" 2>/dev/null || true)
@@ -376,6 +507,7 @@ ensure_native_agent_image() {
 		docker rmi "$ref" >/dev/null 2>&1 || true
 		die "the pulled worker agent image $ref is labelled '${label:-none}', not $v; refusing it (build it locally with \`deploy/worker-agent/build.sh $ref\`)"
 	fi
+	step_done
 }
 
 # The worker venv of version V (native-worker.spec.md 3.1): built from the release's
@@ -395,6 +527,7 @@ ensure_native_worker_venv() {
 	url=https://github.com/$REPO/releases/download/$v/$asset
 	tmp=$ARGUS_HOME/worker-wheelhouse.$$
 	mkdir -p "$tmp"
+	step_begin "downloading the $v worker wheelhouse"
 	if [ -z "$arch" ] || ! curl -fsSL -o "$tmp/$asset" "$url" 2>/dev/null ||
 		! curl -fsSL -o "$tmp/$asset.sha256" "$url.sha256" 2>/dev/null; then
 		rm -rf "$tmp"
@@ -403,9 +536,11 @@ ensure_native_worker_venv() {
 		fi
 		[ -n "$(command -v argus-worker 2>/dev/null)" ] ||
 			die "argus-worker was not found on PATH and no worker wheelhouse of $v could be downloaded ($url); install it from an Argus checkout with \`uv tool install ./apps/worker\` and rerun \`argus worker setup\`"
+		step_fail
 		say "Using argus-worker from PATH: no worker wheelhouse of $v for this machine."
 		return 0
 	fi
+	step_done "$asset"
 	want_sum=$(cut -d' ' -f1 "$tmp/$asset.sha256")
 	if [ "$want_sum" != "$(sha256_of "$tmp/$asset")" ]; then
 		rm -rf "$tmp"
@@ -415,6 +550,7 @@ ensure_native_worker_venv() {
 		rm -rf "$tmp"
 		die "uv is needed to install the worker venv of $v and was not found; install it (https://docs.astral.sh/uv/getting-started/installation/) and rerun"
 	fi
+	step_begin "installing the $v worker venv"
 	if ! tar -xzf "$tmp/$asset" -C "$tmp" ||
 		! uv venv -q --relocatable --python "$WORKER_PYTHON" "$staged" ||
 		! uv pip install -q --python "$staged/bin/python" --no-index --find-links "$tmp/wheelhouse" "argus-worker==$want"; then
@@ -427,6 +563,7 @@ ensure_native_worker_venv() {
 		rm -rf "$staged"
 		die "the worker venv built for $v reports version '$got', not $want; refusing it"
 	fi
+	step_done "$got"
 }
 
 # Swap the staged venv of the running version in. Only called with the worker stopped.
@@ -762,12 +899,20 @@ start_container() {
 # Wait for /readyz (3.3); never for the admin-token file.
 wait_ready() {
 	start=$(date +%s)
+	step_begin "waiting for Argus $ARGUS_VERSION to be ready"
 	while :; do
 		if curl -fsS -o /dev/null "http://127.0.0.1:$ARGUS_PORT/readyz" 2>/dev/null; then
+			step_done
 			return 0
 		fi
-		running || return 1
-		[ $(($(date +%s) - start)) -lt "$READY_TIMEOUT" ] || return 1
+		if ! running; then
+			step_fail
+			return 1
+		fi
+		if [ $(($(date +%s) - start)) -ge "$READY_TIMEOUT" ]; then
+			step_fail
+			return 1
+		fi
 		sleep "$POLL"
 	done
 }
@@ -951,7 +1096,9 @@ cmd_up() {
 		else
 			img_id=$(image)
 		fi
+		step_begin "backing up the database before adopting it"
 		name=$(backup_offline "$img_id" "$ARGUS_VERSION")
+		step_done "$name"
 		say "Backed up the database before adopting it: $name"
 	fi
 	workers_failed=0
@@ -984,6 +1131,7 @@ cmd_up() {
 	elif [ "$want_workers" = 0 ]; then
 		say "Workers are not set up, so tasks cannot run yet: run \`argus worker setup\` when you want native workers."
 	fi
+	note "Config: $CONF (done in $(total_elapsed))"
 }
 
 cmd_update() {
@@ -1009,7 +1157,9 @@ cmd_update() {
 	if version_lt "$target" "$current"; then
 		die "refusing to downgrade $current to $target: migrations are one-way. Use \`argus restore\` with a backup taken under $target."
 	fi
+	step_begin "pulling $(image "$target")"
 	docker pull "$(image "$target")" >/dev/null
+	step_done
 	say "Upgrading Argus $current -> $target. Release notes:"
 	docker run --rm --entrypoint sh "$(image "$target")" -c \
 		'for f in /app/releases/*.ref.md; do echo "@@@ $f"; cat "$f"; done' |
@@ -1033,6 +1183,7 @@ cmd_update() {
 	# Run the rest with the target's launcher (3.4 step 4), keeping the lock.
 	self=$(self_path)
 	tmp=$self.new.$$
+	step_begin "installing the $target launcher"
 	docker run --rm --entrypoint cat "$(image "$target")" /app/bin/argus >"$tmp"
 	sh -n "$tmp" || {
 		rm -f "$tmp"
@@ -1041,6 +1192,7 @@ cmd_update() {
 	chmod 755 "$tmp"
 	cp "$self" "$self.prev"
 	mv "$tmp" "$self"
+	step_done "$target"
 	trap - EXIT
 	ARGUS_LOCK_HELD=$$ exec "$self" __apply-update "$target"
 }
@@ -1061,7 +1213,9 @@ cmd_apply_update() {
 	fi
 	native_worker_stop
 	stop_and_remove
+	step_begin "backing up the database"
 	backup=$(backup_offline "$old_image" "$current")
+	step_done "$backup"
 	say "Backed up the database: $backup"
 	ARGUS_VERSION=$target
 	save_config
@@ -1070,6 +1224,7 @@ cmd_apply_update() {
 		rm -f "$self.prev"
 		! native_enabled || native_worker_start
 		print_access
+		note "Pre-upgrade backup: $backup (done in $(total_elapsed))"
 		return 0
 	fi
 	print_failure
@@ -1083,6 +1238,7 @@ cmd_apply_update() {
 	if wait_ready; then
 		! native_enabled || native_worker_start
 		say "Rolled back: Argus $current is running on the database from before the upgrade." >&2
+		note "Pre-upgrade backup: $backup"
 	else
 		say "Rollback did not become ready either. The pre-upgrade backup is $backup." >&2
 	fi
@@ -1093,7 +1249,9 @@ cmd_backup() {
 	take_lock
 	load_config
 	running || die "Argus is not running; \`argus up\` first"
+	step_begin "backing up the database"
 	name=$(backup_online)
+	step_done "$name"
 	say "Backed up: $name (in $ARGUS_VOLUME:/data/backups)"
 }
 
@@ -1117,9 +1275,13 @@ cmd_restore() {
 	prepare_enabled_workers "$version"
 	native_worker_stop
 	stop_and_remove
+	step_begin "backing up the current database"
 	before=$(backup_offline "$cur_image" "$ARGUS_VERSION" "$name")
+	step_done "$before"
 	say "Backed up the current database first: $before"
+	step_begin "restoring $name"
 	restore_offline "$cur_image" "$name"
+	step_done "$name"
 	ARGUS_VERSION=$version
 	save_config
 	start_container
@@ -1129,6 +1291,7 @@ cmd_restore() {
 	fi
 	! native_enabled || native_worker_start
 	print_access
+	note "Restored $name (Argus $version, done in $(total_elapsed))"
 }
 
 cmd_worker() {
@@ -1194,6 +1357,7 @@ native_worker_setup() {
 	restart_argus
 	native_worker_start "$explicit_count"
 	say "Native workers are set up (supervisor running on this host; pool: native, count: ${explicit_count:-$ARGUS_WORKER_COUNT})."
+	note "Config: $CONF (done in $(total_elapsed))"
 }
 
 worker_scale() {
@@ -1222,6 +1386,7 @@ worker_scale() {
 		native_worker_start "$count"
 	fi
 	scale_json=$(printf '{"desired_replicas":%s,"force":%s}' "$count" "$force")
+	step_begin "scaling the native pool to $count"
 	code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
 		-H "Authorization: Bearer $tok" -H "Content-Type: application/json" \
 		-d "$scale_json" "http://127.0.0.1:$ARGUS_PORT/api/pools/native/scale" 2>/dev/null || true)
@@ -1229,6 +1394,7 @@ worker_scale() {
 	2??) ;;
 	*) die "could not scale the native worker pool (HTTP ${code:-000})" ;;
 	esac
+	step_done "HTTP $code"
 	ARGUS_WORKER_COUNT=$count
 	save_config
 	if pid=$(native_worker_pid); then
@@ -1290,6 +1456,7 @@ worker_migrate() {
 
 worker_status() {
 	load_config
+	header "argus worker status"
 	if [ "$ARGUS_WORKERS" != 1 ]; then
 		say "Workers are not set up; run \`argus worker setup\`."
 		return 0
@@ -1380,6 +1547,7 @@ worker_remove() {
 	save_config
 	restart_argus
 	if [ "$purge" = 1 ]; then
+		step_begin "purging worker data"
 		purge_onecli_leftovers
 		rm -rf "$(nc_root)" "$(seccomp_root)" "$(ws_root)" "$(ckpt_root)" "$(wsr_root)" \
 			"$ARGUS_HOME/workers" \
@@ -1387,6 +1555,7 @@ worker_remove() {
 			"$ARGUS_HOME/worker.env" "$ARGUS_HOME/worker.pid" "$ARGUS_HOME/worker.log" \
 			"$ARGUS_HOME/worker.codex-refusal" \
 			"$(native_venv)" "$(native_venv)".next-* "$(native_venv)".old
+		step_done
 		say "Removed the native workers, workspaces and leftover gateway data."
 	else
 		say "Removed the native workers. Workspaces stay for a later setup (--purge deletes them)."
@@ -1497,12 +1666,15 @@ cmd_uninstall() {
 		run_step "remove the containers" remove_containers
 		[ "$STEP_OK" = 1 ] || left=$((left + 1))
 	fi
+	step_begin "removing images"
 	for i in $images; do
 		if ! docker rmi "$i" >/dev/null 2>&1; then
+			spin_stop
 			say "argus: left image $i: a container still uses it, or Docker refused" >&2
 			left=$((left + 1))
 		fi
 	done
+	step_done
 	for d in "$root" "$sec"; do
 		if [ -d "$d" ]; then
 			run_step "remove $d" rm -rf "$d"
@@ -1515,12 +1687,15 @@ cmd_uninstall() {
 			[ "$STEP_OK" = 1 ] || left=$((left + 1))
 		fi
 	done
+	step_begin "removing volumes"
 	for vol in $volumes; do
 		if ! docker volume rm "$vol" >/dev/null 2>&1; then
+			spin_stop
 			say "argus: could not remove volume $vol" >&2
 			left=$((left + 1))
 		fi
 	done
+	step_done
 	# The config and the launcher go last, and only when the rest went: a second
 	# `argus uninstall` needs them to finish the job.
 	if [ "$left" != 0 ]; then
@@ -1536,6 +1711,7 @@ cmd_uninstall() {
 	else
 		say "Uninstalled Argus; the data stays. Run the install line and \`argus up\` to start it again."
 	fi
+	note "done in $(total_elapsed)"
 }
 
 auto_start_tray() {
@@ -1681,6 +1857,7 @@ cmd_tray_config() {
 
 cmd_status() {
 	load_config
+	header "argus status"
 	[ "$HAVE_CONFIG" = 1 ] || {
 		say "No install at $ARGUS_HOME; run \`argus up\`."
 		return 0
@@ -1739,8 +1916,10 @@ logs) load_config && exec docker logs "$@" "$ARGUS_CONTAINER" ;;
 down)
 	take_lock
 	load_config
+	step_begin "stopping $ARGUS_CONTAINER"
 	native_worker_stop
 	stop_and_remove
+	step_done
 	say "Stopped and removed $ARGUS_CONTAINER; data stays in volume $ARGUS_VOLUME."
 	;;
 unlock) cmd_unlock ;;

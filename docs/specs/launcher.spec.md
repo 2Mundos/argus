@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-03
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
 # Launcher
@@ -269,6 +269,25 @@ errors leave the server running and do not fail `up`. Repeated starts share one
 tray per config directory. `down` leaves the tray open so its Up action can start
 Argus again; the tray's own Up and Restart suppress another tray launch.
 
+## 3.11 Terminal output is fancy on a TTY, plain when piped
+
+Long steps (image pulls, the readiness wait, backups, the worker wheelhouse
+download and venv install, restore, removals, scaling) show a spinner on a
+terminal and close with a step line carrying what finished and its elapsed
+time (`✓ Waiting for Argus v0.8.0 to be ready (3s)`); mutating commands end
+with a dim note (`Config: ... (done in ...)`, the pre-upgrade backup, the
+restored backup's version). All progress goes to stderr. Stdout keeps exactly
+the plain result lines, so `argus token`, captured backup names and piped
+logs are unchanged, and piped output is byte-identical to a build without
+this section. Fancy output is on only when both streams are terminals,
+`NO_COLOR` is unset and `TERM` is not `dumb`; `ARGUS_FANCY=1` forces it (a
+captured terminal, the tests) and `ARGUS_FANCY=0` disables it, with
+`NO_COLOR` always winning. A non-UTF-8 locale gets ASCII spinner frames and
+`ok`/`x` marks instead of braille and ✓/✗. `install.sh` carries the same
+helpers and contract, duplicated because it is fetched and run on its own
+(3.1). A spinner never runs across a confirmation prompt or an `exec`; it is
+stopped on every error exit, marked `✗ ... failed` when a step was running.
+
 # 4. Open Questions
 
 1. Engines other than Docker Engine and Docker Desktop (Podman, Colima,
@@ -318,7 +337,10 @@ Argus again; the tray's own Up and Restart suppress another tray launch.
   fakes: the newest release by default, `ARGUS_VERSION` when set, over HTTPS,
   with the Docker fallback when the fetch fails; `tray --url` with no usable
   cache fetches the companion over HTTPS with no install, skipping stale
-  cached companions that predate `--url`.
+  cached companions that predate `--url`. Fancy terminal output (3.11) is
+  covered by forcing `ARGUS_FANCY=1` against the same fakes (spinner and step
+  lines on stderr, plain stdout) and by asserting piped output and
+  `NO_COLOR=1` carry no spinner or step lines.
 - README Quickstart becomes the install line and `argus up`. "Run with Docker"
   keeps plain `docker run` and Compose as the manual route.
 - [Single-node](single-node.spec.md) 6 names the launcher as the packaged run;

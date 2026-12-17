@@ -766,6 +766,33 @@ def test_install_sh_falls_back_to_docker_when_fetch_fails(env: Env) -> None:
     assert "Installed argus (v0.7.0)" in r.stdout
 
 
+def test_install_sh_fancy_shows_steps_on_stderr(env: Env) -> None:
+    bin_dir = env.tmp / "installed"
+    r = env.run(
+        script=ROOT / "deploy" / "install.sh",
+        extra_env={"ARGUS_BIN_DIR": str(bin_dir), "ARGUS_FANCY": "1"},
+    )
+    assert "⠋" in r.stderr
+    assert "Downloading argus v0.8.0" in r.stderr
+    assert "✓" in r.stderr
+    assert "Installed argus (v0.8.0)" in r.stdout
+
+
+def test_install_sh_no_color_disables_fancy(env: Env) -> None:
+    bin_dir = env.tmp / "installed"
+    r = env.run(
+        script=ROOT / "deploy" / "install.sh",
+        extra_env={
+            "ARGUS_BIN_DIR": str(bin_dir),
+            "ARGUS_FANCY": "1",
+            "NO_COLOR": "1",
+        },
+    )
+    assert "✓" not in r.stderr
+    assert "Downloading" not in r.stderr
+    assert "Installed argus (v0.8.0)" in r.stdout
+
+
 def _write_fake_uv(env: Env) -> None:
     uv = env.bin / "uv"
     uv.write_text('#!/bin/sh\necho "uv $@"\n')
@@ -798,6 +825,45 @@ def test_ready_without_an_admin_token_file(env: Env) -> None:
     env.state["token"] = ""
     r = env.run("up")
     assert "existing or preset" in r.stdout
+
+
+def test_fancy_up_shows_spinner_and_steps_on_stderr_only(env: Env) -> None:
+    r = env.run("up", extra_env={"ARGUS_FANCY": "1"})
+    assert "⠋" in r.stderr
+    assert "Waiting for Argus v0.8.0 to be ready" in r.stderr
+    assert "✓" in r.stderr
+    assert "is ready: http://127.0.0.1:8000" in r.stdout
+    assert "✓" not in r.stdout
+
+
+def test_piped_up_has_no_fancy_output(env: Env) -> None:
+    r = env.run("up")
+    assert "✓" not in r.stderr
+    assert "⠋" not in r.stderr
+    assert "Waiting for Argus" not in r.stderr
+
+
+def test_no_color_disables_fancy_up(env: Env) -> None:
+    r = env.run("up", extra_env={"ARGUS_FANCY": "1", "NO_COLOR": "1"})
+    assert "✓" not in r.stderr
+    assert "Waiting for Argus" not in r.stderr
+
+
+def test_fancy_backup_shows_step(env: Env) -> None:
+    env.install()
+    r = env.run("backup", extra_env={"ARGUS_FANCY": "1"})
+    assert "Backing up the database" in r.stderr
+    assert "✓" in r.stderr
+    assert "Backed up: " in r.stdout
+
+
+def test_fancy_update_shows_pull_and_backup_steps(env: Env) -> None:
+    env.install("v0.7.0")
+    r = env.run("update", "-y", extra_env={"ARGUS_FANCY": "1"})
+    assert f"Pulling {IMAGE}:v0.8.0" in r.stderr
+    assert "Backing up the database" in r.stderr
+    assert "✓" in r.stderr
+    assert "Upgrading Argus v0.7.0 -> v0.8.0" in r.stdout
 
 
 @pytest.mark.parametrize(
