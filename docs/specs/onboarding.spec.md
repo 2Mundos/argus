@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-30
-updated: 2026-12-10
+updated: 2026-12-16
 ---
 
 # Onboarding
@@ -44,20 +44,18 @@ In scope:
    others (Cursor, custom). Cursor and Copilot cannot carry a worker alone.
 2. **Create a first worker.** The guided template form from the Agents view,
    unchanged (`GET /api/fleet/templates`, `POST /api/fleet/workers`), offering
-   the ready worker templates. `native-worker` stays listed but is guidance, not
-   a launch: choosing it shows "run `argus worker setup --native` on the machine
+   the ready worker templates. `native-worker` stays listed as guidance, not
+   a launch: choosing it shows "run `argus worker setup` on the machine
    running Argus" and the `ARGUS_PUBLIC_URL` note, with no Create button (the
    host launcher owns native workers; [native worker](native-worker.spec.md)
-   3.7, decision 2). A `nanoclaw` template shows the shared deprecation notice
-   ([native worker](native-worker.spec.md) 3.5) and the `argus worker migrate`
-   hint; it stays selectable.
+   3.7, decision 2).
 3. **Start the internal orchestrator** (optional, skippable). Shows what it does
    and costs, an editable `orchestrator.daily_budget_usd`, and an Enable button
    that writes `orchestrator.enabled = true`. What it shows depends on
    `orchestrator_runtime` (3.2):
    - `builtin`: "Runs inside Argus on `<account>`", with no template check;
-   - `nanoclaw`: as before;
-   - `null`: why neither runtime can run, with a link to step 1.
+   - `null`: why the built-in orchestrator cannot run (`NO_BUILTIN_ACCOUNT`),
+     with a link to step 1.
 
    This step does not need step 2. A built-in orchestrator can start before any
    worker exists, and the step says that tasks wait for a worker.
@@ -85,7 +83,7 @@ Admin only. Returns:
   does not count).
 - `orchestrator`: `orchestrator.enabled` is true.
 - `orchestrator_runtime`: what `orchestrator.runtime = auto` would resolve to now,
-  `builtin`, `nanoclaw` or `null` when neither can run
+  `builtin` or `null` when no built-in-capable account exists
   ([built-in orchestrator](builtin-orchestrator.spec.md) 3.1). It is derived, not
   stored.
 - `builtin_account`: the best-ranked account the built-in can run on, or `null`;

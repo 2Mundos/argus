@@ -1,24 +1,24 @@
 ---
-status: partial
+status: implemented
 created: 2026-12-08
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 
 # Credential proxy (replacing OneCLI)
 
 # 1. Purpose and Scope
 
-Today Argus isolates provider and forge credentials from worker containers
+Argus previously isolated provider and forge credentials from worker containers
 through OneCLI 1.42.0 (`ghcr.io/onecli/onecli:1.42.0`) backed by PostgreSQL 18
 (`postgres:18-alpine`), plus an opt-in cleanup loop
-([OneCLI cleanup](onecli-cleanup.spec.md)) and seven provider-specific sentinel
-stub adapters in `integrations/nanoclaw/` (`argus-{agy,claude,codex,copilot,cursor,muse,opencode}-stub.ts`). OneCLI is pinned to 1.42.0 because
-1.43+ dropped the secret-assignment API Argus relies on, and its PostgreSQL
-sidecar is the only external database anywhere in a standard single-node Argus
-install ([single node](single-node.spec.md)).
+([OneCLI cleanup](onecli-cleanup.spec.md), now `superseded`) and seven
+provider-specific sentinel stub adapters. OneCLI was pinned to 1.42.0 because
+1.43+ dropped the secret-assignment API Argus relied on, and its PostgreSQL
+sidecar was the only external database in a standard single-node Argus install
+([single node](single-node.spec.md)).
 
-This spec defines an **Argus-owned, lease-scoped Credential Proxy** with no credential store of its own
-(`apps/api/src/argus_api/proxy/`) that replaces OneCLI 1.42 and PostgreSQL
+This spec defines the **Argus-owned, lease-scoped Credential Proxy** with no credential store of its own
+(`apps/api/src/argus_api/proxy/`), replacing OneCLI 1.42 and PostgreSQL
 completely for the [native worker](native-worker.spec.md):
 
 - **Per-lease opaque proxy tokens** derived by Argus when an engine, executor, or
@@ -313,13 +313,13 @@ Forge requests are matched after normalization, never on the raw path:
 
 ## 3.5 Way Back and Transition
 
-- During Phases 2–5, the Credential Proxy coexists cleanly with OneCLI:
-  `RuntimeKind.NANOCLAW` pools continue talking to OneCLI while
-  `RuntimeKind.WORKER` pools use the Argus Credential Proxy.
 - Turning off `ARGUS_CREDENTIAL_PROXY_BIND` cleanly disables the listener;
   worker preflight checks report `credential_proxy_disabled` clearly.
-- In Phase 6, `fleet/onecli_cleanup.py` is deleted and
+- OneCLI cleanup (`fleet/onecli_cleanup.py`, `ARGUS_ONECLI_CLEANUP_*`,
+  `onecli_url_ok`) and NanoClaw were removed in Phase 6, and
   [OneCLI cleanup](onecli-cleanup.spec.md) is marked `superseded` by this spec.
+  `argus worker remove --purge` retains self-contained cleanup of leftover
+  `argus-onecli*` containers, network, and volumes from older installs.
 
 ## 3.6 Where the Proxy Runs
 
@@ -331,8 +331,7 @@ The proxy runs inside `apps/api` and serves workers on the API host only.
   holds the `SecretStore`, no lease-material endpoint exists, and no decrypted
   secret leaves the API host.
 - Remote Docker hosts cannot reach the proxy, so remote native workers are
-  unsupported for now and NanoClaw keeps serving them (see
-  [native worker](native-worker.spec.md) §4).
+  unsupported for now (see [native worker](native-worker.spec.md) §4).
 - A proxy inside each host-native `argus-worker` supervisor, fetching lease
   material from the API over its `ARGUS_AGENT_TOKEN` channel, is rejected for
   now: it would put decrypted secrets on the worker host and add a
@@ -435,6 +434,19 @@ revoke` leaves the resolver's grant in place, and the revoked tunnel then still 
 `200` and reaches the upstream). CI runs it with a local process tree (`python` job) and
 inside `argus-worker-agent:ci` (`worker-agent` job).
 
+- **Unresolved follow-ups (kept open, non-blocking):**
+  - **API-key Claude through `HTTPS_PROXY`:** `api_key` leases use the reverse
+    base URL while `HTTPS_PROXY` is set and the proxy address is not in the
+    worker's `NO_PROXY`; whether Claude Code sends absolute-form requests on
+    that path has not been measured live.
+  - **Two Anthropic leases on one agent:** CONNECT picks a lease by host and
+    path (not sentinel); if one agent holds two active leases for
+    `api.anthropic.com` (an Anthropic harness with a Claude executor), tunnelled
+    requests receive the first by lease time and id.
+  - **Which trust variable each CLI reads:** each CLI in §4.2 received all three
+    CA variables (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO`);
+    individual variable sensitivity was not isolated.
+
 # 5. Constraints
 
 - **[Single node](single-node.spec.md):** Runs as an optional in-process asyncio
@@ -468,176 +480,105 @@ inside `argus-worker-agent:ci` (`worker-agent` job).
     fields on `AccountLease` (`proxy.token`, `proxy.base_url`, empty
     `credential`, never raw secrets) when the request opts in with
     `credential_delivery: "proxy"`; `409 credential_proxy_disabled` when the proxy
-    is off. NanoClaw responses are unchanged. `RuntimeKind.WORKER` arrives with
-    the native worker (phase 3).
-- **Launcher (`deploy/argus`):** Remove `argus-onecli`, `argus-onecli-db`
-  (PostgreSQL 18), `argus-onecli-data`, `argus-onecli-pg`, and `onecli.env` in
-  native mode; configure `ARGUS_CREDENTIAL_PROXY_BIND` instead.
+    is off.
+- **Launcher (`deploy/argus`):** Starts `argus` with `ARGUS_CREDENTIAL_PROXY_PORT`
+  and `ARGUS_CREDENTIAL_PROXY_ADVERTISE` (on Linux Engine; Docker Desktop
+  refused) with no OneCLI or PostgreSQL containers.
 - **Retired in Phase 6:** `apps/api/src/argus_api/fleet/onecli_cleanup.py`,
-  `ARGUS_ONECLI_CLEANUP_*`, `onecli_url_ok`, and all seven NanoClaw OneCLI
-  sentinel adapters.
+  `ARGUS_ONECLI_CLEANUP_*`, `onecli_url_ok`, all seven NanoClaw OneCLI
+  sentinel adapters, and [OneCLI cleanup](onecli-cleanup.spec.md) (marked
+  `superseded`).
 
-## Progress
+## Shipped implementation notes
 
-Phase 2a (tokens, scopes, config, lease resolver, listener skeleton), 2b
-(reverse handler, token mint and revoke on the lease paths, `AccountLease`
-proxy fields, per-lease metrics) and 2c (the CA, leaf issuer and CONNECT
-handler, `ca.py` and `connect.py`) are built. Phase 2d measured the installed
-CLIs through the proxy offline (§4, `proxy_harness.py`) and added the credential
-isolation checks (§4.4, `credential_isolation.py`, in CI); it fixed three proxy
-bugs it found: Mode A `401` without a challenge (git never retried), CONNECT
-refusals counted as upstream rejections in the metrics, and `CONNECT` over
-HTTP/1.0 rejected. With the bind unset nothing is opened and `proxy-ca/` is
-never written. Phase 3e wired `deploy/argus worker setup --native` to set
-`ARGUS_CREDENTIAL_PROXY_BIND` to `bridge_ip()` on Linux Engine ([native worker](native-worker.spec.md)
-§4, decision 9 refuses Docker Desktop until `host.docker.internal:10256` is
-verified there) and skip
-`argus-onecli*` / PostgreSQL / `onecli.env`, while leaving
-the proxy disabled for non-native installs; `RuntimeKind.WORKER` preflight
-and reconciler paths fail closed with `credential_proxy_disabled` when unset.
-When the Credential Proxy is enabled and `ARGUS_GOOGLE_REFRESH_INTERVAL_S > 0`
-(default `60` s, `0` disables), a supervised `google_refresh` loop in
-`apps/api` (`accounts/google_refresh.py`) periodically refreshes usable Google
-OAuth credentials within `REFRESH_MARGIN` (10 min) on the shared
-`GoogleTokenRefresher` and emits `account.credential_rotated`, so `LeaseResolver`
-evicts its cache and Google OAuth tokens stay fresh between claims.
-Mode B engines on native workers: offline end-to-end tests
-(`apps/worker/tests/test_mode_b_e2e.py`) run the real worker wiring for Cursor, Agy
-(OAuth and API key), Muse, Claude login and Codex ChatGPT login through the real
-in-process proxy and fake TLS upstreams. They assert the real credential reaches the
-fake upstream only on the allowed host and path, the container holds sentinels only,
-a disallowed path gets `403 path_scope_denied` with no injection, and another host is
-an opaque tunnel. One of them takes its Anthropic lease from a real task claim on the
-in-process API: `setup-token` and Claude login subscriptions wire to CONNECT and stop
-working when the lease is released, and an API key keeps the reverse base URL. An Agy
-`401` on the native path forces one `credential/refresh`
-(proxy delivery only) and one retry, then fails over. The Cursor `api_key` exchange
-is covered by `test_credential_proxy.py` against a fake endpoint; no live call.
-Repository leases back the forge routes: the proxy-delivered repository lease
-(`repository_leases`, migration `0105`) lets Mode A git and forge API calls
-reach the project's forge integration without the token leaving the API.
-Still missing: Phase 5–6 OneCLI removal, bundled `argus-worker` packaging, and
-the live check of each engine (below).
+Phases 2a–2d, 3e, and 6 are built and shipped: tokens, scopes, config, lease
+resolver, Mode A reverse proxy, Mode B CA + `CryptographyLeafIssuer` + CONNECT
+handler (with `495` TLS-handshake telemetry and WebSocket upgrade relay),
+Cursor `api_key` exchange (`proxy/cursor_exchange.py`), `google_refresh`
+background loop (`accounts/google_refresh.py`), repository leases
+(`repository_leases`, migration `0105`), claim proxy delivery + `GET /api/proxy/ca.pem`,
+host-launcher wiring (`deploy/argus`), and Phase 6 removal of NanoClaw and
+OneCLI cleanup.
 
-### Open items
+### Design notes & owner decisions (Dec 9, 2026, Pedro)
 
-- **Live verification.** Every engine in §4 was verified offline only, against
-  fake upstreams, including end to end through the native worker wiring
-  (`test_mode_b_e2e.py`); no real engine CLI has yet run in the agent image
-  through the proxy. The real answer, real OAuth refresh, the hosts a full model
-  turn reaches, and confirmation of the inferred scope rules (decision 8 below)
-  need the operator step in the runbook
-  (`packages/worker-tools/security/CREDENTIAL-PROXY-RUNBOOK.md`, layer 3).
-  One operator diagnostic on a native worker (2026-12-10, one Claude subscription,
-  one model) compared both modes on the same lease: the reverse base URL got the
-  proxy's own `404`, CONNECT got a `200` from Anthropic with the expected reply. It
-  ran before `delivered()` selected CONNECT itself, so that selection has no live
-  run, and it says nothing about tool use, long turns or the other engines.
-- **API-key Claude through `HTTPS_PROXY`.** `api_key` leases still use the reverse
-  base URL, and the proxy address is not in the worker's `NO_PROXY`, so the
-  absolute-form `404` of §3.2 may apply to them too. Not measured.
-- **Two Anthropic leases on one agent.** CONNECT picks a lease by host and path; the
-  sentinel does not name one. When an agent holds two active leases for
-  `api.anthropic.com` (an Anthropic harness with a Claude executor), every tunnelled
-  request gets the first by lease time and id, which may be the executor's account.
-- **Decided Dec 9, 2026 (Pedro): Claude extra paths.** Keep refusing
-  `api.anthropic.com/api/*` and `/mcp-registry/*`; `/v1/*` is enough and offline
-  runs succeed without the extra paths.
-- **Decided Dec 9, 2026 (Pedro): Codex base URL.** Write `openai_base_url` into
-  `~/.codex/config.toml` pointing at the leased `/proxy/openai` route ([native
-  worker](native-worker.spec.md) §3.4), or run API-key Codex in Mode B; do not rely
-  on `OPENAI_BASE_URL`. ChatGPT-login `openai` accounts on `chatgpt.com` only if
-  live verification shows it is needed.
-- **Decided Dec 9, 2026 (Pedro): Cursor direct egress.** Accept that
-  `api3.cursor.sh` connects over HTTP/2 outside the proxy (§4.2); it is not a
-  credential host and receives no injection — only network policy could stop it.
-- **Decided Dec 9, 2026 (Pedro): Muse and Agy telemetry.** Keep today's scope:
-  Muse at `api.meta.ai` `/` (including `/muse-code/telemetry/logs` as measured
-  offline); Agy may tunnel `play.googleapis.com /log` without a credential.
-  Narrow Muse after a live run yields the full path list.
-- **Decided Dec 9, 2026 (Pedro): Websocket.** Mode A does not relay websocket
-  upgrades (Mode B does, Dec 14); Codex falls back to `POST /v1/responses` and that is enough.
-- **Decided Dec 9, 2026 (Pedro): Lease expiry.** No separate maximum age for proxy
-  leases for now; they end only on the existing lease end paths (§3.1).
-- **Decided Dec 9, 2026 (Pedro): Forge host added at runtime.** Accepted: the CA
-  host set is fixed at API start; a forge integration added while the API runs is an
-  opaque tunnel until the next API restart (no live CA reissue).
-- **Decided Dec 9, 2026 (Pedro): Inferred scope rules.** Gitea repository API under
-  `/api/v1/repos/<owner>/<repo>[/...]` on the git host; GitHub and Gitea API forms
-  allow bare `/repos/<owner>/<repo>`; `chatgpt.com` `/backend-api/*` applies only
-  to ChatGPT-login `openai` accounts. Confirmation happens only during the live
-  verification operator step above, not before.
-- **Which trust variable.** Each CLI got all three CA variables at once; which
-  one each reads was not isolated.
-- **Forge routes.** Served from repository leases (see Repository leases); runtime
-  forge host restart behaviour is decision 7 above.
-- **Exhausted accounts.** The resolver keeps serving an active lease on an
-  exhausted account; `exhausted()` ends proxy leases through `release`, which is
-  what closes the route.
-- **Unsupported providers.** google, cursor, muse and the like have no base-URL
-  route in 2b: the lease carries no `base_url` and an empty credential. ChatGPT
-  login `openai` accounts reach `api.openai.com` only.
+- **Claude extra paths.** Keep refusing `api.anthropic.com/api/*` and
+  `/mcp-registry/*`; `/v1/*` is enough and offline runs succeed without the
+  extra paths.
+- **Codex base URL.** Write `openai_base_url` into `~/.codex/config.toml`
+  pointing at the leased `/proxy/openai` route ([native
+  worker](native-worker.spec.md) §3.4), or run API-key Codex in Mode B; do not
+  rely on `OPENAI_BASE_URL`.
+- **Cursor direct egress.** Accept that `api3.cursor.sh` connects over HTTP/2
+  outside the proxy (§4.2); it is not a credential host and receives no
+  injection.
+- **Muse and Agy telemetry.** Keep today's scope: Muse at `api.meta.ai` `/`
+  (including `/muse-code/telemetry/logs`); Agy may tunnel `play.googleapis.com
+  /log` without a credential. Narrow Muse after a live run yields the full path
+  list.
+- **Websocket.** Mode A does not relay websocket upgrades (Mode B does); Codex
+  falls back to `POST /v1/responses` and that is enough.
+- **Lease expiry.** No separate maximum age for proxy leases; they end on the
+  existing lease end paths (§3.1).
+- **Forge host added at runtime.** Accepted: the CA host set is fixed at API
+  start; a forge integration added while the API runs is an opaque tunnel until
+  the next API restart (no live CA reissue).
+- **Inferred scope rules.** Gitea repository API under
+  `/api/v1/repos/<owner>/<repo>[/...]` on the git host; GitHub and Gitea API
+  forms allow bare `/repos/<owner>/<repo>`; `chatgpt.com` `/backend-api/*`
+  applies only to ChatGPT-login `openai` accounts.
 - **Cursor `api_key` exchange.** The resolver trades the key for a short-lived
   access token in the control plane (`proxy/cursor_exchange.py`): `POST
   https://api2.cursor.sh/auth/exchange_user_api_key`, key as bearer, empty JSON
   body, 15 s timeout, one retry on a network error, timeout, `429` or `5xx`.
   The answer's `accessToken` must be a JWT with an `exp` beyond the 5-minute
-  margin; the refresh token in the answer is dropped. The token is cached per
-  account in memory only (a restart exchanges again), single-flight per
-  account, held beside the key it came from, so a rotated key is exchanged on the next
-  lease; an expired or margin-bound cached grant is exchanged again. Refusals are
-  all `401 proxy_credential_unavailable`; the log names the account and a fixed
-  reason (`key_rejected`, `exchange_unavailable`, `no_usable_token`), never the
-  key, the token or upstream text. The exchange path stays refused to the
+  margin; the refresh token is dropped. Cached in memory per account,
+  single-flight, keyed beside the API key; refusals return
+  `401 proxy_credential_unavailable`. The exchange path stays refused to the
   container (`path_scope_denied`).
-- **Repository leases.** `POST /api/tasks/{id}/integrations/{integration_id}/credential` with
-  `credential_delivery: "proxy"` records a `repository_leases` row (migration
-  `0105`: one active lease per agent, backed by the project's forge integration)
-  and returns a `ForgeProxyLease` with a proxy token, never the forge token. The
-  resolver loads it for `/proxy/forge/...` only while the integration is active,
-  the task is claimed by that agent on that attempt, and the task's repository
-  matches the integration host; a read-only integration is refused for
-  `repository:write` tasks. Release, rotate, revoke, update and delete evict it
-  (`release_repository_leases`, `integration.*` events). Inline delivery is
-  unchanged. The forge injection forms (Basic on Git, `Bearer` on the GitHub API,
-  `token` on the Gitea API) are tested through this path. Custom-account
-  `base_url` hosts are not in the CA and are served by Mode A.
+- **Repository leases.** `POST /api/tasks/{id}/integrations/{integration_id}/credential`
+  with `credential_delivery: "proxy"` records a `repository_leases` row
+  (migration `0105`) and returns a `ForgeProxyLease` with a proxy token, never
+  the forge token. Release, rotate, revoke, update, and delete evict it.
 - **Opaque tunnel reach.** Mode B `CONNECT` tunnels only port `443` (unless the
   target matches an active lease's credential host) and refuses loopback,
   link-local/metadata, private, multicast, and reserved IP targets with
   `403 tunnel_target_denied`.
 - **Proxy delivery on claim & CA distribution.** `POST /api/tasks/claim` accepts
-  `credential_delivery: "proxy"` so reserved engine and executor leases (including
-  `execution.chains` tuples) carry opaque proxy tokens, `connect_url` /
-  `connect_password`, and credential dicts stripped of secrets (OpenAI ChatGPT
-  subscriptions include only `chatgpt_workspace_id`). `GET /api/proxy/ca.pem`
-  serves the public CA certificate to authenticated callers. `apps/worker`
-  claims with this delivery, fetches the CA and mounts it read-only into every
-  task container.
-  `ARGUS_CREDENTIAL_PROXY_ADVERTISE` optionally separates the advertised
-  `host:port` from `ARGUS_CREDENTIAL_PROXY_BIND` when the API runs in a
-  container.
+  `credential_delivery: "proxy"`; `GET /api/proxy/ca.pem` serves the public CA
+  certificate; `ARGUS_CREDENTIAL_PROXY_ADVERTISE` separates the advertised
+  `host:port` from `ARGUS_CREDENTIAL_PROXY_BIND` for containerized APIs.
 - **Unresolvable lease on CONNECT.** A lease that cannot resolve has unknown
   hosts, so a `CONNECT` to its host falls back to an opaque tunnel; inside an
   already terminated tunnel the request gets `401` with the resolver's code.
+
 ## Verification boundary
 
 - Commands:
-  - `pytest apps/api/tests/test_credential_proxy.py
-    apps/api/tests/test_credential_proxy_connect.py
-    apps/api/tests/test_google_refresh_loop.py`
+  - `uv run pytest apps/api/tests/test_credential_proxy.py apps/api/tests/test_credential_proxy_connect.py apps/api/tests/test_google_refresh_loop.py apps/worker/tests/test_mode_a_e2e.py apps/worker/tests/test_mode_b_e2e.py`
   - `make credential-isolation ARGS=--self-test` (CI `python` job), and with
     `--image argus-worker-agent:ci` (CI `worker-agent` job)
   - `make proxy-harness ARGS="--out /tmp/harness.json"` (installed CLIs)
-  - `python3 scripts/check_specs.py`, `python3 scripts/validate_docs.py`,
-    `python3 scripts/check_paths.py --all`, `python3 scripts/validate_language.py`
+  - `uv run pytest scripts/test_launcher.py` (launcher proxy bind/advertise and
+    Docker Desktop refusal)
 - Verified:
   - Against fake local upstreams: reverse routes, secret injection and
-    stripping, revocation, scope refusals, streaming, metrics and logs without
-    secrets, each lease-ending path, CONNECT mode and the leaf issuer.
+    stripping, revocation, scope refusals, streaming, WebSocket upgrade over
+    CONNECT, `495` TLS-handshake telemetry, metrics and logs without secrets,
+    each lease-ending path, Cursor `api_key` exchange, Google OAuth refresh
+    loop, repository leases, CONNECT mode, and the leaf issuer.
   - The credential isolation properties of §4.4, each also shown to fail when
-    broken.
-  - Each CLI in §4 through the proxy against fake upstreams (offline).
+    broken, both locally and inside `argus-worker-agent:ci`.
+  - Each CLI in §4 through the proxy against fake upstreams (offline), plus
+    end-to-end native worker Mode A and Mode B wiring (`test_mode_a_e2e.py`,
+    `test_mode_b_e2e.py`) and launcher proxy wiring (`scripts/test_launcher.py`).
+  - Live deployment smoke: live single-node install upgraded to `v0.40.0` /
+    `v0.41.0` running `native-worker` through the Credential Proxy (owner smoke
+    test passed).
 - Not verified:
-  - Any engine against its real provider (live smoke, operator step), real
-    OAuth refresh, and the container launcher wiring, which is not built.
+  - Full live-provider smoke across every engine (`cursor`, `agy`, `muse`,
+    `opencode`, `codex`, `claude`) and live OAuth refresh against real external
+    provider endpoints (operator step in
+    `packages/worker-tools/security/CREDENTIAL-PROXY-RUNBOOK.md`, layer 3).
+  - API-key Claude with `HTTPS_PROXY` unset from `NO_PROXY` and concurrent dual
+    Anthropic leases on one agent (§4).
