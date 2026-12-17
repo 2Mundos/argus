@@ -2450,7 +2450,9 @@ function diffSource(ref, spool, maxBytes) {
     if (r.status !== 0)
       throw new BridgeError(
         "git_failed",
-        `git diff ${ref} failed: ${String(r.stderr || r.error || "").trim().slice(0, 300)}`,
+        `git diff ${ref} failed: ${String(r.stderr || r.error || "")
+          .trim()
+          .slice(0, 300)}`,
       );
   } catch (error) {
     closeSync(out);
