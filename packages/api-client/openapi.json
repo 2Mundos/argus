@@ -9501,6 +9501,37 @@
         "title": "Durations",
         "type": "object"
       },
+      "EcosystemRef": {
+        "additionalProperties": false,
+        "description": "One host-prepared dependency ecosystem (dependency cache spec 3.6): an\napproved id and the workspace-relative lockfile the supervisor prepares from\nthe checked-out workspace. It never changes the project image.",
+        "properties": {
+          "id": {
+            "enum": [
+              "uv",
+              "pnpm"
+            ],
+            "title": "Id",
+            "type": "string"
+          },
+          "lockfile": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Lockfile",
+            "type": "string"
+          },
+          "required": {
+            "default": true,
+            "title": "Required",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "lockfile"
+        ],
+        "title": "EcosystemRef",
+        "type": "object"
+      },
       "Effect": {
         "properties": {
           "choice": {
@@ -24220,6 +24251,14 @@
             "title": "Components",
             "type": "array"
           },
+          "ecosystems": {
+            "items": {
+              "$ref": "#/components/schemas/EcosystemRef"
+            },
+            "maxItems": 4,
+            "title": "Ecosystems",
+            "type": "array"
+          },
           "services": {
             "items": {
               "$ref": "#/components/schemas/ServiceRef"
@@ -33960,6 +33999,13 @@
           "declared": {
             "title": "Declared",
             "type": "boolean"
+          },
+          "ecosystems": {
+            "items": {
+              "$ref": "#/components/schemas/EcosystemRef"
+            },
+            "title": "Ecosystems",
+            "type": "array"
           },
           "gaps": {
             "items": {

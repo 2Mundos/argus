@@ -98,6 +98,10 @@ class ProjectRuntimeResolver:
                 )
             )
 
+    async def hold(self, task: ClaimedTask, error: str) -> None:
+        """Hold the task durably (`runtime_failed`) before any model work starts."""
+        await self._hold(task, error)
+
     async def prepare(self, task: ClaimedTask) -> RuntimeOutcome:
         """Resolve the image for `task`. `held=True` means the claim is ended and no
         container or model turn may start."""

@@ -90,7 +90,9 @@ async def put_spec(tx: Tx, project: str, spec: RuntimeSpec, actor: str) -> Recip
     await record(
         tx, actor, "project", project, "project.runtime_set", {"recipe_digest": new}
     )
-    if new != old:  # a different image: held tasks are evaluated against it
+    # A different image, or a different host-preparation declaration (which does
+    # not change the image): held tasks are evaluated again against the new spec.
+    if new != old or list(recipe.ecosystems) != list(before.ecosystems):
         await tasks.release_runtime_holds(
             tx, project, (tasks.RUNTIME_FAILED, tasks.RUNTIME_PREPARING), actor
         )
@@ -785,4 +787,5 @@ def _selection(recipe: Recipe, declared: bool, row: aiosqlite.Row) -> Selection:
         tools=_evidence(row["evidence"]),
         services=contract_services(recipe) if ready else [],
         gaps=[GapView(component=g.component, reason=g.reason) for g in recipe.gaps],
+        ecosystems=list(recipe.ecosystems),
     )

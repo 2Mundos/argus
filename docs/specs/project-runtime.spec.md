@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-23
-updated: 2026-12-13
+updated: 2026-12-17
 ---
 
 # Project runtime images
@@ -69,8 +69,14 @@ unrelated project images are not bloated with Chromium or pnpm layers.
 
 - **Declaration.** Admins set `RuntimeSpec`: `components[]` (`id`, optional
   `version`, `required`), optional `services[]` (`kind`: `postgres` | `valkey`,
-  `env` name → placeholder template), optional `codex_turn_timeout_s`. Invalid
-  ids, pins, env names, or templates return `ValidationFailedError` on write.
+  `env` name → placeholder template), optional
+  `ecosystems[]` (one per approved id, `uv` | `pnpm`: workspace-relative
+  `lockfile`, `required`; host-prepared dependencies per
+  [dependency cache](dependency-cache.spec.md) 3.6 — it never changes the
+  image, the recipe digest, or the build key), optional
+  `codex_turn_timeout_s`. Invalid
+  ids, pins, env names, lockfile paths, or templates return
+  `ValidationFailedError` on write.
   Absent row means the project declares nothing (worker runs on base image;
   gate does not apply until a spec exists and the agent has prepared once).
 - **Recipe and build key.** `resolve` + `recipe_digest` hash the normalized
@@ -194,6 +200,7 @@ Consumers (including the **task-continuation** front) should treat
 | `tools` | Named probe evidence (`psql`, `valkey-server`, …). |
 | `services` | Kind, env template map, and `argus-test-services run --` command hint. |
 | `gaps` | Components not provisioned (optional or catalogue `gap` kind). |
+| `ecosystems` | Declared host-prepared ecosystems (`id`, `lockfile`, `required`) for the worker to prepare per [dependency cache](dependency-cache.spec.md) 3.6. |
 | `task_held` | True when Argus blocked the task pending runtime (no attempt spent). |
 
 `GET /projects/{slug}/runtime` adds admin/history via `RuntimeView` (`builds[]`,

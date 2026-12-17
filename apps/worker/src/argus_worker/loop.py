@@ -9,7 +9,7 @@ and the lease: the worker waits for the resume steer and continues in place.
 import asyncio
 import contextlib
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -53,6 +53,7 @@ from argus_worker.sessions.bridge import needs_host_gateway
 from argus_worker.sessions.exec import DockerExec
 from argus_worker.sessions.wiring import CA_CONTAINER_PATH, ProxySettings
 from argus_worker.workspace.depcache import DepCache, DepScope, Prepared
+from argus_worker.workspace.depprep import DepPrep, PreparedEco, PrepFailure
 
 log = logging.getLogger("argus_worker")
 
@@ -194,9 +195,11 @@ class Worker:
         ca: ProxyCa | None = None,
         runtime: ProjectRuntimeResolver | None = None,
         dep_cache: DepCache | None = None,
+        dep_prep: DepPrep | None = None,
     ) -> None:
         self.hooks = hooks
         self.dep_cache = dep_cache
+        self.dep_prep = dep_prep
         self.ca = ca
         self.project_runtime = runtime
         self._completed: set[str] = set()
@@ -602,11 +605,24 @@ class Worker:
         if session_workdir := getattr(self.hooks, "session_workdir", None):
             workspace = session_workdir()
         deps = await self._prepare_deps(task, name, workspace)
+        preps: list[PreparedEco] = []
         try:
+            preps, failure = await self._prepare_ecosystems(
+                task, name, workspace, runtime_selection
+            )
+            if failure is not None:
+                # A required ecosystem could not be prepared: hold the task
+                # before the container (and any model work) starts, so the
+                # deliver gate is not left to fail after a full attempt.
+                if not self._abandoned(claim):
+                    await self._hold_for_prep(task, failure)
+                await self._release(leases)
+                return
             await self._run_in_container(
-                claim, task, leases, name, deps, image, runtime_selection
+                claim, task, leases, name, deps, image, runtime_selection, preps
             )
         finally:
+            await self._finish_ecosystems(preps)
             await self._finish_deps(deps, workspace)
 
     async def _prepare_deps(
@@ -657,6 +673,63 @@ class Worker:
             with contextlib.suppress(OSError):
                 await asyncio.to_thread(cache.discard, deps)
 
+    async def _prepare_ecosystems(
+        self,
+        task: ClaimedTask,
+        name: str,
+        workspace: str | None,
+        selection: Selection | None,
+    ) -> tuple[list[PreparedEco], PrepFailure | None]:
+        """Host-prepared ecosystems (dependency-cache spec 3.6) for the declared
+        selection. Returns the prepared copies and the first required failure,
+        if any; optional failures are logged and leave the install cold."""
+        prep, cache = self.dep_prep, self.dep_cache
+        if (
+            prep is None
+            or cache is None
+            or workspace is None
+            or selection is None
+            or not selection.ecosystems
+        ):
+            return [], None
+        if selection.state != "ready" or selection.image is None:
+            required = next((e for e in selection.ecosystems if e.required), None)
+            if required is None:
+                return [], None
+            return [], PrepFailure(
+                required, "the project runtime image is not ready to prepare it"
+            )
+        scope = DepScope(task.project, str(task.prompt_trust))
+        scratch = cache.root / "scratch" / self.settings.instance_id / f"{name}-preps"
+        async with log_span(log, "dep_prep"):
+            outcome = await prep.prepare(
+                scope=scope,
+                workspace=Path(workspace),
+                image=selection.image.ref,
+                image_id=selection.image.id,
+                ecosystems=selection.ecosystems,
+                scratch=scratch,
+            )
+        required = next((f for f in outcome.failures if f.required), None)
+        return outcome.prepared, required
+
+    async def _hold_for_prep(self, task: ClaimedTask, failure: PrepFailure) -> None:
+        error = (
+            f"dependency preparation failed for {failure.ref.id} "
+            f"({failure.ref.lockfile}): {failure.error}"
+        )
+        if self.project_runtime is None:
+            log.error("%s; no project runtime resolver to hold the task", error)
+            return
+        await self.project_runtime.hold(task, error)
+
+    async def _finish_ecosystems(self, preps: list[PreparedEco]) -> None:
+        if self.dep_cache is None:
+            return
+        for got in preps:
+            with contextlib.suppress(OSError):
+                await asyncio.to_thread(self.dep_cache.discard_dir, got.attempt_dir)
+
     async def _run_in_container(
         self,
         claim: Claim,
@@ -666,6 +739,7 @@ class Worker:
         deps: Prepared | None,
         image: str | None,
         runtime_selection: Selection | None,
+        preps: Sequence[PreparedEco] = (),
     ) -> None:
         s = self.settings
         root = f"{s.options.workspaces_root}/{s.instance_id}"
@@ -674,8 +748,13 @@ class Worker:
             and task.execution.harness.selector.adapter == "codex"
         )
         dep_env = deps.env() if deps else {}
+        for got in preps:
+            dep_env |= got.env
         container_env = self._container_env(task, leases) | dep_env
         dep_mounts = (Mount(str(deps.dir), str(deps.dir)),) if deps else ()
+        prep_mounts = tuple(
+            Mount(str(got.attempt_dir), str(got.attempt_dir)) for got in preps
+        )
         spec = ContainerSpec(
             name=name,
             image=image or s.options.agent_image,
@@ -686,6 +765,7 @@ class Worker:
                 Mount(root, root),
                 *((self.ca.mount,) if self.ca else ()),
                 *dep_mounts,
+                *prep_mounts,
             ),
             cpus=s.cpus,
             memory=s.memory,

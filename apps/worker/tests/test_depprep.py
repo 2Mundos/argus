@@ -1,0 +1,306 @@
+"""Host-prepared dependency ecosystems (dependency-cache spec 3.6): the prep
+container runs the tools, the published store is reused per lockfile digest,
+and each attempt gets a private copy. Docker is faked; the real offline
+uv/pnpm behavior is covered by the opt-in Docker test at the bottom."""
+
+import json
+import os
+import shutil
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+from argus_core.runtime import EcosystemRef
+from argus_worker.runner import SubprocessDocker
+from argus_worker.workspace.depcache import DepCache, DepScope
+from argus_worker.workspace.depprep import DepPrep
+
+
+class FakePrepDocker:
+    """`docker run` for prep containers: fills the out mount's store."""
+
+    def __init__(self, *, fail: bool = False, payload: bytes = b"x" * 100) -> None:
+        self.calls: list[tuple[str, ...]] = []
+        self.fail = fail
+        self.payload = payload
+
+    async def run(
+        self,
+        *args: str,
+        stdin: str | None = None,
+        on_stdout: Callable[[str], None] | None = None,
+    ) -> tuple[int, str, str]:
+        self.calls.append(args)
+        if self.fail:
+            return 3, "", "index unreachable"
+        mounts = {
+            args[i + 1].split(":")[1]: Path(args[i + 1].split(":")[0])
+            for i, a in enumerate(args)
+            if a == "-v"
+        }
+        script = args[-1]
+        store = mounts["/prep/out"] / ("cache" if "uv" in script else "store")
+        store.mkdir(parents=True, exist_ok=True)
+        (store / "marker").write_bytes(self.payload)
+        return 0, "", ""
+
+    def prep_calls(self) -> list[tuple[str, ...]]:
+        return [c for c in self.calls if "--rm" in c]
+
+
+def _uv_workspace(tmp_path: Path) -> Path:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "x"\nrequires-python = ">=3.12"\n'
+    )
+    (ws / "uv.lock").write_text('version = 1\nrequires-python = ">=3.12"\n')
+    return ws
+
+
+def _prep(
+    tmp_path: Path, docker: FakePrepDocker, *, max_bytes: int | None = None
+) -> tuple[DepPrep, DepCache]:
+    cache = (
+        DepCache(tmp_path / "store")
+        if max_bytes is None
+        else DepCache(tmp_path / "store", max_bytes=max_bytes)
+    )
+    return DepPrep(cache, docker), cache
+
+
+async def _prepare(
+    prep: DepPrep,
+    tmp_path: Path,
+    ws: Path,
+    *,
+    scope: DepScope | None = None,
+    ecosystems: list[EcosystemRef] | None = None,
+    scratch: Path | None = None,
+):
+    return await prep.prepare(
+        scope=scope or DepScope("demo", "orchestrator"),
+        workspace=ws,
+        image="agent:test",
+        image_id="sha256:" + "a" * 64,
+        ecosystems=ecosystems or [EcosystemRef(id="uv", lockfile="uv.lock")],
+        scratch=scratch or (tmp_path / "scratch"),
+    )
+
+
+async def test_uv_prep_publishes_once_then_reuses(tmp_path: Path) -> None:
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    ws = _uv_workspace(tmp_path)
+
+    first = await _prepare(prep, tmp_path, ws)
+    assert first.failures == [] and len(first.prepared) == 1
+    got = first.prepared[0]
+    assert got.env["UV_OFFLINE"] == "1" and got.env["UV_FROZEN"] == "true"
+    assert got.env["UV_CACHE_DIR"].endswith("/cache")
+    assert (got.attempt_dir / "cache" / "marker").exists()
+    assert (got.published / "cache" / "marker").exists()
+    assert got.attempt_dir != got.published  # the attempt never shares the store
+    runs = len(docker.prep_calls())
+    assert runs == 2  # seed online, then probe with --network none
+
+    second = await _prepare(prep, tmp_path, ws, scratch=tmp_path / "scratch2")
+    assert second.prepared[0].reused
+    assert len(docker.prep_calls()) == runs  # no new prep container
+    assert cache.root.is_dir()
+
+
+async def test_prep_key_changes_with_manifests_and_scope(tmp_path: Path) -> None:
+    docker = FakePrepDocker()
+    prep, _ = _prep(tmp_path, docker)
+    ws = _uv_workspace(tmp_path)
+    await _prepare(prep, tmp_path, ws)
+    runs = len(docker.prep_calls())
+
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "y"\nrequires-python = ">=3.12"\n'
+    )
+    await _prepare(prep, tmp_path, ws, scratch=tmp_path / "s2")
+    assert len(docker.prep_calls()) > runs  # a changed manifest is a new key
+
+    runs = len(docker.prep_calls())
+    await _prepare(
+        prep,
+        tmp_path,
+        ws,
+        scope=DepScope("other", "orchestrator"),
+        scratch=tmp_path / "s3",
+    )
+    assert len(docker.prep_calls()) > runs  # scopes never share a preparation
+
+
+async def test_required_failure_fails_and_optional_failure_is_recorded(
+    tmp_path: Path,
+) -> None:
+    ws = _uv_workspace(tmp_path)
+    prep, _ = _prep(tmp_path, FakePrepDocker(fail=True))
+    required = await _prepare(prep, tmp_path, ws)
+    assert required.prepared == []
+    assert required.failures[0].ref.id == "uv" and required.failures[0].required
+    assert "index unreachable" in required.failures[0].error
+
+    optional = await _prepare(
+        prep,
+        tmp_path,
+        ws,
+        ecosystems=[EcosystemRef(id="uv", lockfile="uv.lock", required=False)],
+        scratch=tmp_path / "s2",
+    )
+    assert optional.prepared == [] and not optional.failures[0].required
+
+
+async def test_missing_lockfile_is_a_prep_failure(tmp_path: Path) -> None:
+    prep, _ = _prep(tmp_path, FakePrepDocker())
+    ws = tmp_path / "empty"
+    ws.mkdir()
+    outcome = await _prepare(prep, tmp_path, ws)
+    assert outcome.prepared == [] and outcome.failures[0].required
+    assert "uv.lock" in outcome.failures[0].error
+
+
+async def test_pnpm_adapter_points_the_store_offline(tmp_path: Path) -> None:
+    docker = FakePrepDocker()
+    prep, _ = _prep(tmp_path, docker)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "package.json").write_text('{\n"name": "x",\n"version": "1.0.0"\n}\n')
+    (ws / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    outcome = await _prepare(
+        prep,
+        tmp_path,
+        ws,
+        ecosystems=[EcosystemRef(id="pnpm", lockfile="pnpm-lock.yaml")],
+    )
+    assert outcome.failures == []
+    env = outcome.prepared[0].env
+    assert env["npm_config_offline"] == "true"
+    assert env["npm_config_store_dir"].endswith("/store")
+    scripts = " ".join(c[-1] for c in docker.prep_calls())
+    assert "pnpm fetch --store-dir /prep/out/store" in scripts
+    assert "pnpm install --frozen-lockfile --offline" in scripts
+
+
+async def test_prep_container_is_credential_free_and_isolated(tmp_path: Path) -> None:
+    docker = FakePrepDocker()
+    prep, _ = _prep(tmp_path, docker)
+    await _prepare(prep, tmp_path, _uv_workspace(tmp_path))
+    for call in docker.prep_calls():
+        flat = " ".join(call)
+        assert "--read-only" in flat and "no-new-privileges" in flat
+        assert "1000:1000" in flat
+        for secret in ("TOKEN", "Bearer", "PROXY", "Authorization"):
+            assert secret not in flat
+        mount_args = [call[i + 1] for i, a in enumerate(call) if a == "-v"]
+        assert any(m.endswith(":/prep/input:ro") for m in mount_args)
+        assert any(m.endswith(":/prep/out") for m in mount_args)
+    assert any(
+        call[i + 1] == "none"
+        for call in docker.prep_calls()
+        for i, a in enumerate(call)
+        if a == "--network"
+    )  # the probe runs offline
+    seeds = [c for c in docker.prep_calls() if "--network" not in c]
+    assert seeds and "uv sync --frozen --all-packages" in seeds[0][-1]
+
+
+async def test_an_incomplete_published_dir_is_reprepared(tmp_path: Path) -> None:
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    ws = _uv_workspace(tmp_path)
+    await _prepare(prep, tmp_path, ws)
+    published = next(d for d in cache.root.glob("preps/*/*/*") if len(d.name) == 64)
+    (published / "meta.json").unlink()  # a crash between store and publish
+    runs = len(docker.prep_calls())
+    await _prepare(prep, tmp_path, ws, scratch=tmp_path / "s2")
+    assert len(docker.prep_calls()) > runs
+    meta = json.loads((published / "meta.json").read_text())
+    assert meta["adapter"] == "uv" and len(meta["digest"]) == 64
+
+
+async def test_quota_evicts_the_least_recent_preparation(tmp_path: Path) -> None:
+    docker = FakePrepDocker(payload=b"x" * 100)
+    prep, cache = _prep(tmp_path, docker, max_bytes=150)
+    ws = _uv_workspace(tmp_path)
+    await _prepare(prep, tmp_path, ws)
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "z"\nrequires-python = ">=3.12"\n'
+    )
+    await _prepare(prep, tmp_path, ws, scratch=tmp_path / "s2")
+    digests = [
+        d
+        for d in (cache.root / "preps").glob("*/*/*")
+        if d.is_dir() and len(d.name) == 64
+    ]
+    assert len(digests) == 1  # the older preparation was evicted to fit the quota
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ARGUS_DEPPREP_DOCKER_TESTS"),
+    reason="opt-in real-Docker prep test (ARGUS_DEPPREP_DOCKER_TESTS=1)",
+)
+async def test_real_prep_container_seeds_an_offline_uv_cache(tmp_path: Path) -> None:
+    """One real prep container (seed + offline probe), then a host `uv sync`
+    offline from the attempt's private cache copy."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "x"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
+        'dependencies = ["packaging"]\n\n[tool.uv]\npackage = false\n'
+    )
+    lock = subprocess.run(
+        ["uv", "lock"], cwd=ws, capture_output=True, text=True, timeout=120
+    )
+    assert lock.returncode == 0, lock.stderr
+    cache = DepCache(tmp_path / "store")
+    prep = DepPrep(cache, SubprocessDocker())
+    image = os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+    outcome = await prep.prepare(
+        scope=DepScope("demo", "orchestrator"),
+        workspace=ws,
+        image=image,
+        image_id="sha256:" + "b" * 64,
+        ecosystems=[EcosystemRef(id="uv", lockfile="uv.lock")],
+        scratch=tmp_path / "scratch",
+    )
+    assert outcome.failures == [], outcome.failures
+    env = outcome.prepared[0].env
+    session_ws = tmp_path / "session"
+    shutil.copytree(ws, session_ws, ignore=shutil.ignore_patterns(".venv"))
+    # The session sync runs in the same image as the prep (one uv version and
+    # one cache format), offline, against the attempt's private cache copy.
+    run = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-v",
+            f"{session_ws}:/work",
+            "-v",
+            f"{env['UV_CACHE_DIR']}:/uvcache",
+            "-e",
+            "UV_CACHE_DIR=/uvcache",
+            "-e",
+            "HOME=/tmp",
+            image,
+            "sh",
+            "-c",
+            "cd /work && uv sync --frozen --offline "
+            "&& uv run --frozen --offline python -c "
+            "'import packaging; print(packaging.__version__)'",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip()

@@ -31,6 +31,9 @@ SERVICE_FIELDS = {
 
 Kind = Literal["provision", "base", "gap"]
 ServiceKind = Literal["postgres", "valkey"]
+EcosystemId = Literal["uv", "pnpm"]
+# The lockfile basename each approved ecosystem reads (dependency cache spec 3.6).
+ECOSYSTEM_LOCKFILES: dict[str, str] = {"uv": "uv.lock", "pnpm": "pnpm-lock.yaml"}
 
 
 @dataclass(frozen=True)
@@ -123,10 +126,23 @@ class ServiceRef(BaseModel):
         return env
 
 
+class EcosystemRef(BaseModel):
+    """One host-prepared dependency ecosystem (dependency cache spec 3.6): an
+    approved id and the workspace-relative lockfile the supervisor prepares from
+    the checked-out workspace. It never changes the project image."""
+
+    model_config = ConfigDict(extra="forbid")
+    id: EcosystemId
+    lockfile: str = Field(min_length=1, max_length=200)
+    # False: preparation is best-effort; a failure leaves the install cold.
+    required: bool = True
+
+
 class RuntimeSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
     components: list[ComponentRef] = Field(default_factory=list, max_length=24)
     services: list[ServiceRef] = Field(default_factory=list, max_length=2)
+    ecosystems: list[EcosystemRef] = Field(default_factory=list, max_length=4)
     codex_turn_timeout_s: int | None = Field(default=None, ge=600, le=14400)
 
 
@@ -157,6 +173,9 @@ class Recipe:
     services: tuple[ServiceRef, ...]
     gaps: tuple[Gap, ...]
     codex_turn_timeout_s: int | None
+    # Host preparation only (dependency cache spec 3.6): never rendered into
+    # the image, so it never changes the recipe digest or the build key.
+    ecosystems: tuple[EcosystemRef, ...] = ()
 
     def has(self, component: str) -> bool:
         return any(c.id == component for c in self.components)
@@ -197,6 +216,27 @@ def resolve(project: str, spec: RuntimeSpec) -> Recipe:
             )
             continue
         wanted[ref.id] = Resolved(ref.id, version, comp.kind, ref.required)
+    ecosystems: list[EcosystemRef] = []
+    seen_ecosystems: set[str] = set()
+    for eco in spec.ecosystems:
+        if eco.id in seen_ecosystems:
+            problems.append(f"ecosystem {eco.id!r} is declared twice")
+            continue
+        seen_ecosystems.add(eco.id)
+        parts = eco.lockfile.split("/")
+        if (
+            eco.lockfile.startswith("/")
+            or "\\" in eco.lockfile
+            or any(part in ("", ".", "..") for part in parts)
+            or parts[-1] != ECOSYSTEM_LOCKFILES[eco.id]
+        ):
+            problems.append(
+                f"ecosystem {eco.id!r} lockfile {eco.lockfile!r} must be a "
+                f"workspace-relative path ending in {ECOSYSTEM_LOCKFILES[eco.id]!r} "
+                "with no empty, '.' or '..' segments"
+            )
+            continue
+        ecosystems.append(eco)
     for svc in spec.services:
         need = {"postgres": "postgres-server", "valkey": "valkey"}[svc.kind]
         if need not in wanted:
@@ -225,6 +265,7 @@ def resolve(project: str, spec: RuntimeSpec) -> Recipe:
         services,
         tuple(sorted(gaps, key=lambda g: g.component)),
         spec.codex_turn_timeout_s,
+        ecosystems=tuple(sorted(ecosystems, key=lambda e: e.id)),
     )
 
 
@@ -599,6 +640,7 @@ class Selection(BaseModel):
     tools: list[ToolEvidence] = Field(default_factory=list)
     services: list[ServiceContract] = Field(default_factory=list)
     gaps: list[GapView] = Field(default_factory=list)
+    ecosystems: list[EcosystemRef] = Field(default_factory=list)
     task_held: bool = False
 
 
