@@ -428,12 +428,18 @@ if url.endswith("/scale"):
     n = url.rsplit("/", 2)[1]
     if s.get("scale_fails"):
         sys.exit(22)
+    payload = json.loads(body_arg() or "{}")
     for p in s.get("legacy_pools", []):
         if p["name"] == n:
-            p["desired_replicas"] = json.loads(body_arg())["desired_replicas"]
-    s.setdefault("api_calls", []).append(["POST", f"/api/pools/{n}/scale", json.loads(body_arg())])
+            p["desired_replicas"] = payload["desired_replicas"]
+    if n in s.get("pools", {}):
+        s["pools"][n]["desired_replicas"] = payload["desired_replicas"]
+    s.setdefault("api_calls", []).append(["POST", f"/api/pools/{n}/scale", payload])
     save()
-    print("{}")
+    if "-w" in sys.argv:
+        print("200", end="")
+    else:
+        print("{}")
     sys.exit(0)
 if "/api/pools/" in url:
     name = url.rsplit("/api/pools/", 1)[1]
@@ -1421,11 +1427,14 @@ def _install_fake_argus_worker(env: Env) -> Path:
         f"""#!{sys.executable}
 import json, os, signal, sys, time
 part = {str(captured)!r} + ".tmp"
+payload = {{k: v for k, v in os.environ.items() if k.startswith("ARGUS_")}}
+payload["_ARGV"] = sys.argv[1:]
 with open(part, "w") as f:
-    json.dump({{k: v for k, v in os.environ.items() if k.startswith("ARGUS_")}}, f)
+    json.dump(payload, f)
 os.replace(part, {str(captured)!r})
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+signal.signal(signal.SIGUSR2, lambda *_: None)
 while True:
     time.sleep(0.1)
 """
@@ -1435,15 +1444,16 @@ while True:
 
 
 def _stop_fake_worker(env: Env) -> None:
-    pid_file = env.home / "worker.pid"
-    if not pid_file.exists():
-        return
-    try:
-        pid = int(pid_file.read_text().strip())
-    except ValueError:
-        return
-    with suppress(ProcessLookupError):
-        os.kill(pid, 9)
+    for name in ("worker-supervisor.pid", "worker.pid"):
+        pid_file = env.home / name
+        if not pid_file.exists():
+            continue
+        try:
+            pid = int(pid_file.read_text().strip())
+        except ValueError:
+            continue
+        with suppress(ProcessLookupError):
+            os.kill(pid, 9)
 
 
 def test_non_native_install_never_opens_credential_proxy(env: Env) -> None:
@@ -1473,7 +1483,7 @@ def test_worker_setup_defaults_to_native(env: Env) -> None:
     _install_fake_argus_worker(env)
     try:
         r = env.run("worker", "setup", "-y")
-        assert "Native worker is set up" in r.stdout
+        assert "Native workers are set up" in r.stdout
         assert env.config()["ARGUS_WORKER_MODE"] == "native"
         assert "argus-onecli" not in env.state["containers"]
         assert "ARGUS_CREDENTIAL_PROXY_PORT" in arg_env(env.run_args())
@@ -1489,7 +1499,7 @@ def test_native_worker_setup_uses_locally_built_image_without_pull(env: Env) -> 
     env.state["pull_fails"] = True
     try:
         r = env.run("worker", "setup", "--native", "-y")
-        assert "Native worker is set up" in r.stdout
+        assert "Native workers are set up" in r.stdout
         pulls = [c for c in env.state["calls"] if c and c[0] == "pull"]
         assert not any(c[1] == f"{NATIVE_AGENT}:v0.8.0" for c in pulls)
     finally:
@@ -1513,7 +1523,7 @@ def test_native_worker_setup_pulls_the_published_image(env: Env) -> None:
     _install_fake_argus_worker(env)
     try:
         r = env.run("worker", "setup", "--native", "-y")
-        assert "Native worker is set up" in r.stdout
+        assert "Native workers are set up" in r.stdout
         assert ["pull", f"{NATIVE_AGENT}:v0.8.0"] in env.state["calls"]
         assert f"{NATIVE_AGENT}:v0.8.0" in env.state["images"]
     finally:
@@ -1550,7 +1560,7 @@ def test_native_worker_setup_configures_proxy_pool_and_process(env: Env) -> None
     captured = _install_fake_argus_worker(env)
     try:
         r = env.run("worker", "setup", "--native", "-y")
-        assert "Native worker is set up" in r.stdout
+        assert "Native workers are set up" in r.stdout
         cfg = env.config()
         assert cfg["ARGUS_WORKERS"] == "1"
         assert cfg["ARGUS_WORKER_MODE"] == "native"
@@ -1600,18 +1610,19 @@ def test_native_worker_setup_configures_proxy_pool_and_process(env: Env) -> None
         assert pool["worker"]["workspace_recovery_dir"] == str(wsr_dir)
         assert pool["worker"]["keep_alive"] is True
 
-        pid = int((env.home / "worker.pid").read_text().strip())
-        assert oct((env.home / "worker.env").stat().st_mode & 0o777) == "0o600"
+        pid = int((env.home / "worker-supervisor.pid").read_text().strip())
+        assert (
+            oct((env.home / "worker-supervisor.env").stat().st_mode & 0o777) == "0o600"
+        )
         deadline = __import__("time").monotonic() + 3.0
         while not captured.is_file() and __import__("time").monotonic() < deadline:
             __import__("time").sleep(0.02)
-        assert captured.is_file(), (env.home / "worker.log").read_text()
+        assert captured.is_file(), (env.home / "worker-supervisor.log").read_text()
         worker_env = json.loads(captured.read_text())
-        assert worker_env["ARGUS_BOOTSTRAP_TOKEN"] == "argus_boot_fake"
-        assert worker_env["ARGUS_AGENT_IMAGE"] == f"{NATIVE_AGENT}:v0.8.0"
-        assert worker_env["ARGUS_WORKSPACES_ROOT"] == str(ws_dir)
-        assert worker_env["ARGUS_CHECKPOINT_DIR"] == str(ckpt_dir)
-        assert worker_env["ARGUS_WORKSPACE_RECOVERY_DIR"] == str(wsr_dir)
+        assert worker_env["_ARGV"] == ["supervisor"]
+        assert worker_env["ARGUS_SUPERVISOR_TOKEN"]
+        assert worker_env["ARGUS_POOL_NAME"] == "native"
+        assert worker_env["ARGUS_WORKERS_DIR"] == str(env.home / "workers")
 
         status = env.run("worker", "status")
         assert "Worker mode:   native" in status.stdout
@@ -1619,11 +1630,11 @@ def test_native_worker_setup_configures_proxy_pool_and_process(env: Env) -> None
         assert f"Recovery:      {wsr_dir}" in status.stdout
         assert "Proxy bind:    container address, port 10256" in status.stdout
         assert "Proxy advertise: 172.17.0.1:10256" in status.stdout
-        assert f"Worker:        running (pid {pid})" in status.stdout
+        assert f"Supervisor:    running (pid {pid}" in status.stdout
 
         _stop_fake_worker(env)
         stopped_status = env.run("worker", "status")
-        assert "Worker:        stopped" in stopped_status.stdout
+        assert "Supervisor:    stopped" in stopped_status.stdout
     finally:
         _stop_fake_worker(env)
 
@@ -1649,8 +1660,10 @@ def _native_worker_env_file(env: Env, seccomp: str | None) -> tuple[str, str]:
         target.write_text(seccomp)
     try:
         env.run("worker", "setup", "--native", "-y")
-        text = (env.home / "worker.env").read_text()
-        assert oct((env.home / "worker.env").stat().st_mode & 0o777) == "0o600"
+        text = (env.home / "worker-supervisor.env").read_text()
+        assert (
+            oct((env.home / "worker-supervisor.env").stat().st_mode & 0o777) == "0o600"
+        )
         return text, env.run("worker", "status").stdout
     finally:
         _stop_fake_worker(env)
@@ -1664,14 +1677,10 @@ VALID_SECCOMP = json.dumps(
 )
 CLAUDE_ONLY_KEYS = [
     "ARGUS_URL",
-    "ARGUS_BOOTSTRAP_TOKEN",
-    "ARGUS_WORKSPACES_ROOT",
-    "ARGUS_CHECKPOINT_DIR",
-    "ARGUS_WORKSPACE_RECOVERY_DIR",
-    "ARGUS_AGENT_IMAGE",
-    "ARGUS_WORKER_NAME",
-    "ARGUS_WORKER_INSTANCE",
-    "ARGUS_KEEP_ALIVE",
+    "ARGUS_SUPERVISOR_TOKEN",
+    "ARGUS_POOL_NAME",
+    "ARGUS_WORKERS_DIR",
+    "ARGUS_WORKER_BIN",
 ]
 
 
@@ -1706,7 +1715,7 @@ def test_native_worker_setup_extracts_codex_seccomp_from_agent_image(env: Env) -
     try:
         env.run("worker", "setup", "-y")
         assert path.read_text() == VALID_SECCOMP
-        text = (env.home / "worker.env").read_text()
+        text = (env.home / "worker-supervisor.env").read_text()
         assert "ARGUS_WORKER_CODEX_BWRAP='1'\n" in text
         assert f"ARGUS_WORKER_SECCOMP='{path}'\n" in text
         assert "Codex sandbox: enabled" in env.run("worker", "status").stdout
@@ -1774,14 +1783,15 @@ def test_native_worker_remove_and_purge_cleans_onecli_leftovers(env: Env) -> Non
     }
     try:
         env.run("worker", "setup", "--native", "-y")
-        pid = int((env.home / "worker.pid").read_text().strip())
+        pid = int((env.home / "worker-supervisor.pid").read_text().strip())
 
         rm_res = env.run("worker", "remove", "--purge")
-        assert "Removed the native worker" in rm_res.stdout
+        assert "Removed the native workers" in rm_res.stdout
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
-        assert not (env.home / "worker.pid").exists()
-        assert not (env.home / "worker.env").exists()
+        assert not (env.home / "worker-supervisor.pid").exists()
+        assert not (env.home / "worker-supervisor.env").exists()
+        assert not (env.home / "workers").exists()
         assert not (env.data_home / "argus" / "workspaces").exists()
         assert "argus-onecli" not in env.state["containers"]
         assert "argus-onecli-data" not in env.state["volumes"]
@@ -1791,6 +1801,78 @@ def test_native_worker_remove_and_purge_cleans_onecli_leftovers(env: Env) -> Non
         assert cfg["ARGUS_WORKERS"] == "0"
         assert cfg.get("ARGUS_WORKER_MODE", "") == ""
         assert "ARGUS_CREDENTIAL_PROXY_BIND" not in arg_env(env.run_args())
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_native_worker_setup_count_scale_force_status_and_logs(env: Env) -> None:
+    env.state["engine"] = "Ubuntu 24.04"
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    try:
+        r = env.run("worker", "setup", "--count", "3", "-y")
+        assert "count: 3" in r.stdout
+        assert env.config()["ARGUS_WORKER_COUNT"] == "3"
+        pool = env.state["pools"]["native"]
+        assert pool["desired_replicas"] == 3
+        assert pool["max_replicas"] == 4
+
+        # Graceful scale down.
+        s1 = env.run("worker", "scale", "2")
+        assert "drain gracefully" in s1.stdout
+        assert env.config()["ARGUS_WORKER_COUNT"] == "2"
+        assert env.state["api_calls"][-1] == [
+            "POST",
+            "/api/pools/native/scale",
+            {"desired_replicas": 2, "force": False},
+        ]
+
+        # Force scale down.
+        s2 = env.run("worker", "scale", "1", "--force")
+        assert "immediately" in s2.stdout
+        assert env.config()["ARGUS_WORKER_COUNT"] == "1"
+        assert env.state["api_calls"][-1] == [
+            "POST",
+            "/api/pools/native/scale",
+            {"desired_replicas": 1, "force": True},
+        ]
+
+        # Status lists workers from workers/state.json.
+        wdir = env.home / "workers"
+        wdir.mkdir(exist_ok=True)
+        (wdir / "state.json").write_text(
+            json.dumps(
+                {
+                    "supervisor_pid": os.getpid(),
+                    "workers": [
+                        {
+                            "slot": "native",
+                            "agent_name": "atlas",
+                            "pid": os.getpid(),
+                            "draining": False,
+                        },
+                        {
+                            "slot": "native-2",
+                            "agent_name": "lyra",
+                            "pid": os.getpid(),
+                            "draining": True,
+                        },
+                    ],
+                }
+            )
+        )
+        st = env.run("worker", "status")
+        assert "Workers:       2 running" in st.stdout
+        assert "native (atlas)" in st.stdout
+        assert "native-2 (lyra)" in st.stdout and "state=draining" in st.stdout
+
+        # Logs reads slot 1, slot 2, and supervisor logs.
+        (wdir / "native.log").write_text("slot-1-line\n")
+        (wdir / "native-2.log").write_text("slot-2-line\n")
+        (env.home / "worker-supervisor.log").write_text("supervisor-line\n")
+        assert "slot-1-line" in env.run("worker", "logs").stdout
+        assert "slot-2-line" in env.run("worker", "logs", "2").stdout
+        assert "supervisor-line" in env.run("worker", "logs", "supervisor").stdout
     finally:
         _stop_fake_worker(env)
 
@@ -1945,7 +2027,7 @@ def test_native_setup_without_uv_says_how_to_get_it(env: Env) -> None:
 def test_native_update_swaps_the_venv_with_the_worker_stopped(env: Env) -> None:
     try:
         _venv_setup(env, "v0.7.0")
-        old_pid = int((env.home / "worker.pid").read_text().strip())
+        old_pid = int((env.home / "worker-supervisor.pid").read_text().strip())
         assert _wait_for(env.tmp / "venv-worker-env.json")["VENV_VERSION"] == "0.7.0"
         (env.tmp / "venv-worker-env.json").unlink()
         # A checkpoint saved before the update is still there for the next attempt.
@@ -1960,7 +2042,6 @@ def test_native_update_swaps_the_venv_with_the_worker_stopped(env: Env) -> None:
             os.kill(old_pid, 0)
         after = _wait_for(env.tmp / "venv-worker-env.json")
         assert after["VENV_VERSION"] == "0.8.0"
-        assert after["ARGUS_CHECKPOINT_DIR"] == str(ckpt)
         assert saved.read_text() == "{}"
         assert env.state["pools"]["native"]["worker"]["checkpoint_dir"] == str(ckpt)
         assert not list(env.home.glob("worker-venv.*"))
@@ -1986,7 +2067,7 @@ def test_native_update_with_a_venv_that_reports_another_version_changes_nothing(
         assert env.config()["ARGUS_VERSION"] == "v0.7.0"
         assert not list(env.home.glob("worker-venv.*"))
         assert (env.home / "worker-venv" / "bin" / "argus-worker").is_file()
-        assert "Worker:        running" in env.run("worker", "status").stdout
+        assert "Supervisor:    running" in env.run("worker", "status").stdout
     finally:
         _stop_fake_worker(env)
 

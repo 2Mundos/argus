@@ -49,6 +49,7 @@ DROP_TABLES = (
     "account_leases",
     "task_execution_routes",  # live selection fences refer to the dropped leases
     "instances",
+    "host_supervisors",
     "runtime_hosts",
     "runtime_builds",
     "workspace_cleanup",

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-03
-updated: 2026-12-14
+updated: 2026-12-16
 ---
 
 # Launcher
@@ -36,7 +36,7 @@ The commands:
 | `argus tray [--background\|--stop] [--url BASE_URL]` | Manually start or gracefully stop the desktop tray ([desktop tray](tray.spec.md)); normally started automatically by `up`, requires `uv` on the host. With `--url`, monitor a remote Argus instead of the local install. |
 | `argus token` · `argus logs [-f]` · `argus down` | Print the admin token · container logs · stop and remove the container (never the volume). |
 | `argus unlock` | Removes a stale lock left by a command that died (3.7). |
-| `argus worker setup [--native\|--nanoclaw] [--keep-nanoclaw]\|status\|remove` | Workers on this machine: native host-supervised `argus-worker` with the Credential Proxy by default, or the NanoClaw fallback (`--nanoclaw`). First `up` offers native setup; these commands add or remove workers later. Mutating subcommands take the lock (3.7). | Native setup installs the released `argus-worker` into `$ARGUS_HOME/worker-venv` from the release wheelhouse (falling back to `argus-worker` on `PATH` when no wheelhouse exists for the version, [native worker](native-worker.spec.md) 3.1), skips OneCLI/PostgreSQL, and opens the Credential Proxy: the launcher passes `ARGUS_CREDENTIAL_PROXY_PORT=10256` and `ARGUS_CREDENTIAL_PROXY_ADVERTISE=<bridge_ip()>:10256`, `deploy/entrypoint.sh` binds the container's own address (the launcher cannot know it before `docker run`, and the API keeps refusing wildcards, so no `apps/api` change); the port is published on `127.0.0.1` and the bridge address, never `0.0.0.0`. Docker Desktop is refused with a clear message. `worker status` prints the bind and the advertise value. Non-native installs, `remove` and upgrades set none of these variables. Native setup registers the `native` pool at `desired_replicas: 0` and is the only way a native worker starts: the API, MCP and dashboard refuse every launch of a `worker` pool (`409 worker_launch_host_only`, [native worker](native-worker.spec.md) 3.7) and only show its status and remove the pool; `worker remove` stops the host process. `--native --keep-nanoclaw` runs both runtimes (`ARGUS_WORKER_MODE=coexist`): it keeps the gateway and every NanoClaw setting, adds the Credential Proxy, the native mounts and the `native` pool, and `up`, `update`, `restore` and `status` handle both. Default setup keeps an existing NanoClaw install alongside native; `--nanoclaw` explicitly selects the legacy path, and setup never rewrites chains or deletes workspace data ([native worker](native-worker.spec.md) 3.3).
+| `argus worker setup [--count N] [-y]\|scale <N> [--force]\|logs [slot\|supervisor] [-f]\|status\|remove [--purge]` | Workers on this machine: host-supervised `argus-worker` processes with the Credential Proxy ([host worker supervisor](host-worker-supervisor.spec.md)). First `up` offers native setup; `setup --count N` sets the initial count (default `1`), `scale <N> [--force]` scales the `native` pool (draining gracefully with `SIGUSR1` or stopping immediately with `--force`), `logs` tails a worker slot or supervisor log, `status` shows supervisor and per-slot status, and `remove [--purge]` stops the supervisor and all child workers. Mutating subcommands take the lock (3.7). |
 | `argus uninstall [--keep-data] [-y]` | Removes the containers, images, volumes, files and launcher this install created, after listing them and asking (3.9). |
 
 # 2. Non-Goals

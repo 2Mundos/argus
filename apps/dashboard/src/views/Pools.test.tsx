@@ -36,12 +36,14 @@ const pool = (over: Partial<Pool> = {}): Pool =>
     updated_at: "2026-01-01T00:00:00Z",
     version: "2026-01-01T00:00:00Z",
     system: null,
+    supervisor_alive: null,
     ...over,
   }) as Pool;
 
 const mock = vi.hoisted(() => ({
   list: [] as Pool[],
   deletes: [] as { name: string; confirm: string }[],
+  scales: [] as { name: string; desired: number }[],
   failWith: undefined as Error | undefined,
 }));
 
@@ -62,7 +64,17 @@ vi.mock("../live", async () => {
 vi.mock("../api", () => ({
   api: {
     GET: (path: string) => (path === "/api/pools" ? "pools" : "instances"),
-    POST: () => "post",
+    POST: (
+      path: string,
+      init?: { params?: { path?: { name?: string } }; body?: { desired_replicas?: number } },
+    ) =>
+      path === "/api/pools/{name}/scale"
+        ? {
+            op: "scale",
+            name: init?.params?.path?.name ?? "",
+            desired: init?.body?.desired_replicas ?? 0,
+          }
+        : "post",
     DELETE: (
       _: string,
       init: { params: { path: { name: string }; query: { confirm_name: string } } },
@@ -75,7 +87,11 @@ vi.mock("../api", () => ({
   call: async (req: unknown) => {
     if (req === "pools") return mock.list;
     if (req === "instances") return [];
-    const r = req as { op?: string; name?: string; confirm?: string };
+    const r = req as { op?: string; name?: string; confirm?: string; desired?: number };
+    if (r.op === "scale") {
+      mock.scales.push({ name: r.name ?? "", desired: r.desired ?? 0 });
+      return undefined;
+    }
     if (r.op === "delete") {
       if (mock.failWith) throw mock.failWith;
       mock.deletes.push({ name: r.name ?? "", confirm: r.confirm ?? "" });
@@ -91,6 +107,7 @@ afterEach(() => cleanup());
 beforeEach(() => {
   mock.list = [pool(), pool({ name: "orch", system: "orchestrator" })];
   mock.deletes = [];
+  mock.scales = [];
   mock.failWith = undefined;
 });
 
@@ -126,15 +143,43 @@ describe("Pools delete", () => {
     expect(screen.getByRole("button", { name: "Delete pool" })).toHaveProperty("disabled", false);
   });
 
-  it("shows a native worker pool read-only, with status and a Remove that names the host command", async () => {
-    mock.list = [pool({ name: "native", runtime: "worker", template: "native-worker" })];
+  it("lets supervised native worker pools scale with +/-, disables + when supervisor is offline, and keeps Remove", async () => {
+    mock.list = [
+      pool({
+        name: "native",
+        runtime: "worker",
+        template: "native-worker",
+        desired_replicas: 1,
+        max_replicas: 4,
+        live_instances: 1,
+        supervisor_alive: true,
+      }),
+    ];
     render(<Pools />);
-    expect(await screen.findByText(/Launched by the host launcher/)).toBeTruthy();
-    expect(screen.getByText("ok")).toBeTruthy();
+    expect(await screen.findByText("ok")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "+" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "−" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
+
+    const plus = screen.getByRole("button", { name: "+" });
+    expect(plus).toHaveProperty("disabled", false);
+    fireEvent.click(plus);
+    await waitFor(() => expect(mock.scales).toEqual([{ name: "native", desired: 2 }]));
+
+    cleanup();
+    mock.list = [
+      pool({
+        name: "native",
+        runtime: "worker",
+        template: "native-worker",
+        desired_replicas: 1,
+        max_replicas: 4,
+        live_instances: 0,
+        supervisor_alive: false,
+      }),
+    ];
+    render(<Pools />);
+    expect(await screen.findByText(/Host supervisor offline/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "+" })).toHaveProperty("disabled", true);
 
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
     expect(screen.getByText(/argus worker remove/)).toBeTruthy();

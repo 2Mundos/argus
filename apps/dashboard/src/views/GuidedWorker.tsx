@@ -71,7 +71,7 @@ export function GuidedWorkerForm(props: {
           {catalog.launcher ? (
             <>
               Workers are not set up on this install. On the machine running Argus, run{" "}
-              <code>argus worker setup --native</code>.
+              <code>argus worker setup</code>.
             </>
           ) : (
             "ARGUS_PUBLIC_URL is not set: no worker can reach Argus. Set it to the address workers use to reach this Argus (README, Run with Docker)."
@@ -267,9 +267,9 @@ function HostLauncherGuidance() {
   return (
     <div className="hint" role="note">
       <p>
-        Native workers run as host processes that only the host launcher starts. On the machine
-        running Argus, run <code>argus worker setup --native</code>; the pool then appears in Pools
-        with its status, and <code>argus worker remove</code> stops it.
+        Native workers are initialized on the host. On the machine running Argus, run{" "}
+        <code>argus worker setup</code>; once running, scale with <code>argus worker scale N</code>{" "}
+        or the Pools/Agents controls here, and stop with <code>argus worker remove</code>.
       </p>
       <p className="small">
         Keep ARGUS_PUBLIC_URL set to the address workers use to reach this Argus (README, Run with

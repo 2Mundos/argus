@@ -47,6 +47,7 @@ from argus_api.engines.routes import router as engines_router
 from argus_api.errors import DomainError
 from argus_api.eventlog.routes import router as events_router
 from argus_api.fleet import preservation_retention, reconciler, task_workspace_retention
+from argus_api.fleet.host_supervisor import HostLogStore
 from argus_api.fleet.reconciler import FleetSettings
 from argus_api.fleet.routes import router as fleet_router
 from argus_api.fleet.storage_usage import StorageScanner
@@ -169,6 +170,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         app.state.builtin_ready = asyncio.Event()  # set once MCP serves
         app.state.inprocess = InProcessTarget(builtin_loop.make_runner(app))
         app.state.targets = TargetRegistry(inprocess=app.state.inprocess)
+        app.state.host_logs = HostLogStore()
         app.state.workspace_cleanup = WorkspaceCleaner(db, app.state.targets, settings)
         app.state.storage_usage = StorageScanner(db, app.state.targets, settings)
         app.state.termination_preserve = TerminationPreserver(

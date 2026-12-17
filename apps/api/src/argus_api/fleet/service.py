@@ -1,7 +1,8 @@
 """Pools, scaling, and instance reads (worker lifecycle 3.5)."""
 
 import json
-from datetime import datetime
+import sqlite3
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import aiosqlite
@@ -32,7 +33,12 @@ from argus_api.accounts import service as accounts
 from argus_api.config import Settings
 from argus_api.db import Tx, ts
 from argus_api.decisions import store as decisions
-from argus_api.errors import ConflictError, NotFoundError, ValidationFailedError
+from argus_api.errors import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationFailedError,
+)
 from argus_api.events import record
 from argus_api.fleet import policy
 from argus_api.fleet.runtimes import (
@@ -53,9 +59,9 @@ _CONFIG_FIELDS = (
 
 
 def require_not_worker_launch(runtime: str, desired_replicas: int = 1) -> None:
-    """Refuse asking the API for `worker` runtime instances (native worker 3.6,
-    decision 2): the host launcher runs `argus-worker` itself and registers its
-    pool with `desired_replicas` 0, which is the only value accepted here."""
+    """Refuse asking `create_worker` to initialize a brand-new `worker` pool
+    from scratch; once initialized, the host supervisor reconciles its replicas
+    (host-worker-supervisor.spec.md)."""
     if runtime == RuntimeKind.WORKER and desired_replicas > 0:
         raise ConflictError(
             WORKER_LAUNCH_HOST_ONLY_MESSAGE, code=WORKER_LAUNCH_HOST_ONLY
@@ -63,16 +69,30 @@ def require_not_worker_launch(runtime: str, desired_replicas: int = 1) -> None:
 
 
 async def get_pool(conn: aiosqlite.Connection, name: str) -> Pool:
-    async with conn.execute(_POOL_SELECT + " WHERE p.name = ?", (name,)) as cur:
-        row = await cur.fetchone()
+    try:
+        async with conn.execute(_POOL_SELECT + " WHERE p.name = ?", (name,)) as cur:
+            row = await cur.fetchone()
+    except sqlite3.OperationalError as exc:
+        if "host_supervisors" not in str(exc):
+            raise
+        async with conn.execute(
+            _POOL_SELECT_LEGACY + " WHERE p.name = ?", (name,)
+        ) as cur:
+            row = await cur.fetchone()
     if row is None:
         raise NotFoundError(f"pool not found: {name}")
     return _to_pool(row)
 
 
 async def list_pools(conn: aiosqlite.Connection) -> list[Pool]:
-    async with conn.execute(_POOL_SELECT + " ORDER BY p.name") as cur:
-        return [_to_pool(r) for r in await cur.fetchall()]
+    try:
+        async with conn.execute(_POOL_SELECT + " ORDER BY p.name") as cur:
+            return [_to_pool(r) for r in await cur.fetchall()]
+    except sqlite3.OperationalError as exc:
+        if "host_supervisors" not in str(exc):
+            raise
+        async with conn.execute(_POOL_SELECT_LEGACY + " ORDER BY p.name") as cur:
+            return [_to_pool(r) for r in await cur.fetchall()]
 
 
 async def upsert_pool(
@@ -95,9 +115,8 @@ async def upsert_pool(
                 code="system_pool",
             )
         system = existing.system
-        # System pools: only image (and nanoclaw agent image via patch) may change
-        # through the normal upsert path used by patch; desired is set by enable.
-    require_not_worker_launch(body.runtime, body.desired_replicas)
+        # System pools: only image may change through the normal upsert path
+        # used by patch; desired is set by enable.
     if REDACTED in body.env.values():
         # A redacted read round-tripped would overwrite the real value.
         raise ValidationFailedError(
@@ -277,14 +296,23 @@ async def delete_pool(tx: Tx, name: str, confirm_name: str, actor: str) -> None:
 
 
 async def scale(
-    tx: Tx, name: str, desired: int, actor: str, scope: Scope
+    tx: Tx,
+    name: str,
+    desired: int,
+    actor: str,
+    scope: Scope,
+    *,
+    force: bool = False,
 ) -> tuple[Pool, str | None]:
     """Set desired replicas. Up to max_replicas anyone allowed may do it; above
     it, admins raise the cap along with it, while an orchestrator's request opens a
-    `policy` decision for a human instead of failing (3.5, 3.10)."""
+    `policy` decision for a human instead of failing (3.5, 3.10).
+    With `force=True` (admin only, `worker` pools), excess live instances are
+    immediately marked `terminating` so the host supervisor sends SIGTERM."""
+    if force and scope is not Scope.ADMIN:
+        raise ForbiddenError("force scale requires admin scope")
     pool = await get_pool(tx.conn, name)
     require_not_system(pool, action="scale")
-    require_not_worker_launch(pool.runtime, desired)
     if desired > pool.max_replicas and scope is not Scope.ADMIN:
         decision_id = await decisions.open_decision(
             tx,
@@ -302,7 +330,40 @@ async def scale(
         )
         return pool, decision_id
     await _set_replicas(tx, name, desired, max(desired, pool.max_replicas), actor)
+    if force and pool.runtime == RuntimeKind.WORKER:
+        await _force_terminate_excess_worker_instances(tx, name, desired, actor)
     return await get_pool(tx.conn, name), None
+
+
+async def _force_terminate_excess_worker_instances(
+    tx: Tx, pool_name: str, desired: int, actor: str
+) -> None:
+    from argus_api.fleet.host_supervisor import slot_from_ref, slot_index
+
+    async with tx.conn.execute(
+        "SELECT id, provider_ref, state FROM instances"
+        " WHERE pool = ? AND state IN ('reserved', 'running')"
+        " ORDER BY created_at ASC, id",
+        (pool_name,),
+    ) as cur:
+        rows = list(await cur.fetchall())
+    excess = len(rows) - desired
+    if excess <= 0:
+        return
+    # Prefer idle first, then highest slot numbers so slot 1 (`native`) stays longest.
+    scored: list[tuple[bool, int, str]] = []
+    for row in rows:
+        async with tx.conn.execute(
+            "SELECT 1 FROM tasks t JOIN agents a ON a.id = t.assignee_agent_id"
+            " WHERE a.instance_id = ? AND t.state = 'claimed' LIMIT 1",
+            (row["id"],),
+        ) as cur:
+            busy = await cur.fetchone() is not None
+        slot = slot_from_ref(row["provider_ref"])
+        scored.append((busy, -slot_index(slot), row["id"]))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    for _, _, instance_id in scored[:excess]:
+        await request_termination(tx, instance_id, actor, requeue=True)
 
 
 def require_launch_precondition(
@@ -330,7 +391,6 @@ async def launch(tx: Tx, name: str, expected_desired: int | None, actor: str) ->
     so a repeated submit adds one worker."""
     pool = await get_pool(tx.conn, name)
     require_not_system(pool, action="launch")
-    require_not_worker_launch(pool.runtime)
     if expected_desired is not None and pool.desired_replicas != expected_desired:
         raise ConflictError(
             f"pool {name!r} now wants {pool.desired_replicas} replicas, not"
@@ -556,10 +616,18 @@ async def request_termination(
     )
 
 
-_POOL_SELECT = (
+_POOL_SELECT_LEGACY = (
     "SELECT p.*, (SELECT count(*) FROM instances i WHERE i.pool = p.name"
     " AND i.state != 'terminated') AS live_instances FROM pools p"
 )
+_POOL_SELECT = (
+    "SELECT p.*, (SELECT count(*) FROM instances i WHERE i.pool = p.name"
+    " AND i.state != 'terminated') AS live_instances,"
+    " hs.last_heartbeat_at AS supervisor_heartbeat_at"
+    " FROM pools p LEFT JOIN host_supervisors hs ON hs.pool = p.name"
+)
+
+_SUPERVISOR_STALE_AFTER = timedelta(seconds=30)
 
 
 def _dump(value: Any) -> Any:
@@ -571,6 +639,19 @@ def _to_pool(row: aiosqlite.Row) -> Pool:
     data["capabilities"] = json.loads(data["capabilities"])
     data |= json.loads(data.pop("config"))
     data["version"] = row["updated_at"]
+    hb_raw = data.pop("supervisor_heartbeat_at", None)
+    if data.get("runtime") == "worker":
+        if hb_raw:
+            hb = datetime.fromisoformat(hb_raw)
+            if hb.tzinfo is None:
+                hb = hb.replace(tzinfo=UTC)
+            data["supervisor_alive"] = (
+                datetime.now(UTC) - hb
+            ) <= _SUPERVISOR_STALE_AFTER
+        else:
+            data["supervisor_alive"] = False
+    else:
+        data["supervisor_alive"] = None
     # Loader tolerance: retired or pre-migration `nanoclaw` pool rows stay readable
     # and deletable without crashing after `RuntimeKind.NANOCLAW` is removed.
     if data.get("runtime") == "nanoclaw":

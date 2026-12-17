@@ -27,6 +27,7 @@ from argus_worker.runtime import ProjectRuntimeResolver
 from argus_worker.sessions.base import SessionFactory
 from argus_worker.sessions.paired import NativeSessionFactory
 from argus_worker.sessions.wiring import CA_CONTAINER_PATH
+from argus_worker.supervisor import SupervisorSettings, serve_supervisor
 from argus_worker.workspace.depcache import DepCache
 from argus_worker.workspace.depcache import from_env as depcache_from_env
 from argus_worker.workspace.pressure import PressureSettings
@@ -92,13 +93,38 @@ async def serve(
         await client.aclose()
 
 
+def _run_supervisor(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="argus-worker supervisor",
+        description="Host-side supervisor managing argus-worker child processes.",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        settings = SupervisorSettings.from_env()
+    except (ConfigError, ValueError) as err:
+        print(f"argus-worker supervisor: {err}", file=sys.stderr)
+        return 2
+    level = "DEBUG" if args.verbose else settings.log_level
+    configure_logging(level, settings.log_format)
+    register_redacted_secret(settings.supervisor_token)
+    try:
+        asyncio.run(serve_supervisor(settings))
+    finally:
+        unregister_redacted_secret(settings.supervisor_token)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list and args_list[0] == "supervisor":
+        return _run_supervisor(args_list[1:])
     parser = argparse.ArgumentParser(prog="argus-worker", description=__doc__)
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument(
         "--version", action="version", version=f"argus-worker {__version__}"
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args(args_list)
     try:
         settings = WorkerSettings.from_env()
         dep_cache = depcache_from_env(os.environ, settings.options.workspaces_root)

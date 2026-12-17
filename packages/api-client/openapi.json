@@ -12959,6 +12959,259 @@
         "title": "HoldRequest",
         "type": "object"
       },
+      "HostChildReport": {
+        "description": "One host-supervised `argus-worker` child process reported to the API.",
+        "properties": {
+          "exit_reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exit Reason"
+          },
+          "instance_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "log_tail": {
+            "anyOf": [
+              {
+                "maxLength": 32768,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Log Tail"
+          },
+          "pid": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pid"
+          },
+          "slot": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Slot",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "running",
+              "exited"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance_id",
+          "slot",
+          "state"
+        ],
+        "title": "HostChildReport",
+        "type": "object"
+      },
+      "HostSupervisorSyncRequest": {
+        "description": "Periodic or event-driven state report from `argus-worker supervisor`.",
+        "properties": {
+          "children": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/HostChildReport"
+            },
+            "title": "Children",
+            "type": "array"
+          },
+          "node_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Node Id",
+            "type": "string"
+          },
+          "pid": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pid"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "required": [
+          "node_id"
+        ],
+        "title": "HostSupervisorSyncRequest",
+        "type": "object"
+      },
+      "HostSupervisorSyncResponse": {
+        "properties": {
+          "desired_replicas": {
+            "title": "Desired Replicas",
+            "type": "integer"
+          },
+          "max_replicas": {
+            "title": "Max Replicas",
+            "type": "integer"
+          },
+          "pool": {
+            "title": "Pool",
+            "type": "string"
+          },
+          "start": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/HostWorkerStart"
+            },
+            "title": "Start",
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PoolStatus"
+          },
+          "stop": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/HostWorkerStop"
+            },
+            "title": "Stop",
+            "type": "array"
+          }
+        },
+        "required": [
+          "pool",
+          "status",
+          "desired_replicas",
+          "max_replicas"
+        ],
+        "title": "HostSupervisorSyncResponse",
+        "type": "object"
+      },
+      "HostWorkerStart": {
+        "description": "Command from the API telling the host supervisor to spawn one `argus-worker`.",
+        "properties": {
+          "agent_image": {
+            "title": "Agent Image",
+            "type": "string"
+          },
+          "agent_name": {
+            "title": "Agent Name",
+            "type": "string"
+          },
+          "bootstrap_token": {
+            "title": "Bootstrap Token",
+            "type": "string"
+          },
+          "checkpoint_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checkpoint Dir"
+          },
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "keep_alive": {
+            "default": true,
+            "title": "Keep Alive",
+            "type": "boolean"
+          },
+          "slot": {
+            "title": "Slot",
+            "type": "string"
+          },
+          "workspace_recovery_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace Recovery Dir"
+          },
+          "workspaces_root": {
+            "title": "Workspaces Root",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance_id",
+          "slot",
+          "agent_name",
+          "bootstrap_token",
+          "agent_image",
+          "workspaces_root"
+        ],
+        "title": "HostWorkerStart",
+        "type": "object"
+      },
+      "HostWorkerStop": {
+        "description": "Command from the API telling the host supervisor to drain or stop one child.",
+        "properties": {
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "drain",
+              "terminate"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "slot": {
+            "title": "Slot",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance_id",
+          "slot",
+          "mode"
+        ],
+        "title": "HostWorkerStop",
+        "type": "object"
+      },
       "HygieneGroup": {
         "properties": {
           "count": {
@@ -17933,6 +18186,17 @@
           "status": {
             "$ref": "#/components/schemas/PoolStatus"
           },
+          "supervisor_alive": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Supervisor Alive"
+          },
           "system": {
             "anyOf": [
               {
@@ -18004,7 +18268,8 @@
           "created_at",
           "updated_at",
           "version",
-          "system"
+          "system",
+          "supervisor_alive"
         ],
         "title": "Pool",
         "type": "object"
@@ -24075,6 +24340,11 @@
             "minimum": 0.0,
             "title": "Desired Replicas",
             "type": "integer"
+          },
+          "force": {
+            "default": false,
+            "title": "Force",
+            "type": "boolean"
           }
         },
         "required": [
@@ -40176,7 +40446,7 @@
         ]
       },
       "put": {
-        "description": "Create or replace a pool definition, including its replica cap (admin only).\nThe reconciler converges instances to it within seconds. A `worker` pool\n(registered by the host launcher) needs `desired_replicas` 0, else\n`409 worker_launch_host_only`. This replaces `env`\nwhole; PATCH changes single variables without resending the others.\n`422 inprocess_system_only` for the in-process target: only enabling the\nbuilt-in orchestrator writes one.",
+        "description": "Create or replace a pool definition, including its replica cap (admin only).\nThe reconciler (or host supervisor for `worker` pools) converges instances to\nit within seconds. This replaces `env` whole; PATCH changes single variables\nwithout resending the others. `422 inprocess_system_only` for the in-process\ntarget: only enabling the built-in orchestrator writes one.",
         "operationId": "upsert_pool_api_pools__name__put",
         "parameters": [
           {
@@ -40284,7 +40554,7 @@
     },
     "/api/pools/{name}/launch": {
       "post": {
-        "description": "Request one more worker from the pool. Refused (nothing changes) when the\nnode cannot start it now. Success means *requested*: the reconciler starts\nthe instance next pass; follow it in `/instances`. A `worker` runtime pool\nis `409 worker_launch_host_only`: only the host launcher starts it.",
+        "description": "Request one more worker from the pool. Refused (nothing changes) when the\nnode or host supervisor cannot start it now. Success means *requested*: the\nreconciler (or host supervisor for `worker` pools) starts the instance next\npass; follow it in `/instances`.",
         "operationId": "launch_worker_api_pools__name__launch_post",
         "parameters": [
           {
@@ -40343,7 +40613,7 @@
     },
     "/api/pools/{name}/scale": {
       "post": {
-        "description": "Set desired replicas. Orchestrators may scale up to `max_replicas`; asking\nfor more opens a decision for a human (`decision_id`) instead of failing.\nScaling a `worker` pool above 0 is `409 worker_launch_host_only`.",
+        "description": "Set desired replicas. Orchestrators may scale up to `max_replicas`; asking\nfor more opens a decision for a human (`decision_id`) instead of failing.\nWith `force=true` (admin only, `worker` pools), excess instances terminate\nimmediately instead of draining gracefully.",
         "operationId": "scale_pool_api_pools__name__scale_post",
         "parameters": [
           {
@@ -40395,6 +40665,65 @@
           }
         ],
         "summary": "Scale Pool",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/pools/{name}/supervisor/sync": {
+      "post": {
+        "description": "Host worker supervisor reconciliation sync (host-worker-supervisor.spec.md 3.2).",
+        "operationId": "sync_host_supervisor_api_pools__name__supervisor_sync_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HostSupervisorSyncRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostSupervisorSyncResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Sync Host Supervisor",
         "tags": [
           "fleet"
         ]

@@ -58,6 +58,7 @@ NEVER_TABLES = (
     "repository_leases",
     "task_lease_grants",
     "instances",
+    "host_supervisors",
     "runtime_hosts",
     "runtime_builds",
     "task_runtimes",

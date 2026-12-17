@@ -318,8 +318,8 @@ export function PoolEditor({ pool, onClose }: { pool?: Pool; onClose: () => void
         )}
         {!base && (
           <p className="hint">
-            This form creates a plain worker pool. Native workers are launched from the host
-            launcher (<code>argus worker setup --native</code>).
+            This form creates a plain worker pool. Native workers are initialized from the host
+            launcher (<code>argus worker setup</code>).
           </p>
         )}
         {base && (

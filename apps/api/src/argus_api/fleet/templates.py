@@ -74,15 +74,15 @@ NATIVE_WORKER = TemplateDef(
     id="native-worker",
     name="Native worker",
     description="Argus's own native worker, with Credential Proxy access and no"
-    " OneCLI or PostgreSQL. Launched by the host launcher only.",
+    " OneCLI or PostgreSQL. Initialized by the host launcher.",
     runtime=RuntimeKind.WORKER,
     warning=None,
     notes=(
-        "Launched by the host launcher only: create_worker and launch_worker refuse"
-        " it (worker_launch_host_only); the pool shows its status and can be removed.",
+        "Initial setup runs on the host (`argus worker setup`); once running,"
+        " scale via `argus worker scale <N>`, the dashboard, or MCP.",
     ),
     setup=(
-        "Run `argus worker setup --native` on the machine running Argus; keep"
+        "Run `argus worker setup` on the machine running Argus; keep"
         " ARGUS_PUBLIC_URL set to the address workers use to reach Argus.",
     ),
 )
