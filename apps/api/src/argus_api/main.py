@@ -47,7 +47,6 @@ from argus_api.engines.routes import router as engines_router
 from argus_api.errors import DomainError
 from argus_api.eventlog.routes import router as events_router
 from argus_api.fleet import preservation_retention, reconciler, task_workspace_retention
-from argus_api.fleet.onecli_cleanup import OneCliCleaner
 from argus_api.fleet.reconciler import FleetSettings
 from argus_api.fleet.routes import router as fleet_router
 from argus_api.fleet.storage_usage import StorageScanner
@@ -245,10 +244,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             supervised["google_refresh"] = LoopStats(
                 "google_refresh", settings.google_refresh_interval_s
             )
-        if settings.onecli_cleanup_url:
-            supervised["onecli_cleanup"] = LoopStats(
-                "onecli_cleanup", settings.onecli_cleanup_interval_s
-            )
         app.state.supervised = supervised
         # Disk guard keeps its own LoopStats but must not join readiness `loops`
         # (operations 3.5: /readyz checks stay database/reaper/reconciler/disk/secrets).
@@ -441,22 +436,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                     )
                 ]
                 if google_refresh_on
-                else []
-            ),
-            *(
-                [
-                    start_loop(
-                        OneCliCleaner(
-                            db,
-                            settings.onecli_cleanup_url,
-                            settings.onecli_cleanup_api_key,
-                            dry_run=settings.onecli_cleanup_dry_run,
-                            interval_s=settings.onecli_cleanup_interval_s,
-                        ).loop(supervised["onecli_cleanup"]),
-                        supervised["onecli_cleanup"],
-                    )
-                ]
-                if settings.onecli_cleanup_url
                 else []
             ),
         ]

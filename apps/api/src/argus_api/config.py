@@ -116,10 +116,6 @@ class Settings:
     # while task containers connect via the Docker bridge or host.docker.internal).
     credential_proxy_advertise: str | None = None
     credential_proxy_ca_dir: Path | None = None  # default: <data_dir>/proxy-ca
-    onecli_cleanup_url: str | None = None
-    onecli_cleanup_api_key: str | None = None
-    onecli_cleanup_dry_run: bool = True
-    onecli_cleanup_interval_s: float = 3600.0
     workspace_cleanup_enabled: bool = False
     workspace_cleanup_dry_run: bool = True
     workspace_cleanup_archive_root: str | None = None
@@ -291,14 +287,6 @@ class Settings:
             credential_proxy_ca_dir=Path(ca_dir)
             if (ca_dir := os.environ.get("ARGUS_CREDENTIAL_PROXY_CA_DIR"))
             else None,
-            onecli_cleanup_url=os.environ.get("ARGUS_ONECLI_CLEANUP_URL") or None,
-            onecli_cleanup_api_key=os.environ.get("ARGUS_ONECLI_CLEANUP_API_KEY")
-            or None,
-            onecli_cleanup_dry_run=os.environ.get("ARGUS_ONECLI_CLEANUP_DRY_RUN")
-            != "false",
-            onecli_cleanup_interval_s=float(
-                os.environ.get("ARGUS_ONECLI_CLEANUP_INTERVAL_S", 3600)
-            ),
             workspace_cleanup_enabled=os.environ.get("ARGUS_WORKSPACE_CLEANUP_ENABLED")
             == "true",
             workspace_cleanup_dry_run=os.environ.get("ARGUS_WORKSPACE_CLEANUP_DRY_RUN")

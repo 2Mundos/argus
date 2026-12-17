@@ -485,14 +485,12 @@ def test_optional_loops_appear_only_when_started(
         }
         assert c.get("/readyz").status_code == 200
     monkeypatch.setenv("ARGUS_WORKSPACE_CLEANUP_ENABLED", "true")
-    monkeypatch.setenv("ARGUS_ONECLI_CLEANUP_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("ARGUS_DISK_GUARD_ENABLED", "true")
     with TestClient(app) as c:
         started = set(_supervised(c))
         assert {
             "workspace_cleanup",
             "workspace_cleanup_terminations",
-            "onecli_cleanup",
             "disk_guard",
         } <= started
         body = c.get("/readyz")
