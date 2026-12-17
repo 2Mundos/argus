@@ -17,6 +17,7 @@ from argus_worker.relays.attach import (
     ATTACH_SPOOL_DIR,
     ATTACH_STATUS_FILE,
     AttachRelay,
+    api_store,
     parse_attach_request,
     reset_attach_spool,
 )
@@ -290,3 +291,28 @@ async def test_a_worker_without_push_rights_attaches_its_diff_and_gets_a_receipt
     assert empty.returncode == 12  # nothing to hand back is refused, not stored
     assert len(stored) == 1
     assert list((bridge / ATTACH_SPOOL_DIR).glob(".diff-*")) == []
+
+
+class FakeClient:
+    def __init__(self, answer: dict[str, Any]) -> None:
+        self.answer = answer
+        self.calls: list[dict[str, Any]] = []
+
+    async def attach(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append({"args": args, "role": kwargs["role"]})
+        return self.answer
+
+
+@pytest.mark.parametrize(("role", "api_role"), [(None, None), ("report", "report")])
+async def test_api_store_passes_the_role_through_and_receipts_what_the_api_recorded(
+    tmp_path: Path, role: str | None, api_role: str | None
+) -> None:
+    client = FakeClient({"id": "art1", "name": "r.md", "role": api_role})
+    bridge = Bridge(tmp_path, store=None)
+    bridge.relay = AttachRelay(
+        tmp_path, "t1", 2, lambda: True, api_store(client, "t1", 2), now=lambda: 0.0
+    )
+    receipt = await bridge.send(request(role=role))
+    assert client.calls[0]["role"] == role  # never the string "None"
+    assert receipt["ok"] is True
+    assert receipt["role"] == api_role
