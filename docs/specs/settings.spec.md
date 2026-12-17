@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-26
-updated: 2026-12-14
+updated: 2026-12-17
 ---
 
 # Settings
@@ -153,8 +153,8 @@ different model**, with `different_provider` shown as "…from a different provi
   for `different_provider`, whose engine differs), among engines with a usable
   account.
 - **Result envelope.** The child's spec gives the exact COMPLETE shape: `data` with
-  exactly `verdict`, `findings` and `head_sha`, sent with the `send_message` tool to
-  `argus`. A `code_review` completion whose `data` is absent but that carries those
+  exactly `verdict`, `findings` and `head_sha`, given as the worker's
+  final reply (the native worker has no `send_message` tool). A `code_review` completion whose `data` is absent but that carries those
   keys at the top level (the channel forwards them as `envelope`) has them moved into
   `data` and records `review.result_normalised`; no other kind takes an envelope, and a
   missing key is never invented. A `data` that fails the schema is a 422 whose details

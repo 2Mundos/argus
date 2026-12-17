@@ -159,7 +159,7 @@ async def spawn_verifier(
             " commit and push nothing. Try to refute each finding: run its evidence,"
             " read the code, and say what you ran or read and what you saw. Check"
             " the findings in the order given.\n\nFinish with `COMPLETE:` and one JSON"
-            ' object, sent with the send_message tool to `to: "argus"`:\n'
+            " object as your final reply (there is no send_message tool):\n"
             '`COMPLETE: {"summary":"<one line>","data":{"verifications":'
             '[{"id":"f1","status":"confirmed","evidence":"<what you ran or read>"}]}}`\n'
             "`status` is `confirmed` (you could not refute it), `refuted` (it is"

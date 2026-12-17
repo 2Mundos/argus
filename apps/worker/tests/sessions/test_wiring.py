@@ -383,3 +383,14 @@ def test_codex_auth_json_last_refresh_is_fresh_and_cursor_api_key_wires_sentinel
     login = wiring.cursor(_lease("cursor", AccountKind.SUBSCRIPTION), proxy)
     assert keyed == login
     assert "CURSOR_API_KEY" not in keyed.env
+
+
+def test_uv_keeps_its_cache_in_the_task_home_and_never_downloads() -> None:
+    """The image pins UV_PYTHON_INSTALL_DIR to its read-only root; a uv call that
+    reached an install there failed with EROFS. Reproduced on v0.42.0:
+    `uv python install 3.12` -> "Could not create temporary file ... Read-only file
+    system" at /home/node/.local/share/uv/python."""
+    env = wiring.base_env(ProxySettings(None, None, False))
+    assert env["UV_CACHE_DIR"] == f"{wiring.HOME}/.cache/uv"
+    assert env["UV_PYTHON_DOWNLOADS"] == "never"
+    assert "UV_PYTHON_INSTALL_DIR" not in env  # the image's offline discovery stays

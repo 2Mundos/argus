@@ -567,12 +567,30 @@ def merge_contract_lines(task: TaskLike) -> list[str]:
     return lines
 
 
+HANDOFF_LINE = (
+    "Without `repository:write` you cannot commit or push. Hand a patch back with "
+    "`argus-task attach --diff origin/<base> --name changes.diff` (tracked changes; "
+    "use `--file <absolute-path>` for other files) BEFORE you reply COMPLETE; the "
+    "printed receipt (artifact_id, name, bytes, sha256) is the proof, and no receipt "
+    "means not stored. There is no `send_file` or `send_message` tool: your final "
+    "reply is the completion. Run the repo gates offline with `uv run --frozen "
+    "--offline`; uv's cache lives in your task-scoped HOME, and uv never downloads "
+    "Python or packages (a missing one is an environment finding to report)."
+)
+
+
+def handoff_lines(task: TaskLike) -> list[str]:
+    caps = _get(task, "required_capabilities") or []
+    return [] if "repository:write" in caps else [HANDOFF_LINE]
+
+
 def delivery_contract_lines(task: TaskLike) -> list[str]:
     """Combined deliverable, grant, and merge-contract lines for the native prompt."""
     return [
         *deliverable_lines(task),
         *grant_lines(task),
         *merge_contract_lines(task),
+        *handoff_lines(task),
     ]
 
 

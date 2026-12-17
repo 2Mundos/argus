@@ -476,3 +476,11 @@ def test_process_lines_render_merge_authorized_as_allowed_not_required() -> None
         "Next action: merge (worker) on merge: merge_authorized_by_global (allowed, not required)"
         in lines
     )
+
+
+def test_a_task_without_repository_write_is_told_how_to_hand_back_a_patch() -> None:
+    read_only = build_prompt(task(required_capabilities=[]))
+    assert "argus-task attach --diff origin/<base>" in read_only
+    assert "There is no `send_file` or `send_message` tool" in read_only
+    writable = build_prompt(task(required_capabilities=["repository:write"]))
+    assert d.HANDOFF_LINE not in writable

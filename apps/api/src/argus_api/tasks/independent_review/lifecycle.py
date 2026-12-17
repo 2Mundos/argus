@@ -227,8 +227,8 @@ async def spawn_reviewer(
             f" (head `{sha}`"
             + (f" on branch `{branch}`, which has no PR yet" if branch else "")
             + ").\n\n"
-            "Finish with `COMPLETE:` and one JSON object, sent with the send_message"
-            ' tool to `to: "argus"`, in exactly this shape:\n'
+            "Finish with `COMPLETE:` and one JSON object as your final reply (there is"
+            " no send_message tool), in exactly this shape:\n"
             '`COMPLETE: {"summary":"<one line>","data":{"verdict":"approve",'
             '"findings":[<finding objects>],"head_sha":"<the full sha you reviewed>"}}`\n'
             "`verdict` is `approve`, `request_changes` or `fixed`. `data` takes only"

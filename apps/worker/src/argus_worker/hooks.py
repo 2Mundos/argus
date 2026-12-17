@@ -632,6 +632,10 @@ class NativeAttemptHooks:
             env["KUBECONFIG"] = self._installed.kubeconfig
         else:
             env.pop("KUBECONFIG", None)
+        # `argus-task attach` finds the file bridge here; its default is the retired
+        # NanoClaw `/workspace/agent`. Files may come from the task checkout only.
+        env["ARGUS_TASK_BRIDGE_DIR"] = self.group_dir
+        env["ARGUS_TASK_ATTACH_ROOTS"] = self.session_workdir() or self.group_dir
         if bridge := self.git_bridge_dir():
             env[GIT_BRIDGE_ENV] = bridge
         else:
