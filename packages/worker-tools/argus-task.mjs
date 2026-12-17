@@ -1218,7 +1218,7 @@ function commitActionFor(env) {
 }
 
 /** The next step for an error with no specific one, by code; emitted as `action`. */
-function defaultAction(error) {
+function defaultAction(error, env = process.env) {
   if (typeof error?.action === "string") return error.action;
   switch (error?.code) {
     case "usage":
@@ -1228,7 +1228,7 @@ function defaultAction(error) {
     case "git_failed":
       return "run `git status` and `git fetch origin`, fix what they report, then run `argus-task deliver` again";
     case "dirty_worktree":
-      return COMMIT_ACTION;
+      return commitActionFor(env);
     case "network_error":
     case "server_error":
     case "rate_limited":
@@ -1300,11 +1300,26 @@ const SYNC_SIGNATURES = [
   { pattern: /No module named 'prometheus_client'/, commands: [UV_SYNC] },
   { pattern: /ModuleNotFoundError: No module named 'argus_\w+'/, commands: [UV_SYNC] },
   { pattern: /Failed to spawn: `(?:ruff|ty|pytest)`/, commands: [UV_SYNC] },
-  { pattern: /\bbiome: not found/, commands: [PNPM_INSTALL] },
-  { pattern: /\btsc: not found/, commands: [PNPM_INSTALL] },
-  { pattern: /\bvitest: not found/, commands: [PNPM_INSTALL] },
-  { pattern: /\bvite: not found/, commands: [PNPM_INSTALL] },
-  { pattern: /\bopenapi-typescript: not found/, commands: [PNPM_INSTALL] },
+  {
+    pattern: /\b(?:biome: not found|Command "biome" not found)/,
+    commands: [PNPM_INSTALL],
+  },
+  {
+    pattern: /\b(?:tsc: not found|Command "tsc" not found)/,
+    commands: [PNPM_INSTALL],
+  },
+  {
+    pattern: /\b(?:vitest: not found|Command "vitest" not found)/,
+    commands: [PNPM_INSTALL],
+  },
+  {
+    pattern: /\b(?:vite: not found|Command "vite" not found)/,
+    commands: [PNPM_INSTALL],
+  },
+  {
+    pattern: /\b(?:openapi-typescript: not found|Command "openapi-typescript" not found)/,
+    commands: [PNPM_INSTALL],
+  },
   { pattern: /ERR_PNPM_NO_OFFLINE_TARBALL/, commands: [PNPM_INSTALL] },
   { pattern: /Network connectivity is disabled/, commands: [UV_SYNC, PNPM_INSTALL] },
 ];
@@ -1579,8 +1594,8 @@ async function deliver(api, o, ctx) {
     if (changed.length)
       throw failure(
         "dirty_worktree",
-        `${changed.length} changed path(s) block the rebase: ${changed.slice(0, 5).join(", ")}; ${COMMIT_ACTION}`,
-        COMMIT_ACTION,
+        `${changed.length} changed path(s) block the rebase: ${changed.slice(0, 5).join(", ")}; ${commitAction}`,
+        commitAction,
       );
     try {
       git(["rebase", "--quiet", "FETCH_HEAD"], cwd);
@@ -3362,7 +3377,7 @@ export async function main(argv, env = process.env, io = {}) {
       return BRIDGE_REFUSED.has(error.code) ? EXIT.not_ready : EXIT.error;
     }
     stderr.write(
-      `${JSON.stringify({ error: { ...errorPayload(error), action: defaultAction(error) } })}\n`,
+      `${JSON.stringify({ error: { ...errorPayload(error), action: defaultAction(error, env) } })}\n`,
     );
     return error instanceof GiteaError && error.code === "usage" ? EXIT.usage : EXIT.error;
   }

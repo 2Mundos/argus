@@ -2095,6 +2095,11 @@ describe("deliver", () => {
     ["a missing workspace package", "ModuleNotFoundError: No module named 'argus_core'", UV],
     ["a missing ruff in uv venv", "error: Failed to spawn: `ruff`", UV],
     ["a missing biome", "sh: 1: biome: not found", PNPM],
+    [
+      "a missing biome (pnpm exec)",
+      'ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL  Command "biome" not found',
+      PNPM,
+    ],
     ["a missing tsc", "sh: 1: tsc: not found", PNPM],
     ["a missing vitest", "sh: 1: vitest: not found", PNPM],
     ["a missing vite", "sh: 1: vite: not found", PNPM],
@@ -2566,6 +2571,38 @@ describe("commit and bridged deliver", () => {
       }
     };
   }
+
+  it("dirty_worktree under the git bridge recommends argus-task commit", async () => {
+    const dir = makeGitBridge();
+    const work = mkdtempSync(join(scratch, "bridged-dirty-"));
+    execFileSync(gitBin, ["init", "-q", "-b", "argus/task-12345678"], { cwd: work });
+    writeFileSync(join(work, "a.txt"), "base\n");
+    execFileSync(gitBin, ["add", "a.txt"], { cwd: work });
+    execFileSync(
+      gitBin,
+      ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init"],
+      { cwd: work },
+    );
+    writeFileSync(join(work, "a.txt"), "wip\n");
+    let err = "";
+    const code = await main(
+      ["deliver", "--title", "Bridged dirty"],
+      {
+        ...process.env,
+        ...ENV,
+        ARGUS_GIT_BRIDGE_DIR: dir,
+      },
+      {
+        cwd: work,
+        stderr: { write: (s) => {
+          err += s;
+        } },
+      },
+    );
+    assert.notEqual(code, EXIT.ok);
+    assert.equal(JSON.parse(err).error.code, "dirty_worktree");
+    assert.match(JSON.parse(err).error.action, /argus-task commit/);
+  });
 
   it("validates commit CLI arguments and fails closed without a host bridge (read-only)", async () => {
     const missingMsg = await run(["commit", "--all"]);
