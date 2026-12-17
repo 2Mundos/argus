@@ -16,7 +16,10 @@ as a private copy. It reuses downloads only. Installed trees (`.venv`,
 `node_modules`), credentials, registry auth config and any writable cache stay
 per attempt. For ecosystems a project declares, 3.6 additionally prepares a
 locked store once per lockfile digest in an isolated prep container, so a
-session with no network to the package index can still install offline.
+session whose package index is unreachable or untrusted can still install offline. A
+session behind the credential proxy does have a TLS path to public indexes (an opaque
+tunnel, see [native worker](native-worker.spec.md)); an undeclared ecosystem installs
+cold through it.
 
 It is separate from [task workspace](task-workspace.spec.md) retention and
 [workspace cleanup](workspace-cleanup.spec.md): the store lives outside the

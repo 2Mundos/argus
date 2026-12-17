@@ -129,6 +129,30 @@ def test_claude_mode_b_connect_uses_sentinel_and_requires_connect_proxy() -> Non
     assert w.env["GIT_HTTP_PROXY_AUTHMETHOD"] == "basic"
 
 
+def test_proxy_ca_keeps_public_roots_and_verification() -> None:
+    """uv reads SSL_CERT_FILE as its whole trust store, so the proxy CA alone breaks
+    every opaquely tunnelled host; SSL_CERT_DIR keeps the public roots. Nothing
+    turns verification off."""
+    on = wiring.base_env(
+        ProxySettings(connect_url="http://a:b@h:1", ca_file="/etc/argus/proxy-ca.pem")
+    )
+    assert on["SSL_CERT_FILE"] == "/etc/argus/proxy-ca.pem"
+    assert on["SSL_CERT_DIR"] == wiring.SYSTEM_CERT_DIR == "/etc/ssl/certs"
+    off = wiring.base_env(ProxySettings())
+    assert "SSL_CERT_DIR" not in off and "SSL_CERT_FILE" not in off
+    for env in (on, off):
+        assert not {
+            "UV_INSECURE_HOST",
+            "UV_NATIVE_TLS",
+            "SSL_NO_VERIFY",
+            "NODE_TLS_REJECT_UNAUTHORIZED",
+            "PYTHONHTTPSVERIFY",
+            "GIT_SSL_NO_VERIFY",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+        } & set(env)
+
+
 def test_codex_api_key_writes_config_toml_and_chatgpt_uses_sentinel_auth_json() -> None:
     proxy = ProxySettings(
         connect_url="http://agent-1:pw@172.17.0.1:10256",

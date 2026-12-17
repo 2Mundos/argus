@@ -66,7 +66,9 @@ of engine output and never logged.
 The worker fetches the proxy's public CA (`GET /api/proxy/ca.pem`) at startup and
 before each attempt, writes it atomically with mode 0644 to `ARGUS_PROXY_CA_DIR` and
 mounts that one file read-only at `/etc/argus/proxy-ca.pem` in every task container;
-`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and `GIT_SSL_CAINFO` point there.
+`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and `GIT_SSL_CAINFO` point there, and
+`SSL_CERT_DIR=/etc/ssl/certs` keeps the public roots readable for clients (uv) that treat
+`SSL_CERT_FILE` as their whole trust store.
 
 If the API answers `409 credential_proxy_disabled` (or `credential_proxy_not_ready`),
 a claim logs the reason, names `ARGUS_CREDENTIAL_PROXY_BIND` and

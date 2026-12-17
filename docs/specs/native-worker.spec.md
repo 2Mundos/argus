@@ -943,8 +943,14 @@ Reproduced on v0.42.0 inside a native task container:
   without network: the sanctioned paths are the per-attempt wheelhouse of the dependency cache
   (`ARGUS_DEP_CACHE_DIR`, `UV_FIND_LINKS`) and, for a declared ecosystem, its host-prepared
   cache (`UV_CACHE_DIR` at the attempt's private copy, `UV_OFFLINE=1`, `UV_FROZEN=true`;
-  dependency-cache 3.6). With both off and an empty `.venv`, `uv sync`
-  fails offline and the worker must report that as an environment finding.
+  dependency-cache 3.6). A session is not network-less: with the credential proxy on it has
+  `HTTPS_PROXY`, and a package host outside the lease's credential hosts is an opaque CONNECT
+  tunnel with the upstream's real certificate (credential-proxy §3.3). `SSL_CERT_FILE` holds
+  only the proxy CA, which uv reads as its entire trust store, so `base_env` also sets
+  `SSL_CERT_DIR=/etc/ssl/certs` (read in addition; verification stays on) and uv trusts both.
+  `UV_NATIVE_TLS` / `UV_SYSTEM_CERTS` do not help while `SSL_CERT_FILE` is set. With no
+  declared ecosystem the install is a cold download through that tunnel; an undeclared
+  ecosystem that cannot reach the index must still be reported as an environment finding.
 - **No patch hand-off.** `argus-task attach` looked for its bridge in `/workspace/agent`, which
   the native worker does not have. `container_env` now sets `ARGUS_TASK_BRIDGE_DIR` and
   `ARGUS_TASK_ATTACH_ROOTS`, `attach --diff` stores `git diff --binary <ref>` with a receipt
