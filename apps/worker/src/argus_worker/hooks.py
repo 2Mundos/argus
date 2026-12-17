@@ -62,7 +62,7 @@ from argus_worker.relays.attach import (
     ATTACH_RECEIPTS_FILE,
     ATTACH_REQUESTS_FILE,
     AttachRelay,
-    AttachStored,
+    api_store,
     reset_attach_spool,
 )
 from argus_worker.relays.changes import CHANGES_RELAY_FILE, ChangesRelay
@@ -765,32 +765,12 @@ class NativeAttemptHooks:
                 git_bridge.open()
         self._live_logs.append(live_log("delegate", file=root / TASK_LOG_RELAY_FILE))
 
-        async def store_attach(req: dict[str, Any]) -> AttachStored:
-            res = await self.client.attach(
-                task.id,
-                task.attempt,
-                str(req["name"]),
-                bytes(req["data"]),
-                "application/octet-stream",
-                role=str(req["role"]),
-            )
-            return AttachStored(
-                ok=True,
-                artifact_id=str(res.get("id") or ""),
-                name=str(res.get("name") or req["name"]),
-                role=str(res.get("role") or req["role"]),
-                bytes=int(res.get("size") or req["bytes"]),
-                sha256=str(res.get("sha256") or req["sha256"]),
-                duplicate=bool(res.get("duplicate", False)),
-                renamed=bool(res.get("renamed", False)),
-            )
-
         attach = AttachRelay(
             root,
             task.id,
             task.attempt,
             lambda: self._active == (task.id, task.attempt),
-            store_attach,
+            api_store(self.client, task.id, task.attempt),
             now=self.clock,
         )
         with contextlib.suppress(OSError):

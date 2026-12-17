@@ -14,10 +14,10 @@ from .spool import (
     SpoolRelay,
     SpoolRequest,
     Store,
+    Stored,
     parse_request,
     reset_spool,
 )
-from .spool import Stored as AttachStored
 
 # Bridge files in the group directory; keep in step with argus-task.mjs.
 ATTACH_REQUESTS_FILE = "argus-task-attach.jsonl"
@@ -77,6 +77,34 @@ def reset_attach_spool(directory: Path | str) -> Path:
     return reset_spool(directory, ATTACH_SPOOL_DIR)
 
 
+def api_store(client: Any, task_id: str, attempt: int) -> Store:
+    """The `store` that uploads the spooled bytes as an artifact of the attempt. A
+    request without a role stays role-less: no `role` query param, and the receipt
+    carries the role the API recorded (None when it recorded none)."""
+
+    async def store(req: dict[str, Any]) -> Stored:
+        res = await client.attach(
+            task_id,
+            attempt,
+            str(req["name"]),
+            bytes(req["data"]),
+            "application/octet-stream",
+            role=req["role"],
+        )
+        return {
+            "ok": True,
+            "artifact_id": str(res.get("id") or ""),
+            "name": str(res.get("name") or req["name"]),
+            "role": res.get("role") or req["role"],
+            "bytes": int(res.get("size") or req["bytes"]),
+            "sha256": str(res.get("sha256") or req["sha256"]),
+            "duplicate": bool(res.get("duplicate", False)),
+            "renamed": bool(res.get("renamed", False)),
+        }
+
+    return store
+
+
 class AttachRelay(SpoolRelay):
     """Serves attach requests for the claimed task and attempt. `store` records the
     artifact (and maps the API's errors to a refusal)."""
@@ -99,7 +127,7 @@ class AttachRelay(SpoolRelay):
     def _build(self, rec: dict[str, Any], base: SpoolRequest) -> Any:
         return _build(rec, base)
 
-    def _receipt_fields(self, stored: AttachStored) -> dict[str, Any]:
+    def _receipt_fields(self, stored: Stored) -> dict[str, Any]:
         return {
             "artifact_id": stored["artifact_id"],
             "name": stored["name"],
@@ -125,8 +153,8 @@ __all__ = [
     "ATTACH_STATUS_FILE",
     "AttachRelay",
     "AttachRequest",
-    "AttachStored",
     "Refusal",
+    "api_store",
     "parse_attach_request",
     "reset_attach_spool",
 ]
