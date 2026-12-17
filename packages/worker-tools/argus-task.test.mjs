@@ -2594,9 +2594,11 @@ describe("commit and bridged deliver", () => {
       },
       {
         cwd: work,
-        stderr: { write: (s) => {
-          err += s;
-        } },
+        stderr: {
+          write: (s) => {
+            err += s;
+          },
+        },
       },
     );
     assert.notEqual(code, EXIT.ok);
