@@ -908,6 +908,9 @@ identified four gaps and their ownership boundaries:
    `argus-task.mjs` fails closed with `pre_push_unavailable` on unusable `gitleaks` probes or
    missing/Corepack-shim runtime binaries while keeping workspace-sync and offline-network
    diagnostics distinct.
+   A session with no network to the package index cannot run that bootstrap, so the gate
+   fails closed there by design; only an operator-declared `pnpm` and a host-prepared
+   dependency layer could change that ([finding](../reports/2026-12-17.native-deliver-gate-offline.ref.md)).
 4. **CI and release gates.** `.github/workflows/quality.yaml` (`worker-agent` job) builds
    derived Argus project runtimes from `argus-worker-agent:ci` for both the deployed
    declaration (`python 3.13`, `node 22`, `git`, required `chromium`, `gitleaks 8.30.1`)

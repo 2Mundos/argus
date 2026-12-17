@@ -430,6 +430,9 @@ why you are here.
   delivery gate and fallback command/version inventory, ownership boundaries (base image vs.
   project layer vs. lockfile bootstrap), before/after effective project runtime evidence, and
   CI/release regression gates
+- [Native deliver gate in a no-network session (2026-12-17)](reports/2026-12-17.native-deliver-gate-offline.ref.md) —
+  why `argus-task deliver` cannot run its pre-push gate without a synced workspace and pnpm, what no repo
+  change can fix, and the narrowest proposals
 - [Credential proxy 495/502 diagnosis (2026-12-14)](reports/2026-12-14.credential-proxy-495-502.ref.md) —
   CONNECT 495 vs 502 codes, chatgpt.com TLS path, preflight 502 evidence vs retry policy, and
   proxy log fields for upstream failures
