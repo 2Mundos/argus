@@ -1,5 +1,5 @@
 ---
-status: draft
+status: implemented
 created: 2026-12-08
 updated: 2026-12-16
 ---
@@ -8,26 +8,19 @@ updated: 2026-12-16
 
 # 1. Purpose and Scope
 
-Argus currently runs workers through a source-level integration into a pinned
+Argus previously ran workers through a source-level integration into a pinned
 third-party NanoClaw checkout (`qwibitai/nanoclaw@8fbacc91b6e2`) paired with a
-pinned OneCLI 1.42.0 gateway and PostgreSQL 18 container
-([local workers](local-workers.spec.md), [worker launch](worker-launch.spec.md)).
-That integration has grown to over 105k lines across `integrations/nanoclaw/`
-(including 17 patch scripts against upstream internals), forces a nested
-host-container topology (`nanoclaw-socket` mounting `/var/run/docker.sock` or
-`nanoclaw-sandbox` running an inner `sysbox` Docker daemon), enforces a
-56-character `instances_root` Unix-socket path limit, and pulls PostgreSQL into
-an otherwise single-node SQLite system ([single node](single-node.spec.md)).
+pinned OneCLI 1.42.0 gateway and PostgreSQL 18 container. That integration grew
+to over 105k lines across `integrations/nanoclaw/` (including 17 patch scripts
+against upstream internals), forced a nested host-container topology
+(`nanoclaw-socket` mounting `/var/run/docker.sock` or `nanoclaw-sandbox` running
+an inner `sysbox` Docker daemon), enforced a 56-character `instances_root`
+Unix-socket path limit, and pulled PostgreSQL into an otherwise single-node
+SQLite system ([single node](single-node.spec.md)).
 
-An import audit shows that Argus already owns over 90% of the worker behaviour:
-registration, heartbeats, claim and reply fencing, task workspaces, checkpoints,
-workspace recovery and cleanup, task inputs, MCP and Kubernetes task
-integrations, spool relays, delivery verification, `argus-task`, `argus-delegate`,
-and security hooks.
-
-This spec defines the replacement **first-party native worker runtime**
+This spec defines the **first-party native worker runtime**
 (`apps/worker/`, Python 3.12 in the `uv` workspace) and the phased retirement of
-NanoClaw and OneCLI:
+NanoClaw and OneCLI (completed through Phase 6):
 
 - A **host-native Python 3.12 worker supervisor** (`apps/worker/`, entrypoint
   `argus-worker`) running directly on the Docker host and spawning unprivileged,
@@ -605,8 +598,8 @@ functional until Phase 6:
    with a visible reason, so re-adding the engine later needs no re-import.
    `argus worker remove --purge` retains cleanup of leftover `argus-onecli*`
    containers and volumes from older installs.
-   *Progress (2026-12-16, Phase 6 tasks 1/4, 2/4, and 3/4):*
-   - Phase 6 (1/4) shipped in `v0.40.0`: migration `0108_retire_nanoclaw.sql`
+   *Completed (2026-12-16, Phase 6 tasks 1/4–4/4):*
+   - **1/4 (PR #759, `v0.40.0`):** migration `0108_retire_nanoclaw.sql`
      (zeroes and marks retired non-system NanoClaw pools while keeping rows
      readable; converts a NanoClaw system orchestrator pool to
      `builtin`/`inprocess`; normalizes global and per-project
@@ -615,17 +608,18 @@ functional until Phase 6:
      `events`, and `model_executions` rows; idempotent on re-run), Copilot
      never-lease (`NEVER_LEASED_PROVIDERS`) and `copilot_retired` route skips,
      and self-contained `purge_onecli_leftovers` in `deploy/argus`.
-   - Phase 6 (2/4) deleted NanoClaw: `integrations/nanoclaw/`,
+   - **2/4 (PR #761, `v0.41.0`):** deleted `integrations/nanoclaw/`,
      `deploy/nanoclaw-host/`, `RuntimeKind.NANOCLAW`, `NanoclawOptions`,
      `ARGUS_NANOCLAW_*`, and NanoClaw fleet, orchestrator, dashboard, launcher,
      CI, and release paths, keeping loader tolerance, Copilot account
      storage/notice, and `argus worker remove --purge`.
-   - Phase 6 (3/4) deleted `apps/api/src/argus_api/fleet/onecli_cleanup.py`,
+   - **3/4 (PR #766):** deleted `apps/api/src/argus_api/fleet/onecli_cleanup.py`,
      `ARGUS_ONECLI_CLEANUP_*`, and `argus_core.fleet.onecli_url_ok`, keeping
      self-contained `argus worker remove --purge` cleanup, and marked
      [onecli-cleanup.spec.md](onecli-cleanup.spec.md) `superseded`.
-   - Remaining for Phase 6: close `native-worker.spec.md` and
-     `credential-proxy.spec.md` (4/4).
+   - **4/4 (this PR):** closed `native-worker.spec.md`,
+     [credential-proxy.spec.md](credential-proxy.spec.md), and the remaining §6
+     specs with honest verification boundaries.
    *Owner waiver (2026-12-15, Pedro):* the Phase 6 start condition (one release
    cycle after the default flip, item 6) is waived by the owner on 2026-12-15.
    The default flip shipped in v0.37.0 (#743); v0.39.0 is the current release;
@@ -673,10 +667,12 @@ The worker enables the Codex bwrap profile only when `ARGUS_WORKER_CODEX_BWRAP=1
 (`apps/worker/src/argus_worker/config.py`, `runner.py`), and the launcher is what
 sets it:
 
-1. `native_worker_start` (`deploy/argus`) resolves the seccomp file from the
-   installed checkout of the running release,
-   `$ARGUS_DATA_HOME/nanoclaw/<version>/src/security/argus-codex-worker.seccomp.json`.
-   The path is never hardcoded or repository-relative.
+1. `prepare_native_workers` (`deploy/argus`) extracts
+   `/usr/local/lib/argus/argus-codex-worker.seccomp.json` from the release's
+   `argus-worker-agent` image into
+   `$ARGUS_DATA_HOME/security/<version>/argus-codex-worker.seccomp.json`, and
+   `native_worker_start` resolves that versioned file. The path is never
+   hardcoded or repository-relative.
 2. It validates the file: readable, a JSON object, non-empty `syscalls`, and a
    denying `defaultAction`. Only then does the generated `worker.env` (mode 0600)
    gain `ARGUS_WORKER_CODEX_BWRAP='1'` and `ARGUS_WORKER_SECCOMP='<absolute path>'`,
@@ -723,9 +719,6 @@ after merge on a host that has the profile loaded.
   a `0700` task workspace. Worker-side checkpoints and restores are not affected. No
   fix is chosen (run preserve as the host user, or give the API container the
   launcher's uid).
-- When Phase 6 runs `NNNN_retire_nanoclaw.sql`, should retired `nanoclaw` pool
-  rows remain visible read-only in the Pools archive view or be soft-archived
-  with a one-click "recreate as native worker" action?
 
 # 5. Constraints
 
@@ -913,74 +906,58 @@ identified four gaps and their ownership boundaries:
    `deploy/worker-agent/engines/probe-argus-delivery.sh` offline as `uid=1000` (including
    negative missing-browser and missing-`gitleaks` checks, preinstalled-browser preservation,
    and the isolated sandbox-ON headless Chromium smoke via `deploy/browser-helper/smoke.mjs`).
-   `.github/workflows/release.yaml` gates both `argus-nanoclaw-agent` and
-   `argus-worker-agent` pushes per architecture on `probe-worker-tools.sh` (enforced by
-   `scripts/test_release_workflow.py`).
+   `.github/workflows/release.yaml` gates `argus-worker-agent` pushes per
+   architecture on `probe-worker-tools.sh` (enforced by
+   `scripts/test_release_workflow.py`; `argus-nanoclaw-agent` was removed in
+   Phase 6).
 
 ## Verification boundary
 
 - Commands:
-  - Phase 0 (this draft): `python3 scripts/check_specs.py`,
-    `python3 scripts/validate_docs.py`, `python3 scripts/check_paths.py --all`,
-    `python3 scripts/validate_language.py`.
-  - Phases 1–6 (when built): `make check`, `pytest apps/worker/tests`,
-    `deploy/worker-agent` build + `probe-worker-tools.sh`,
-    `uv run python packages/worker-tools/security/acceptance.py`,
-    `make integrations-acceptance`, and `make openapi`.
+  - `make check` (`ruff`, `ty`, `biome`, `tsc`, `pytest`, `pnpm test`,
+    `validate_docs.py`, `check_specs.py`, `check_paths.py --all`,
+    `validate_language.py`, `check_tests.py --strict`, `openapi-check`)
+  - `make credential-isolation ARGS=--self-test` (and `--image argus-worker-agent:ci`
+    in CI `worker-agent`)
+  - `deploy/worker-agent/build.sh` + `probe-worker-tools.sh` +
+    `probe-argus-delivery.sh` (CI `worker-agent` job)
+  - `make integrations-acceptance`
 - Verified:
-  - Phase 0 verifies spec structure, frontmatter, index reachability, path
-    policy, and English-only prose.
-  - Phase 1b: the `worker-agent` CI job builds `deploy/worker-agent/Dockerfile` as
-    `argus-worker-agent:ci` (build-time checks: command guard, commit attribution,
-    managed settings, required binaries, each CLI's `--version`) and runs
-    `probe-worker-tools.sh` against it. Nothing runs on the image.
-  - Phase 3c: `uv run pytest apps/worker/tests` verifies every kept engine
-    adapter's env/mount wiring (opaque proxy tokens/sentinels only), command
-    arguments, guard/sandbox/hook-trust enforcement, Copilot refusal, `dsh`
-    gating, and quota/auth/usage parity against the recorded fixtures in
-    `packages/worker-tools/fixtures/`.
-  - Task checkout (3.1): `apps/worker/tests/test_native_checkout.py` runs the
-    loop, hooks, session factory, Claude adapter and real host git against a local
-    bare repository, with a fake API and Docker; `test_mode_a_e2e.py` pushes from
-    the host-populated checkout through the real Credential Proxy to a fake forge.
-    No real container, forge, provider or deployed worker was run by these tests,
-    and only the Claude adapter's working directory is asserted at the `docker exec`
-    boundary. They run with the command guard off and a fake CLI, so they say nothing
-    about the guard. Claim loss and git cancellation are
-    covered by `test_loop_hooks.py` and `test_native_checkout.py`, the latter with a
-    real hanging `git fetch` helper.
-  - Repository settings (3.1): offline, with a fake model, in a locally built
-    `argus-worker-agent` with Claude Code 2.1.341, all eight cases of
-    `claude_project_settings.py` pass; in the released v0.32.3 image (2.1.296) the
-    four `env` cases fail. This is not a live provider turn or a deployed worker.
-  - Guarded Codex commit, delivery & mediated read bridge (3.11):
-    `apps/worker/tests/test_relays_git_bridge.py` (real git repositories, positive
-    commit/sync/publish/forge_read, signed-storage log redirects, `on_pr_published` hook,
-    separate read/write quotas, attribution parity, negative read-only/config/hooks/path/
-    branch/workspace/symlink/allowlist/wrong-repo/redirect/oversize/transport/timeout
-    tests), `apps/worker/tests/test_relays_task_signals.py` (read-only `.git`
-    `waiting.json` fallback + symlink rejection),
-    `apps/worker/tests/sessions/test_codex.py` (initial/resumed read-only vs write flags,
-    `config.toml` validation, plus real pinned `codex-cli 0.162.1` `app-server`
-    `config/read` + `config/batchWrite` hook-trust preservation),
-    `apps/worker/tests/test_mode_a_e2e.py` (`test_mode_a_codex_readonly_dot_git_commit_and_deliver_pr_green`,
-    `test_mode_a_codex_mediated_ci_observation_and_pr_ready_under_seccomp_eperm` — which
-    reproduces unbridged `EPERM` under kernel Landlock RO `.git` + kernel seccomp BPF
-    `connect(2) -> EPERM`, then runs real `argus-task.mjs` `commit`, `deliver`,
-    pending-to-green `wait ci --all`, `pr-ready`, stale-head/wrong-repo/`ci-digest`
-    checks, and autonomous `pr_green` completion without operator reconciliation or
-    steering — and `test_mode_a_codex_read_only_task_cannot_commit`; the forge, model and
-    Codex CLI are fakes, and kernel Landlock+seccomp models bwrap's `.git` RO and network
-    denial rather than running real `bwrap`),
-    `apps/api/tests/test_delivery_projection_refresh.py` (`completion_refresh` fresh
-    live forge read bypassing cached `pr_opened` pending snapshot), and
-    `packages/worker-tools/argus-task.test.mjs`. Running `test_mode_a_e2e.py` on a
-    clean checkout or extracted release archive outside `argus-worker-agent` requires
-    `pnpm install` first so `gitea-api.mjs` can resolve `undici`.
+  - Unit, integration, and CI verification across `packages/core`, `apps/api`,
+    `apps/worker`, `apps/dashboard`, `packages/worker-tools`, and `scripts/`
+    (including launcher seccomp extraction, wheelhouse venv swap, `worker
+    remove --purge`, and migration `0108_retire_nanoclaw.sql` + pre-migration
+    loader tolerance).
+  - `worker-agent` CI job: builds `deploy/worker-agent/Dockerfile` as
+    `argus-worker-agent:ci` (command guard, commit attribution, managed
+    settings, required binaries, each CLI's `--version`), runs
+    `probe-worker-tools.sh`, `claude_project_settings.py`,
+    `make credential-isolation ARGS="--self-test --image argus-worker-agent:ci"`,
+    and `probe-argus-delivery.sh --from-base argus-worker-agent:ci`.
+  - Engine adapters (`apps/worker/tests`): env/mount wiring (opaque proxy
+    tokens/sentinels only), command arguments, guard/sandbox/hook-trust
+    enforcement, Copilot refusal, `dsh` gating, and quota/auth/usage parity
+    against `packages/worker-tools/fixtures/`.
+  - Task checkout and delivery (`test_native_checkout.py`, `test_mode_a_e2e.py`,
+    `test_mode_b_e2e.py`, `test_relays_git_bridge.py`,
+    `test_relays_task_signals.py`, `sessions/test_codex.py`,
+    `test_delivery_projection_refresh.py`): real host git, real Credential
+    Proxy, Landlock + seccomp guarded Codex commit/deliver/mediated `forge_read`,
+    and pinned `codex-cli 0.162.1` `app-server` hook-trust preservation against
+    local fake upstreams/forges.
+  - Repository settings (3.1): all eight cases of `claude_project_settings.py`
+    pass offline with Claude Code 2.1.341 inside `argus-worker-agent`.
+  - Live deployment smoke: upgraded the live single-node install to `v0.40.0`
+    (`0108_retire_nanoclaw.sql` applied, `native-worker` active, legacy
+    NanoClaw containers removed, owner smoke test passed) and `v0.41.0`
+    (NanoClaw removed).
 - Not verified:
-  - Phase 1a/1b image in a live container; Phases 3d/3e; Credential Proxy
-    engine parity across live providers and real Docker, Python worker dogfooding
-    parity (at least 50 real tasks), security acceptance, live Bubblewrap mount enforcement
-    under `argus-codex-worker` AppArmor/seccomp (blocked in worker containers where
-    `unshare -U`, Docker, and `apparmor_parser` are unavailable), and launcher
-    upgrade/migration all remain to be verified on a Docker host with the profile loaded.
+  - The 50-task Phase 4 live parity run and full release cycle were explicitly
+    waived by the owner on 2026-12-15 (3.6 item 7); this spec does not claim
+    either occurred.
+  - Full live-provider parity across every engine (`cursor`, `agy`, `muse`,
+    `opencode`, `codex`, `claude`) against real external provider endpoints.
+  - Live Bubblewrap mount enforcement under `argus-codex-worker` AppArmor +
+    seccomp on a Docker host with the profile loaded (`native-codex-proof.sh --run`).
+  - Docker Desktop (`host.docker.internal:10256`) proxy addressing (remains
+    explicitly refused).

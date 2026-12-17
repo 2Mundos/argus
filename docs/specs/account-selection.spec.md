@@ -10,18 +10,17 @@ updated: 2026-12-16
 
 Which provider account a worker leases is decided **globally, by priority and
 actual availability**, never by a provider list configured on a pool or a worker.
-Scope: the lease and exhaustion-fallback ranking in `apps/api`, the pool/worker
-configuration that used to carry provider lists, the engine router, and the
-NanoClaw channel (engine and executor leases, model policy, `argus-delegate`).
-Builds on [worker lifecycle 3.9](worker-lifecycle.spec.md); supersedes its
-provider-order wording and the Codex-primary lease order of
+Scope: the lease and exhaustion-fallback ranking in `apps/api`, the engine
+router, and the native worker (`apps/worker`: engine and executor leases, model
+policy, `argus-delegate`). Builds on [worker lifecycle 3.9](worker-lifecycle.spec.md);
+supersedes its provider-order wording and the Codex-primary lease order of
 [Codex accounts](codex-accounts.spec.md).
 
 # 2. Non-Goals
 
 No new quota model, no priority editing UI, no provider-specific scoring, no
-preemption of running work, and no change to credential storage, OneCLI secret
-isolation or sandbox/TLS restrictions.
+preemption of running work, and no change to credential storage, Credential Proxy
+secret isolation, or sandbox/TLS restrictions.
 
 # 3. Decisions Made
 
@@ -49,42 +48,35 @@ isolation or sandbox/TLS restrictions.
   role); retired providers (`copilot`, [Copilot accounts](copilot-accounts.spec.md))
   stay stored, listed and deletable, but are never leased for any role
   (`NEVER_LEASED_PROVIDERS`). The lease request may carry `runtime_providers`: what the leasing
-  runtime can technically apply (for NanoClaw, the providers with a vault
-  mapping; engines exclude executor-only ones). It is required and non-empty
-  for credential delivery, and narrows eligibility, never orders it. The optional
-  `credential_kinds` (`api_key`, `subscription`) narrows the same way. The
-  built-in orchestrator sends `["api_key"]` so it never receives a credential
-  issued to a CLI ([built-in orchestrator](builtin-orchestrator.spec.md) 3.4). The
-  old `providers` field is accepted and ignored. Every credential-bearing lease is
-  bound to `task_id` and `attempt` and requires that task to be currently claimed
-  by the caller with an unexpired lease. The one exception is the internal
-  orchestrator's engine: an agent of the system pool may omit both (only for
-  `role: engine`) on the lease, `exhausted` and `auth-rejected`, since it runs
-  conversations, not tasks
+  runtime can technically apply (for `argus-worker`, the providers wired through
+  the Credential Proxy; engines exclude executor-only ones). It is required and
+  non-empty for credential delivery, and narrows eligibility, never orders it.
+  The optional `credential_kinds` (`api_key`, `subscription`) narrows the same
+  way. The built-in orchestrator sends `["api_key"]` so it never receives a
+  credential issued to a CLI ([built-in orchestrator](builtin-orchestrator.spec.md)
+  3.4). The old `providers` field is accepted and ignored. Every
+  credential-bearing lease is bound to `task_id` and `attempt` and requires that
+  task to be currently claimed by the caller with an unexpired lease. The one
+  exception is the internal orchestrator's engine: an agent of the system pool
+  may omit both (only for `role: engine`) on the lease, `exhausted` and
+  `auth-rejected`, since it runs conversations, not tasks
   ([internal orchestrator](internal-orchestrator.spec.md) 3.1); any other caller
-  gets `422`. NanoClaw claims first, then leases and
-  applies the engine credential; it does not fetch credentials while idle. An
-  operator release of the task ([worker lifecycle](worker-lifecycle.spec.md) 3.3)
-  ends the holder's account leases (`task_released`) unless it holds another
-  claim, and the released pair fails every one of these checks with `409`.
+  gets `422`. Native workers claim with `credential_delivery: "proxy"` so leases
+  are bound to the claimed attempt and carry opaque proxy tokens rather than raw
+  secrets; workers never fetch credentials while idle. An operator release of
+  the task ([worker lifecycle](worker-lifecycle.spec.md) 3.3) ends the holder's
+  account leases (`task_released`) unless it holds another claim, and the
+  released pair fails every one of these checks with `409`.
 - **Exhaustion and recovery use the same ranking.** After
   `POST /accounts/{id}/exhausted` the remaining usable accounts are ranked
   globally; the previous provider gets no preference. The response contains
-  next-account metadata only, never a credential; the worker obtains the secret
-  through the task-bound lease endpoint. A recovered or newly added
+  next-account metadata only, never a credential; the worker obtains the opaque
+  proxy lease through the task-bound lease endpoint. A recovered or newly added
   higher-priority account is considered by the **next lease**; a held lease is
-  never preempted. The NanoClaw channel re-evaluates accounts only for a claimed
-  task (at most once a minute) and rotates (OneCLI secret, harness, stopped
-  containers) only when Argus returns a different account.
-- **Pool and worker provider lists are retired.** `nanoclaw.account_providers`,
-  `nanoclaw.executor_providers`, `ARGUS_NANOCLAW_ACCOUNT_PROVIDERS`,
-  `ARGUS_NANOCLAW_EXECUTOR_PROVIDERS`, `ARGUS_ACCOUNT_PROVIDERS` and
-  `ARGUS_EXECUTOR_PROVIDERS` no longer exist in the schema, REST/MCP or the
-  provisioning scripts. Persisted pools that still carry the keys have them
-  dropped when read; a worker that still has the env set logs a warning and
-  ignores the values (the legacy `ARGUS_ACCOUNT_PROVIDERS` only counts as
-  "account leasing on"). Account leasing in NanoClaw is on whenever `ONECLI_URL`
-  is set, which the fleet always does.
+  never preempted.
+- **Pool and worker provider lists are retired.** Legacy pool/worker provider
+  lists (`ARGUS_ACCOUNT_PROVIDERS`, `ARGUS_EXECUTOR_PROVIDERS`, and the retired
+  NanoClaw equivalents) no longer exist in the schema, REST/MCP, or launcher.
 - **Engine, executor and model policy follow the leased account.** The channel
   selects the harness from the engine account's provider. The executor lease is
   the best usable account for a delegated CLI across all runtime-supported

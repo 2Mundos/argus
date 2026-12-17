@@ -53,7 +53,7 @@ with scopes `global` and `project`. The value is:
       {
         "id": "direct-local",
         "mode": "single",
-        "runtime": "nanoclaw",
+        "runtime": "worker",
         "harness": {
           "adapter": "claude",
           "provider": "local",
@@ -64,7 +64,7 @@ with scopes `global` and `project`. The value is:
       {
         "id": "local-with-opencode",
         "mode": "paired",
-        "runtime": "nanoclaw",
+        "runtime": "worker",
         "harness": {
           "adapter": "claude",
           "provider": "local",
@@ -128,48 +128,46 @@ selectors, including a single-layer first choice and mixed fallback modes.
 
 `runtime` identifies the worker execution adapter; `harness.adapter` identifies
 its client/agent loop; `provider` identifies the account lane. Thus
-`nanoclaw` + `claude` + `local` means the existing local harness transport, not
+`worker` + `claude` + `local` means the local harness transport, not
 Anthropic service, not a model named Claude, and not a standalone OpenCode loop.
 
-`runtime` accepts `nanoclaw` and `worker` (the native worker, [native
-worker](native-worker.spec.md) §3.3). Live settings writes never rewrite a stored
-`nanoclaw` value to `worker`; upgrade migration `0108_retire_nanoclaw.sql`
-normalizes stored global and per-project `execution.chains` once (`"runtime":
-"nanoclaw"` to `"worker"` and `"nanoclaw:*"` capability prefixes to
-`"worker:*"`). Alternatives that name `copilot` as harness or executor still
-save with a warning and are skipped at admission with `copilot_retired` in route
-skips (visible in `GET /api/tasks/{id}/route` and the dashboard Execution route
-disclosure) and excluded from claim eligibility and independent review. The
-capability id is `<runtime>:<role>:<adapter>:<provider>`, so a
-`worker` alternative requires `worker:*` ids and a `nanoclaw` one still
-requires `nanoclaw:*`; agents advertise either family and the claim keeps both
-(`is_execution_capability`). The engines catalog still lists the NanoClaw ids
-only until a worker can run. `review.chains` no longer exists (migration 0089);
+`runtime` accepts `"worker"` (the native worker, [native
+worker](native-worker.spec.md) §3.3). Upgrade migration
+`0108_retire_nanoclaw.sql` normalized stored global and per-project
+`execution.chains` (`"runtime": "nanoclaw"` to `"worker"` and `"nanoclaw:*"`
+capability prefixes to `"worker:*"`), and loader tolerance
+(`normalize_legacy_chain_data`) normalizes pre-migration snapshots on read while
+writes accept `"worker"` only. Alternatives that name `copilot` as harness or
+executor still save with a warning and are skipped at admission with
+`copilot_retired` in route skips (visible in `GET /api/tasks/{id}/route` and the
+dashboard Execution route disclosure) and excluded from claim eligibility and
+independent review. The capability id is `<runtime>:<role>:<adapter>:<provider>`
+(`worker:*`; `is_execution_capability` also recognizes historical `nanoclaw:*`
+ids for loader tolerance). `review.chains` no longer exists (migration 0089);
 the independent reviewer walks `execution.chains`, so one setting covers both.
 
-The initial implementation targets these existing adapter combinations:
+Supported adapter combinations:
 
 | Runtime | Harness adapter | Account provider | Single | Paired |
 | --- | --- | --- | --- | --- |
-| NanoClaw | `claude` | `anthropic` | target | target |
-| NanoClaw | `claude` | `local` | target | target |
-| NanoClaw | `claude` | `custom` | target | target |
-| NanoClaw | `codex` | `openai` | target | target |
-| NanoClaw | `muse` | `muse` | target | target |
-| NanoClaw | `agy` | `google` | target | target |
+| Worker | `claude` | `anthropic` | target | target |
+| Worker | `claude` | `local` | target | target |
+| Worker | `claude` | `custom` | target | target |
+| Worker | `codex` | `openai` | target | target |
+| Worker | `muse` | `muse` | target | target |
+| Worker | `agy` | `google` | target | target |
 | Any | `agent`, `opencode`, `copilot`, `dsh` | any | unsupported | not harnesses |
 
-The matrix mirrors what the NanoClaw worker runs: harness engines are `claude`
-(anthropic, local, custom), `codex` (openai), `muse` (muse), and `agy` (google);
-each provider has exactly one delegate CLI (`EXECUTOR_BY_PROVIDER` in
-`integrations/nanoclaw/argus-accounts.ts`). Intentionally unsupported, because
-the worker cannot run them: `codex` on local/custom (the Codex harness speaks
-only OpenAI), `opencode`/`agent`/`copilot`/`dsh` as harnesses (executor-only
-CLIs), and an executor adapter on a provider other than its own (for example
-`claude` on `custom`). A local harness with a `claude`, `codex`, `copilot`,
-`agy` or `muse` executor stays refused: those CLIs would run on the redirected
-local endpoint. Setup shows each adapter/provider as harness-capable or
-executor-only and disables an executor option with its reason.
+The matrix mirrors what the native worker (`apps/worker`) runs: harness engines
+are `claude` (anthropic, local, custom), `codex` (openai), `muse` (muse), and
+`agy` (google); each provider has one delegate CLI. Intentionally unsupported,
+because the worker cannot run them: `codex` on local/custom (the Codex harness
+speaks only OpenAI), `opencode`/`agent`/`copilot`/`dsh` as harnesses
+(executor-only CLIs), and an executor adapter on a provider other than its own
+(for example `claude` on `custom`). A local harness with a `claude`, `codex`,
+`copilot`, `agy` or `muse` executor stays refused: those CLIs would run on the
+redirected local endpoint. Setup shows each adapter/provider as harness-capable
+or executor-only and disables an executor option with its reason.
 | Built-in orchestrator | any | any | unsupported as task worker | unsupported |
 
 “Target” is a required adapter conformance test, **not a claim of shipped chain
@@ -474,10 +472,10 @@ it; Setup renders from it.
 
 | Role | Adapter / provider | Levels | Runtime interface | Model rules |
 | --- | --- | --- | --- | --- |
-| harness | `claude` / `anthropic` | low, medium, high, xhigh, max | NanoClaw container config `effort` → Agent SDK `query({effort})` | Claude CLI rules; unlisted models supported |
-| harness | `codex` / `openai` | low, medium, high, xhigh | NanoClaw container config `effort` → Codex app-server `model_reasoning_effort` | Codex catalogue; unlisted models unverified |
-| harness | `agy` / `google` | low, medium, high, xhigh, max | NanoClaw agy provider `effort` → ACP `session/set_config_option(thought_level)` | agy 1.5.12 model list; unlisted models unverified |
-| harness | `muse` / `muse` | low, medium, high, xhigh, max | NanoClaw muse provider `effort` | none known; all models unverified |
+| harness | `claude` / `anthropic` | low, medium, high, xhigh, max | Worker `claude --effort <level>` | Claude CLI rules; unlisted models supported |
+| harness | `codex` / `openai` | low, medium, high, xhigh | Worker `codex` `model_reasoning_effort` | Codex catalogue; unlisted models unverified |
+| harness | `agy` / `google` | low, medium, high, xhigh, max | Worker `agy --effort <level>` | agy 1.5.12 model list; unlisted models unverified |
+| harness | `muse` / `muse` | low, medium, high, xhigh, max | Worker `muse` effort option | none known; all models unverified |
 | harness | `claude` / `local`, `claude` / `custom` | unsupported | the redirect and bridge do not translate effort | — |
 | executor | `claude` / `anthropic` | low, medium, high, xhigh, max | `claude --effort <level>` | Claude CLI rules; unlisted models supported |
 | executor | `codex` / `openai` | low, medium, high, xhigh, max, ultra | `codex exec -c model_reasoning_effort="<level>"` | Codex catalogue; unlisted models unverified |
@@ -521,11 +519,10 @@ max and ultra; a harness level is always also within the harness set.
   It travels in the alternative: claim snapshot, candidates, `review` routes,
   `task.execution_route_selected` and every fallback alternative keep the level
   configured for that alternative, never the previous one's.
-- NanoClaw applies the harness level to the group container config with the
-  model, restarting the session when either changes, and restores the operator's
-  previous value when a later route omits effort. `argus-delegate` adds the
-  executor flag above and refuses an effort for an adapter without an interface.
-  Both re-check the set and refuse an unknown level rather than ignoring it.
+- The native worker (`apps/worker`) applies the harness effort to the session
+  adapter for each attempt, and `argus-delegate` adds the executor flag above
+  and refuses an effort for an adapter without an interface. Both re-check the
+  set and refuse an unknown level rather than ignoring it.
 - This is the configured level. No adapter reports the level it applied, so
   observed effort is recorded as unknown (`null`), never as the configured value.
 - Author exclusion in independent review compares provider, model and account
