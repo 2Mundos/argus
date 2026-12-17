@@ -3239,8 +3239,8 @@ Nothing to change: when the task allows a no-op (allow_noop) and the correct res
 no branch; send COMPLETE with data {"outcome":"noop","reason":"...","evidence":["<command and what it showed>"]}. Both
 reason and evidence are required, and it is refused when a PR, pushed branch or WIP exists.
 \`wait\` returns after at most the cap with exit 10: that is not a failure, run the same command again.
-There is no completion subcommand: your final reply is the completion (plain text, then the
-JSON object when the task asks for one). There is no send_message or send_file tool. Do not run
+There is no completion subcommand: your final reply is the completion, starting with COMPLETE:
+(plain text, then the JSON object when the task asks for one). There is no send_message or send_file tool. Do not run
 argus-task to complete.
 Output: one JSON line on stdout. Exit codes: 0 done/ready/stored, 10 still pending,
 11 interrupted by a steer, 12 not ready, rebase conflict or attach/knowledge refused, 1 error, 2 usage.
