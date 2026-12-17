@@ -24,6 +24,11 @@ from argus_core.codex_auth import (
 
 # Where the worker mounts the credential proxy's public CA inside every task container.
 CA_CONTAINER_PATH = "/etc/argus/proxy-ca.pem"
+# The image's hashed public roots. `SSL_CERT_FILE` holds only the proxy CA, and uv
+# (rustls) treats that file as its whole trust store, so a host the proxy tunnels
+# opaquely (a package index) fails with `UnknownIssuer`. This directory is read in
+# addition to the file; OpenSSL clients already read it by default.
+SYSTEM_CERT_DIR = "/etc/ssl/certs"
 HOME = "/tmp/argus-home"  # noqa: S108 - a container tmpfs path
 
 CLAUDE_SENTINEL = "sk-ant-oat01-ARGUS-SENTINEL-not-a-credential"
@@ -122,6 +127,7 @@ def base_env(proxy: ProxySettings, home: str = HOME) -> dict[str, str]:
             "SSL_CERT_FILE": proxy.ca_file,
             "NODE_EXTRA_CA_CERTS": proxy.ca_file,
             "GIT_SSL_CAINFO": proxy.ca_file,
+            "SSL_CERT_DIR": SYSTEM_CERT_DIR,
         }
     if proxy.connect_url:
         env |= {"HTTPS_PROXY": proxy.connect_url, "https_proxy": proxy.connect_url}
