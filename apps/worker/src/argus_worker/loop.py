@@ -224,6 +224,18 @@ class ScrubUnsettled(TimeoutError):
     before it answered, and nothing proves the daemon will not still create it."""
 
 
+def _create_settled(result: tuple[int, str, str]) -> bool:
+    """Whether a `docker create` answer proves the creation is over: the daemon made
+    the container (an id on stdout, exit 0: it is then found and removed by its
+    label) or rejected the request with its own error response. Any other exit (a
+    lost connection, a client error, an unrecognised failure) says nothing about
+    whether the daemon will still create it."""
+    code, out, err = result
+    if code == 0:
+        return bool(out.strip())
+    return "error response from daemon" in err.lower()
+
+
 @dataclass
 class ScrubState:
     """Two independent facts about one helper. `settled`: its creation is known (its
@@ -1235,7 +1247,7 @@ class Worker:
                     create
                 )  # never abandon one in flight
                 raise
-            state.settled = True
+            state.settled = _create_settled(made)
             if made[0] != 0 or not made[1].strip():
                 raise DockerError(f"scrub helper not created: {made[2].strip()[:200]}")
             code, _, err = await asyncio.wait_for(
@@ -1258,14 +1270,16 @@ class Worker:
 
     async def _settle(self, create: asyncio.Future[tuple[int, str, str]]) -> bool:
         """Let a pending creation finish (bounded), then drop its client process.
-        True only when the client returned an answer (any answer)."""
+        True only when the daemon positively answered (`_create_settled`); a client
+        that failed, was killed or never answered settles nothing."""
         with contextlib.suppress(Exception):
             await asyncio.wait_for(create, _REOWN_SETTLE_TIMEOUT_S)
-        if create.done() and not create.cancelled():
-            return True
-        create.cancel()
-        with contextlib.suppress(BaseException):
-            await create
+        if create.done() and not create.cancelled() and create.exception() is None:
+            return _create_settled(create.result())
+        if not create.done():
+            create.cancel()
+            with contextlib.suppress(BaseException):
+                await create
         return False
 
     async def _remove_scrub(self, token: str) -> bool:

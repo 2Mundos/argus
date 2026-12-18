@@ -932,6 +932,7 @@ class StateDocker(PrepDocker):
         self.create_gate: asyncio.Event | None = None
         self.late_creates = 0
         self.hang_create = False
+        self.create_mode = "ok"  # ok | transport | raise | rejected
         self.register_on_cancel = True  # False: the abandoned create has not landed yet
         self.pending_tokens: list[str] = []
         self.rm_started = asyncio.Event()
@@ -1015,6 +1016,14 @@ async def _scrub_create(
     self.create_started.set()
     if self.on_create is not None:
         self.on_create()
+    if self.create_mode == "transport":  # the client lost the daemon mid-request
+        self.pending_tokens.append(token)
+        return 1, "", "error during connect: EOF"
+    if self.create_mode == "raise":  # the docker client itself blew up
+        self.pending_tokens.append(token)
+        raise DockerError("docker client crashed")
+    if self.create_mode == "rejected":  # the daemon's own, positive refusal
+        return 125, "", "docker: Error response from daemon: no such image"
 
     def register() -> str:
         self._scrub_seq += 1
@@ -2176,18 +2185,24 @@ def _restart(tmp_path: Path, docker: StateDocker, store: Path) -> Worker:
     return worker
 
 
+@pytest.mark.parametrize("mode", ["hang", "transport", "raise"])
 @pytest.mark.parametrize("lands", [True, False])
 async def test_unsettled_helper_create_fences_the_attempt_across_restart(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lands: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lands: bool, mode: str
 ) -> None:
-    """The helper create times out and the daemon has not answered: the attempt was
+    """The helper create times out, fails at the transport (a nonzero exit with no
+    daemon response) or its client raises, and no container was seen when looked
+    for: the daemon may still create it, so the attempt was
     already fenced by an atomic rename, nothing is mutated or deleted and no start is
     issued, in the same worker and after a restart. Only observing the late container
     (removed by id, never started) lifts the fence; its absence never does."""
     fake = fake_with_task()
     docker = StateDocker()
-    docker.hang_create = True
-    docker.register_on_cancel = False
+    if mode == "hang":
+        docker.hang_create = True
+        docker.register_on_cancel = False
+    else:
+        docker.create_mode = mode
     session = ScriptedSession([])
     monkeypatch.setattr("argus_worker.loop._REOWN_CREATE_TIMEOUT_S", 0.01)
     monkeypatch.setattr("argus_worker.loop._REOWN_SETTLE_TIMEOUT_S", 0.01)
@@ -2229,6 +2244,28 @@ async def test_unsettled_helper_create_fences_the_attempt_across_restart(
     assert not _helper_starts(docker.calls)  # never started
     assert docker.scrubs == {}
     assert restarted.dep_cache.quarantine_keys("inst-1") == []  # lifted and cleaned
+
+
+async def test_a_positive_daemon_rejection_settles_the_helper_create(
+    tmp_path: Path,
+) -> None:
+    """The daemon itself refused the create (`Error response from daemon`): nothing
+    can land later, so the fence is lifted again and nothing is left fenced."""
+    fake = fake_with_task()
+    docker = StateDocker()
+    docker.create_mode = "rejected"
+    session = ScriptedSession([])
+
+    def plant() -> None:
+        (_session_attempt(session) / "cache" / "sentinel").write_text("keep")
+
+    session.steps = [Call(plant), done()]
+    worker, _foreign, _asked = _fenced_worker(tmp_path, docker, session, fake)
+    cache = worker.dep_cache
+    await worker.run()
+    assert session.stopped == 1 and fake.seen()[-1] == LEAVE
+    assert not docker.pending_tokens and not _helper_starts(docker.calls)
+    assert not any(".f-" in str(p) for p in cache.root.rglob("*"))  # fence lifted
 
 
 @pytest.mark.parametrize("how", ["timeout", "cancel"])
@@ -2535,3 +2572,46 @@ async def test_successful_prep_env_and_mount_reach_the_session(
     flat = " ".join(" ".join(c) for c in session_runs)
     assert "/preps/" not in flat  # the published store is never mounted
     assert not cache_dir.parent.exists()  # the private copy is discarded afterwards
+
+
+@pytest.mark.parametrize(
+    ("result", "settled"),
+    [
+        ((0, "scrub-1\n", ""), True),  # made: found and removed by its label
+        ((0, "", ""), False),  # exit 0 but no id: says nothing
+        ((125, "", "docker: Error response from daemon: no such image"), True),
+        ((1, "", "error during connect: EOF"), False),  # transport failure
+        ((1, "", ""), False),
+        ((137, "", "killed"), False),
+    ],
+)
+def test_only_a_made_container_or_a_daemon_rejection_settles_a_create(
+    result: tuple[int, str, str], settled: bool
+) -> None:
+    from argus_worker.loop import _create_settled
+
+    assert _create_settled(result) is settled
+
+
+@pytest.mark.parametrize(
+    ("outcome", "settled"),
+    [
+        ((0, "scrub-1\n", ""), True),
+        ((1, "", "error during connect: EOF"), False),
+        (DockerError("client crashed"), False),
+    ],
+)
+async def test_settling_a_creation_that_finished_checks_what_it_said(
+    tmp_path: Path, outcome: object, settled: bool
+) -> None:
+    """A creation future that finishes with an exception or a transport failure is not
+    "an answer": only a made container or a daemon rejection settles it."""
+    worker = _scrub_worker(tmp_path, StateDocker())
+    create: asyncio.Future[tuple[int, str, str]] = (
+        asyncio.get_running_loop().create_future()
+    )
+    if isinstance(outcome, BaseException):
+        create.set_exception(outcome)
+    else:
+        create.set_result(outcome)  # type: ignore[arg-type] -- a (code, out, err) tuple
+    assert await worker._settle(create) is settled

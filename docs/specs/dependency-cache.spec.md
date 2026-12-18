@@ -287,9 +287,12 @@ container is stopped; only that proof lets the record go and the attempt be clea
 Otherwise the record stays, the mounted directories stay untouched and scratch stays
 blocked, in this worker and after a restart, while the task and its leases move on.
 
-**Unsettled creation.** Reaping the docker client proves nothing about the daemon: a
-`create` whose client was abandoned (timeout or cancellation, and no container of its
-token seen) may still land later, and the absence of the container is not proof that
+**Unsettled creation.** A creation is settled only by a positive answer: the daemon made
+the container (exit 0 with an id; it is then found by its token label and removed by
+id) or rejected the request with its own `Error response from daemon`. A nonzero exit
+without that response, a client that raised or was killed, or a future that finished
+with an exception answers nothing, and is treated like a timeout. Reaping the docker client proves nothing about the daemon: a
+`create` that stayed unanswered (and no container of its token seen) may still land later, and the absence of the container is not proof that
 it never will. So the fence is written before any helper exists, as the entry's own
 name: one fsynced rename moves the attempt into quarantine (or renames the quarantined
 entry in place) to `<entry>.f-<token>`. There is no marker file and no in-memory
