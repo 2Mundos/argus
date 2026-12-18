@@ -152,13 +152,9 @@ def _walk_ancestors(path: Path) -> None:
         try:
             st = os.lstat(path)
         except FileNotFoundError as err:
-            raise StoreUntrusted(
-                "a dependency cache ancestor does not exist"
-            ) from err
+            raise StoreUntrusted("a dependency cache ancestor does not exist") from err
         except OSError as err:
-            raise StoreUntrusted(
-                "a dependency cache ancestor is not readable"
-            ) from err
+            raise StoreUntrusted("a dependency cache ancestor is not readable") from err
         if not _ancestor_ok(st):
             if stat.S_ISLNK(st.st_mode):
                 raise StoreUntrusted("the dependency cache path is a symbolic link")
@@ -357,15 +353,15 @@ def _mkdir_private_openat(root: Path, rel: Path) -> None:
     if not rel.parts:
         return
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    fd = root_fd
+    walk_fd = root_fd
     try:
         built: list[str] = []
         for part in rel.parts:
             built.append(part)
             what = "/".join(built)
             try:
-                child = os.open(
-                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+                next_fd = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=walk_fd
                 )
             except OSError as err:
                 if err.errno != errno.ENOENT:
@@ -373,31 +369,33 @@ def _mkdir_private_openat(root: Path, rel: Path) -> None:
                         "a dependency cache path does not resolve inside the store"
                     ) from err
                 try:
-                    os.mkdir(part, 0o700, dir_fd=fd)
+                    os.mkdir(part, 0o700, dir_fd=walk_fd)
                 except OSError as mkdir_err:
                     if mkdir_err.errno != errno.EEXIST:
                         raise StoreUntrusted(
                             "a dependency cache path does not resolve inside the store"
                         ) from mkdir_err
                 try:
-                    child = os.open(
-                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+                    next_fd = os.open(
+                        part,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=walk_fd,
                     )
                 except OSError as open_err:
                     raise StoreUntrusted(
                         "a dependency cache path does not resolve inside the store"
                     ) from open_err
             try:
-                if fd != root_fd:
-                    os.close(fd)
-                _fstat_private_dir(child, what=what)
+                _fstat_private_dir(next_fd, what=what)
             except Exception:
-                os.close(child)
+                os.close(next_fd)
                 raise
-            fd = child
+            if walk_fd != root_fd:
+                os.close(walk_fd)
+            walk_fd = next_fd
     finally:
-        if fd != root_fd:
-            os.close(fd)
+        if walk_fd != root_fd:
+            os.close(walk_fd)
         os.close(root_fd)
 
 
@@ -406,48 +404,150 @@ def _copied_file_mode(st: os.stat_result) -> int:
     return stat.S_IMODE(st.st_mode) & 0o777
 
 
-def _assert_no_symlinks_in_tree(dir_fd: int) -> None:
-    for name in os.listdir(dir_fd):
+def _resolve_prep_symlink_rel(parent_rel: Path, target: str) -> Path:
+    """Resolved path of a relative symlink inside a prep store tree."""
+    cur = parent_rel
+    for part in Path(target).parts:
+        if part == "..":
+            if cur == Path("."):
+                raise StoreUntrusted("prep store symlink escapes the store")
+            parent = cur.parent
+            cur = parent if parent.parts else Path(".")
+        elif part != ".":
+            cur = cur / part if cur != Path(".") else Path(part)
+    return cur
+
+
+def _dest_rel_from_symlink(
+    store_root_path: Path, parent_rel: Path, target: str
+) -> Path:
+    if os.path.isabs(target):
+        dest_abs = Path(os.path.normpath(target))
+        store_abs = Path(os.path.normpath(store_root_path))
+        try:
+            return dest_abs.relative_to(store_abs)
+        except ValueError:
+            raise StoreUntrusted("prep store symlink escapes the store") from None
+    return _resolve_prep_symlink_rel(parent_rel, target)
+
+
+def _symlink_copy_text(store_root_path: Path, parent_rel: Path, target: str) -> str:
+    dest_rel = _dest_rel_from_symlink(store_root_path, parent_rel, target)
+    link_parent = store_root_path / parent_rel if parent_rel.parts else store_root_path
+    dest_path = store_root_path / dest_rel if dest_rel.parts else store_root_path
+    return os.path.relpath(dest_path, link_parent)
+
+
+def _lstat_under_store(store_root_fd: int, rel: Path) -> os.stat_result:
+    if not rel.parts:
+        return os.fstat(store_root_fd)
+    walk_fd = store_root_fd
+    to_close: list[int] = []
+    try:
+        for part in rel.parts[:-1]:
+            nxt = os.open(
+                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=walk_fd
+            )
+            if walk_fd != store_root_fd:
+                to_close.append(walk_fd)
+            walk_fd = nxt
+        return os.stat(rel.parts[-1], dir_fd=walk_fd, follow_symlinks=False)
+    except FileNotFoundError as err:
+        raise StoreUntrusted("prep store symlink target is missing") from err
+    except OSError as err:
+        raise StoreUntrusted("prep store symlink target is not readable") from err
+    finally:
+        for fd in to_close:
+            os.close(fd)
+        if walk_fd != store_root_fd:
+            os.close(walk_fd)
+
+
+def _verify_prep_symlink(
+    store_root_fd: int,
+    store_root_path: Path,
+    parent_rel: Path,
+    target: str,
+) -> None:
+    dest = _dest_rel_from_symlink(store_root_path, parent_rel, target)
+    _lstat_under_store(store_root_fd, dest)
+
+
+def _validate_prep_tree_at(
+    store_root_fd: int,
+    store_root_path: Path,
+    dir_fd: int,
+    cur_rel: Path,
+) -> None:
+    for name in sorted(os.listdir(dir_fd)):
         st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         if stat.S_ISLNK(st.st_mode):
-            raise StoreUntrusted("prep store contains a symbolic link")
-        if stat.S_ISDIR(st.st_mode):
+            target = os.readlink(name, dir_fd=dir_fd)
+            _verify_prep_symlink(store_root_fd, store_root_path, cur_rel, target)
+        elif stat.S_ISREG(st.st_mode):
+            continue
+        elif stat.S_ISDIR(st.st_mode):
             sub = os.open(
                 name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd
             )
             try:
-                _assert_no_symlinks_in_tree(sub)
+                _validate_prep_tree_at(
+                    store_root_fd, store_root_path, sub, cur_rel / name
+                )
             finally:
                 os.close(sub)
+        else:
+            raise StoreUntrusted("prep store contains a special file")
 
 
-def _copy_tree_at(src_fd: int, dst: Path) -> None:
-    for name in sorted(os.listdir(src_fd)):
-        st = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+def _copy_prep_tree_at(
+    store_root_fd: int,
+    store_root_path: Path,
+    dir_fd: int,
+    cur_rel: Path,
+    dst: Path,
+) -> None:
+    for name in sorted(os.listdir(dir_fd)):
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        target_path = dst / name
         if stat.S_ISLNK(st.st_mode):
-            raise StoreUntrusted("prep store contains a symbolic link")
-        target = dst / name
-        if stat.S_ISREG(st.st_mode):
+            link_target = os.readlink(name, dir_fd=dir_fd)
+            _verify_prep_symlink(store_root_fd, store_root_path, cur_rel, link_target)
+            os.symlink(
+                _symlink_copy_text(store_root_path, cur_rel, link_target),
+                target_path,
+            )
+        elif stat.S_ISREG(st.st_mode):
             mode = _copied_file_mode(st)
-            in_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=src_fd)
+            in_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
             try:
                 with (
                     os.fdopen(in_fd, "rb") as inp,
-                    open(target, "xb") as out,
+                    open(target_path, "xb") as out,
                 ):
                     shutil.copyfileobj(inp, out, length=_CHUNK)
-                os.chmod(target, mode)
+                os.chmod(target_path, mode)
             except OSError:
                 raise
         elif stat.S_ISDIR(st.st_mode):
-            target.mkdir(mode=0o700, exist_ok=True)
+            mode = _copied_file_mode(st)
+            target_path.mkdir(mode=mode, exist_ok=True)
+            os.chmod(target_path, mode)
             sub = os.open(
-                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=src_fd
+                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd
             )
             try:
-                _copy_tree_at(sub, target)
+                _copy_prep_tree_at(
+                    store_root_fd,
+                    store_root_path,
+                    sub,
+                    cur_rel / name,
+                    target_path,
+                )
             finally:
                 os.close(sub)
+        else:
+            raise StoreUntrusted("prep store contains a special file")
 
 
 def _open_scope_lock(root: Path, scope_key: str) -> int:
@@ -845,9 +945,10 @@ class DepCache:
         return parsed
 
     def verify_prep_output_store(self, store_path: Path) -> None:
-        """Refuse prep-container output that is not a symlink-free directory tree."""
+        """Refuse prep-container output outside the contained symlink policy."""
         self.use_store()
         rel = self._assert_under_store(store_path)
+        store_root_path = self.root / rel
         fd = _open_store_dir(self.root, rel)
         try:
             st = os.fstat(fd)
@@ -855,7 +956,7 @@ class DepCache:
                 raise StoreUntrusted("prep output is a symbolic link")
             if not stat.S_ISDIR(st.st_mode):
                 raise StoreUntrusted("prep output is not a directory")
-            _assert_no_symlinks_in_tree(fd)
+            _validate_prep_tree_at(fd, store_root_path, fd, Path("."))
         finally:
             os.close(fd)
 
@@ -866,12 +967,13 @@ class DepCache:
         rel = self._assert_under_store(store_path)
         self.use_store()
         _verify_resolves_under(self.root, rel)
+        store_root_path = self.root / rel
         fd = _open_store_dir(self.root, rel)
         try:
             st = os.fstat(fd)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                 raise StoreUntrusted("prep store is not a real directory")
-            _assert_no_symlinks_in_tree(fd)
+            _validate_prep_tree_at(fd, store_root_path, fd, Path("."))
         finally:
             os.close(fd)
         return rel
@@ -899,9 +1001,11 @@ class DepCache:
         if dst.exists() or dst.is_symlink():
             _remove_under_store(self.root, dst)
         _mkdir_private_openat(self.root, dst_rel)
+        store_root_path = self.root / src_rel
         src_fd = _open_store_dir(self.root, src_rel)
         try:
-            _copy_tree_at(src_fd, dst)
+            _validate_prep_tree_at(src_fd, store_root_path, src_fd, Path("."))
+            _copy_prep_tree_at(src_fd, store_root_path, src_fd, Path("."), dst)
         finally:
             os.close(src_fd)
 

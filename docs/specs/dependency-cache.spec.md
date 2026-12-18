@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2026-12-17
+updated: 2026-12-18
 ---
 
 # Dependency download cache for native workers
@@ -162,11 +162,21 @@ re-validates:
 Blob reads walk the store with verified directory `openat` handles, open each
 blob with `O_NOFOLLOW` and `O_NONBLOCK`, and `fstat` it as a regular file before
 copying (3.1). Harvest walks already refuse symlinks and non-regular files (3.3).
-Prep-container output trees are validated the same way before publication. Private
-copies into attempt directories preserve each regular file's permission bits
-(`0o777` mask) but never setuid, setgid, or sticky bits, so tool `bin/` entries stay
-executable without elevated privileges. Admission only chmods temporaries the
-supervisor just created under a validated scope lock.
+Prep-container output trees are validated before publication. **Contained symlinks**
+inside a prep store (`cache/` or `store/`) are allowed when the resolved target is a
+file or directory under that store tree (uv may use absolute in-tree targets under
+`archive-v0`); escaping, dangling, or out-of-tree absolute links are refused, as are
+FIFOs, sockets and other special types. Private copies rewrite links to
+store-relative text so the attempt directory is self-contained, and preserve each
+entry's permission bits (`0o777` mask) without setuid, setgid, or sticky. Admission
+only chmods temporaries the supervisor just created under a validated scope lock.
+
+**Prep/session UID (partial).** Prep containers run as `1000:1000`; session
+containers use the project image user (typically uid 1000) with the attempt prep
+directory bind-mounted at the same host path. Copied trees keep the supervisor's
+ownership and mirrored modes from the source store. Whether a non-1000 supervisor
+uid can use offline prep in production images is **not verified** in CI; the opt-in
+`ARGUS_DEPPREP_DOCKER_TESTS` path checks the aligned case when Docker is available.
 
 **Limits.** Checks are point-in-time `lstat` walks and `O_NOFOLLOW` opens, not
 directory file descriptors held for the whole attempt. A privileged attacker who

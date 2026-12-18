@@ -678,6 +678,70 @@ def test_a_missing_store_ancestor_raises_store_untrusted(tmp_path: Path) -> None
         cache.use_store()
 
 
+def test_contained_uv_style_symlinks_validate_copy_and_resolve(tmp_path: Path) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    digest = "c" * 64
+    published = cache.root / "preps" / SCOPE.key / "uv" / digest
+    published.mkdir(parents=True, mode=0o700)
+    path = published
+    while path != cache.root:
+        os.chmod(path, 0o700)
+        path = path.parent
+    cache_dir = published / "cache"
+    archive = cache_dir / "archive-v0" / "deadbeef"
+    archive.mkdir(parents=True, mode=0o755)
+    (archive / "blob").write_bytes(b"wheel-bytes")
+    wheel = cache_dir / "wheels-v3" / "pypi" / "x" / "X.whl"
+    wheel.parent.mkdir(parents=True, mode=0o755)
+    wheel.symlink_to("../../../archive-v0/deadbeef/blob")
+    rel = cache.prep_store_relpath(published, "cache")
+    dest = attempt_scratch(cache, "uv-symlink") / "cache"
+    cache.link_prep_store(rel, dest)
+    assert (dest / "wheels-v3" / "pypi" / "x" / "X.whl").read_bytes() == b"wheel-bytes"
+
+
+@pytest.mark.parametrize(
+    "target,match",
+    [
+        ("/etc/passwd", "escapes"),
+        ("../../../outside", "escapes"),
+        ("missing-file", "missing"),
+    ],
+)
+def test_prep_store_symlinks_outside_policy_are_rejected(
+    tmp_path: Path, target: str, match: str
+) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    digest = "d" * 64
+    published = cache.root / "preps" / SCOPE.key / "uv" / digest
+    published.mkdir(parents=True, mode=0o700)
+    path = published
+    while path != cache.root:
+        os.chmod(path, 0o700)
+        path = path.parent
+    cache_dir = published / "cache"
+    cache_dir.mkdir(mode=0o700)
+    (cache_dir / "link").symlink_to(target)
+    with pytest.raises(StoreUntrusted, match=match):
+        cache.prep_store_relpath(published, "cache")
+
+
+def test_prep_store_special_files_are_rejected(tmp_path: Path) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    digest = "e" * 64
+    published = cache.root / "preps" / SCOPE.key / "uv" / digest
+    published.mkdir(parents=True, mode=0o700)
+    path = published
+    while path != cache.root:
+        os.chmod(path, 0o700)
+        path = path.parent
+    cache_dir = published / "cache"
+    cache_dir.mkdir(mode=0o700)
+    os.mkfifo(cache_dir / "evil", mode=0o600)
+    with pytest.raises(StoreUntrusted, match="special file"):
+        cache.prep_store_relpath(published, "cache")
+
+
 def test_mkdir_private_rejected_deep_paths_do_not_leak_fds(tmp_path: Path) -> None:
     cache = DepCache(_private_store(tmp_path))
     root = cache.root / "scratch" / "inst-1"
@@ -694,6 +758,71 @@ def test_mkdir_private_rejected_deep_paths_do_not_leak_fds(tmp_path: Path) -> No
         with pytest.raises(StoreUntrusted):
             cache._mkdir_private(target)
     assert _open_fd_count() <= baseline + 3
+
+
+def test_mkdir_private_concurrent_rejection_does_not_grow_fds(tmp_path: Path) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    root = cache.root / "scratch" / "inst-1"
+    root.mkdir(parents=True, mode=0o700)
+    trap = root / "trap"
+    backing = tmp_path / "trap-backing-2"
+    backing.mkdir()
+    trap.mkdir()
+    trap.rename(backing)
+    (root / "trap").symlink_to(backing)
+    target = root / "trap" / "child"
+
+    def once() -> None:
+        with pytest.raises(StoreUntrusted):
+            cache._mkdir_private(target)
+
+    baseline = _open_fd_count()
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda _: once(), range(80)))
+    assert _open_fd_count() <= baseline + 5
+
+
+@needs_uv
+def test_a_real_uv_cache_symlinks_stay_usable_after_prep_copy(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "x"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
+        'dependencies = ["packaging"]\n\n[tool.uv]\npackage = false\n'
+    )
+    lock = subprocess.run(["uv", "lock"], cwd=ws, capture_output=True, text=True)
+    assert lock.returncode == 0, lock.stderr
+    (tmp_path / "dep").mkdir()
+    cache = DepCache(_private_store(tmp_path / "dep"))
+    digest = "f" * 64
+    published = cache.root / "preps" / SCOPE.key / "uv" / digest
+    published.mkdir(parents=True, mode=0o700)
+    path = published
+    while path != cache.root:
+        os.chmod(path, 0o700)
+        path = path.parent
+    uv_cache = published / "cache"
+    uv_cache.mkdir(mode=0o700)
+    sync = subprocess.run(
+        ["uv", "sync", "--cache-dir", str(uv_cache)],
+        cwd=ws,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "UV_CACHE_DIR": str(uv_cache)},
+    )
+    assert sync.returncode == 0, sync.stderr
+    assert any(p.is_symlink() for p in uv_cache.rglob("*")), "uv cache symlinks"
+    rel = cache.prep_store_relpath(published, "cache")
+    dest = attempt_scratch(cache, "uv-real") / "cache"
+    cache.link_prep_store(rel, dest)
+    offline = subprocess.run(
+        ["uv", "sync", "--frozen", "--offline", "--cache-dir", str(dest)],
+        cwd=ws,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "UV_CACHE_DIR": str(dest)},
+    )
+    assert offline.returncode == 0, offline.stderr
 
 
 def test_link_prep_store_preserves_and_runs_an_executable(tmp_path: Path) -> None:
