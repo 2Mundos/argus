@@ -326,31 +326,114 @@ class StubDocker:
         self.exits: dict[str, tuple[int, bool]] = {}
         self.orphans: list[str] = []
         self._released: dict[str, asyncio.Event] = {}
+        self.by_id: dict[str, tuple[str, str]] = {}  # id -> (name, instance label)
+        self.last_id = ""
+        self.running_ids: set[str] = set()  # ids `inspect` reports as running
+        self._ids = 0
+        self.started: list[str] = []  # ids `docker start` was issued for
+        # id -> the daemon's `.Mounts`: each source as it was given, not resolved
+        self.mounts: dict[str, list[dict[str, object]]] = {}
+        # alters what `inspect` reports for a created container, by its id
+        self.tamper: Callable[[str, dict[str, Any]], None] | None = None
+        self.launch_by_id: dict[str, str] = {}  # id -> argus.worker.launch token
+
+    def _name(self, ref: str) -> str:
+        return self.by_id[ref][0] if ref in self.by_id else ref
 
     def _event(self, name: str) -> asyncio.Event:
         return self._released.setdefault(name, asyncio.Event())
 
     def verbs(self) -> list[str]:
-        return [c[0] for c in self.calls]
+        """Docker verbs issued; a session container launch (`create` + `start`) is
+        reported as `run`, the one thing most tests ask about."""
+        return ["run" if c[0] == "create" else c[0] for c in self.calls]
 
     def run_args(self) -> list[str]:
-        return list(next(c for c in self.calls if c[0] == "run"))
+        return list(next(c for c in self.calls if c[0] in ("run", "create")))
 
     async def run(self, *args: str) -> tuple[int, str, str]:
         self.calls.append(args)
         verb = args[0]
-        if verb == "run":
-            return 0, "cid123\n", ""
+        if verb in ("run", "create"):
+            self._ids += 1
+            cid = f"{self._ids:064x}"
+            binds = [args[i + 1].split(":") for i, a in enumerate(args) if a == "-v"]
+            self.mounts[cid] = [
+                {
+                    "Type": "bind",
+                    "Source": b[0],
+                    "Destination": b[1],
+                    "RW": b[2:] != ["ro"],
+                }
+                for b in binds
+            ]
+            if "--name" in args and "--label" in args:
+                labels: dict[str, str] = {}
+                for j, a in enumerate(args):
+                    if a == "--label" and j + 1 < len(args):
+                        key, val = args[j + 1].split("=", 1)
+                        labels[key] = val
+                from argus_worker.runner import INSTANCE_LABEL, LAUNCH_LABEL
+
+                inst = labels.get(INSTANCE_LABEL, "")
+                self.by_id[cid] = (args[args.index("--name") + 1], inst)
+                if LAUNCH_LABEL in labels:
+                    self.launch_by_id[cid] = labels[LAUNCH_LABEL]
+                self.last_id = cid
+            return 0, cid + "\n", ""
+        if verb == "start" and args[-1] in self.by_id:
+            self.started.append(args[-1])
+            return 0, args[-1] + "\n", ""
         if verb == "wait":
-            name = args[1]
+            name = self._name(args[1])
             if name in self.exits:
                 return 0, str(self.exits[name][0]), ""
             await self._event(name).wait()
             return 0, "137", ""
         if verb == "kill":
             if args[2] == "SIGKILL" or self.honors_sigterm:
-                self._event(args[3]).set()
+                self._event(self._name(args[3])).set()
             return 0, "", ""
+        if verb == "inspect" and "--type" in args and any(".Mounts" in a for a in args):
+            from argus_worker.runner import INSTANCE_LABEL, LAUNCH_LABEL
+
+            cid = args[-1]
+            if cid not in self.mounts or cid not in self.by_id:
+                return 1, "", f"Error: No such container: {cid}"
+            labels = {INSTANCE_LABEL: self.by_id[cid][1]}
+            if cid in self.launch_by_id:
+                labels[LAUNCH_LABEL] = self.launch_by_id[cid]
+            made = {"id": cid, "labels": labels, "mounts": self.mounts[cid]}
+            if self.tamper is not None:
+                self.tamper(cid, made)
+            return 0, json.dumps(made) + "\n", ""
+        if verb == "inspect" and "--type" in args:
+            from argus_worker.runner import _INSPECT_FORMAT, LAUNCH_PROOF_FORMAT
+
+            ref = args[-1]
+            cid = next(
+                (
+                    i
+                    for i, (n, _) in self.by_id.items()
+                    if ref == n or i.startswith(ref)
+                ),
+                None,
+            )
+            if cid is None:
+                return 1, "", f"Error: No such container: {ref}"
+            name, label = self.by_id[cid]
+            fmt = args[args.index("-f") + 1] if "-f" in args else ""
+            if fmt == LAUNCH_PROOF_FORMAT:
+                launch = self.launch_by_id.get(cid, "")
+                return 0, f"{cid}|{label}|{launch}\n", ""
+            if fmt == _INSPECT_FORMAT:
+                running = "true" if cid in self.running_ids else "false"
+                return 0, f"{cid}|/{name}|{label}|{running}\n", ""
+            running = "true" if cid in self.running_ids else "false"
+            return 0, f"{cid}|/{name}|{label}|{running}\n", ""
+        if verb == "rm":
+            for ref in args[2:]:
+                self.by_id.pop(ref, None)
         if verb == "inspect":
             oom = self.exits.get(args[-1], (0, False))[1]
             return 0, "true" if oom else "false", ""

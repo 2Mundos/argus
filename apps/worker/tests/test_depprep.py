@@ -3,6 +3,7 @@ container runs the tools, the published store is reused per lockfile digest,
 and each attempt gets a private copy. Docker is faked; the real offline
 uv/pnpm behavior is covered by the opt-in Docker test at the bottom."""
 
+import asyncio
 import json
 import os
 import shutil
@@ -12,18 +13,30 @@ from pathlib import Path
 
 import pytest
 from argus_core.runtime import EcosystemRef
-from argus_worker.runner import SubprocessDocker
+from argus_worker import runner as runner_mod
+from argus_worker.runner import ContainerRunner, LaunchTokenLookup, SubprocessDocker
+from argus_worker.workspace import depprep
 from argus_worker.workspace.depcache import DepCache, DepScope
-from argus_worker.workspace.depprep import DepPrep
+from argus_worker.workspace.depprep import DepPrep, _make_prep_out_dir
+from worker_support import StubDocker
 
 
-class FakePrepDocker:
-    """`docker run` for prep containers: fills the out mount's store."""
+class FakePrepDocker(StubDocker):
+    """A daemon for prep containers: `create` makes one, `start -a` runs it (fills
+    the out mount's store), `rm` removes it."""
 
-    def __init__(self, *, fail: bool = False, payload: bytes = b"x" * 100) -> None:
-        self.calls: list[tuple[str, ...]] = []
+    def __init__(
+        self,
+        *,
+        fail: bool = False,
+        payload: bytes = b"x" * 100,
+        symlink_into: Path | None = None,
+    ) -> None:
+        super().__init__()
         self.fail = fail
         self.payload = payload
+        self.symlink_into = symlink_into
+        self.pending: dict[str, tuple[str, ...]] = {}
 
     async def run(
         self,
@@ -31,7 +44,16 @@ class FakePrepDocker:
         stdin: str | None = None,
         on_stdout: Callable[[str], None] | None = None,
     ) -> tuple[int, str, str]:
-        self.calls.append(args)
+        if args[0] == "create" and any(a.endswith(":/prep/out") for a in args):
+            code, out, err = await super().run(*args)
+            self.pending[out.strip()] = args
+            return code, out, err
+        if args[0] == "start" and args[-1] in self.pending:
+            self.calls.append(args)
+            return self._play(self.pending[args[-1]])
+        return await super().run(*args)
+
+    def _play(self, args: tuple[str, ...]) -> tuple[int, str, str]:
         if self.fail:
             return 3, "", "index unreachable"
         mounts = {
@@ -43,10 +65,21 @@ class FakePrepDocker:
         store = mounts["/prep/out"] / ("cache" if "uv" in script else "store")
         store.mkdir(parents=True, exist_ok=True)
         (store / "marker").write_bytes(self.payload)
+        bin_dir = store / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        tool = bin_dir / "fixture-tool"
+        tool.write_text("#!/bin/sh\nprintf prep-exec-ok\n")
+        os.chmod(tool, 0o755)
+        if self.symlink_into is not None:
+            (store / "hostile").symlink_to(self.symlink_into)
         return 0, "", ""
 
     def prep_calls(self) -> list[tuple[str, ...]]:
-        return [c for c in self.calls if "--rm" in c]
+        return [
+            c
+            for c in self.calls
+            if c[0] == "create" and any(a.endswith(":/prep/out") for a in c)
+        ]
 
 
 def _uv_workspace(tmp_path: Path) -> Path:
@@ -59,6 +92,10 @@ def _uv_workspace(tmp_path: Path) -> Path:
     return ws
 
 
+def _prep_scratch(cache: DepCache, name: str, instance: str = "inst-1") -> Path:
+    return cache.root / "scratch" / instance / name
+
+
 def _prep(
     tmp_path: Path, docker: FakePrepDocker, *, max_bytes: int | None = None
 ) -> tuple[DepPrep, DepCache]:
@@ -67,7 +104,7 @@ def _prep(
         if max_bytes is None
         else DepCache(tmp_path / "store", max_bytes=max_bytes)
     )
-    return DepPrep(cache, docker), cache
+    return DepPrep(cache, docker, "inst-1"), cache
 
 
 async def _prepare(
@@ -85,7 +122,7 @@ async def _prepare(
         image="agent:test",
         image_id="sha256:" + "a" * 64,
         ecosystems=ecosystems or [EcosystemRef(id="uv", lockfile="uv.lock")],
-        scratch=scratch or (tmp_path / "scratch"),
+        scratch=scratch or _prep_scratch(prep.cache, "attempt"),
     )
 
 
@@ -105,7 +142,9 @@ async def test_uv_prep_publishes_once_then_reuses(tmp_path: Path) -> None:
     runs = len(docker.prep_calls())
     assert runs == 2  # seed online, then probe with --network none
 
-    second = await _prepare(prep, tmp_path, ws, scratch=tmp_path / "scratch2")
+    second = await _prepare(
+        prep, tmp_path, ws, scratch=_prep_scratch(cache, "attempt2")
+    )
     assert second.prepared[0].reused
     assert len(docker.prep_calls()) == runs  # no new prep container
     assert cache.root.is_dir()
@@ -121,7 +160,7 @@ async def test_prep_key_changes_with_manifests_and_scope(tmp_path: Path) -> None
     (ws / "pyproject.toml").write_text(
         '[project]\nname = "y"\nrequires-python = ">=3.12"\n'
     )
-    await _prepare(prep, tmp_path, ws, scratch=tmp_path / "s2")
+    await _prepare(prep, tmp_path, ws, scratch=_prep_scratch(prep.cache, "s2"))
     assert len(docker.prep_calls()) > runs  # a changed manifest is a new key
 
     runs = len(docker.prep_calls())
@@ -130,7 +169,7 @@ async def test_prep_key_changes_with_manifests_and_scope(tmp_path: Path) -> None
         tmp_path,
         ws,
         scope=DepScope("other", "orchestrator"),
-        scratch=tmp_path / "s3",
+        scratch=_prep_scratch(prep.cache, "s3"),
     )
     assert len(docker.prep_calls()) > runs  # scopes never share a preparation
 
@@ -150,7 +189,7 @@ async def test_required_failure_fails_and_optional_failure_is_recorded(
         tmp_path,
         ws,
         ecosystems=[EcosystemRef(id="uv", lockfile="uv.lock", required=False)],
-        scratch=tmp_path / "s2",
+        scratch=_prep_scratch(prep.cache, "s2"),
     )
     assert optional.prepared == [] and not optional.failures[0].required
 
@@ -193,7 +232,7 @@ async def test_prep_container_is_credential_free_and_isolated(tmp_path: Path) ->
     for call in docker.prep_calls():
         flat = " ".join(call)
         assert "--read-only" in flat and "no-new-privileges" in flat
-        assert "1000:1000" in flat
+        assert f"{os.getuid()}:{os.getgid()}" in flat  # the worker's own identity
         for secret in ("TOKEN", "Bearer", "PROXY", "Authorization"):
             assert secret not in flat
         mount_args = [call[i + 1] for i, a in enumerate(call) if a == "-v"]
@@ -217,10 +256,348 @@ async def test_an_incomplete_published_dir_is_reprepared(tmp_path: Path) -> None
     published = next(d for d in cache.root.glob("preps/*/*/*") if len(d.name) == 64)
     (published / "meta.json").unlink()  # a crash between store and publish
     runs = len(docker.prep_calls())
-    await _prepare(prep, tmp_path, ws, scratch=tmp_path / "s2")
+    await _prepare(prep, tmp_path, ws, scratch=_prep_scratch(cache, "s2"))
     assert len(docker.prep_calls()) > runs
     meta = json.loads((published / "meta.json").read_text())
     assert meta["adapter"] == "uv" and len(meta["digest"]) == 64
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root ignores directory permissions")
+@pytest.mark.parametrize("umask", [0o022, 0o077])
+def test_prep_output_dir_is_writable_by_a_distinct_uid_under_any_umask(
+    tmp_path: Path, umask: int
+) -> None:
+    """A container uid other than the worker's can write the fresh output dir."""
+    image = os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+    if shutil.which("docker") is None or (
+        subprocess.run(
+            ["docker", "image", "inspect", image], capture_output=True, check=False
+        ).returncode
+        != 0
+    ):
+        pytest.skip(reason="docker or the prep test image is not available")
+    out_dir = tmp_path / "out"
+    old = os.umask(umask)
+    try:
+        _make_prep_out_dir(out_dir)
+    finally:
+        os.umask(old)
+    assert out_dir.stat().st_mode & 0o777 == 0o777
+    uid = os.getuid() + 1
+    run = subprocess.run(
+        [
+            "docker", "run", "--rm", "--network", "none", "--read-only",
+            "--cap-drop", "ALL", "--user", f"{uid}:{uid}",
+            "-v", f"{out_dir}:/prep/out", image,
+            "sh", "-c", "mkdir /prep/out/cache && echo x > /prep/out/cache/marker",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )  # fmt: skip
+    assert run.returncode == 0, run.stderr
+    assert (out_dir / "cache" / "marker").read_text() == "x\n"
+    assert (out_dir / "cache").stat().st_uid == uid
+
+
+def test_prep_output_dir_refuses_an_existing_or_swapped_path(tmp_path: Path) -> None:
+    victim = tmp_path / "victim"
+    victim.mkdir(mode=0o700)
+    link = tmp_path / "out"
+    link.symlink_to(victim)
+    with pytest.raises(OSError):
+        _make_prep_out_dir(link)
+    assert victim.stat().st_mode & 0o777 == 0o700
+
+
+_SESSION_CONTAINER_TEST_UID = 1001
+
+
+def _docker_prep_image() -> str:
+    return os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker not on PATH")
+def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
+    tmp_path: Path, owned_dep_cache_stores: list[Path]
+) -> None:
+    """Session uid 1001 with the host owner's gid exercises group-before-other permission checks."""
+    if os.getuid() == 0:
+        pytest.skip(reason="root bypasses realistic session uid checks")
+    host_gid = os.getgid()
+    store_root = tmp_path / "store"
+    store_root.mkdir(mode=0o700)
+    cache = DepCache(store_root)
+    owned_dep_cache_stores.append(cache.root.resolve())
+    digest = "9" * 64
+    published = (
+        cache.root
+        / "preps"
+        / DepScope("demo", "orchestrator", "linux-x86_64").key
+        / "uv"
+        / digest
+    )
+    published.mkdir(parents=True, mode=0o700)
+    path = published
+    while path != cache.root:
+        os.chmod(path, 0o700)
+        path = path.parent
+    published_cache = published / "cache"
+    published_cache.mkdir(mode=0o700)
+    published_marker = b"published-plain"
+    published_runner = b"#!/bin/sh\npublished-exec\n"
+    (published_cache / "marker").write_bytes(published_marker)
+    os.chmod(published_cache / "marker", 0o644)
+    (published_cache / "runner").write_bytes(published_runner)
+    os.chmod(published_cache / "runner", 0o755)
+    rel = cache.prep_store_relpath(published, "cache")
+    attempt_dir = cache.root / "scratch" / "inst-1" / "probe"
+    image = _docker_prep_image()
+    container = f"argus-depprep-cross-uid-{os.getpid()}"
+    mount_arg = f"{attempt_dir}:{attempt_dir}"
+    try:
+        cache.link_prep_store(rel, attempt_dir / "cache")
+        sentinel = attempt_dir.parent / "sentinel-sibling"
+        sentinel.write_bytes(b"keep")
+        cache_dir = attempt_dir / "cache"
+        marker_mode = (cache_dir / "marker").stat().st_mode & 0o777
+        runner_mode = (cache_dir / "runner").stat().st_mode & 0o777
+        assert marker_mode == 0o666
+        assert runner_mode == 0o777
+        start = subprocess.run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                container,
+                "--network",
+                "none",
+                "--user",
+                f"{_SESSION_CONTAINER_TEST_UID}:{host_gid}",
+                "-v",
+                mount_arg,
+                image,
+                "sleep",
+                "300",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert start.returncode == 0, start.stderr
+        script = (
+            f"test -r {cache_dir}/marker && test -x {cache_dir}/runner && "
+            f"printf %s container-plain > {cache_dir}/marker && "
+            f"printf '%s\\n' '#!/bin/sh' 'container-exec' > {cache_dir}/runner && "
+            f"test -x {cache_dir}/runner && "
+            f"touch {cache_dir}/brand-new"
+        )
+        probe = subprocess.run(
+            ["docker", "exec", container, "sh", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert probe.returncode == 0, probe.stderr
+        assert (cache_dir / "marker").read_bytes() == b"container-plain"
+        assert (cache_dir / "runner").read_bytes() == b"#!/bin/sh\ncontainer-exec\n"
+        assert (cache_dir / "brand-new").is_file()
+        assert (published_cache / "marker").read_bytes() == published_marker
+        assert (published_cache / "runner").read_bytes() == published_runner
+        for ent in attempt_dir.rglob("*"):
+            if ent.is_file() or ent.is_dir():
+                assert ent.lstat().st_mode & 0o7000 == 0
+        assert published_cache.stat().st_mode & 0o777 == 0o700
+        mkdir = subprocess.run(
+            [
+                "docker",
+                "exec",
+                container,
+                "mkdir",
+                "-p",
+                f"{cache_dir}/mode000/nested",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert mkdir.returncode == 0, mkdir.stderr
+        chmod0 = subprocess.run(
+            ["docker", "exec", container, "chmod", "000", f"{cache_dir}/mode000"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert chmod0.returncode == 0, chmod0.stderr
+        with pytest.raises(OSError):
+            os.listdir(cache_dir / "mode000")
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+        # the dead container's uid owns the mode 000 tree: only it can be reported
+        assert cache.discard_attempt(attempt_dir) == {
+            (_SESSION_CONTAINER_TEST_UID, host_gid)
+        }
+        reown = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "--user",
+                f"{_SESSION_CONTAINER_TEST_UID}:{host_gid}",
+                "--entrypoint",
+                "chmod",
+                "-v",
+                f"{attempt_dir}:/attempt",
+                image,
+                "-R",
+                "a+rwX",
+                "/attempt",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert reown.returncode in (0, 1), reown.stderr  # 1: worker-owned dirs
+        assert cache.discard_attempt(attempt_dir) == frozenset()
+        assert not attempt_dir.exists()
+        assert sentinel.read_bytes() == b"keep"
+    finally:
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+        if attempt_dir.exists():
+            cache.discard_dir(attempt_dir)
+
+
+async def test_prep_copy_keeps_bin_executables_runnable(tmp_path: Path) -> None:
+    docker = FakePrepDocker()
+    prep, _cache = _prep(tmp_path, docker)
+    ws = _uv_workspace(tmp_path)
+    outcome = await _prepare(prep, tmp_path, ws)
+    assert outcome.failures == []
+    cache_dir = Path(outcome.prepared[0].env["UV_CACHE_DIR"])
+    tool = cache_dir / "bin" / "fixture-tool"
+    assert tool.stat().st_mode & 0o111
+    ran = subprocess.run([str(tool)], capture_output=True, text=True, check=True)
+    assert ran.stdout.strip() == "prep-exec-ok"
+
+
+async def test_hostile_prep_output_leaves_no_published_key_then_clean_prep_wins(
+    tmp_path: Path,
+) -> None:
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "token").write_text("leak\n")
+    cache = DepCache(tmp_path / "store")
+    ws = _uv_workspace(tmp_path)
+    hostile = DepPrep(cache, FakePrepDocker(symlink_into=secret), "inst-1")
+    first = await _prepare(hostile, tmp_path, ws)
+    assert first.prepared == [] and len(first.failures) == 1
+    published = [
+        d
+        for d in (cache.root / "preps").glob("*/*/*")
+        if d.is_dir() and len(d.name) == 64
+    ]
+    assert published == []
+    clean = DepPrep(cache, FakePrepDocker(), "inst-1")
+    second = await _prepare(clean, tmp_path, ws, scratch=_prep_scratch(cache, "s2"))
+    assert second.failures == [] and second.prepared
+    assert (secret / "token").read_text() == "leak\n"
+
+
+async def test_scratch_trust_failure_records_every_ecosystem(tmp_path: Path) -> None:
+    prep, cache = _prep(tmp_path, FakePrepDocker())
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    outside = cache.root / "scratch" / "inst-1"
+    outside.parent.mkdir(parents=True, mode=0o700)
+    os.chmod(outside.parent, 0o700)
+    if outside.exists():
+        shutil.rmtree(outside)
+    outside.symlink_to(victim)
+    ws = _uv_workspace(tmp_path)
+    outcome = await _prepare(prep, tmp_path, ws)
+    assert outcome.prepared == []
+    assert len(outcome.failures) == 1
+    assert outcome.failures[0].required
+    assert "dependency cache" in outcome.failures[0].error.lower()
+
+
+async def test_a_preps_scope_symlink_refuses_publish_and_spares_victim(
+    tmp_path: Path,
+) -> None:
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "marker").write_text("safe\n")
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    ws = _uv_workspace(tmp_path)
+    first = await _prepare(prep, tmp_path, ws)
+    assert first.failures == []
+    scope = cache.root / "preps" / DepScope("demo", "orchestrator", "linux-x86_64").key
+    assert scope.is_dir()
+    real = scope.rename(victim / "backing")
+    scope.symlink_to(real)
+    second = await _prepare(prep, tmp_path, ws, scratch=_prep_scratch(cache, "s2"))
+    assert second.prepared == [] and len(second.failures) == 1
+    assert (victim / "marker").read_text() == "safe\n"
+
+
+async def test_a_symlinked_prep_store_is_not_copied_to_the_attempt(
+    tmp_path: Path,
+) -> None:
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "leak.txt").write_bytes(b"leaked\n")
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    ws = _uv_workspace(tmp_path)
+    first = await _prepare(prep, tmp_path, ws)
+    assert first.failures == []
+    published = first.prepared[0].published
+    cache_dir = published / "cache"
+    if cache_dir.is_symlink() or cache_dir.is_dir():
+        shutil.rmtree(cache_dir, ignore_errors=True)
+    cache_dir.symlink_to(secret)
+    second = await _prepare(prep, tmp_path, ws, scratch=_prep_scratch(cache, "s2"))
+    assert second.prepared == []
+    assert (secret / "leak.txt").read_bytes() == b"leaked\n"
+    attempt = cache.root / "scratch" / "inst-1"
+    assert not any(attempt.rglob("leak.txt"))
+
+
+async def test_uv_and_pnpm_prepare_side_by_side_in_one_pass(tmp_path: Path) -> None:
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "x"\nrequires-python = ">=3.12"\n'
+    )
+    (ws / "uv.lock").write_text('version = 1\nrequires-python = ">=3.12"\n')
+    (ws / "package.json").write_text('{"name":"x","version":"1.0.0"}\n')
+    (ws / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    outcome = await _prepare(
+        prep,
+        tmp_path,
+        ws,
+        ecosystems=[
+            EcosystemRef(id="uv", lockfile="uv.lock", required=False),
+            EcosystemRef(id="pnpm", lockfile="pnpm-lock.yaml", required=False),
+        ],
+    )
+    assert outcome.failures == []
+    assert {p.ref.id for p in outcome.prepared} == {"uv", "pnpm"}
+    assert all(
+        p.attempt_dir.is_relative_to(cache.root / "scratch" / "inst-1")
+        for p in outcome.prepared
+    )
 
 
 async def test_quota_evicts_the_least_recent_preparation(tmp_path: Path) -> None:
@@ -231,7 +608,7 @@ async def test_quota_evicts_the_least_recent_preparation(tmp_path: Path) -> None
     (ws / "pyproject.toml").write_text(
         '[project]\nname = "z"\nrequires-python = ">=3.12"\n'
     )
-    await _prepare(prep, tmp_path, ws, scratch=tmp_path / "s2")
+    await _prepare(prep, tmp_path, ws, scratch=_prep_scratch(cache, "s2"))
     digests = [
         d
         for d in (cache.root / "preps").glob("*/*/*")
@@ -244,7 +621,9 @@ async def test_quota_evicts_the_least_recent_preparation(tmp_path: Path) -> None
     not os.environ.get("ARGUS_DEPPREP_DOCKER_TESTS"),
     reason="opt-in real-Docker prep test (ARGUS_DEPPREP_DOCKER_TESTS=1)",
 )
-async def test_real_prep_container_seeds_an_offline_uv_cache(tmp_path: Path) -> None:
+async def test_real_prep_container_seeds_an_offline_uv_cache(
+    tmp_path: Path, owned_dep_cache_stores: list[Path]
+) -> None:
     """One real prep container (seed + offline probe), then a host `uv sync`
     offline from the attempt's private cache copy."""
     ws = tmp_path / "ws"
@@ -258,7 +637,8 @@ async def test_real_prep_container_seeds_an_offline_uv_cache(tmp_path: Path) -> 
     )
     assert lock.returncode == 0, lock.stderr
     cache = DepCache(tmp_path / "store")
-    prep = DepPrep(cache, SubprocessDocker())
+    owned_dep_cache_stores.append(cache.root.resolve())
+    prep = DepPrep(cache, SubprocessDocker(), "inst-1")
     image = os.environ.get(
         "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
     )
@@ -268,39 +648,518 @@ async def test_real_prep_container_seeds_an_offline_uv_cache(tmp_path: Path) -> 
         image=image,
         image_id="sha256:" + "b" * 64,
         ecosystems=[EcosystemRef(id="uv", lockfile="uv.lock")],
-        scratch=tmp_path / "scratch",
+        scratch=_prep_scratch(cache, "scratch"),
     )
     assert outcome.failures == [], outcome.failures
-    env = outcome.prepared[0].env
+    prepared = outcome.prepared[0]
+    env = prepared.env
     session_ws = tmp_path / "session"
     shutil.copytree(ws, session_ws, ignore=shutil.ignore_patterns(".venv"))
+    session_uid = os.getuid()
+    session_gid = os.getgid()
     # The session sync runs in the same image as the prep (one uv version and
     # one cache format), offline, against the attempt's private cache copy.
-    run = subprocess.run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "-v",
-            f"{session_ws}:/work",
-            "-v",
-            f"{env['UV_CACHE_DIR']}:/uvcache",
-            "-e",
-            "UV_CACHE_DIR=/uvcache",
-            "-e",
-            "HOME=/tmp",
-            image,
-            "sh",
-            "-c",
-            "cd /work && uv sync --frozen --offline "
-            "&& uv run --frozen --offline python -c "
-            "'import packaging; print(packaging.__version__)'",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=180,
+    try:
+        run = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "--user",
+                f"{session_uid}:{session_gid}",
+                "-v",
+                f"{session_ws}:/work",
+                "-v",
+                f"{env['UV_CACHE_DIR']}:/uvcache",
+                "-e",
+                "UV_CACHE_DIR=/uvcache",
+                "-e",
+                "HOME=/tmp",
+                image,
+                "sh",
+                "-c",
+                "cd /work && uv sync --frozen --offline "
+                "&& uv run --frozen --offline python -c "
+                "'import packaging; print(packaging.__version__)'",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert run.returncode == 0, run.stderr
+        assert run.stdout.strip()
+    finally:
+        cache.discard_dir(prepared.attempt_dir)
+        if session_ws.is_dir():
+            shutil.rmtree(session_ws, ignore_errors=True)
+
+
+def test_prep_identity_is_the_workers_own_and_never_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(depprep.os, "getuid", lambda: 4242)
+    monkeypatch.setattr(depprep.os, "getgid", lambda: 4343)
+    assert depprep.prep_identity() == (4242, 4343)
+    monkeypatch.setattr(depprep.os, "getuid", lambda: 0)
+    assert depprep.prep_identity() == (1000, 1000)  # a root worker is not mirrored
+
+
+def test_prep_output_dir_stays_private_when_the_container_is_the_worker(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "out"
+    _make_prep_out_dir(out, widen=False)
+    assert (out.stat().st_mode & 0o777) == 0o700
+
+
+_REAL = pytest.mark.skipif(
+    not os.environ.get("ARGUS_DEPPREP_DOCKER_TESTS"),
+    reason="opt-in real-Docker prep test (ARGUS_DEPPREP_DOCKER_TESTS=1)",
+)
+
+
+def _real_workspace(tmp_path: Path) -> Path:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "x"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
+        'dependencies = ["packaging"]\n\n[tool.uv]\npackage = false\n'
     )
-    assert run.returncode == 0, run.stderr
-    assert run.stdout.strip()
+    lock = subprocess.run(
+        ["uv", "lock"], cwd=ws, capture_output=True, text=True, timeout=120
+    )
+    assert lock.returncode == 0, lock.stderr
+    return ws
+
+
+async def _real_prepare(prep: DepPrep, ws: Path, cache: DepCache, image: str):
+    return await prep.prepare(
+        scope=DepScope("demo", "orchestrator"),
+        workspace=ws,
+        image=image,
+        image_id="sha256:" + "b" * 64,
+        ecosystems=[EcosystemRef(id="uv", lockfile="uv.lock")],
+        scratch=_prep_scratch(cache, "scratch"),
+    )
+
+
+def _published(cache: DepCache) -> list[Path]:
+    return [
+        p for p in cache.root.glob("preps/*/uv/*") if p.name not in ("tmp", ".lock")
+    ]
+
+
+def _run_dirs(cache: DepCache) -> list[Path]:
+    return list(cache.root.glob("preps/*/uv/tmp/*"))
+
+
+def _readable_tree(root: Path) -> list[str]:
+    return [str(p) for p in root.rglob("*") if not os.access(p, os.R_OK)]
+
+
+@_REAL
+@pytest.mark.skipif(os.getuid() == 0, reason="root is not a supported prep identity")
+@pytest.mark.parametrize("umask", [0o022, 0o077])
+async def test_real_prep_publishes_and_a_distinct_session_uid_reuses_it_offline(
+    tmp_path: Path, owned_dep_cache_stores: list[Path], umask: int
+) -> None:
+    """Real container prep (seed + offline probe) under a restrictive umask, host
+    validation and publication, then a session container as a *different* uid (with
+    the host gid) running `uv sync --offline` from the attempt's private copy."""
+    ws = _real_workspace(tmp_path)
+    cache = DepCache(tmp_path / "store")
+    owned_dep_cache_stores.append(cache.root.resolve())
+    image = os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+    old = os.umask(umask)
+    try:
+        outcome = await _real_prepare(
+            DepPrep(cache, SubprocessDocker(), "inst-1"), ws, cache, image
+        )
+    finally:
+        os.umask(old)
+    assert outcome.failures == [], outcome.failures
+    assert _readable_tree(cache.root) == []  # nothing the worker cannot read or remove
+    assert _run_dirs(cache) == []  # per-run directory removed
+    prepared = outcome.prepared[0]
+    session_ws = tmp_path / "session"
+    shutil.copytree(ws, session_ws, ignore=shutil.ignore_patterns(".venv"))
+    session_ws.chmod(0o777)
+    try:
+        run = subprocess.run(
+            [
+                "docker", "run", "--rm", "--network", "none",
+                "--user", f"{os.getuid() + 1}:{os.getgid()}",
+                "-v", f"{session_ws}:/work",
+                "-v", f"{prepared.env['UV_CACHE_DIR']}:/uvcache",
+                "-e", "UV_CACHE_DIR=/uvcache", "-e", "HOME=/tmp",
+                image, "sh", "-c",
+                "cd /work && uv sync --frozen --offline && uv run --frozen "
+                "--offline python -c 'import packaging; print(packaging.__version__)'",
+            ],
+            capture_output=True, text=True, timeout=180,
+        )  # fmt: skip
+        assert run.returncode == 0, run.stderr
+        assert run.stdout.strip()
+    finally:
+        cache.discard_dir(prepared.attempt_dir)
+        shutil.rmtree(session_ws, ignore_errors=True)
+
+
+@_REAL
+@pytest.mark.skipif(os.getuid() == 0, reason="root is not a supported prep identity")
+async def test_real_prep_with_a_foreign_uid_fails_closed_and_publishes_nothing(
+    tmp_path: Path, owned_dep_cache_stores: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mismatch this design removes: a prep container whose uid is not the
+    worker's cannot traverse the worker's private per-run directories. It must fail
+    and leave nothing published or behind (no widening of the private store)."""
+    ws = _real_workspace(tmp_path)
+    cache = DepCache(tmp_path / "store")
+    owned_dep_cache_stores.append(cache.root.resolve())
+    image = os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+    monkeypatch.setattr(depprep, "prep_identity", lambda: (os.getuid() + 234, 1234))
+    outcome = await _real_prepare(
+        DepPrep(cache, SubprocessDocker(), "inst-1"), ws, cache, image
+    )
+    assert outcome.prepared == [] and len(outcome.failures) == 1
+    assert _published(cache) == []
+    assert _readable_tree(cache.root) == []
+
+
+class _HostileRealDocker(SubprocessDocker):
+    """Runs the real seed container, then a second real one (same uid) that plants
+    malformed symlinks in its output, as a compromised prep could."""
+
+    def __init__(self, image: str) -> None:
+        self.image = image
+        self.created: dict[str, tuple[str, ...]] = {}
+
+    async def run(self, *args, **kw):  # type: ignore[no-untyped-def] -- passthrough of docker CLI args
+        result = await super().run(*args, **kw)
+        if args[0] == "create" and result[0] == 0:
+            self.created[result[1].strip()] = args
+        made = self.created.get(args[-1]) if args[0] == "start" else None
+        if made is not None and "--network" not in made and result[0] == 0:
+            out = next(a for a in made if a.endswith(":/prep/out")).split(":")[0]
+            plant = (
+                "ln -s /etc/passwd /prep/out/cache/abs-link; "
+                "ln -s ../../../../../etc /prep/out/cache/up-link; "
+                "ln -s loop /prep/out/cache/loop"
+            )
+            await super().run(
+                "run", "--rm", "--user", "{}:{}".format(*depprep.prep_identity()),
+                "-v", f"{out}:/prep/out", self.image, "sh", "-c", plant,
+            )  # fmt: skip
+        return result
+
+
+async def test_run_prep_cancelled_before_launch_begin_thread_keeps_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When `to_thread` is cancelled before the write callable runs, join must not
+    hang and must not drop a record that was never durably written."""
+    import threading
+
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    prep.cache.use_store()
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir()
+    _make_prep_out_dir(out_dir, widen=False)
+    run = depprep._PrepRun()
+    real_to_thread = asyncio.to_thread
+    submit_block = asyncio.Event()
+
+    async def gated_to_thread(fn, /, *args, **kwargs):  # type: ignore[no-untyped-def]  # Test shim preserves to_thread's generic signature.
+        if isinstance(getattr(fn, "__self__", None), threading.Event):
+            return await real_to_thread(fn, *args, **kwargs)
+        await submit_block.wait()
+        return await real_to_thread(fn, *args, **kwargs)
+
+    dropped: list[str] = []
+    real_end = cache.launch_end
+
+    def track_end(instance: str, token: str) -> None:
+        dropped.append(token)
+        real_end(instance, token)
+
+    monkeypatch.setattr(asyncio, "to_thread", gated_to_thread)
+    monkeypatch.setattr(cache, "launch_end", track_end)
+    task = asyncio.ensure_future(
+        prep._run_prep(
+            depprep.ADAPTERS["uv"],
+            "img",
+            in_dir,
+            out_dir,
+            "d" * 64,
+            "true",
+            offline=True,
+            run=run,
+        )
+    )
+    await asyncio.sleep(0)
+    task.cancel()
+    submit_block.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2.0)
+    assert not any(call[0] == "create" for call in docker.calls)
+    assert cache.launch_tokens("inst-1") == []
+    assert prep.active_launches == set()
+
+
+async def test_run_prep_cancelled_during_launch_begin_keeps_fence_when_lookup_unsettled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    prep.cache.use_store()
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir()
+    _make_prep_out_dir(out_dir, widen=False)
+    run = depprep._PrepRun()
+    real_begin = cache.launch_begin
+    begin_seen = asyncio.Event()
+    begin_gate = threading.Event()
+
+    def gated_begin(instance: str, token: str) -> None:
+        begin_seen.set()
+        begin_gate.wait()
+        real_begin(instance, token)
+
+    async def unsettled_lookup(
+        self, *args: object, **kwargs: object
+    ) -> LaunchTokenLookup:
+        return LaunchTokenLookup.unsettled()
+
+    monkeypatch.setattr(cache, "launch_begin", gated_begin)
+    monkeypatch.setattr(ContainerRunner, "resolve_launch_token", unsettled_lookup)
+    task = asyncio.ensure_future(
+        prep._run_prep(
+            depprep.ADAPTERS["uv"],
+            "img",
+            in_dir,
+            out_dir,
+            "d" * 64,
+            "true",
+            offline=True,
+            run=run,
+        )
+    )
+    await begin_seen.wait()
+    task.cancel()
+    begin_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cache.launch_tokens("inst-1")
+    assert run.unsettled is True
+
+
+async def test_run_prep_cancelled_during_launch_begin_drops_orphan_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    prep.cache.use_store()
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir()
+    _make_prep_out_dir(out_dir, widen=False)
+    run = depprep._PrepRun()
+    real_begin = cache.launch_begin
+    begin_seen = asyncio.Event()
+    begin_gate = threading.Event()
+
+    def gated_begin(instance: str, token: str) -> None:
+        begin_seen.set()
+        begin_gate.wait()
+        real_begin(instance, token)
+
+    monkeypatch.setattr(cache, "launch_begin", gated_begin)
+    task = asyncio.ensure_future(
+        prep._run_prep(
+            depprep.ADAPTERS["uv"],
+            "img",
+            in_dir,
+            out_dir,
+            "d" * 64,
+            "true",
+            offline=True,
+            run=run,
+        )
+    )
+    await begin_seen.wait()
+    task.cancel()
+    begin_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not any(c[0] == "create" for c in docker.calls)
+    assert cache.launch_tokens("inst-1") == []
+    assert prep.active_launches == set()
+    assert run.unsettled is False
+
+
+async def test_run_prep_never_starts_when_create_id_cannot_be_proved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    prep.cache.use_store()
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir()
+    _make_prep_out_dir(out_dir, widen=False)
+    run = depprep._PrepRun()
+
+    async def _never_prove(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    async def _unsettled_lookup(
+        self, *args: object, **kwargs: object
+    ) -> LaunchTokenLookup:
+        return LaunchTokenLookup.unsettled()
+
+    monkeypatch.setattr(ContainerRunner, "prove_launch_container", _never_prove)
+    monkeypatch.setattr(ContainerRunner, "resolve_launch_token", _unsettled_lookup)
+    with pytest.raises(depprep.PrepError, match="id unsettled"):
+        await prep._run_prep(
+            depprep.ADAPTERS["uv"], "img", in_dir, out_dir, "d" * 64, "true",
+            offline=True, run=run,
+        )  # fmt: skip
+    assert not any(c[0] == "start" for c in docker.calls)
+    assert cache.launch_tokens("inst-1")
+
+
+@pytest.mark.parametrize("outcome", ["mismatch", "unconfirmed", "cancelled"])
+async def test_run_prep_never_starts_a_container_whose_mounts_are_not_proved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """The image's code must not run on mounts the daemon recorded differently, nor
+    while they are still unread. The container is removed by id; when that cannot be
+    confirmed the launch record stays and the directory counts as unsettled."""
+    reading = asyncio.Event()
+
+    class MountsDocker(FakePrepDocker):
+        async def run(self, *args: str, **kwargs: object) -> tuple[int, str, str]:
+            if outcome == "cancelled" and runner_mod.CREATED_FORMAT in args:
+                reading.set()
+                await asyncio.Event().wait()
+            if outcome == "unconfirmed" and args[0] == "rm":
+                return 1, "", "error during connect: EOF"
+            return await super().run(*args)
+
+    docker = MountsDocker()
+    docker.tamper = lambda _cid, made: made["mounts"][0].update(RW=True)
+    prep, cache = _prep(tmp_path, docker)
+    prep.cache.use_store()
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir()
+    _make_prep_out_dir(out_dir, widen=False)
+    run = depprep._PrepRun()
+    running = asyncio.ensure_future(
+        prep._run_prep(
+            depprep.ADAPTERS["uv"], "img", in_dir, out_dir, "d" * 64, "true",
+            offline=False, run=run,
+        )
+    )  # fmt: skip
+    if outcome == "cancelled":
+        await reading.wait()
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+    else:
+        with pytest.raises(depprep.PrepError, match="not the intended ones"):
+            await running
+    assert not any(c[0] == "start" for c in docker.calls)
+    kept = outcome == "unconfirmed"
+    assert run.unsettled is kept and bool(docker.by_id) is kept
+    assert bool(cache.launch_tokens("inst-1")) is kept
+    assert prep.active_launches == set()  # the recovery pass owns what is left
+
+
+async def test_run_prep_fails_closed_when_removal_is_unconfirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class RmHangDocker(FakePrepDocker):
+        async def run(self, *args: str, **kwargs: object) -> tuple[int, str, str]:
+            if args[0] == "rm":
+                await asyncio.Event().wait()
+            return await super().run(*args)
+
+    docker = RmHangDocker()
+    prep, cache = _prep(tmp_path, docker)
+    prep.cache.use_store()
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir()
+    _make_prep_out_dir(out_dir, widen=False)
+    monkeypatch.setattr(depprep, "PREP_REMOVE_TIMEOUT_S", 0.05)
+    run = depprep._PrepRun()
+    with pytest.raises(depprep.PrepError, match="not confirmed removed"):
+        await prep._run_prep(
+            depprep.ADAPTERS["uv"], "img", in_dir, out_dir, "d" * 64, "true",
+            offline=True, run=run,
+        )  # fmt: skip
+    assert run.unsettled is True
+    assert cache.launch_tokens("inst-1")
+
+
+@_REAL
+@pytest.mark.skipif(os.getuid() == 0, reason="root is not a supported prep identity")
+async def test_real_prep_with_malformed_symlinks_publishes_nothing_and_cleans_up(
+    tmp_path: Path, owned_dep_cache_stores: list[Path]
+) -> None:
+    ws = _real_workspace(tmp_path)
+    cache = DepCache(tmp_path / "store")
+    owned_dep_cache_stores.append(cache.root.resolve())
+    image = os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+    outcome = await _real_prepare(
+        DepPrep(cache, _HostileRealDocker(image), "inst-1"), ws, cache, image
+    )
+    assert outcome.prepared == [] and len(outcome.failures) == 1
+    assert "untrusted" in outcome.failures[0].error
+    assert _published(cache) == []  # no published key
+    assert _run_dirs(cache) == []  # the per-run directory is gone
+
+
+@_REAL
+@pytest.mark.skipif(os.getuid() == 0, reason="root is not a supported prep identity")
+async def test_real_prep_that_overruns_is_removed_by_id_before_its_directory_goes(
+    tmp_path: Path, owned_dep_cache_stores: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real container that never finishes: the deadline cancels the docker client,
+    the container is then removed by its exact id and confirmed gone (checked with the
+    real daemon), the launch record is dropped and nothing is left unsettled."""
+    cache = DepCache(tmp_path / "store")
+    cache.use_store()
+    owned_dep_cache_stores.append(cache.root.resolve())
+    image = os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+    inst = f"t{os.urandom(4).hex()}"
+    prep = DepPrep(cache, SubprocessDocker(), inst)
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir()
+    depprep._make_prep_out_dir(out_dir, widen=False)
+    monkeypatch.setattr(depprep, "PREP_TIMEOUT_S", 1)
+    run = depprep._PrepRun()
+    with pytest.raises(depprep.PrepError, match="timed out"):
+        await prep._run_prep(
+            depprep.ADAPTERS["uv"], image, in_dir, out_dir, "d" * 64, "sleep 60",
+            offline=True, run=run,
+        )  # fmt: skip
+    assert run.unsettled is False
+    assert cache.launch_tokens(inst) == []
+    left = subprocess.run(
+        ["docker", "ps", "-a", "-q", "--filter", f"label=argus.worker.instance={inst}"],
+        capture_output=True, text=True, check=True,
+    )  # fmt: skip
+    assert left.stdout.strip() == ""

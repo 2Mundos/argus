@@ -73,12 +73,18 @@ class Disk:
         return DiskSample(free, TOTAL, self.clock() - self.lag)
 
 
+def _private_tree(store: Path) -> None:
+    for root, _dirs, _files in os.walk(store):
+        os.chmod(root, 0o700)
+
+
 def blob(store: Path, scope: str, n: int, mtime: float, size: int = 2 * MIB) -> Path:
     digest = f"{n:064x}"
     path = store / "scopes" / scope / "blobs" / "sha256" / digest
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(os.urandom(size))
     os.utime(path, (mtime, mtime))
+    _private_tree(store)
     return path
 
 

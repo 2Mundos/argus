@@ -17,7 +17,6 @@ a private index therefore misses in prep and surfaces as a prep failure.
 
 import asyncio
 import contextlib
-import fcntl
 import hashlib
 import json
 import logging
@@ -25,6 +24,8 @@ import os
 import shlex
 import shutil
 import stat
+import sys
+import threading
 import uuid
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
@@ -33,13 +34,45 @@ from pathlib import Path
 
 from argus_core.runtime import EcosystemRef
 
-from argus_worker.runner import DockerCli
-from argus_worker.workspace.depcache import DepCache, DepScope, read_capped
+from argus_worker.launch_write import DurableWriteOutcome, join_durable_write
+from argus_worker.runner import (
+    INSTANCE_LABEL,
+    LAUNCH_LABEL,
+    ContainerRunner,
+    DockerCli,
+    DockerError,
+    LaunchTokenLookup,
+    Mount,
+)
+from argus_worker.workspace.depcache import (
+    DepCache,
+    DepScope,
+    StoreUntrusted,
+    read_capped,
+)
 
 log = logging.getLogger("argus_worker")
 
 SCHEMA = 1  # bump when an adapter's seed/probe scripts or key parts change
+PREP_CONTAINER_UID = (
+    1000  # session task images expect this uid on bind-mounted prep trees
+)
 PREP_TIMEOUT_S = 1800
+
+
+def prep_identity() -> tuple[int, int]:
+    """The uid:gid the prep container runs as: the worker's own, so everything it
+    writes is owned by the worker (the private per-run directories stay 0700 and the
+    output can be validated, renamed and removed with no widened permissions). A root
+    worker keeps the historical unprivileged `PREP_CONTAINER_UID`; the per-run
+    directories are then not reachable by it, which is why root is not a supported
+    way to run dependency preparation."""
+    uid, gid = os.getuid(), os.getgid()
+    if uid == 0:
+        return PREP_CONTAINER_UID, PREP_CONTAINER_UID
+    return uid, gid
+
+
 INPUT_DIR = "/prep/input"
 OUT_DIR = "/prep/out"
 _EXCLUDED_DIRS = {
@@ -160,6 +193,18 @@ class PrepError(RuntimeError):
     pass
 
 
+PREP_CREATE_TIMEOUT_S = 60
+PREP_REMOVE_TIMEOUT_S = 10
+
+
+@dataclass
+class _PrepRun:
+    """Whether a prep container of this run may still exist or start: then its
+    mounted per-run directory must not be touched."""
+
+    unsettled: bool = False
+
+
 def _manifest_paths(workspace: Path, names: frozenset[str]) -> list[str]:
     found: list[str] = []
     for root, dirs, files in os.walk(workspace):
@@ -212,32 +257,6 @@ def _ignore_input(_dirpath: str, names: list[str]) -> list[str]:
     ]
 
 
-def _link_copy(src: Path, dst: Path) -> None:
-    """A directory of hardlinks to `src` (full copies across filesystems).
-    Link targets are replaced by rename, never written in place, so the
-    published store's bytes cannot be mutated through a copy."""
-    if dst.exists() or dst.is_symlink():
-        shutil.rmtree(dst, ignore_errors=True)
-    dst.mkdir(parents=True)
-    for root, dirs, files in os.walk(src):
-        rel = Path(root).relative_to(src)
-        for name in dirs:
-            source = Path(root) / name
-            if source.is_symlink():
-                (dst / rel / name).symlink_to(os.readlink(source))
-        (dst / rel).mkdir(parents=True, exist_ok=True)
-        for name in files:
-            source = Path(root) / name
-            target = dst / rel / name
-            if source.is_symlink():
-                target.symlink_to(os.readlink(source))
-                continue
-            try:
-                os.link(source, target)
-            except OSError:
-                shutil.copy2(source, target)
-
-
 def _tree_bytes(top: Path) -> int:
     total = 0
     for root, _dirs, files in os.walk(top):
@@ -250,31 +269,54 @@ def _tree_bytes(top: Path) -> int:
 
 
 @asynccontextmanager
-async def _alocked(base: Path):
-    fd = await asyncio.to_thread(_acquire, base)
+async def _alocked(cache: DepCache, base: Path):
+    fd = await asyncio.to_thread(_acquire, cache, base)
     try:
         yield
     finally:
         await asyncio.to_thread(os.close, fd)
 
 
-def _acquire(base: Path) -> int:
-    base.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(base / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    return fd
+def _acquire(cache: DepCache, base: Path) -> int:
+    return cache.open_directory_lock(base)
+
+
+def _make_prep_out_dir(out_dir: Path, *, widen: bool = True) -> None:
+    """Create the prep container's output dir, immune to the umask.
+
+    `mkdir(mode=0o777)` is masked by the umask, so a prep container running as a uid
+    other than the worker's could not write. With `widen` only this freshly created
+    directory is widened, through its own fd; it sits in a private per-run directory
+    and is never published (only the store the container produced is moved out of
+    it). A container running as the worker's own uid needs no widening (`widen` off)
+    and the directory stays 0700.
+    """
+    os.mkdir(out_dir, 0o700)
+    fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid():
+            raise PrepError("the prep output directory is not owned by the worker")
+        if widen:
+            os.fchmod(fd, 0o777)
+    finally:
+        os.close(fd)
 
 
 class DepPrep:
     """Prepares declared ecosystems into the dependency cache's store and
     hands each attempt a private copy. Reuses the cache's root and quota."""
 
-    def __init__(self, cache: DepCache, docker: DockerCli) -> None:
+    def __init__(self, cache: DepCache, docker: DockerCli, instance_id: str) -> None:
         self.cache = cache
         self.docker = docker
+        self.instance_id = instance_id
+        # launch tokens of prep containers this process is running right now; the
+        # worker's recovery pass must leave those alone
+        self.active_launches: set[str] = set()
 
     def published_dir(self, scope: DepScope, eco_id: str, digest: str) -> Path:
-        return self.cache.root / "preps" / scope.key / eco_id / digest
+        return self.cache.prep_dir(scope, eco_id, digest)
 
     async def prepare(
         self,
@@ -287,6 +329,12 @@ class DepPrep:
         scratch: Path,
     ) -> PrepOutcome:
         outcome = PrepOutcome(prepared=[], failures=[])
+        try:
+            self.cache.assert_scratch(scratch)
+        except StoreUntrusted as err:
+            msg = str(err)[:400]
+            outcome.failures.extend(PrepFailure(eco, msg) for eco in ecosystems)
+            return outcome
         for eco in ecosystems:
             try:
                 got = await self._prepare_one(
@@ -328,8 +376,9 @@ class DepPrep:
                 adapter, eco, scope, workspace, image, image_id, digest, published
             )
         attempt_dir = scratch / f"{eco.id}-{digest[:12]}"
-        store_src = published / adapter.store_name
-        await asyncio.to_thread(_link_copy, store_src, attempt_dir / adapter.store_name)
+        store_rel = self.cache.prep_store_relpath(published, adapter.store_name)
+        dest = attempt_dir / adapter.store_name
+        await asyncio.to_thread(self.cache.link_prep_store, store_rel, dest)
         log.info(
             "dependency prep: %s %s (%s) %s",
             eco.id,
@@ -345,13 +394,21 @@ class DepPrep:
             reused=reused,
         )
 
-    @staticmethod
-    def _published_ok(published: Path, digest: str, store_name: str) -> bool:
-        if not (published / store_name).is_dir():
+    def _published_ok(self, published: Path, digest: str, store_name: str) -> bool:
+        try:
+            rel = self.cache._assert_under_store(published)
+            if not rel.parts or rel.parts[0] != "preps":
+                return False
+            self.cache.prep_store_relpath(published, store_name)
+        except StoreUntrusted:
+            raise
+        except OSError:
             return False
         try:
-            meta = json.loads((published / "meta.json").read_text())
-        except (OSError, ValueError):
+            meta = self.cache.read_json_under_store(
+                published / "meta.json", what="prep metadata"
+            )
+        except (OSError, StoreUntrusted):
             return False
         return meta.get("digest") == digest and meta.get("schema") == SCHEMA
 
@@ -369,13 +426,14 @@ class DepPrep:
         """Seed and probe under the per-scope lock, then rename into place.
         Returns True when a concurrent preparation published first."""
         base = published.parent
-        async with _alocked(base):
+        async with _alocked(self.cache, base):
             if self._published_ok(published, digest, adapter.store_name):
                 return True
             tmp = base / "tmp"
-            tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.cache._mkdir_private(tmp)
             work = tmp / f"{digest[:12]}-{uuid.uuid4().hex}"
-            work.mkdir(mode=0o700)
+            self.cache._mkdir_private(work)
+            run = _PrepRun()
             try:
                 in_dir, out_dir = work / "input", work / "out"
                 await asyncio.to_thread(
@@ -385,7 +443,7 @@ class DepPrep:
                     symlinks=True,
                     ignore=_ignore_input,
                 )
-                out_dir.mkdir(parents=True, mode=0o777)
+                _make_prep_out_dir(out_dir, widen=prep_identity()[0] != os.getuid())
                 rel_dir = (Path(INPUT_DIR) / eco.lockfile).parent.as_posix()
                 await self._run_prep(
                     adapter,
@@ -395,6 +453,7 @@ class DepPrep:
                     digest,
                     adapter.seed_script(rel_dir),
                     offline=False,
+                    run=run,
                 )
                 await self._run_prep(
                     adapter,
@@ -404,14 +463,19 @@ class DepPrep:
                     digest,
                     adapter.probe_script(rel_dir),
                     offline=True,
+                    run=run,
                 )
                 store_src = out_dir / adapter.store_name
-                if not store_src.is_dir():
-                    raise PrepError(
-                        f"{eco.id} prep produced no {adapter.store_name} store"
+                try:
+                    await asyncio.to_thread(
+                        self.cache.verify_prep_output_store, store_src
                     )
+                except StoreUntrusted as err:
+                    raise PrepError(
+                        f"{eco.id} prep produced an untrusted {adapter.store_name} store"
+                    ) from err
                 stage = work / "stage"
-                stage.mkdir()
+                self.cache._mkdir_private(stage)
                 os.rename(store_src, stage / adapter.store_name)
                 meta = {
                     "schema": SCHEMA,
@@ -426,16 +490,23 @@ class DepPrep:
                 if self._published_ok(published, digest, adapter.store_name):
                     return True
                 if await asyncio.to_thread(published.exists):
-                    shutil.rmtree(published, ignore_errors=True)
+                    await asyncio.to_thread(self.cache.remove_under_store, published)
                 os.rename(stage, published)
                 self._evict(base, published)
                 return False
             finally:
-                shutil.rmtree(work, ignore_errors=True)
+                if run.unsettled:
+                    # a prep container may still exist or start and holds this
+                    # directory open: it is left exactly as it is (the durable launch
+                    # record keeps scratch and later preps blocked until it is gone)
+                    log.warning("prep directory %s kept: container unsettled", work)
+                else:
+                    await asyncio.to_thread(self.cache.remove_under_store, work)
 
     def _evict(self, base: Path, keep: Path) -> None:
         """Least recently published preparations go first; `keep` (the one just
         published) always stays, even when it alone exceeds the quota."""
+        self.cache.use_store()
         entries: list[tuple[float, int, Path]] = []
         for child in base.iterdir():
             if child == keep or child.name in ("tmp", ".lock") or not child.is_dir():
@@ -446,7 +517,8 @@ class DepPrep:
         for _mtime, size, path in sorted(entries):
             if total <= self.cache.max_bytes:
                 break
-            shutil.rmtree(path, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                self.cache.remove_under_store(path)
             total -= size
 
     async def _run_prep(
@@ -459,20 +531,24 @@ class DepPrep:
         script: str,
         *,
         offline: bool,
+        run: _PrepRun,
     ) -> None:
         name = f"argus-prep-{digest[:12]}-{uuid.uuid4().hex[:8]}"
+        token = uuid.uuid4().hex
         args: list[str] = [
-            "run",
-            "--rm",
             "--name",
             name,
+            "--label",
+            f"{INSTANCE_LABEL}={self.instance_id}",
+            "--label",
+            f"{LAUNCH_LABEL}={token}",
             "--read-only",
             "--cap-drop",
             "ALL",
             "--security-opt",
             "no-new-privileges",
             "--user",
-            "1000:1000",
+            "{}:{}".format(*prep_identity()),
             "--tmpfs",
             "/tmp:rw,nosuid,size=1g",  # noqa: S108 - a container tmpfs path
         ]
@@ -487,16 +563,191 @@ class DepPrep:
         for key, value in sorted(adapter.prep_env().items()):
             args += ["-e", f"{key}={value}"]
         args += [image, "sh", "-c", script]
+        remover = ContainerRunner(self.docker, self.instance_id)
 
-        async def run() -> tuple[int, str, str]:
-            return await self.docker.run(*args, on_stdout=lambda _line: None)
-
+        # Durable first: a container that may come to exist is recorded before the
+        # daemon is asked, so a crash or a lost client cannot make it invisible.
+        self.active_launches.add(token)
+        create_issued = False
+        cid: str | None = None
+        refused = False
+        launch_begin_handled = False
         try:
-            code, _out, err = await asyncio.wait_for(run(), PREP_TIMEOUT_S)
-        except TimeoutError:
-            raise PrepError(
-                f"{adapter.id} preparation timed out after {PREP_TIMEOUT_S}s"
-            ) from None
-        if code != 0:
-            tail = " ".join((err or _out).split())[-400:]
-            raise PrepError(f"{adapter.id} prep container exited {code}: {tail}")
+            begin = await self._join_launch_begin(adapter.id, token)
+            if begin.cancelled:
+                launch_begin_handled = True
+                if begin.settled and begin.fault is None:
+                    await self._abort_launch_before_create(token, run, remover)
+                else:
+                    run.unsettled = True
+                raise asyncio.CancelledError
+            run.unsettled = True
+            made: tuple[int, str, str] | None = None
+            create = asyncio.ensure_future(self.docker.run("create", *args))
+            create_issued = True
+            try:
+                made = await asyncio.wait_for(
+                    asyncio.shield(create), PREP_CREATE_TIMEOUT_S
+                )
+            except (TimeoutError, DockerError, OSError) as err:
+                log.warning("prep create did not answer: %r", err)
+            except asyncio.CancelledError:
+                raise
+            finally:
+                if not create.done():
+                    create.cancel()  # kills and reaps the docker client
+                    with contextlib.suppress(BaseException):
+                        await create
+            if made is not None and made[0] == 0 and made[1].strip():
+                cid = await remover.prove_launch_container(
+                    made[1].strip(),
+                    token,
+                    call_timeout_s=PREP_REMOVE_TIMEOUT_S,
+                )
+                if cid is None:
+                    cid = await self._find_by_label(token, remover)
+            elif made is not None and "error response from daemon" in made[2].lower():
+                # the daemon's own refusal: nothing was or will be created
+                await asyncio.to_thread(self.cache.launch_end, self.instance_id, token)
+                refused = True
+                run.unsettled = False
+                raise PrepError(
+                    f"{adapter.id} prep container refused: {made[2].strip()[-300:]}"
+                )
+            else:
+                # unknown: look for it by label; absence proves nothing
+                cid = await self._find_by_label(token, remover)
+                if cid is None:
+                    raise PrepError(f"{adapter.id} prep container creation unsettled")
+            if cid is None:
+                raise PrepError(f"{adapter.id} prep container id unsettled")
+            # nothing of the image has run yet: what the daemon recorded must be what
+            # was asked for (the store admits no symlink, so each path is its own real
+            # path); otherwise the container is removed below, never started
+            if not await remover.created_as_validated(
+                cid,
+                token,
+                (
+                    Mount(str(in_dir), INPUT_DIR, read_only=True),
+                    Mount(str(out_dir), OUT_DIR),
+                ),
+                call_timeout_s=PREP_REMOVE_TIMEOUT_S,
+            ):
+                raise PrepError(
+                    f"{adapter.id} prep container mounts are not the intended ones"
+                )
+            try:
+                code, _out, err_text = await asyncio.wait_for(
+                    self.docker.run("start", "-a", cid, on_stdout=lambda _line: None),
+                    PREP_TIMEOUT_S,
+                )
+            except TimeoutError:
+                raise PrepError(
+                    f"{adapter.id} preparation timed out after {PREP_TIMEOUT_S}s"
+                ) from None
+            if code != 0:
+                tail = " ".join((err_text or _out).split())[-400:]
+                raise PrepError(f"{adapter.id} prep container exited {code}: {tail}")
+        except asyncio.CancelledError:
+            raise
+        finally:
+            try:
+                if refused:
+                    pass  # launch already dropped; mount was never at risk
+                elif not create_issued and cid is None and not launch_begin_handled:
+                    await self._abort_launch_before_create(token, run, remover)
+                elif cid is not None:
+                    # whatever happened (exit, timeout, cancellation, error) the
+                    # container is removed by its exact id and confirmed gone before
+                    # anything that it mounts may be touched — no shield (background
+                    # removal is not proof)
+                    run.unsettled = True
+                    gone = False
+                    try:
+                        gone = await remover.remove_created(
+                            cid, call_timeout_s=PREP_REMOVE_TIMEOUT_S
+                        )
+                    except asyncio.CancelledError:
+                        run.unsettled = True
+                        raise
+                    except Exception as err:
+                        log.warning("prep container %s not removed: %s", cid, err)
+                    if gone:
+                        await self._drop_launch(token, run)
+                    else:
+                        run.unsettled = True
+                        if sys.exc_info()[0] is None:
+                            raise PrepError(
+                                f"{adapter.id} prep container not confirmed removed"
+                            )
+            finally:
+                # always hand off: recovery must see the durable record when this
+                # process is cancelled mid-removal or mid-launch_end
+                self.active_launches.discard(token)
+
+    async def _join_launch_begin(
+        self, adapter_id: str, token: str
+    ) -> DurableWriteOutcome:
+        """Durably record a launch; cancellation is joined before the outcome is returned."""
+        finished = threading.Event()
+        fault: list[BaseException] = []
+
+        def write() -> None:
+            try:
+                self.cache.launch_begin(self.instance_id, token)
+            except BaseException as exc:
+                fault.append(exc)
+            finally:
+                finished.set()
+
+        writing = asyncio.ensure_future(asyncio.to_thread(write))
+        outcome = await join_durable_write(writing, finished, fault)
+        if outcome.fault and not outcome.cancelled:
+            exc = outcome.fault
+            if isinstance(exc, OSError):
+                raise PrepError(
+                    f"{adapter_id} prep not started: launch not recorded"
+                ) from exc
+            raise exc
+        return outcome
+
+    async def _abort_launch_before_create(
+        self, token: str, run: _PrepRun, remover: ContainerRunner
+    ) -> None:
+        """`docker create` was never issued for this token: drop the record only when
+        docker confirms nothing carries it. Ambiguity or errors keep the fence."""
+        looked = await self._lookup_launch(token, remover)
+        if looked.kind != "absent":
+            run.unsettled = True
+            return
+        await self._drop_launch(token, run)
+
+    async def _lookup_launch(
+        self, token: str, runner: ContainerRunner
+    ) -> LaunchTokenLookup:
+        try:
+            return await runner.resolve_launch_token(
+                token, call_timeout_s=PREP_REMOVE_TIMEOUT_S
+            )
+        except asyncio.CancelledError:
+            raise
+
+    async def _find_by_label(self, token: str, runner: ContainerRunner) -> str | None:
+        """The proved container id for this launch token and instance, or None when
+        not proved (including confirmed absence and unsettled lookups)."""
+        looked = await self._lookup_launch(token, runner)
+        if looked.kind == "proved":
+            return looked.container_id
+        return None
+
+    async def _drop_launch(self, token: str, run: _PrepRun) -> None:
+        try:
+            await asyncio.to_thread(self.cache.launch_end, self.instance_id, token)
+        except asyncio.CancelledError:
+            run.unsettled = True
+            raise
+        except OSError as err:
+            log.warning("prep launch record %s stays: %s", token, err)
+            run.unsettled = True  # the record blocks scratch; keep the directory too
+            return
+        run.unsettled = False

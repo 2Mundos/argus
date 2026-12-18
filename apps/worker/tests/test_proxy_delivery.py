@@ -2,6 +2,7 @@
 the mounted CA, and no raw credential or CONNECT password anywhere."""
 
 import logging
+import os
 import stat
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from argus_worker.proxy_ca import ProxyCa, ProxyUnavailable
 from argus_worker.sessions import wiring
 from argus_worker.sessions.base import Directive, ScriptedSession
 from argus_worker.sessions.wiring import CA_CONTAINER_PATH
+from argus_worker.workspace.depcache import DepCache
 from worker_support import (
     CA_PEM,
     FakeArgus,
@@ -260,3 +262,112 @@ def test_attach_bridge_env_points_at_the_native_group_dir() -> None:
     hooks.container_env(ClaimedTask.model_validate(task_json()), env, {})
     assert env["ARGUS_TASK_BRIDGE_DIR"] == "/g"
     assert env["ARGUS_TASK_ATTACH_ROOTS"] == "/g"
+
+
+def _snapshot(top: Path) -> dict[str, tuple[int, int, int, str]]:
+    """Everything a write would change below `top`: inode, mode, mtime and content."""
+    found = {}
+    for path in [top, *sorted(top.rglob("*"))]:
+        st = path.lstat()
+        text = path.read_text() if path.is_file() and not path.is_symlink() else ""
+        found[str(path)] = (st.st_ino, st.st_mode, st.st_mtime_ns, text)
+    return found
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["cache-off", "cache-on"])
+@pytest.mark.parametrize(
+    "layout",
+    ["in-mount", "other-instance", "link-into-mount", "link-in-mount", "no-root-yet"],
+)
+async def test_startup_writes_no_ca_through_a_task_writable_directory(
+    tmp_path: Path, layout: str, cached: bool
+) -> None:
+    """A task of an earlier attempt, or of another instance, shares the worker's uid and
+    can point any name inside its workspace elsewhere. The worker would follow it with
+    its own mkdir, chmod and rename on its next start, before any mount is checked."""
+    victim = tmp_path / "victim"
+    (victim / "real").mkdir(parents=True)
+    for private in (victim, victim / "real"):
+        (private / "proxy-ca.pem").write_text("private")
+        private.chmod(0o700)
+    ws = tmp_path / "ws"
+    mounted = ws / ("inst-2" if layout == "other-instance" else "inst-1")
+    directory = mounted / "ca"
+    if layout != "no-root-yet":
+        mounted.mkdir(parents=True)
+        (mounted / "ca").symlink_to(victim)  # what the task planted
+    if layout == "link-into-mount":
+        (tmp_path / "alias").symlink_to(mounted)
+        directory = tmp_path / "alias" / "ca"
+    elif layout == "link-in-mount":
+        directory = mounted / "ca" / "real"
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+    session = ScriptedSession([done()])
+    worker, docker, _ = make_worker(
+        fake, [session], ca=ProxyCa(directory), ARGUS_WORKSPACES_ROOT=str(ws)
+    )
+    if cached:
+        worker.dep_cache = DepCache(tmp_path / "store")
+    before = _snapshot(tmp_path)
+    with pytest.raises(ProxyUnavailable, match="ARGUS_PROXY_CA_DIR"):
+        await worker.run()
+    assert _snapshot(tmp_path) == before  # nothing created, chmod-ed or replaced
+    assert "run" not in docker.verbs() and not session.started
+    assert CLAIM not in fake.seen()
+    assert fake.seen()[-1] == "POST /agents/me/leave"  # still leaves cleanly
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["cache-off", "cache-on"])
+@pytest.mark.parametrize("layout", ["nested", "linked"])
+async def test_startup_writes_a_ca_beside_the_workspaces_and_runs(
+    tmp_path: Path, layout: str, cached: bool
+) -> None:
+    """Positive control: a directory no task can write, missing parents included, or
+    reached through the operator's own link, works with the cache off and on."""
+    ws = tmp_path / "ws"
+    (ws / "inst-1").mkdir(parents=True)
+    directory = tmp_path / "state" / "deep" / "ca"
+    if layout == "linked":
+        (tmp_path / "disk").mkdir()
+        (tmp_path / "state").symlink_to("disk")
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+    session = ScriptedSession([done()])
+    worker, docker, _ = make_worker(
+        fake, [session], ca=ProxyCa(directory), ARGUS_WORKSPACES_ROOT=str(ws)
+    )
+    if cached:
+        worker.dep_cache = DepCache(tmp_path / "store")
+    await worker.run()
+    pem = directory / "proxy-ca.pem"
+    assert pem.read_text() == CA_PEM and pem.stat().st_mode & 0o777 == 0o644
+    assert directory.stat().st_mode & 0o777 == 0o755
+    assert [p.name for p in directory.iterdir()] == ["proxy-ca.pem"]
+    assert any(a.startswith(f"{pem}:") for a in docker.run_args())
+    assert session.stopped == 1 and (worker.dep_cache is not None) == cached
+
+
+async def test_a_ca_directory_replaced_while_it_is_written_redirects_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The directory is judged and written through one open handle: a name swapped
+    after it was judged does not move the chmod or the write."""
+    directory, victim = tmp_path / "ca", tmp_path / "victim"
+    victim.mkdir(mode=0o700)
+    (victim / "proxy-ca.pem").write_text("private")
+    before = _snapshot(victim)
+    real = os.chmod
+
+    def swap_then_chmod(*args: Any, **kwargs: Any) -> None:
+        if not (tmp_path / "moved").exists():
+            directory.rename(tmp_path / "moved")
+            directory.symlink_to(victim)
+        real(*args, **kwargs)
+
+    monkeypatch.setattr("argus_worker.proxy_ca.os.chmod", swap_then_chmod)
+    fake = FakeArgus()
+    worker, _, _ = make_worker(fake, [])
+    assert await ProxyCa(directory).refresh(worker.client)
+    assert _snapshot(victim) == before
+    assert (tmp_path / "moved" / "proxy-ca.pem").read_text() == CA_PEM
