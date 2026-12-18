@@ -789,7 +789,7 @@ def test_directory_alias_symlink_chains_validate_copy_and_resolve(
     )
 
 
-def test_collect_attempt_purge_roots_rejects_broad_or_symlink_children(
+def test_discard_attempt_refuses_broad_paths_and_never_follows_links(
     tmp_path: Path,
 ) -> None:
     cache = DepCache(_private_store(tmp_path))
@@ -798,16 +798,28 @@ def test_collect_attempt_purge_roots_rejects_broad_or_symlink_children(
     attempt = scratch_inst / "probe"
     cache._mkdir_private(scratch_inst)
     cache._mkdir_private(attempt)
-    cache._mkdir_private(attempt / "cache")
     with pytest.raises(StoreUntrusted, match="too broad"):
-        cache.collect_attempt_purge_roots(scratch_inst)
+        cache.discard_attempt(scratch_inst)
     with pytest.raises(StoreUntrusted):
-        cache.collect_attempt_purge_roots(cache.root / "preps")
+        cache.discard_attempt(cache.root / "preps")
     outside = tmp_path / "outside"
     outside.mkdir()
+    (outside / "f").write_text("keep")
     (attempt / "escape").symlink_to(outside)
-    with pytest.raises(StoreUntrusted, match="symlink"):
-        cache.collect_attempt_purge_roots(attempt)
+    locked = attempt / "cache" / "locked"
+    locked.mkdir(parents=True)
+    (locked / "f").write_text("x")
+    locked.chmod(0)  # worker-owned and unreadable: fixed through its own fd
+    assert cache.discard_attempt(attempt) == frozenset()
+    assert not attempt.exists()
+    assert (outside / "f").read_text() == "keep"
+    attempt.parent.mkdir(exist_ok=True)
+    attempt.symlink_to(outside)  # the attempt dir itself swapped for a link
+    assert (
+        cache.discard_attempt(attempt) == frozenset()
+    )  # the link goes, not its target
+    assert not attempt.is_symlink()
+    assert (outside / "f").read_text() == "keep"
 
 
 def test_session_mount_mode_widens_group_and_other_bits() -> None:

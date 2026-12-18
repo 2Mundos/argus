@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2026-12-17
+updated: 2026-12-18
 ---
 
 # Dependency download cache for native workers
@@ -183,14 +183,24 @@ other `rwx` on directories inside the copied tree, masked to `0o777`) so a sessi
 container whose uid differs from the worker but shares the host owner gid still
 passes POSIX permission checks. `test_prep_attempt_cache_cross_uid_rw_on_copied_files`
 runs `docker run --user 1001:<host gid>` with production-shaped `attempt_dir` bind
-mounts. Before the session container stops, `loop._purge_prep_attempts_in_container`
-runs `docker exec` (no shell, no extra image) as the **running container's** user:
-`chmod -R u+rwX` on each immediate child under those roots (session-owned mode `000`
-trees are fixed without chmod on worker-owned copy files), then `rm -rf` the roots;
-the worker then `discard_dir`s
-the host tree via `openat`. There is no uid/gid guessing and no second container.
-If exec fails (for example the container already exited), `discard_dir` may leave
-debris until the next successful purge or manual cleanup.
+mounts.
+
+**Attempt cleanup.** Nothing is run inside the task container, and no path the task
+can change is ever handed to a recursive tool. After the session container is stopped
+and its leases are released, `loop._finish_ecosystems` calls
+`DepCache.discard_attempt`: a removal anchored on directory fds with `O_NOFOLLOW`
+(a planted symlink is unlinked, never followed; worker-owned directories left
+unreadable get their owner bits back through the fd just opened). Entries another uid
+made unreadable or unwritable (mode `000` trees from a session whose uid differs from
+the worker) are reported as `(uid, gid)` owners. For each owner the worker runs one
+throwaway container from the session image as exactly that `uid:gid`, with no
+network, no capabilities, `no-new-privileges`, a read-only root, and only that attempt
+directory mounted at `/attempt`; its single command is `chmod -R a+rwX /attempt`
+(fixed operand, symlinks are not traversed, so it can only change files that uid
+already owns inside the mount). The host then removes the tree again, for at most
+three rounds. Cleanup never raises into the attempt: an error or an unavailable
+helper image is logged, the debris stays until a later cleanup, and teardown, lease
+release and the dependency harvest are not skipped.
 Contained symlinks are resolved with a depth cap and cycle detection, including
 directory-alias chains (`alias` → `real`, then `../alias/nested/f`).
 

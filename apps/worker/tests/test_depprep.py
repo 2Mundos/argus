@@ -3,7 +3,6 @@ container runs the tools, the published store is reused per lockfile digest,
 and each attempt gets a private copy. Docker is faked; the real offline
 uv/pnpm behavior is covered by the opt-in Docker test at the bottom."""
 
-import contextlib
 import json
 import os
 import shutil
@@ -253,26 +252,6 @@ def _docker_prep_image() -> str:
     )
 
 
-def _session_exec_purge_tree(
-    cache: DepCache, container: str, attempt_dir: Path
-) -> None:
-    roots = cache.collect_attempt_purge_roots(attempt_dir)
-    for operand in cache.collect_attempt_purge_chmod_operands(attempt_dir):
-        subprocess.run(
-            ["docker", "exec", container, "chmod", "-R", "u+rwX", operand],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-    proc = subprocess.run(
-        ["docker", "exec", container, "rm", "-rf", *roots],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert proc.returncode == 0, proc.stderr
-
-
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker not on PATH")
 def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
     tmp_path: Path, owned_dep_cache_stores: list[Path]
@@ -388,105 +367,42 @@ def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
         assert chmod0.returncode == 0, chmod0.stderr
         with pytest.raises(OSError):
             os.listdir(cache_dir / "mode000")
-        assert str(cache_dir.resolve()) in cache.collect_attempt_purge_roots(
-            attempt_dir
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+        # the dead container's uid owns the mode 000 tree: only it can be reported
+        assert cache.discard_attempt(attempt_dir) == {
+            (_SESSION_CONTAINER_TEST_UID, host_gid)
+        }
+        reown = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "--user",
+                f"{_SESSION_CONTAINER_TEST_UID}:{host_gid}",
+                "--entrypoint",
+                "chmod",
+                "-v",
+                f"{attempt_dir}:/attempt",
+                image,
+                "-R",
+                "a+rwX",
+                "/attempt",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
         )
-        _session_exec_purge_tree(cache, container, attempt_dir)
-        cache.discard_dir(attempt_dir)
+        assert reown.returncode in (0, 1), reown.stderr  # 1: worker-owned dirs
+        assert cache.discard_attempt(attempt_dir) == frozenset()
         assert not attempt_dir.exists()
         assert sentinel.read_bytes() == b"keep"
     finally:
         subprocess.run(["docker", "rm", "-f", container], capture_output=True)
         if attempt_dir.exists():
             cache.discard_dir(attempt_dir)
-
-
-@pytest.mark.skipif(shutil.which("docker") is None, reason="docker not on PATH")
-def test_session_exec_purge_survives_failure_then_retries(
-    tmp_path: Path, owned_dep_cache_stores: list[Path]
-) -> None:
-    """Host discard alone cannot remove mode 000 debris; exec purge then discard succeeds."""
-    if os.getuid() == 0:
-        pytest.skip(reason="root bypasses realistic session uid checks")
-    host_gid = os.getgid()
-    store_root = tmp_path / "store"
-    store_root.mkdir(mode=0o700)
-    cache = DepCache(store_root)
-    owned_dep_cache_stores.append(cache.root.resolve())
-    from argus_worker.workspace.depcache import _session_mount_mode
-
-    cache.use_store()
-    attempt_dir = cache.root / "scratch" / "inst-1" / "retry-probe"
-    cache_dir = attempt_dir / "cache"
-    cache._mkdir_private(attempt_dir.parent)
-    cache._mkdir_private(attempt_dir)
-    cache._mkdir_private(cache_dir)
-    os.chmod(attempt_dir, _session_mount_mode(attempt_dir.stat(), is_dir=True))
-    os.chmod(cache_dir, _session_mount_mode(cache_dir.stat(), is_dir=True))
-    image = _docker_prep_image()
-    container = f"argus-depprep-retry-{os.getpid()}"
-    mount_arg = f"{attempt_dir}:{attempt_dir}"
-    try:
-        start = subprocess.run(
-            [
-                "docker",
-                "run",
-                "-d",
-                "--name",
-                container,
-                "--network",
-                "none",
-                "--user",
-                f"{_SESSION_CONTAINER_TEST_UID}:{host_gid}",
-                "-v",
-                mount_arg,
-                image,
-                "sleep",
-                "300",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        assert start.returncode == 0
-        assert (
-            subprocess.run(
-                [
-                    "docker",
-                    "exec",
-                    container,
-                    "mkdir",
-                    "-p",
-                    f"{cache_dir}/mode000/nested",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            ).returncode
-            == 0
-        )
-        assert (
-            subprocess.run(
-                ["docker", "exec", container, "chmod", "000", f"{cache_dir}/mode000"],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            ).returncode
-            == 0
-        )
-        subprocess.run(["docker", "stop", container], check=True, capture_output=True)
-        with pytest.raises(OSError):
-            cache.discard_dir(attempt_dir)
-        subprocess.run(["docker", "start", container], check=True, capture_output=True)
-        _session_exec_purge_tree(cache, container, attempt_dir)
-        cache.discard_dir(attempt_dir)
-        assert not attempt_dir.exists()
-    finally:
-        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
-        if attempt_dir.exists():
-            with contextlib.suppress(OSError):
-                cache.discard_dir(attempt_dir)
 
 
 async def test_prep_copy_keeps_bin_executables_runnable(tmp_path: Path) -> None:

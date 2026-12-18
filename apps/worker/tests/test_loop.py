@@ -2,7 +2,10 @@
 
 import asyncio
 import hashlib
+import os
 import shutil
+import stat
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +13,7 @@ import pytest
 from argus_core.runtime import EcosystemRef, SelectedImage, Selection
 from argus_core.tasks import TaskResult
 from argus_worker.loop import Worker
+from argus_worker.runner import DockerError
 from argus_worker.runtime import RuntimeOutcome
 from argus_worker.sessions.base import Call, Directive, ScriptedSession, Wait
 from argus_worker.workspace.depcache import DepCache, DepScope
@@ -478,6 +482,7 @@ def _eco_worker(
     docker: PrepDocker,
     ecosystems: list[EcosystemRef],
     session: ScriptedSession,
+    fake: FakeArgus | None = None,
 ) -> tuple[Worker, ScriptedFactory, StubResolver]:
     ws = tmp_path / "workspace"
     ws.mkdir()
@@ -497,7 +502,7 @@ def _eco_worker(
         def session_workdir(self) -> str:
             return str(ws)
 
-    worker, _, factory = make_worker(fake_with_task(), [session], docker=docker)
+    worker, _, factory = make_worker(fake or fake_with_task(), [session], docker=docker)
     resolver = StubResolver(ecosystems)
     worker.hooks = Hooks()
     worker.project_runtime = resolver  # type: ignore[assignment] -- stub resolver stands in for the API resolver
@@ -596,6 +601,298 @@ async def test_untrusted_scratch_leaves_optional_prep_cold(tmp_path: Path) -> No
     assert factory.created == 1
     assert resolver.holds == []
     assert session.env.get("UV_OFFLINE") is None
+
+
+def _session_attempt(session: ScriptedSession) -> Path:
+    return Path(session.env["UV_CACHE_DIR"]).parent
+
+
+def _outside_tree(tmp_path: Path) -> tuple[Path, Path]:
+    """A tree outside the attempt that no cleanup may touch."""
+    outside = tmp_path / "outside"
+    (outside / "locked").mkdir(parents=True)
+    victim = outside / "victim"
+    victim.write_text("keep")
+    victim.chmod(0o444)
+    (outside / "locked").chmod(0o500)
+    return outside, victim
+
+
+def _assert_outside_untouched(outside: Path, victim: Path) -> None:
+    assert victim.read_text() == "keep"
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o444
+    assert stat.S_IMODE((outside / "locked").stat().st_mode) == 0o500
+    (outside / "locked").chmod(0o700)
+
+
+async def test_attempt_cleanup_survives_adversarial_entries_after_teardown(
+    tmp_path: Path,
+) -> None:
+    """Symlink swaps, malformed names and worker-owned mode 000 debris are removed
+    host-side without following links; nothing outside the attempt changes, and the
+    session container is stopped and the leases released before cleanup runs."""
+    outside, victim = _outside_tree(tmp_path)
+    fake = fake_with_task()
+    docker = PrepDocker()
+    session = ScriptedSession([])
+    seen_at_cleanup: list[list[str]] = []
+
+    def plant() -> None:
+        attempt = _session_attempt(session)
+        cache = attempt / "cache"
+        (cache / "swapped").mkdir()
+        (cache / "swapped").rmdir()
+        (cache / "swapped").symlink_to(outside)  # dir swapped for a link out
+        (cache / "dirlink").symlink_to(outside / "locked")
+        (cache / "dangling").symlink_to("/nonexistent/target")
+        (cache / "-rf").write_text("x")
+        (cache / "new\nline").write_text("x")
+        (cache / ("n" * 200)).write_text("x")
+        os.mkfifo(cache / "fifo")
+        os.link(victim, cache / "hardlink")
+        deep = cache / "mode000" / "nested"
+        deep.mkdir(parents=True)
+        (deep / "f").write_text("x")
+        deep.chmod(0)
+        (cache / "mode000").chmod(0)
+
+    session.steps = [Call(plant), done()]
+    worker, _factory, _resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
+    )
+    real = worker.dep_cache.discard_attempt
+
+    def spy(path: Path) -> frozenset[tuple[int, int]]:
+        seen_at_cleanup.append(fake.seen())
+        return real(path)
+
+    worker.dep_cache.discard_attempt = spy  # type: ignore[method-assign]
+    await worker.run()
+    attempt = _session_attempt(session)
+    assert not attempt.exists()
+    _assert_outside_untouched(outside, victim)
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o444
+    assert session.stopped == 1
+    assert "POST /accounts/release" in seen_at_cleanup[0]
+    assert not any("--entrypoint" in c for c in docker.calls)  # nothing foreign
+
+
+async def test_attempt_dir_swapped_for_a_symlink_is_never_followed(
+    tmp_path: Path,
+) -> None:
+    outside, victim = _outside_tree(tmp_path)
+    fake = fake_with_task()
+    docker = PrepDocker()
+    session = ScriptedSession([])
+
+    def swap() -> None:
+        attempt = _session_attempt(session)
+        shutil.rmtree(attempt)
+        attempt.symlink_to(outside)
+
+    session.steps = [Call(swap), done()]
+    worker, _factory, _resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
+    )
+    await worker.run()
+    _assert_outside_untouched(outside, victim)
+    assert session.stopped == 1
+    assert "POST /accounts/release" in fake.seen()
+    assert fake.seen()[-1] == LEAVE
+
+
+@pytest.mark.parametrize("failure", ["discard", "docker"])
+async def test_cleanup_failure_never_skips_teardown_or_lease_release(
+    tmp_path: Path, failure: str
+) -> None:
+    fake = fake_with_task()
+    docker = PrepDocker()
+    session = ScriptedSession([done()])
+    worker, _factory, _resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
+    )
+    finished_deps: list[bool] = []
+    real_finish = worker._finish_deps
+
+    async def finish_deps(*args: Any) -> None:
+        finished_deps.append(True)
+        await real_finish(*args)
+
+    worker._finish_deps = finish_deps  # type: ignore[method-assign]
+
+    def boom(path: Path) -> frozenset[tuple[int, int]]:
+        raise RuntimeError("cleanup exploded")
+
+    if failure == "discard":
+        worker.dep_cache.discard_attempt = boom  # type: ignore[method-assign]
+    else:
+        worker.dep_cache.discard_attempt = lambda path: frozenset({(4242, 4242)})  # type: ignore[method-assign]
+
+        async def refuse(*args: str, **kw: object) -> tuple[int, str, str]:
+            if "--entrypoint" in args:
+                raise DockerError("docker is gone")
+            return await PrepDocker.run(docker, *args)
+
+        docker.run = refuse  # type: ignore[method-assign]
+    await worker.run()
+    assert session.stopped == 1
+    assert "POST /accounts/release" in fake.seen()
+    assert fake.seen()[-1] == LEAVE
+    assert finished_deps == [True]
+
+
+_FOREIGN_UID = 1001
+_FOREIGN_GID = 4321
+
+
+def _real_image() -> str | None:
+    image = os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+    if shutil.which("docker") is None:
+        return None
+    probe = subprocess.run(
+        ["docker", "image", "inspect", image], capture_output=True, check=False
+    )
+    return image if probe.returncode == 0 else None
+
+
+class RealHelperDocker(PrepDocker):
+    """PrepDocker whose one-shot re-own container really runs under docker."""
+
+    def __init__(self, image: str, *, enabled: bool = True) -> None:
+        super().__init__()
+        self.image = image
+        self.enabled = enabled
+        self.helper_calls: list[tuple[str, ...]] = []
+        self.verbs_at_helper: list[list[str]] = []
+
+    async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
+        if "--entrypoint" not in args:
+            return await super().run(*args)
+        self.helper_calls.append(args)
+        self.verbs_at_helper.append(self.verbs())
+        if not self.enabled:
+            return 125, "", "image unavailable"
+        real = [self.image if a == "argus-agent:test" else a for a in args]
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            ["docker", *real],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+
+
+def _plant_foreign_debris(attempt: Path, image: str, outside: Path) -> None:
+    script = (
+        "mkdir -p c/mode000/nested c/ro/inner && touch c/mode000/nested/f c/ro/inner/f"
+        f" && echo x > 'c/-rf' && ln -s '{outside}' c/link-out && ln -s ../../.. c/up"
+        " && chmod 000 c/mode000/nested c/mode000 && chmod 500 c/ro/inner c/ro"
+    )
+    proc = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--user",
+            f"{_FOREIGN_UID}:{_FOREIGN_GID}",
+            "-v",
+            f"{attempt}:{attempt}",
+            "-w",
+            str(attempt),
+            image,
+            "sh",
+            "-c",
+            script,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root bypasses uid permission checks")
+@pytest.mark.parametrize("helper_works", [True, False])
+async def test_dead_container_cross_uid_debris_is_reowned_then_removed(
+    tmp_path: Path, helper_works: bool
+) -> None:
+    image = _real_image()
+    if image is None:
+        pytest.skip(reason="docker or the prep test image is not available")
+    outside, victim = _outside_tree(tmp_path)
+    sentinel = tmp_path / "sentinel"
+    sentinel.write_text("keep")
+    fake = fake_with_task()
+    docker = RealHelperDocker(image, enabled=helper_works)
+    session = ScriptedSession([])
+    cache_dir: list[Path] = []
+
+    def plant() -> None:
+        attempt = _session_attempt(session)
+        cache_dir.append(attempt)
+        sibling = attempt.parent / "sibling-attempt"
+        sibling.mkdir()
+        (sibling / "keep").write_text("keep")
+        _plant_foreign_debris(attempt / "cache", image, outside)
+
+    session.steps = [Call(plant), done()]
+    worker, _factory, _resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
+    )
+    try:
+        await worker.run()
+        attempt = cache_dir[0]
+        assert session.stopped == 1
+        assert fake.seen()[-1] == LEAVE
+        assert "POST /accounts/release" in fake.seen()
+        assert (attempt.parent / "sibling-attempt" / "keep").read_text() == "keep"
+        _assert_outside_untouched(outside, victim)
+        assert sentinel.read_text() == "keep"
+        owners = {c[c.index("--user") + 1] for c in docker.helper_calls}
+        assert owners <= {f"{_FOREIGN_UID}:{_FOREIGN_GID}"}
+        assert docker.helper_calls
+        for call in docker.helper_calls:
+            assert call[-3:] == ("-R", "a+rwX", "/attempt")
+            assert "--network" in call and "--cap-drop" in call
+        # the task container was torn down before any helper container started
+        assert "kill" in docker.verbs_at_helper[0] or "rm" in docker.verbs_at_helper[0]
+        if helper_works:
+            assert not attempt.exists()
+        else:
+            assert attempt.exists()  # debris stays, and nothing else broke
+    finally:
+        # leave nothing behind for the test runner, whatever happened above
+        for held in cache_dir:
+            if held.is_dir():
+                subprocess.run(
+                    [
+                        "docker",
+                        "run",
+                        "--rm",
+                        "--network",
+                        "none",
+                        "--user",
+                        f"{_FOREIGN_UID}:{_FOREIGN_GID}",
+                        "--entrypoint",
+                        "chmod",
+                        "-v",
+                        f"{held}:/attempt",
+                        image,
+                        "-R",
+                        "a+rwX",
+                        "/attempt",
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                shutil.rmtree(held, ignore_errors=True)
 
 
 async def test_optional_prep_failure_runs_cold(tmp_path: Path) -> None:

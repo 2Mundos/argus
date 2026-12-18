@@ -770,6 +770,73 @@ def _remove_under_store(root: Path, path: Path) -> None:
         os.close(parent_fd)
 
 
+def _purge_at(parent_fd: int, name: str, blockers: set[tuple[int, int]]) -> bool:
+    """Remove `name` below `parent_fd`; True when it is gone.
+
+    A permission failure on an entry owned by a different uid is recorded in
+    `blockers` and the walk goes on with the siblings. Worker-owned directories get
+    their owner bits back through the fd that was just opened, never through a path.
+    """
+    try:
+        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    except PermissionError:  # a foreign directory without search permission
+        blockers.add(_owner_of_parent(parent_fd))
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        try:
+            os.unlink(name, dir_fd=parent_fd)
+        except PermissionError:
+            blockers.add(_owner_of_parent(parent_fd))
+            return False
+        return True
+    try:
+        dir_fd = os.open(
+            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+        )
+    except PermissionError:
+        if not _worker_owns(st):
+            blockers.add((st.st_uid, st.st_gid))
+            return False
+        path_fd = os.open(
+            name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+        )
+        try:
+            if not _worker_owns(os.fstat(path_fd)):
+                raise StoreUntrusted("attempt directory changed owner") from None
+            os.chmod(f"/proc/self/fd/{path_fd}", 0o700)
+        finally:
+            os.close(path_fd)
+        dir_fd = os.open(
+            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+        )
+    clear = True
+    try:
+        fst = os.fstat(dir_fd)
+        if _worker_owns(fst) and fst.st_mode & 0o700 != 0o700:
+            os.fchmod(dir_fd, 0o700)
+        for entry in os.listdir(dir_fd):
+            clear = _purge_at(dir_fd, entry, blockers) and clear
+    finally:
+        os.close(dir_fd)
+    if not clear:
+        return False
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+    except PermissionError:
+        blockers.add(_owner_of_parent(parent_fd))
+        return False
+    return True
+
+
+def _owner_of_parent(parent_fd: int) -> tuple[int, int]:
+    st = os.fstat(parent_fd)
+    if _worker_owns(st):  # nothing a foreign helper could fix
+        raise PermissionError(errno.EACCES, "worker-owned attempt directory refused")
+    return (st.st_uid, st.st_gid)
+
+
 @dataclass(frozen=True)
 class DepScope:
     """The partition a task reads from and feeds: blobs never cross it."""
@@ -1431,61 +1498,38 @@ class DepCache:
     def discard(self, prepared: Prepared) -> None:
         self.remove_under_store(prepared.dir)
 
-    def collect_attempt_purge_roots(self, attempt_dir: Path) -> tuple[str, ...]:
-        """Absolute paths of immediate children safe for `docker exec … rm -rf` (no shell).
+    def discard_attempt(self, attempt_dir: Path) -> frozenset[tuple[int, int]]:
+        """Remove an attempt copy after its session container stopped.
 
-        Each operand is one direct child of `attempt_dir` under `scratch/<instance>/…`
-        with at least one further path segment (never the store root or `scratch/`).
-        Symlink children are refused.
+        Every step is anchored on directory fds with `O_NOFOLLOW`, so a symlink the
+        task planted is unlinked, never followed. Worker-owned directories that the
+        session left unreadable are fixed through their own fd. Entries that another
+        uid made unreadable or unwritable cannot be removed from here: the result is
+        the set of `(uid, gid)` owners that block the removal, empty when the tree is
+        gone. Raises for anything else (a path outside the scratch layout, I/O errors).
         """
         self.use_store()
         rel = self._assert_under_store(attempt_dir)
         _assert_scratch_layout(rel)
         if len(rel.parts) < 3:
-            raise StoreUntrusted("attempt purge path is too broad")
-        self._verify_exists_under(attempt_dir)
-        store_root = self.root.resolve()
-        attempt_resolved = (store_root / rel).resolve()
-        if not attempt_resolved.is_relative_to(store_root):
-            raise StoreUntrusted("attempt purge path escapes the store")
-        attempt_fd = _open_store_dir(self.root, rel)
-        operands: list[str] = []
+            raise StoreUntrusted("attempt discard path is too broad")
+        parent_fd = _open_store_dir(self.root, Path(*rel.parts[:-1]))
+        blockers: set[tuple[int, int]] = set()
         try:
-            for name in sorted(os.listdir(attempt_fd)):
-                st = os.stat(name, dir_fd=attempt_fd, follow_symlinks=False)
-                if stat.S_ISLNK(st.st_mode):
-                    raise StoreUntrusted("attempt purge refused a symlink child")
-                child = (attempt_resolved / name).resolve()
-                if not child.is_relative_to(attempt_resolved):
-                    raise StoreUntrusted("attempt purge child escapes the attempt dir")
-                operands.append(str(child))
+            _purge_at(parent_fd, rel.parts[-1], blockers)
         finally:
-            os.close(attempt_fd)
-        return tuple(operands)
+            os.close(parent_fd)
+        return frozenset(blockers)
 
-    def collect_attempt_purge_chmod_operands(
-        self, attempt_dir: Path
-    ) -> tuple[str, ...]:
-        """Per-child paths under purge roots for session `chmod u+rwX` before `rm`."""
-        roots = self.collect_attempt_purge_roots(attempt_dir)
-        operands: list[str] = []
+    def attempt_mount_source(self, attempt_dir: Path) -> str:
+        """The host path of an attempt directory that exists as a real directory."""
+        self.use_store()
         rel = self._assert_under_store(attempt_dir)
-        attempt_resolved = (self.root.resolve() / rel).resolve()
-        for root in roots:
-            root_path = Path(root)
-            if not root_path.is_relative_to(attempt_resolved):
-                raise StoreUntrusted("attempt purge root escapes the attempt dir")
-            root_rel = root_path.relative_to(self.root.resolve())
-            root_fd = _open_store_dir(self.root, root_rel)
-            try:
-                for name in sorted(os.listdir(root_fd)):
-                    child = (root_path / name).resolve()
-                    if not child.is_relative_to(root_path):
-                        raise StoreUntrusted("attempt purge operand escapes its root")
-                    operands.append(str(child))
-            finally:
-                os.close(root_fd)
-        return tuple(operands)
+        _assert_scratch_layout(rel)
+        if len(rel.parts) < 3:
+            raise StoreUntrusted("attempt path is too broad")
+        os.close(_open_store_dir(self.root, rel))
+        return str(self.root / rel)
 
     def discard_dir(self, path: Path) -> None:
         self.use_store()

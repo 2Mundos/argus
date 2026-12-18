@@ -9,6 +9,7 @@ and the lease: the worker waits for the resume steer and continues in place.
 import asyncio
 import contextlib
 import logging
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,10 +53,13 @@ from argus_worker.sessions.base import (
 from argus_worker.sessions.bridge import needs_host_gateway
 from argus_worker.sessions.exec import DockerExec
 from argus_worker.sessions.wiring import CA_CONTAINER_PATH, ProxySettings
-from argus_worker.workspace.depcache import DepCache, DepScope, Prepared, StoreUntrusted
+from argus_worker.workspace.depcache import DepCache, DepScope, Prepared
 from argus_worker.workspace.depprep import DepPrep, PreparedEco, PrepFailure
 
 log = logging.getLogger("argus_worker")
+
+_REOWN_ROUNDS = 3
+_REOWN_MOUNT = "/attempt"
 
 MAX_TRANSIENT_RETRIES = 3
 # A COMPLETE refused for a missing deliverable is sent back this often before the
@@ -622,7 +626,7 @@ class Worker:
                 claim, task, leases, name, deps, image, runtime_selection, preps
             )
         finally:
-            await self._finish_ecosystems(preps)
+            await self._finish_ecosystems(preps, image)
             await self._finish_deps(deps, workspace)
 
     async def _prepare_deps(
@@ -723,49 +727,82 @@ class Worker:
             return
         await self.project_runtime.hold(task, error)
 
-    async def _finish_ecosystems(self, preps: list[PreparedEco]) -> None:
-        if self.dep_cache is None:
-            return
-        for got in preps:
-            with contextlib.suppress(OSError):
-                await asyncio.to_thread(self.dep_cache.discard_dir, got.attempt_dir)
-
-    async def _purge_prep_attempts_in_container(
-        self, container: str, preps: Sequence[PreparedEco]
+    async def _finish_ecosystems(
+        self, preps: Sequence[PreparedEco], image: str | None
     ) -> None:
-        """Drop session-owned trees while the task container still runs (real uid/gid)."""
+        """Remove the attempt copies once the session container is gone.
+
+        Never raises: a failure here must not skip the rest of the attempt's cleanup.
+        """
         cache = self.dep_cache
-        if cache is None or not preps:
+        if cache is None:
             return
         for got in preps:
             try:
-                roots = await asyncio.to_thread(
-                    cache.collect_attempt_purge_roots, got.attempt_dir
-                )
-                chmod_ops = await asyncio.to_thread(
-                    cache.collect_attempt_purge_chmod_operands, got.attempt_dir
-                )
-            except StoreUntrusted as err:
+                await self._discard_attempt(cache, got.attempt_dir, image)
+            except Exception as err:
                 log.warning(
-                    "prep attempt purge refused for %s: %s", got.attempt_dir, err
+                    "prep attempt cleanup failed for %s: %s", got.attempt_dir, err
                 )
-                continue
-            if not roots:
-                continue
-            for operand in chmod_ops:
-                await self.runner.docker.run(
-                    "exec", container, "chmod", "-R", "u+rwX", operand
+
+    async def _discard_attempt(
+        self, cache: DepCache, attempt_dir: Path, image: str | None
+    ) -> None:
+        """Host-side removal; entries the session's uid left unreadable are first
+        re-permissioned by a one-shot container running as that uid."""
+        for _ in range(_REOWN_ROUNDS):
+            owners = await asyncio.to_thread(cache.discard_attempt, attempt_dir)
+            if not owners:
+                return
+            source = await asyncio.to_thread(cache.attempt_mount_source, attempt_dir)
+            for uid, gid in sorted(owners):
+                await self._reown_attempt(
+                    source, image or self.settings.options.agent_image, uid, gid
                 )
-            code, _, err = await self.runner.docker.run(
-                "exec", container, "rm", "-rf", *roots
+        await asyncio.to_thread(cache.discard_attempt, attempt_dir)
+
+    async def _reown_attempt(self, source: str, image: str, uid: int, gid: int) -> None:
+        """`chmod -R a+rwX` on one mounted attempt directory, as the uid that owns the
+        debris. The operand is the fixed mount point, nothing is shared with the host
+        besides that mount, and the container has no network, no capabilities and a
+        read-only root, so it can only touch what that uid already owns in the attempt."""
+        code, _, err = await self.runner.docker.run(
+            "run",
+            "--rm",
+            "--pull",
+            "never",
+            "--name",
+            f"argus-scrub-{uuid.uuid4().hex[:12]}",
+            "--network",
+            "none",
+            "--read-only",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--pids-limit",
+            "64",
+            "--memory",
+            "128m",
+            "--user",
+            f"{uid}:{gid}",
+            "--entrypoint",
+            "chmod",
+            "-v",
+            f"{source}:{_REOWN_MOUNT}",
+            image,
+            "-R",
+            "a+rwX",
+            _REOWN_MOUNT,
+        )
+        if code != 0:  # the debris of other uids stays; the next round reports it
+            log.warning(
+                "attempt re-own as %s:%s exited %s: %s",
+                uid,
+                gid,
+                code,
+                err.strip()[:200],
             )
-            if code != 0:
-                log.warning(
-                    "prep attempt purge in %s failed (%s): %s",
-                    container,
-                    got.attempt_dir,
-                    err.strip()[:200],
-                )
 
     async def _run_in_container(
         self,
@@ -971,7 +1008,6 @@ class Worker:
             pump.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await pump
-            await self._purge_prep_attempts_in_container(name, preps)
             await self._teardown(cur)
             self.current = None
             await self._release(leases)
