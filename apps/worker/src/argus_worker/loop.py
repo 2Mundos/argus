@@ -647,6 +647,8 @@ class Worker:
             return None
         scratch = cache.root / "scratch" / self.settings.instance_id
         scope = DepScope(task.project, str(task.prompt_trust))
+        if not await self._scratch_is_idle():
+            return None  # cold install; nothing under scratch is touched
         try:
             try:
                 await asyncio.to_thread(cache.discard_dir, scratch)  # crash leftover
@@ -714,6 +716,15 @@ class Worker:
             or not selection.ecosystems
         ):
             return [], None
+        if not await self._scratch_is_idle():
+            required = next((e for e in selection.ecosystems if e.required), None)
+            if required is None:
+                return [], None
+            return [], PrepFailure(
+                required,
+                "an earlier container of this worker may still be running; "
+                "its dependency directories are left untouched",
+            )
         if selection.state != "ready" or selection.image is None:
             required = next((e for e in selection.ecosystems if e.required), None)
             if required is None:
@@ -835,12 +846,28 @@ class Worker:
         except Exception as err:
             log.warning("quarantine sweep failed: %s", err)
 
+    async def _scratch_is_idle(self) -> bool:
+        """True only when docker positively reports no container of this instance that
+        could still hold a scratch directory open. This is a fact about docker, not
+        about this process, so it survives a failed quarantine, later attempts and a
+        worker restart; an unanswered query counts as "not idle"."""
+        live = await self.runner.live_containers()
+        if live is None or live:
+            log.warning(
+                "dependency scratch left untouched: %s",
+                "docker did not answer"
+                if live is None
+                else f"{len(live)} live container(s)",
+            )
+            return False
+        return True
+
     async def _quarantine_owner_gone(self, key: str) -> bool:
-        """The synthetic `leftover` key names no container (the startup reaper already
-        removed a crashed predecessor's); any other key must be one of this worker's
-        container names and is proved by label and name, never by killing a stranger."""
+        """A keyed group needs its own container proved stopped by id, label and name.
+        The synthetic `leftover` key has no container to prove, so it is only swept
+        when docker positively reports nothing of this instance alive."""
         if key == _LEFTOVER_KEY:
-            return True
+            return await self._scratch_is_idle()
         return await self.runner.confirm_stopped(key, attempts=1, call_timeout_s=5)
 
     async def _reown_attempt(self, source: str, uid: int, gid: int) -> None:

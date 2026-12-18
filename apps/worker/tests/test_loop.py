@@ -18,7 +18,7 @@ from argus_worker.runner import DockerError
 from argus_worker.runtime import RuntimeOutcome
 from argus_worker.sessions.base import Call, Directive, ScriptedSession, Wait
 from argus_worker.workspace.depcache import DepCache, DepScope
-from argus_worker.workspace.depprep import DepPrep
+from argus_worker.workspace.depprep import DepPrep, PrepFailure
 from worker_support import (
     AGENT_TOKEN,
     BOOTSTRAP,
@@ -905,8 +905,14 @@ class StateDocker(PrepDocker):
         self.hang_helper = False
         self.helper_started = asyncio.Event()
         self.task_name = ""
+        self.ps_fails = False
 
     async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
+        if args[0] == "ps" and "--no-trunc" in args:
+            self.calls.append(args)
+            if self.ps_fails:
+                raise DockerError("docker daemon is gone")
+            return 0, ("cid123\n" if self.alive else ""), ""
         if args[0] == "inspect" and "--type" in args and self.alive:
             self.calls.append(args)
             return 0, f"cid123|/{self.task_name}|inst-1|true\n", ""
@@ -1121,6 +1127,80 @@ def _mk_attempt(cache: DepCache, name: str) -> Path:
     path = cache.root / "scratch" / "inst-1" / name
     cache._mkdir_private(path)
     return path
+
+
+async def test_failed_quarantine_of_a_live_container_stays_untouched_until_it_stops(
+    tmp_path: Path,
+) -> None:
+    """The container survives its stop and quarantine fails: the next attempt, a
+    restarted worker and an unanswering daemon all leave the live mount alone, with no
+    kill; once docker reports the container stopped the debris is removed."""
+    fake = fake_with_task()
+    docker = StateDocker()
+    session = ScriptedSession([])
+    sentinel: list[Path] = []
+
+    def plant() -> None:
+        attempt = _session_attempt(session)
+        sentinel.append(attempt / "cache" / "sentinel")
+        sentinel[0].write_text("live")
+        docker.alive = True
+        docker.kill_works = False
+
+    session.steps = [Call(plant), done()]
+    worker, _factory, resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
+    )
+
+    def refuse(path: Path, key: str) -> Path | None:
+        raise OSError("quarantine unavailable")
+
+    worker.dep_cache.quarantine_attempt = refuse  # type: ignore[method-assign] -- force the failure path
+    await worker.run()
+    assert sentinel[0].read_text() == "live"  # unconfirmed and not moved: still there
+    after_run = len(docker.calls)
+    task = SimpleNamespace(project="demo", prompt_trust="orchestrator")
+    ws = str(tmp_path / "workspace")
+    scratch_inst = worker.dep_cache.root / "scratch" / "inst-1"
+
+    async def next_attempt(w: Worker) -> None:
+        assert await w._prepare_deps(task, "argus-inst-1-next-1", ws) is None  # type: ignore[arg-type] -- minimal task stand-in
+        assert await w._prepare_ecosystems(  # type: ignore[arg-type] -- minimal task stand-in
+            task, "argus-inst-1-next-1", ws, resolver.selection
+        ) == ([], PrepFailure(resolver.selection.ecosystems[0], ANY_REASON))
+        assert sentinel[0].read_text() == "live"
+
+    ANY_REASON = (
+        "an earlier container of this worker may still be running; "
+        "its dependency directories are left untouched"
+    )
+    await next_attempt(worker)  # a later task of the same worker
+    (tmp_path / "restart").mkdir()
+    restarted, _f2, resolver2 = _eco_worker(
+        tmp_path / "restart", docker, [EcosystemRef(id="uv", lockfile="uv.lock")],
+        ScriptedSession([]),
+    )  # fmt: skip
+    restarted.dep_cache = DepCache(worker.dep_cache.root)  # same store, new process
+    restarted.dep_prep = DepPrep(restarted.dep_cache, docker)
+    await next_attempt(restarted)
+    docker.ps_fails = True  # docker cannot say: still fail-closed
+    await next_attempt(restarted)
+    docker.ps_fails = False
+    # a synthetic leftover entry is not swept while anything may be alive either
+    leftover = _mk_attempt(restarted.dep_cache, "old")
+    restarted.dep_cache.quarantine_attempt(leftover, "leftover")
+    await restarted._sweep_quarantine()
+    assert restarted.dep_cache.quarantine_keys("inst-1") == ["leftover"]
+    assert sentinel[0].read_text() == "live"
+    assert [c for c in docker.calls[after_run:] if c[0] in ("kill", "rm", "stop")] == []
+    # confirmed stopped: the next attempt clears the old scratch and gets a cache
+    docker.alive = False
+    deps = await restarted._prepare_deps(task, "argus-inst-1-next-1", ws)  # type: ignore[arg-type] -- minimal task stand-in
+    assert deps is not None
+    assert not sentinel[0].exists() and scratch_inst.is_dir()
+    await restarted._sweep_quarantine()
+    assert restarted.dep_cache.quarantine_keys("inst-1") == []
+    assert resolver2.holds == []
 
 
 async def test_optional_prep_failure_runs_cold(tmp_path: Path) -> None:

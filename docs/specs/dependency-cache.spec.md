@@ -194,10 +194,14 @@ report the exact name and this instance's `argus.worker.instance` label, and the
 must start with `argus-<instance>-`. Only then is a running container killed and
 removed, by its full id, and re-checked. No such container means nothing of ours
 runs. A foreign, unlabelled or look-alike container, an unparseable answer or an
-unreachable daemon is "not confirmed" and nothing is killed or removed. The synthetic
-`leftover` quarantine key names no container at all (the startup orphan reaper already
-handled a crashed predecessor) and is never looked up; any other quarantine key must be
-one of this worker's container names. Only a confirmed stop allows
+unreachable daemon is "not confirmed" and nothing is killed or removed. Any other quarantine key must be one of this worker's container
+names. Whether a failed quarantine, a later attempt or a restarted worker may touch
+`scratch/` is decided by a fact about docker, not by process memory: recursive scratch
+cleanup, the `leftover` quarantine and its sweep run only when `docker ps` (by this
+instance's label; running, paused or restarting) positively reports nothing alive.
+If a container is alive or docker does not answer, the next attempt installs cold
+(or, for a required ecosystem, is held) and nothing under `scratch/` is changed; the
+synthetic `leftover` key is never treated as proof that a container stopped. Only a confirmed stop allows
 destructive steps; otherwise the attempt's directories are moved, untouched, to
 `quarantine/<instance>/<container>/` (a rename by directory fd; the task's bind mount
 follows the inode) and nothing is deleted, chmod-ed or harvested.

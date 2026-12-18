@@ -439,6 +439,33 @@ class ContainerRunner:
             await ask("rm", "-f", cid)
         return False
 
+    async def live_containers(
+        self, *, call_timeout_s: float = 10.0
+    ) -> list[str] | None:
+        """Ids of this instance's containers that may still be using the filesystem
+        (running, paused or restarting), by label. None when docker cannot say, which
+        callers must treat exactly like "something is alive"."""
+        try:
+            code, out, _ = await asyncio.wait_for(
+                self.docker.run(
+                    "ps",
+                    "-q",
+                    "--no-trunc",
+                    "--filter",
+                    f"label={INSTANCE_LABEL}={self.instance_id}",
+                    "--filter",
+                    "status=running",
+                    "--filter",
+                    "status=paused",
+                    "--filter",
+                    "status=restarting",
+                ),
+                call_timeout_s,
+            )
+        except (TimeoutError, DockerError, OSError):
+            return None
+        return out.split() if code == 0 else None
+
     async def reap_orphans(self) -> list[str]:
         """Remove every container labelled for this instance: what a crashed
         predecessor left behind. Returns the removed ids."""
