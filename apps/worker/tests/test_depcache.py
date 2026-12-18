@@ -658,6 +658,30 @@ def test_discard_refuses_lexical_traversal(tmp_path: Path) -> None:
         cache.discard_dir(traversal)
 
 
+def test_from_env_allows_a_workspaces_root_that_does_not_exist_yet(
+    tmp_path: Path,
+) -> None:
+    store = tmp_path / "dep-cache"
+    ws = tmp_path / "future-workspaces"
+    cache = from_env({"ARGUS_DEP_CACHE_DIR": str(store)}, str(ws))
+    assert cache is not None
+
+
+def test_a_root_owned_store_refuses_a_non_root_worker(tmp_path: Path) -> None:
+    if os.getuid() == 0:
+        pytest.skip(reason="root-owned store contract applies only to non-root workers")
+    store = _private_store(tmp_path)
+    try:
+        os.chown(store, 0, 0)
+    except OSError:
+        pytest.skip(reason="cannot chown the store to root for this test")
+    cache = DepCache(store)
+    ws = tmp_path / "ws"
+    write_uv_lock(ws, make_wheel(tmp_path / "origin"))
+    with pytest.raises(StoreUntrusted, match="worker user"):
+        cache.prepare(SCOPE, ws, attempt_scratch(cache, "t"))
+
+
 def test_a_valid_neighbor_store_does_not_overlap(tmp_path: Path) -> None:
     ws = tmp_path / "workspaces"
     ws.mkdir(mode=0o700)

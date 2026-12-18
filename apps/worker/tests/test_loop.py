@@ -523,6 +523,46 @@ async def test_required_prep_failure_holds_before_any_container_starts(
     assert fake_seen  # prep ran at least once
 
 
+async def test_untrusted_scratch_holds_required_prep(tmp_path: Path) -> None:
+    docker = PrepDocker()
+    session = ScriptedSession([done()])
+    worker, factory, resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session
+    )
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    inst = worker.dep_cache.root / "scratch" / "inst-1"
+    inst.parent.mkdir(parents=True, mode=0o700)
+    if inst.exists():
+        shutil.rmtree(inst)
+    inst.symlink_to(victim)
+    await worker.run()
+    assert factory.created == 0
+    assert len(resolver.holds) == 1
+
+
+async def test_untrusted_scratch_leaves_optional_prep_cold(tmp_path: Path) -> None:
+    docker = PrepDocker()
+    session = ScriptedSession([done()])
+    worker, factory, resolver = _eco_worker(
+        tmp_path,
+        docker,
+        [EcosystemRef(id="uv", lockfile="uv.lock", required=False)],
+        session,
+    )
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    inst = worker.dep_cache.root / "scratch" / "inst-1"
+    inst.parent.mkdir(parents=True, mode=0o700)
+    if inst.exists():
+        shutil.rmtree(inst)
+    inst.symlink_to(victim)
+    await worker.run()
+    assert factory.created == 1
+    assert resolver.holds == []
+    assert session.env.get("UV_OFFLINE") is None
+
+
 async def test_optional_prep_failure_runs_cold(tmp_path: Path) -> None:
     docker = PrepDocker(fail=True)
     session = ScriptedSession([done()])

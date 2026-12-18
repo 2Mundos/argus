@@ -48,6 +48,7 @@ _STORE_TOP = frozenset({"scopes", "scratch", "preps"})
 _STORE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$")
 _INSTANCE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PREP_ECOS = frozenset({"uv", "pnpm"})
+_PREP_STORE_NAMES = frozenset({"cache", "store"})
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -120,6 +121,8 @@ def _dirs_overlap(a: Path, b: Path) -> bool:
 def _workspaces_canonical(workspaces: Path) -> Path:
     try:
         os.lstat(workspaces)
+    except FileNotFoundError:
+        return Path(os.path.abspath(workspaces))
     except OSError as err:
         raise StoreUntrusted("ARGUS_WORKSPACES_ROOT is not readable") from err
     return Path(os.path.realpath(workspaces))
@@ -286,6 +289,139 @@ def _open_store_dir(root: Path, rel: Path) -> int:
         os.close(fd)
         fd = child
     return fd
+
+
+def _fstat_private_dir(fd: int, *, what: str) -> None:
+    st = os.fstat(fd)
+    if stat.S_ISLNK(st.st_mode):
+        raise StoreUntrusted(f"the dependency cache {what} is a symbolic link")
+    if not stat.S_ISDIR(st.st_mode):
+        raise StoreUntrusted(f"the dependency cache {what} is not a directory")
+    if not _private_dir(st):
+        if not _worker_owns(st):
+            raise StoreUntrusted(
+                f"the dependency cache {what} is not owned by the worker user"
+            )
+        raise StoreUntrusted(f"the dependency cache {what} is not private")
+
+
+def _mkdir_private_openat(root: Path, rel: Path) -> None:
+    """Create or validate every path component via `openat`, never following a link."""
+    if not rel.parts:
+        return
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = root_fd
+        built: list[str] = []
+        for part in rel.parts:
+            built.append(part)
+            what = "/".join(built)
+            try:
+                child = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+                )
+            except OSError as err:
+                if err.errno != errno.ENOENT:
+                    raise StoreUntrusted(
+                        "a dependency cache path does not resolve inside the store"
+                    ) from err
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except OSError as mkdir_err:
+                    if mkdir_err.errno != errno.EEXIST:
+                        raise StoreUntrusted(
+                            "a dependency cache path does not resolve inside the store"
+                        ) from mkdir_err
+                child = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+                )
+            if fd != root_fd:
+                os.close(fd)
+            _fstat_private_dir(child, what=what)
+            fd = child
+        if fd != root_fd:
+            os.close(fd)
+    finally:
+        os.close(root_fd)
+
+
+def _assert_no_symlinks_in_tree(dir_fd: int) -> None:
+    for name in os.listdir(dir_fd):
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode):
+            raise StoreUntrusted("prep store contains a symbolic link")
+        if stat.S_ISDIR(st.st_mode):
+            sub = os.open(
+                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd
+            )
+            try:
+                _assert_no_symlinks_in_tree(sub)
+            finally:
+                os.close(sub)
+
+
+def _copy_tree_at(src_fd: int, dst: Path) -> None:
+    for name in sorted(os.listdir(src_fd)):
+        st = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode):
+            raise StoreUntrusted("prep store contains a symbolic link")
+        target = dst / name
+        if stat.S_ISREG(st.st_mode):
+            in_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=src_fd)
+            try:
+                with (
+                    os.fdopen(in_fd, "rb") as inp,
+                    open(target, "xb") as out,
+                ):
+                    shutil.copyfileobj(inp, out, length=_CHUNK)
+            except OSError:
+                raise
+        elif stat.S_ISDIR(st.st_mode):
+            target.mkdir(mode=0o700, exist_ok=True)
+            sub = os.open(
+                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=src_fd
+            )
+            try:
+                _copy_tree_at(sub, target)
+            finally:
+                os.close(sub)
+
+
+def _open_scope_lock(root: Path, scope_key: str) -> int:
+    if not _safe_segment(scope_key):
+        raise StoreUntrusted("invalid scope directory")
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        scopes_fd = os.open(
+            "scopes",
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=root_fd,
+        )
+    except OSError as err:
+        os.close(root_fd)
+        raise StoreUntrusted("the dependency cache scopes are not readable") from err
+    try:
+        scope_fd = os.open(
+            scope_key,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=scopes_fd,
+        )
+    except OSError as err:
+        os.close(scopes_fd)
+        os.close(root_fd)
+        raise StoreUntrusted("the dependency cache scope is not readable") from err
+    try:
+        lock_fd = os.open(
+            ".lock",
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=scope_fd,
+        )
+    finally:
+        os.close(scope_fd)
+        os.close(scopes_fd)
+        os.close(root_fd)
+    return lock_fd
 
 
 def _rmtree_at(parent_fd: int, name: str) -> None:
@@ -559,7 +695,12 @@ class DepCache:
 
     def assert_scratch(self, path: Path) -> None:
         self.use_store()
-        _assert_scratch_layout(self._assert_under_store(path))
+        rel = self._assert_under_store(path)
+        _assert_scratch_layout(rel)
+        if rel.parts:
+            parent = Path(*rel.parts[:-1]) if len(rel.parts) > 1 else Path()
+            if parent.parts:
+                _verify_resolves_under(self.root, parent)
 
     def _guard(self) -> None:
         _assert_store_path(self.root, workspaces=self._workspaces_root)
@@ -630,20 +771,56 @@ class DepCache:
             raise StoreUntrusted(f"the dependency cache {what} is not readable")
         return parsed
 
+    def prep_store_relpath(self, published: Path, store_name: str) -> Path:
+        if store_name not in _PREP_STORE_NAMES:
+            raise StoreUntrusted("invalid prep store name")
+        store_path = published / store_name
+        rel = self._assert_under_store(store_path)
+        self.use_store()
+        _verify_resolves_under(self.root, rel)
+        fd = _open_store_dir(self.root, rel)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise StoreUntrusted("prep store is not a real directory")
+            _assert_no_symlinks_in_tree(fd)
+        finally:
+            os.close(fd)
+        return rel
+
+    def open_directory_lock(self, directory: Path) -> int:
+        """Create or open `.lock` under a verified private directory inside the store."""
+        self.use_store()
+        rel = self._assert_under_store(directory)
+        _mkdir_private_openat(self.root, rel)
+        dir_fd = _open_store_dir(self.root, rel)
+        try:
+            lock_fd = os.open(
+                ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd
+            )
+        finally:
+            os.close(dir_fd)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        return lock_fd
+
+    def link_prep_store(self, src_rel: Path, dst: Path) -> None:
+        """Copy a validated prep store tree into a private attempt directory."""
+        self.use_store()
+        dst_rel = self._assert_under_store(dst)
+        _mkdir_private_openat(self.root, dst_rel)
+        if dst.exists() or dst.is_symlink():
+            _remove_under_store(self.root, dst)
+        _mkdir_private_openat(self.root, dst_rel)
+        src_fd = _open_store_dir(self.root, src_rel)
+        try:
+            _copy_tree_at(src_fd, dst)
+        finally:
+            os.close(src_fd)
+
     def _mkdir_private(self, path: Path) -> None:
         """A directory under the store at mode 0700; refuse to chmod one that exists."""
         rel = self._assert_under_store(path)
-        if path.exists() or path.is_symlink():
-            _assert_store_child(path, what=rel.as_posix())
-            return
-        if len(rel.parts) > 1:
-            self._mkdir_private(self.root.joinpath(*rel.parts[:-1]))
-        else:
-            self.use_store()
-        try:
-            os.mkdir(path, 0o700)
-        except FileExistsError:
-            _assert_store_child(path, what=rel.as_posix())
+        _mkdir_private_openat(self.root, rel)
 
     def scope_dir(self, scope: DepScope) -> Path:
         return self.root / "scopes" / scope.key
@@ -655,11 +832,19 @@ class DepCache:
     def _locked(self, scope: DepScope) -> Generator[Path]:
         self._guard()
         self._assert_scope_layout(scope)
-        self._mkdir_private(self.root / "scopes")
+        scope_rel = self._assert_under_store(self.root / "scopes")
+        _mkdir_private_openat(self.root, scope_rel)
         base = self.scope_dir(scope)
-        self._mkdir_private(base)
-        self._mkdir_private(base / "tmp")
-        fd = os.open(base / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        base_rel = self._assert_under_store(base)
+        _mkdir_private_openat(self.root, base_rel)
+        _mkdir_private_openat(self.root, self._assert_under_store(base / "tmp"))
+        base_fd = _open_store_dir(self.root, base_rel)
+        try:
+            fd = os.open(
+                ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=base_fd
+            )
+        finally:
+            os.close(base_fd)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield base
@@ -872,11 +1057,7 @@ class DepCache:
                 out.limited = True
                 break
             if not dry_run:
-                fd = os.open(
-                    scopes / key / ".lock",
-                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
-                    0o600,
-                )
+                fd = _open_scope_lock(self.root, key)
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX)
                     try:

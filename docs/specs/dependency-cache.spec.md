@@ -133,13 +133,15 @@ reuse, eviction and discard of instance scratch under the store), the worker
 re-validates:
 
 - **Workspace overlap.** Configured paths must not contain `..`. Overlap is
-  judged on canonical directories: `realpath(ARGUS_WORKSPACES_ROOT)` (symlinks
-  in the workspaces path are followed for this check only) against the store
-  root, which must not itself be a symbolic link. Lexical tricks such as
+  judged on canonical directories: `realpath(ARGUS_WORKSPACES_ROOT)` when that
+  path exists (symlinks in the workspaces path are followed for this check
+  only; a missing workspaces root uses its absolute normalised path) against the
+  store root, which must not itself be a symbolic link. Lexical tricks such as
   `../` in `ARGUS_DEP_CACHE_DIR` are rejected at worker start.
 - **Store root.** An absolute path reached without following a symlink at the
-  store itself: the store is a real directory owned only by the worker user
-  (running as root is not a worker owner) and private (`0o077` clear). Each
+  store itself: the store is a real directory owned only by the worker process
+  user (`st_uid == getuid()`; the native worker is unsupported when run as root)
+  and private (`0o077` clear). Each
   ancestor up to `/` is a real directory, not group- or world-writable (`0o022`),
   and owned by the worker user or the system (`uid` 0); foreign-owned ancestors
   are refused. A missing store root is created once as `0700` only after those

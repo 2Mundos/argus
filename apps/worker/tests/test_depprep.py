@@ -229,6 +229,95 @@ async def test_an_incomplete_published_dir_is_reprepared(tmp_path: Path) -> None
     assert meta["adapter"] == "uv" and len(meta["digest"]) == 64
 
 
+async def test_scratch_trust_failure_records_every_ecosystem(tmp_path: Path) -> None:
+    prep, cache = _prep(tmp_path, FakePrepDocker())
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    outside = cache.root / "scratch" / "inst-1"
+    outside.parent.mkdir(parents=True, mode=0o700)
+    os.chmod(outside.parent, 0o700)
+    if outside.exists():
+        shutil.rmtree(outside)
+    outside.symlink_to(victim)
+    ws = _uv_workspace(tmp_path)
+    outcome = await _prepare(prep, tmp_path, ws)
+    assert outcome.prepared == []
+    assert len(outcome.failures) == 1
+    assert outcome.failures[0].required
+    assert "dependency cache" in outcome.failures[0].error.lower()
+
+
+async def test_a_preps_scope_symlink_refuses_publish_and_spares_victim(
+    tmp_path: Path,
+) -> None:
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "marker").write_text("safe\n")
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    ws = _uv_workspace(tmp_path)
+    first = await _prepare(prep, tmp_path, ws)
+    assert first.failures == []
+    scope = cache.root / "preps" / DepScope("demo", "orchestrator", "linux-x86_64").key
+    assert scope.is_dir()
+    real = scope.rename(victim / "backing")
+    scope.symlink_to(real)
+    second = await _prepare(prep, tmp_path, ws, scratch=_prep_scratch(cache, "s2"))
+    assert second.prepared == [] and len(second.failures) == 1
+    assert (victim / "marker").read_text() == "safe\n"
+
+
+async def test_a_symlinked_prep_store_is_not_copied_to_the_attempt(
+    tmp_path: Path,
+) -> None:
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "leak.txt").write_bytes(b"leaked\n")
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    ws = _uv_workspace(tmp_path)
+    first = await _prepare(prep, tmp_path, ws)
+    assert first.failures == []
+    published = first.prepared[0].published
+    cache_dir = published / "cache"
+    if cache_dir.is_symlink() or cache_dir.is_dir():
+        shutil.rmtree(cache_dir, ignore_errors=True)
+    cache_dir.symlink_to(secret)
+    second = await _prepare(prep, tmp_path, ws, scratch=_prep_scratch(cache, "s2"))
+    assert second.prepared == []
+    assert (secret / "leak.txt").read_bytes() == b"leaked\n"
+    attempt = cache.root / "scratch" / "inst-1"
+    assert not any(attempt.rglob("leak.txt"))
+
+
+async def test_uv_and_pnpm_prepare_side_by_side_in_one_pass(tmp_path: Path) -> None:
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "x"\nrequires-python = ">=3.12"\n'
+    )
+    (ws / "uv.lock").write_text('version = 1\nrequires-python = ">=3.12"\n')
+    (ws / "package.json").write_text('{"name":"x","version":"1.0.0"}\n')
+    (ws / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    outcome = await _prepare(
+        prep,
+        tmp_path,
+        ws,
+        ecosystems=[
+            EcosystemRef(id="uv", lockfile="uv.lock", required=False),
+            EcosystemRef(id="pnpm", lockfile="pnpm-lock.yaml", required=False),
+        ],
+    )
+    assert outcome.failures == []
+    assert {p.ref.id for p in outcome.prepared} == {"uv", "pnpm"}
+    assert all(
+        p.attempt_dir.is_relative_to(cache.root / "scratch" / "inst-1")
+        for p in outcome.prepared
+    )
+
+
 async def test_quota_evicts_the_least_recent_preparation(tmp_path: Path) -> None:
     docker = FakePrepDocker(payload=b"x" * 100)
     prep, cache = _prep(tmp_path, docker, max_bytes=150)

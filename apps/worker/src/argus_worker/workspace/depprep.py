@@ -17,7 +17,6 @@ a private index therefore misses in prep and surfaces as a prep failure.
 
 import asyncio
 import contextlib
-import fcntl
 import hashlib
 import json
 import logging
@@ -34,7 +33,12 @@ from pathlib import Path
 from argus_core.runtime import EcosystemRef
 
 from argus_worker.runner import DockerCli
-from argus_worker.workspace.depcache import DepCache, DepScope, read_capped
+from argus_worker.workspace.depcache import (
+    DepCache,
+    DepScope,
+    StoreUntrusted,
+    read_capped,
+)
 
 log = logging.getLogger("argus_worker")
 
@@ -212,32 +216,6 @@ def _ignore_input(_dirpath: str, names: list[str]) -> list[str]:
     ]
 
 
-def _link_copy(src: Path, dst: Path) -> None:
-    """A directory of hardlinks to `src` (full copies across filesystems).
-    Link targets are replaced by rename, never written in place, so the
-    published store's bytes cannot be mutated through a copy."""
-    if dst.exists() or dst.is_symlink():
-        shutil.rmtree(dst, ignore_errors=True)
-    dst.mkdir(parents=True)
-    for root, dirs, files in os.walk(src):
-        rel = Path(root).relative_to(src)
-        for name in dirs:
-            source = Path(root) / name
-            if source.is_symlink():
-                (dst / rel / name).symlink_to(os.readlink(source))
-        (dst / rel).mkdir(parents=True, exist_ok=True)
-        for name in files:
-            source = Path(root) / name
-            target = dst / rel / name
-            if source.is_symlink():
-                target.symlink_to(os.readlink(source))
-                continue
-            try:
-                os.link(source, target)
-            except OSError:
-                shutil.copy2(source, target)
-
-
 def _tree_bytes(top: Path) -> int:
     total = 0
     for root, _dirs, files in os.walk(top):
@@ -259,10 +237,7 @@ async def _alocked(cache: DepCache, base: Path):
 
 
 def _acquire(cache: DepCache, base: Path) -> int:
-    cache._mkdir_private(base)
-    fd = os.open(base / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    return fd
+    return cache.open_directory_lock(base)
 
 
 class DepPrep:
@@ -286,8 +261,13 @@ class DepPrep:
         ecosystems: Sequence[EcosystemRef],
         scratch: Path,
     ) -> PrepOutcome:
-        self.cache.assert_scratch(scratch)
         outcome = PrepOutcome(prepared=[], failures=[])
+        try:
+            self.cache.assert_scratch(scratch)
+        except StoreUntrusted as err:
+            msg = str(err)[:400]
+            outcome.failures.extend(PrepFailure(eco, msg) for eco in ecosystems)
+            return outcome
         for eco in ecosystems:
             try:
                 got = await self._prepare_one(
@@ -329,9 +309,9 @@ class DepPrep:
                 adapter, eco, scope, workspace, image, image_id, digest, published
             )
         attempt_dir = scratch / f"{eco.id}-{digest[:12]}"
-        store_src = published / adapter.store_name
-        await asyncio.to_thread(self.cache._mkdir_private, attempt_dir)
-        await asyncio.to_thread(_link_copy, store_src, attempt_dir / adapter.store_name)
+        store_rel = self.cache.prep_store_relpath(published, adapter.store_name)
+        dest = attempt_dir / adapter.store_name
+        await asyncio.to_thread(self.cache.link_prep_store, store_rel, dest)
         log.info(
             "dependency prep: %s %s (%s) %s",
             eco.id,
@@ -349,20 +329,19 @@ class DepPrep:
 
     def _published_ok(self, published: Path, digest: str, store_name: str) -> bool:
         try:
-            self.cache.use_store()
             rel = self.cache._assert_under_store(published)
             if not rel.parts or rel.parts[0] != "preps":
                 return False
-            self.cache._verify_exists_under(published)
+            self.cache.prep_store_relpath(published, store_name)
+        except StoreUntrusted:
+            raise
         except OSError:
-            return False
-        if not (published / store_name).is_dir():
             return False
         try:
             meta = self.cache.read_json_under_store(
                 published / "meta.json", what="prep metadata"
             )
-        except OSError:
+        except (OSError, StoreUntrusted):
             return False
         return meta.get("digest") == digest and meta.get("schema") == SCHEMA
 
