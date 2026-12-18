@@ -53,6 +53,9 @@ _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 # Must match `depprep` prep containers (`--user`); session task containers use the same uid.
 _PREP_SESSION_CONTAINER_UID = 1000
 _PREP_SYMLINK_MAX_DEPTH = 40
+# Prep container mount points (`depprep.OUT_DIR`); uv may emit absolute symlinks here.
+_PREP_CONTAINER_CACHE_PATH = "/prep/out/cache"
+_PREP_CONTAINER_STORE_PATH = "/prep/out/store"
 
 
 class StoreUntrusted(OSError):
@@ -435,12 +438,18 @@ def _dest_rel_from_symlink(
     store_root_path: Path, parent_rel: Path, target: str
 ) -> Path:
     if os.path.isabs(target):
-        dest_abs = Path(os.path.normpath(target))
+        normalized = os.path.normpath(target)
+        for prefix in (_PREP_CONTAINER_CACHE_PATH, _PREP_CONTAINER_STORE_PATH):
+            if normalized == prefix or normalized.startswith(prefix + os.sep):
+                tail = normalized[len(prefix) :].lstrip(os.sep)
+                return Path(tail) if tail else Path(".")
+        dest_abs = Path(normalized)
         store_abs = Path(os.path.normpath(store_root_path))
         try:
-            return dest_abs.relative_to(store_abs)
+            rel = dest_abs.relative_to(store_abs)
         except ValueError:
             raise StoreUntrusted("prep store symlink escapes the store") from None
+        return rel if rel.parts else Path(".")
     return _resolve_prep_symlink_rel(parent_rel, target)
 
 
@@ -508,9 +517,13 @@ def _resolve_contained_entry_rel(
     store_root_path: Path,
     entry_rel: Path,
 ) -> Path:
+    if not entry_rel.parts:
+        return Path(".")
     seen: set[Path] = set()
     current = entry_rel
     for _ in range(_PREP_SYMLINK_MAX_DEPTH):
+        if not current.parts:
+            return Path(".")
         if current in seen:
             raise StoreUntrusted("prep store symlink cycle")
         seen.add(current)
@@ -541,6 +554,8 @@ def _entry_mode_at_rel(
     store_root_fd: int, store_root_path: Path, entry_rel: Path
 ) -> os.stat_result:
     final = _resolve_contained_entry_rel(store_root_fd, store_root_path, entry_rel)
+    if not final.parts:
+        return os.fstat(store_root_fd)
     parent = Path(*final.parts[:-1]) if len(final.parts) > 1 else Path(".")
     name = final.parts[-1]
     resolved_parent = _resolve_contained_dir_rel(store_root_fd, store_root_path, parent)
@@ -559,9 +574,12 @@ def _verify_prep_symlink(
     parent_rel: Path,
     target: str,
 ) -> Path:
-    dest = _dest_rel_from_symlink(store_root_path, parent_rel, target)
-    final = _resolve_contained_entry_rel(store_root_fd, store_root_path, dest)
-    _entry_mode_at_rel(store_root_fd, store_root_path, final)
+    try:
+        dest = _dest_rel_from_symlink(store_root_path, parent_rel, target)
+        final = _resolve_contained_entry_rel(store_root_fd, store_root_path, dest)
+        _entry_mode_at_rel(store_root_fd, store_root_path, final)
+    except IndexError as err:
+        raise StoreUntrusted("prep store symlink is invalid") from err
     return final
 
 
@@ -1128,6 +1146,11 @@ class DepCache:
             )
         finally:
             os.close(src_fd)
+        for path in (dst.parent, dst):
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise StoreUntrusted("attempt prep directory layout is invalid")
+            os.chmod(path, _session_mount_mode(st, is_dir=True))
 
     def _mkdir_private(self, path: Path) -> None:
         """A directory under the store at mode 0700; refuse to chmod one that exists."""

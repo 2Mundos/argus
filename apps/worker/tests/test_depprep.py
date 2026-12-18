@@ -272,11 +272,14 @@ def test_prep_attempt_cache_is_rw_for_container_uid_1000(tmp_path: Path) -> None
     store.mkdir(mode=0o700)
     (store / "marker").write_bytes(b"x")
     rel = cache.prep_store_relpath(published, "cache")
-    attempt = cache.root / "scratch" / "inst-1" / "probe" / "cache"
-    cache.link_prep_store(rel, attempt)
+    attempt_dir = cache.root / "scratch" / "inst-1" / "probe"
+    cache.link_prep_store(rel, attempt_dir / "cache")
+    cache_dir = attempt_dir / "cache"
     image = os.environ.get(
         "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
     )
+    mount_arg = f"{attempt_dir}:{attempt_dir}"
+    uv_cache_in_container = str(cache_dir)
     probe = subprocess.run(
         [
             "docker",
@@ -287,18 +290,19 @@ def test_prep_attempt_cache_is_rw_for_container_uid_1000(tmp_path: Path) -> None
             "--user",
             "1000:1000",
             "-v",
-            f"{attempt}:/cache",
+            mount_arg,
             image,
             "sh",
             "-c",
-            "test -r /cache/marker && touch /cache/.uid1000probe",
+            f"test -r {uv_cache_in_container}/marker "
+            f"&& touch {uv_cache_in_container}/.uid1000probe",
         ],
         capture_output=True,
         text=True,
         timeout=120,
     )
     assert probe.returncode == 0, probe.stderr
-    assert (attempt / ".uid1000probe").is_file()
+    assert (cache_dir / ".uid1000probe").is_file()
 
 
 async def test_prep_copy_keeps_bin_executables_runnable(tmp_path: Path) -> None:

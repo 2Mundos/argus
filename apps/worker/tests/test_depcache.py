@@ -678,6 +678,45 @@ def test_a_missing_store_ancestor_raises_store_untrusted(tmp_path: Path) -> None
         cache.use_store()
 
 
+def test_prep_container_absolute_symlinks_map_to_the_host_store(tmp_path: Path) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    digest = "8" * 64
+    published = cache.root / "preps" / SCOPE.key / "uv" / digest
+    published.mkdir(parents=True, mode=0o700)
+    path = published
+    while path != cache.root:
+        os.chmod(path, 0o700)
+        path = path.parent
+    cache_dir = published / "cache"
+    archive = cache_dir / "archive-v0" / "abcd"
+    archive.mkdir(parents=True, mode=0o755)
+    (archive / "blob").write_bytes(b"from-container")
+    link = cache_dir / "wheels-v6" / "pypi" / "pkg"
+    link.parent.mkdir(parents=True, mode=0o755)
+    link.symlink_to("/prep/out/cache/archive-v0/abcd/blob")
+    rel = cache.prep_store_relpath(published, "cache")
+    dest = attempt_scratch(cache, "container-abs") / "cache"
+    cache.link_prep_store(rel, dest)
+    assert dest.joinpath("wheels-v6/pypi/pkg").read_bytes() == b"from-container"
+
+
+def test_a_symlink_to_the_store_root_resolves_without_error(tmp_path: Path) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    digest = "7" * 64
+    published = cache.root / "preps" / SCOPE.key / "uv" / digest
+    published.mkdir(parents=True, mode=0o700)
+    path = published
+    while path != cache.root:
+        os.chmod(path, 0o700)
+        path = path.parent
+    cache_dir = published / "cache"
+    cache_dir.mkdir(mode=0o700)
+    (cache_dir / "marker").write_text("root\n")
+    (cache_dir / "sub").mkdir(mode=0o700)
+    (cache_dir / "sub" / "up").symlink_to("..")
+    cache.prep_store_relpath(published, "cache")
+
+
 def test_prep_store_symlink_cycles_are_rejected(tmp_path: Path) -> None:
     cache = DepCache(_private_store(tmp_path))
     digest = "0" * 64

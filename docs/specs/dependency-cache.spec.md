@@ -164,8 +164,10 @@ blob with `O_NOFOLLOW` and `O_NONBLOCK`, and `fstat` it as a regular file before
 copying (3.1). Harvest walks already refuse symlinks and non-regular files (3.3).
 Prep-container output trees are validated before publication. **Contained symlinks**
 inside a prep store (`cache/` or `store/`) are allowed when the resolved target is a
-file or directory under that store tree (uv may use absolute in-tree targets under
-`archive-v0`); escaping, dangling, or out-of-tree absolute links are refused, as are
+file or directory under that store tree. Absolute link text emitted inside the prep
+container under `/prep/out/cache` or `/prep/out/store` is rewritten to the host store
+root before validation; other absolute paths must lie under the host store directory.
+Escaping, dangling, or out-of-tree links are refused, as are
 FIFOs, sockets and other special types. Private copies rewrite links to
 store-relative text so the attempt directory is self-contained, and preserve each
 entry's permission bits (`0o777` mask) without setuid, setgid, or sticky. Admission
