@@ -355,10 +355,34 @@ def _fstat_private_dir(fd: int, *, what: str) -> None:
         raise StoreUntrusted(f"the dependency cache {what} is not private")
 
 
-def _mkdir_private_openat(root: Path, rel: Path) -> None:
-    """Create or validate every path component via `openat`, never following a link."""
+def _mkdir_private_openat(root: Path, rel: Path, *, durable: bool = False) -> None:
+    """Create or validate every path component via `openat`, never following a link.
+
+    `durable` is for records a later safety decision depends on (a fence, a launch
+    record): every component's entry is then fsynced through its parent, new
+    directories first (child, then its parent), top-down, so a crash can never lose
+    an ancestor of something already relied on. Any mkdir or fsync error raises and
+    the directories this call created are removed again, leaving nothing half-made.
+    """
     if not rel.parts:
         return
+    created: list[int] = []  # indexes into rel.parts of the components made here
+    try:
+        _mkdir_private_walk(root, rel, durable, created)
+    except BaseException:
+        for idx in reversed(created):
+            with contextlib.suppress(OSError):
+                parent = _open_store_dir(root, Path(*rel.parts[:idx]))
+                try:
+                    os.rmdir(rel.parts[idx], dir_fd=parent)
+                finally:
+                    os.close(parent)
+        raise
+
+
+def _mkdir_private_walk(
+    root: Path, rel: Path, durable: bool, created: list[int]
+) -> None:
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     walk_fd = root_fd
     try:
@@ -377,6 +401,7 @@ def _mkdir_private_openat(root: Path, rel: Path) -> None:
                     ) from err
                 try:
                     os.mkdir(part, 0o700, dir_fd=walk_fd)
+                    created.append(len(built) - 1)
                 except OSError as mkdir_err:
                     if mkdir_err.errno != errno.EEXIST:
                         raise StoreUntrusted(
@@ -394,6 +419,9 @@ def _mkdir_private_openat(root: Path, rel: Path) -> None:
                     ) from open_err
             try:
                 _fstat_private_dir(next_fd, what=what)
+                if durable:
+                    os.fsync(next_fd)  # the directory itself, then its entry:
+                    os.fsync(walk_fd)  # a new or an earlier unflushed component
             except Exception:
                 os.close(next_fd)
                 raise
@@ -1556,7 +1584,7 @@ class DepCache:
         if rel.parts[0] != "scratch" or not _safe_segment(key):
             raise StoreUntrusted("only scratch attempts can be quarantined")
         qrel = Path("quarantine", rel.parts[1], key)
-        _mkdir_private_openat(self.root, qrel)
+        _mkdir_private_openat(self.root, qrel, durable=fence_token is not None)
         src_fd = _open_store_dir(self.root, Path(*rel.parts[:-1]))
         try:
             dst_fd = _open_store_dir(self.root, qrel)
@@ -1606,6 +1634,8 @@ class DepCache:
             if moved is None:
                 raise FileNotFoundError(errno.ENOENT, "the attempt directory is gone")
             return moved
+        # the entry's ancestors may predate a durable fsync (a plain quarantine)
+        _mkdir_private_openat(self.root, Path(*rel.parts[:-1]), durable=True)
         parent_fd = _open_store_dir(self.root, Path(*rel.parts[:-1]))
         try:
             old, new = rel.parts[-1], f"{rel.parts[-1]}.f-{token}"
@@ -1654,11 +1684,16 @@ class DepCache:
         ):
             raise StoreUntrusted("invalid launch record")
         rel = Path("launches", instance)
-        _mkdir_private_openat(self.root, rel)
+        _mkdir_private_openat(self.root, rel, durable=True)
         fd = _open_store_dir(self.root, rel)
         try:
             os.mkdir(token, 0o700, dir_fd=fd)
-            os.fsync(fd)
+            try:
+                os.fsync(fd)
+            except OSError:
+                with contextlib.suppress(OSError):  # not durable: not a record
+                    os.rmdir(token, dir_fd=fd)
+                raise
         finally:
             os.close(fd)
 

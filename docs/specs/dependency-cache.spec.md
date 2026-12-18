@@ -229,6 +229,13 @@ In every outcome the worker removes, by id, only containers carrying that call's
 unique `argus.scrub` label; helpers of other attempts and unrelated containers are
 never selected. The helper is only ever started from an id the create returned.
 
+**Durable ancestors.** A fence or a launch record is only relied on once every
+directory above it is durable: each component of `quarantine/<instance>/<key>` and
+`launches/<instance>` is fsynced (itself, then its parent, top-down) whether it was
+created now or earlier, and so is the record's own entry. A mkdir or fsync error
+removes what this call created and fails the step, so no helper and no session
+container is started on a path a crash could lose.
+
 **Unresolved session launch.** The session container is created by `docker run -d`,
 which returns its id only when it finishes; a client that is cancelled, killed or
 loses its connection leaves the daemon free to create and start the container later,

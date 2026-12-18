@@ -1323,6 +1323,105 @@ async def test_a_successful_launch_drops_its_record_and_runs_normally(
     assert await worker._scratch_is_idle()
 
 
+def _fail_nth_fsync_under(
+    monkeypatch: pytest.MonkeyPatch, root: Path, top: str, nth: int
+) -> list[str]:
+    """Make the `nth` directory fsync below `<root>/<top>` fail with EIO; returns the
+    log of such fsyncs (store-relative) so a test can see what was reached."""
+    real = os.fsync
+    seen: list[str] = []
+
+    def fsync(fd: int) -> None:
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if path.is_dir() and (path == root / top or (root / top) in path.parents):
+            seen.append(str(path.relative_to(root)))
+            if len(seen) == nth:
+                raise OSError(5, "EIO")
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    return seen
+
+
+@pytest.mark.parametrize("nth", [1, 2, 3, 4])
+async def test_a_launch_record_not_durable_at_any_level_blocks_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nth: int
+) -> None:
+    """An fsync error on any directory of the launch record (a new ancestor, its
+    parent, the record itself) means no `docker run`; nothing half-made is left, so
+    scratch is not blocked either, and the attempt is cleaned normally."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.launch_mode = "cli_error"
+    session = ScriptedSession([done()])
+    worker = _launch_worker(tmp_path, docker, session, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    _fail_nth_fsync_under(monkeypatch, cache.root, "launches", nth)
+    await worker.run()
+    assert docker.run_calls == 0 and not docker.launches
+    assert cache.launch_tokens("inst-1") == []
+    assert "POST /tasks/{id}/fail" in fake.seen()
+    assert not _planted(cache) and await worker._scratch_is_idle()
+
+
+async def test_a_crash_image_after_the_launch_record_holds_the_whole_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Freeze the disk at the instant `docker run` is issued: the record and every
+    directory above it were fsynced (child before parent, top-down) by then, so the
+    image a crash leaves holds the record, and a restarted worker on that image keeps
+    scratch blocked until the container shows up by its label."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.launch_mode = "cli_error"
+    session = ScriptedSession([done()])
+    worker = _launch_worker(tmp_path, docker, session, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    real = os.fsync
+    synced: list[str] = []
+
+    def fsync(fd: int) -> None:
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if path.is_dir():
+            synced.append(
+                str(path.relative_to(cache.root)) if path != cache.root else "."
+            )
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    frozen: dict[str, object] = {}
+    inner = docker.on_run
+
+    def at_run(args: tuple[str, ...]) -> None:
+        frozen["synced"] = list(synced)
+        frozen["store"] = tmp_path / "image"
+        shutil.copytree(cache.root, frozen["store"], symlinks=True)  # type: ignore[arg-type] -- a Path
+        if inner is not None:
+            inner(args)
+
+    docker.on_run = at_run
+    await worker.run()
+    (token,) = cache.launch_tokens("inst-1")
+    flushed = frozen["synced"]
+    assert isinstance(flushed, list)
+    chain = ["launches", ".", "launches/inst-1", "launches", f"launches/inst-1/{token}"]
+    assert flushed.index("launches") < flushed.index("launches/inst-1")
+    assert flushed[-1] == "launches/inst-1"  # the record's own entry, before the run
+    assert {"launches", "launches/inst-1"} <= set(flushed) and chain[0] in flushed
+    monkeypatch.setattr(os, "fsync", real)
+    image = frozen["store"]
+    assert isinstance(image, Path)
+    restarted = _restart(tmp_path, docker, image)
+    assert (image / "launches" / "inst-1" / token).is_dir()
+    assert not await restarted._scratch_is_idle()  # unresolved: blocked after restart
+    late = docker.land(token)  # it shows up: stopped by id, the record is dropped
+    assert await restarted._scratch_is_idle()
+    assert late not in docker.running_ids
+    assert not (image / "launches" / "inst-1" / token).exists()
+
+
 def _scrub_worker(tmp_path: Path, docker: StateDocker) -> Worker:
     session = ScriptedSession([done()])
     worker, _factory, _resolver = _eco_worker(
@@ -1893,6 +1992,35 @@ async def test_a_cancelled_removal_keeps_the_fence(
     assert cache.fence_token(entry) is not None
     assert (entry / "sentinel").read_text() == "keep"
     assert len(asked) == 1
+
+
+@pytest.mark.parametrize("nth", [1, 2, 3, 4, 5, 6])
+async def test_a_fence_whose_ancestors_are_not_durable_never_creates_the_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nth: int
+) -> None:
+    """The fence needs `quarantine/<instance>/<key>`; an fsync error on any of those
+    new directories (or the entry rename) blocks the helper, leaves the attempt
+    untouched in scratch and nothing fenced or half-made behind."""
+    fake = fake_with_task()
+    docker = StateDocker()
+    session = ScriptedSession([])
+    holder: dict[str, Path] = {}
+
+    def plant() -> None:
+        (_session_attempt(session) / "cache" / "sentinel").write_text("keep")
+        _fail_nth_fsync_under(monkeypatch, holder["root"], "quarantine", nth)
+
+    session.steps = [Call(plant), done()]
+    worker, _foreign, asked = _fenced_worker(tmp_path, docker, session, fake)
+    cache = worker.dep_cache
+    holder["root"] = cache.root
+    await worker.run()
+    assert session.stopped == 1 and "POST /accounts/release" in fake.seen()
+    assert not any(c[0] in ("create", "start") for c in docker.calls)
+    found = [p for p in cache.root.rglob("sentinel") if p.is_file()]
+    assert [p.read_text() for p in found] == ["keep"]
+    assert not any(".f-" in str(p) for p in cache.root.rglob("*"))
+    assert len(asked) == 1  # the tree was not inspected again after the failure
 
 
 @pytest.mark.parametrize("failure", ["rename", "fsync"])

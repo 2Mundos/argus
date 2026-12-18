@@ -1268,3 +1268,108 @@ def test_a_valid_neighbor_store_does_not_overlap(tmp_path: Path) -> None:
     ws2 = tmp_path / "ws"
     write_uv_lock(ws2, make_wheel(tmp_path / "origin"))
     cache.prepare(SCOPE, ws2, attempt_scratch(cache, "argus-inst-1-t1-1"))
+
+
+def _fsync_log(monkeypatch: pytest.MonkeyPatch, root: Path, fail_at: int | None = None):
+    """Record which directory (store-relative) each fsync hits, in order; the
+    `fail_at`-th directory fsync raises EIO."""
+    real = os.fsync
+    seen: list[str] = []
+
+    def fsync(fd: int) -> None:
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if path.is_dir():
+            seen.append(str(path.relative_to(root)) if path != root else ".")
+            if fail_at is not None and len(seen) == fail_at:
+                raise OSError(5, "EIO")
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    return seen
+
+
+def _tree(root: Path) -> set[str]:
+    return {str(p.relative_to(root)) for p in root.rglob("*")}
+
+
+def test_durable_mkdir_fsyncs_every_new_ancestor_through_its_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from argus_worker.workspace.depcache import _mkdir_private_openat
+
+    cache = DepCache(_private_store(tmp_path))
+    cache.use_store()
+    seen = _fsync_log(monkeypatch, cache.root)
+    _mkdir_private_openat(cache.root, Path("a", "b", "c"), durable=True)
+    # each component: itself, then its parent (the store root for the first)
+    assert seen == ["a", ".", "a/b", "a", "a/b/c", "a/b"]
+    seen.clear()
+    _mkdir_private_openat(cache.root, Path("a", "b", "c"), durable=True)  # all exist
+    assert seen == ["a", ".", "a/b", "a", "a/b/c", "a/b"]  # re-flushed, not trusted
+    seen.clear()
+    _mkdir_private_openat(cache.root, Path("x", "y"))  # best effort: no fsync at all
+    assert seen == []
+
+
+@pytest.mark.parametrize("level", [1, 2, 3, 4, 5, 6])
+def test_durable_mkdir_error_at_any_fsync_rolls_back_what_it_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: int
+) -> None:
+    from argus_worker.workspace.depcache import _mkdir_private_openat
+
+    cache = DepCache(_private_store(tmp_path))
+    cache.use_store()
+    (cache.root / "a").mkdir(mode=0o700)  # a pre-existing ancestor is never removed
+    before = _tree(cache.root)
+    _fsync_log(monkeypatch, cache.root, fail_at=level)
+    with pytest.raises(OSError, match="EIO"):
+        _mkdir_private_openat(cache.root, Path("a", "b", "c"), durable=True)
+    assert _tree(cache.root) == before
+
+
+def test_launch_and_fence_creation_fail_closed_at_every_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    cache.use_store()
+    inst = cache.root / "scratch" / "inst-1"
+    cache._mkdir_private(inst)
+
+    def attempt(name: str) -> Path:
+        path = inst / name
+        cache._mkdir_private(path)
+        (path / "f").write_text(name)
+        return path
+
+    # launch record: launches/<inst>/<token>; the record's own entry is fsynced too
+    seen = _fsync_log(monkeypatch, cache.root)
+    cache.launch_begin("inst-1", "a" * 32)
+    assert seen[:4] == ["launches", ".", "launches/inst-1", "launches"]
+    assert seen[-1] == "launches/inst-1"  # the record entry itself, last
+    levels = len(seen)
+    cache.launch_end("inst-1", "a" * 32)
+    for level in range(1, levels + 1):
+        before = _tree(cache.root)
+        _fsync_log(monkeypatch, cache.root, fail_at=level)
+        with pytest.raises(OSError, match="EIO"):
+            cache.launch_begin("inst-1", "b" * 32)
+        assert _tree(cache.root) <= before | {"launches", "launches/inst-1"}
+        assert cache.launch_tokens("inst-1") == []  # no record, so no launch
+
+    # fence of a scratch attempt: quarantine/<inst>/<key> then the rename
+    probe = attempt("probe")
+    seen = _fsync_log(monkeypatch, cache.root)
+    fenced = cache.fence_begin(probe, "key1", "c" * 32)
+    ancestry = ["quarantine", ".", "quarantine/inst-1", "quarantine"]
+    assert seen[:6] == [*ancestry, "quarantine/inst-1/key1", "quarantine/inst-1"]
+    assert seen[-2:] == ["quarantine/inst-1/key1", "scratch/inst-1"]
+    total = len(seen)
+    cache.fence_end(fenced, "c" * 32)
+    for key in ("key2",):  # fresh ancestors each time: the error lands on each level
+        for level in range(1, total + 1):
+            victim = attempt(f"victim{level}")
+            _fsync_log(monkeypatch, cache.root, fail_at=level)
+            with pytest.raises(OSError, match="EIO"):
+                cache.fence_begin(victim, key, "d" * 32)
+            assert (victim / "f").read_text() == victim.name  # never left fenced/moved
+            assert not any(".f-" in n for n in _tree(cache.root))
