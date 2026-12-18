@@ -120,6 +120,7 @@ class Readiness:
     def as_dict(self) -> dict[str, Any]:
         return {
             "status": "ready" if self.ready else "unready",
+            "version": VERSION,
             "checks": {
                 k: {"status": c.status, **({"detail": c.detail} if c.detail else {})}
                 for k, c in self.checks.items()

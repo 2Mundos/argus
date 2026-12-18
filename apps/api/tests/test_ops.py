@@ -251,6 +251,7 @@ def test_readyz_is_unauthenticated_and_leaks_nothing(client: TestClient) -> None
     assert res.status_code == 200
     body = res.json()
     assert body["status"] == "ready"
+    assert body["version"] == ops.VERSION
     assert set(body["checks"]) >= {
         "database",
         "reaper",
@@ -398,6 +399,8 @@ def test_unready_returns_503(
     monkeypatch.setattr(ops, "disk_free", lambda _p: 0)
     res = client.get("/readyz")
     assert res.status_code == 503
+    assert res.json()["status"] == "unready"
+    assert res.json()["version"] == ops.VERSION
     assert res.json()["checks"]["disk"]["status"] == "failing"
 
 
