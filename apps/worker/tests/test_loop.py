@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from argus_core.runtime import EcosystemRef, SelectedImage, Selection
@@ -1079,6 +1080,249 @@ async def test_unconfirmed_stop_quarantines_untouched_and_never_destroys(
     assert cache.quarantine_keys("inst-1") == []
 
 
+class LaunchDocker(StateDocker):
+    """A daemon whose session `docker run -d` can go wrong: it hangs until its client
+    is cancelled, fails with or without the daemon's own error response, and a
+    container whose launch outcome was never reported may land much later."""
+
+    LABEL = "argus.worker.launch="
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.launch_mode = "ok"  # ok | hang | cli_error | daemon_error
+        self.run_started = asyncio.Event()
+        self.land_on_cancel = False
+        self.on_run: Callable[[tuple[str, ...]], None] | None = None
+        self.launches: dict[str, str] = {}  # launch token -> container name
+        self.landed: dict[str, str] = {}  # container id -> launch token
+        self.run_calls = 0
+
+    def land(self, token: str, *, running: bool = True) -> str:
+        """The daemon finally creates (and starts) a container whose launch was
+        abandoned. It carries the launch label and the instance label."""
+        cid = f"{0xABC000 + len(self.landed):064x}"
+        self.by_id[cid] = (self.launches[token], "inst-1")
+        self.landed[cid] = token
+        if running:
+            self.running_ids.add(cid)
+        return cid
+
+    async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
+        verb = args[0]
+        if verb == "run" and "-d" in args and self.launch_mode != "ok":
+            self.calls.append(args)
+            self.run_calls += 1
+            token = next(a for a in args if a.startswith(self.LABEL))[len(self.LABEL) :]
+            self.launches[token] = args[args.index("--name") + 1]
+            if self.on_run is not None:
+                self.on_run(args)
+            self.run_started.set()
+            if self.launch_mode == "hang":
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    if self.land_on_cancel:
+                        self.land(token)
+                    raise
+            if self.launch_mode == "daemon_error":
+                return 125, "", "docker: Error response from daemon: Conflict."
+            return 125, "", "error: connection reset by peer"
+        if verb == "run" and "-d" in args:
+            self.run_calls += 1
+            token = next((a for a in args if a.startswith(self.LABEL)), "")[
+                len(self.LABEL) :
+            ]
+            if token:
+                self.launches[token] = args[args.index("--name") + 1]
+            if self.on_run is not None:
+                self.on_run(args)
+            return await super().run(*args)
+        if verb == "ps" and any(a.startswith(f"label={self.LABEL}") for a in args):
+            self.calls.append(args)
+            want = next(a for a in args if a.startswith(f"label={self.LABEL}"))
+            token = want.split("=", 2)[2]
+            return (
+                0,
+                "".join(f"{i}\n" for i, t in self.landed.items() if t == token),
+                "",
+            )
+        if verb == "ps" and "status=running" in args:
+            self.calls.append(args)
+            _, out, _ = await super().run(*args)
+            return (
+                0,
+                out + "".join(f"{i}\n" for i in self.running_ids if i in self.landed),
+                "",
+            )
+        if verb in ("kill", "rm"):
+            for ref in args[1:]:
+                if ref in self.landed:
+                    self.running_ids.discard(ref)
+        return await super().run(*args)
+
+
+def _sentinel_on_run(cache_root: Path) -> Callable[[tuple[str, ...]], None]:
+    """When the launch begins, write a file into every attempt directory mounted."""
+
+    def plant(args: tuple[str, ...]) -> None:
+        for i, a in enumerate(args):
+            if a == "-v" and f"{cache_root}/scratch/" in args[i + 1]:
+                (Path(args[i + 1].split(":")[0]) / "sentinel").write_text("keep")
+
+    return plant
+
+
+def _planted(cache: DepCache) -> list[Path]:
+    return [p for p in cache.root.rglob("sentinel") if p.is_file()]
+
+
+def _launch_worker(
+    tmp_path: Path, docker: LaunchDocker, session: ScriptedSession, fake: FakeArgus
+) -> Worker:
+    worker, _f, _r = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
+    )
+    docker.on_run = _sentinel_on_run(worker.dep_cache.root)  # type: ignore[union-attr] -- cache is set by _eco_worker
+    return worker
+
+
+@pytest.mark.parametrize("mode", ["cancel", "cli_error"])
+async def test_a_launch_that_returned_no_id_keeps_the_attempt_until_the_container_is_seen(
+    tmp_path: Path, mode: str
+) -> None:
+    """`docker run` was cancelled or died without an id (and its name is absent): the
+    daemon may still create and start the container. Nothing of the mounted attempt
+    is read, deleted or harvested; it is parked untouched and scratch stays blocked,
+    in this worker and after a restart, until the container shows up by its launch
+    label; then it is stopped by id (never by name) and only then is the attempt
+    removed. A same-named foreign container is never touched."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.launch_mode = "hang" if mode == "cancel" else "cli_error"
+    session = ScriptedSession([done()])
+    worker = _launch_worker(tmp_path, docker, session, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    sibling_launch = cache.root / "launches" / "inst-1"
+    running = asyncio.ensure_future(worker.run())
+    await docker.run_started.wait()
+    if mode == "cancel":
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+    else:
+        await running
+    (token,) = cache.launch_tokens("inst-1")  # durable, written before `docker run`
+    assert sibling_launch.is_dir()
+    assert [p.read_text() for p in _planted(cache)] == ["keep"] * len(_planted(cache))
+    assert _planted(cache)  # moved aside intact, not deleted
+    assert not any(p.is_relative_to(cache.root / "scratch") for p in _planted(cache))
+    assert _destructive_targets(docker) == set()  # nothing killed or removed by name
+    mark = len(docker.calls)
+
+    foreign = "f" * 64  # same name, no launch label, someone else's instance
+    docker.by_id[foreign] = (docker.launches[token], "someone-else")
+    docker.running_ids.add(foreign)
+    for w in (worker, _restart(tmp_path, docker, cache.root)):  # absence proves nothing
+        assert not await w._scratch_is_idle()
+        await w._sweep_quarantine()
+        assert _planted(cache)
+    assert cache.launch_tokens("inst-1") == [token]
+    assert _destructive_targets(docker, mark) == set()
+
+    late = docker.land(token)  # the daemon finally starts it
+    restarted = _restart(tmp_path, docker, cache.root)
+    docker.running_ids.discard(foreign)  # (the foreign one is not ours to wait for)
+    await restarted._sweep_quarantine()
+    assert _destructive_targets(docker, mark) == {late}  # by id, only the late one
+    assert foreign in docker.by_id and docker.by_id[foreign][1] == "someone-else"
+    assert cache.launch_tokens("inst-1") == []
+    assert not _planted(cache)  # now provably stopped: really cleaned
+
+
+async def test_a_launch_seen_during_cleanup_is_stopped_by_id_and_cleaned(
+    tmp_path: Path,
+) -> None:
+    """Cancelled, but the container is already visible by its launch label when the
+    worker looks: it is stopped by id, then the attempt is removed normally."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.launch_mode = "hang"
+    docker.land_on_cancel = True
+    session = ScriptedSession([done()])
+    worker = _launch_worker(tmp_path, docker, session, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    running = asyncio.ensure_future(worker.run())
+    await docker.run_started.wait()
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    (late,) = docker.landed
+    assert _destructive_targets(docker) == {late}
+    assert late not in docker.running_ids
+    assert cache.launch_tokens("inst-1") == []
+    assert not _planted(cache)
+
+
+async def test_a_daemon_error_response_settles_the_launch(tmp_path: Path) -> None:
+    """The daemon answered with an error: nothing can appear later, so the record is
+    dropped and the attempt is cleaned like any other failed start."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.launch_mode = "daemon_error"
+    session = ScriptedSession([done()])
+    worker = _launch_worker(tmp_path, docker, session, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    await worker.run()
+    assert docker.run_calls == 1
+    assert cache.launch_tokens("inst-1") == []
+    assert not _planted(cache)
+    assert await worker._scratch_is_idle()
+
+
+async def test_a_launch_that_cannot_be_recorded_is_never_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No durable record, no `docker run`: there is no unknown launch to protect, and
+    the attempt is cleaned normally."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.launch_mode = "cli_error"
+    session = ScriptedSession([done()])
+    worker = _launch_worker(tmp_path, docker, session, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+
+    def refuse(instance: str, token: str) -> None:
+        raise OSError(5, "EIO writing the launch record")
+
+    monkeypatch.setattr(cache, "launch_begin", refuse)
+    await worker.run()
+    assert docker.run_calls == 0 and not docker.launches
+    assert cache.launch_tokens("inst-1") == []
+    assert not _planted(cache) and await worker._scratch_is_idle()
+    assert "POST /tasks/{id}/fail" in fake.seen()  # the task failed, loudly
+
+
+async def test_a_successful_launch_drops_its_record_and_runs_normally(
+    tmp_path: Path,
+) -> None:
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    session = ScriptedSession([done()])
+    worker = _launch_worker(tmp_path, docker, session, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    await worker.run()
+    (run,) = [c for c in docker.calls if c[0] == "run" and "-d" in c]
+    assert any(a.startswith(LaunchDocker.LABEL) for a in run)  # found without its id
+    assert session.stopped == 1
+    assert cache.launch_tokens("inst-1") == []
+    assert await worker._scratch_is_idle()
+
+
 def _scrub_worker(tmp_path: Path, docker: StateDocker) -> Worker:
     session = ScriptedSession([done()])
     worker, _factory, _resolver = _eco_worker(
@@ -1478,9 +1722,10 @@ def _fenced_worker(
 
 
 def _restart(tmp_path: Path, docker: StateDocker, store: Path) -> Worker:
-    (tmp_path / "restart").mkdir(exist_ok=True)
+    home = tmp_path / "restart" / uuid4().hex
+    home.mkdir(parents=True)
     worker, _f, _r = _eco_worker(
-        tmp_path / "restart", docker, [EcosystemRef(id="uv", lockfile="uv.lock")],
+        home, docker, [EcosystemRef(id="uv", lockfile="uv.lock")],
         ScriptedSession([]),
     )  # fmt: skip
     worker.dep_cache = DepCache(store)

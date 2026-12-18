@@ -1644,6 +1644,46 @@ class DepCache:
             return m.group(1)
         return "unreadable" if ".f-" in entry.name else None
 
+    def launch_begin(self, instance: str, token: str) -> None:
+        """Durably record, before `docker run`, that a container of this instance may
+        come to exist: an empty directory `launches/<instance>/<token>`, fsynced.
+        Raises when it cannot be recorded, so the caller must not launch."""
+        self.use_store()
+        if not _FENCE_TOKEN.fullmatch(token) or not _INSTANCE_SEGMENT.fullmatch(
+            instance
+        ):
+            raise StoreUntrusted("invalid launch record")
+        rel = Path("launches", instance)
+        _mkdir_private_openat(self.root, rel)
+        fd = _open_store_dir(self.root, rel)
+        try:
+            os.mkdir(token, 0o700, dir_fd=fd)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def launch_end(self, instance: str, token: str) -> None:
+        """Forget a launch record once its container's outcome is known."""
+        self.use_store()
+        if not _FENCE_TOKEN.fullmatch(token):
+            raise StoreUntrusted("invalid launch record")
+        fd = _open_store_dir(self.root, Path("launches", instance))
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                os.rmdir(token, dir_fd=fd)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def launch_tokens(self, instance: str) -> list[str]:
+        """Launch records still standing: each one is a container that may exist."""
+        self.use_store()
+        return [
+            n
+            for n in self._quarantine_names(Path("launches", instance))
+            if _FENCE_TOKEN.fullmatch(n)
+        ]
+
     def scratch_children(self, instance: str) -> list[Path]:
         self.use_store()
         base = Path("scratch", instance)

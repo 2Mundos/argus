@@ -21,6 +21,7 @@ _INSPECT_FORMAT = (
     + '"}}|{{.State.Running}}'
 )
 TASK_LABEL = "argus.worker.task"
+LAUNCH_LABEL = "argus.worker.launch"  # one unique token per `docker run`
 
 # Env names that never belong in the container. The opaque proxy lease token is the
 # one credential-shaped name that does.
@@ -73,6 +74,7 @@ class ContainerSpec:
     apparmor_profile: str | None = None
     codex_bwrap: bool = False
     host_gateway: bool = False  # resolve host.docker.internal to the Docker host
+    launch_token: str | None = None  # label that finds the container without its id
 
 
 class DockerProcess(Protocol):
@@ -251,6 +253,13 @@ class DockerError(RuntimeError):
     pass
 
 
+class LaunchRefused(DockerError):
+    """`docker run` came back with the daemon's own error response: the daemon
+    answered the request, so no container of it can appear later. Every other
+    failure of a launch (a timeout, a cancelled or killed client, a lost
+    connection, an unrecognised exit) leaves the outcome unknown."""
+
+
 @dataclass(frozen=True)
 class ExitInfo:
     code: int
@@ -307,6 +316,11 @@ def build_run_args(spec: ContainerSpec) -> list[str]:
         f"{INSTANCE_LABEL}={spec.instance_id}",
         "--label",
         f"{TASK_LABEL}={spec.task_id}",
+        *(
+            ("--label", f"{LAUNCH_LABEL}={spec.launch_token}")
+            if spec.launch_token
+            else ()
+        ),
         "--read-only",
         "--cap-drop",
         "ALL",
@@ -360,7 +374,13 @@ class ContainerRunner:
         if spec.instance_id != self.instance_id:
             raise SpecError("the container must carry this worker's instance label")
         validate_spec(spec, self.forbidden_values)
-        return (await self._ok(*build_run_args(spec))).strip()
+        code, out, err = await self.docker.run(*build_run_args(spec))
+        if code != 0:
+            text = f"docker run failed: {err.strip()[:300]}"
+            if "error response from daemon" in err.lower():
+                raise LaunchRefused(text)
+            raise DockerError(text)
+        return out.strip()
 
     async def wait(self, name: str) -> ExitInfo:
         out = await self._ok("wait", name)

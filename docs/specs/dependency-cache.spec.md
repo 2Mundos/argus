@@ -229,6 +229,23 @@ In every outcome the worker removes, by id, only containers carrying that call's
 unique `argus.scrub` label; helpers of other attempts and unrelated containers are
 never selected. The helper is only ever started from an id the create returned.
 
+**Unresolved session launch.** The session container is created by `docker run -d`,
+which returns its id only when it finishes; a client that is cancelled, killed or
+loses its connection leaves the daemon free to create and start the container later,
+mounting the attempt's directories, while the name still looks absent. So before
+`docker run` the worker durably records the launch (an fsynced directory
+`launches/<instance>/<token>`, the token also set as the container label
+`argus.worker.launch`); if that cannot be written, no container is started. The
+record is dropped once an id comes back, or the daemon answers with its own error
+response (`Error response from daemon`, after which nothing can appear). In any other
+outcome the record stays, the attempt's directories are quarantined untouched, and
+every scratch cleanup and quarantine sweep of `leftover` is blocked, in this worker
+and after a restart. The record is resolved only by finding the container by its
+launch label, proving it ours and stopping it by id; the absence of the container or
+of its name is never proof, so a launch that never lands blocks scratch cleanup until
+an operator removes the record after checking the daemon. Nothing is ever acted on by
+name. With no attempt directory mounted (or no cache) no record is needed.
+
 **Unsettled creation.** Reaping the docker client proves nothing about the daemon: a
 `create` whose client was abandoned (timeout or cancellation, and no container of its
 token seen) may still land later, and the absence of the container is not proof that

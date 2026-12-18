@@ -13,7 +13,7 @@ import re
 import sys
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
@@ -46,9 +46,11 @@ from argus_worker.config import WorkerSettings
 from argus_worker.proxy_ca import PROXY_HINT, ProxyCa, ProxyUnavailable
 from argus_worker.runner import (
     INSTANCE_LABEL,
+    LAUNCH_LABEL,
     ContainerRunner,
     ContainerSpec,
     DockerError,
+    LaunchRefused,
     Mount,
 )
 from argus_worker.runtime import ProjectRuntimeResolver
@@ -61,7 +63,12 @@ from argus_worker.sessions.base import (
 from argus_worker.sessions.bridge import needs_host_gateway
 from argus_worker.sessions.exec import DockerExec
 from argus_worker.sessions.wiring import CA_CONTAINER_PATH, ProxySettings
-from argus_worker.workspace.depcache import DepCache, DepScope, Prepared
+from argus_worker.workspace.depcache import (
+    DepCache,
+    DepScope,
+    Prepared,
+    StoreUntrusted,
+)
 from argus_worker.workspace.depprep import DepPrep, PreparedEco, PrepFailure
 
 log = logging.getLogger("argus_worker")
@@ -239,6 +246,10 @@ class Worker:
     ) -> None:
         self.hooks = hooks
         self._attempt_cids: dict[str, str] = {}
+        # launch tokens whose container this process still owns (start in flight or
+        # session running); any other record on disk is resolved by `_reap_launch`
+        self._active_launches: set[str] = set()
+        self._attempt_launch: dict[str, str] = {}
         self.dep_cache = dep_cache
         self.dep_prep = dep_prep
         self.ca = ca
@@ -801,9 +812,16 @@ class Worker:
             return
         stopped = False
         cid = self._attempt_cids.pop(name, None)
+        token = self._attempt_launch.pop(name, None)
+        if token is not None and cid is not None:
+            self._active_launches.discard(token)
         key = cid or _LEFTOVER_KEY  # the quarantine persists the exact container id
         try:
-            stopped = await self.runner.confirm_stopped(name, container_id=cid)
+            # a launch that gave no id may still produce a container: the absence of
+            # its name proves nothing, so only a known id can confirm a stop
+            stopped = (
+                cid is not None or token is None
+            ) and await self.runner.confirm_stopped(name, container_id=cid)
             if not stopped:
                 log.warning("container %s is not confirmed stopped; quarantining", name)
             await self._finish_ecosystems(preps, key, stopped)
@@ -928,11 +946,124 @@ class Worker:
             log.warning("scrub fence %s unresolved: %s", token, err)
             return None
 
+    async def _launch_begin(
+        self, spec: ContainerSpec, protect: bool
+    ) -> ContainerSpec | None:
+        """Durably record the launch before `docker run` (fail closed: no record, no
+        launch). Returns the spec carrying the launch label (unchanged when there is no
+        cache or nothing mounted to protect), or None when the record could not be
+        written and attempt directories are mounted."""
+        cache = self.dep_cache
+        if cache is None:
+            return spec
+        token = uuid.uuid4().hex
+        try:
+            await asyncio.to_thread(
+                cache.launch_begin, self.settings.instance_id, token
+            )
+        except OSError as err:
+            log.warning("container launch not recorded: %s", err)
+            # With no attempt directory mounted there is nothing for a late
+            # container to hold, so an unusable store does not stop the task.
+            return None if protect else spec
+        self._attempt_launch[spec.name] = token
+        self._active_launches.add(token)
+        return replace(spec, launch_token=token)
+
+    async def _launch_known(self, name: str) -> None:
+        """The start returned an id: the record is no longer needed. A record that
+        cannot be removed stays (it only ever blocks, never frees, scratch)."""
+        cache, token = self.dep_cache, self._attempt_launch.get(name)
+        if cache is None or token is None:
+            return
+        try:
+            await asyncio.to_thread(cache.launch_end, self.settings.instance_id, token)
+        except OSError as err:
+            log.warning("launch record %s stays: %s", token, err)
+
+    async def _launch_unknown(self, name: str, err: BaseException) -> None:
+        """`docker run` gave no id. A daemon error response, or a spec refused before
+        docker was called, settles it. Otherwise look the container up by its launch
+        token: if it exists it is stopped by id (ownership proven) and its id recorded;
+        if not, the record stays, scratch stays blocked, and the attempt's directories
+        are quarantined untouched. Absence never proves the daemon will not create it."""
+        cache, token = self.dep_cache, self._attempt_launch.get(name)
+        if cache is None or token is None:
+            return
+        if isinstance(err, LaunchRefused) or (
+            isinstance(err, ValueError) and not isinstance(err, DockerError)
+        ):
+            self._active_launches.discard(token)
+            self._attempt_launch.pop(name, None)
+            with contextlib.suppress(OSError):
+                await asyncio.to_thread(
+                    cache.launch_end, self.settings.instance_id, token
+                )
+            return
+        self._active_launches.discard(token)  # from here the resolver owns it
+        if (cid := await self._reap_launch(token)) is not None:
+            self._attempt_cids[name] = cid
+
+    async def _reap_launch(self, token: str) -> str | None:
+        """Find the container of one launch record by its label, stop it by id after
+        proving it ours, and drop the record. Returns its id, or None when nothing
+        was observed or anything could not be proven (the record then stays)."""
+        cache = self.dep_cache
+        if cache is None:
+            return None
+        flt = f"label={LAUNCH_LABEL}={token}"
+        try:
+            code, out, _ = await asyncio.wait_for(
+                self.runner.docker.run("ps", "-a", "-q", "--no-trunc", "--filter", flt),
+                _REOWN_REMOVE_TIMEOUT_S,
+            )
+            ids = out.split() if code == 0 else []
+            if not ids or not all(_CONTAINER_ID.fullmatch(i) for i in ids):
+                return None
+            for cid in ids:
+                await self.runner.stop(cid, self.settings.stop_grace_s)
+                if not await self.runner.confirm_stopped(None, container_id=cid):
+                    return None
+        except Exception as err:
+            log.warning("launch %s unresolved: %s", token, err)
+            return None
+        try:
+            await asyncio.to_thread(cache.launch_end, self.settings.instance_id, token)
+        except OSError as err:
+            log.warning("launch record %s stays: %s", token, err)
+        return ids[0]
+
+    async def _launches_resolved(self) -> bool:
+        cache = self.dep_cache
+        if cache is None:
+            return True
+        try:
+            tokens = await asyncio.to_thread(
+                cache.launch_tokens, self.settings.instance_id
+            )
+        except StoreUntrusted:
+            return True  # an unusable store: nothing in it can be touched, and the
+            # steps that need it report the real error
+        except OSError:
+            return False
+        clear = True
+        for token in tokens:
+            if token in self._active_launches:
+                continue  # this process's own live session
+            if await self._reap_launch(token) is None:
+                clear = False
+        return clear
+
     async def _scratch_is_idle(self) -> bool:
         """True only when docker positively reports no container of this instance that
         could still hold a scratch directory open. This is a fact about docker, not
         about this process, so it survives a failed quarantine, later attempts and a
         worker restart; an unanswered query counts as "not idle"."""
+        if not await self._launches_resolved():
+            log.warning(
+                "dependency scratch left untouched: a container launch is unresolved"
+            )
+            return False
         live = await self.runner.live_containers()
         if live is None or live:
             log.warning(
@@ -1121,15 +1252,31 @@ class Worker:
             codex_bwrap=s.codex_bwrap and is_codex,
             host_gateway=needs_host_gateway(leases["engine"], leases.get("executor")),
         )
+        launch_spec = await self._launch_begin(spec, bool(deps or preps))
+        if launch_spec is None:
+            if self._abandoned(claim):
+                await self._release(leases)
+            else:
+                await self._deliver_fail(
+                    task, "container start failed: launch could not be recorded"
+                )
+            return
         try:
             async with log_span(log, "container_start"):
-                self._attempt_cids[name] = await self.runner.start(spec)
-        except (DockerError, ValueError) as err:
+                self._attempt_cids[name] = await self.runner.start(launch_spec)
+        except BaseException as err:
+            # No id came back. Only a daemon error response (or a spec rejected
+            # before docker was called) proves nothing was created; anything else
+            # may still produce a running container that mounts the attempt.
+            await asyncio.shield(self._launch_unknown(name, err))
+            if not isinstance(err, DockerError | ValueError):
+                raise
             if self._abandoned(claim):
                 await self._release(leases)
             else:
                 await self._deliver_fail(task, f"container start failed: {err}")
             return
+        await self._launch_known(name)
         if self._abandoned(claim):  # while the container was starting
             await self.runner.stop(
                 self._attempt_cids.get(name), s.stop_grace_s, name=name
