@@ -23,7 +23,6 @@ import platform as _platform
 import re
 import shutil
 import stat
-import subprocess
 import tempfile
 import tomllib
 from collections.abc import Generator, Iterable, Iterator, Mapping
@@ -53,8 +52,6 @@ _PREP_STORE_NAMES = frozenset({"cache", "store"})
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 # Must match `depprep` prep containers (`--user`); session task containers use the same uid.
 _PREP_SESSION_CONTAINER_UID = 1000
-_SESSION_SCRUB_IMAGE_ENV = "ARGUS_SESSION_SCRUB_IMAGE"
-_SESSION_SCRUB_IMAGE_DEFAULT = "ghcr.io/astral-sh/uv:python3.12-bookworm"
 _PREP_SYMLINK_MAX_DEPTH = 40
 # Prep container mount points (`depprep.OUT_DIR`); uv may emit absolute symlinks here.
 _PREP_CONTAINER_CACHE_PATH = "/prep/out/cache"
@@ -732,55 +729,6 @@ def _open_scope_lock(root: Path, scope_key: str) -> int:
         os.close(scopes_fd)
         os.close(root_fd)
     return lock_fd
-
-
-def _scrub_tree_as_session_identity(
-    path: Path,
-    *,
-    uid: int,
-    gid: int,
-    image: str | None = None,
-) -> None:
-    """Remove contents a session uid created under a bind-mounted attempt directory."""
-    if not path.is_dir():
-        return
-    docker = shutil.which("docker")
-    if docker is None:
-        raise OSError(
-            errno.EPERM, "docker required to scrub foreign-owned attempt debris"
-        )
-    resolved = path.resolve()
-    image = image or os.environ.get(
-        _SESSION_SCRUB_IMAGE_ENV, _SESSION_SCRUB_IMAGE_DEFAULT
-    )
-    mount = f"{resolved}:{resolved}"
-    script = f'find "{resolved}" -mindepth 1 -delete'
-    proc = subprocess.run(
-        [
-            docker,
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "-v",
-            mount,
-            "--user",
-            f"{uid}:{gid}",
-            image,
-            "sh",
-            "-c",
-            script,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise OSError(
-            proc.returncode,
-            f"session scrub failed: {proc.stderr.strip() or proc.stdout.strip()}",
-        )
 
 
 def _rmtree_at(parent_fd: int, name: str) -> None:
@@ -1483,29 +1431,70 @@ class DepCache:
     def discard(self, prepared: Prepared) -> None:
         self.remove_under_store(prepared.dir)
 
-    def discard_dir(
-        self,
-        path: Path,
-        *,
-        session_uid: int | None = None,
-        session_gid: int | None = None,
-        scrub_image: str | None = None,
-    ) -> None:
+    def collect_attempt_purge_roots(self, attempt_dir: Path) -> tuple[str, ...]:
+        """Absolute paths of immediate children safe for `docker exec … rm -rf` (no shell).
+
+        Each operand is one direct child of `attempt_dir` under `scratch/<instance>/…`
+        with at least one further path segment (never the store root or `scratch/`).
+        Symlink children are refused.
+        """
+        self.use_store()
+        rel = self._assert_under_store(attempt_dir)
+        _assert_scratch_layout(rel)
+        if len(rel.parts) < 3:
+            raise StoreUntrusted("attempt purge path is too broad")
+        self._verify_exists_under(attempt_dir)
+        store_root = self.root.resolve()
+        attempt_resolved = (store_root / rel).resolve()
+        if not attempt_resolved.is_relative_to(store_root):
+            raise StoreUntrusted("attempt purge path escapes the store")
+        attempt_fd = _open_store_dir(self.root, rel)
+        operands: list[str] = []
+        try:
+            for name in sorted(os.listdir(attempt_fd)):
+                st = os.stat(name, dir_fd=attempt_fd, follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode):
+                    raise StoreUntrusted("attempt purge refused a symlink child")
+                child = (attempt_resolved / name).resolve()
+                if not child.is_relative_to(attempt_resolved):
+                    raise StoreUntrusted("attempt purge child escapes the attempt dir")
+                operands.append(str(child))
+        finally:
+            os.close(attempt_fd)
+        return tuple(operands)
+
+    def collect_attempt_purge_chmod_operands(
+        self, attempt_dir: Path
+    ) -> tuple[str, ...]:
+        """Per-child paths under purge roots for session `chmod u+rwX` before `rm`."""
+        roots = self.collect_attempt_purge_roots(attempt_dir)
+        operands: list[str] = []
+        rel = self._assert_under_store(attempt_dir)
+        attempt_resolved = (self.root.resolve() / rel).resolve()
+        for root in roots:
+            root_path = Path(root)
+            if not root_path.is_relative_to(attempt_resolved):
+                raise StoreUntrusted("attempt purge root escapes the attempt dir")
+            root_rel = root_path.relative_to(self.root.resolve())
+            root_fd = _open_store_dir(self.root, root_rel)
+            try:
+                for name in sorted(os.listdir(root_fd)):
+                    child = (root_path / name).resolve()
+                    if not child.is_relative_to(root_path):
+                        raise StoreUntrusted("attempt purge operand escapes its root")
+                    operands.append(str(child))
+            finally:
+                os.close(root_fd)
+        return tuple(operands)
+
+    def discard_dir(self, path: Path) -> None:
         self.use_store()
         rel = self._assert_under_store(path)
         _assert_scratch_layout(rel)
         if not path.exists() and not path.is_symlink():
             return
         self._verify_exists_under(path)
-        try:
-            _remove_under_store(self.root, path)
-        except OSError as err:
-            if err.errno not in (errno.EACCES, errno.EPERM):
-                raise
-            uid = _PREP_SESSION_CONTAINER_UID if session_uid is None else session_uid
-            gid = os.getgid() if session_gid is None else session_gid
-            _scrub_tree_as_session_identity(path, uid=uid, gid=gid, image=scrub_image)
-            _remove_under_store(self.root, path)
+        _remove_under_store(self.root, path)
 
 
 def _mkstemp(directory: Path) -> tuple[int, str]:

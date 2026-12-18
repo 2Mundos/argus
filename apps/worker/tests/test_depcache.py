@@ -789,6 +789,27 @@ def test_directory_alias_symlink_chains_validate_copy_and_resolve(
     )
 
 
+def test_collect_attempt_purge_roots_rejects_broad_or_symlink_children(
+    tmp_path: Path,
+) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    cache.use_store()
+    scratch_inst = cache.root / "scratch" / "inst-1"
+    attempt = scratch_inst / "probe"
+    cache._mkdir_private(scratch_inst)
+    cache._mkdir_private(attempt)
+    cache._mkdir_private(attempt / "cache")
+    with pytest.raises(StoreUntrusted, match="too broad"):
+        cache.collect_attempt_purge_roots(scratch_inst)
+    with pytest.raises(StoreUntrusted):
+        cache.collect_attempt_purge_roots(cache.root / "preps")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (attempt / "escape").symlink_to(outside)
+    with pytest.raises(StoreUntrusted, match="symlink"):
+        cache.collect_attempt_purge_roots(attempt)
+
+
 def test_session_mount_mode_widens_group_and_other_bits() -> None:
     plain = os.stat_result((0o100644, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     exec_file = os.stat_result((0o100755, 0, 0, 0, 0, 0, 0, 0, 0, 0))

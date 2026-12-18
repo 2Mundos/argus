@@ -3,6 +3,7 @@ container runs the tools, the published store is reused per lockfile digest,
 and each attempt gets a private copy. Docker is faked; the real offline
 uv/pnpm behavior is covered by the opt-in Docker test at the bottom."""
 
+import contextlib
 import json
 import os
 import shutil
@@ -13,11 +14,7 @@ from pathlib import Path
 import pytest
 from argus_core.runtime import EcosystemRef
 from argus_worker.runner import SubprocessDocker
-from argus_worker.workspace.depcache import (
-    DepCache,
-    DepScope,
-    _scrub_tree_as_session_identity,
-)
+from argus_worker.workspace.depcache import DepCache, DepScope
 from argus_worker.workspace.depprep import DepPrep
 
 
@@ -250,6 +247,32 @@ async def test_an_incomplete_published_dir_is_reprepared(tmp_path: Path) -> None
 _SESSION_CONTAINER_TEST_UID = 1001
 
 
+def _docker_prep_image() -> str:
+    return os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+
+
+def _session_exec_purge_tree(
+    cache: DepCache, container: str, attempt_dir: Path
+) -> None:
+    roots = cache.collect_attempt_purge_roots(attempt_dir)
+    for operand in cache.collect_attempt_purge_chmod_operands(attempt_dir):
+        subprocess.run(
+            ["docker", "exec", container, "chmod", "-R", "u+rwX", operand],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    proc = subprocess.run(
+        ["docker", "exec", container, "rm", "-rf", *roots],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker not on PATH")
 def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
     tmp_path: Path, owned_dep_cache_stores: list[Path]
@@ -285,31 +308,25 @@ def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
     os.chmod(published_cache / "runner", 0o755)
     rel = cache.prep_store_relpath(published, "cache")
     attempt_dir = cache.root / "scratch" / "inst-1" / "probe"
+    image = _docker_prep_image()
+    container = f"argus-depprep-cross-uid-{os.getpid()}"
+    mount_arg = f"{attempt_dir}:{attempt_dir}"
     try:
         cache.link_prep_store(rel, attempt_dir / "cache")
+        sentinel = attempt_dir.parent / "sentinel-sibling"
+        sentinel.write_bytes(b"keep")
         cache_dir = attempt_dir / "cache"
         marker_mode = (cache_dir / "marker").stat().st_mode & 0o777
         runner_mode = (cache_dir / "runner").stat().st_mode & 0o777
         assert marker_mode == 0o666
         assert runner_mode == 0o777
-        image = os.environ.get(
-            "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
-        )
-        mount_arg = f"{attempt_dir}:{attempt_dir}"
-        script = (
-            f"test -r {cache_dir}/marker && test -x {cache_dir}/runner && "
-            f"printf %s container-plain > {cache_dir}/marker && "
-            f"printf '%s\\n' '#!/bin/sh' 'container-exec' > {cache_dir}/runner && "
-            f"test -x {cache_dir}/runner && "
-            f"touch {cache_dir}/brand-new && "
-            f"mkdir -p {cache_dir}/session-private/nested && "
-            f"chmod 700 {cache_dir}/session-private"
-        )
-        probe = subprocess.run(
+        start = subprocess.run(
             [
                 "docker",
                 "run",
-                "--rm",
+                "-d",
+                "--name",
+                container,
                 "--network",
                 "none",
                 "--user",
@@ -317,10 +334,23 @@ def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
                 "-v",
                 mount_arg,
                 image,
-                "sh",
-                "-c",
-                script,
+                "sleep",
+                "300",
             ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert start.returncode == 0, start.stderr
+        script = (
+            f"test -r {cache_dir}/marker && test -x {cache_dir}/runner && "
+            f"printf %s container-plain > {cache_dir}/marker && "
+            f"printf '%s\\n' '#!/bin/sh' 'container-exec' > {cache_dir}/runner && "
+            f"test -x {cache_dir}/runner && "
+            f"touch {cache_dir}/brand-new"
+        )
+        probe = subprocess.run(
+            ["docker", "exec", container, "sh", "-c", script],
             capture_output=True,
             text=True,
             timeout=120,
@@ -331,21 +361,132 @@ def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
         assert (cache_dir / "brand-new").is_file()
         assert (published_cache / "marker").read_bytes() == published_marker
         assert (published_cache / "runner").read_bytes() == published_runner
-        for path in attempt_dir.rglob("*"):
-            if path.is_file() or path.is_dir():
-                assert path.lstat().st_mode & 0o7000 == 0
-        pub_mode = published_cache.stat().st_mode & 0o777
-        assert pub_mode == 0o700
-        assert (cache_dir / "session-private").is_dir()
-    finally:
-        if attempt_dir.exists():
-            cache.discard_dir(
-                attempt_dir,
-                session_uid=_SESSION_CONTAINER_TEST_UID,
-                session_gid=host_gid,
-                scrub_image=image,
-            )
+        for ent in attempt_dir.rglob("*"):
+            if ent.is_file() or ent.is_dir():
+                assert ent.lstat().st_mode & 0o7000 == 0
+        assert published_cache.stat().st_mode & 0o777 == 0o700
+        mkdir = subprocess.run(
+            [
+                "docker",
+                "exec",
+                container,
+                "mkdir",
+                "-p",
+                f"{cache_dir}/mode000/nested",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert mkdir.returncode == 0, mkdir.stderr
+        chmod0 = subprocess.run(
+            ["docker", "exec", container, "chmod", "000", f"{cache_dir}/mode000"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert chmod0.returncode == 0, chmod0.stderr
+        with pytest.raises(OSError):
+            os.listdir(cache_dir / "mode000")
+        assert str(cache_dir.resolve()) in cache.collect_attempt_purge_roots(
+            attempt_dir
+        )
+        _session_exec_purge_tree(cache, container, attempt_dir)
+        cache.discard_dir(attempt_dir)
         assert not attempt_dir.exists()
+        assert sentinel.read_bytes() == b"keep"
+    finally:
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+        if attempt_dir.exists():
+            cache.discard_dir(attempt_dir)
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker not on PATH")
+def test_session_exec_purge_survives_failure_then_retries(
+    tmp_path: Path, owned_dep_cache_stores: list[Path]
+) -> None:
+    """Host discard alone cannot remove mode 000 debris; exec purge then discard succeeds."""
+    if os.getuid() == 0:
+        pytest.skip(reason="root bypasses realistic session uid checks")
+    host_gid = os.getgid()
+    store_root = tmp_path / "store"
+    store_root.mkdir(mode=0o700)
+    cache = DepCache(store_root)
+    owned_dep_cache_stores.append(cache.root.resolve())
+    from argus_worker.workspace.depcache import _session_mount_mode
+
+    cache.use_store()
+    attempt_dir = cache.root / "scratch" / "inst-1" / "retry-probe"
+    cache_dir = attempt_dir / "cache"
+    cache._mkdir_private(attempt_dir.parent)
+    cache._mkdir_private(attempt_dir)
+    cache._mkdir_private(cache_dir)
+    os.chmod(attempt_dir, _session_mount_mode(attempt_dir.stat(), is_dir=True))
+    os.chmod(cache_dir, _session_mount_mode(cache_dir.stat(), is_dir=True))
+    image = _docker_prep_image()
+    container = f"argus-depprep-retry-{os.getpid()}"
+    mount_arg = f"{attempt_dir}:{attempt_dir}"
+    try:
+        start = subprocess.run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                container,
+                "--network",
+                "none",
+                "--user",
+                f"{_SESSION_CONTAINER_TEST_UID}:{host_gid}",
+                "-v",
+                mount_arg,
+                image,
+                "sleep",
+                "300",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert start.returncode == 0
+        assert (
+            subprocess.run(
+                [
+                    "docker",
+                    "exec",
+                    container,
+                    "mkdir",
+                    "-p",
+                    f"{cache_dir}/mode000/nested",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            ).returncode
+            == 0
+        )
+        assert (
+            subprocess.run(
+                ["docker", "exec", container, "chmod", "000", f"{cache_dir}/mode000"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            ).returncode
+            == 0
+        )
+        subprocess.run(["docker", "stop", container], check=True, capture_output=True)
+        with pytest.raises(OSError):
+            cache.discard_dir(attempt_dir)
+        subprocess.run(["docker", "start", container], check=True, capture_output=True)
+        _session_exec_purge_tree(cache, container, attempt_dir)
+        cache.discard_dir(attempt_dir)
+        assert not attempt_dir.exists()
+    finally:
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+        if attempt_dir.exists():
+            with contextlib.suppress(OSError):
+                cache.discard_dir(attempt_dir)
 
 
 async def test_prep_copy_keeps_bin_executables_runnable(tmp_path: Path) -> None:
@@ -528,7 +669,7 @@ async def test_real_prep_container_seeds_an_offline_uv_cache(
     env = prepared.env
     session_ws = tmp_path / "session"
     shutil.copytree(ws, session_ws, ignore=shutil.ignore_patterns(".venv"))
-    session_uid = 1000
+    session_uid = os.getuid()
     session_gid = os.getgid()
     # The session sync runs in the same image as the prep (one uv version and
     # one cache format), offline, against the attempt's private cache copy.
@@ -564,14 +705,6 @@ async def test_real_prep_container_seeds_an_offline_uv_cache(
         assert run.returncode == 0, run.stderr
         assert run.stdout.strip()
     finally:
-        cache.discard_dir(
-            prepared.attempt_dir,
-            session_uid=session_uid,
-            session_gid=session_gid,
-            scrub_image=image,
-        )
+        cache.discard_dir(prepared.attempt_dir)
         if session_ws.is_dir():
-            _scrub_tree_as_session_identity(
-                session_ws, uid=session_uid, gid=session_gid, image=image
-            )
             shutil.rmtree(session_ws, ignore_errors=True)

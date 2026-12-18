@@ -183,9 +183,14 @@ other `rwx` on directories inside the copied tree, masked to `0o777`) so a sessi
 container whose uid differs from the worker but shares the host owner gid still
 passes POSIX permission checks. `test_prep_attempt_cache_cross_uid_rw_on_copied_files`
 runs `docker run --user 1001:<host gid>` with production-shaped `attempt_dir` bind
-mounts. Session debris the container owns (including private `0700` directories) is
-removed via a one-shot `docker run` scrub as that uid/gid when the worker `openat`
-tree walk cannot traverse it, then the attempt tree is deleted as today.
+mounts. Before the session container stops, `loop._purge_prep_attempts_in_container`
+runs `docker exec` (no shell, no extra image) as the **running container's** user:
+`chmod -R u+rwX` on each immediate child under those roots (session-owned mode `000`
+trees are fixed without chmod on worker-owned copy files), then `rm -rf` the roots;
+the worker then `discard_dir`s
+the host tree via `openat`. There is no uid/gid guessing and no second container.
+If exec fails (for example the container already exited), `discard_dir` may leave
+debris until the next successful purge or manual cleanup.
 Contained symlinks are resolved with a depth cap and cycle detection, including
 directory-alias chains (`alias` → `real`, then `../alias/nested/f`).
 

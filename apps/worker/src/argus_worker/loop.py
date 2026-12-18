@@ -52,7 +52,7 @@ from argus_worker.sessions.base import (
 from argus_worker.sessions.bridge import needs_host_gateway
 from argus_worker.sessions.exec import DockerExec
 from argus_worker.sessions.wiring import CA_CONTAINER_PATH, ProxySettings
-from argus_worker.workspace.depcache import DepCache, DepScope, Prepared
+from argus_worker.workspace.depcache import DepCache, DepScope, Prepared, StoreUntrusted
 from argus_worker.workspace.depprep import DepPrep, PreparedEco, PrepFailure
 
 log = logging.getLogger("argus_worker")
@@ -730,6 +730,43 @@ class Worker:
             with contextlib.suppress(OSError):
                 await asyncio.to_thread(self.dep_cache.discard_dir, got.attempt_dir)
 
+    async def _purge_prep_attempts_in_container(
+        self, container: str, preps: Sequence[PreparedEco]
+    ) -> None:
+        """Drop session-owned trees while the task container still runs (real uid/gid)."""
+        cache = self.dep_cache
+        if cache is None or not preps:
+            return
+        for got in preps:
+            try:
+                roots = await asyncio.to_thread(
+                    cache.collect_attempt_purge_roots, got.attempt_dir
+                )
+                chmod_ops = await asyncio.to_thread(
+                    cache.collect_attempt_purge_chmod_operands, got.attempt_dir
+                )
+            except StoreUntrusted as err:
+                log.warning(
+                    "prep attempt purge refused for %s: %s", got.attempt_dir, err
+                )
+                continue
+            if not roots:
+                continue
+            for operand in chmod_ops:
+                await self.runner.docker.run(
+                    "exec", container, "chmod", "-R", "u+rwX", operand
+                )
+            code, _, err = await self.runner.docker.run(
+                "exec", container, "rm", "-rf", *roots
+            )
+            if code != 0:
+                log.warning(
+                    "prep attempt purge in %s failed (%s): %s",
+                    container,
+                    got.attempt_dir,
+                    err.strip()[:200],
+                )
+
     async def _run_in_container(
         self,
         claim: Claim,
@@ -934,6 +971,7 @@ class Worker:
             pump.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await pump
+            await self._purge_prep_attempts_in_container(name, preps)
             await self._teardown(cur)
             self.current = None
             await self._release(leases)
