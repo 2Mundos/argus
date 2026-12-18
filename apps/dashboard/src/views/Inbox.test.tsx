@@ -85,7 +85,6 @@ vi.mock("../live", async () => {
     useLiveData: <T,>(load: () => Promise<T>, deps: unknown[]) => {
       const [data, setData] = useState<T>();
       const [error, setError] = useState<unknown>();
-      // biome-ignore lint/correctness/useExhaustiveDependencies: deps are the caller's
       useEffect(() => {
         // Store the load so tests can resolve it on demand (loading, empty, error).
         // The test sets inboxLoading / inboxLoadValue / inboxLoadReject instead of

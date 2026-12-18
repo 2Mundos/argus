@@ -14,7 +14,7 @@
     "test": "pnpm -r test && node --test packages/worker-tools/gitea-api.test.mjs packages/worker-tools/github-api.test.mjs packages/worker-tools/argus-task.test.mjs packages/worker-tools/argus-task-merge.test.mjs deploy/worker-agent/engines/install-dsh.test.mjs"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.10",
+    "@biomejs/biome": "^2.6.11",
     "undici": "8.14.1",
     "typescript": "^5.6.0"
   },

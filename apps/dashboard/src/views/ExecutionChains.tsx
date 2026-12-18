@@ -14,8 +14,7 @@ import { useUnsavedChanges } from "../unsaved";
 type Capability = components["schemas"]["ExecutionCapability"];
 type Selector = components["schemas"]["Selector"];
 type Alternative =
-  | components["schemas"]["SingleAlternative"]
-  | components["schemas"]["PairedAlternative"];
+  components["schemas"]["SingleAlternative"] | components["schemas"]["PairedAlternative"];
 type Policy = { version: 1; difficulties: Partial<Record<DifficultyLevel, Alternative[]>> };
 const empty = (): Policy => ({ version: 1, difficulties: {} });
 const policyOf = (setting?: SettingValue): Policy =>

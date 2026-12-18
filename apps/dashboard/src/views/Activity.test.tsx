@@ -140,14 +140,12 @@ describe("Activity finalization", () => {
       "Agent finished (took 2m). Checkpoint saved (took 3s).",
     ],
   ])("%s: %j", (step, checkpoint, text) => {
-    // biome-ignore lint/suspicious/noExplicitAny: a hand-built read fixture
     const task: any = { ...base, finalization: fin(step, checkpoint) };
     render(<Activity task={task} events={[]} />);
     expect(screen.getByText(text)).toBeTruthy();
   });
 
   it("gives no duration when the execution end is not the agent's", () => {
-    // biome-ignore lint/suspicious/noExplicitAny: a hand-built read fixture
     const task: any = { ...base, finalization: fin("finished", null, null) };
     render(<Activity task={task} events={[]} />);
     expect(screen.getByText("Agent finished.")).toBeTruthy();
