@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import subprocess
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -17,7 +18,8 @@ import pytest
 from argus_core.runtime import EcosystemRef, SelectedImage, Selection
 from argus_core.tasks import TaskResult
 from argus_worker.loop import ScrubState, ScrubUnsettled, Worker
-from argus_worker.runner import DockerError
+from argus_worker.proxy_ca import ProxyCa
+from argus_worker.runner import INSTANCE_LABEL, ContainerSpec, DockerError, Mount
 from argus_worker.runtime import RuntimeOutcome
 from argus_worker.sessions.base import Call, Directive, ScriptedSession, Wait
 from argus_worker.workspace.depcache import DepCache, DepScope
@@ -434,15 +436,25 @@ class PrepDocker(StubDocker):
         super().__init__()
         self.fail = fail
         self.prep_calls: list[tuple[str, ...]] = []
+        self.prep_pending: dict[str, tuple[str, ...]] = {}
 
     async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
-        if "--rm" in args:
+        if args[0] == "create" and any(a.endswith(":/prep/out") for a in args):
+            kept = self.last_id  # a prep container is not the session container
+            code, out, err = await super().run(*args)
+            self.last_id = kept
+            self.prep_pending[out.strip()] = args
             self.prep_calls.append(args)
+            return code, out, err
+        if args[0] == "start" and args[-1] in self.prep_pending:
+            self.calls.append(args)
             if self.fail:
                 return 3, "", "index unreachable"
             mounts = {
-                args[i + 1].split(":")[1]: Path(args[i + 1].split(":")[0])
-                for i, a in enumerate(args)
+                self.prep_pending[args[-1]][i + 1].split(":")[1]: Path(
+                    self.prep_pending[args[-1]][i + 1].split(":")[0]
+                )
+                for i, a in enumerate(self.prep_pending[args[-1]])
                 if a == "-v"
             }
             store = mounts["/prep/out"] / "cache"
@@ -514,7 +526,7 @@ def _eco_worker(
     worker.hooks = Hooks()
     worker.project_runtime = resolver  # type: ignore[assignment] -- stub resolver stands in for the API resolver
     worker.dep_cache = cache
-    worker.dep_prep = DepPrep(cache, docker)
+    worker.dep_prep = DepPrep(cache, docker, "inst-1")
     return worker, factory, resolver
 
 
@@ -543,7 +555,7 @@ async def test_missing_dep_cache_ancestor_holds_required_prep(tmp_path: Path) ->
     )
     store = tmp_path / "missing-ancestor" / "store"
     worker.dep_cache = DepCache(store)
-    worker.dep_prep = DepPrep(worker.dep_cache, docker)
+    worker.dep_prep = DepPrep(worker.dep_cache, docker, "inst-1")
     await worker.run()
     assert factory.created == 0
     assert len(resolver.holds) == 1
@@ -563,7 +575,7 @@ async def test_missing_dep_cache_ancestor_leaves_optional_prep_cold(
     )
     store = tmp_path / "missing-ancestor" / "store"
     worker.dep_cache = DepCache(store)
-    worker.dep_prep = DepPrep(worker.dep_cache, docker)
+    worker.dep_prep = DepPrep(worker.dep_cache, docker, "inst-1")
     await worker.run()
     assert factory.created == 1
     assert resolver.holds == []
@@ -1115,6 +1127,13 @@ class LaunchDocker(StateDocker):
         self.run_calls = 0
         self.hang_verbs: set[str] = set()  # verbs that hang on a landed container
         self.hang_start = False
+        self.prep_create_mode = "ok"  # ok | hang | transport (prep containers only)
+        self.hang_prep_start = False
+        self.hang_prep_label_lookup = False
+        self.prep_label_lookup = asyncio.Event()
+        self.hang_prep_verbs: set[str] = set()  # hang on prep containers only
+        self.prep_ps_exit_code: int | None = None  # fail-closed listing for recovery ps
+        self.prep_tokens: dict[str, str] = {}  # launch token -> prep container name
         self.hung = asyncio.Event()  # a hung docker call is in flight
         self.hang_mounts = False
         self.inflight = 0  # docker clients started and not yet finished or reaped
@@ -1127,12 +1146,54 @@ class LaunchDocker(StateDocker):
         self.landed[cid] = token
         if running:
             self.running_ids.add(cid)
+        self.launch_by_id[cid] = token
+        return cid
+
+    def land_prep(self, token: str) -> str:
+        """The daemon finally creates and starts a prep container whose create the
+        client gave up on: it mounts the per-run directory."""
+        cid = f"{0xDEF000 + len(self.landed):064x}"
+        self.by_id[cid] = (self.prep_tokens[token], "inst-1")
+        self.landed[cid] = token
+        self.launch_by_id[cid] = token
+        self.running_ids.add(cid)
         return cid
 
     async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
         verb = args[0]
-        if (verb == "start" and self.hang_start) or (
-            verb == "inspect" and self.hang_mounts and any(".Mounts" in a for a in args)
+        if verb == "create" and any(a.endswith(":/prep/out") for a in args):
+            token = next(a for a in args if a.startswith(self.LABEL))[len(self.LABEL) :]
+            self.prep_tokens[token] = args[args.index("--name") + 1]
+            if self.prep_create_mode == "hang":
+                self.calls.append(args)
+                self.inflight += 1
+                self.hung.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    self.inflight -= 1
+            if self.prep_create_mode == "transport":
+                self.calls.append(args)
+                return 1, "", "error during connect: EOF"
+            result = await super().run(*args)
+            if result[0] == 0:
+                self.landed[result[1].strip()] = token
+            return result
+        if verb == "start" and self.hang_prep_start and args[-1] in self.prep_pending:
+            self.calls.append(args)
+            self.inflight += 1
+            self.hung.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.inflight -= 1
+        if args[-1] not in self.prep_pending and (
+            (verb == "start" and self.hang_start)
+            or (
+                verb == "inspect"
+                and self.hang_mounts
+                and any(".Mounts" in a for a in args)
+            )
         ):
             self.calls.append(args)
             self.inflight += 1
@@ -1141,7 +1202,7 @@ class LaunchDocker(StateDocker):
                 await asyncio.Event().wait()  # cancelled when the caller gives up
             finally:
                 self.inflight -= 1
-        if verb in self.hang_verbs and args[-1] in self.landed:
+        if verb in self.hang_prep_verbs and args[-1] in self.prep_pending:
             self.calls.append(args)
             self.inflight += 1
             self.hung.set()
@@ -1149,7 +1210,24 @@ class LaunchDocker(StateDocker):
                 await asyncio.Event().wait()  # cancelled when the caller gives up
             finally:
                 self.inflight -= 1
-        if verb == "create" and "--entrypoint" not in args and self.launch_mode != "ok":
+        if (
+            verb in self.hang_verbs
+            and args[-1] in self.landed
+            and args[-1] not in self.prep_pending
+        ):
+            self.calls.append(args)
+            self.inflight += 1
+            self.hung.set()
+            try:
+                await asyncio.Event().wait()  # cancelled when the caller gives up
+            finally:
+                self.inflight -= 1
+        if (
+            verb == "create"
+            and "--entrypoint" not in args
+            and not any(a.endswith(":/prep/out") for a in args)
+            and self.launch_mode != "ok"
+        ):
             self.calls.append(args)
             self.run_calls += 1
             token = next(a for a in args if a.startswith(self.LABEL))[len(self.LABEL) :]
@@ -1167,7 +1245,11 @@ class LaunchDocker(StateDocker):
             if self.launch_mode == "daemon_error":
                 return 125, "", "docker: Error response from daemon: Conflict."
             return 125, "", "error: connection reset by peer"
-        if verb == "create" and "--entrypoint" not in args:
+        if (
+            verb == "create"
+            and "--entrypoint" not in args
+            and not any(a.endswith(":/prep/out") for a in args)
+        ):
             self.run_calls += 1
             token = next((a for a in args if a.startswith(self.LABEL)), "")[
                 len(self.LABEL) :
@@ -1181,20 +1263,51 @@ class LaunchDocker(StateDocker):
                 self.landed[result[1].strip()] = token  # findable by its launch label
             return result
         if verb == "ps" and any(a.startswith(f"label={self.LABEL}") for a in args):
+            if self.hang_prep_label_lookup:
+                self.calls.append(args)
+                self.prep_label_lookup.set()
+                self.inflight += 1
+                self.hung.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    self.inflight -= 1
             self.calls.append(args)
             want = next(a for a in args if a.startswith(f"label={self.LABEL}"))
             token = want.split("=", 2)[2]
-            return (
-                0,
-                "".join(f"{i}\n" for i, t in self.landed.items() if t == token),
-                "",
+            inst = "inst-1"
+            inst_f = next(
+                (a for a in args if a.startswith(f"label={INSTANCE_LABEL}=")), None
             )
-        if verb == "ps" and "status=running" in args:
+            if inst_f is not None:
+                inst = inst_f.split("=", 2)[2]
+            body = "".join(
+                f"{i}\n"
+                for i, t in self.landed.items()
+                if t == token and self.by_id.get(i, ("", ""))[1] == inst
+            )
+            if self.prep_ps_exit_code is not None and inst_f is not None:
+                return self.prep_ps_exit_code, body, "listing incomplete"
+            return 0, body, ""
+        if verb == "ps" and any(
+            s in args for s in ("status=running", "status=paused", "status=restarting")
+        ):
             self.calls.append(args)
             _, out, _ = await super().run(*args)
+            want_inst = "inst-1"
+            inst_f = next(
+                (a for a in args if a.startswith(f"label={INSTANCE_LABEL}=")), None
+            )
+            if inst_f is not None:
+                want_inst = inst_f.split("=", 2)[2]
             return (
                 0,
-                out + "".join(f"{i}\n" for i in self.running_ids if i in self.landed),
+                out
+                + "".join(
+                    f"{i}\n"
+                    for i in self.running_ids
+                    if i in self.landed and self.by_id.get(i, ("", ""))[1] == want_inst
+                ),
                 "",
             )
         if verb in ("kill", "rm"):
@@ -1301,7 +1414,8 @@ async def test_a_launch_seen_during_cleanup_is_stopped_by_id_and_cleaned(
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
         await running
-    (late,) = docker.landed
+    session_landed = [c for c, t in docker.landed.items() if t in docker.launches]
+    (late,) = session_landed
     assert _destructive_targets(docker) == {late}
     assert late not in docker.running_ids
     assert cache.launch_tokens("inst-1") == []
@@ -1338,7 +1452,11 @@ async def test_a_launch_that_cannot_be_recorded_is_never_started(
     cache = worker.dep_cache
     assert cache is not None
 
+    real_begin = cache.launch_begin
+
     def refuse(instance: str, token: str) -> None:
+        if not _preps_done(docker):  # the prep runs are recorded normally
+            return real_begin(instance, token)
         raise OSError(5, "EIO writing the launch record")
 
     monkeypatch.setattr(cache, "launch_begin", refuse)
@@ -1359,7 +1477,7 @@ async def test_a_successful_launch_drops_its_record_and_runs_normally(
     cache = worker.dep_cache
     assert cache is not None
     await worker.run()
-    (run,) = [c for c in docker.calls if c[0] == "create" and "--entrypoint" not in c]
+    (run,) = _session_creates(docker)
     assert any(a.startswith(LaunchDocker.LABEL) for a in run)  # found without its id
     assert session.stopped == 1
     assert cache.launch_tokens("inst-1") == []
@@ -1367,7 +1485,11 @@ async def test_a_successful_launch_drops_its_record_and_runs_normally(
 
 
 def _fail_nth_fsync_under(
-    monkeypatch: pytest.MonkeyPatch, root: Path, top: str, nth: int
+    monkeypatch: pytest.MonkeyPatch,
+    root: Path,
+    top: str,
+    nth: int,
+    armed: Callable[[], bool] = lambda: True,
 ) -> list[str]:
     """Make the `nth` directory fsync below `<root>/<top>` fail with EIO; returns the
     log of such fsyncs (store-relative) so a test can see what was reached."""
@@ -1376,7 +1498,11 @@ def _fail_nth_fsync_under(
 
     def fsync(fd: int) -> None:
         path = Path(os.readlink(f"/proc/self/fd/{fd}"))
-        if path.is_dir() and (path == root / top or (root / top) in path.parents):
+        if (
+            armed()
+            and path.is_dir()
+            and (path == root / top or (root / top) in path.parents)
+        ):
             seen.append(str(path.relative_to(root)))
             if len(seen) == nth:
                 raise OSError(5, "EIO")
@@ -1400,7 +1526,18 @@ async def test_a_launch_record_not_durable_at_any_level_blocks_the_session(
     worker = _launch_worker(tmp_path, docker, session, fake)
     cache = worker.dep_cache
     assert cache is not None
-    _fail_nth_fsync_under(monkeypatch, cache.root, "launches", nth)
+    session_launch = {"now": False}
+    real_begin = cache.launch_begin
+
+    def begin(instance: str, token: str) -> None:
+        if _preps_done(docker):  # from the session's own launch record on
+            session_launch["now"] = True
+        real_begin(instance, token)
+
+    monkeypatch.setattr(cache, "launch_begin", begin)
+    _fail_nth_fsync_under(
+        monkeypatch, cache.root, "launches", nth, armed=lambda: session_launch["now"]
+    )
     await worker.run()
     assert docker.run_calls == 0 and not docker.launches
     assert cache.launch_tokens("inst-1") == []
@@ -1509,9 +1646,7 @@ async def test_a_workspace_source_that_is_a_symlink_starts_nothing(
     aim.mkdir(exist_ok=True)
     (ws / "inst-1").symlink_to(aim, target_is_directory=True)
     await worker.run()
-    assert docker.run_calls == 0 and not any(
-        c[0] in ("run", "create") and "--entrypoint" not in c for c in docker.calls
-    )
+    assert docker.run_calls == 0 and not _session_creates(docker)
     assert "POST /tasks/{id}/fail" in fake.seen()
     assert canary.read_text() == "private"
     assert cache.launch_tokens("inst-1") == []  # nothing was ever recorded to launch
@@ -1553,6 +1688,101 @@ async def test_a_real_sibling_workspace_source_runs_normally(
     assert "POST /tasks/{id}/fail" not in fake.seen()
 
 
+@pytest.mark.parametrize("which", ["workspace", "ca"])
+async def test_a_bind_source_another_user_could_retarget_creates_nothing(
+    tmp_path: Path, which: str
+) -> None:
+    """Docker resolves a bind source by name at start, after every check this worker
+    can make. A source whose name someone else may replace is refused up front."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    ws = tmp_path / "ws"
+    (ws / "inst-1").mkdir(parents=True)
+    worker, session = _mount_worker(tmp_path, docker, ws, fake)
+    shared = ws if which == "workspace" else tmp_path / "ca-parent"
+    shared.mkdir(exist_ok=True)
+    shared.chmod(0o777)
+    if which == "ca":
+        worker.ca = ProxyCa(shared / "ca")
+    cache = worker.dep_cache
+    assert cache is not None
+    await worker.run()
+    assert _session_creates(docker) == [] and not session.started
+    assert "POST /tasks/{id}/fail" in fake.seen()
+    assert cache.launch_tokens("inst-1") == []
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["separate", "in-mount", "other-instance", "link-into-mount", "link-in-mount"],
+)
+async def test_a_task_with_the_worker_uid_cannot_retarget_the_ca_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """A task shares the worker's uid but not its view of the host: it can replace any
+    name inside a mounted workspace, of its own or another instance. At the moment
+    Docker would resolve the CA source (start), such a task points every name it can
+    write at the private store. A CA path that crosses a workspace creates nothing; a
+    separate one launches and still means the CA. The refresh at startup already refuses
+    such a path; it is replaced here so the launch check is tested on its own."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    ws = tmp_path / "ws"
+    mounted = ws / ("inst-2" if layout == "other-instance" else "inst-1")
+    mounted.mkdir(parents=True)
+    (ws / "inst-1").mkdir(exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    directory = mounted / "ca"
+    if layout == "separate":
+        directory = outside / "ca"
+    elif layout == "link-into-mount":
+        (outside / "alias").symlink_to(mounted)
+        directory = outside / "alias" / "ca"
+    elif layout == "link-in-mount":
+        (mounted / "ca").symlink_to(outside)
+        directory = mounted / "ca" / "real"
+    worker, session = _mount_worker(tmp_path, docker, ws, fake)
+    worker.ca = ca = ProxyCa(directory)
+
+    async def in_place(*_args: object) -> bool:
+        directory.mkdir(parents=True, exist_ok=True)
+        ca.path.write_text("ca")
+        return True
+
+    monkeypatch.setattr(ca, "refresh", in_place)
+    cache = worker.dep_cache
+    assert cache is not None
+    cache.use_store()
+    loot = cache.root / "loot"
+    (loot / "real").mkdir(parents=True)
+    for private in (loot, loot / "real"):
+        (private / "proxy-ca.pem").write_text("private")
+    resolved: list[str] = []
+    begin = worker.runner.begin
+
+    async def begin_after_the_swap(container_id: str) -> None:
+        name = mounted / "ca"
+        if name.is_symlink() or name.exists():
+            name.rename(mounted / "moved")
+        name.symlink_to(loot, target_is_directory=True)
+        resolved.append(os.path.realpath(directory / "proxy-ca.pem"))
+        await begin(container_id)
+
+    monkeypatch.setattr(worker.runner, "begin", begin_after_the_swap)
+    await worker.run()
+    if layout == "separate":
+        assert resolved == [str(directory / "proxy-ca.pem")]
+        (args,) = _session_creates(docker)
+        assert any(a.startswith(f"{directory}/proxy-ca.pem:") for a in args)
+        assert session.stopped == 1 and "POST /tasks/{id}/fail" not in fake.seen()
+        return
+    assert resolved == []  # on a start, this is the path the daemon would have mounted
+    assert _session_creates(docker) == [] and not session.started
+    assert "POST /tasks/{id}/fail" in fake.seen()
+    assert cache.launch_tokens("inst-1") == []
+
+
 async def test_a_source_retargeted_after_validation_never_runs_the_image(
     tmp_path: Path,
 ) -> None:
@@ -1577,10 +1807,10 @@ async def test_a_source_retargeted_after_validation_never_runs_the_image(
     docker.on_run = swap
     await worker.run()
     assert docker.run_calls == 1
-    assert docker.started == []  # the image's entrypoint never ran
+    assert _session_started(docker) == []  # the image's entrypoint never ran
     assert session.stopped == 0 and not session.started  # no task ran
-    (cid,) = docker.mounts
-    assert {c[-1] for c in docker.calls if c[0] in ("kill", "rm")} == {cid}
+    (cid,) = _session_ids(docker)
+    assert _destructive_targets(docker) == {cid}
     assert cid not in docker.by_id  # removed, and confirmed gone
     assert cache.launch_tokens("inst-1") == []
     assert "POST /tasks/{id}/fail" in fake.seen()
@@ -1596,15 +1826,16 @@ async def test_a_valid_launch_validates_the_created_container_before_starting_it
     (ws / "inst-1").mkdir(parents=True)
     worker, session = _mount_worker(tmp_path, docker, ws, fake)
     await worker.run()
-    (cid,) = docker.mounts
-    assert docker.started == [cid] and session.stopped == 1
+    (cid,) = _session_ids(docker)
+    assert _session_started(docker) == [cid] and session.stopped == 1
     order = [
-        c[0] if c[0] != "inspect" or ".Mounts" not in " ".join(c) else "mounts"
+        "create" if c[0] == "create" else "mounts" if c[0] == "inspect" else "start"
         for c in docker.calls
-        if c[0] in ("create", "start", "inspect")
-        and (c[0] != "inspect" or ".Mounts" in " ".join(c))
+        if (c[0] == "create" and c in _session_creates(docker))
+        or (c[0] == "inspect" and ".Mounts" in " ".join(c) and c[-1] == cid)
+        or (c[0] == "start" and c[-1] == cid)
     ]
-    assert order[:3] == ["create", "mounts", "start"]
+    assert order == ["create", "mounts", "start"]
 
 
 @pytest.mark.parametrize("hang", ["mounts", "start"])
@@ -1629,12 +1860,46 @@ async def test_cancelled_between_create_and_start_removes_the_container_by_id(
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    (cid,) = docker.mounts
+    (cid,) = _session_ids(docker)
     assert docker.inflight == 0  # the hung client was cancelled and reaped
-    assert docker.started == []
-    assert {c[-1] for c in docker.calls if c[0] in ("kill", "rm")} == {cid}
+    assert _session_started(docker) == []
+    assert _destructive_targets(docker) == {cid}
     assert cid not in docker.by_id
     assert cache.launch_tokens("inst-1") == []
+
+
+async def test_repeated_cancel_during_start_never_cleans_unconfirmed_mount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("argus_worker.loop._DISCARD_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.loop._LAUNCH_STOP_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.loop._LAUNCH_REAP_TIMEOUT_S", 0.3)
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.hang_start = True
+    docker.hang_verbs = {"rm"}
+    ws = tmp_path / "ws"
+    (ws / "inst-1").mkdir(parents=True)
+    worker, _session = _mount_worker(tmp_path, docker, ws, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    docker.on_run = _sentinel_on_run(cache.root)
+    task = asyncio.create_task(worker.run())
+    await docker.hung.wait()
+    docker.hung.clear()
+    task.cancel()
+    await docker.hung.wait()  # removal is in flight
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cache.launch_tokens("inst-1")
+    assert "leftover" in cache.quarantine_keys("inst-1")
+    assert list(cache.root.rglob("sentinel"))
+    restarted = _restart(tmp_path, docker, cache.root)
+    await restarted._sweep_quarantine()
+    assert list(cache.root.rglob("sentinel"))
+    assert not await restarted._launches_resolved()
 
 
 async def test_a_start_that_times_out_is_removed_by_id_and_fails_the_task(
@@ -1648,9 +1913,9 @@ async def test_a_start_that_times_out_is_removed_by_id_and_fails_the_task(
     (ws / "inst-1").mkdir(parents=True)
     worker, session = _mount_worker(tmp_path, docker, ws, fake)
     await worker.run()
-    (cid,) = docker.mounts
-    assert docker.inflight == 0 and docker.started == []
-    assert {c[-1] for c in docker.calls if c[0] in ("kill", "rm")} == {cid}
+    (cid,) = _session_ids(docker)
+    assert docker.inflight == 0 and _session_started(docker) == []
+    assert _destructive_targets(docker) == {cid}
     assert cid not in docker.by_id and not session.started
     assert "POST /tasks/{id}/fail" in fake.seen()
 
@@ -1684,8 +1949,10 @@ async def test_an_unconfirmed_removal_keeps_the_record_and_the_attempt_untouched
 
     docker.on_run = swap
     await worker.run()
-    (cid,) = docker.mounts
-    assert docker.started == [] and docker.inflight == 0 and not session.started
+    (cid,) = _session_ids(docker)
+    assert (
+        _session_started(docker) == [] and docker.inflight == 0 and not session.started
+    )
     assert len(cache.launch_tokens("inst-1")) == 1
     assert _planted(cache) and not await worker._scratch_is_idle()
     restarted = _restart(tmp_path, docker, cache.root)
@@ -1695,7 +1962,7 @@ async def test_an_unconfirmed_removal_keeps_the_record_and_the_attempt_untouched
     assert await restarted._scratch_is_idle()
     await restarted._sweep_quarantine()
     assert cid not in docker.by_id and cache.launch_tokens("inst-1") == []
-    assert not _planted(cache) and docker.started == []
+    assert not _planted(cache) and _session_started(docker) == []
 
 
 @pytest.mark.parametrize("verb", ["kill", "rm", "wait"])
@@ -1737,7 +2004,7 @@ async def test_a_hung_docker_stop_during_launch_recovery_is_bounded_and_safe(
     (late,) = landed
     assert docker.inflight == 0  # every hung docker client was cancelled and reaped
     assert "POST /tasks/{id}/fail" in fake.seen() and fake.seen()[-1] == LEAVE
-    touched = {c[-1] for c in docker.calls if c[0] in ("kill", "rm")}
+    touched = _destructive_targets(docker)
     assert touched <= {late} and bystander in docker.running_ids
     stopped = late not in docker.running_ids  # kill got through unless it was the hang
     if verb == "rm":
@@ -1760,6 +2027,580 @@ async def test_a_hung_docker_stop_during_launch_recovery_is_bounded_and_safe(
         assert cache.launch_tokens("inst-1") == []
         assert not _planted(cache) and await worker._scratch_is_idle()
     assert bystander in docker.running_ids and bystander in docker.by_id
+
+
+def _prep_run_dirs(cache: DepCache) -> list[Path]:
+    return list(cache.root.glob("preps/*/uv/tmp/*"))
+
+
+def _prep_out_creates(docker: PrepDocker) -> list[tuple[str, ...]]:
+    return [
+        c
+        for c in docker.calls
+        if c[0] == "create" and any(a.endswith(":/prep/out") for a in c)
+    ]
+
+
+def _prep_is_probe(create_args: tuple[str, ...]) -> bool:
+    return "--network" in create_args and "none" in create_args
+
+
+def _digest_published_dirs(cache: DepCache) -> list[Path]:
+    return [
+        p
+        for p in cache.root.glob("preps/*/uv/*")
+        if p.is_dir() and p.name not in ("tmp", ".lock")
+    ]
+
+
+def _prep_worker(
+    tmp_path: Path, docker: LaunchDocker, fake: FakeArgus
+) -> tuple[Worker, StubResolver, ScriptedFactory]:
+    session = ScriptedSession([done()])
+    worker, factory, resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
+    )
+    return worker, resolver, factory
+
+
+@pytest.mark.parametrize("mode", ["hang", "transport"])
+async def test_a_prep_create_that_lands_late_is_never_cleaned_under(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """The daemon has not answered the prep container's create (no answer in time, or
+    a lost connection) and nothing is visible by its label: it may still be created and
+    start, mounting the per-run directory. That directory is left exactly as it is, the
+    durable launch record stands (also after a restart) and later preps and scratch
+    cleanup stay blocked; the task is held and its leases released. When the container
+    finally appears it is removed by its id, never anyone else's, and only then is the
+    record dropped."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.prep_create_mode = mode
+    monkeypatch.setattr("argus_worker.workspace.depprep.PREP_CREATE_TIMEOUT_S", 0.05)
+    worker, resolver, factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    bystander = "b" * 64  # another attempt's container of this instance
+    docker.by_id[bystander] = ("argus-inst-1-other-9", "inst-1")
+    docker.running_ids.add(bystander)
+    await worker.run()
+    assert factory.created == 0 and len(resolver.holds) == 1
+    assert "POST /accounts/release" in fake.seen() and fake.seen()[-1] == LEAVE
+    assert docker.inflight == 0  # the abandoned docker client was killed and reaped
+    (run_dir,) = _prep_run_dirs(cache)  # kept, not removed under a possible container
+    assert (run_dir / "input").is_dir()
+    (token,) = cache.launch_tokens("inst-1")
+    restarted = _restart(tmp_path, docker, cache.root)
+    mark = len(docker.calls)
+    assert not await restarted._scratch_is_idle()  # absence proves nothing
+    assert _prep_run_dirs(cache) == [run_dir]
+    late = docker.land_prep(token)  # it shows up, running, mounting run_dir
+    assert await restarted._scratch_is_idle()  # found by label, removed by id
+    removed = {c[-1] for c in docker.calls[mark:] if c[0] in ("kill", "rm")}
+    assert removed == {late}
+    assert bystander in docker.running_ids and bystander in docker.by_id
+    assert cache.launch_tokens("inst-1") == []
+
+
+async def test_a_cancelled_prep_whose_container_cannot_be_removed_keeps_its_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelled while the prep container runs, and the daemon hangs on its removal:
+    the run directory it mounts is kept, the record stands, the hung clients are
+    cancelled and reaped; once the daemon recovers the container is removed by id."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.hang_prep_start = True
+    docker.hang_prep_verbs = {"rm"}
+    monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.loop._DISCARD_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.loop._LAUNCH_STOP_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.loop._LAUNCH_REAP_TIMEOUT_S", 0.5)
+    worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    task = asyncio.ensure_future(worker.run())
+    await docker.hung.wait()  # the prep container is running (its start is attached)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert docker.inflight == 0
+    (run_dir,) = _prep_run_dirs(cache)
+    assert (run_dir / "input").is_dir() and len(cache.launch_tokens("inst-1")) == 1
+    restarted = _restart(tmp_path, docker, cache.root)
+    assert not await restarted._scratch_is_idle()  # still hung: still blocked
+    assert _prep_run_dirs(cache) == [run_dir]
+    docker.hang_prep_verbs = set()  # the daemon recovers
+    assert await restarted._scratch_is_idle()
+    assert cache.launch_tokens("inst-1") == []
+    assert not any(i in docker.by_id for i in docker.prep_pending)
+
+
+async def test_prep_seed_whose_removal_is_unconfirmed_never_probes_or_publishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The seed prep finishes but its container cannot be confirmed removed: fail closed
+    — no offline probe, no store validation, no publish; the per-run directory and
+    launch record stay until recovery proves the container gone."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.hang_prep_verbs = {"rm"}
+    monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 0.05)
+    worker, resolver, factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    await worker.run()
+    assert factory.created == 0 and len(resolver.holds) == 1
+    creates = _prep_out_creates(docker)
+    assert len(creates) == 1 and not _prep_is_probe(creates[0])
+    assert _digest_published_dirs(cache) == []
+    (run_dir,) = _prep_run_dirs(cache)
+    assert (run_dir / "input" / "uv.lock").is_file()
+    (token,) = cache.launch_tokens("inst-1")
+    assert docker.inflight == 0
+    restarted = _restart(tmp_path, docker, cache.root)
+    restarted.dep_prep = DepPrep(cache, docker, "inst-1")
+    assert not await restarted._scratch_is_idle()
+    docker.hang_prep_verbs = set()
+    assert await restarted._scratch_is_idle()
+    assert cache.launch_tokens("inst-1") == []
+    assert token not in docker.prep_pending
+
+
+async def test_successful_prep_runs_seed_then_probe_before_session(
+    tmp_path: Path,
+) -> None:
+    """Positive control: both prep containers run and the task starts when removals
+    are confirmed."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    worker, resolver, factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    await worker.run()
+    assert factory.created == 1 and resolver.holds == []
+    creates = _prep_out_creates(docker)
+    assert len(creates) == 2
+    assert not _prep_is_probe(creates[0]) and _prep_is_probe(creates[1])
+    assert _digest_published_dirs(cache)
+
+
+async def test_a_prep_that_times_out_is_removed_by_id_and_then_cleaned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Positive cleanup: the prep run overruns its deadline, the container is removed
+    by its exact id and confirmed gone, and only then is the directory deleted."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.hang_prep_start = True
+    monkeypatch.setattr("argus_worker.workspace.depprep.PREP_TIMEOUT_S", 0.05)
+    worker, resolver, _factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    bystander = "b" * 64
+    docker.by_id[bystander] = ("argus-inst-1-other-9", "inst-1")
+    docker.running_ids.add(bystander)
+    await worker.run()
+    assert len(resolver.holds) == 1 and fake.seen()[-1] == LEAVE
+    assert docker.inflight == 0
+    assert _prep_run_dirs(cache) == []  # removed after the container was
+    assert cache.launch_tokens("inst-1") == []
+    assert not any(i in docker.by_id for i in docker.prep_pending)
+    assert bystander in docker.by_id and bystander in docker.running_ids
+    assert {c[-1] for c in docker.calls if c[0] == "rm"} == set(docker.prep_pending)
+
+
+async def test_unknown_launch_handed_to_recovery_even_if_cleanup_runs_first(
+    tmp_path: Path,
+) -> None:
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    worker = _launch_worker(tmp_path, docker, ScriptedSession([done()]), fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    token = "b" * 32
+    name = "argus-inst-1-late"
+    cache.launch_begin("inst-1", token)
+    worker._attempt_launch[name] = token
+    worker._active_launches.add(token)
+
+    # Model the delayed shielded cleanup: attempt teardown runs before it starts.
+    await worker._finish_attempt_dirs(name, None, [], None)
+    await worker._launch_unknown(name, asyncio.CancelledError())
+    assert token not in worker._active_launches
+    assert token in cache.launch_tokens("inst-1")
+    assert not await worker._launches_resolved()
+
+
+async def test_session_launch_begin_cancelled_with_protect_false_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancellation while registering an unprotected launch must propagate; it must not
+    fall through like a registration failure (`protect=False` would otherwise return
+    the spec on disk errors)."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    session = ScriptedSession([done()])
+    worker = _launch_worker(tmp_path, docker, session, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    real_to_thread = asyncio.to_thread
+    submit_block = asyncio.Event()
+
+    async def gated_to_thread(fn, /, *args, **kwargs):  # type: ignore[no-untyped-def]  # Generic to_thread test shim.
+        if isinstance(getattr(fn, "__self__", None), threading.Event):
+            return await real_to_thread(fn, *args, **kwargs)
+        await submit_block.wait()
+        return await real_to_thread(fn, *args, **kwargs)
+
+    dropped: list[str] = []
+    real_end = cache.launch_end
+
+    def track_end(instance: str, token: str) -> None:
+        dropped.append(token)
+        real_end(instance, token)
+
+    monkeypatch.setattr(asyncio, "to_thread", gated_to_thread)
+    monkeypatch.setattr(cache, "launch_end", track_end)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    s = worker.settings
+    spec = ContainerSpec(
+        name=f"argus-{s.instance_id}-sess",
+        image=s.options.agent_image,
+        instance_id=s.instance_id,
+        task_id="t1",
+        mounts=(Mount(str(ws), str(ws)),),
+        command=("sleep", "infinity"),
+        tmpfs=(),
+    )
+    task = asyncio.ensure_future(worker._launch_begin(spec, protect=False))
+    await asyncio.sleep(0)
+    task.cancel()
+    submit_block.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2.0)
+    assert cache.launch_tokens("inst-1") == []
+
+
+async def test_cancelled_during_prep_launch_begin_settles_late_record_without_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancellation while `launch_begin` runs in a thread: the thread is settled, no
+    create is issued, work under input/ stays, and the durable record is dropped once
+    nothing carries the token (same worker and after restart)."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    worker, _resolver, factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None and worker.dep_prep is not None
+    real_begin = cache.launch_begin
+    begin_seen = asyncio.Event()
+    begin_gate = threading.Event()
+    gated_calls = 0
+
+    def gated_begin(instance: str, token: str) -> None:
+        nonlocal gated_calls
+        gated_calls += 1
+        if gated_calls > 1:
+            return real_begin(instance, token)
+        begin_seen.set()
+        begin_gate.wait()
+        real_begin(instance, token)
+
+    monkeypatch.setattr(cache, "launch_begin", gated_begin)
+    task = asyncio.ensure_future(worker.run())
+    await begin_seen.wait()
+    task.cancel()
+    begin_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not any(c[0] == "create" for c in docker.calls)
+    assert factory.created == 0 and docker.inflight == 0
+    assert cache.launch_tokens("inst-1") == []
+    assert worker.dep_prep.active_launches == set()
+    assert await worker._scratch_is_idle()
+    assert fake.seen()[-1] == LEAVE  # no container could mount attempt paths
+    restarted = _restart(tmp_path, docker, cache.root)
+    assert await restarted._scratch_is_idle()
+
+
+async def test_cancelled_during_prep_label_lookup_keeps_work_and_launch_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Create answered nothing; while the worker looks up the container by label the
+    task is cancelled. The per-run directory (sentinel under input/) must stay, the
+    durable launch record stays, leases are released and scratch stays blocked across
+    restart until the container is reaped by id."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.prep_create_mode = "transport"
+    docker.hang_prep_label_lookup = True
+    monkeypatch.setattr("argus_worker.workspace.depprep.PREP_CREATE_TIMEOUT_S", 0.05)
+    worker, _resolver, factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    task = asyncio.ensure_future(worker.run())
+    await docker.prep_label_lookup.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert docker.inflight == 0 and factory.created == 0
+    assert fake.seen()[-1] == LEAVE  # worker backed out; mount tree not deleted
+    (run_dir,) = _prep_run_dirs(cache)
+    sentinel = run_dir / "input" / "uv.lock"
+    assert sentinel.is_file()
+    assert len(cache.launch_tokens("inst-1")) >= 1
+    restarted = _restart(tmp_path, docker, cache.root)
+    assert not await restarted._scratch_is_idle()
+    assert _prep_run_dirs(cache) == [run_dir]
+    (token,) = cache.launch_tokens("inst-1")
+    docker.hang_prep_label_lookup = False  # recovery must not block on lookup again
+    late = docker.land_prep(token)
+    assert await restarted._scratch_is_idle()
+    assert late not in docker.by_id and cache.launch_tokens("inst-1") == []
+    assert sentinel.is_file()
+
+
+async def test_cancelled_during_prep_removal_discards_active_launch_for_same_worker_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancellation mid-remove_created must not leave the token in active_launches,
+    or recovery ignores the durable record and scratch can look idle while work
+    continues."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.hang_prep_verbs = {"rm"}
+    monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 30)
+    worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None and worker.dep_prep is not None
+    task = asyncio.ensure_future(worker.run())
+    await docker.hung.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    (token,) = cache.launch_tokens("inst-1")
+    assert token not in worker.dep_prep.active_launches
+    assert _prep_run_dirs(cache)
+    assert not await worker._scratch_is_idle()
+    docker.hang_prep_verbs = set()
+    assert await worker._scratch_is_idle()
+    assert cache.launch_tokens("inst-1") == []
+
+
+async def test_cancelled_during_prep_drop_launch_discards_active_for_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None and worker.dep_prep is not None
+    drop_seen = asyncio.Event()
+    drop_block = asyncio.Event()
+    real_to_thread = asyncio.to_thread
+
+    async def gated_to_thread(fn, /, *args, **kwargs):  # type: ignore[no-untyped-def] -- asyncio.to_thread shim for launch_end
+        if getattr(fn, "__func__", fn) is DepCache.launch_end:
+            drop_seen.set()
+            await drop_block.wait()
+        return await real_to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", gated_to_thread)
+    task = asyncio.ensure_future(worker.run())
+    await drop_seen.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    (token,) = cache.launch_tokens("inst-1")
+    assert token not in worker.dep_prep.active_launches
+    assert not await worker._scratch_is_idle()
+    drop_block.set()
+    cache.launch_end("inst-1", token)
+    restarted = _restart(tmp_path, docker, cache.root)
+    assert await restarted._scratch_is_idle()
+
+
+async def test_cancelled_prep_start_in_flight_hands_off_without_false_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.hang_prep_start = True
+    docker.hang_prep_verbs = {"rm"}
+    monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 0.05)
+    worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None and worker.dep_prep is not None
+    task = asyncio.ensure_future(worker.run())
+    await docker.hung.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert worker.dep_prep.active_launches == set()
+    if cache.launch_tokens("inst-1"):
+        assert not await worker._scratch_is_idle()
+        (run_dir,) = _prep_run_dirs(cache)
+        assert (run_dir / "input").is_dir()
+
+
+async def test_prep_recovery_ignores_nonzero_ps_listing_even_with_one_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.prep_create_mode = "transport"
+    monkeypatch.setattr("argus_worker.workspace.depprep.PREP_CREATE_TIMEOUT_S", 0.05)
+    worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    await worker.run()
+    (token,) = cache.launch_tokens("inst-1")
+    decoy = "c" * 64
+    docker.by_id[decoy] = ("argus-prep-other", "inst-1")
+    docker.landed[decoy] = token
+    docker.launch_by_id[decoy] = token
+    docker.prep_ps_exit_code = 1
+    restarted = _restart(tmp_path, docker, cache.root)
+    assert not await restarted._scratch_is_idle()
+    assert decoy in docker.by_id
+    docker.prep_ps_exit_code = None
+    assert await restarted._scratch_is_idle()
+    assert decoy not in docker.by_id
+
+
+async def test_cancelled_during_prep_removal_keeps_work_until_confirmed_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The prep container finished but removal hangs: cancellation must not treat
+    background docker as confirmation — the mount directory and launch record stay
+    until removal is proved on a later pass."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.hang_prep_verbs = {"rm"}
+    monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 30)
+    worker, _resolver, factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    task = asyncio.ensure_future(worker.run())
+    await docker.hung.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert docker.inflight == 0 and factory.created == 0
+    (run_dir,) = _prep_run_dirs(cache)
+    sentinel = run_dir / "input" / "uv.lock"
+    assert sentinel.is_file()
+    (_token,) = cache.launch_tokens("inst-1")
+    restarted = _restart(tmp_path, docker, cache.root)
+    assert not await restarted._scratch_is_idle()
+    docker.hang_prep_verbs = set()
+    assert await restarted._scratch_is_idle()
+    assert cache.launch_tokens("inst-1") == []
+    assert sentinel.is_file()  # abandoned per-run dir stays for the operator
+
+
+async def test_prep_recovery_leaves_foreign_container_with_same_launch_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another instance may reuse a launch label value; recovery acts only on the
+    container proved for this instance and never removes the foreign one."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.prep_create_mode = "transport"
+    monkeypatch.setattr("argus_worker.workspace.depprep.PREP_CREATE_TIMEOUT_S", 0.05)
+    worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    await worker.run()
+    (token,) = cache.launch_tokens("inst-1")
+    foreign = "e" * 64
+    docker.by_id[foreign] = ("argus-prep-spoof", "someone-else")
+    docker.landed[foreign] = token
+    docker.launch_by_id[foreign] = token
+    docker.running_ids.add(foreign)
+    ours = docker.land_prep(token)
+    restarted = _restart(tmp_path, docker, cache.root)
+    assert await restarted._scratch_is_idle()
+    assert foreign in docker.by_id and foreign in docker.running_ids
+    assert ours not in docker.by_id
+    assert cache.launch_tokens("inst-1") == []
+
+
+async def test_prep_ambiguous_launch_matches_block_recovery_without_touching_any(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.prep_create_mode = "transport"
+    monkeypatch.setattr("argus_worker.workspace.depprep.PREP_CREATE_TIMEOUT_S", 0.05)
+    worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    await worker.run()
+    (token,) = cache.launch_tokens("inst-1")
+    one, two = "a" * 64, "b" * 64
+    for cid in (one, two):
+        docker.by_id[cid] = (f"dup-{cid[:8]}", "inst-1")
+        docker.landed[cid] = token
+        docker.launch_by_id[cid] = token
+        docker.running_ids.add(cid)
+    restarted = _restart(tmp_path, docker, cache.root)
+    assert not await restarted._scratch_is_idle()
+    assert one in docker.by_id and two in docker.by_id
+    assert cache.launch_tokens("inst-1") == [token]
+    assert not {c[-1] for c in docker.calls if c[0] in ("kill", "rm")} & {one, two}
+
+
+async def test_prep_recovery_acts_only_on_proved_id_not_a_namesake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Container names are not proof; recovery removes only the id proved by instance
+    and launch labels, never a foreign namesake."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.prep_create_mode = "transport"
+    monkeypatch.setattr("argus_worker.workspace.depprep.PREP_CREATE_TIMEOUT_S", 0.05)
+    worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    await worker.run()
+    (token,) = cache.launch_tokens("inst-1")
+    spoof_name = docker.prep_tokens[token]
+    decoy = "d" * 64
+    docker.by_id[decoy] = (spoof_name, "someone-else")
+    docker.landed[decoy] = token
+    docker.launch_by_id[decoy] = token
+    ours = docker.land_prep(token)
+    restarted = _restart(tmp_path, docker, cache.root)
+    mark = len(docker.calls)
+    assert await restarted._scratch_is_idle()
+    touched = {c[-1] for c in docker.calls[mark:] if c[0] in ("kill", "rm")}
+    assert touched <= {ours}
+    assert decoy in docker.by_id and ours not in docker.by_id
+
+
+async def test_a_prep_that_the_daemon_refuses_settles_and_cleans(
+    tmp_path: Path,
+) -> None:
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    real_run = docker.run
+
+    async def refuse(*args: str, **kw: object) -> tuple[int, str, str]:
+        if args[0] == "create" and any(a.endswith(":/prep/out") for a in args):
+            return 125, "", "docker: Error response from daemon: no such image"
+        return await real_run(*args)
+
+    docker.run = refuse  # type: ignore[method-assign] -- a daemon that refuses the create
+    worker, resolver, _factory = _prep_worker(tmp_path, docker, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    await worker.run()
+    assert len(resolver.holds) == 1
+    assert _prep_run_dirs(cache) == [] and cache.launch_tokens("inst-1") == []
 
 
 def _scrub_worker(tmp_path: Path, docker: StateDocker) -> Worker:
@@ -1922,7 +2763,11 @@ async def test_never_launched_attempt_with_a_running_namesake_kills_nothing(
     )
     await worker.run()
     assert factory.created == 0 and len(resolver.holds) == 1
-    inspected = [c[-1] for c in docker.calls if c[0] == "inspect"]
+    inspected = [
+        c[-1]
+        for c in docker.calls
+        if c[0] == "inspect" and c[-1] not in docker.prep_pending
+    ]
     assert inspected and all(n.startswith("argus-inst-1-") for n in inspected)
     assert _touched(docker, *inspected, "f" * 64) == []
     assert fake.seen()[-1] == LEAVE
@@ -1944,7 +2789,7 @@ async def test_own_container_is_removed_by_recorded_id_not_name(
     )
     await worker.run()
     assert ("rm", "-f", docker.last_id) in docker.calls
-    targets = {c[-1] for c in docker.calls if c[0] in ("kill", "rm", "stop")}
+    targets = _destructive_targets(docker)
     assert targets == {docker.last_id}  # only the recorded id, never a name
     assert worker.dep_cache.quarantine_keys("inst-1") == []  # confirmed, so deleted
     assert not _session_attempt(session).exists()
@@ -2034,7 +2879,7 @@ async def test_failed_quarantine_of_a_live_container_stays_untouched_until_it_st
         ScriptedSession([]),
     )  # fmt: skip
     restarted.dep_cache = DepCache(worker.dep_cache.root)  # same store, new process
-    restarted.dep_prep = DepPrep(restarted.dep_cache, docker)
+    restarted.dep_prep = DepPrep(restarted.dep_cache, docker, "inst-1")
     await next_attempt(restarted)
     docker.ps_fails = True  # docker cannot say: still fail-closed
     await next_attempt(restarted)
@@ -2056,6 +2901,32 @@ async def test_failed_quarantine_of_a_live_container_stays_untouched_until_it_st
     assert resolver2.holds == []
 
 
+def _preps_done(docker: StateDocker) -> bool:
+    """Both prep containers (seed, probe) ran and are gone."""
+    return len(docker.prep_pending) >= 2 and not any(
+        i in docker.by_id for i in docker.prep_pending
+    )
+
+
+def _session_creates(docker: StateDocker) -> list[tuple[str, ...]]:
+    return [
+        c
+        for c in docker.calls
+        if c[0] in ("run", "create")
+        and "--entrypoint" not in c
+        and not any(a.endswith(":/prep/out") for a in c)
+    ]
+
+
+def _session_ids(docker: StateDocker) -> list[str]:
+    """Ids of session containers created (not the prep containers)."""
+    return [i for i in docker.mounts if i not in docker.prep_pending]
+
+
+def _session_started(docker: StateDocker) -> list[str]:
+    return [i for i in docker.started if i not in docker.prep_pending]
+
+
 def _helper_calls(calls: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
     """Re-own helper creates and starts (not the session container's)."""
     return [
@@ -2071,7 +2942,12 @@ def _helper_starts(calls: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
 
 
 def _destructive_targets(docker: StateDocker, start: int = 0) -> set[str]:
-    return {c[-1] for c in docker.calls[start:] if c[0] in ("kill", "rm", "stop")}
+    prep = set(getattr(docker, "prep_pending", {}))  # prep containers are removed by id
+    return {
+        c[-1]
+        for c in docker.calls[start:]
+        if c[0] in ("kill", "rm", "stop") and c[-1] not in prep
+    }
 
 
 @pytest.mark.parametrize("label", ["someone-else", "inst-1"])

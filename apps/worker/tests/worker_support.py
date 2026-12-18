@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import re
 import socket
 from collections.abc import Callable
@@ -332,9 +331,11 @@ class StubDocker:
         self.running_ids: set[str] = set()  # ids `inspect` reports as running
         self._ids = 0
         self.started: list[str] = []  # ids `docker start` was issued for
-        self.mounts: dict[
-            str, list[str]
-        ] = {}  # id -> host paths as the daemon resolved them
+        # id -> the daemon's `.Mounts`: each source as it was given, not resolved
+        self.mounts: dict[str, list[dict[str, object]]] = {}
+        # alters what `inspect` reports for a created container, by its id
+        self.tamper: Callable[[str, dict[str, Any]], None] | None = None
+        self.launch_by_id: dict[str, str] = {}  # id -> argus.worker.launch token
 
     def _name(self, ref: str) -> str:
         return self.by_id[ref][0] if ref in self.by_id else ref
@@ -356,15 +357,28 @@ class StubDocker:
         if verb in ("run", "create"):
             self._ids += 1
             cid = f"{self._ids:064x}"
-            # the daemon follows symlinks in a bind source when it creates the container
+            binds = [args[i + 1].split(":") for i, a in enumerate(args) if a == "-v"]
             self.mounts[cid] = [
-                os.path.realpath(args[i + 1].split(":")[0])
-                for i, a in enumerate(args)
-                if a == "-v"
+                {
+                    "Type": "bind",
+                    "Source": b[0],
+                    "Destination": b[1],
+                    "RW": b[2:] != ["ro"],
+                }
+                for b in binds
             ]
             if "--name" in args and "--label" in args:
-                label = args[args.index("--label") + 1].split("=", 1)[1]
-                self.by_id[cid] = (args[args.index("--name") + 1], label)
+                labels: dict[str, str] = {}
+                for j, a in enumerate(args):
+                    if a == "--label" and j + 1 < len(args):
+                        key, val = args[j + 1].split("=", 1)
+                        labels[key] = val
+                from argus_worker.runner import INSTANCE_LABEL, LAUNCH_LABEL
+
+                inst = labels.get(INSTANCE_LABEL, "")
+                self.by_id[cid] = (args[args.index("--name") + 1], inst)
+                if LAUNCH_LABEL in labels:
+                    self.launch_by_id[cid] = labels[LAUNCH_LABEL]
                 self.last_id = cid
             return 0, cid + "\n", ""
         if verb == "start" and args[-1] in self.by_id:
@@ -381,12 +395,21 @@ class StubDocker:
                 self._event(self._name(args[3])).set()
             return 0, "", ""
         if verb == "inspect" and "--type" in args and any(".Mounts" in a for a in args):
-            found = self.mounts.get(args[-1])
-            if found is None:
-                return 1, "", f"Error: No such container: {args[-1]}"
-            # the template prints one path per line and the CLI adds a final newline
-            return 0, "".join(f"{m}\n" for m in found) + "\n", ""
+            from argus_worker.runner import INSTANCE_LABEL, LAUNCH_LABEL
+
+            cid = args[-1]
+            if cid not in self.mounts or cid not in self.by_id:
+                return 1, "", f"Error: No such container: {cid}"
+            labels = {INSTANCE_LABEL: self.by_id[cid][1]}
+            if cid in self.launch_by_id:
+                labels[LAUNCH_LABEL] = self.launch_by_id[cid]
+            made = {"id": cid, "labels": labels, "mounts": self.mounts[cid]}
+            if self.tamper is not None:
+                self.tamper(cid, made)
+            return 0, json.dumps(made) + "\n", ""
         if verb == "inspect" and "--type" in args:
+            from argus_worker.runner import _INSPECT_FORMAT, LAUNCH_PROOF_FORMAT
+
             ref = args[-1]
             cid = next(
                 (
@@ -399,6 +422,13 @@ class StubDocker:
             if cid is None:
                 return 1, "", f"Error: No such container: {ref}"
             name, label = self.by_id[cid]
+            fmt = args[args.index("-f") + 1] if "-f" in args else ""
+            if fmt == LAUNCH_PROOF_FORMAT:
+                launch = self.launch_by_id.get(cid, "")
+                return 0, f"{cid}|{label}|{launch}\n", ""
+            if fmt == _INSPECT_FORMAT:
+                running = "true" if cid in self.running_ids else "false"
+                return 0, f"{cid}|/{name}|{label}|{running}\n", ""
             running = "true" if cid in self.running_ids else "false"
             return 0, f"{cid}|/{name}|{label}|{running}\n", ""
         if verb == "rm":

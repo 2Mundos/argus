@@ -2,11 +2,15 @@
 
 import asyncio
 import os
+from collections.abc import Callable
 from itertools import pairwise
 from pathlib import Path
+from typing import Any
 
 import pytest
 from argus_worker.runner import (
+    INSTANCE_LABEL,
+    LAUNCH_LABEL,
     STREAM_LINE_MAX,
     ContainerRunner,
     ContainerSpec,
@@ -417,6 +421,86 @@ async def test_subprocess_docker_cancel_kills_and_reaps_its_own_cli(
         os.kill(pid, 0)  # killed and reaped before the cancellation completed
 
 
+async def test_resolve_launch_token_requires_successful_ps_listing() -> None:
+    docker = StubDocker()
+    cid = "a" * 64
+    tok = "b" * 32
+    docker.by_id[cid] = ("n", "inst-1")
+    docker.launch_by_id[cid] = tok
+    runner = ContainerRunner(docker, "inst-1")
+    base = docker.run
+
+    async def run(*args: str) -> tuple[int, str, str]:
+        if args[0] == "ps" and any(LAUNCH_LABEL in a for a in args):
+            return 1, f"{cid}\n", "partial"
+        return await base(*args)
+
+    docker.run = run  # type: ignore[method-assign] -- inject failing ps listing
+    assert (await runner.resolve_launch_token(tok)).kind == "unsettled"
+
+
+async def test_resolve_launch_token_confirmed_empty() -> None:
+    docker = StubDocker()
+    runner = ContainerRunner(docker, "inst-1")
+    tok = "b" * 32
+    assert (await runner.resolve_launch_token(tok)).kind == "absent"
+
+
+async def test_resolve_launch_token_ambiguous_ids_is_unsettled() -> None:
+    docker = StubDocker()
+    cid_a, cid_b = "a" * 64, "b" * 64
+    tok = "c" * 32
+    docker.by_id[cid_a] = ("n1", "inst-1")
+    docker.by_id[cid_b] = ("n2", "inst-1")
+    docker.launch_by_id[cid_a] = tok
+    docker.launch_by_id[cid_b] = tok
+    docker.orphans.extend([cid_a, cid_b])
+    runner = ContainerRunner(docker, "inst-1")
+    assert (await runner.resolve_launch_token(tok)).kind == "unsettled"
+
+
+def _drop_mount(made: dict[str, Any]) -> None:
+    made["mounts"].pop()
+
+
+def _extra_volume(made: dict[str, Any]) -> None:
+    made["mounts"].append(
+        {"Type": "volume", "Source": "/v", "Destination": "/v", "RW": True}
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "valid"),
+    [
+        (lambda made: None, True),
+        (lambda made: made["mounts"].reverse(), True),  # docker gives no order
+        (lambda made: made["mounts"][0].update(Source="/elsewhere"), False),
+        (lambda made: made["mounts"][0].update(Destination="/elsewhere"), False),
+        (lambda made: made["mounts"][0].update(Type="volume"), False),
+        (lambda made: made["mounts"][0].update(RW=False), False),
+        (lambda made: made["mounts"][1].update(RW=True), False),
+        (_drop_mount, False),
+        (_extra_volume, False),
+        (lambda made: made.update(mounts=None), False),
+        (lambda made: made.update(id="f" * 64), False),
+        (lambda made: made.update(labels=None), False),
+        (lambda made: made["labels"].update({INSTANCE_LABEL: "inst-2"}), False),
+        (lambda made: made["labels"].update({LAUNCH_LABEL: "b" * 32}), False),
+        (lambda made: made.clear(), False),
+    ],
+)  # fmt: skip
+async def test_a_created_container_must_be_exactly_the_validated_one(
+    tmp_path: Path, change: Callable[[dict[str, Any]], object], valid: bool
+) -> None:
+    docker = StubDocker()
+    runner = ContainerRunner(docker, "inst-1")
+    mounts = (Mount(str(tmp_path), "/w"), Mount(str(tmp_path), "/ro", read_only=True))
+    token = "a" * 32
+    cid = await runner.create(spec(mounts=mounts, launch_token=token))
+    docker.tamper = lambda _cid, made: change(made)
+    assert await runner.created_as_validated(cid, token, mounts) is valid
+
+
 @pytest.mark.parametrize("retarget", [False, True])
 async def test_real_create_validates_mounts_before_any_image_code_runs(
     tmp_path: Path, retarget: bool
@@ -452,12 +536,11 @@ async def test_real_create_validates_mounts_before_any_image_code_runs(
     cid = await runner.create(s)
     try:
         assert not (want / "executed").exists() and not (other / "executed").exists()
-        sources = await runner.mount_sources(cid)
-        assert sources == [str(link)]  # recorded as given, resolved only at start
-        assert [os.path.realpath(x) for x in sources] == [
-            os.path.realpath(other if retarget else want)
-        ]
-        if [os.path.realpath(x) for x in sources] != [os.path.realpath(want)]:
+        # recorded as given, resolved only at start
+        assert await runner.created_mounts(cid, None) == [Mount(str(link), "/w")]
+        valid = (Mount(os.path.realpath(want), "/w"),)
+        assert await runner.created_as_validated(cid, None, valid) is not retarget
+        if retarget:
             assert await runner.remove_created(cid) is True
             assert not (other / "executed").exists()  # never started
             assert await runner._identify(cid, None, call_timeout_s=10) == (

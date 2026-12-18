@@ -3,6 +3,7 @@ container runs the tools, the published store is reused per lockfile digest,
 and each attempt gets a private copy. Docker is faked; the real offline
 uv/pnpm behavior is covered by the opt-in Docker test at the bottom."""
 
+import asyncio
 import json
 import os
 import shutil
@@ -12,14 +13,17 @@ from pathlib import Path
 
 import pytest
 from argus_core.runtime import EcosystemRef
-from argus_worker.runner import SubprocessDocker
+from argus_worker import runner as runner_mod
+from argus_worker.runner import ContainerRunner, LaunchTokenLookup, SubprocessDocker
 from argus_worker.workspace import depprep
 from argus_worker.workspace.depcache import DepCache, DepScope
 from argus_worker.workspace.depprep import DepPrep, _make_prep_out_dir
+from worker_support import StubDocker
 
 
-class FakePrepDocker:
-    """`docker run` for prep containers: fills the out mount's store."""
+class FakePrepDocker(StubDocker):
+    """A daemon for prep containers: `create` makes one, `start -a` runs it (fills
+    the out mount's store), `rm` removes it."""
 
     def __init__(
         self,
@@ -28,10 +32,11 @@ class FakePrepDocker:
         payload: bytes = b"x" * 100,
         symlink_into: Path | None = None,
     ) -> None:
-        self.calls: list[tuple[str, ...]] = []
+        super().__init__()
         self.fail = fail
         self.payload = payload
         self.symlink_into = symlink_into
+        self.pending: dict[str, tuple[str, ...]] = {}
 
     async def run(
         self,
@@ -39,7 +44,16 @@ class FakePrepDocker:
         stdin: str | None = None,
         on_stdout: Callable[[str], None] | None = None,
     ) -> tuple[int, str, str]:
-        self.calls.append(args)
+        if args[0] == "create" and any(a.endswith(":/prep/out") for a in args):
+            code, out, err = await super().run(*args)
+            self.pending[out.strip()] = args
+            return code, out, err
+        if args[0] == "start" and args[-1] in self.pending:
+            self.calls.append(args)
+            return self._play(self.pending[args[-1]])
+        return await super().run(*args)
+
+    def _play(self, args: tuple[str, ...]) -> tuple[int, str, str]:
         if self.fail:
             return 3, "", "index unreachable"
         mounts = {
@@ -61,7 +75,11 @@ class FakePrepDocker:
         return 0, "", ""
 
     def prep_calls(self) -> list[tuple[str, ...]]:
-        return [c for c in self.calls if "--rm" in c]
+        return [
+            c
+            for c in self.calls
+            if c[0] == "create" and any(a.endswith(":/prep/out") for a in c)
+        ]
 
 
 def _uv_workspace(tmp_path: Path) -> Path:
@@ -86,7 +104,7 @@ def _prep(
         if max_bytes is None
         else DepCache(tmp_path / "store", max_bytes=max_bytes)
     )
-    return DepPrep(cache, docker), cache
+    return DepPrep(cache, docker, "inst-1"), cache
 
 
 async def _prepare(
@@ -478,7 +496,7 @@ async def test_hostile_prep_output_leaves_no_published_key_then_clean_prep_wins(
     (secret / "token").write_text("leak\n")
     cache = DepCache(tmp_path / "store")
     ws = _uv_workspace(tmp_path)
-    hostile = DepPrep(cache, FakePrepDocker(symlink_into=secret))
+    hostile = DepPrep(cache, FakePrepDocker(symlink_into=secret), "inst-1")
     first = await _prepare(hostile, tmp_path, ws)
     assert first.prepared == [] and len(first.failures) == 1
     published = [
@@ -487,7 +505,7 @@ async def test_hostile_prep_output_leaves_no_published_key_then_clean_prep_wins(
         if d.is_dir() and len(d.name) == 64
     ]
     assert published == []
-    clean = DepPrep(cache, FakePrepDocker())
+    clean = DepPrep(cache, FakePrepDocker(), "inst-1")
     second = await _prepare(clean, tmp_path, ws, scratch=_prep_scratch(cache, "s2"))
     assert second.failures == [] and second.prepared
     assert (secret / "token").read_text() == "leak\n"
@@ -620,7 +638,7 @@ async def test_real_prep_container_seeds_an_offline_uv_cache(
     assert lock.returncode == 0, lock.stderr
     cache = DepCache(tmp_path / "store")
     owned_dep_cache_stores.append(cache.root.resolve())
-    prep = DepPrep(cache, SubprocessDocker())
+    prep = DepPrep(cache, SubprocessDocker(), "inst-1")
     image = os.environ.get(
         "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
     )
@@ -759,7 +777,7 @@ async def test_real_prep_publishes_and_a_distinct_session_uid_reuses_it_offline(
     old = os.umask(umask)
     try:
         outcome = await _real_prepare(
-            DepPrep(cache, SubprocessDocker()), ws, cache, image
+            DepPrep(cache, SubprocessDocker(), "inst-1"), ws, cache, image
         )
     finally:
         os.umask(old)
@@ -806,7 +824,9 @@ async def test_real_prep_with_a_foreign_uid_fails_closed_and_publishes_nothing(
         "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
     )
     monkeypatch.setattr(depprep, "prep_identity", lambda: (os.getuid() + 234, 1234))
-    outcome = await _real_prepare(DepPrep(cache, SubprocessDocker()), ws, cache, image)
+    outcome = await _real_prepare(
+        DepPrep(cache, SubprocessDocker(), "inst-1"), ws, cache, image
+    )
     assert outcome.prepared == [] and len(outcome.failures) == 1
     assert _published(cache) == []
     assert _readable_tree(cache.root) == []
@@ -818,11 +838,15 @@ class _HostileRealDocker(SubprocessDocker):
 
     def __init__(self, image: str) -> None:
         self.image = image
+        self.created: dict[str, tuple[str, ...]] = {}
 
     async def run(self, *args, **kw):  # type: ignore[no-untyped-def] -- passthrough of docker CLI args
         result = await super().run(*args, **kw)
-        if "--network" not in args and "--rm" in args and result[0] == 0:
-            out = next(a for a in args if a.endswith(":/prep/out")).split(":")[0]
+        if args[0] == "create" and result[0] == 0:
+            self.created[result[1].strip()] = args
+        made = self.created.get(args[-1]) if args[0] == "start" else None
+        if made is not None and "--network" not in made and result[0] == 0:
+            out = next(a for a in made if a.endswith(":/prep/out")).split(":")[0]
             plant = (
                 "ln -s /etc/passwd /prep/out/cache/abs-link; "
                 "ln -s ../../../../../etc /prep/out/cache/up-link; "
@@ -833,6 +857,257 @@ class _HostileRealDocker(SubprocessDocker):
                 "-v", f"{out}:/prep/out", self.image, "sh", "-c", plant,
             )  # fmt: skip
         return result
+
+
+async def test_run_prep_cancelled_before_launch_begin_thread_keeps_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When `to_thread` is cancelled before the write callable runs, join must not
+    hang and must not drop a record that was never durably written."""
+    import threading
+
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    prep.cache.use_store()
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir()
+    _make_prep_out_dir(out_dir, widen=False)
+    run = depprep._PrepRun()
+    real_to_thread = asyncio.to_thread
+    submit_block = asyncio.Event()
+
+    async def gated_to_thread(fn, /, *args, **kwargs):  # type: ignore[no-untyped-def]  # Test shim preserves to_thread's generic signature.
+        if isinstance(getattr(fn, "__self__", None), threading.Event):
+            return await real_to_thread(fn, *args, **kwargs)
+        await submit_block.wait()
+        return await real_to_thread(fn, *args, **kwargs)
+
+    dropped: list[str] = []
+    real_end = cache.launch_end
+
+    def track_end(instance: str, token: str) -> None:
+        dropped.append(token)
+        real_end(instance, token)
+
+    monkeypatch.setattr(asyncio, "to_thread", gated_to_thread)
+    monkeypatch.setattr(cache, "launch_end", track_end)
+    task = asyncio.ensure_future(
+        prep._run_prep(
+            depprep.ADAPTERS["uv"],
+            "img",
+            in_dir,
+            out_dir,
+            "d" * 64,
+            "true",
+            offline=True,
+            run=run,
+        )
+    )
+    await asyncio.sleep(0)
+    task.cancel()
+    submit_block.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2.0)
+    assert not any(call[0] == "create" for call in docker.calls)
+    assert cache.launch_tokens("inst-1") == []
+    assert prep.active_launches == set()
+
+
+async def test_run_prep_cancelled_during_launch_begin_keeps_fence_when_lookup_unsettled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    prep.cache.use_store()
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir()
+    _make_prep_out_dir(out_dir, widen=False)
+    run = depprep._PrepRun()
+    real_begin = cache.launch_begin
+    begin_seen = asyncio.Event()
+    begin_gate = threading.Event()
+
+    def gated_begin(instance: str, token: str) -> None:
+        begin_seen.set()
+        begin_gate.wait()
+        real_begin(instance, token)
+
+    async def unsettled_lookup(
+        self, *args: object, **kwargs: object
+    ) -> LaunchTokenLookup:
+        return LaunchTokenLookup.unsettled()
+
+    monkeypatch.setattr(cache, "launch_begin", gated_begin)
+    monkeypatch.setattr(ContainerRunner, "resolve_launch_token", unsettled_lookup)
+    task = asyncio.ensure_future(
+        prep._run_prep(
+            depprep.ADAPTERS["uv"],
+            "img",
+            in_dir,
+            out_dir,
+            "d" * 64,
+            "true",
+            offline=True,
+            run=run,
+        )
+    )
+    await begin_seen.wait()
+    task.cancel()
+    begin_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cache.launch_tokens("inst-1")
+    assert run.unsettled is True
+
+
+async def test_run_prep_cancelled_during_launch_begin_drops_orphan_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    prep.cache.use_store()
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir()
+    _make_prep_out_dir(out_dir, widen=False)
+    run = depprep._PrepRun()
+    real_begin = cache.launch_begin
+    begin_seen = asyncio.Event()
+    begin_gate = threading.Event()
+
+    def gated_begin(instance: str, token: str) -> None:
+        begin_seen.set()
+        begin_gate.wait()
+        real_begin(instance, token)
+
+    monkeypatch.setattr(cache, "launch_begin", gated_begin)
+    task = asyncio.ensure_future(
+        prep._run_prep(
+            depprep.ADAPTERS["uv"],
+            "img",
+            in_dir,
+            out_dir,
+            "d" * 64,
+            "true",
+            offline=True,
+            run=run,
+        )
+    )
+    await begin_seen.wait()
+    task.cancel()
+    begin_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not any(c[0] == "create" for c in docker.calls)
+    assert cache.launch_tokens("inst-1") == []
+    assert prep.active_launches == set()
+    assert run.unsettled is False
+
+
+async def test_run_prep_never_starts_when_create_id_cannot_be_proved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker = FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    prep.cache.use_store()
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir()
+    _make_prep_out_dir(out_dir, widen=False)
+    run = depprep._PrepRun()
+
+    async def _never_prove(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    async def _unsettled_lookup(
+        self, *args: object, **kwargs: object
+    ) -> LaunchTokenLookup:
+        return LaunchTokenLookup.unsettled()
+
+    monkeypatch.setattr(ContainerRunner, "prove_launch_container", _never_prove)
+    monkeypatch.setattr(ContainerRunner, "resolve_launch_token", _unsettled_lookup)
+    with pytest.raises(depprep.PrepError, match="id unsettled"):
+        await prep._run_prep(
+            depprep.ADAPTERS["uv"], "img", in_dir, out_dir, "d" * 64, "true",
+            offline=True, run=run,
+        )  # fmt: skip
+    assert not any(c[0] == "start" for c in docker.calls)
+    assert cache.launch_tokens("inst-1")
+
+
+@pytest.mark.parametrize("outcome", ["mismatch", "unconfirmed", "cancelled"])
+async def test_run_prep_never_starts_a_container_whose_mounts_are_not_proved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """The image's code must not run on mounts the daemon recorded differently, nor
+    while they are still unread. The container is removed by id; when that cannot be
+    confirmed the launch record stays and the directory counts as unsettled."""
+    reading = asyncio.Event()
+
+    class MountsDocker(FakePrepDocker):
+        async def run(self, *args: str, **kwargs: object) -> tuple[int, str, str]:
+            if outcome == "cancelled" and runner_mod.CREATED_FORMAT in args:
+                reading.set()
+                await asyncio.Event().wait()
+            if outcome == "unconfirmed" and args[0] == "rm":
+                return 1, "", "error during connect: EOF"
+            return await super().run(*args)
+
+    docker = MountsDocker()
+    docker.tamper = lambda _cid, made: made["mounts"][0].update(RW=True)
+    prep, cache = _prep(tmp_path, docker)
+    prep.cache.use_store()
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir()
+    _make_prep_out_dir(out_dir, widen=False)
+    run = depprep._PrepRun()
+    running = asyncio.ensure_future(
+        prep._run_prep(
+            depprep.ADAPTERS["uv"], "img", in_dir, out_dir, "d" * 64, "true",
+            offline=False, run=run,
+        )
+    )  # fmt: skip
+    if outcome == "cancelled":
+        await reading.wait()
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+    else:
+        with pytest.raises(depprep.PrepError, match="not the intended ones"):
+            await running
+    assert not any(c[0] == "start" for c in docker.calls)
+    kept = outcome == "unconfirmed"
+    assert run.unsettled is kept and bool(docker.by_id) is kept
+    assert bool(cache.launch_tokens("inst-1")) is kept
+    assert prep.active_launches == set()  # the recovery pass owns what is left
+
+
+async def test_run_prep_fails_closed_when_removal_is_unconfirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class RmHangDocker(FakePrepDocker):
+        async def run(self, *args: str, **kwargs: object) -> tuple[int, str, str]:
+            if args[0] == "rm":
+                await asyncio.Event().wait()
+            return await super().run(*args)
+
+    docker = RmHangDocker()
+    prep, cache = _prep(tmp_path, docker)
+    prep.cache.use_store()
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir()
+    _make_prep_out_dir(out_dir, widen=False)
+    monkeypatch.setattr(depprep, "PREP_REMOVE_TIMEOUT_S", 0.05)
+    run = depprep._PrepRun()
+    with pytest.raises(depprep.PrepError, match="not confirmed removed"):
+        await prep._run_prep(
+            depprep.ADAPTERS["uv"], "img", in_dir, out_dir, "d" * 64, "true",
+            offline=True, run=run,
+        )  # fmt: skip
+    assert run.unsettled is True
+    assert cache.launch_tokens("inst-1")
 
 
 @_REAL
@@ -847,9 +1122,44 @@ async def test_real_prep_with_malformed_symlinks_publishes_nothing_and_cleans_up
         "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
     )
     outcome = await _real_prepare(
-        DepPrep(cache, _HostileRealDocker(image)), ws, cache, image
+        DepPrep(cache, _HostileRealDocker(image), "inst-1"), ws, cache, image
     )
     assert outcome.prepared == [] and len(outcome.failures) == 1
     assert "untrusted" in outcome.failures[0].error
     assert _published(cache) == []  # no published key
     assert _run_dirs(cache) == []  # the per-run directory is gone
+
+
+@_REAL
+@pytest.mark.skipif(os.getuid() == 0, reason="root is not a supported prep identity")
+async def test_real_prep_that_overruns_is_removed_by_id_before_its_directory_goes(
+    tmp_path: Path, owned_dep_cache_stores: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real container that never finishes: the deadline cancels the docker client,
+    the container is then removed by its exact id and confirmed gone (checked with the
+    real daemon), the launch record is dropped and nothing is left unsettled."""
+    cache = DepCache(tmp_path / "store")
+    cache.use_store()
+    owned_dep_cache_stores.append(cache.root.resolve())
+    image = os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+    inst = f"t{os.urandom(4).hex()}"
+    prep = DepPrep(cache, SubprocessDocker(), inst)
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir()
+    depprep._make_prep_out_dir(out_dir, widen=False)
+    monkeypatch.setattr(depprep, "PREP_TIMEOUT_S", 1)
+    run = depprep._PrepRun()
+    with pytest.raises(depprep.PrepError, match="timed out"):
+        await prep._run_prep(
+            depprep.ADAPTERS["uv"], image, in_dir, out_dir, "d" * 64, "sleep 60",
+            offline=True, run=run,
+        )  # fmt: skip
+    assert run.unsettled is False
+    assert cache.launch_tokens(inst) == []
+    left = subprocess.run(
+        ["docker", "ps", "-a", "-q", "--filter", f"label=argus.worker.instance={inst}"],
+        capture_output=True, text=True, check=True,
+    )  # fmt: skip
+    assert left.stdout.strip() == ""

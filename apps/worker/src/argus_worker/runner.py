@@ -8,11 +8,13 @@ stub. The container never gets the Docker socket and never gets a host-held secr
 
 import asyncio
 import contextlib
+import json
+import os
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol, Self
 
 INSTANCE_LABEL = "argus.worker.instance"
 _INSPECT_FORMAT = (
@@ -22,6 +24,43 @@ _INSPECT_FORMAT = (
 )
 TASK_LABEL = "argus.worker.task"
 LAUNCH_LABEL = "argus.worker.launch"  # one unique token per `docker run`
+_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
+LAUNCH_PROOF_FORMAT = (
+    '{{.Id}}|{{index .Config.Labels "'
+    + INSTANCE_LABEL
+    + '"}}|{{index .Config.Labels "'
+    + LAUNCH_LABEL
+    + '"}}'
+)
+
+# One JSON object, so a label or a path can hold any character without being misread.
+CREATED_FORMAT = (
+    '{"id":{{json .Id}},"labels":{{json .Config.Labels}},"mounts":{{json .Mounts}}}'
+)
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchTokenLookup:
+    """Result of listing containers for one launch token.
+
+    `absent` means docker answered successfully and none match; `unsettled` means
+    anything else (timeout, error, ambiguous ids, failed inspect)."""
+
+    kind: Literal["proved", "absent", "unsettled"]
+    container_id: str | None = None
+
+    @classmethod
+    def unsettled(cls) -> Self:
+        return cls("unsettled")
+
+    @classmethod
+    def absent(cls) -> Self:
+        return cls("absent")
+
+    @classmethod
+    def proved(cls, container_id: str) -> Self:
+        return cls("proved", container_id)
+
 
 # Env names that never belong in the container. The opaque proxy lease token is the
 # one credential-shaped name that does.
@@ -385,7 +424,7 @@ class ContainerRunner:
     async def create(self, spec: ContainerSpec) -> str:
         """`docker create`: the container exists, stopped, and none of its image's
         code has run. Returns its immutable id. The caller validates what the daemon
-        made (`mount_sources`) and only then calls `begin`."""
+        made (`created_as_validated`) and only then calls `begin`."""
         if spec.instance_id != self.instance_id:
             raise SpecError("the container must carry this worker's instance label")
         validate_spec(spec, self.forbidden_values)
@@ -423,6 +462,83 @@ class ContainerRunner:
                 container_id, None, call_timeout_s=call_timeout_s
             )
         return proof is not None and proof[0] == "absent"
+
+    async def resolve_launch_token(
+        self, launch_token: str, *, call_timeout_s: float = 10.0
+    ) -> LaunchTokenLookup:
+        """List containers for `launch_token` on this instance.
+
+        `proved` carries the full id after inspect; `absent` is a successful listing
+        with zero matches; `unsettled` is any error, ambiguity or failed proof."""
+        try:
+            code, out, _ = await asyncio.wait_for(
+                self.docker.run(
+                    "ps",
+                    "-a",
+                    "-q",
+                    "--no-trunc",
+                    "--filter",
+                    f"label={LAUNCH_LABEL}={launch_token}",
+                    "--filter",
+                    f"label={INSTANCE_LABEL}={self.instance_id}",
+                ),
+                call_timeout_s,
+            )
+        except (TimeoutError, DockerError, OSError):
+            return LaunchTokenLookup.unsettled()
+        if code != 0:
+            return LaunchTokenLookup.unsettled()
+        ids = [i for i in out.split() if i]
+        if not ids:
+            return LaunchTokenLookup.absent()
+        if len(ids) != 1:
+            return LaunchTokenLookup.unsettled()
+        cid = await self.prove_launch_container(
+            ids[0], launch_token, call_timeout_s=call_timeout_s
+        )
+        if cid is None:
+            return LaunchTokenLookup.unsettled()
+        return LaunchTokenLookup.proved(cid)
+
+    async def prove_launch_container(
+        self,
+        container_id: str,
+        launch_token: str,
+        *,
+        call_timeout_s: float = 10.0,
+    ) -> str | None:
+        """Read-only: full id when `inspect` shows this instance and launch token on
+        the container `container_id`; None when foreign, malformed or unproved."""
+        if not _CONTAINER_ID.fullmatch(container_id):
+            return None
+        try:
+            code, out, _err = await asyncio.wait_for(
+                self.docker.run(
+                    "inspect",
+                    "--type",
+                    "container",
+                    "-f",
+                    LAUNCH_PROOF_FORMAT,
+                    container_id,
+                ),
+                call_timeout_s,
+            )
+        except (TimeoutError, DockerError, OSError):
+            return None
+        if code != 0:
+            return None
+        fields = out.strip().split("|")
+        if len(fields) != 3:
+            return None
+        cid, inst, launch = fields
+        if (
+            inst != self.instance_id
+            or launch != launch_token
+            or not cid
+            or not cid.startswith(container_id)
+        ):
+            return None
+        return cid
 
     async def wait(self, name: str) -> ExitInfo:
         out = await self._ok("wait", name)
@@ -563,13 +679,18 @@ class ContainerRunner:
             return "absent"
         return "present"
 
-    async def mount_sources(
-        self, container_id: str, *, call_timeout_s: float = 10.0
-    ) -> list[str] | None:
-        """The host paths the daemon recorded for this exact container's bind mounts,
-        or None when it cannot say (which callers treat as untrusted). Docker reports
-        the path as it was given (a symlink stays a symlink) and resolves it when the
-        container starts, so callers canonicalise it themselves, right before start."""
+    async def created_mounts(
+        self,
+        container_id: str,
+        launch_token: str | None,
+        *,
+        call_timeout_s: float = 10.0,
+    ) -> list[Mount] | None:
+        """The bind mounts the daemon recorded for this exact container, after proving
+        its id, this instance's label and (when one was set) its launch label. None
+        when it cannot say, or when any mount is not a bind (an image's `VOLUME`
+        included): callers treat that as untrusted. Docker reports a source as it was
+        given (a symlink stays a symlink) and resolves it when the container starts."""
         try:
             code, out, _ = await asyncio.wait_for(
                 self.docker.run(
@@ -577,14 +698,60 @@ class ContainerRunner:
                     "--type",
                     "container",
                     "-f",
-                    '{{range .Mounts}}{{.Source}}{{"\\n"}}{{end}}',
+                    CREATED_FORMAT,
                     container_id,
                 ),
                 call_timeout_s,
             )
         except (TimeoutError, DockerError, OSError):
             return None
-        return [line for line in out.split("\n") if line] if code == 0 else None
+        if code != 0:
+            return None
+        try:
+            made = json.loads(out)
+            labels = made["labels"] or {}
+            if (
+                made["id"] != container_id
+                or labels.get(INSTANCE_LABEL) != self.instance_id
+                or (launch_token and labels.get(LAUNCH_LABEL) != launch_token)
+                or any(
+                    m["Type"] != "bind" or not isinstance(m["RW"], bool)
+                    for m in made["mounts"] or []
+                )
+            ):
+                return None
+            return [
+                Mount(m["Source"], m["Destination"], read_only=not m["RW"])
+                for m in made["mounts"] or []
+            ]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return None
+
+    async def created_as_validated(
+        self,
+        container_id: str,
+        launch_token: str | None,
+        validated: Collection[Mount],
+        *,
+        call_timeout_s: float = 10.0,
+    ) -> bool:
+        """Between create and start: whether this exact container has the validated
+        mounts (`source` canonical) and no other, each with its target and access mode.
+        A second look by name, not proof of what start will mount."""
+        made = await self.created_mounts(
+            container_id, launch_token, call_timeout_s=call_timeout_s
+        )
+        if made is None:
+            return False
+
+        def same() -> bool:
+            return sorted(
+                (os.path.realpath(m.source), m.target, m.read_only) for m in made
+            ) == sorted(
+                (m.source, os.path.normpath(m.target), m.read_only) for m in validated
+            )
+
+        return await asyncio.to_thread(same)
 
     async def live_containers(
         self, *, call_timeout_s: float = 10.0

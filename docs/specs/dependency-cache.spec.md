@@ -195,8 +195,8 @@ mounts.
 can change is handed to a recursive tool. After teardown and lease release the worker
 asks docker whether the session container is stopped (`ContainerRunner.confirm_stopped`).
 Every destructive container step (teardown `stop`, kill, `rm -f`, the quarantine
-sweep) is anchored on the immutable container id that `docker run -d` returned when
-the worker started it, never on a name, because names are reused. Before acting,
+sweep) is anchored on the immutable container id that `docker create` returned when
+the worker made it, never on a name, because names are reused. Before acting,
 `inspect --type container <id>` must show that same id and this instance's
 `argus.worker.instance` label (teardown also checks the name); only then is the
 container signalled, waited on, killed or removed, by id. An id that no longer exists
@@ -239,21 +239,97 @@ never selected. The helper is only ever started from an id the create returned.
 the root, so the startup overlap check is not enough: its final component could be a
 symlink to the private store, which the daemon follows. Before each launch with a
 dependency cache the worker requires that source to be a real directory (a symlink,
-even to a harmless place, is refused as it can be retargeted), opened without
-following links and identical to what was inspected, whose canonical path does not
-overlap the store in either direction; a missing source is judged through its
-canonical parent. Otherwise no container is started and the task fails. The container
-is then only *created* (`docker create`): none of the image's code runs yet. The host
-paths the daemon recorded for that exact container id (Docker reports a path as given
-and resolves it when the container starts) are canonicalised and must be the ones
-validated; on a mismatch the container is removed by id and confirmed gone, and it is
-never started. Only then is `docker start <id>` issued. If a create, or a start whose
-outcome is unknown (timeout, cancellation, error), leaves a container that might still
-start, it is removed by id and confirmed absent before the launch record is dropped
-and the attempt cleaned; otherwise the record stays and the recovery pass (which also
-accepts only a confirmed removal) owns it. This narrows the window between the check
-and the daemon's own resolution at start and detects a retarget before it; it does not
-close it, because Docker cannot be handed an opened directory.
+even to a harmless place, is refused), opened without following links and identical to
+what was inspected, whose canonical path does not overlap the store in either
+direction. Every other bind source of the session (the proxy CA file, the attempt
+directories) is checked too: it is an attempt directory of this store, or it lies
+outside the store.
+
+Docker resolves a bind source **by name, when the container starts**. `docker inspect`
+on the created container only repeats the path it was given, so no inspection proves
+what will be mounted, and the window between the check and the start stays open. The
+worker narrows who can use it: it resolves each path one component at a time from `/`,
+and at every step (the directories holding its symbolic links included) refuses a name
+that looks replaceable:
+
+- **By another user.** A directory on the way must be owned by the worker user or root
+  and not be writable by others, with two exceptions: a sticky directory whose entry one
+  of them owns, and a group-writable directory whose group is the worker's own primary
+  group with no other listed member and no POSIX ACL (hosts with umask 002). A missing
+  source needs a directory where nobody else can create it.
+- **By a task.** A task can run with the worker's uid, so ownership and mode say nothing
+  about it. No source other than the workspace itself may go through
+  `ARGUS_WORKSPACES_ROOT` (every instance's workspace, not only this one) or another
+  writable mount of the session, recognised by inode. `ARGUS_PROXY_CA_DIR` must
+  therefore lie outside the workspaces root.
+
+Anything else starts nothing and fails the task. These are checks on paths, not proof.
+They **cannot** establish safety against:
+
+- a mount alias (a bind mount elsewhere) of a directory further down a workspace, or a
+  directory a task writes through a mount this worker does not know, such as another
+  pool's workspaces root or a container it did not start;
+- ACLs other than POSIX access ACLs;
+- group members the host's user database does not enumerate, and processes that keep
+  a group they no longer belong to;
+- a host process with the worker's uid, or root.
+
+Closing the window for those needs a source pinned by inode, which is not implemented
+(see Open items). A `/proc/<pid>/fd/<n>` bind source is refused by the container runtime
+(the descriptor belongs to another mount namespace). A `local` volume over that
+descriptor works but hides the host path from
+[workspace cleanup](workspace-cleanup.spec.md), whose `container_mount` check needs it.
+
+The container is first only *created* (`docker create`): none of the image's code runs
+yet. What the daemon recorded for that exact container id is then read in one `inspect`:
+the id, this worker's instance label and the launch label must be the ones requested, and
+the mounts must be exactly the validated ones, each a bind with the same canonical
+source, target and access mode. Any other mount is a mismatch, including the anonymous
+volume of an image that declares `VOLUME`, so such an image cannot run while the cache is
+on. On a mismatch, or when the daemon does not answer, the container is removed by id and
+never started. Only then is `docker start <id>` issued. If a
+create, or a start whose outcome is unknown (timeout, cancellation, error), leaves a
+container that might still start, it is removed by id and confirmed absent before the
+launch record is dropped and the attempt cleaned; otherwise the record stays and the
+recovery pass (which also accepts only a confirmed removal) owns it.
+
+**Prep containers.** A prep run is `docker create` + `docker start -a` (never
+`docker run --rm`), with the instance label and a unique launch label, after a durable
+launch record. A create that answers exit 0 must yield a proved container id before
+`start`; an unproved id is a `PrepError` and never started. The same `inspect` check as
+for a session (id, labels, exactly the two intended mounts) must also pass before
+`start`; otherwise it is a `PrepError` and the image's code never runs. Whatever happens (exit,
+timeout, cancellation, error) the container is removed by its exact id and confirmed
+gone before the next step of the same publish attempt (offline probe, store validation,
+rename into the published key) or before the per-run directory it mounts is deleted;
+only then is the record dropped. A create the daemon did not answer, with
+nothing found by label, or a removal that cannot be confirmed leaves the directory
+exactly as it is and the record standing, so later preps and scratch cleanup stay
+blocked, also after a restart, until the worker's recovery pass finds the container by
+its launch and instance labels, proves ownership on its full immutable id, and removes
+only that id; zero, ambiguous, malformed or foreign matches fail closed with no
+destructive step. The abandoned directory then stays for an operator. A daemon's own
+error response settles the create.
+
+**Cancellation during `launch_begin`.** The durable record is written in a worker
+thread (`asyncio.to_thread`). An in-process cancellation joins that thread before
+deciding (the asyncio future may already be cancelled while the callable still runs, or
+cancelled before the callable is scheduled at all; join is bounded and must not wait
+forever). Cleanup runs only after the write's `finally` has run (`settled`); if join
+times out without settlement the durable fence stays. A later cancellation during join
+must not abandon an in-flight write. If `docker create` was not yet issued and docker
+**confirms** nothing carries the token (a successful `ps` listing with zero matches),
+the record is dropped; a lookup error, timeout, nonzero listing, ambiguous ids or a
+failed inspect keeps the fence. The per-run directory is preserved and the worker may
+become idle again in the same process or after a restart only when the record was
+dropped on a confirmed absence. If the thread finishes after the cancellation, that late
+completion is settled the same way — no orphaned token without recovery. Cancellation
+always propagates to the caller; it is never treated like a failed registration
+(`protect=False` still raises). A **process crash** after the record is durable but
+before `docker create` is issued is indistinguishable from a lost create response that
+may still land: the record stays, scratch stays blocked, and the recovery pass must find
+a container by label before dropping anything; absence does not prove no container will
+appear. Operator intervention may be required when recovery cannot resolve such a record.
 
 **Durable ancestors.** A fence or a launch record is only relied on once every
 directory above it is durable: each component of `quarantine/<instance>/<key>` and
@@ -262,11 +338,10 @@ created now or earlier, and so is the record's own entry. A mkdir or fsync error
 removes what this call created and fails the step, so no helper and no session
 container is started on a path a crash could lose.
 
-**Unresolved session launch.** The session container is created by `docker run -d`,
-which returns its id only when it finishes; a client that is cancelled, killed or
-loses its connection leaves the daemon free to create and start the container later,
-mounting the attempt's directories, while the name still looks absent. So before
-`docker run` the worker durably records the launch (an fsynced directory
+**Unresolved session launch.** `docker create` returns the container's id only when it
+finishes; a client that is cancelled, killed or loses its connection leaves the daemon
+free to create the container later, holding the attempt's directories as its mounts,
+while the name still looks absent. So before `docker create` the worker durably records the launch (an fsynced directory
 `launches/<instance>/<token>`, the token also set as the container label
 `argus.worker.launch`); if that cannot be written, no container is started. The
 record is dropped once an id comes back, or the daemon answers with its own error
@@ -373,6 +448,46 @@ is the base commit). Private indexes are not served: no credentials enter the
 prep container, so a lockfile pinning private artifacts fails prep instead of
 receiving secrets.
 
+## 3.8 Known limitations
+
+- **Mount source race.** The check between `create` and `start` (3.7) does not close the
+  window between the host check and the daemon's own resolution of each source. It stops
+  the image's code from running on mounts that differ from the validated ones when they
+  are inspected, but Docker resolves the source names again at `start`. A name replaced
+  between the inspect and the start is still followed. The path checks of 3.7 limit who
+  can do that and list the cases they miss.
+- **One worker per instance id.** The launch, fence and scratch rules assume that a
+  single worker process uses an instance id (`ARGUS_WORKER_INSTANCE`, by default the
+  worker name) with a given Docker daemon and store. Nothing enforces it: there is no
+  cross-process lock. A second process with the same id removes the first one's
+  containers when it starts (the orphan sweep selects by instance label), treats its
+  launch records as abandoned and may clean its scratch. Workers with different ids may
+  share a store.
+- **A launch that is never observed blocks cleanup.** A launch record whose container the
+  recovery pass never finds is not dropped, because absence is not proof. While it stands,
+  scratch cleanup and the `leftover` sweep of that instance do not run, undeclared
+  installs are cold and a required ecosystem holds its task. The startup orphan sweep
+  runs before recovery and removes containers without resolving their records, so a worker
+  that died between the record and its removal (a session being launched, or a prep run)
+  normally leaves such a record. To clear it, the operator:
+  1. stops the worker of that instance and lists `<store>/launches/<instance>/`; each
+     entry is one token;
+  2. runs `docker ps -a --no-trunc --filter label=argus.worker.launch=<token>` and removes
+     any container found, by its full id;
+  3. makes sure no create request is still in flight in the daemon. Only a daemon restart
+     after the record was made proves it, and it may stop unrelated containers;
+  4. repeats step 2, then removes the empty directory with
+     `rmdir <store>/launches/<instance>/<token>` and starts the worker, which then cleans
+     the scratch and the quarantine itself. A directory kept by an unsettled prep run,
+     `<store>/preps/<scope>/<ecosystem>/tmp/<digest>-<id>/`, is not cleaned automatically
+     and can be deleted at this point.
+- **Crash between the record and the request.** A worker that dies after the launch record
+  is durable and before `docker create` is sent leaves the same state as a lost response.
+  Nothing tells the two apart, so the record stays and needs the same manual steps.
+- **Not tested.** A worker whose uid is not 1000, rootless Docker, a daemon with
+  `userns-remap`, and a pnpm preparation with the real `pnpm` (its adapter is exercised
+  only with a fake daemon).
+
 # 4. Open Questions
 
 - Should a scope also include the repository, for projects that span
@@ -380,6 +495,9 @@ receiving secrets.
 
 ## Open items
 
+- Session bind sources are checked by path, not pinned by inode, so the window between
+  the check and the container start stays open to the cases listed in 3.7. Pinning them
+  needs workspace cleanup to recognise a mount that does not show its host path.
 - Prepared stores are not yet in disk-pressure reclaim or storage-usage
   reporting; only the per-scope quota evicts them.
 - Prep reads the checked-out workspace as-is; manifests a later attempt
@@ -429,7 +547,8 @@ receiving secrets.
   Docker prep (seed plus `--network none` probe, then an offline session sync
   from the attempt's cache copy in the same image). Host trust checks cover safe
   and unsafe directory ownership, modes, symlinks at the store root, scope and
-  blob edges, workspace overlap at use time, and reuse across `prepare`/`harvest`;
-  not a live swap between validation and open.
+  blob edges, workspace overlap at use time, reuse across `prepare`/`harvest`, and
+  which bind sources are refused as replaceable by another user or by a task with the
+  worker's uid; not a live swap between validation and open, nor mount aliases.
 - Not verified: a real registry beyond the public index, a pnpm prep inside a
   project image, a real task container, or a fleet node.

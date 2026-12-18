@@ -75,7 +75,11 @@ async def serve(
         dep_cache=dep_cache,
     )
     project_runtime = ProjectRuntimeResolver(docker, client, opts.agent_image)
-    dep_prep = DepPrep(dep_cache, docker) if dep_cache is not None else None
+    dep_prep = (
+        DepPrep(dep_cache, docker, settings.instance_id)
+        if dep_cache is not None
+        else None
+    )
     worker = Worker(
         settings,
         client,

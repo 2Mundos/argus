@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-08
-updated: 2026-12-17
+updated: 2026-12-18
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -529,7 +529,14 @@ functional until Phase 6:
    `proxy_ca.py` fetches `GET /api/proxy/ca.pem` at startup and before each
    attempt, writes it atomically (0644) under `ARGUS_PROXY_CA_DIR` and mounts it
    read-only at `/etc/argus/proxy-ca.pem`, the only mount besides the workspace
-   root. `409 credential_proxy_disabled` on claim backs off with a log line naming
+   root. A task can share the worker's uid, so a CA directory reached through
+   `ARGUS_WORKSPACES_ROOT` (any instance's workspace, symbolic links included) is
+   refused before anything is created, chmod-ed or written, with the dependency cache
+   on or off: the worker leaves and exits with a message naming `ARGUS_PROXY_CA_DIR`.
+   The directory is judged and written through the same open descriptors, so a name
+   swapped in between redirects nothing. A mount alias of a directory further down a
+   workspace, and workspaces roots this worker does not know, are not recognised.
+   `409 credential_proxy_disabled` on claim backs off with a log line naming
    `ARGUS_CREDENTIAL_PROXY_BIND` and `argus worker setup --native`; at startup it
    exits with that message. `ARGUS_PROXY_CONNECT_URL` and `ARGUS_PROXY_CA_FILE`
    are gone. `NativeAttemptHooks` takes the URL from the leases unless

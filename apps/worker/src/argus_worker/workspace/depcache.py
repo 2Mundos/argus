@@ -15,11 +15,13 @@ import binascii
 import contextlib
 import errno
 import fcntl
+import grp
 import hashlib
 import json
 import logging
 import os
 import platform as _platform
+import pwd
 import re
 import shutil
 import stat
@@ -177,6 +179,93 @@ def _walk_ancestors(path: Path) -> None:
         if path == Path("/"):
             break
         path = path.parent
+
+
+def _only_worker_group(path: Path, gid: int) -> bool:
+    """Whether the group-write bit of `path` looks harmless: the group is the worker's
+    own user-private group (umask 002 hosts) with no other member listed, and there is
+    no POSIX ACL (its mask shows up as the group bits). A heuristic, not proof: an
+    account the user database does not enumerate, a process that kept the group after
+    losing it, and other kinds of ACL are not seen."""
+    uid = _worker_uid()
+    try:
+        os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+        return False
+    except OSError as err:
+        if err.errno not in (errno.ENODATA, errno.ENOTSUP):
+            return False
+    try:
+        me = pwd.getpwuid(uid)
+        members = set(grp.getgrgid(gid).gr_mem)
+    except KeyError:
+        return False
+    return (
+        gid == me.pw_gid
+        and members <= {me.pw_name}
+        and all(u.pw_uid == uid for u in pwd.getpwall() if u.pw_gid == gid)
+    )
+
+
+def _assert_entry_fixed(
+    parent: Path, held: os.stat_result, entry: os.stat_result | None
+) -> None:
+    """Refuse when the owner and mode bits of `parent` let a user other than the worker
+    or root change what a name in it means. `entry` is what the name is now, None when
+    it is absent."""
+    trusted = (_worker_uid(), 0)
+    writable = held.st_mode & 0o002 or (
+        held.st_mode & 0o020 and not _only_worker_group(parent, held.st_gid)
+    )
+    sticky = held.st_mode & stat.S_ISVTX and entry and entry.st_uid in trusted
+    if held.st_uid not in trusted or (writable and not sticky):
+        raise StoreUntrusted(f"another user could retarget a mount source in {parent}")
+
+
+def _fixed_path(path: Path, task_writable: Iterable[Path | str] = ()) -> Path:
+    """Resolve an absolute path one component at a time, refusing a name that looks
+    replaceable, in the directories that hold its symbolic links too: one another user
+    may write by owner and mode, or one at or below a `task_writable` directory, where
+    a task running with the worker's own uid may. Those directories are recognised by
+    inode, since every way into them from `/` passes through one.
+
+    Docker resolves a bind source by name when the container starts, long after this.
+    The check narrows who can change the name by then; it is not proof. It does not
+    see a mount alias of a directory further down a `task_writable` tree, a tree that
+    is not listed, what `_only_worker_group` misses, or a host process of this uid."""
+    barred: set[tuple[int, int]] = set()
+    for tree in task_writable:
+        with contextlib.suppress(FileNotFoundError):
+            st = os.stat(tree)
+            barred.add((st.st_dev, st.st_ino))
+    at, held = Path("/"), os.lstat("/")
+    todo, links = list(reversed(path.parts[1:])), 0
+    while todo:
+        if (held.st_dev, held.st_ino) in barred:
+            raise StoreUntrusted(f"a task could retarget a mount source in {at}")
+        name = todo.pop()
+        if name == "..":  # only link text can hold one: a source with it is refused
+            at = at.parent
+            held = os.lstat(at)
+            continue
+        try:
+            st = os.lstat(at / name)
+        except FileNotFoundError:
+            _assert_entry_fixed(at, held, None)
+            if ".." in todo:
+                raise StoreUntrusted("a mount source link is dangling") from None
+            return at.joinpath(name, *reversed(todo))
+        _assert_entry_fixed(at, held, st)
+        if not stat.S_ISLNK(st.st_mode):
+            at, held = at / name, st
+            continue
+        links += 1
+        if links > _PREP_SYMLINK_MAX_DEPTH:
+            raise StoreUntrusted("a mount source has too many symbolic links")
+        target = Path(os.readlink(at / name))
+        if target.is_absolute():
+            at, held = Path("/"), os.lstat("/")
+        todo += reversed(target.parts[1:] if target.is_absolute() else target.parts)
+    return at
 
 
 def _assert_store_path(store: Path, *, workspaces: Path | None) -> None:
@@ -1114,13 +1203,12 @@ class DepCache:
         component must be a real directory (never a symbolic link, which the daemon
         would follow to wherever it points then), opened without following links and
         identical to what was inspected, and its canonical location must not overlap
-        the private store in either direction. A source that does not exist yet is
-        checked through its canonical parent. Returns the canonical path, which a
+        the private store in either direction. Returns the canonical path, which a
         caller can compare with what the daemon reports afterwards.
 
-        This narrows, and does not close, the window between this check and the
-        daemon's own path resolution: the contract gives no way to hand Docker an
-        already-opened directory."""
+        Docker resolves the path again when the container starts, and cannot be handed
+        an opened directory. `_fixed_path` narrows who can retarget it until then and
+        says what it misses; the window itself stays open."""
         path = Path(source)
         if not path.is_absolute() or ".." in path.parts:
             raise StoreUntrusted(
@@ -1129,7 +1217,7 @@ class DepCache:
         try:
             st = os.lstat(path)
         except FileNotFoundError:
-            real = Path(os.path.realpath(path.parent)) / path.name
+            pass
         except OSError as err:
             raise StoreUntrusted("the workspace mount source is not readable") from err
         else:
@@ -1147,11 +1235,27 @@ class DepCache:
                 os.close(fd)
             if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
                 raise StoreUntrusted("the workspace mount source changed")
-            real = Path(os.path.realpath(path))
+        return self._outside_store(path)
+
+    def assert_bind_source(
+        self, source: Path | str, task_writable: Iterable[Path | str] = ()
+    ) -> str:
+        """Validate any other bind source of a session container: an attempt directory
+        of this store, or a path outside it that no name in a `task_writable` tree
+        takes part in and that passes `_fixed_path`."""
+        path = Path(source)
+        if not path.is_absolute() or ".." in path.parts:
+            raise StoreUntrusted("a mount source must be a clean absolute path")
+        if path.is_relative_to(self.root):
+            return self.attempt_mount_source(path)
+        return self._outside_store(path, task_writable)
+
+    def _outside_store(
+        self, path: Path, task_writable: Iterable[Path | str] = ()
+    ) -> str:
+        real = _fixed_path(path, task_writable)
         if _dirs_overlap(real, self.root):
-            raise StoreUntrusted(
-                "the workspace mount source overlaps the private dependency store"
-            )
+            raise StoreUntrusted("a mount source overlaps the private dependency store")
         return str(real)
 
     def _guard(self) -> None:

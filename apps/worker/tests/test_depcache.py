@@ -11,14 +11,17 @@ import json
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from argus_worker.workspace import depcache
 from argus_worker.workspace.depcache import (
     DepCache,
     DepScope,
@@ -1373,3 +1376,108 @@ def test_launch_and_fence_creation_fail_closed_at_every_level(
                 cache.fence_begin(victim, key, "d" * 32)
             assert (victim / "f").read_text() == victim.name  # never left fenced/moved
             assert not any(".f-" in n for n in _tree(cache.root))
+
+
+def _bind_layout(tmp_path: Path, case: str) -> Path:
+    """A bind source `.../parent/ws` whose name is exposed the way `case` says."""
+    parent = tmp_path / "parent"
+    ws = parent / "ws"
+    ws.mkdir(parents=True)
+    parent.chmod(0o755)
+    if case == "missing-in-sticky":
+        ws.rmdir()
+    if case == "world-writable":
+        parent.chmod(0o777)
+    elif case in ("sticky", "missing-in-sticky"):
+        parent.chmod(0o1777)
+    elif case == "missing":
+        ws.rmdir()
+    elif case == "open-grandparent":
+        tmp_path.chmod(0o777)
+    elif case in ("link-in-open-dir", "link-in-closed-dir", "dotdot-link"):
+        links = tmp_path / "links"
+        links.mkdir()
+        links.chmod(0o777 if case == "link-in-open-dir" else 0o755)
+        (links / "alias").symlink_to("../parent" if case == "dotdot-link" else parent)
+        return links / "alias" / "ws"
+    return ws
+
+
+@pytest.mark.parametrize(
+    ("case", "safe"),
+    [
+        ("plain", True),
+        ("sticky", True),  # nobody else may rename an entry the worker owns
+        ("missing", True),
+        ("link-in-closed-dir", True),
+        ("dotdot-link", True),
+        ("world-writable", False),
+        ("missing-in-sticky", False),  # anyone may create it first
+        ("open-grandparent", False),
+        ("link-in-open-dir", False),
+    ],
+)
+def test_a_bind_source_is_accepted_only_if_no_other_user_can_retarget_it(
+    tmp_path: Path, case: str, safe: bool
+) -> None:
+    cache = DepCache(tmp_path / "store")
+    source = _bind_layout(tmp_path, case)
+    for check in (cache.assert_mount_source, cache.assert_bind_source):
+        if safe:
+            assert check(source) == str(tmp_path / "parent" / "ws")
+        else:
+            with pytest.raises(StoreUntrusted, match="another user"):
+                check(source)
+
+
+@pytest.mark.parametrize("case", ["private", "member", "primary", "other-gid", "acl"])
+def test_a_group_writable_parent_needs_the_workers_own_private_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """umask 002 hosts make every directory group-writable for a user-private group;
+    that is safe only while the group (and any ACL) lets nobody else in."""
+    ws = _bind_layout(tmp_path, "plain")
+    parent = ws.parent
+    parent.chmod(0o775)
+    uid, gid = os.getuid(), parent.stat().st_gid
+    me = SimpleNamespace(
+        pw_name="worker", pw_uid=uid, pw_gid=gid + (case == "other-gid")
+    )
+    users = [me]
+    if case == "primary":
+        users.append(SimpleNamespace(pw_name="eve", pw_uid=uid + 1, pw_gid=gid))
+    members = ["eve"] if case == "member" else ["worker"]
+    monkeypatch.setattr(depcache.pwd, "getpwuid", lambda _uid: me)
+    monkeypatch.setattr(depcache.pwd, "getpwall", lambda: users)
+    monkeypatch.setattr(
+        depcache.grp, "getgrgid", lambda _gid: SimpleNamespace(gr_mem=members)
+    )
+    if case == "acl":
+        none = 0xFFFFFFFF  # user::rwx user:<other>:rwx group::r-x mask::rwx other::r-x
+        rows = [(1, 7, none), (2, 7, uid + 1), (4, 5, none), (16, 7, none)]
+        acl = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", *row) for row in [*rows, (32, 5, none)]
+        )
+        try:
+            os.setxattr(parent, "system.posix_acl_access", acl)
+        except OSError as err:
+            pytest.skip(reason=f"no POSIX ACL support here: {err}")
+    cache = DepCache(tmp_path / "store")
+    if case == "private":
+        assert cache.assert_mount_source(ws) == str(ws)
+        return
+    with pytest.raises(StoreUntrusted, match="another user"):
+        cache.assert_mount_source(ws)
+
+
+def test_a_bind_source_inside_the_store_must_be_an_attempt_directory(
+    tmp_path: Path,
+) -> None:
+    cache = DepCache(tmp_path / "store")
+    attempt = attempt_scratch(cache, "a")
+    cache.use_store()
+    cache._mkdir_private(attempt)
+    assert cache.assert_bind_source(attempt) == str(attempt)
+    for private in (cache.root, cache.root / "scopes", tmp_path):
+        with pytest.raises(StoreUntrusted):
+            cache.assert_bind_source(private)

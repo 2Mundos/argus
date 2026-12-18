@@ -9,9 +9,9 @@ and the lease: the worker waits for the resume steer and continues in place.
 import asyncio
 import contextlib
 import logging
-import os
 import re
 import sys
+import threading
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -44,10 +44,10 @@ from argus_worker.api_client import (
     Steer,
 )
 from argus_worker.config import WorkerSettings
+from argus_worker.launch_write import join_durable_write
 from argus_worker.proxy_ca import PROXY_HINT, ProxyCa, ProxyUnavailable
 from argus_worker.runner import (
     INSTANCE_LABEL,
-    LAUNCH_LABEL,
     ContainerRunner,
     ContainerSpec,
     DockerError,
@@ -317,9 +317,15 @@ class Worker:
         finally:
             await self.shutdown()
 
+    async def _refresh_ca(self, ca: ProxyCa) -> None:
+        """Tasks may share this worker's uid, with the dependency cache on or off: the
+        CA is never written through any instance's workspace."""
+        root = Path(self.settings.options.workspaces_root)
+        await ca.refresh(self.client, (root, root / self.settings.instance_id))
+
     async def _startup_ca(self, ca: ProxyCa) -> None:
         try:
-            await ca.refresh(self.client)
+            await self._refresh_ca(ca)
         except ArgusError as err:
             if err.proxy_unavailable:
                 raise ProxyUnavailable(
@@ -548,7 +554,7 @@ class Worker:
             async with log_span(log, "leases"):
                 leases = await self._claim_leases(task)
                 if self.ca is not None:
-                    await self.ca.refresh(self.client)
+                    await self._refresh_ca(self.ca)
         except ArgusError as err:
             if not self._abandoned(claim):
                 await self._preflight_failed(task, err)
@@ -833,9 +839,13 @@ class Worker:
         token = self._attempt_launch.pop(name, None)
         unsettled = name in self._unsettled
         self._unsettled.discard(name)
-        if token is not None and cid is not None:
+        if token is not None:
+            # Teardown relinquishes the token even when create returned no ID.
+            # Its durable record must remain visible to the recovery sweep.
             self._active_launches.discard(token)
-        key = cid or _LEFTOVER_KEY  # the quarantine persists the exact container id
+        # A stopped container with a start request in flight is not safe to sweep
+        # by ID. The leftover group also requires all launch records to be resolved.
+        key = _LEFTOVER_KEY if unsettled else cid or _LEFTOVER_KEY
         try:
             # a launch that gave no id may still produce a container: the absence of
             # its name proves nothing, so only a known id can confirm a stop
@@ -966,37 +976,40 @@ class Worker:
             log.warning("scrub fence %s unresolved: %s", token, err)
             return None
 
-    async def _validate_mounts(self, spec: ContainerSpec, root: str) -> set[str] | None:
-        """Before anything is launched: the workspace mount source, exactly as Docker
-        will resolve it, must not be a symlink or overlap the private store. Returns
-        the canonical sources of every mount (for the after-launch comparison), or
-        None (fail closed) when the workspace source is untrusted."""
+    async def _validate_mounts(
+        self, spec: ContainerSpec, root: str
+    ) -> list[Mount] | None:
+        """Before anything is launched: no bind source may reach the private store, and
+        none may go through a name that is seen to be replaceable before Docker
+        resolves it at start, by another user or by a task. Tasks may share this
+        worker's uid, so every instance's workspace and every writable mount counts as
+        theirs. Returns every mount with its canonical source (compared again once the
+        container is created), or None (fail closed) when one is untrusted."""
         cache = self.dep_cache
         if cache is None:
-            return set()
-        try:
-            expected = {await asyncio.to_thread(cache.assert_mount_source, root)}
-        except OSError as err:
-            log.warning("workspace mount source untrusted, nothing started: %s", err)
-            return None
-        others = [m.source for m in spec.mounts if m.source != root]
-        expected |= await asyncio.to_thread(
-            lambda: {os.path.realpath(p) for p in others}
-        )
-        return expected
+            return []
 
-    async def _mounts_match(self, name: str, expected: set[str]) -> bool:
-        """After launch, best effort: every host path the daemon reports for this
-        container must be one validated before launch. Detects a source retargeted in
-        the window; it cannot prove the window did not exist."""
-        cache, cid = self.dep_cache, self._attempt_cids.get(name)
-        if cache is None or not expected:
-            return True
-        sources = await self.runner.mount_sources(cid) if cid else None
-        if sources is None:
-            return False
-        real = await asyncio.to_thread(lambda: [os.path.realpath(x) for x in sources])
-        return all(r in expected for r in real)
+        writable = [
+            self.settings.options.workspaces_root,
+            *(m.source for m in spec.mounts if not m.read_only),
+        ]
+
+        def check(cache: DepCache) -> list[Mount]:
+            return [
+                replace(
+                    m,
+                    source=cache.assert_mount_source(root)
+                    if m.source == root
+                    else cache.assert_bind_source(m.source, writable),
+                )
+                for m in spec.mounts
+            ]
+
+        try:
+            return await asyncio.to_thread(check, cache)
+        except OSError as err:
+            log.warning("mount source untrusted, nothing started: %s", err)
+            return None
 
     async def _launch_begin(
         self, spec: ContainerSpec, protect: bool
@@ -1009,18 +1022,61 @@ class Worker:
         if cache is None:
             return spec
         token = uuid.uuid4().hex
-        try:
-            await asyncio.to_thread(
-                cache.launch_begin, self.settings.instance_id, token
-            )
-        except OSError as err:
-            log.warning("container launch not recorded: %s", err)
-            # With no attempt directory mounted there is nothing for a late
-            # container to hold, so an unusable store does not stop the task.
-            return None if protect else spec
-        self._attempt_launch[spec.name] = token
         self._active_launches.add(token)
-        return replace(spec, launch_token=token)
+        finished = threading.Event()
+        fault: list[BaseException] = []
+
+        def write() -> None:
+            try:
+                cache.launch_begin(self.settings.instance_id, token)
+            except BaseException as exc:
+                fault.append(exc)
+            finally:
+                finished.set()
+
+        writing = asyncio.ensure_future(asyncio.to_thread(write))
+        try:
+            outcome = await join_durable_write(writing, finished, fault)
+            if outcome.cancelled:
+                if outcome.settled and outcome.fault is None:
+                    await self._drop_launch_before_create(token)
+                raise asyncio.CancelledError
+            if outcome.fault:
+                err = outcome.fault
+                if isinstance(err, OSError):
+                    log.warning("container launch not recorded: %s", err)
+                    return None if protect else spec
+                raise err
+            self._attempt_launch[spec.name] = token
+            return replace(spec, launch_token=token)
+        finally:
+            if spec.name not in self._attempt_launch:
+                self._active_launches.discard(token)
+
+    async def _drop_launch_before_create(self, token: str) -> None:
+        """No `docker create`/`run` was issued for this token: drop the record only
+        when nothing carrying it is visible."""
+        cache = self.dep_cache
+        if cache is None:
+            return
+        try:
+            looked = await asyncio.wait_for(
+                self.runner.resolve_launch_token(
+                    token, call_timeout_s=_REOWN_REMOVE_TIMEOUT_S
+                ),
+                _REOWN_REMOVE_TIMEOUT_S,
+            )
+        except Exception as err:
+            log.warning(
+                "launch %s not settled before create was issued: %s", token, err
+            )
+            return
+        if looked.kind != "absent":
+            return
+        try:
+            await asyncio.to_thread(cache.launch_end, self.settings.instance_id, token)
+        except OSError as err:
+            log.warning("launch record %s stays: %s", token, err)
 
     async def _discard_created(self, name: str, cid: str) -> None:
         """Remove a container that was created (and perhaps asked to start) but is not
@@ -1037,6 +1093,7 @@ class Worker:
             gone = False
         if gone:
             await self._launch_known(name)
+            self._unsettled.discard(name)
             return
         self._unsettled.add(name)
         token = self._attempt_launch.get(name)
@@ -1096,29 +1153,35 @@ class Worker:
         cache = self.dep_cache
         if cache is None:
             return None
-        flt = f"label={LAUNCH_LABEL}={token}"
         try:
-            code, out, _ = await asyncio.wait_for(
-                self.runner.docker.run("ps", "-a", "-q", "--no-trunc", "--filter", flt),
+            looked = await asyncio.wait_for(
+                self.runner.resolve_launch_token(
+                    token, call_timeout_s=_REOWN_REMOVE_TIMEOUT_S
+                ),
                 _REOWN_REMOVE_TIMEOUT_S,
             )
-            ids = out.split() if code == 0 else []
-            if not ids or not all(_CONTAINER_ID.fullmatch(i) for i in ids):
+        except Exception as err:
+            log.warning("launch %s unresolved: %s", token, err)
+            return None
+        if looked.kind == "unsettled":
+            return None
+        if looked.kind == "absent":
+            # A create request may still arrive at the daemon after this lookup.
+            return None
+        cid = looked.container_id
+        assert cid is not None
+        try:
+            try:
+                await asyncio.wait_for(
+                    self.runner.stop(cid, self.settings.stop_grace_s),
+                    _LAUNCH_STOP_TIMEOUT_S,
+                )  # overrunning cancels (kills, reaps) its docker clients
+            except TimeoutError:
+                log.warning("stop of launch %s overran; confirming by id", token)
+            if not await self.runner.remove_created(
+                cid, call_timeout_s=_DISCARD_TIMEOUT_S
+            ):
                 return None
-            for cid in ids:
-                try:
-                    await asyncio.wait_for(
-                        self.runner.stop(cid, self.settings.stop_grace_s),
-                        _LAUNCH_STOP_TIMEOUT_S,
-                    )  # overrunning cancels (kills, reaps) its docker clients
-                except TimeoutError:
-                    log.warning("stop of launch %s overran; confirming by id", token)
-                # a stopped container could still be started by a request in flight;
-                # only its removal, confirmed by id, rules that out
-                if not await self.runner.remove_created(
-                    cid, call_timeout_s=_DISCARD_TIMEOUT_S
-                ):
-                    return None
         except Exception as err:
             log.warning("launch %s unresolved: %s", token, err)
             return None
@@ -1126,7 +1189,7 @@ class Worker:
             await asyncio.to_thread(cache.launch_end, self.settings.instance_id, token)
         except OSError as err:
             log.warning("launch record %s stays: %s", token, err)
-        return ids[0]
+        return cid
 
     async def _launches_resolved(self) -> bool:
         cache = self.dep_cache
@@ -1143,8 +1206,10 @@ class Worker:
             return False
         clear = True
         for token in tokens:
-            if token in self._active_launches:
-                continue  # this process's own live session
+            if token in self._active_launches or (
+                self.dep_prep is not None and token in self.dep_prep.active_launches
+            ):
+                continue  # this process's own live session or prep container
             if await self._reap_launch(token) is None:
                 clear = False
         return clear
@@ -1356,7 +1421,7 @@ class Worker:
             else:
                 await self._deliver_fail(
                     task,
-                    "container start failed: the workspace mount source is untrusted",
+                    "container start failed: a mount source is untrusted",
                 )
             return
         launch_spec = await self._launch_begin(spec, bool(deps or preps))
@@ -1383,12 +1448,17 @@ class Worker:
             else:
                 await self._deliver_fail(task, f"container start failed: {err}")
             return
-        # The container exists, stopped: none of the image's code has run. What the
-        # daemon actually bound is checked, by its exact id, before anything starts.
+        # The container exists, stopped: none of the image's code has run. The labels and
+        # mounts the daemon recorded are checked, by its exact id, before it starts.
         cid = self._attempt_cids[name]
+        # Until start has returned, or removal is confirmed, a delayed daemon
+        # request may still start this container and use its mounts.
+        self._unsettled.add(name)
         failure = ""
         try:
-            if await self._mounts_match(name, expected):
+            if self.dep_cache is None or await self.runner.created_as_validated(
+                cid, launch_spec.launch_token, expected
+            ):
                 await asyncio.wait_for(self.runner.begin(cid), _START_TIMEOUT_S)
             else:
                 failure = "its mounts are not the validated ones"
@@ -1407,6 +1477,7 @@ class Worker:
             else:
                 await self._deliver_fail(task, f"container start failed: {failure}")
             return
+        self._unsettled.discard(name)
         await self._launch_known(name)
         if self._abandoned(claim):  # while the container was starting
             await self.runner.stop(
