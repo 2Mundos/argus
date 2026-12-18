@@ -486,6 +486,7 @@ def _eco_worker(
     ecosystems: list[EcosystemRef],
     session: ScriptedSession,
     fake: FakeArgus | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[Worker, ScriptedFactory, StubResolver]:
     ws = tmp_path / "workspace"
     ws.mkdir()
@@ -505,7 +506,9 @@ def _eco_worker(
         def session_workdir(self) -> str:
             return str(ws)
 
-    worker, _, factory = make_worker(fake or fake_with_task(), [session], docker=docker)
+    worker, _, factory = make_worker(
+        fake or fake_with_task(), [session], docker=docker, **(env or {})
+    )
     resolver = StubResolver(ecosystems)
     worker.hooks = Hooks()
     worker.project_runtime = resolver  # type: ignore[assignment] -- stub resolver stands in for the API resolver
@@ -1420,6 +1423,123 @@ async def test_a_crash_image_after_the_launch_record_holds_the_whole_chain(
     assert await restarted._scratch_is_idle()
     assert late not in docker.running_ids
     assert not (image / "launches" / "inst-1" / token).exists()
+
+
+def _mount_worker(
+    tmp_path: Path, docker: LaunchDocker, workspaces: Path, fake: FakeArgus
+) -> tuple[Worker, ScriptedSession]:
+    session = ScriptedSession([done()])
+    worker, _f, _r = _eco_worker(
+        tmp_path,
+        docker,
+        [EcosystemRef(id="uv", lockfile="uv.lock")],
+        session,
+        fake,
+        env={"ARGUS_WORKSPACES_ROOT": str(workspaces)},
+    )
+    return worker, session
+
+
+def _canary(worker: Worker) -> Path:
+    """A file in the private store that no task, and no mount, may ever reach."""
+    cache = worker.dep_cache
+    assert cache is not None
+    cache.use_store()
+    canary = cache.root / "canary"
+    canary.write_text("private")
+    return canary
+
+
+@pytest.mark.parametrize("target", ["store", "safe-sibling"])
+async def test_a_workspace_source_that_is_a_symlink_starts_nothing(
+    tmp_path: Path, target: str
+) -> None:
+    """`<workspaces root>/<instance>` is what Docker bind-mounts; as a symlink it is
+    followed by the daemon to wherever it points (the private store, or any other
+    place that can be retargeted later). It is refused before any launch."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    worker, _session = _mount_worker(tmp_path, docker, ws, fake)
+    canary = _canary(worker)
+    cache = worker.dep_cache
+    assert cache is not None
+    aim = cache.root if target == "store" else tmp_path / "elsewhere"
+    aim.mkdir(exist_ok=True)
+    (ws / "inst-1").symlink_to(aim, target_is_directory=True)
+    await worker.run()
+    assert docker.run_calls == 0 and not any(c[0] == "run" for c in docker.calls)
+    assert "POST /tasks/{id}/fail" in fake.seen()
+    assert canary.read_text() == "private"
+    assert cache.launch_tokens("inst-1") == []  # nothing was ever recorded to launch
+
+
+async def test_an_aliased_workspaces_root_that_resolves_into_the_store_is_refused(
+    tmp_path: Path,
+) -> None:
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    ws = tmp_path / "ws-alias"
+    worker, _session = _mount_worker(tmp_path, docker, ws, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    canary = _canary(worker)
+    ws.symlink_to(cache.root, target_is_directory=True)  # the root is an alias of it
+    (cache.root / "inst-1").mkdir()  # a real directory, but inside the store
+    await worker.run()
+    assert docker.run_calls == 0
+    assert canary.read_text() == "private"
+
+
+@pytest.mark.parametrize("alias", [False, True])
+async def test_a_real_sibling_workspace_source_runs_normally(
+    tmp_path: Path, alias: bool
+) -> None:
+    """Positive: a real directory beside the store, reached directly or through an
+    aliased (symlinked) parent, still works and the daemon reports what was checked."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    real = tmp_path / "real-ws"
+    (real / "inst-1").mkdir(parents=True)
+    ws = tmp_path / "ws-link"
+    if alias:
+        ws.symlink_to(real, target_is_directory=True)
+    worker, session = _mount_worker(tmp_path, docker, ws if alias else real, fake)
+    await worker.run()
+    assert docker.run_calls == 1 and session.stopped == 1
+    assert "POST /tasks/{id}/fail" not in fake.seen()
+
+
+async def test_a_source_retargeted_after_validation_is_caught_and_stopped_by_id(
+    tmp_path: Path,
+) -> None:
+    """Best effort, not a proof: the directory is valid when checked and becomes a
+    symlink to the store before the daemon resolves it. The daemon's own report of
+    what it mounted is compared with what was validated; on a mismatch the container
+    is stopped by its id before any session starts."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.launch_mode = "ok"
+    ws = tmp_path / "ws"
+    (ws / "inst-1").mkdir(parents=True)
+    worker, session = _mount_worker(tmp_path, docker, ws, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    canary = _canary(worker)
+
+    def swap(args: tuple[str, ...]) -> None:
+        (ws / "inst-1").rmdir()
+        (ws / "inst-1").symlink_to(cache.root, target_is_directory=True)
+
+    docker.on_run = swap
+    await worker.run()
+    assert docker.run_calls == 1
+    assert session.stopped == 0 and not session.started  # no task ran
+    (cid,) = docker.mounts
+    assert {c[-1] for c in docker.calls if c[0] in ("kill", "rm")} == {cid}
+    assert "POST /tasks/{id}/fail" in fake.seen()
+    assert canary.read_text() == "private"
 
 
 def _scrub_worker(tmp_path: Path, docker: StateDocker) -> Worker:

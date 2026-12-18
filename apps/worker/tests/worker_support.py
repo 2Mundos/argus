@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import re
 import socket
 from collections.abc import Callable
@@ -330,6 +331,9 @@ class StubDocker:
         self.last_id = ""
         self.running_ids: set[str] = set()  # ids `inspect` reports as running
         self._ids = 0
+        self.mounts: dict[
+            str, list[str]
+        ] = {}  # id -> host paths as the daemon resolved them
 
     def _name(self, ref: str) -> str:
         return self.by_id[ref][0] if ref in self.by_id else ref
@@ -349,6 +353,12 @@ class StubDocker:
         if verb == "run":
             self._ids += 1
             cid = f"{self._ids:064x}"
+            # the daemon follows symlinks in a bind source when it creates the container
+            self.mounts[cid] = [
+                os.path.realpath(args[i + 1].split(":")[0])
+                for i, a in enumerate(args)
+                if a == "-v"
+            ]
             if "--name" in args and "--label" in args:
                 label = args[args.index("--label") + 1].split("=", 1)[1]
                 self.by_id[cid] = (args[args.index("--name") + 1], label)
@@ -364,6 +374,11 @@ class StubDocker:
             if args[2] == "SIGKILL" or self.honors_sigterm:
                 self._event(self._name(args[3])).set()
             return 0, "", ""
+        if verb == "inspect" and "--type" in args and any(".Mounts" in a for a in args):
+            found = self.mounts.get(args[-1])
+            if found is None:
+                return 1, "", f"Error: No such container: {args[-1]}"
+            return 0, "".join(f"{m}\n" for m in found), ""
         if verb == "inspect" and "--type" in args:
             ref = args[-1]
             cid = next(

@@ -1109,6 +1109,51 @@ class DepCache:
             if parent.parts:
                 _verify_resolves_under(self.root, parent)
 
+    def assert_mount_source(self, source: Path | str) -> str:
+        """Validate the path Docker will bind-mount, as it will be used: the final
+        component must be a real directory (never a symbolic link, which the daemon
+        would follow to wherever it points then), opened without following links and
+        identical to what was inspected, and its canonical location must not overlap
+        the private store in either direction. A source that does not exist yet is
+        checked through its canonical parent. Returns the canonical path, which a
+        caller can compare with what the daemon reports afterwards.
+
+        This narrows, and does not close, the window between this check and the
+        daemon's own path resolution: the contract gives no way to hand Docker an
+        already-opened directory."""
+        path = Path(source)
+        if not path.is_absolute() or ".." in path.parts:
+            raise StoreUntrusted(
+                "the workspace mount source must be a clean absolute path"
+            )
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            real = Path(os.path.realpath(path.parent)) / path.name
+        except OSError as err:
+            raise StoreUntrusted("the workspace mount source is not readable") from err
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                raise StoreUntrusted("the workspace mount source is a symbolic link")
+            if not stat.S_ISDIR(st.st_mode):
+                raise StoreUntrusted("the workspace mount source is not a directory")
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError as err:
+                raise StoreUntrusted("the workspace mount source changed") from err
+            try:
+                now = os.fstat(fd)
+            finally:
+                os.close(fd)
+            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                raise StoreUntrusted("the workspace mount source changed")
+            real = Path(os.path.realpath(path))
+        if _dirs_overlap(real, self.root):
+            raise StoreUntrusted(
+                "the workspace mount source overlaps the private dependency store"
+            )
+        return str(real)
+
     def _guard(self) -> None:
         _assert_store_path(self.root, workspaces=self._workspaces_root)
         for name in _STORE_TOP:

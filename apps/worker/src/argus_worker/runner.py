@@ -503,6 +503,27 @@ class ContainerRunner:
             return "absent"
         return "present"
 
+    async def mount_sources(
+        self, container_id: str, *, call_timeout_s: float = 10.0
+    ) -> list[str] | None:
+        """The host paths the daemon says it bound into this exact container, or None
+        when it cannot say (which callers treat as untrusted)."""
+        try:
+            code, out, _ = await asyncio.wait_for(
+                self.docker.run(
+                    "inspect",
+                    "--type",
+                    "container",
+                    "-f",
+                    '{{range .Mounts}}{{.Source}}{{"\\n"}}{{end}}',
+                    container_id,
+                ),
+                call_timeout_s,
+            )
+        except (TimeoutError, DockerError, OSError):
+            return None
+        return out.split("\n")[:-1] if code == 0 and out.endswith("\n") else None
+
     async def live_containers(
         self, *, call_timeout_s: float = 10.0
     ) -> list[str] | None:

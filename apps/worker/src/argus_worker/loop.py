@@ -9,6 +9,7 @@ and the lease: the worker waits for the resume steer and continues in place.
 import asyncio
 import contextlib
 import logging
+import os
 import re
 import sys
 import uuid
@@ -946,6 +947,38 @@ class Worker:
             log.warning("scrub fence %s unresolved: %s", token, err)
             return None
 
+    async def _validate_mounts(self, spec: ContainerSpec, root: str) -> set[str] | None:
+        """Before anything is launched: the workspace mount source, exactly as Docker
+        will resolve it, must not be a symlink or overlap the private store. Returns
+        the canonical sources of every mount (for the after-launch comparison), or
+        None (fail closed) when the workspace source is untrusted."""
+        cache = self.dep_cache
+        if cache is None:
+            return set()
+        try:
+            expected = {await asyncio.to_thread(cache.assert_mount_source, root)}
+        except OSError as err:
+            log.warning("workspace mount source untrusted, nothing started: %s", err)
+            return None
+        others = [m.source for m in spec.mounts if m.source != root]
+        expected |= await asyncio.to_thread(
+            lambda: {os.path.realpath(p) for p in others}
+        )
+        return expected
+
+    async def _mounts_match(self, name: str, expected: set[str]) -> bool:
+        """After launch, best effort: every host path the daemon reports for this
+        container must be one validated before launch. Detects a source retargeted in
+        the window; it cannot prove the window did not exist."""
+        cache, cid = self.dep_cache, self._attempt_cids.get(name)
+        if cache is None or not expected:
+            return True
+        sources = await self.runner.mount_sources(cid) if cid else None
+        if sources is None:
+            return False
+        real = await asyncio.to_thread(lambda: [os.path.realpath(x) for x in sources])
+        return all(r in expected for r in real)
+
     async def _launch_begin(
         self, spec: ContainerSpec, protect: bool
     ) -> ContainerSpec | None:
@@ -1252,6 +1285,16 @@ class Worker:
             codex_bwrap=s.codex_bwrap and is_codex,
             host_gateway=needs_host_gateway(leases["engine"], leases.get("executor")),
         )
+        expected = await self._validate_mounts(spec, root)
+        if expected is None:
+            if self._abandoned(claim):
+                await self._release(leases)
+            else:
+                await self._deliver_fail(
+                    task,
+                    "container start failed: the workspace mount source is untrusted",
+                )
+            return
         launch_spec = await self._launch_begin(spec, bool(deps or preps))
         if launch_spec is None:
             if self._abandoned(claim):
@@ -1277,6 +1320,14 @@ class Worker:
                 await self._deliver_fail(task, f"container start failed: {err}")
             return
         await self._launch_known(name)
+        if not await self._mounts_match(name, expected):
+            await self.runner.stop(
+                self._attempt_cids.get(name), s.stop_grace_s, name=name
+            )
+            await self._deliver_fail(
+                task, "container start failed: its mounts are not the validated ones"
+            )
+            return
         if self._abandoned(claim):  # while the container was starting
             await self.runner.stop(
                 self._attempt_cids.get(name), s.stop_grace_s, name=name

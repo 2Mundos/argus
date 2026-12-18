@@ -229,6 +229,19 @@ In every outcome the worker removes, by id, only containers carrying that call's
 unique `argus.scrub` label; helpers of other attempts and unrelated containers are
 never selected. The helper is only ever started from an id the create returned.
 
+**Actual mount source.** Docker bind-mounts `<ARGUS_WORKSPACES_ROOT>/<instance>`, not
+the root, so the startup overlap check is not enough: its final component could be a
+symlink to the private store, which the daemon follows. Before each launch with a
+dependency cache the worker requires that source to be a real directory (a symlink,
+even to a harmless place, is refused as it can be retargeted), opened without
+following links and identical to what was inspected, whose canonical path does not
+overlap the store in either direction; a missing source is judged through its
+canonical parent. Otherwise no container is started and the task fails. After the
+launch the host paths the daemon reports for that exact container id must be the ones
+validated; a mismatch stops the container by id before any session runs. This narrows
+the window between the check and the daemon's own resolution and detects a retarget
+inside it; it does not close it, because Docker cannot be handed an opened directory.
+
 **Durable ancestors.** A fence or a launch record is only relied on once every
 directory above it is durable: each component of `quarantine/<instance>/<key>` and
 `launches/<instance>` is fsynced (itself, then its parent, top-down) whether it was
