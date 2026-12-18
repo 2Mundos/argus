@@ -243,18 +243,21 @@ async def test_an_incomplete_published_dir_is_reprepared(tmp_path: Path) -> None
     assert meta["adapter"] == "uv" and len(meta["digest"]) == 64
 
 
+_SESSION_CONTAINER_TEST_UID = 1001
+
+
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker not on PATH")
-def test_prep_attempt_cache_is_rw_for_container_uid_1000(tmp_path: Path) -> None:
-    """Prove uid 1000 can read/write a session-mount attempt copy on the host."""
+def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    """Session containers use uid 1000; use 1001 here to mismatch the host owner."""
     if os.getuid() == 0:
-        pytest.skip(reason="root bypasses uid checks in this probe")
-    if os.getuid() == 1000:
-        pytest.skip(
-            reason="host supervisor is uid 1000; cross-uid case needs another uid"
-        )
-    store = tmp_path / "store"
-    store.mkdir(mode=0o700)
-    cache = DepCache(store)
+        pytest.skip(reason="root bypasses realistic session uid checks")
+    store_root = tmp_path / "store"
+    store_root.mkdir(mode=0o700)
+    cache = DepCache(store_root)
+    owned: list[Path] = request.node._owned_dep_cache_stores  # type: ignore[attr-defined]
+    owned.append(cache.root.resolve())
     digest = "9" * 64
     published = (
         cache.root
@@ -268,41 +271,50 @@ def test_prep_attempt_cache_is_rw_for_container_uid_1000(tmp_path: Path) -> None
     while path != cache.root:
         os.chmod(path, 0o700)
         path = path.parent
-    store = published / "cache"
-    store.mkdir(mode=0o700)
-    (store / "marker").write_bytes(b"x")
+    published_cache = published / "cache"
+    published_cache.mkdir(mode=0o700)
+    (published_cache / "marker").write_bytes(b"published-original")
+    os.chmod(published_cache / "marker", 0o644)
     rel = cache.prep_store_relpath(published, "cache")
     attempt_dir = cache.root / "scratch" / "inst-1" / "probe"
-    cache.link_prep_store(rel, attempt_dir / "cache")
-    cache_dir = attempt_dir / "cache"
-    image = os.environ.get(
-        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
-    )
-    mount_arg = f"{attempt_dir}:{attempt_dir}"
-    uv_cache_in_container = str(cache_dir)
-    probe = subprocess.run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "--user",
-            "1000:1000",
-            "-v",
-            mount_arg,
-            image,
-            "sh",
-            "-c",
-            f"test -r {uv_cache_in_container}/marker "
-            f"&& touch {uv_cache_in_container}/.uid1000probe",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert probe.returncode == 0, probe.stderr
-    assert (cache_dir / ".uid1000probe").is_file()
+    try:
+        cache.link_prep_store(rel, attempt_dir / "cache")
+        cache_dir = attempt_dir / "cache"
+        image = os.environ.get(
+            "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+        )
+        mount_arg = f"{attempt_dir}:{attempt_dir}"
+        script = (
+            f"test -r {cache_dir}/marker && "
+            f"printf %s container-write > {cache_dir}/marker && "
+            f"touch {cache_dir}/brand-new"
+        )
+        probe = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "--user",
+                f"{_SESSION_CONTAINER_TEST_UID}:{_SESSION_CONTAINER_TEST_UID}",
+                "-v",
+                mount_arg,
+                image,
+                "sh",
+                "-c",
+                script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert probe.returncode == 0, probe.stderr
+        assert (cache_dir / "marker").read_bytes() == b"container-write"
+        assert (cache_dir / "brand-new").is_file()
+        assert (published_cache / "marker").read_bytes() == b"published-original"
+    finally:
+        cache.discard_dir(attempt_dir)
 
 
 async def test_prep_copy_keeps_bin_executables_runnable(tmp_path: Path) -> None:

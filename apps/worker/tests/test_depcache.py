@@ -750,11 +750,74 @@ def test_nested_directory_symlinks_resolve_in_store(tmp_path: Path) -> None:
     (cache_dir / "alias").symlink_to("archive-v0/deadbeef")
     link = cache_dir / "wheels-v3" / "pypi" / "pkg"
     link.parent.mkdir(parents=True, mode=0o755)
-    link.symlink_to("../../alias/blob")
+    link.symlink_to("../../archive-v0/deadbeef/blob")
     rel = cache.prep_store_relpath(published, "cache")
     dest = attempt_scratch(cache, "nested") / "cache"
     cache.link_prep_store(rel, dest)
     assert dest.joinpath("wheels-v3/pypi/pkg").read_bytes() == b"via-alias"
+
+
+def test_symlink_targets_that_traverse_a_symlink_directory_name_are_rejected(
+    tmp_path: Path,
+) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    digest = "2" * 64
+    published = cache.root / "preps" / SCOPE.key / "uv" / digest
+    published.mkdir(parents=True, mode=0o700)
+    path = published
+    while path != cache.root:
+        os.chmod(path, 0o700)
+        path = path.parent
+    cache_dir = published / "cache"
+    real = cache_dir / "real"
+    (real / "nested").mkdir(parents=True, mode=0o755)
+    (real / "nested" / "f").write_bytes(b"secret")
+    (cache_dir / "alias").symlink_to("real")
+    wheels = cache_dir / "wheels"
+    wheels.mkdir(mode=0o755)
+    (wheels / "bad").symlink_to("../alias/nested/f")
+    with pytest.raises(StoreUntrusted, match="symlinked directory name"):
+        cache.prep_store_relpath(published, "cache")
+
+
+def test_symlink_targets_may_use_the_real_directory_name(tmp_path: Path) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    digest = "3" * 64
+    published = cache.root / "preps" / SCOPE.key / "uv" / digest
+    published.mkdir(parents=True, mode=0o700)
+    path = published
+    while path != cache.root:
+        os.chmod(path, 0o700)
+        path = path.parent
+    cache_dir = published / "cache"
+    real = cache_dir / "real"
+    (real / "nested").mkdir(parents=True, mode=0o755)
+    (real / "nested" / "f").write_bytes(b"ok")
+    (cache_dir / "alias").symlink_to("real")
+    wheels = cache_dir / "wheels"
+    wheels.mkdir(mode=0o755)
+    (wheels / "good").symlink_to("../real/nested/f")
+    cache.prep_store_relpath(published, "cache")
+
+
+def test_literal_dir_open_failures_do_not_leak_fds(tmp_path: Path) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    digest = "4" * 64
+    published = cache.root / "preps" / SCOPE.key / "uv" / digest
+    published.mkdir(parents=True, mode=0o700)
+    path = published
+    while path != cache.root:
+        os.chmod(path, 0o700)
+        path = path.parent
+    cache_dir = published / "cache"
+    cache_dir.mkdir(mode=0o700)
+    (cache_dir / "a").symlink_to("b")
+    (cache_dir / "b").symlink_to("a")
+    baseline = _open_fd_count()
+    for _ in range(40):
+        with pytest.raises(StoreUntrusted):
+            cache.prep_store_relpath(published, "cache")
+    assert _open_fd_count() <= baseline + 3
 
 
 def test_contained_uv_style_symlinks_validate_copy_and_resolve(tmp_path: Path) -> None:

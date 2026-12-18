@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2026-12-18
+updated: 2026-12-17
 ---
 
 # Dependency download cache for native workers
@@ -178,13 +178,17 @@ containers use the project image user (typically uid 1000) with each
 `PreparedEco.attempt_dir` bind-mounted host path-for-path (`loop._run_in_container`;
 `UV_CACHE_DIR` points at `attempt_dir/cache` on the host). Published `preps/` stores
 stay worker-private `0700`; only **attempt copies** under `scratch/<instance>/…`
-apply `_session_mount_mode` (other read/execute on files, other `rwx` on directories
-inside the copied tree) so uid 1000 in the container can read and mutate the cache
-without chown while the store root and scratch ancestors remain `0700` on the host.
-When Docker is available, `test_prep_attempt_cache_is_rw_for_container_uid_1000` runs
-`docker run --user 1000:1000` against an attempt copy; it **skips** when the host
-supervisor is already uid 1000 (that case is covered by the real-uv/offline tests).
-Contained symlinks are resolved with a depth cap and cycle detection.
+apply `_session_mount_mode` (other read/write on regular files, other `rwx` on
+directories inside the copied tree) so the session uid (typically 1000) can read and
+mutate copied cache bytes without chown while published `preps/` and store roots stay
+worker-private. `test_prep_attempt_cache_cross_uid_rw_on_copied_files` runs
+`docker run --user 1001:1001` with production-shaped `attempt_dir` bind mounts so a
+container uid distinct from the host owner must read, rewrite an existing `0644` file,
+and create a new one, without changing the published store tree.
+Contained symlinks are resolved with a depth cap and cycle detection. Link targets
+whose path crosses a symlinked **directory** name (for example `../alias/nested/f`
+when `alias` points at `real`) are refused; targets that use the real directory name
+(for example `../real/nested/f`) remain valid.
 
 **Limits.** Checks are point-in-time `lstat` walks and `O_NOFOLLOW` opens, not
 directory file descriptors held for the whole attempt. A privileged attacker who
