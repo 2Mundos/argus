@@ -318,3 +318,32 @@ async def test_confirm_stopped_with_real_disposable_containers() -> None:
             subprocess.run(
                 ["docker", "rm", "-f", cid], capture_output=True, check=False
             )
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_subprocess_docker_cancel_kills_and_reaps_its_own_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    """A cancelled `docker run` must not outlive the await that started it, or the
+    daemon could still create the container after the caller cleaned up."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fifo = tmp_path / "up"
+    os.mkfifo(fifo)
+    pidfile = tmp_path / "pid"
+    fake = bin_dir / "docker"
+    fake.write_text(
+        f"#!/bin/sh\necho $$ > '{pidfile}'\necho up > '{fifo}'\nexec tail -f /dev/null\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    on_stdout = (lambda _line: None) if streaming else None
+    call = asyncio.ensure_future(SubprocessDocker().run("run", on_stdout=on_stdout))
+    await asyncio.to_thread(fifo.read_text)  # returns once the fake CLI is running
+    pid = int(pidfile.read_text())
+    os.kill(pid, 0)  # alive
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)  # killed and reaped before the cancellation completed

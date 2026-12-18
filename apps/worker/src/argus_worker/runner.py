@@ -205,9 +205,14 @@ class SubprocessDocker:
             stderr=asyncio.subprocess.PIPE,
         )
         if on_stdout is None:
-            out, err = await proc.communicate(
-                stdin.encode() if stdin is not None else None
-            )
+            try:
+                out, err = await proc.communicate(
+                    stdin.encode() if stdin is not None else None
+                )
+            finally:
+                if proc.returncode is None:  # cancelled: kill and reap our own CLI
+                    proc.kill()
+                    await proc.wait()
             return proc.returncode or 0, out.decode(), err.decode()
         assert proc.stdout is not None and proc.stderr is not None
 

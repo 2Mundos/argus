@@ -67,6 +67,9 @@ log = logging.getLogger("argus_worker")
 _REOWN_ROUNDS = 3
 _LEFTOVER_KEY = "leftover"
 _REOWN_TIMEOUT_S = 30
+_REOWN_CREATE_TIMEOUT_S = 20
+_REOWN_SETTLE_TIMEOUT_S = 20
+_SCRUB_LABEL = "argus.scrub"
 _REOWN_MOUNT = "/attempt"
 
 MAX_TRANSIENT_RETRIES = 3
@@ -873,57 +876,95 @@ class Worker:
     async def _reown_attempt(self, source: str, uid: int, gid: int) -> None:
         """`chmod -fR a+rwX` on one mounted attempt directory, as the uid that owns
         the debris, using the operator-configured agent image (not the project
-        image). Fixed operand, no network, no capabilities, read-only root, labelled
-        for orphan reaping, killed on timeout or cancellation."""
-        name = f"argus-scrub-{uuid.uuid4().hex[:12]}"
-        try:
-            code, _, err = await asyncio.wait_for(
-                self.runner.docker.run(
-                    "run",
-                    "--rm",
-                    "--pull",
-                    "never",
-                    "--name",
-                    name,
-                    "--label",
-                    f"{INSTANCE_LABEL}={self.settings.instance_id}",
-                    "--network",
-                    "none",
-                    "--read-only",
-                    "--cap-drop",
-                    "ALL",
-                    "--security-opt",
-                    "no-new-privileges",
-                    "--pids-limit",
-                    "64",
-                    "--memory",
-                    "128m",
-                    "--user",
-                    f"{uid}:{gid}",
-                    "--entrypoint",
-                    "chmod",
-                    "-v",
-                    f"{source}:{_REOWN_MOUNT}",
-                    self.settings.options.agent_image,
-                    "-f",
-                    "-R",
-                    "a+rwX",
-                    _REOWN_MOUNT,
-                ),
-                _REOWN_TIMEOUT_S,
-            )
-        except (TimeoutError, asyncio.CancelledError):
-            await asyncio.shield(self._kill_scrub(name))
-            raise
-        if code != 0:  # chmod -f still exits 1 on entries it does not own
-            log.debug(
-                "attempt re-own as %s:%s exited %s: %s", uid, gid, code, err[:200]
-            )
+        image). Fixed operand, no network, no capabilities, read-only root.
 
-    async def _kill_scrub(self, name: str) -> None:
-        for args in (("kill", "--signal", "SIGKILL", name), ("rm", "-f", name)):
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(self.runner.docker.run(*args), 10)
+        The helper is created first and started only once its creation has settled,
+        so a cancelled or timed-out step can never leave a `docker run` CLI that
+        creates the container later. Whatever happens, every container carrying this
+        call's unique `argus.scrub` label is removed by id and confirmed absent
+        before returning; nothing else is looked at.
+        """
+        docker = self.runner.docker
+        token = uuid.uuid4().hex
+        create = asyncio.ensure_future(
+            docker.run(
+                "create",
+                "--name",
+                f"argus-scrub-{token[:12]}",
+                "--label",
+                f"{INSTANCE_LABEL}={self.settings.instance_id}",
+                "--label",
+                f"{_SCRUB_LABEL}={token}",
+                "--pull",
+                "never",
+                "--network",
+                "none",
+                "--read-only",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--pids-limit",
+                "64",
+                "--memory",
+                "128m",
+                "--user",
+                f"{uid}:{gid}",
+                "--entrypoint",
+                "chmod",
+                "-v",
+                f"{source}:{_REOWN_MOUNT}",
+                self.settings.options.agent_image,
+                "-f",
+                "-R",
+                "a+rwX",
+                _REOWN_MOUNT,
+            )
+        )
+        try:
+            try:
+                made = await asyncio.wait_for(
+                    asyncio.shield(create), _REOWN_CREATE_TIMEOUT_S
+                )
+            except (TimeoutError, asyncio.CancelledError):
+                await self._settle(create)  # never abandon a creation in flight
+                raise
+            if made[0] != 0 or not made[1].strip():
+                raise DockerError(f"scrub helper not created: {made[2].strip()[:200]}")
+            code, _, err = await asyncio.wait_for(
+                docker.run("start", "-a", made[1].strip()), _REOWN_TIMEOUT_S
+            )
+            if code != 0:  # chmod -f still exits 1 on entries it does not own
+                log.debug(
+                    "attempt re-own as %s:%s exited %s: %s", uid, gid, code, err[:200]
+                )
+        finally:
+            await asyncio.shield(self._remove_scrub(token))
+
+    async def _settle(self, create: asyncio.Future[tuple[int, str, str]]) -> None:
+        """Let a pending creation finish (bounded), then drop its client process."""
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(create, _REOWN_SETTLE_TIMEOUT_S)
+        if not create.done():
+            create.cancel()
+            with contextlib.suppress(BaseException):
+                await create
+
+    async def _remove_scrub(self, token: str) -> None:
+        """Remove and confirm the absence of every helper labelled with `token`."""
+        docker = self.runner.docker
+        flt = f"label={_SCRUB_LABEL}={token}"
+        for _ in range(3):
+            code, out, _ = await asyncio.wait_for(
+                docker.run("ps", "-a", "-q", "--no-trunc", "--filter", flt), 10
+            )
+            if code != 0:
+                continue
+            ids = out.split()
+            if not ids:
+                return
+            await asyncio.wait_for(docker.run("rm", "-f", *ids), 10)
+        raise DockerError("scrub helper could not be confirmed absent")
 
     async def _run_in_container(
         self,

@@ -730,7 +730,7 @@ async def test_cleanup_failure_never_skips_teardown_or_lease_release(
         worker.dep_cache.discard_attempt = lambda path: frozenset({(4242, 4242)})  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
 
         async def refuse(*args: str, **kw: object) -> tuple[int, str, str]:
-            if "--entrypoint" in args:
+            if args[0] == "create":
                 raise DockerError("docker is gone")
             return await PrepDocker.run(docker, *args)
 
@@ -767,28 +767,41 @@ class RealHelperDocker(PrepDocker):
         self.enabled = enabled
         self.helper_calls: list[tuple[str, ...]] = []
         self.verbs_at_helper: list[list[str]] = []
+        self.real_ids: set[str] = set()
 
     container = ""
 
-    async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
-        if args[0] == "run" and "--entrypoint" not in args:
-            self.container = args[args.index("--name") + 1]
-        if "--entrypoint" not in args:
-            return await super().run(*args)
-        self.helper_calls.append(args)
-        self.verbs_at_helper.append(self.verbs())
-        if not self.enabled:
-            return 125, "", "image unavailable"
-        real = [self.image if a == "argus-agent:test" else a for a in args]
+    async def _docker(self, *args: str) -> tuple[int, str, str]:
         proc = await asyncio.to_thread(
             subprocess.run,
-            ["docker", *real],
+            ["docker", *args],
             capture_output=True,
             text=True,
             timeout=120,
             check=False,
         )
         return proc.returncode, proc.stdout, proc.stderr
+
+    async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
+        if args[0] == "run" and "--entrypoint" not in args:
+            self.container = args[args.index("--name") + 1]
+        if args[0] == "create" and "--entrypoint" in args:
+            self.helper_calls.append(args)
+            self.verbs_at_helper.append(self.verbs())
+            if not self.enabled:
+                return 125, "", "image unavailable"
+            real = [self.image if a == "argus-agent:test" else a for a in args]
+            code, out, err = await self._docker(*real)
+            if code == 0:
+                self.real_ids.add(out.strip())
+            return code, out, err
+        if args[0] == "start" and args[-1] in self.real_ids:
+            return await self._docker(*args)
+        if args[0] == "ps" and any("label=argus.scrub=" in a for a in args):
+            return await self._docker(*args)
+        if args[0] == "rm" and set(args[2:]) <= self.real_ids:
+            return await self._docker(*args)
+        return await super().run(*args)
 
 
 def _plant_foreign_debris(attempt: Path, image: str, outside: Path) -> None:
@@ -906,9 +919,21 @@ class StateDocker(PrepDocker):
         self.helper_started = asyncio.Event()
         self.task_name = ""
         self.ps_fails = False
+        # a tiny daemon for the one-shot re-own helpers (by `argus.scrub` token)
+        self.scrubs: dict[str, str] = {}  # container id -> token
+        self.running_scrubs: set[str] = set()
+        self.create_started = asyncio.Event()
+        self.create_gate: asyncio.Event | None = None
+        self.late_creates = 0
+        self.hang_create = False
+        self._scrub_seq = 0
 
     async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
-        if args[0] == "ps" and "--no-trunc" in args:
+        if (
+            args[0] == "ps"
+            and "--no-trunc" in args
+            and not any("label=argus.scrub=" in a for a in args)
+        ):
             self.calls.append(args)
             if self.ps_fails:
                 raise DockerError("docker daemon is gone")
@@ -923,13 +948,61 @@ class StateDocker(PrepDocker):
             return 0, "", ""
         if args[0] in ("kill", "rm") and "cid123" in args and self.kill_works:
             self.alive = False
-        if "--entrypoint" in args:
+        if args[0] == "create" and "--entrypoint" in args:
+            return await self._scrub_create(args)
+        if args[0] == "start" and args[-1] in self.scrubs:
             self.calls.append(args)
             self.helper_started.set()
+            self.running_scrubs.add(args[-1])
             if self.hang_helper:
-                await asyncio.Event().wait()
+                await (
+                    asyncio.Event().wait()
+                )  # the CLI is cancelled; the container runs on
+            self.running_scrubs.discard(args[-1])
+            return 0, "", ""
+        if args[0] == "ps" and any("label=argus.scrub=" in a for a in args):
+            self.calls.append(args)
+            token = next(a for a in args if "label=argus.scrub=" in a).split("=", 2)[2]
+            return (
+                0,
+                "".join(f"{i}\n" for i, t in self.scrubs.items() if t == token),
+                "",
+            )
+        if args[0] == "rm" and args[-1] in self.scrubs:
+            self.calls.append(args)
+            for cid in args[2:]:
+                self.scrubs.pop(cid, None)
+                self.running_scrubs.discard(cid)
             return 0, "", ""
         return await super().run(*args)
+
+
+async def _scrub_create(
+    self: StateDocker, args: tuple[str, ...]
+) -> tuple[int, str, str]:
+    self.calls.append(args)
+    token = next(a for a in args if a.startswith("argus.scrub=")).split("=", 1)[1]
+    self.create_started.set()
+
+    def register() -> str:
+        self._scrub_seq += 1
+        cid = f"scrub-{self._scrub_seq}"
+        self.scrubs[cid] = token
+        return cid
+
+    try:
+        if self.hang_create:
+            await asyncio.Event().wait()
+        if self.create_gate is not None:
+            await self.create_gate.wait()
+    except asyncio.CancelledError:
+        register()  # the daemon finishes a create whose client went away
+        self.late_creates += 1
+        raise
+    return 0, register() + "\n", ""
+
+
+StateDocker._scrub_create = _scrub_create  # type: ignore[attr-defined] -- split out to keep the class readable
 
 
 async def test_unconfirmed_stop_quarantines_untouched_and_never_destroys(
@@ -971,29 +1044,84 @@ async def test_unconfirmed_stop_quarantines_untouched_and_never_destroys(
     assert cache.quarantine_keys("inst-1") == []
 
 
-@pytest.mark.parametrize("how", ["timeout", "cancel"])
-async def test_reown_helper_is_bounded_and_killed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
-) -> None:
-    docker = StateDocker()
-    docker.hang_helper = True
+def _scrub_worker(tmp_path: Path, docker: StateDocker) -> Worker:
     session = ScriptedSession([done()])
     worker, _factory, _resolver = _eco_worker(
         tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session
     )
+    return worker
+
+
+def _unrelated_helper(docker: StateDocker) -> None:
+    """Another attempt's concurrent helper (a different token): must stay alive."""
+    docker.scrubs["other-1"] = "someone-elses-token"
+    docker.running_scrubs.add("other-1")
+
+
+def _assert_only_ours_removed(docker: StateDocker) -> None:
+    assert docker.scrubs == {"other-1": "someone-elses-token"}
+    assert docker.running_scrubs == {"other-1"}
+    removed = [i for c in docker.calls if c[0] == "rm" for i in c[2:]]
+    assert removed and "other-1" not in removed
+
+
+@pytest.mark.parametrize("how", ["timeout", "cancel"])
+async def test_reown_helper_is_bounded_and_confirmed_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    docker = StateDocker()
+    docker.hang_helper = True
+    worker = _scrub_worker(tmp_path, docker)
+    _unrelated_helper(docker)
     monkeypatch.setattr(
         "argus_worker.loop._REOWN_TIMEOUT_S", 0.01 if how == "timeout" else 60
     )
-    docker.kill_works = True
     task = asyncio.ensure_future(worker._reown_attempt("/src", 1001, 1001))
     if how == "cancel":
         await docker.helper_started.wait()
         task.cancel()
-    with pytest.raises((TimeoutError, asyncio.CancelledError)):
+    expected = TimeoutError if how == "timeout" else asyncio.CancelledError
+    with pytest.raises(expected):
         await task
-    name = next(c[c.index("--name") + 1] for c in docker.calls if "--entrypoint" in c)
-    assert ("kill", "--signal", "SIGKILL", name) in docker.calls
-    assert ("rm", "-f", name) in docker.calls
+    _assert_only_ours_removed(docker)
+    verbs = [c[0] for c in docker.calls if c[0] in ("create", "start", "rm", "ps")]
+    assert verbs.index("create") < verbs.index("start") < verbs.index("rm")
+    assert verbs[-1] == "ps"  # absence was confirmed after the removal
+
+
+async def test_cancel_while_creating_waits_for_the_creation_and_removes_it(
+    tmp_path: Path,
+) -> None:
+    """The create is still in flight when the cancel lands and only completes
+    afterwards: it is awaited, never started, and removed before returning."""
+    docker = StateDocker()
+    docker.create_gate = asyncio.Event()
+    worker = _scrub_worker(tmp_path, docker)
+    _unrelated_helper(docker)
+    task = asyncio.ensure_future(worker._reown_attempt("/src", 1001, 1001))
+    await docker.create_started.wait()
+    task.cancel()
+    docker.create_gate.set()  # the daemon creates the container after the cancel
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not any(c[0] == "start" for c in docker.calls)
+    _assert_only_ours_removed(docker)
+
+
+async def test_create_that_outlives_its_timeouts_is_still_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker = StateDocker()
+    docker.hang_create = True
+    worker = _scrub_worker(tmp_path, docker)
+    _unrelated_helper(docker)
+    monkeypatch.setattr("argus_worker.loop._REOWN_CREATE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("argus_worker.loop._REOWN_SETTLE_TIMEOUT_S", 0.01)
+    with pytest.raises(TimeoutError):
+        await worker._reown_attempt("/src", 1001, 1001)
+    assert docker.late_creates == 1  # the abandoned create landed anyway
+    assert not any(c[0] == "start" for c in docker.calls)
+    _assert_only_ours_removed(docker)
 
 
 async def test_hung_helper_quarantines_and_still_releases_everything(

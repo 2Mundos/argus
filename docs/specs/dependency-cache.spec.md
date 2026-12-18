@@ -213,9 +213,14 @@ Entries another uid made unreadable or unwritable are reported as `(uid, gid)` o
 For each owner the worker runs one throwaway container from the **operator's agent
 image** (`ARGUS_AGENT_IMAGE`; never the project runtime image, which the project
 controls) as exactly that `uid:gid`, with no network, no capabilities,
-`no-new-privileges`, a read-only root, a 30 s timeout (killed and removed on timeout
-or cancellation, labelled for orphan reaping) and only that attempt directory mounted
-at `/attempt`; its single command is `chmod -f -R a+rwX /attempt`. The host then
+`no-new-privileges`, a read-only root and only that attempt directory mounted at
+`/attempt`; its single command is `chmod -f -R a+rwX /attempt`. The helper is
+`docker create`d first (the creation is always allowed to settle, so a cancelled
+step cannot leave a CLI that creates it later) and then `docker start -a`ed under a
+30 s timeout. A cancelled or timed-out docker CLI is killed and reaped by the runner.
+In every outcome the worker removes, by id, only containers carrying that call's
+unique `argus.scrub` label and confirms none remain before returning; helpers of other
+attempts and unrelated containers are never selected. The host then
 removes the tree again, for at most three rounds. Debris that survives, or any
 cleanup error, moves the attempt to quarantine instead of leaving it in `scratch/`,
 so it cannot block later scratch cleanup; a scratch leftover the host cannot delete
