@@ -20,10 +20,17 @@ from argus_worker.workspace.depprep import DepPrep
 class FakePrepDocker:
     """`docker run` for prep containers: fills the out mount's store."""
 
-    def __init__(self, *, fail: bool = False, payload: bytes = b"x" * 100) -> None:
+    def __init__(
+        self,
+        *,
+        fail: bool = False,
+        payload: bytes = b"x" * 100,
+        symlink_into: Path | None = None,
+    ) -> None:
         self.calls: list[tuple[str, ...]] = []
         self.fail = fail
         self.payload = payload
+        self.symlink_into = symlink_into
 
     async def run(
         self,
@@ -43,6 +50,8 @@ class FakePrepDocker:
         store = mounts["/prep/out"] / ("cache" if "uv" in script else "store")
         store.mkdir(parents=True, exist_ok=True)
         (store / "marker").write_bytes(self.payload)
+        if self.symlink_into is not None:
+            (store / "hostile").symlink_to(self.symlink_into)
         return 0, "", ""
 
     def prep_calls(self) -> list[tuple[str, ...]]:
@@ -227,6 +236,29 @@ async def test_an_incomplete_published_dir_is_reprepared(tmp_path: Path) -> None
     assert len(docker.prep_calls()) > runs
     meta = json.loads((published / "meta.json").read_text())
     assert meta["adapter"] == "uv" and len(meta["digest"]) == 64
+
+
+async def test_hostile_prep_output_leaves_no_published_key_then_clean_prep_wins(
+    tmp_path: Path,
+) -> None:
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "token").write_text("leak\n")
+    cache = DepCache(tmp_path / "store")
+    ws = _uv_workspace(tmp_path)
+    hostile = DepPrep(cache, FakePrepDocker(symlink_into=secret))
+    first = await _prepare(hostile, tmp_path, ws)
+    assert first.prepared == [] and len(first.failures) == 1
+    published = [
+        d
+        for d in (cache.root / "preps").glob("*/*/*")
+        if d.is_dir() and len(d.name) == 64
+    ]
+    assert published == []
+    clean = DepPrep(cache, FakePrepDocker())
+    second = await _prepare(clean, tmp_path, ws, scratch=_prep_scratch(cache, "s2"))
+    assert second.failures == [] and second.prepared
+    assert (secret / "token").read_text() == "leak\n"
 
 
 async def test_scratch_trust_failure_records_every_ecosystem(tmp_path: Path) -> None:

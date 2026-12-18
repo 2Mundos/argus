@@ -158,9 +158,11 @@ re-validates:
   verified store root so a symlink leaf cannot redirect deletion outside the
   store.
 
-Blob reads and harvest walks already refuse symlinks and non-regular files
-(3.1, 3.3). Admission only chmods temporaries the supervisor just created under a
-validated scope lock.
+Blob reads walk the store with verified directory `openat` handles, open each
+blob with `O_NOFOLLOW` and `O_NONBLOCK`, and `fstat` it as a regular file before
+copying (3.1). Harvest walks already refuse symlinks and non-regular files (3.3).
+Prep-container output trees are validated the same way before publication. Admission
+only chmods temporaries the supervisor just created under a validated scope lock.
 
 **Limits.** Checks are point-in-time `lstat` walks and `O_NOFOLLOW` opens, not
 directory file descriptors held for the whole attempt. A privileged attacker who

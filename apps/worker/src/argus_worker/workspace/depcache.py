@@ -169,6 +169,8 @@ def _walk_ancestors(path: Path) -> None:
 
 def _assert_store_path(store: Path, *, workspaces: Path | None) -> None:
     """Host trust for the store root (dependency-cache spec 3.7)."""
+    if _worker_uid() == 0:
+        raise StoreUntrusted("the native worker is unsupported when run as root")
     if not store.is_absolute() or ".." in store.parts:
         raise StoreUntrusted("ARGUS_DEP_CACHE_DIR must be an absolute path")
     if workspaces is not None:
@@ -284,11 +286,47 @@ def _assert_scratch_layout(rel: Path) -> None:
 
 def _open_store_dir(root: Path, rel: Path) -> int:
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    for part in rel.parts:
-        child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        for part in rel.parts:
+            next_fd = os.open(
+                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+            )
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except OSError:
         os.close(fd)
-        fd = child
-    return fd
+        raise
+
+
+def _open_store_regfile(root: Path, rel: Path) -> int:
+    """Open a regular blob or metadata file via `openat`, never following a link."""
+    if not rel.parts:
+        raise OSError(errno.ENOENT, "empty store path")
+    dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    file_fd = -1
+    try:
+        for part in rel.parts[:-1]:
+            next_fd = os.open(
+                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd
+            )
+            os.close(dir_fd)
+            dir_fd = next_fd
+        file_fd = os.open(
+            rel.parts[-1],
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=dir_fd,
+        )
+        st = os.fstat(file_fd)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise StoreUntrusted("dependency cache blob is not a regular file")
+        return file_fd
+    except OSError:
+        if file_fd >= 0:
+            os.close(file_fd)
+        raise
+    finally:
+        os.close(dir_fd)
 
 
 def _fstat_private_dir(fd: int, *, what: str) -> None:
@@ -747,29 +785,54 @@ class DepCache:
             raise StoreUntrusted(f"the dependency cache {what} is not readable")
         parent = Path(*rel.parts[:-1])
         _verify_resolves_under(self.root, parent)
-        fd = _open_store_dir(self.root, parent)
+        file_fd = -1
+        dir_fd = _open_store_dir(self.root, parent)
         try:
-            file_fd = os.open(rel.parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
-        except OSError as err:
-            os.close(fd)
-            raise StoreUntrusted(
-                f"the dependency cache {what} is not readable"
-            ) from err
-        try:
-            st = os.fstat(file_fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_LOCKFILE_BYTES:
-                raise StoreUntrusted(f"the dependency cache {what} is not a plain file")
-            with os.fdopen(file_fd, "rb") as handle:
-                parsed = json.load(handle)
-        except (OSError, ValueError) as err:
-            raise StoreUntrusted(
-                f"the dependency cache {what} is not readable"
-            ) from err
+            try:
+                file_fd = os.open(
+                    rel.parts[-1],
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=dir_fd,
+                )
+            except OSError as err:
+                raise StoreUntrusted(
+                    f"the dependency cache {what} is not readable"
+                ) from err
+            try:
+                st = os.fstat(file_fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_LOCKFILE_BYTES:
+                    raise StoreUntrusted(
+                        f"the dependency cache {what} is not a plain file"
+                    )
+                with os.fdopen(file_fd, "rb") as handle:
+                    parsed = json.load(handle)
+                file_fd = -1
+            except (OSError, ValueError) as err:
+                raise StoreUntrusted(
+                    f"the dependency cache {what} is not readable"
+                ) from err
         finally:
-            os.close(fd)
+            if file_fd >= 0:
+                os.close(file_fd)
+            os.close(dir_fd)
         if not isinstance(parsed, dict):
             raise StoreUntrusted(f"the dependency cache {what} is not readable")
         return parsed
+
+    def verify_prep_output_store(self, store_path: Path) -> None:
+        """Refuse prep-container output that is not a symlink-free directory tree."""
+        self.use_store()
+        rel = self._assert_under_store(store_path)
+        fd = _open_store_dir(self.root, rel)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISLNK(st.st_mode):
+                raise StoreUntrusted("prep output is a symbolic link")
+            if not stat.S_ISDIR(st.st_mode):
+                raise StoreUntrusted("prep output is not a directory")
+            _assert_no_symlinks_in_tree(fd)
+        finally:
+            os.close(fd)
 
     def prep_store_relpath(self, published: Path, store_name: str) -> Path:
         if store_name not in _PREP_STORE_NAMES:
@@ -827,6 +890,15 @@ class DepCache:
 
     def blob_path(self, scope: DepScope, algo: str, digest: str) -> Path:
         return self.scope_dir(scope) / "blobs" / algo / digest
+
+    def _blob_readable(self, scope: DepScope, algo: str, digest: str) -> bool:
+        try:
+            rel = self._assert_under_store(self.blob_path(scope, algo, digest))
+            fd = _open_store_regfile(self.root, rel)
+        except (OSError, StoreUntrusted):
+            return False
+        os.close(fd)
+        return True
 
     @contextlib.contextmanager
     def _locked(self, scope: DepScope) -> Generator[Path]:
@@ -892,9 +964,10 @@ class DepCache:
             dest = prepared.wheelhouse / art.filename
         if dest.exists():
             return  # the same filename pinned twice; the first copy stands
+        blob_rel = self._assert_under_store(blob)
         try:
-            fd = os.open(blob, os.O_RDONLY | os.O_NOFOLLOW)
-        except OSError:
+            fd = _open_store_regfile(self.root, blob_rel)
+        except (OSError, StoreUntrusted):
             report.misses.append(art)
             return
         dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -934,7 +1007,7 @@ class DepCache:
         stored = {
             (a.algo, a.digest)
             for a in pinned.values()
-            if self.blob_path(prepared.scope, a.algo, a.digest).exists()
+            if self._blob_readable(prepared.scope, a.algo, a.digest)
         }
         wanted = {k for k in pinned if k not in stored}
         if not wanted:

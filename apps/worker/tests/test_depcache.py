@@ -667,6 +667,87 @@ def test_from_env_allows_a_workspaces_root_that_does_not_exist_yet(
     assert cache is not None
 
 
+def _open_fd_count() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+def test_repeated_missing_blob_materialize_does_not_leak_fds(
+    tmp_path: Path,
+) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    ws = tmp_path / "ws"
+    write_uv_lock(ws, make_wheel(tmp_path / "origin"))
+    baseline = _open_fd_count()
+    for i in range(60):
+        prepared = cache.prepare(SCOPE, ws, attempt_scratch(cache, f"m{i}"))
+        assert prepared.report.misses and not prepared.report.hits
+        cache.discard(prepared)
+    assert _open_fd_count() <= baseline + 3
+
+
+def test_prepare_refuses_blob_symlink_fifo_and_reads_a_legitimate_blob(
+    tmp_path: Path,
+) -> None:
+    wheel = make_wheel(tmp_path / "origin")
+    cache = DepCache(_private_store(tmp_path))
+    ws = tmp_path / "ws"
+    write_uv_lock(ws, wheel)
+    seed = cache.prepare(SCOPE, ws, attempt_scratch(cache, "seed"))
+    shutil.copy(wheel, seed.wheelhouse)
+    cache.harvest(seed, ws)
+    cache.discard(seed)
+    blob = cache.blob_path(SCOPE, "sha256", sha256(wheel))
+    assert blob.is_file()
+    payload = blob.read_bytes()
+
+    blob.unlink()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "wheel.whl").write_bytes(payload)
+    blob.symlink_to(outside / "wheel.whl")
+    miss = cache.prepare(SCOPE, ws, attempt_scratch(cache, "symlink"))
+    assert miss.report.hits == [] and len(miss.report.misses) == 1
+
+    blob.unlink()
+    os.mkfifo(blob, mode=0o600)
+    fifo = cache.prepare(SCOPE, ws, attempt_scratch(cache, "fifo"))
+    assert fifo.report.hits == [] and len(fifo.report.misses) == 1
+
+    blob.unlink()
+    blob.write_bytes(payload)
+    os.chmod(blob, 0o400)
+    hit = cache.prepare(SCOPE, ws, attempt_scratch(cache, "hit"))
+    assert len(hit.report.hits) == 1 and hit.report.misses == []
+
+
+def test_prepare_misses_when_an_intermediate_blob_directory_is_a_symlink_outside(
+    tmp_path: Path,
+) -> None:
+    wheel = make_wheel(tmp_path / "origin")
+    cache = DepCache(_private_store(tmp_path))
+    ws = tmp_path / "ws"
+    write_uv_lock(ws, wheel)
+    seed = cache.prepare(SCOPE, ws, attempt_scratch(cache, "seed"))
+    shutil.copy(wheel, seed.wheelhouse)
+    cache.harvest(seed, ws)
+    cache.discard(seed)
+    blob = cache.blob_path(SCOPE, "sha256", sha256(wheel))
+    algo_dir = blob.parent
+    backing = tmp_path / "backing-sha256"
+    algo_dir.rename(backing)
+    outside = tmp_path / "outside-sha256"
+    shutil.copytree(backing, outside)
+    algo_dir.symlink_to(outside)
+    got = cache.prepare(SCOPE, ws, attempt_scratch(cache, "escape"))
+    assert got.report.hits == [] and len(got.report.misses) == 1
+
+
+@pytest.mark.skipif(os.getuid() != 0, reason="requires a root worker process")
+def test_a_root_worker_refuses_the_dependency_cache(tmp_path: Path) -> None:
+    with pytest.raises(StoreUntrusted, match="unsupported when run as root"):
+        DepCache(_private_store(tmp_path))
+
+
 def test_a_root_owned_store_refuses_a_non_root_worker(tmp_path: Path) -> None:
     if os.getuid() == 0:
         pytest.skip(reason="root-owned store contract applies only to non-root workers")

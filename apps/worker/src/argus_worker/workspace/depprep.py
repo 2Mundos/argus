@@ -396,10 +396,14 @@ class DepPrep:
                     offline=True,
                 )
                 store_src = out_dir / adapter.store_name
-                if not store_src.is_dir():
-                    raise PrepError(
-                        f"{eco.id} prep produced no {adapter.store_name} store"
+                try:
+                    await asyncio.to_thread(
+                        self.cache.verify_prep_output_store, store_src
                     )
+                except StoreUntrusted as err:
+                    raise PrepError(
+                        f"{eco.id} prep produced an untrusted {adapter.store_name} store"
+                    ) from err
                 stage = work / "stage"
                 self.cache._mkdir_private(stage)
                 os.rename(store_src, stage / adapter.store_name)
