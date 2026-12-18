@@ -21,6 +21,7 @@ import pytest
 from argus_worker.workspace.depcache import (
     DepCache,
     DepScope,
+    StoreUntrusted,
     from_env,
     locked_artifacts,
     wheel_fits,
@@ -154,6 +155,11 @@ def run(*args: str, cwd: Path, env: dict[str, str] | None = None) -> None:
     assert out.returncode == 0, out.stderr[-2000:]
 
 
+def attempt_scratch(cache: DepCache, name: str) -> Path:
+    """Per-attempt scratch under the store, as the worker uses in production."""
+    return cache.root / "scratch" / name
+
+
 # -- two isolated fixture installs: cold fallback, then a warm hit -------------------
 
 
@@ -170,7 +176,7 @@ def test_python_cold_install_then_isolated_warm_install(tmp_path: Path) -> None:
     # Task A: nothing cached, so the install falls back to its own source.
     ws_a = tmp_path / "task-a"
     write_uv_lock(ws_a, wheel)
-    a = cache.prepare(SCOPE, ws_a, tmp_path / "scratch/a")
+    a = cache.prepare(SCOPE, ws_a, attempt_scratch(cache, "a"))
     assert (len(a.report.hits), len(a.report.misses)) == (0, 1)
     install_python(ws_a, a.env(), find_links=origin)
     shutil.copy(
@@ -186,7 +192,7 @@ def test_python_cold_install_then_isolated_warm_install(tmp_path: Path) -> None:
     write_uv_lock(ws_b, wheel)
     digest, size = sha256(wheel), wheel.stat().st_size
     shutil.rmtree(origin)
-    b = cache.prepare(SCOPE, ws_b, tmp_path / "scratch/b")
+    b = cache.prepare(SCOPE, ws_b, attempt_scratch(cache, "b"))
     assert (len(b.report.hits), len(b.report.misses)) == (1, 0)
     install_python(ws_b, b.env(), find_links=None)
     assert b.report.bytes == size  # every byte came from the cache
@@ -221,7 +227,7 @@ def test_npm_cold_install_then_isolated_warm_install(tmp_path: Path) -> None:
 
     ws_a = tmp_path / "task-a"
     write_npm_lock(ws_a, tarball)
-    a = cache.prepare(SCOPE, ws_a, tmp_path / "scratch/a")
+    a = cache.prepare(SCOPE, ws_a, attempt_scratch(cache, "a"))
     assert (len(a.report.hits), len(a.report.misses)) == (0, 1)
     seed_npm(a.npm_cache, tarball)  # the cold download, into A's private npm cache
     run("npm", "ci", "--offline", "--no-audit", "--no-fund", cwd=ws_a, env=a.env())
@@ -232,7 +238,7 @@ def test_npm_cold_install_then_isolated_warm_install(tmp_path: Path) -> None:
     write_npm_lock(ws_b, tarball)
     size = tarball.stat().st_size
     shutil.rmtree(origin)
-    b = cache.prepare(SCOPE, ws_b, tmp_path / "scratch/b")
+    b = cache.prepare(SCOPE, ws_b, attempt_scratch(cache, "b"))
     assert (len(b.report.hits), len(b.report.misses)) == (1, 0)
     run("npm", "ci", "--offline", "--no-audit", "--no-fund", cwd=ws_b, env=b.env())
     assert b.report.bytes == size  # every byte came from the cache
@@ -253,7 +259,7 @@ def test_an_offline_miss_fails_like_an_uncached_install(tmp_path: Path) -> None:
     cache = DepCache(tmp_path / "store")
     ws = tmp_path / "task"
     write_npm_lock(ws, tarball)
-    prepared = cache.prepare(SCOPE, ws, tmp_path / "scratch/t")
+    prepared = cache.prepare(SCOPE, ws, attempt_scratch(cache, "t"))
     assert [m.filename for m in prepared.report.misses] == [tarball.name]
     out = subprocess.run(
         ["npm", "ci", "--offline", "--no-audit", "--no-fund"],
@@ -272,7 +278,7 @@ def test_an_offline_miss_fails_like_an_uncached_install(tmp_path: Path) -> None:
 def stored(cache: DepCache, scope: DepScope, tmp_path: Path, wheel: Path) -> None:
     ws = tmp_path / f"seed-{scope.key}"
     write_uv_lock(ws, wheel)
-    p = cache.prepare(scope, ws, tmp_path / f"scratch/seed-{scope.key}")
+    p = cache.prepare(scope, ws, attempt_scratch(cache, f"seed-{scope.key}"))
     shutil.copy(wheel, p.wheelhouse)
     assert cache.harvest(p, ws).admitted == 1
     cache.discard(p)
@@ -293,8 +299,8 @@ def test_blobs_never_cross_a_scope(tmp_path: Path, other: DepScope) -> None:
     stored(cache, SCOPE, tmp_path, wheel)
     ws = tmp_path / "task"
     write_uv_lock(ws, wheel)
-    assert len(cache.prepare(SCOPE, ws, tmp_path / "s1").report.hits) == 1
-    p = cache.prepare(other, ws, tmp_path / "s2")
+    assert len(cache.prepare(SCOPE, ws, attempt_scratch(cache, "s1")).report.hits) == 1
+    p = cache.prepare(other, ws, attempt_scratch(cache, "s2"))
     assert (len(p.report.hits), len(p.report.misses)) == (0, 1)
 
 
@@ -305,7 +311,7 @@ def test_a_changed_lockfile_misses_instead_of_serving_the_old_version(
     stored(cache, SCOPE, tmp_path, make_wheel(tmp_path / "o1", version="1.0.0"))
     ws = tmp_path / "task"
     write_uv_lock(ws, make_wheel(tmp_path / "o2", version="2.0.0"))
-    p = cache.prepare(SCOPE, ws, tmp_path / "s")
+    p = cache.prepare(SCOPE, ws, attempt_scratch(cache, "s"))
     assert (len(p.report.hits), len(p.report.misses)) == (0, 1)
     assert list(p.wheelhouse.iterdir()) == []
 
@@ -385,7 +391,7 @@ def test_a_corrupt_blob_is_removed_and_missed(tmp_path: Path) -> None:
     blob.write_bytes(b"tampered")
     ws = tmp_path / "task"
     write_uv_lock(ws, wheel)
-    p = cache.prepare(SCOPE, ws, tmp_path / "s")
+    p = cache.prepare(SCOPE, ws, attempt_scratch(cache, "s"))
     assert (len(p.report.hits), len(p.report.integrity_failures)) == (0, 1)
     assert not blob.exists()
     assert list(p.wheelhouse.iterdir()) == []
@@ -398,7 +404,7 @@ def test_harvest_admits_only_pinned_bytes_and_never_follows_symlinks(
     cache = DepCache(tmp_path / "store")
     ws = tmp_path / "task"
     write_uv_lock(ws, wheel)
-    p = cache.prepare(SCOPE, ws, tmp_path / "s")
+    p = cache.prepare(SCOPE, ws, attempt_scratch(cache, "s"))
     # Wrong bytes under the pinned name, an unpinned file, a symlink to the real
     # wheel outside the scratch directory, and a FIFO.
     (p.wheelhouse / wheel.name).write_bytes(b"not the wheel")
@@ -421,12 +427,12 @@ def test_a_task_rewriting_its_lockfile_cannot_poison_another_digest(
     cache = DepCache(tmp_path / "store")
     ws = tmp_path / "attacker"
     write_uv_lock(ws, evil)
-    p = cache.prepare(SCOPE, ws, tmp_path / "s")
+    p = cache.prepare(SCOPE, ws, attempt_scratch(cache, "s"))
     shutil.copy(evil, p.wheelhouse)
     assert cache.harvest(p, ws).admitted == 1
     victim = tmp_path / "victim"
     write_uv_lock(victim, good)
-    v = cache.prepare(SCOPE, victim, tmp_path / "v")
+    v = cache.prepare(SCOPE, victim, attempt_scratch(cache, "v"))
     assert (len(v.report.hits), len(v.report.misses)) == (0, 1)
 
 
@@ -440,7 +446,7 @@ def test_concurrent_writers_leave_one_verified_blob_per_digest(tmp_path: Path) -
     def one(n: int) -> int:
         ws = tmp_path / f"ws{n}"
         write_uv_lock(ws, *wheels)
-        p = cache.prepare(SCOPE, ws, tmp_path / f"scratch/{n}")
+        p = cache.prepare(SCOPE, ws, attempt_scratch(cache, str(n)))
         for w in wheels:
             shutil.copy(w, p.wheelhouse)
         admitted = cache.harvest(p, ws).admitted
@@ -470,7 +476,7 @@ def test_quota_evicts_least_recently_used_and_caps_one_blob(tmp_path: Path) -> N
     small = DepCache(tmp_path / "store2", max_blob_bytes=size - 1)
     ws = tmp_path / "big"
     write_uv_lock(ws, wheels[0])
-    p = small.prepare(SCOPE, ws, tmp_path / "sbig")
+    p = small.prepare(SCOPE, ws, attempt_scratch(small, "sbig"))
     shutil.copy(wheels[0], p.wheelhouse)
     assert small.harvest(p, ws).admitted == 0
 
@@ -483,3 +489,94 @@ def test_the_store_may_not_overlap_the_mounted_workspaces_root(tmp_path: Path) -
             from_env({"ARGUS_DEP_CACHE_DIR": str(bad)}, str(root))
     ok = from_env({"ARGUS_DEP_CACHE_DIR": str(tmp_path / "dep-cache")}, str(root))
     assert ok is not None
+
+
+# -- host store trust (dependency-cache spec 3.7) ------------------------------------
+
+
+def _private_store(tmp_path: Path, name: str = "store") -> Path:
+    store = tmp_path / name
+    store.mkdir(mode=0o700)
+    return store
+
+
+def test_host_trust_is_revalidated_and_reuse_still_hits(tmp_path: Path) -> None:
+    wheel = make_wheel(tmp_path / "origin")
+    cache = DepCache(_private_store(tmp_path))
+    stored(cache, SCOPE, tmp_path, wheel)
+    ws = tmp_path / "task"
+    write_uv_lock(ws, wheel)
+    assert len(cache.prepare(SCOPE, ws, attempt_scratch(cache, "s1")).report.hits) == 1
+    assert len(cache.prepare(SCOPE, ws, attempt_scratch(cache, "s2")).report.hits) == 1
+
+
+def test_a_world_writable_ancestor_refuses_the_store(tmp_path: Path) -> None:
+    safe = tmp_path / "safe"
+    safe.mkdir(mode=0o700)
+    hostile = safe / "hostile"
+    hostile.mkdir(mode=0o777)
+    os.chmod(hostile, 0o777)
+    store = hostile / "store"
+    store.mkdir(mode=0o700)
+    cache = DepCache(store)
+    ws = tmp_path / "ws"
+    write_uv_lock(ws, make_wheel(tmp_path / "origin"))
+    with pytest.raises(StoreUntrusted, match="ancestor"):
+        cache.prepare(SCOPE, ws, attempt_scratch(cache, "t"))
+
+
+def test_a_symlinked_store_root_refuses_use(tmp_path: Path) -> None:
+    real = _private_store(tmp_path, "real")
+    link = tmp_path / "store-link"
+    link.symlink_to(real)
+    cache = DepCache(link)
+    with pytest.raises(StoreUntrusted, match="symbolic link"):
+        cache.prepare(SCOPE, None, real / "scratch")
+
+
+def test_a_non_private_scopes_directory_refuses_use(tmp_path: Path) -> None:
+    store = _private_store(tmp_path)
+    (store / "scopes").mkdir(mode=0o755)
+    cache = DepCache(store)
+    ws = tmp_path / "ws"
+    write_uv_lock(ws, make_wheel(tmp_path / "origin"))
+    with pytest.raises(StoreUntrusted, match="scopes"):
+        cache.prepare(SCOPE, ws, store / "scratch")
+
+
+def test_a_symlinked_scope_directory_refuses_store_use(tmp_path: Path) -> None:
+    wheel = make_wheel(tmp_path / "origin")
+    store = _private_store(tmp_path)
+    cache = DepCache(store)
+    stored(cache, SCOPE, tmp_path, wheel)
+    base = cache.scope_dir(SCOPE)
+    real = base.rename(tmp_path / "scope-backing")
+    base.symlink_to(real)
+    ws = tmp_path / "task"
+    write_uv_lock(ws, wheel)
+    with pytest.raises(StoreUntrusted, match="scope"):
+        cache.prepare(SCOPE, ws, store / "scratch")
+
+
+def test_workspace_overlap_is_rechecked_on_store_use(tmp_path: Path) -> None:
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(mode=0o700)
+    store = ws_root / "dep"
+    store.mkdir(mode=0o700)
+    cache = DepCache(store, workspaces_root=ws_root)
+    with pytest.raises(StoreUntrusted, match="overlap"):
+        cache.prepare(SCOPE, ws_root / "task", store / "scratch")
+
+
+def test_scratch_outside_the_store_root_is_refused(tmp_path: Path) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    with pytest.raises(StoreUntrusted, match="escaped"):
+        cache.prepare(SCOPE, None, tmp_path / "elsewhere")
+
+
+def test_reclaim_refuses_an_untrusted_layout(tmp_path: Path) -> None:
+    store = _private_store(tmp_path)
+    (store / "scopes").mkdir(mode=0o755)
+    cache = DepCache(store)
+    with pytest.raises(StoreUntrusted, match="scopes"):
+        cache.reclaim(need_bytes=0, max_items=1, max_bytes=1, dry_run=True)

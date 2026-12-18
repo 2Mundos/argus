@@ -250,16 +250,16 @@ def _tree_bytes(top: Path) -> int:
 
 
 @asynccontextmanager
-async def _alocked(base: Path):
-    fd = await asyncio.to_thread(_acquire, base)
+async def _alocked(cache: DepCache, base: Path):
+    fd = await asyncio.to_thread(_acquire, cache, base)
     try:
         yield
     finally:
         await asyncio.to_thread(os.close, fd)
 
 
-def _acquire(base: Path) -> int:
-    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+def _acquire(cache: DepCache, base: Path) -> int:
+    cache._mkdir_private(base)
     fd = os.open(base / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     fcntl.flock(fd, fcntl.LOCK_EX)
     return fd
@@ -329,6 +329,7 @@ class DepPrep:
             )
         attempt_dir = scratch / f"{eco.id}-{digest[:12]}"
         store_src = published / adapter.store_name
+        await asyncio.to_thread(self.cache._mkdir_private, attempt_dir)
         await asyncio.to_thread(_link_copy, store_src, attempt_dir / adapter.store_name)
         log.info(
             "dependency prep: %s %s (%s) %s",
@@ -369,13 +370,13 @@ class DepPrep:
         """Seed and probe under the per-scope lock, then rename into place.
         Returns True when a concurrent preparation published first."""
         base = published.parent
-        async with _alocked(base):
+        async with _alocked(self.cache, base):
             if self._published_ok(published, digest, adapter.store_name):
                 return True
             tmp = base / "tmp"
-            tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.cache._mkdir_private(tmp)
             work = tmp / f"{digest[:12]}-{uuid.uuid4().hex}"
-            work.mkdir(mode=0o700)
+            self.cache._mkdir_private(work)
             try:
                 in_dir, out_dir = work / "input", work / "out"
                 await asyncio.to_thread(
@@ -411,7 +412,7 @@ class DepPrep:
                         f"{eco.id} prep produced no {adapter.store_name} store"
                     )
                 stage = work / "stage"
-                stage.mkdir()
+                self.cache._mkdir_private(stage)
                 os.rename(store_src, stage / adapter.store_name)
                 meta = {
                     "schema": SCHEMA,

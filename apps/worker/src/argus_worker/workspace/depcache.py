@@ -13,6 +13,7 @@ downloads anything: a miss is a cold install through the task's own network path
 import base64
 import binascii
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -43,6 +44,121 @@ _HEX = {
     "sha512": re.compile(r"^[0-9a-f]{128}$"),
 }
 _WHEEL_OS = ("win", "macosx", "linux", "manylinux", "musllinux", "any")
+_STORE_TOP = frozenset({"scopes", "scratch", "preps"})
+
+
+class StoreUntrusted(OSError):
+    """The store or one of its existing directories failed the host trust checks."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(errno.EPERM, message)
+
+
+def _worker_uid() -> int:
+    return os.getuid()
+
+
+def _owned(st: os.stat_result) -> bool:
+    me = _worker_uid()
+    return me == 0 or st.st_uid == me
+
+
+def _real_dir(st: os.stat_result) -> bool:
+    return stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+
+
+def _private_dir(st: os.stat_result) -> bool:
+    return _owned(st) and (st.st_mode & 0o077) == 0
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _assert_no_workspace_overlap(store: Path, workspaces: Path) -> None:
+    if _paths_overlap(store, workspaces):
+        raise StoreUntrusted(
+            "ARGUS_DEP_CACHE_DIR must not overlap ARGUS_WORKSPACES_ROOT: "
+            "task containers mount the workspaces root"
+        )
+
+
+def _assert_store_path(store: Path, *, workspaces: Path | None) -> None:
+    """Host trust for the store root (dependency-cache spec 3.7).
+
+    Re-run on every store use. Ancestors must be real directories that are not
+    writable by other users; the store itself must be a private directory the
+    worker owns. Nothing here follows a symlink or chmods an existing path.
+    """
+    if not store.is_absolute():
+        raise StoreUntrusted("ARGUS_DEP_CACHE_DIR must be an absolute path")
+    if workspaces is not None:
+        _assert_no_workspace_overlap(store, workspaces)
+    path = store
+    seen_root = False
+    while True:
+        try:
+            st = os.lstat(path)
+        except OSError as err:
+            if path == store and err.errno == errno.ENOENT:
+                parent = store.parent
+                if parent != store:
+                    _assert_store_path(parent, workspaces=None)
+                    try:
+                        os.mkdir(store, 0o700)
+                    except FileExistsError:
+                        pass
+                    except OSError as mkdir_err:
+                        raise StoreUntrusted(
+                            "could not create the dependency cache directory"
+                        ) from mkdir_err
+                    st = os.lstat(store)
+                else:
+                    raise StoreUntrusted(
+                        "the dependency cache directory cannot be created"
+                    ) from err
+            else:
+                raise StoreUntrusted(
+                    "the dependency cache directory is not readable"
+                ) from err
+        if stat.S_ISLNK(st.st_mode):
+            raise StoreUntrusted("the dependency cache path is a symbolic link")
+        if not stat.S_ISDIR(st.st_mode):
+            raise StoreUntrusted("the dependency cache path is not a directory")
+        if path == store:
+            if not _private_dir(st):
+                if not _owned(st):
+                    raise StoreUntrusted(
+                        "the dependency cache is not owned by the worker user"
+                    )
+                raise StoreUntrusted("the dependency cache is not private")
+            seen_root = True
+        elif st.st_mode & 0o022:
+            raise StoreUntrusted(
+                "a dependency cache ancestor is writable by other users"
+            )
+        if path == Path("/"):
+            break
+        path = path.parent
+    if not seen_root:
+        raise StoreUntrusted("the dependency cache directory could not be verified")
+
+
+def _assert_store_child(path: Path, *, what: str) -> None:
+    try:
+        st = os.lstat(path)
+    except OSError as err:
+        raise StoreUntrusted(f"the dependency cache {what} is not readable") from err
+    if stat.S_ISLNK(st.st_mode):
+        raise StoreUntrusted(f"the dependency cache {what} is a symbolic link")
+    if not stat.S_ISDIR(st.st_mode):
+        raise StoreUntrusted(f"the dependency cache {what} is not a directory")
+    if not _private_dir(st):
+        if not _owned(st):
+            raise StoreUntrusted(
+                f"the dependency cache {what} is not owned by the worker user"
+            )
+        raise StoreUntrusted(f"the dependency cache {what} is not private")
 
 
 @dataclass(frozen=True)
@@ -262,10 +378,65 @@ class DepCache:
         *,
         max_bytes: int = DEFAULT_MAX_BYTES,
         max_blob_bytes: int = DEFAULT_MAX_BLOB_BYTES,
+        workspaces_root: Path | str | None = None,
     ) -> None:
-        self.root = root
+        self.root = Path(root).expanduser()
         self.max_bytes = max_bytes
         self.max_blob_bytes = max_blob_bytes
+        self._workspaces_root = (
+            Path(workspaces_root).expanduser() if workspaces_root is not None else None
+        )
+
+    def _guard(self) -> None:
+        """Trust checks immediately before store I/O (see dependency-cache spec 3.7)."""
+        _assert_store_path(self.root, workspaces=self._workspaces_root)
+        for name in _STORE_TOP:
+            child = self.root / name
+            if child.exists() or child.is_symlink():
+                _assert_store_child(child, what=name)
+
+    def _assert_under_store(self, path: Path) -> None:
+        if not path.is_absolute():
+            raise StoreUntrusted("dependency cache paths must be absolute")
+        root = str(self.root)
+        try:
+            common = os.path.commonpath([root, str(path)])
+        except ValueError as err:
+            raise StoreUntrusted(
+                "a dependency cache operation escaped the store root"
+            ) from err
+        if common != root:
+            raise StoreUntrusted("a dependency cache operation escaped the store root")
+
+    def _assert_scope_layout(self, scope: DepScope) -> None:
+        scopes = self.root / "scopes"
+        if scopes.exists() or scopes.is_symlink():
+            _assert_store_child(scopes, what="scopes")
+        base = self.scope_dir(scope)
+        if base.exists() or base.is_symlink():
+            _assert_store_child(base, what="scope directory")
+
+    def _mkdir_private(self, path: Path) -> None:
+        """A directory under the store at mode 0700; refuse to chmod one that exists."""
+        self._assert_under_store(path)
+        if path.exists() or path.is_symlink():
+            try:
+                rel = path.relative_to(self.root).as_posix()
+            except ValueError:
+                rel = path.name
+            _assert_store_child(path, what=rel)
+            return
+        parent = path.parent
+        if parent != path and not parent.exists() and not parent.is_symlink():
+            self._mkdir_private(parent)
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            try:
+                rel = path.relative_to(self.root).as_posix()
+            except ValueError:
+                rel = path.name
+            _assert_store_child(path, what=rel)
 
     def scope_dir(self, scope: DepScope) -> Path:
         return self.root / "scopes" / scope.key
@@ -275,8 +446,12 @@ class DepCache:
 
     @contextlib.contextmanager
     def _locked(self, scope: DepScope) -> Generator[Path]:
+        self._guard()
+        self._assert_scope_layout(scope)
+        self._mkdir_private(self.root / "scopes")
         base = self.scope_dir(scope)
-        (base / "tmp").mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._mkdir_private(base)
+        self._mkdir_private(base / "tmp")
         fd = os.open(base / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -291,10 +466,13 @@ class DepCache:
     ) -> Prepared:
         """A fresh private directory holding copies of the pinned blobs the store
         has. A blob whose bytes no longer match its digest is removed and missed."""
+        self._guard()
+        self._assert_under_store(scratch)
         if scratch.exists() or scratch.is_symlink():
             _remove(scratch)
+        self._mkdir_private(scratch)
         for sub in ("wheelhouse", "npm", "pip"):
-            (scratch / sub).mkdir(parents=True, mode=0o700)
+            self._mkdir_private(scratch / sub)
         prepared = Prepared(scratch, scope, Report())
         if workspace is None:
             return prepared
@@ -303,6 +481,7 @@ class DepCache:
         return prepared
 
     def _materialize(self, prepared: Prepared, art: LockedArtifact) -> None:
+        self._assert_scope_layout(prepared.scope)
         report = prepared.report
         blob = self.blob_path(prepared.scope, art.algo, art.digest)
         if art.manager == "npm":
@@ -350,6 +529,7 @@ class DepCache:
     def harvest(self, prepared: Prepared, workspace: Path | None) -> HarvestReport:
         """Admit files from the attempt's private directory whose digest a lockfile
         pins (as read now and before the attempt), then evict to the quota."""
+        self._guard()
         result = HarvestReport()
         pinned: dict[tuple[str, str], LockedArtifact] = {
             (a.algo, a.digest): a for a in prepared.report.misses
@@ -451,6 +631,7 @@ class DepCache:
         Only a regular file at `scopes/<key>/blobs/<algo>/<digest>` whose name is a
         digest of that algorithm counts; anything else is left and counted unknown.
         Each removal holds its scope lock, the one admission and eviction take."""
+        self._guard()
         out = Reclaimed()
         blobs: list[tuple[float, str, int, Path]] = []
         scopes = self.root / "scopes"
@@ -503,6 +684,8 @@ class DepCache:
         _remove(prepared.dir)
 
     def discard_dir(self, path: Path) -> None:
+        self._guard()
+        self._assert_under_store(path)
         _remove(path)
 
 
@@ -546,9 +729,13 @@ def from_env(env: Mapping[str, str], workspaces_root: str) -> DepCache | None:
     root = (env.get("ARGUS_DEP_CACHE_DIR") or "").strip()
     if not root:
         return None
-    store = Path(root).expanduser().resolve()
-    tasks = Path(workspaces_root).expanduser().resolve()
-    if store == tasks or store.is_relative_to(tasks) or tasks.is_relative_to(store):
+    store = Path(root).expanduser()
+    tasks = Path(workspaces_root).expanduser()
+    if not store.is_absolute():
+        store = store.resolve()
+    if not tasks.is_absolute():
+        tasks = tasks.resolve()
+    if _paths_overlap(store, tasks):
         raise ValueError(
             "ARGUS_DEP_CACHE_DIR must not overlap ARGUS_WORKSPACES_ROOT: "
             "task containers mount the workspaces root"
@@ -556,4 +743,4 @@ def from_env(env: Mapping[str, str], workspaces_root: str) -> DepCache | None:
     max_bytes = int(env.get("ARGUS_DEP_CACHE_MAX_BYTES") or DEFAULT_MAX_BYTES)
     if max_bytes <= 0:
         raise ValueError("ARGUS_DEP_CACHE_MAX_BYTES must be positive")
-    return DepCache(store, max_bytes=max_bytes)
+    return DepCache(store, max_bytes=max_bytes, workspaces_root=tasks)

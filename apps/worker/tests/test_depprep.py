@@ -59,6 +59,10 @@ def _uv_workspace(tmp_path: Path) -> Path:
     return ws
 
 
+def _prep_scratch(cache: DepCache, name: str) -> Path:
+    return cache.root / "scratch" / name
+
+
 def _prep(
     tmp_path: Path, docker: FakePrepDocker, *, max_bytes: int | None = None
 ) -> tuple[DepPrep, DepCache]:
@@ -85,7 +89,7 @@ async def _prepare(
         image="agent:test",
         image_id="sha256:" + "a" * 64,
         ecosystems=ecosystems or [EcosystemRef(id="uv", lockfile="uv.lock")],
-        scratch=scratch or (tmp_path / "scratch"),
+        scratch=scratch or _prep_scratch(prep.cache, "attempt"),
     )
 
 
@@ -105,7 +109,9 @@ async def test_uv_prep_publishes_once_then_reuses(tmp_path: Path) -> None:
     runs = len(docker.prep_calls())
     assert runs == 2  # seed online, then probe with --network none
 
-    second = await _prepare(prep, tmp_path, ws, scratch=tmp_path / "scratch2")
+    second = await _prepare(
+        prep, tmp_path, ws, scratch=_prep_scratch(cache, "attempt2")
+    )
     assert second.prepared[0].reused
     assert len(docker.prep_calls()) == runs  # no new prep container
     assert cache.root.is_dir()
@@ -121,7 +127,7 @@ async def test_prep_key_changes_with_manifests_and_scope(tmp_path: Path) -> None
     (ws / "pyproject.toml").write_text(
         '[project]\nname = "y"\nrequires-python = ">=3.12"\n'
     )
-    await _prepare(prep, tmp_path, ws, scratch=tmp_path / "s2")
+    await _prepare(prep, tmp_path, ws, scratch=_prep_scratch(prep.cache, "s2"))
     assert len(docker.prep_calls()) > runs  # a changed manifest is a new key
 
     runs = len(docker.prep_calls())
@@ -130,7 +136,7 @@ async def test_prep_key_changes_with_manifests_and_scope(tmp_path: Path) -> None
         tmp_path,
         ws,
         scope=DepScope("other", "orchestrator"),
-        scratch=tmp_path / "s3",
+        scratch=_prep_scratch(prep.cache, "s3"),
     )
     assert len(docker.prep_calls()) > runs  # scopes never share a preparation
 
@@ -150,7 +156,7 @@ async def test_required_failure_fails_and_optional_failure_is_recorded(
         tmp_path,
         ws,
         ecosystems=[EcosystemRef(id="uv", lockfile="uv.lock", required=False)],
-        scratch=tmp_path / "s2",
+        scratch=_prep_scratch(prep.cache, "s2"),
     )
     assert optional.prepared == [] and not optional.failures[0].required
 
@@ -217,7 +223,7 @@ async def test_an_incomplete_published_dir_is_reprepared(tmp_path: Path) -> None
     published = next(d for d in cache.root.glob("preps/*/*/*") if len(d.name) == 64)
     (published / "meta.json").unlink()  # a crash between store and publish
     runs = len(docker.prep_calls())
-    await _prepare(prep, tmp_path, ws, scratch=tmp_path / "s2")
+    await _prepare(prep, tmp_path, ws, scratch=_prep_scratch(cache, "s2"))
     assert len(docker.prep_calls()) > runs
     meta = json.loads((published / "meta.json").read_text())
     assert meta["adapter"] == "uv" and len(meta["digest"]) == 64
@@ -231,7 +237,7 @@ async def test_quota_evicts_the_least_recent_preparation(tmp_path: Path) -> None
     (ws / "pyproject.toml").write_text(
         '[project]\nname = "z"\nrequires-python = ">=3.12"\n'
     )
-    await _prepare(prep, tmp_path, ws, scratch=tmp_path / "s2")
+    await _prepare(prep, tmp_path, ws, scratch=_prep_scratch(cache, "s2"))
     digests = [
         d
         for d in (cache.root / "preps").glob("*/*/*")
@@ -268,7 +274,7 @@ async def test_real_prep_container_seeds_an_offline_uv_cache(tmp_path: Path) -> 
         image=image,
         image_id="sha256:" + "b" * 64,
         ecosystems=[EcosystemRef(id="uv", lockfile="uv.lock")],
-        scratch=tmp_path / "scratch",
+        scratch=_prep_scratch(cache, "scratch"),
     )
     assert outcome.failures == [], outcome.failures
     env = outcome.prepared[0].env

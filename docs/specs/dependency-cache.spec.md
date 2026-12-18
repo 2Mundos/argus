@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2026-12-17
+updated: 2026-12-18
 ---
 
 # Dependency download cache for native workers
@@ -123,6 +123,39 @@ the same scope lock, below the quota.
   refuses to start otherwise.
 - `ARGUS_DEP_CACHE_MAX_BYTES`: per-scope quota, positive.
 
+## 3.7 Host store trust
+
+The dependency cache is supervisor-owned host state. Task containers never see
+the store; a hostile path on the host must not redirect reads or writes.
+
+Before every store use (`prepare`, `harvest`, `reclaim`, and discard of
+instance scratch under the store), the worker re-validates:
+
+- **Workspace overlap.** The store must not equal, contain or lie inside the
+  workspaces root (3.5).
+- **Store root.** An absolute path reached without following a symlink: every
+  ancestor is a real directory that is not group- or world-writable (`0o022`); the
+  store itself is a real directory owned by the worker user and private (`0o077`
+  clear). A missing store root is created once as `0700` only after its ancestors
+  pass; nothing chmods an existing path.
+- **Existing top-level children.** When present, each of `scopes/`, `scratch/`,
+  and `preps/` is a real private directory owned by the worker, not a symlink.
+- **Existing scope directories.** When present, each `scopes/<scope>/` in use is
+  likewise a real private directory, not a symlink.
+- **Scratch paths.** Paths passed as per-attempt scratch must stay under the
+  store root.
+
+Blob reads and harvest walks already refuse symlinks and non-regular files
+(3.1, 3.3). Admission only chmods temporaries the supervisor just created under a
+validated scope lock.
+
+**Limits.** Checks are point-in-time `lstat` walks and `O_NOFOLLOW` opens, not
+directory file descriptors held for the whole attempt. A privileged attacker who
+can swap a path between the check and an open could still redirect I/O; closing
+that gap would need held `dir_fd` operations like
+[task inputs](task-workspace.spec.md) 3.4. An operator with a briefly broken
+layout gets a logged cache miss for that attempt, not a failed task.
+
 ## 3.6 Host-prepared ecosystems (declared lockfiles)
 
 A project may declare up to one entry per approved ecosystem (`uv`, `pnpm`) in
@@ -223,6 +256,9 @@ receiving secrets.
   `uv pip install --offline --no-index` and `npm ci --offline` against the
   private copies, a stub Docker for the mount and environment, and one real
   Docker prep (seed plus `--network none` probe, then an offline session sync
-  from the attempt's cache copy in the same image).
+  from the attempt's cache copy in the same image). Host trust checks cover safe
+  and unsafe directory ownership, modes, symlinks at the store root, scope and
+  blob edges, workspace overlap at use time, and reuse across `prepare`/`harvest`;
+  not a live swap between validation and open.
 - Not verified: a real registry beyond the public index, a pnpm prep inside a
   project image, a real task container, or a fleet node.
