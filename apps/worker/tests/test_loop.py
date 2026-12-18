@@ -523,6 +523,41 @@ async def test_required_prep_failure_holds_before_any_container_starts(
     assert fake_seen  # prep ran at least once
 
 
+async def test_missing_dep_cache_ancestor_holds_required_prep(tmp_path: Path) -> None:
+    docker = PrepDocker()
+    session = ScriptedSession([done()])
+    worker, factory, resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session
+    )
+    store = tmp_path / "missing-ancestor" / "store"
+    worker.dep_cache = DepCache(store)
+    worker.dep_prep = DepPrep(worker.dep_cache, docker)
+    await worker.run()
+    assert factory.created == 0
+    assert len(resolver.holds) == 1
+    assert "ancestor" in resolver.holds[0].lower()
+
+
+async def test_missing_dep_cache_ancestor_leaves_optional_prep_cold(
+    tmp_path: Path,
+) -> None:
+    docker = PrepDocker()
+    session = ScriptedSession([done()])
+    worker, factory, resolver = _eco_worker(
+        tmp_path,
+        docker,
+        [EcosystemRef(id="uv", lockfile="uv.lock", required=False)],
+        session,
+    )
+    store = tmp_path / "missing-ancestor" / "store"
+    worker.dep_cache = DepCache(store)
+    worker.dep_prep = DepPrep(worker.dep_cache, docker)
+    await worker.run()
+    assert factory.created == 1
+    assert resolver.holds == []
+    assert session.env.get("UV_OFFLINE") is None
+
+
 async def test_untrusted_scratch_holds_required_prep(tmp_path: Path) -> None:
     docker = PrepDocker()
     session = ScriptedSession([done()])

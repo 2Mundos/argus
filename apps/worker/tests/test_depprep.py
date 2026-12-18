@@ -50,6 +50,11 @@ class FakePrepDocker:
         store = mounts["/prep/out"] / ("cache" if "uv" in script else "store")
         store.mkdir(parents=True, exist_ok=True)
         (store / "marker").write_bytes(self.payload)
+        bin_dir = store / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        tool = bin_dir / "fixture-tool"
+        tool.write_text("#!/bin/sh\nprintf prep-exec-ok\n")
+        os.chmod(tool, 0o755)
         if self.symlink_into is not None:
             (store / "hostile").symlink_to(self.symlink_into)
         return 0, "", ""
@@ -236,6 +241,19 @@ async def test_an_incomplete_published_dir_is_reprepared(tmp_path: Path) -> None
     assert len(docker.prep_calls()) > runs
     meta = json.loads((published / "meta.json").read_text())
     assert meta["adapter"] == "uv" and len(meta["digest"]) == 64
+
+
+async def test_prep_copy_keeps_bin_executables_runnable(tmp_path: Path) -> None:
+    docker = FakePrepDocker()
+    prep, _cache = _prep(tmp_path, docker)
+    ws = _uv_workspace(tmp_path)
+    outcome = await _prepare(prep, tmp_path, ws)
+    assert outcome.failures == []
+    cache_dir = Path(outcome.prepared[0].env["UV_CACHE_DIR"])
+    tool = cache_dir / "bin" / "fixture-tool"
+    assert tool.stat().st_mode & 0o111
+    ran = subprocess.run([str(tool)], capture_output=True, text=True, check=True)
+    assert ran.stdout.strip() == "prep-exec-ok"
 
 
 async def test_hostile_prep_output_leaves_no_published_key_then_clean_prep_wins(

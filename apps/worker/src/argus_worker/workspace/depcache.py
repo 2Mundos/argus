@@ -149,7 +149,16 @@ def _ancestor_ok(st: os.stat_result) -> bool:
 
 def _walk_ancestors(path: Path) -> None:
     while True:
-        st = os.lstat(path)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError as err:
+            raise StoreUntrusted(
+                "a dependency cache ancestor does not exist"
+            ) from err
+        except OSError as err:
+            raise StoreUntrusted(
+                "a dependency cache ancestor is not readable"
+            ) from err
         if not _ancestor_ok(st):
             if stat.S_ISLNK(st.st_mode):
                 raise StoreUntrusted("the dependency cache path is a symbolic link")
@@ -348,8 +357,8 @@ def _mkdir_private_openat(root: Path, rel: Path) -> None:
     if not rel.parts:
         return
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = root_fd
     try:
-        fd = root_fd
         built: list[str] = []
         for part in rel.parts:
             built.append(part)
@@ -370,17 +379,31 @@ def _mkdir_private_openat(root: Path, rel: Path) -> None:
                         raise StoreUntrusted(
                             "a dependency cache path does not resolve inside the store"
                         ) from mkdir_err
-                child = os.open(
-                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
-                )
-            if fd != root_fd:
-                os.close(fd)
-            _fstat_private_dir(child, what=what)
+                try:
+                    child = os.open(
+                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+                    )
+                except OSError as open_err:
+                    raise StoreUntrusted(
+                        "a dependency cache path does not resolve inside the store"
+                    ) from open_err
+            try:
+                if fd != root_fd:
+                    os.close(fd)
+                _fstat_private_dir(child, what=what)
+            except Exception:
+                os.close(child)
+                raise
             fd = child
+    finally:
         if fd != root_fd:
             os.close(fd)
-    finally:
         os.close(root_fd)
+
+
+def _copied_file_mode(st: os.stat_result) -> int:
+    """Owner/group/other permissions from a prep store file, never setuid/setgid/sticky."""
+    return stat.S_IMODE(st.st_mode) & 0o777
 
 
 def _assert_no_symlinks_in_tree(dir_fd: int) -> None:
@@ -405,6 +428,7 @@ def _copy_tree_at(src_fd: int, dst: Path) -> None:
             raise StoreUntrusted("prep store contains a symbolic link")
         target = dst / name
         if stat.S_ISREG(st.st_mode):
+            mode = _copied_file_mode(st)
             in_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=src_fd)
             try:
                 with (
@@ -412,6 +436,7 @@ def _copy_tree_at(src_fd: int, dst: Path) -> None:
                     open(target, "xb") as out,
                 ):
                     shutil.copyfileobj(inp, out, length=_CHUNK)
+                os.chmod(target, mode)
             except OSError:
                 raise
         elif stat.S_ISDIR(st.st_mode):

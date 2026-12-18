@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2026-12-18
+updated: 2026-12-17
 ---
 
 # Dependency download cache for native workers
@@ -145,7 +145,8 @@ re-validates:
   ancestor up to `/` is a real directory, not group- or world-writable (`0o022`),
   and owned by the worker user or the system (`uid` 0); foreign-owned ancestors
   are refused. A missing store root is created once as `0700` only after those
-  ancestor checks on its parent; nothing chmods an existing path.
+  ancestor checks on its parent (a missing ancestor is refused, not created);
+  nothing chmods an existing path.
 - **Existing top-level children.** When present, each of `scopes/`, `scratch/`,
   and `preps/` is a real private directory owned by the worker, not a symlink.
 - **Existing scope directories.** When present, each `scopes/<scope>/` in use is
@@ -161,8 +162,11 @@ re-validates:
 Blob reads walk the store with verified directory `openat` handles, open each
 blob with `O_NOFOLLOW` and `O_NONBLOCK`, and `fstat` it as a regular file before
 copying (3.1). Harvest walks already refuse symlinks and non-regular files (3.3).
-Prep-container output trees are validated the same way before publication. Admission
-only chmods temporaries the supervisor just created under a validated scope lock.
+Prep-container output trees are validated the same way before publication. Private
+copies into attempt directories preserve each regular file's permission bits
+(`0o777` mask) but never setuid, setgid, or sticky bits, so tool `bin/` entries stay
+executable without elevated privileges. Admission only chmods temporaries the
+supervisor just created under a validated scope lock.
 
 **Limits.** Checks are point-in-time `lstat` walks and `O_NOFOLLOW` opens, not
 directory file descriptors held for the whole attempt. A privileged attacker who

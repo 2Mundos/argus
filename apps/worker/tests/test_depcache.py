@@ -671,6 +671,55 @@ def _open_fd_count() -> int:
     return len(os.listdir("/proc/self/fd"))
 
 
+def test_a_missing_store_ancestor_raises_store_untrusted(tmp_path: Path) -> None:
+    store = tmp_path / "nope" / "also-missing" / "store"
+    cache = DepCache(store)
+    with pytest.raises(StoreUntrusted, match="ancestor does not exist"):
+        cache.use_store()
+
+
+def test_mkdir_private_rejected_deep_paths_do_not_leak_fds(tmp_path: Path) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    root = cache.root / "scratch" / "inst-1"
+    root.mkdir(parents=True, mode=0o700)
+    trap = root / "trap"
+    backing = tmp_path / "trap-backing"
+    backing.mkdir()
+    trap.mkdir()
+    trap.rename(backing)
+    (root / "trap").symlink_to(backing)
+    target = root / "trap" / "child" / "leaf"
+    baseline = _open_fd_count()
+    for _ in range(50):
+        with pytest.raises(StoreUntrusted):
+            cache._mkdir_private(target)
+    assert _open_fd_count() <= baseline + 3
+
+
+def test_link_prep_store_preserves_and_runs_an_executable(tmp_path: Path) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    digest = "a" * 64
+    published = cache.root / "preps" / SCOPE.key / "uv" / digest
+    published.mkdir(parents=True, mode=0o700)
+    path = published
+    while path != cache.root:
+        os.chmod(path, 0o700)
+        path = path.parent
+    cache_dir = published / "cache"
+    cache_dir.mkdir(mode=0o700)
+    tool = cache_dir / "bin" / "uv"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\nprintf link-copy-exec\n")
+    os.chmod(tool, 0o755)
+    rel = cache.prep_store_relpath(published, "cache")
+    dest = attempt_scratch(cache, "copy") / "cache"
+    cache.link_prep_store(rel, dest)
+    copied = dest / "bin" / "uv"
+    assert copied.stat().st_mode & 0o111
+    out = subprocess.run([str(copied)], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "link-copy-exec"
+
+
 def test_repeated_missing_blob_materialize_does_not_leak_fds(
     tmp_path: Path,
 ) -> None:
