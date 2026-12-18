@@ -14,7 +14,7 @@ import pytest
 from argus_core.runtime import EcosystemRef
 from argus_worker.runner import SubprocessDocker
 from argus_worker.workspace.depcache import DepCache, DepScope
-from argus_worker.workspace.depprep import DepPrep
+from argus_worker.workspace.depprep import DepPrep, _make_prep_out_dir
 
 
 class FakePrepDocker:
@@ -241,6 +241,57 @@ async def test_an_incomplete_published_dir_is_reprepared(tmp_path: Path) -> None
     assert len(docker.prep_calls()) > runs
     meta = json.loads((published / "meta.json").read_text())
     assert meta["adapter"] == "uv" and len(meta["digest"]) == 64
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root ignores directory permissions")
+@pytest.mark.parametrize("umask", [0o022, 0o077])
+def test_prep_output_dir_is_writable_by_a_distinct_uid_under_any_umask(
+    tmp_path: Path, umask: int
+) -> None:
+    """A container uid other than the worker's can write the fresh output dir."""
+    image = os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+    if shutil.which("docker") is None or (
+        subprocess.run(
+            ["docker", "image", "inspect", image], capture_output=True, check=False
+        ).returncode
+        != 0
+    ):
+        pytest.skip(reason="docker or the prep test image is not available")
+    out_dir = tmp_path / "out"
+    old = os.umask(umask)
+    try:
+        _make_prep_out_dir(out_dir)
+    finally:
+        os.umask(old)
+    assert out_dir.stat().st_mode & 0o777 == 0o777
+    uid = os.getuid() + 1
+    run = subprocess.run(
+        [
+            "docker", "run", "--rm", "--network", "none", "--read-only",
+            "--cap-drop", "ALL", "--user", f"{uid}:{uid}",
+            "-v", f"{out_dir}:/prep/out", image,
+            "sh", "-c", "mkdir /prep/out/cache && echo x > /prep/out/cache/marker",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )  # fmt: skip
+    assert run.returncode == 0, run.stderr
+    assert (out_dir / "cache" / "marker").read_text() == "x\n"
+    assert (out_dir / "cache").stat().st_uid == uid
+
+
+def test_prep_output_dir_refuses_an_existing_or_swapped_path(tmp_path: Path) -> None:
+    victim = tmp_path / "victim"
+    victim.mkdir(mode=0o700)
+    link = tmp_path / "out"
+    link.symlink_to(victim)
+    with pytest.raises(OSError):
+        _make_prep_out_dir(link)
+    assert victim.stat().st_mode & 0o777 == 0o700
 
 
 _SESSION_CONTAINER_TEST_UID = 1001

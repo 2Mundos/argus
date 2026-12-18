@@ -822,6 +822,32 @@ def test_discard_attempt_refuses_broad_paths_and_never_follows_links(
     assert (outside / "f").read_text() == "keep"
 
 
+def test_read_json_under_store_closes_every_fd_on_malformed_json(
+    tmp_path: Path,
+) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    cache.use_store()
+    folder = cache.root / "preps"
+    cache._mkdir_private(folder)
+    good = folder / "good.json"
+    good.write_text('{"a": 1}')
+    assert cache.read_json_under_store(good, what="meta") == {"a": 1}
+    bad_files = {
+        "garbage": b"{not json",
+        "list": b"[1, 2]",
+        "binary": b"\xff\xfe\x00",
+        "empty": b"",
+    }
+    for name, content in bad_files.items():
+        (folder / f"{name}.json").write_bytes(content)
+    before = sorted(os.listdir("/proc/self/fd"))
+    for _ in range(50):
+        for name in bad_files:
+            with pytest.raises(StoreUntrusted):
+                cache.read_json_under_store(folder / f"{name}.json", what="meta")
+    assert sorted(os.listdir("/proc/self/fd")) == before
+
+
 def test_session_mount_mode_widens_group_and_other_bits() -> None:
     plain = os.stat_result((0o100644, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     exec_file = os.stat_result((0o100755, 0, 0, 0, 0, 0, 0, 0, 0, 0))

@@ -666,7 +666,7 @@ async def test_attempt_cleanup_survives_adversarial_entries_after_teardown(
         seen_at_cleanup.append(fake.seen())
         return real(path)
 
-    worker.dep_cache.discard_attempt = spy  # type: ignore[method-assign]
+    worker.dep_cache.discard_attempt = spy  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
     await worker.run()
     attempt = _session_attempt(session)
     assert not attempt.exists()
@@ -718,22 +718,22 @@ async def test_cleanup_failure_never_skips_teardown_or_lease_release(
         finished_deps.append(True)
         await real_finish(*args)
 
-    worker._finish_deps = finish_deps  # type: ignore[method-assign]
+    worker._finish_deps = finish_deps  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
 
     def boom(path: Path) -> frozenset[tuple[int, int]]:
         raise RuntimeError("cleanup exploded")
 
     if failure == "discard":
-        worker.dep_cache.discard_attempt = boom  # type: ignore[method-assign]
+        worker.dep_cache.discard_attempt = boom  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
     else:
-        worker.dep_cache.discard_attempt = lambda path: frozenset({(4242, 4242)})  # type: ignore[method-assign]
+        worker.dep_cache.discard_attempt = lambda path: frozenset({(4242, 4242)})  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
 
         async def refuse(*args: str, **kw: object) -> tuple[int, str, str]:
             if "--entrypoint" in args:
                 raise DockerError("docker is gone")
             return await PrepDocker.run(docker, *args)
 
-        docker.run = refuse  # type: ignore[method-assign]
+        docker.run = refuse  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
     await worker.run()
     assert session.stopped == 1
     assert "POST /accounts/release" in fake.seen()

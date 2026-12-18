@@ -243,6 +243,25 @@ def _acquire(cache: DepCache, base: Path) -> int:
     return cache.open_directory_lock(base)
 
 
+def _make_prep_out_dir(out_dir: Path) -> None:
+    """Create the prep container's writable output dir, immune to the umask.
+
+    `mkdir(mode=0o777)` is masked by the umask, so a prep container running as a uid
+    other than the worker's could not write. Only this freshly created directory is
+    widened, through its own fd; it sits in a private per-run directory and is never
+    published (only the store the container produced is moved out of it).
+    """
+    os.mkdir(out_dir, 0o700)
+    fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid():
+            raise PrepError("the prep output directory is not owned by the worker")
+        os.fchmod(fd, 0o777)
+    finally:
+        os.close(fd)
+
+
 class DepPrep:
     """Prepares declared ecosystems into the dependency cache's store and
     hands each attempt a private copy. Reuses the cache's root and quota."""
@@ -378,7 +397,7 @@ class DepPrep:
                     symlinks=True,
                     ignore=_ignore_input,
                 )
-                out_dir.mkdir(parents=True, mode=0o777)
+                _make_prep_out_dir(out_dir)
                 rel_dir = (Path(INPUT_DIR) / eco.lockfile).parent.as_posix()
                 await self._run_prep(
                     adapter,

@@ -1140,9 +1140,9 @@ class DepCache:
                     raise StoreUntrusted(
                         f"the dependency cache {what} is not a plain file"
                     )
-                with os.fdopen(file_fd, "rb") as handle:
+                handle_fd, file_fd = file_fd, -1  # fdopen owns the fd from here
+                with os.fdopen(handle_fd, "rb") as handle:
                     parsed = json.load(handle)
-                file_fd = -1
             except (OSError, ValueError) as err:
                 raise StoreUntrusted(
                     f"the dependency cache {what} is not readable"
