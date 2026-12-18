@@ -128,22 +128,33 @@ the same scope lock, below the quota.
 The dependency cache is supervisor-owned host state. Task containers never see
 the store; a hostile path on the host must not redirect reads or writes.
 
-Before every store use (`prepare`, `harvest`, `reclaim`, and discard of
-instance scratch under the store), the worker re-validates:
+Before every store use (`prepare`, `harvest`, `reclaim`, host prep publish,
+reuse, eviction and discard of instance scratch under the store), the worker
+re-validates:
 
-- **Workspace overlap.** The store must not equal, contain or lie inside the
-  workspaces root (3.5).
-- **Store root.** An absolute path reached without following a symlink: every
-  ancestor is a real directory that is not group- or world-writable (`0o022`); the
-  store itself is a real directory owned by the worker user and private (`0o077`
-  clear). A missing store root is created once as `0700` only after its ancestors
-  pass; nothing chmods an existing path.
+- **Workspace overlap.** Configured paths must not contain `..`. Overlap is
+  judged on canonical directories: `realpath(ARGUS_WORKSPACES_ROOT)` (symlinks
+  in the workspaces path are followed for this check only) against the store
+  root, which must not itself be a symbolic link. Lexical tricks such as
+  `../` in `ARGUS_DEP_CACHE_DIR` are rejected at worker start.
+- **Store root.** An absolute path reached without following a symlink at the
+  store itself: the store is a real directory owned only by the worker user
+  (running as root is not a worker owner) and private (`0o077` clear). Each
+  ancestor up to `/` is a real directory, not group- or world-writable (`0o022`),
+  and owned by the worker user or the system (`uid` 0); foreign-owned ancestors
+  are refused. A missing store root is created once as `0700` only after those
+  ancestor checks on its parent; nothing chmods an existing path.
 - **Existing top-level children.** When present, each of `scopes/`, `scratch/`,
   and `preps/` is a real private directory owned by the worker, not a symlink.
 - **Existing scope directories.** When present, each `scopes/<scope>/` in use is
   likewise a real private directory, not a symlink.
-- **Scratch paths.** Paths passed as per-attempt scratch must stay under the
-  store root.
+- **Paths under the store.** Every path passed in or derived for I/O uses safe
+  single path components (no `.`, `..`, or separators). Scratch paths must be
+  `scratch/<instance-id>/…` with validated instance and name segments. Prep
+  publish paths are built only from validated scope keys, ecosystem ids and
+  digests. Destructive operations remove entries only through `openat` from the
+  verified store root so a symlink leaf cannot redirect deletion outside the
+  store.
 
 Blob reads and harvest walks already refuse symlinks and non-regular files
 (3.1, 3.3). Admission only chmods temporaries the supervisor just created under a

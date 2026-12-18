@@ -59,8 +59,8 @@ def _uv_workspace(tmp_path: Path) -> Path:
     return ws
 
 
-def _prep_scratch(cache: DepCache, name: str) -> Path:
-    return cache.root / "scratch" / name
+def _prep_scratch(cache: DepCache, name: str, instance: str = "inst-1") -> Path:
+    return cache.root / "scratch" / instance / name
 
 
 def _prep(

@@ -274,7 +274,7 @@ class DepPrep:
         self.docker = docker
 
     def published_dir(self, scope: DepScope, eco_id: str, digest: str) -> Path:
-        return self.cache.root / "preps" / scope.key / eco_id / digest
+        return self.cache.prep_dir(scope, eco_id, digest)
 
     async def prepare(
         self,
@@ -286,6 +286,7 @@ class DepPrep:
         ecosystems: Sequence[EcosystemRef],
         scratch: Path,
     ) -> PrepOutcome:
+        self.cache.assert_scratch(scratch)
         outcome = PrepOutcome(prepared=[], failures=[])
         for eco in ecosystems:
             try:
@@ -346,13 +347,22 @@ class DepPrep:
             reused=reused,
         )
 
-    @staticmethod
-    def _published_ok(published: Path, digest: str, store_name: str) -> bool:
+    def _published_ok(self, published: Path, digest: str, store_name: str) -> bool:
+        try:
+            self.cache.use_store()
+            rel = self.cache._assert_under_store(published)
+            if not rel.parts or rel.parts[0] != "preps":
+                return False
+            self.cache._verify_exists_under(published)
+        except OSError:
+            return False
         if not (published / store_name).is_dir():
             return False
         try:
-            meta = json.loads((published / "meta.json").read_text())
-        except (OSError, ValueError):
+            meta = self.cache.read_json_under_store(
+                published / "meta.json", what="prep metadata"
+            )
+        except OSError:
             return False
         return meta.get("digest") == digest and meta.get("schema") == SCHEMA
 
@@ -427,16 +437,17 @@ class DepPrep:
                 if self._published_ok(published, digest, adapter.store_name):
                     return True
                 if await asyncio.to_thread(published.exists):
-                    shutil.rmtree(published, ignore_errors=True)
+                    await asyncio.to_thread(self.cache.remove_under_store, published)
                 os.rename(stage, published)
                 self._evict(base, published)
                 return False
             finally:
-                shutil.rmtree(work, ignore_errors=True)
+                await asyncio.to_thread(self.cache.remove_under_store, work)
 
     def _evict(self, base: Path, keep: Path) -> None:
         """Least recently published preparations go first; `keep` (the one just
         published) always stays, even when it alone exceeds the quota."""
+        self.cache.use_store()
         entries: list[tuple[float, int, Path]] = []
         for child in base.iterdir():
             if child == keep or child.name in ("tmp", ".lock") or not child.is_dir():
@@ -447,7 +458,8 @@ class DepPrep:
         for _mtime, size, path in sorted(entries):
             if total <= self.cache.max_bytes:
                 break
-            shutil.rmtree(path, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                self.cache.remove_under_store(path)
             total -= size
 
     async def _run_prep(

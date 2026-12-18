@@ -155,9 +155,9 @@ def run(*args: str, cwd: Path, env: dict[str, str] | None = None) -> None:
     assert out.returncode == 0, out.stderr[-2000:]
 
 
-def attempt_scratch(cache: DepCache, name: str) -> Path:
+def attempt_scratch(cache: DepCache, name: str, instance: str = "inst-1") -> Path:
     """Per-attempt scratch under the store, as the worker uses in production."""
-    return cache.root / "scratch" / name
+    return cache.root / "scratch" / instance / name
 
 
 # -- two isolated fixture installs: cold fallback, then a warm hit -------------------
@@ -483,6 +483,7 @@ def test_quota_evicts_least_recently_used_and_caps_one_blob(tmp_path: Path) -> N
 
 def test_the_store_may_not_overlap_the_mounted_workspaces_root(tmp_path: Path) -> None:
     root = tmp_path / "workspaces"
+    root.mkdir(mode=0o700)
     assert from_env({}, str(root)) is None
     for bad in (root, root / "cache", tmp_path):
         with pytest.raises(ValueError, match="must not overlap"):
@@ -531,7 +532,7 @@ def test_a_symlinked_store_root_refuses_use(tmp_path: Path) -> None:
     link.symlink_to(real)
     cache = DepCache(link)
     with pytest.raises(StoreUntrusted, match="symbolic link"):
-        cache.prepare(SCOPE, None, real / "scratch")
+        cache.prepare(SCOPE, None, attempt_scratch(cache, "t"))
 
 
 def test_a_non_private_scopes_directory_refuses_use(tmp_path: Path) -> None:
@@ -541,7 +542,7 @@ def test_a_non_private_scopes_directory_refuses_use(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     write_uv_lock(ws, make_wheel(tmp_path / "origin"))
     with pytest.raises(StoreUntrusted, match="scopes"):
-        cache.prepare(SCOPE, ws, store / "scratch")
+        cache.prepare(SCOPE, ws, attempt_scratch(cache, "t"))
 
 
 def test_a_symlinked_scope_directory_refuses_store_use(tmp_path: Path) -> None:
@@ -555,7 +556,7 @@ def test_a_symlinked_scope_directory_refuses_store_use(tmp_path: Path) -> None:
     ws = tmp_path / "task"
     write_uv_lock(ws, wheel)
     with pytest.raises(StoreUntrusted, match="scope"):
-        cache.prepare(SCOPE, ws, store / "scratch")
+        cache.prepare(SCOPE, ws, attempt_scratch(cache, "t"))
 
 
 def test_workspace_overlap_is_rechecked_on_store_use(tmp_path: Path) -> None:
@@ -565,7 +566,7 @@ def test_workspace_overlap_is_rechecked_on_store_use(tmp_path: Path) -> None:
     store.mkdir(mode=0o700)
     cache = DepCache(store, workspaces_root=ws_root)
     with pytest.raises(StoreUntrusted, match="overlap"):
-        cache.prepare(SCOPE, ws_root / "task", store / "scratch")
+        cache.prepare(SCOPE, ws_root / "task", attempt_scratch(cache, "t"))
 
 
 def test_scratch_outside_the_store_root_is_refused(tmp_path: Path) -> None:
@@ -580,3 +581,91 @@ def test_reclaim_refuses_an_untrusted_layout(tmp_path: Path) -> None:
     cache = DepCache(store)
     with pytest.raises(StoreUntrusted, match="scopes"):
         cache.reclaim(need_bytes=0, max_items=1, max_bytes=1, dry_run=True)
+
+
+def test_a_foreign_owned_0755_ancestor_refuses_the_store(tmp_path: Path) -> None:
+    if os.getuid() == 0:
+        pytest.skip(reason="root cannot test foreign-owned ancestors this way")
+    foreign = tmp_path / "foreign"
+    foreign.mkdir(mode=0o755)
+    try:
+        os.chown(foreign, 65534, os.getgid())
+    except OSError:
+        pytest.skip(reason="cannot chown a foreign-owned directory for this test")
+    store = foreign / "store"
+    store.mkdir(mode=0o700)
+    cache = DepCache(store)
+    ws = tmp_path / "ws"
+    write_uv_lock(ws, make_wheel(tmp_path / "origin"))
+    with pytest.raises(StoreUntrusted, match="another user"):
+        cache.prepare(SCOPE, ws, attempt_scratch(cache, "t"))
+
+
+def test_a_system_owned_parent_allows_creating_the_store(tmp_path: Path) -> None:
+    if os.getuid() == 0:
+        pytest.skip(reason="root-owned store checks differ when the worker is root")
+    parent = tmp_path / "system-parent"
+    parent.mkdir(mode=0o755)
+    os.chmod(parent, 0o755)
+    store = parent / "new-store"
+    cache = DepCache(store)
+    ws = tmp_path / "ws"
+    write_uv_lock(ws, make_wheel(tmp_path / "origin"))
+    cache.prepare(SCOPE, ws, attempt_scratch(cache, "t"))
+    assert store.is_dir() and (store.stat().st_mode & 0o077) == 0
+
+
+def test_workspace_symlink_alias_is_detected_as_overlap(tmp_path: Path) -> None:
+    real_ws = tmp_path / "real-ws"
+    real_ws.mkdir(mode=0o700)
+    alias = tmp_path / "alias-ws"
+    alias.symlink_to(real_ws)
+    store = real_ws / "dep"
+    with pytest.raises(ValueError, match="overlap"):
+        from_env({"ARGUS_DEP_CACHE_DIR": str(store)}, str(alias))
+
+
+def test_dotdot_in_config_paths_is_rejected_at_start(tmp_path: Path) -> None:
+    root = tmp_path / "workspaces"
+    root.mkdir()
+    with pytest.raises(ValueError, match="must not contain"):
+        from_env(
+            {"ARGUS_DEP_CACHE_DIR": str(root) + "/../evil-cache"},
+            str(root),
+        )
+
+
+def test_production_shaped_scratch_survives_a_child_symlink(tmp_path: Path) -> None:
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "secret").write_text("gone\n")
+    cache = DepCache(_private_store(tmp_path))
+    scratch = attempt_scratch(cache, "argus-inst-1-t1-1")
+    cache.prepare(SCOPE, None, scratch)
+    (scratch / "trap").symlink_to(victim)
+    cache.discard_dir(scratch)
+    assert scratch.exists() is False
+    assert (victim / "secret").read_text() == "gone\n"
+
+
+def test_discard_refuses_lexical_traversal(tmp_path: Path) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    evil = tmp_path / "evil"
+    evil.mkdir()
+    (evil / "marker").write_text("x\n")
+    traversal = cache.root / "scratch" / "inst-1" / ".." / ".." / "evil"
+    with pytest.raises(StoreUntrusted):
+        cache.discard_dir(traversal)
+
+
+def test_a_valid_neighbor_store_does_not_overlap(tmp_path: Path) -> None:
+    ws = tmp_path / "workspaces"
+    ws.mkdir(mode=0o700)
+    store = tmp_path / "neighbor" / "dep-cache"
+    store.parent.mkdir(parents=True, mode=0o700)
+    store.mkdir(mode=0o700)
+    cache = from_env({"ARGUS_DEP_CACHE_DIR": str(store)}, str(ws))
+    assert cache is not None
+    ws2 = tmp_path / "ws"
+    write_uv_lock(ws2, make_wheel(tmp_path / "origin"))
+    cache.prepare(SCOPE, ws2, attempt_scratch(cache, "argus-inst-1-t1-1"))
