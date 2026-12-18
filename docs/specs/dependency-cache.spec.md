@@ -188,14 +188,21 @@ mounts.
 **Attempt cleanup.** Nothing is run inside the task container, and no path the task
 can change is handed to a recursive tool. After teardown and lease release the worker
 asks docker whether the session container is stopped (`ContainerRunner.confirm_stopped`).
-Ownership is proved first: `inspect --type container` on the immutable container id
-recorded when the worker started it (by name only when the start never returned) must
-report the exact name and this instance's `argus.worker.instance` label, and the name
-must start with `argus-<instance>-`. Only then is a running container killed and
-removed, by its full id, and re-checked. No such container means nothing of ours
-runs. A foreign, unlabelled or look-alike container, an unparseable answer or an
-unreachable daemon is "not confirmed" and nothing is killed or removed. Any other quarantine key must be one of this worker's container
-names. Whether a failed quarantine, a later attempt or a restarted worker may touch
+Every destructive container step (teardown `stop`, kill, `rm -f`, the quarantine
+sweep) is anchored on the immutable container id that `docker run -d` returned when
+the worker started it, never on a name, because names are reused. Before acting,
+`inspect --type container <id>` must show that same id and this instance's
+`argus.worker.instance` label (teardown also checks the name); only then is the
+container signalled, waited on, killed or removed, by id. An id that no longer exists
+means nothing of ours runs and nothing is touched, so a replacement that reuses the
+name (foreign, or a newer attempt with the same label) is never reached. An attempt
+that never launched, or whose start never returned an id, has only a name: that name
+is looked at read-only and any container found under it is "not confirmed" and left
+alone. A foreign or unlabelled container, a mismatching id, an unparseable answer or
+an unreachable daemon is likewise "not confirmed". A quarantine group is stored under
+the exact container id, so a sweep, even after a restart, proves that id stopped (or
+gone) and nothing else. The `leftover` key, which stands for "no known id", is swept only
+when docker positively reports nothing of this instance alive. Whether a failed quarantine, a later attempt or a restarted worker may touch
 `scratch/` is decided by a fact about docker, not by process memory: recursive scratch
 cleanup, the `leftover` quarantine and its sweep run only when `docker ps` (by this
 instance's label; running, paused or restarting) positively reports nothing alive.

@@ -888,7 +888,7 @@ async def test_dead_container_cross_uid_debris_is_reowned_then_removed(
         else:  # the debris is parked in quarantine, scratch is clean again
             assert not attempt.exists()
             cache = worker.dep_cache
-            (entry,) = cache.quarantine_entries("inst-1", docker.container)
+            (entry,) = cache.quarantine_entries("inst-1", docker.last_id)
             assert entry.is_dir()
             cache.discard_dir(cache.root / "scratch" / "inst-1")  # no longer poisoned
     finally:
@@ -937,16 +937,21 @@ class StateDocker(PrepDocker):
             self.calls.append(args)
             if self.ps_fails:
                 raise DockerError("docker daemon is gone")
-            return 0, ("cid123\n" if self.alive else ""), ""
-        if args[0] == "inspect" and "--type" in args and self.alive:
+            return 0, (f"{self.last_id}\n" if self.alive else ""), ""
+        if (
+            args[0] == "inspect"
+            and "--type" in args
+            and self.alive
+            and args[-1] == self.last_id
+        ):
             self.calls.append(args)
-            return 0, f"cid123|/{self.task_name}|inst-1|true\n", ""
+            return 0, f"{self.last_id}|/{self.task_name}|inst-1|true\n", ""
         if args[0] == "run" and "--label" in args and "--entrypoint" not in args:
             self.task_name = args[args.index("--name") + 1]
         if args[0] == "rm" and not self.kill_works:
             self.calls.append(args)  # `docker rm` has no effect: it stays alive
             return 0, "", ""
-        if args[0] in ("kill", "rm") and "cid123" in args and self.kill_works:
+        if args[0] in ("kill", "rm") and self.last_id in args and self.kill_works:
             self.alive = False
         if args[0] == "create" and "--entrypoint" in args:
             return await self._scrub_create(args)
@@ -1167,13 +1172,15 @@ async def test_undeletable_scratch_leftover_is_parked_not_fatal(tmp_path: Path) 
 
 
 class ForeignNamesDocker(StateDocker):
-    """Every container name that is asked about belongs to someone else."""
+    """Every container name that is asked about belongs to a running namesake."""
+
+    label = "someone-else"
 
     async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
         if args[0] == "inspect" and "--type" in args:
             self.calls.append(args)
             ref = args[-1]
-            return 0, f"{'f' * 64}|/{ref}|someone-else|true\n", ""
+            return 0, f"{'f' * 64}|/{ref}|{self.label}|true\n", ""
         return await super().run(*args)
 
 
@@ -1185,14 +1192,16 @@ def _touched(docker: StateDocker, *names: str) -> list[tuple[str, ...]]:
     ]
 
 
-async def test_never_launched_attempt_with_a_foreign_namesake_kills_nothing(
-    tmp_path: Path,
+@pytest.mark.parametrize("label", ["someone-else", "inst-1"])
+async def test_never_launched_attempt_with_a_running_namesake_kills_nothing(
+    tmp_path: Path, label: str
 ) -> None:
     """A required prep failure holds the task before any container exists; a stranger
     that happens to carry the attempt's name is neither killed nor removed, and the
     attempt's directories are quarantined rather than deleted."""
     fake = fake_with_task()
     docker = ForeignNamesDocker()
+    docker.label = label  # a foreign one, or a newer attempt of this instance
     docker.fail = True
     session = ScriptedSession([done()])
     worker, factory, resolver = _eco_worker(
@@ -1221,8 +1230,9 @@ async def test_own_container_is_removed_by_recorded_id_not_name(
         tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
     )
     await worker.run()
-    assert ("kill", "--signal", "SIGKILL", "cid123") in docker.calls
-    assert ("rm", "-f", "cid123") in docker.calls
+    assert ("rm", "-f", docker.last_id) in docker.calls
+    targets = {c[-1] for c in docker.calls if c[0] in ("kill", "rm", "stop")}
+    assert targets == {docker.last_id}  # only the recorded id, never a name
     assert worker.dep_cache.quarantine_keys("inst-1") == []  # confirmed, so deleted
     assert not _session_attempt(session).exists()
 
@@ -1244,11 +1254,13 @@ async def test_synthetic_leftover_key_never_asks_docker_about_a_namesake(
     await worker._sweep_quarantine()
     assert cache.quarantine_keys("inst-1") == []  # swept without any container proof
     assert not any(c[0] in ("inspect", "kill", "rm") for c in docker.calls)
-    # any other key must be one of ours, so a stranger's name never reaches docker
+    # a key that is not an exact container id is only swept when nothing of this
+    # instance is alive, and its text never reaches docker as a container reference
     cache.quarantine_attempt(_mk_attempt(cache, "other"), "postgres")
     await worker._sweep_quarantine()
-    assert cache.quarantine_keys("inst-1") == ["postgres"]
+    assert cache.quarantine_keys("inst-1") == []
     assert not any(c[0] in ("inspect", "kill", "rm") for c in docker.calls)
+    assert not any("postgres" in a for c in docker.calls for a in c)
 
 
 def _mk_attempt(cache: DepCache, name: str) -> Path:
@@ -1329,6 +1341,88 @@ async def test_failed_quarantine_of_a_live_container_stays_untouched_until_it_st
     await restarted._sweep_quarantine()
     assert restarted.dep_cache.quarantine_keys("inst-1") == []
     assert resolver2.holds == []
+
+
+def _destructive_targets(docker: StateDocker, start: int = 0) -> set[str]:
+    return {c[-1] for c in docker.calls[start:] if c[0] in ("kill", "rm", "stop")}
+
+
+@pytest.mark.parametrize("label", ["someone-else", "inst-1"])
+async def test_teardown_never_touches_a_replacement_that_reuses_the_name(
+    tmp_path: Path, label: str
+) -> None:
+    """The original container is gone and a running replacement (a foreign one, or
+    a newer attempt with this instance's label) carries the same name: teardown and
+    cleanup act on the original's id only, so the replacement is left alone."""
+    fake = fake_with_task()
+    docker = StateDocker()
+    session = ScriptedSession([])
+    replacement = "9" * 64
+
+    def swap() -> None:
+        del docker.by_id[docker.last_id]
+        docker.by_id[replacement] = (docker.task_name, label)
+        docker.running_ids.add(replacement)
+
+    session.steps = [Call(swap), done()]
+    worker, _factory, _resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
+    )
+    await worker.run()
+    assert session.stopped == 1
+    assert "POST /accounts/release" in fake.seen()
+    assert fake.seen()[-1] == LEAVE
+    assert replacement in docker.by_id and replacement in docker.running_ids
+    assert replacement not in _destructive_targets(docker)
+    assert docker.task_name not in _destructive_targets(docker)
+    assert not _session_attempt(session).exists()  # the original is gone: cleaned up
+
+
+@pytest.mark.parametrize("original", ["stopped", "absent", "alive"])
+async def test_quarantine_keeps_the_exact_id_and_a_restart_recovers_by_it(
+    tmp_path: Path, original: str
+) -> None:
+    fake = fake_with_task()
+    docker = StateDocker()
+    session = ScriptedSession([])
+
+    def plant() -> None:
+        _session_attempt(session).joinpath("cache", "live-write").write_text("x")
+        docker.alive = True
+        docker.kill_works = False  # the stop cannot be confirmed
+
+    session.steps = [Call(plant), done()]
+    worker, _factory, _resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
+    )
+    await worker.run()
+    original_id = docker.last_id
+    assert worker.dep_cache.quarantine_keys("inst-1") == [original_id]  # exact id
+    # later: a newer attempt reuses the name with this instance's label
+    newer = "9" * 64
+    docker.by_id[newer] = (docker.task_name, "inst-1")
+    docker.running_ids.add(newer)
+    docker.kill_works = True
+    if original == "stopped":
+        docker.alive = False
+    elif original == "absent":
+        docker.alive = False
+        del docker.by_id[original_id]
+    mark = len(docker.calls)
+    (tmp_path / "restart").mkdir()
+    restarted, _f2, _r2 = _eco_worker(
+        tmp_path / "restart", docker, [EcosystemRef(id="uv", lockfile="uv.lock")],
+        ScriptedSession([]),
+    )  # fmt: skip
+    restarted.dep_cache = DepCache(worker.dep_cache.root)
+    await restarted._sweep_quarantine()
+    if original == "alive":  # killed by its id this round; confirmed the next
+        assert restarted.dep_cache.quarantine_keys("inst-1") == [original_id]
+        await restarted._sweep_quarantine()
+    assert restarted.dep_cache.quarantine_keys("inst-1") == []  # recovered
+    assert newer in docker.by_id and newer in docker.running_ids
+    expected = {original_id} if original == "alive" else set()
+    assert _destructive_targets(docker, mark) == expected
 
 
 async def test_optional_prep_failure_runs_cold(tmp_path: Path) -> None:

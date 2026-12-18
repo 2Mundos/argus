@@ -373,18 +373,60 @@ class ContainerRunner:
             oom = state.strip() == "true"
         return ExitInfo(code, oom)
 
-    async def stop(self, name: str, grace_s: float) -> None:
-        """SIGTERM, wait up to `grace_s`, then SIGKILL, then remove."""
-        await self.docker.run("kill", "--signal", "SIGTERM", name)
+    async def _identify(
+        self, ref: str, name: str | None, *, call_timeout_s: float
+    ) -> tuple[str, str] | None:
+        """Read-only ownership proof for the container `ref` (an id): returns
+        ("absent", "") when docker says there is none, ("foreign", "") when it is not
+        provably this worker's, ("stopped"|"running", full id) when it is, and None
+        when docker cannot say. Never changes anything."""
         try:
-            await asyncio.wait_for(self.docker.run("wait", name), grace_s)
+            code, out, err = await asyncio.wait_for(
+                self.docker.run(
+                    "inspect", "--type", "container", "-f", _INSPECT_FORMAT, ref
+                ),
+                call_timeout_s,
+            )
+        except (TimeoutError, DockerError, OSError):
+            return None
+        if code != 0:
+            return ("absent", "") if "no such" in err.lower() else None
+        fields = out.strip().split("|")
+        if len(fields) != 4:
+            return ("foreign", "")
+        cid, cname, label, running = fields
+        if (
+            label != self.instance_id
+            or not cid
+            or not cid.startswith(ref)
+            or (name is not None and cname != f"/{name}")
+        ):
+            return ("foreign", "")
+        return ("running" if running != "false" else "stopped", cid)
+
+    async def stop(
+        self, container_id: str | None, grace_s: float, *, name: str | None = None
+    ) -> None:
+        """SIGTERM, wait up to `grace_s`, then SIGKILL, then remove: only the
+        container with this exact id, and only after it is proved to be ours. A
+        missing id (never launched, or a start that never returned one) or a name
+        alone is never enough to act on: names are reused."""
+        if not container_id:
+            return
+        proof = await self._identify(container_id, name, call_timeout_s=10.0)
+        if proof is None or proof[0] in ("absent", "foreign"):
+            return
+        cid = proof[1]
+        await self.docker.run("kill", "--signal", "SIGTERM", cid)
+        try:
+            await asyncio.wait_for(self.docker.run("wait", cid), grace_s)
         except TimeoutError:
-            await self.docker.run("kill", "--signal", "SIGKILL", name)
-        await self.docker.run("rm", "-f", name)
+            await self.docker.run("kill", "--signal", "SIGKILL", cid)
+        await self.docker.run("rm", "-f", cid)
 
     async def confirm_stopped(
         self,
-        name: str,
+        name: str | None = None,
         *,
         container_id: str | None = None,
         attempts: int = 3,
@@ -392,57 +434,54 @@ class ContainerRunner:
     ) -> bool:
         """True only when this worker's own container is provably not running.
 
-        Ownership is proved before anything is touched: `inspect --type container` on
-        the immutable `container_id` (or, when none was recorded because the start
-        never returned, on the name) must report the exact name or id and carry this
-        instance's label. Only then is a running container killed and removed, by its
-        full id, never by name. No container at all means nothing of ours runs. A
-        name that is not one of ours, a foreign or unlabelled container, or a docker
-        answer that cannot be parsed or obtained is "not confirmed", and nothing is
-        killed or removed.
+        Anchored on the immutable `container_id` recorded when the worker started
+        the container, never on a name. `inspect --type container <id>` must show the
+        same id and this instance's label (and `name`, when one is given); only then
+        is a running container killed and removed, by id, and re-checked. No such
+        container means nothing of ours runs. Without an id (never launched, or the
+        start never returned) only a read-only look at the name is allowed: an
+        absent name is "nothing there", anything present is "not confirmed" and is
+        left alone. A foreign or unlabelled container, an id that does not match, an
+        unparseable answer or an unreachable daemon is "not confirmed".
         """
-        if not name.startswith(f"argus-{self.instance_id}-"):
+        if name is not None and not name.startswith(f"argus-{self.instance_id}-"):
             return False
-        want_id = (container_id or "").strip()
-
-        async def ask(*args: str) -> tuple[int, str, str] | None:
-            try:
-                return await asyncio.wait_for(self.docker.run(*args), call_timeout_s)
-            except (TimeoutError, DockerError, OSError):
-                return None
-
-        for _ in range(attempts):
-            got = await ask(
-                "inspect",
-                "--type",
-                "container",
-                "-f",
-                _INSPECT_FORMAT,
-                want_id or name,
-            )
-            if got is None:
-                continue
-            code, out, err = got
-            if code != 0:
-                if "no such" in err.lower():
-                    return True
-                continue
-            fields = out.strip().split("|")
-            if len(fields) != 4:
+        want = (container_id or "").strip()
+        if not want:
+            if name is None:
                 return False
-            cid, cname, label, running = fields
-            if (
-                label != self.instance_id
-                or cname != f"/{name}"
-                or not cid
-                or (want_id and not cid.startswith(want_id))
-            ):
-                return False  # not provably ours: touch nothing
-            if running == "false":
+            proof = await self._identify_name(name, call_timeout_s)
+            return proof == "absent"
+        for _ in range(attempts):
+            proof = await self._identify(want, name, call_timeout_s=call_timeout_s)
+            if proof is None:
+                continue
+            state, cid = proof
+            if state == "absent":
                 return True
-            await ask("kill", "--signal", "SIGKILL", cid)
-            await ask("rm", "-f", cid)
+            if state == "foreign":
+                return False
+            if state == "stopped":
+                return True
+            for args in (("kill", "--signal", "SIGKILL", cid), ("rm", "-f", cid)):
+                with contextlib.suppress(TimeoutError, DockerError, OSError):
+                    await asyncio.wait_for(self.docker.run(*args), call_timeout_s)
         return False
+
+    async def _identify_name(self, name: str, call_timeout_s: float) -> str | None:
+        """Read-only: "absent" when no container carries `name`, else something else."""
+        try:
+            code, _, err = await asyncio.wait_for(
+                self.docker.run(
+                    "inspect", "--type", "container", "-f", "{{.Id}}", name
+                ),
+                call_timeout_s,
+            )
+        except (TimeoutError, DockerError, OSError):
+            return None
+        if code != 0 and "no such" in err.lower():
+            return "absent"
+        return "present"
 
     async def live_containers(
         self, *, call_timeout_s: float = 10.0

@@ -89,22 +89,50 @@ def test_the_codex_bwrap_hook_marks_the_sandbox() -> None:
     assert "ARGUS_CODEX_SANDBOX=bwrap" in args
 
 
+STOP_NAME = "argus-inst-1-task-1"
+STOP_ID = "e" * 64
+
+
+def _owned(docker: StubDocker, *, label: str = "inst-1") -> None:
+    docker.by_id[STOP_ID] = (STOP_NAME, label)
+
+
 async def test_stop_sends_sigterm_and_removes_without_sigkill_when_it_exits() -> None:
     docker = StubDocker(honors_sigterm=True)
-    await ContainerRunner(docker, "inst-1").stop("c1", 5)
-    assert docker.calls == [
-        ("kill", "--signal", "SIGTERM", "c1"),
-        ("wait", "c1"),
-        ("rm", "-f", "c1"),
-    ]
+    _owned(docker)
+    await ContainerRunner(docker, "inst-1").stop(STOP_ID, 5, name=STOP_NAME)
+    assert [c[0] for c in docker.calls] == ["inspect", "kill", "wait", "rm"]
+    assert docker.calls[1] == ("kill", "--signal", "SIGTERM", STOP_ID)
+    assert docker.calls[3] == ("rm", "-f", STOP_ID)
 
 
 async def test_stop_escalates_to_sigkill_when_sigterm_is_ignored() -> None:
     docker = StubDocker(honors_sigterm=False)
-    await ContainerRunner(docker, "inst-1").stop("c1", 0)
+    _owned(docker)
+    await ContainerRunner(docker, "inst-1").stop(STOP_ID, 0, name=STOP_NAME)
     kills = [c[2] for c in docker.calls if c[0] == "kill"]
     assert kills == ["SIGTERM", "SIGKILL"]
     assert docker.verbs()[-1] == "rm"
+    assert {c[-1] for c in docker.calls if c[0] in ("kill", "rm")} == {STOP_ID}
+
+
+@pytest.mark.parametrize("case", ["no-id", "absent", "foreign", "wrong-name"])
+async def test_stop_never_acts_without_a_verified_id(case: str) -> None:
+    """Names are reused: nothing is killed or removed unless the exact recorded id
+    exists, carries this instance's label and the expected name."""
+    docker = StubDocker()
+    runner = ContainerRunner(docker, "inst-1")
+    if case == "foreign":
+        _owned(docker, label="someone-else")
+    elif case == "wrong-name":
+        docker.by_id[STOP_ID] = ("argus-inst-1-other-9", "inst-1")
+    # a replacement carrying the attempt's name, with the same label, is running
+    docker.by_id["f" * 64] = (STOP_NAME, "inst-1")
+    docker.running_ids.add("f" * 64)
+    ref = None if case == "no-id" else STOP_ID
+    await runner.stop(ref, 0, name=STOP_NAME)
+    assert [c for c in docker.calls if c[0] in ("kill", "rm", "stop", "wait")] == []
+    assert docker.by_id["f" * 64] == (STOP_NAME, "inst-1")
 
 
 async def test_orphan_sweep_removes_only_this_instances_labelled_containers() -> None:
@@ -232,6 +260,19 @@ async def test_confirm_stopped_refuses_an_id_that_is_not_the_recorded_one() -> N
     assert docker.calls[0][-1] == CID  # asked by immutable id, not by name
 
 
+async def test_confirm_stopped_by_name_alone_never_acts_on_a_live_namesake() -> None:
+    docker = InspectDocker((0, f"{CID}|/{OWN}|inst-1|true", ""))
+    runner = ContainerRunner(docker, "inst-1")
+    assert await runner.confirm_stopped(OWN) is False  # present, id unknown
+    assert docker.destructive() == []
+    by_id = await runner.confirm_stopped(None, container_id=CID, attempts=1)
+    assert by_id is False  # running: killed by id, still not confirmed this round
+    assert docker.destructive() == [
+        ("kill", "--signal", "SIGKILL", CID),
+        ("rm", "-f", CID),
+    ]
+
+
 async def test_confirm_stopped_never_launched_means_nothing_of_ours_runs() -> None:
     docker = InspectDocker((1, "", "Error: No such container: " + OWN))
     runner = ContainerRunner(docker, "inst-1")
@@ -248,7 +289,8 @@ async def test_confirm_stopped_kills_its_own_running_container_by_full_id() -> N
         ("rm", "-f", CID),
     ]
     stopped = InspectDocker((0, f"{CID}|/{OWN}|inst-1|false", ""))
-    assert await ContainerRunner(stopped, "inst-1").confirm_stopped(OWN) is True
+    runner = ContainerRunner(stopped, "inst-1")
+    assert await runner.confirm_stopped(OWN, container_id=CID) is True
     assert stopped.destructive() == []
 
 

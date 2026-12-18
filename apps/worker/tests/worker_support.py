@@ -326,7 +326,13 @@ class StubDocker:
         self.exits: dict[str, tuple[int, bool]] = {}
         self.orphans: list[str] = []
         self._released: dict[str, asyncio.Event] = {}
-        self.owned: dict[str, str] = {}  # live container name -> instance label
+        self.by_id: dict[str, tuple[str, str]] = {}  # id -> (name, instance label)
+        self.last_id = ""
+        self.running_ids: set[str] = set()  # ids `inspect` reports as running
+        self._ids = 0
+
+    def _name(self, ref: str) -> str:
+        return self.by_id[ref][0] if ref in self.by_id else ref
 
     def _event(self, name: str) -> asyncio.Event:
         return self._released.setdefault(name, asyncio.Event())
@@ -341,29 +347,41 @@ class StubDocker:
         self.calls.append(args)
         verb = args[0]
         if verb == "run":
+            self._ids += 1
+            cid = f"{self._ids:064x}"
             if "--name" in args and "--label" in args:
                 label = args[args.index("--label") + 1].split("=", 1)[1]
-                self.owned[args[args.index("--name") + 1]] = label
-            return 0, "cid123\n", ""
+                self.by_id[cid] = (args[args.index("--name") + 1], label)
+                self.last_id = cid
+            return 0, cid + "\n", ""
         if verb == "wait":
-            name = args[1]
+            name = self._name(args[1])
             if name in self.exits:
                 return 0, str(self.exits[name][0]), ""
             await self._event(name).wait()
             return 0, "137", ""
         if verb == "kill":
             if args[2] == "SIGKILL" or self.honors_sigterm:
-                self._event(args[3]).set()
+                self._event(self._name(args[3])).set()
             return 0, "", ""
         if verb == "inspect" and "--type" in args:
             ref = args[-1]
-            name = next((n for n in self.owned if ref in (n, "cid123")), None)
-            if name is None:
+            cid = next(
+                (
+                    i
+                    for i, (n, _) in self.by_id.items()
+                    if ref == n or i.startswith(ref)
+                ),
+                None,
+            )
+            if cid is None:
                 return 1, "", f"Error: No such container: {ref}"
-            return 0, f"cid123|/{name}|{self.owned[name]}|false\n", ""
+            name, label = self.by_id[cid]
+            running = "true" if cid in self.running_ids else "false"
+            return 0, f"{cid}|/{name}|{label}|{running}\n", ""
         if verb == "rm":
-            for n in [n for n in self.owned if args[-1] in (n, "cid123")]:
-                del self.owned[n]
+            for ref in args[2:]:
+                self.by_id.pop(ref, None)
         if verb == "inspect":
             oom = self.exits.get(args[-1], (0, False))[1]
             return 0, "true" if oom else "false", ""

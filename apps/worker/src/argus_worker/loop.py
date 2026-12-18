@@ -9,6 +9,7 @@ and the lease: the worker waits for the resume steer and continues in place.
 import asyncio
 import contextlib
 import logging
+import re
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -66,6 +67,7 @@ log = logging.getLogger("argus_worker")
 
 _REOWN_ROUNDS = 3
 _LEFTOVER_KEY = "leftover"
+_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 _REOWN_TIMEOUT_S = 30
 _REOWN_CREATE_TIMEOUT_S = 20
 _REOWN_SETTLE_TIMEOUT_S = 20
@@ -185,6 +187,9 @@ class Attempt:
     task: ClaimedTask
     session: Session
     container: str
+    container_id: str | None = (
+        None  # exact id from `docker run -d`; None = not launched
+    )
     steers: asyncio.Queue[Steer] = field(default_factory=asyncio.Queue)
     lost: asyncio.Event = field(default_factory=asyncio.Event)
     resumed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -775,19 +780,19 @@ class Worker:
         if self.dep_cache is None:
             return
         stopped = False
+        cid = self._attempt_cids.pop(name, None)
+        key = cid or _LEFTOVER_KEY  # the quarantine persists the exact container id
         try:
-            stopped = await self.runner.confirm_stopped(
-                name, container_id=self._attempt_cids.pop(name, None)
-            )
+            stopped = await self.runner.confirm_stopped(name, container_id=cid)
             if not stopped:
                 log.warning("container %s is not confirmed stopped; quarantining", name)
-            await self._finish_ecosystems(preps, name, stopped)
+            await self._finish_ecosystems(preps, key, stopped)
         finally:
             if stopped:
                 await self._finish_deps(deps, workspace)
             elif deps is not None:
-                await self._quarantine(self.dep_cache, deps.dir, name)
-        await self._sweep_quarantine(skip=name)
+                await self._quarantine(self.dep_cache, deps.dir, key)
+        await self._sweep_quarantine(skip=key)
 
     async def _quarantine(self, cache: DepCache, path: Path, key: str) -> None:
         try:
@@ -796,22 +801,22 @@ class Worker:
             log.warning("quarantine of %s failed: %s", path, err)
 
     async def _finish_ecosystems(
-        self, preps: Sequence[PreparedEco], name: str, stopped: bool
+        self, preps: Sequence[PreparedEco], key: str, stopped: bool
     ) -> None:
         cache = self.dep_cache
         if cache is None:
             return
         for got in preps:
             if not stopped:
-                await self._quarantine(cache, got.attempt_dir, name)
+                await self._quarantine(cache, got.attempt_dir, key)
                 continue
             try:
-                await self._discard_attempt(cache, got.attempt_dir, name)
+                await self._discard_attempt(cache, got.attempt_dir, key)
             except Exception as err:
                 log.warning(
                     "prep attempt cleanup failed for %s: %s", got.attempt_dir, err
                 )
-                await self._quarantine(cache, got.attempt_dir, name)
+                await self._quarantine(cache, got.attempt_dir, key)
 
     async def _discard_attempt(
         self, cache: DepCache, attempt_dir: Path, key: str, *, quarantine: bool = True
@@ -866,12 +871,15 @@ class Worker:
         return True
 
     async def _quarantine_owner_gone(self, key: str) -> bool:
-        """A keyed group needs its own container proved stopped by id, label and name.
-        The synthetic `leftover` key has no container to prove, so it is only swept
-        when docker positively reports nothing of this instance alive."""
-        if key == _LEFTOVER_KEY:
-            return await self._scratch_is_idle()
-        return await self.runner.confirm_stopped(key, attempts=1, call_timeout_s=5)
+        """A group keyed by an exact container id needs that id proved stopped (by id
+        and label, never by name). Any other key (`leftover`, which stands for "no
+        known id") is only swept when docker positively reports nothing of this
+        instance alive."""
+        if _CONTAINER_ID.fullmatch(key):
+            return await self.runner.confirm_stopped(
+                None, container_id=key, attempts=1, call_timeout_s=5
+            )
+        return await self._scratch_is_idle()
 
     async def _reown_attempt(self, source: str, uid: int, gid: int) -> None:
         """`chmod -fR a+rwX` on one mounted attempt directory, as the uid that owns
@@ -1021,7 +1029,9 @@ class Worker:
                 await self._deliver_fail(task, f"container start failed: {err}")
             return
         if self._abandoned(claim):  # while the container was starting
-            await self.runner.stop(name, s.stop_grace_s)
+            await self.runner.stop(
+                self._attempt_cids.get(name), s.stop_grace_s, name=name
+            )
             await self._release(leases)
             return
         if self.project_runtime is not None and runtime_selection is not None:
@@ -1029,7 +1039,9 @@ class Worker:
                 task, name, runtime_selection
             )
             if not verified:
-                await self.runner.stop(name, s.stop_grace_s)
+                await self.runner.stop(
+                    self._attempt_cids.get(name), s.stop_grace_s, name=name
+                )
                 await self._release(leases)
                 return
 
@@ -1089,6 +1101,7 @@ class Worker:
             task=task,
             session=session,
             container=name,
+            container_id=self._attempt_cids.get(name),
             lost=claim.lost,
             engine_lease=leases["engine"],
         )
@@ -1183,7 +1196,9 @@ class Worker:
             with contextlib.suppress(Exception):
                 await cur.session.stop()
             with contextlib.suppress(Exception):
-                await self.runner.stop(cur.container, self.settings.stop_grace_s)
+                await self.runner.stop(
+                    cur.container_id, self.settings.stop_grace_s, name=cur.container
+                )
         if cur.exited is not None:
             cur.exited.cancel()
         self.current = None if self.current is cur else self.current
