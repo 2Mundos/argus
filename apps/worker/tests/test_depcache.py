@@ -678,6 +678,46 @@ def test_a_missing_store_ancestor_raises_store_untrusted(tmp_path: Path) -> None
         cache.use_store()
 
 
+def test_prep_store_symlink_cycles_are_rejected(tmp_path: Path) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    digest = "0" * 64
+    published = cache.root / "preps" / SCOPE.key / "uv" / digest
+    published.mkdir(parents=True, mode=0o700)
+    path = published
+    while path != cache.root:
+        os.chmod(path, 0o700)
+        path = path.parent
+    cache_dir = published / "cache"
+    cache_dir.mkdir(mode=0o700)
+    (cache_dir / "a").symlink_to("b")
+    (cache_dir / "b").symlink_to("a")
+    with pytest.raises(StoreUntrusted, match="cycle"):
+        cache.prep_store_relpath(published, "cache")
+
+
+def test_nested_directory_symlinks_resolve_in_store(tmp_path: Path) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    digest = "1" * 64
+    published = cache.root / "preps" / SCOPE.key / "uv" / digest
+    published.mkdir(parents=True, mode=0o700)
+    path = published
+    while path != cache.root:
+        os.chmod(path, 0o700)
+        path = path.parent
+    cache_dir = published / "cache"
+    real = cache_dir / "archive-v0" / "deadbeef"
+    real.mkdir(parents=True, mode=0o755)
+    (real / "blob").write_bytes(b"via-alias")
+    (cache_dir / "alias").symlink_to("archive-v0/deadbeef")
+    link = cache_dir / "wheels-v3" / "pypi" / "pkg"
+    link.parent.mkdir(parents=True, mode=0o755)
+    link.symlink_to("../../alias/blob")
+    rel = cache.prep_store_relpath(published, "cache")
+    dest = attempt_scratch(cache, "nested") / "cache"
+    cache.link_prep_store(rel, dest)
+    assert dest.joinpath("wheels-v3/pypi/pkg").read_bytes() == b"via-alias"
+
+
 def test_contained_uv_style_symlinks_validate_copy_and_resolve(tmp_path: Path) -> None:
     cache = DepCache(_private_store(tmp_path))
     digest = "c" * 64
@@ -784,13 +824,13 @@ def test_mkdir_private_concurrent_rejection_does_not_grow_fds(tmp_path: Path) ->
 
 @needs_uv
 def test_a_real_uv_cache_symlinks_stay_usable_after_prep_copy(tmp_path: Path) -> None:
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    (ws / "pyproject.toml").write_text(
+    seed_ws = tmp_path / "seed-ws"
+    seed_ws.mkdir()
+    (seed_ws / "pyproject.toml").write_text(
         '[project]\nname = "x"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
         'dependencies = ["packaging"]\n\n[tool.uv]\npackage = false\n'
     )
-    lock = subprocess.run(["uv", "lock"], cwd=ws, capture_output=True, text=True)
+    lock = subprocess.run(["uv", "lock"], cwd=seed_ws, capture_output=True, text=True)
     assert lock.returncode == 0, lock.stderr
     (tmp_path / "dep").mkdir()
     cache = DepCache(_private_store(tmp_path / "dep"))
@@ -803,26 +843,47 @@ def test_a_real_uv_cache_symlinks_stay_usable_after_prep_copy(tmp_path: Path) ->
         path = path.parent
     uv_cache = published / "cache"
     uv_cache.mkdir(mode=0o700)
-    sync = subprocess.run(
+    seed = subprocess.run(
         ["uv", "sync", "--cache-dir", str(uv_cache)],
-        cwd=ws,
+        cwd=seed_ws,
         capture_output=True,
         text=True,
         env={**os.environ, "UV_CACHE_DIR": str(uv_cache)},
     )
-    assert sync.returncode == 0, sync.stderr
+    assert seed.returncode == 0, seed.stderr
     assert any(p.is_symlink() for p in uv_cache.rglob("*")), "uv cache symlinks"
     rel = cache.prep_store_relpath(published, "cache")
     dest = attempt_scratch(cache, "uv-real") / "cache"
     cache.link_prep_store(rel, dest)
-    offline = subprocess.run(
+    offline_ws = tmp_path / "offline-ws"
+    shutil.copytree(seed_ws, offline_ws)
+    shutil.rmtree(offline_ws / ".venv", ignore_errors=True)
+    empty = tmp_path / "empty-cache"
+    empty.mkdir()
+    fail = subprocess.run(
+        ["uv", "sync", "--frozen", "--offline", "--cache-dir", str(empty)],
+        cwd=offline_ws,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "UV_CACHE_DIR": str(empty)},
+    )
+    assert fail.returncode != 0, fail.stdout
+    ok = subprocess.run(
         ["uv", "sync", "--frozen", "--offline", "--cache-dir", str(dest)],
-        cwd=ws,
+        cwd=offline_ws,
         capture_output=True,
         text=True,
         env={**os.environ, "UV_CACHE_DIR": str(dest)},
     )
-    assert offline.returncode == 0, offline.stderr
+    assert ok.returncode == 0, ok.stderr
+    run = subprocess.run(
+        ["uv", "run", "--frozen", "--offline", "python", "-c", "import packaging"],
+        cwd=offline_ws,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "UV_CACHE_DIR": str(dest)},
+    )
+    assert run.returncode == 0, run.stderr
 
 
 def test_link_prep_store_preserves_and_runs_an_executable(tmp_path: Path) -> None:

@@ -243,6 +243,64 @@ async def test_an_incomplete_published_dir_is_reprepared(tmp_path: Path) -> None
     assert meta["adapter"] == "uv" and len(meta["digest"]) == 64
 
 
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker not on PATH")
+def test_prep_attempt_cache_is_rw_for_container_uid_1000(tmp_path: Path) -> None:
+    """Prove uid 1000 can read/write a session-mount attempt copy on the host."""
+    if os.getuid() == 0:
+        pytest.skip(reason="root bypasses uid checks in this probe")
+    if os.getuid() == 1000:
+        pytest.skip(
+            reason="host supervisor is uid 1000; cross-uid case needs another uid"
+        )
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    cache = DepCache(store)
+    digest = "9" * 64
+    published = (
+        cache.root
+        / "preps"
+        / DepScope("demo", "orchestrator", "linux-x86_64").key
+        / "uv"
+        / digest
+    )
+    published.mkdir(parents=True, mode=0o700)
+    path = published
+    while path != cache.root:
+        os.chmod(path, 0o700)
+        path = path.parent
+    store = published / "cache"
+    store.mkdir(mode=0o700)
+    (store / "marker").write_bytes(b"x")
+    rel = cache.prep_store_relpath(published, "cache")
+    attempt = cache.root / "scratch" / "inst-1" / "probe" / "cache"
+    cache.link_prep_store(rel, attempt)
+    image = os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+    probe = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--user",
+            "1000:1000",
+            "-v",
+            f"{attempt}:/cache",
+            image,
+            "sh",
+            "-c",
+            "test -r /cache/marker && touch /cache/.uid1000probe",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert (attempt / ".uid1000probe").is_file()
+
+
 async def test_prep_copy_keeps_bin_executables_runnable(tmp_path: Path) -> None:
     docker = FakePrepDocker()
     prep, _cache = _prep(tmp_path, docker)

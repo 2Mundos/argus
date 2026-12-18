@@ -43,6 +43,9 @@ from argus_worker.workspace.depcache import (
 log = logging.getLogger("argus_worker")
 
 SCHEMA = 1  # bump when an adapter's seed/probe scripts or key parts change
+PREP_CONTAINER_UID = (
+    1000  # session task images expect this uid on bind-mounted prep trees
+)
 PREP_TIMEOUT_S = 1800
 INPUT_DIR = "/prep/input"
 OUT_DIR = "/prep/out"

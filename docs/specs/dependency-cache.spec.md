@@ -171,12 +171,18 @@ store-relative text so the attempt directory is self-contained, and preserve eac
 entry's permission bits (`0o777` mask) without setuid, setgid, or sticky. Admission
 only chmods temporaries the supervisor just created under a validated scope lock.
 
-**Prep/session UID (partial).** Prep containers run as `1000:1000`; session
-containers use the project image user (typically uid 1000) with the attempt prep
-directory bind-mounted at the same host path. Copied trees keep the supervisor's
-ownership and mirrored modes from the source store. Whether a non-1000 supervisor
-uid can use offline prep in production images is **not verified** in CI; the opt-in
-`ARGUS_DEPPREP_DOCKER_TESTS` path checks the aligned case when Docker is available.
+**Prep/session UID.** Prep containers run as `1000:1000` (`depprep`). Session
+containers use the project image user (typically uid 1000) with each
+`PreparedEco.attempt_dir` bind-mounted host path-for-path (`loop._run_in_container`;
+`UV_CACHE_DIR` points at `attempt_dir/cache` on the host). Published `preps/` stores
+stay worker-private `0700`; only **attempt copies** under `scratch/<instance>/…`
+apply `_session_mount_mode` (other read/execute on files, other `rwx` on directories
+inside the copied tree) so uid 1000 in the container can read and mutate the cache
+without chown while the store root and scratch ancestors remain `0700` on the host.
+When Docker is available, `test_prep_attempt_cache_is_rw_for_container_uid_1000` runs
+`docker run --user 1000:1000` against an attempt copy; it **skips** when the host
+supervisor is already uid 1000 (that case is covered by the real-uv/offline tests).
+Contained symlinks are resolved with a depth cap and cycle detection.
 
 **Limits.** Checks are point-in-time `lstat` walks and `O_NOFOLLOW` opens, not
 directory file descriptors held for the whole attempt. A privileged attacker who

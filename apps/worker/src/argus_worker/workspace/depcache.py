@@ -50,6 +50,9 @@ _INSTANCE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PREP_ECOS = frozenset({"uv", "pnpm"})
 _PREP_STORE_NAMES = frozenset({"cache", "store"})
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+# Must match `depprep` prep containers (`--user`); session task containers use the same uid.
+_PREP_SESSION_CONTAINER_UID = 1000
+_PREP_SYMLINK_MAX_DEPTH = 40
 
 
 class StoreUntrusted(OSError):
@@ -404,6 +407,16 @@ def _copied_file_mode(st: os.stat_result) -> int:
     return stat.S_IMODE(st.st_mode) & 0o777
 
 
+def _session_mount_mode(st: os.stat_result, *, is_dir: bool) -> int:
+    """Attempt copies bind-mounted into uid-1000 session containers (see spec 3.7)."""
+    base = _copied_file_mode(st)
+    if is_dir:
+        return (base | 0o007) & 0o777
+    if base & 0o111:
+        return (base | 0o005) & 0o777
+    return (base | 0o004) & 0o777
+
+
 def _resolve_prep_symlink_rel(parent_rel: Path, target: str) -> Path:
     """Resolved path of a relative symlink inside a prep store tree."""
     cur = parent_rel
@@ -431,36 +444,113 @@ def _dest_rel_from_symlink(
     return _resolve_prep_symlink_rel(parent_rel, target)
 
 
-def _symlink_copy_text(store_root_path: Path, parent_rel: Path, target: str) -> str:
-    dest_rel = _dest_rel_from_symlink(store_root_path, parent_rel, target)
-    link_parent = store_root_path / parent_rel if parent_rel.parts else store_root_path
-    dest_path = store_root_path / dest_rel if dest_rel.parts else store_root_path
-    return os.path.relpath(dest_path, link_parent)
-
-
-def _lstat_under_store(store_root_fd: int, rel: Path) -> os.stat_result:
+def _open_literal_dir_at_rel(store_root_fd: int, rel: Path) -> tuple[int, list[int]]:
+    """Open a path that has no symlink components, relative to the store root fd."""
     if not rel.parts:
-        return os.fstat(store_root_fd)
-    walk_fd = store_root_fd
+        return os.dup(store_root_fd), []
     to_close: list[int] = []
+    walk = store_root_fd
+    for part in rel.parts:
+        nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=walk)
+        if walk != store_root_fd:
+            to_close.append(walk)
+        walk = nxt
+    return walk, to_close
+
+
+def _resolve_contained_dir_rel(
+    store_root_fd: int,
+    store_root_path: Path,
+    dir_rel: Path,
+    *,
+    seen: frozenset[Path] | None = None,
+    depth: int = 0,
+) -> Path:
+    if depth > _PREP_SYMLINK_MAX_DEPTH:
+        raise StoreUntrusted("prep store symlink depth exceeded")
+    seen = seen or frozenset()
+    if dir_rel in seen:
+        raise StoreUntrusted("prep store symlink cycle")
+    seen = seen | {dir_rel}
+    if not dir_rel.parts:
+        return Path(".")
+    parent = Path(*dir_rel.parts[:-1]) if len(dir_rel.parts) > 1 else Path(".")
+    name = dir_rel.parts[-1]
+    resolved_parent = _resolve_contained_dir_rel(
+        store_root_fd, store_root_path, parent, seen=seen, depth=depth + 1
+    )
+    parent_fd, close = _open_literal_dir_at_rel(store_root_fd, resolved_parent)
     try:
-        for part in rel.parts[:-1]:
-            nxt = os.open(
-                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=walk_fd
+        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(name, dir_fd=parent_fd)
+            redirected = _dest_rel_from_symlink(
+                store_root_path, resolved_parent, target
             )
-            if walk_fd != store_root_fd:
-                to_close.append(walk_fd)
-            walk_fd = nxt
-        return os.stat(rel.parts[-1], dir_fd=walk_fd, follow_symlinks=False)
-    except FileNotFoundError as err:
-        raise StoreUntrusted("prep store symlink target is missing") from err
-    except OSError as err:
-        raise StoreUntrusted("prep store symlink target is not readable") from err
+            return _resolve_contained_dir_rel(
+                store_root_fd,
+                store_root_path,
+                redirected,
+                seen=seen,
+                depth=depth + 1,
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise StoreUntrusted("prep store path is not a directory")
+        return dir_rel
     finally:
-        for fd in to_close:
+        for fd in close:
             os.close(fd)
-        if walk_fd != store_root_fd:
-            os.close(walk_fd)
+        os.close(parent_fd)
+
+
+def _resolve_contained_entry_rel(
+    store_root_fd: int,
+    store_root_path: Path,
+    entry_rel: Path,
+) -> Path:
+    seen: set[Path] = set()
+    current = entry_rel
+    for _ in range(_PREP_SYMLINK_MAX_DEPTH):
+        if current in seen:
+            raise StoreUntrusted("prep store symlink cycle")
+        seen.add(current)
+        parent = Path(*current.parts[:-1]) if len(current.parts) > 1 else Path(".")
+        name = current.parts[-1]
+        resolved_parent = _resolve_contained_dir_rel(
+            store_root_fd, store_root_path, parent
+        )
+        parent_fd, close = _open_literal_dir_at_rel(store_root_fd, resolved_parent)
+        try:
+            st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if not stat.S_ISLNK(st.st_mode):
+                return current
+            target = os.readlink(name, dir_fd=parent_fd)
+            current = _dest_rel_from_symlink(store_root_path, resolved_parent, target)
+        except FileNotFoundError as err:
+            raise StoreUntrusted("prep store symlink target is missing") from err
+        except OSError as err:
+            raise StoreUntrusted("prep store symlink target is not readable") from err
+        finally:
+            for fd in close:
+                os.close(fd)
+            os.close(parent_fd)
+    raise StoreUntrusted("prep store symlink depth exceeded")
+
+
+def _entry_mode_at_rel(
+    store_root_fd: int, store_root_path: Path, entry_rel: Path
+) -> os.stat_result:
+    final = _resolve_contained_entry_rel(store_root_fd, store_root_path, entry_rel)
+    parent = Path(*final.parts[:-1]) if len(final.parts) > 1 else Path(".")
+    name = final.parts[-1]
+    resolved_parent = _resolve_contained_dir_rel(store_root_fd, store_root_path, parent)
+    parent_fd, close = _open_literal_dir_at_rel(store_root_fd, resolved_parent)
+    try:
+        return os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    finally:
+        for fd in close:
+            os.close(fd)
+        os.close(parent_fd)
 
 
 def _verify_prep_symlink(
@@ -468,9 +558,19 @@ def _verify_prep_symlink(
     store_root_path: Path,
     parent_rel: Path,
     target: str,
-) -> None:
+) -> Path:
     dest = _dest_rel_from_symlink(store_root_path, parent_rel, target)
-    _lstat_under_store(store_root_fd, dest)
+    final = _resolve_contained_entry_rel(store_root_fd, store_root_path, dest)
+    _entry_mode_at_rel(store_root_fd, store_root_path, final)
+    return final
+
+
+def _symlink_copy_text_from_final(
+    store_root_path: Path, parent_rel: Path, final_rel: Path
+) -> str:
+    link_parent = store_root_path / parent_rel if parent_rel.parts else store_root_path
+    dest_path = store_root_path / final_rel if final_rel.parts else store_root_path
+    return os.path.relpath(dest_path, link_parent)
 
 
 def _validate_prep_tree_at(
@@ -506,19 +606,27 @@ def _copy_prep_tree_at(
     dir_fd: int,
     cur_rel: Path,
     dst: Path,
+    *,
+    session_mount: bool = False,
 ) -> None:
     for name in sorted(os.listdir(dir_fd)):
         st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         target_path = dst / name
         if stat.S_ISLNK(st.st_mode):
             link_target = os.readlink(name, dir_fd=dir_fd)
-            _verify_prep_symlink(store_root_fd, store_root_path, cur_rel, link_target)
+            final = _verify_prep_symlink(
+                store_root_fd, store_root_path, cur_rel, link_target
+            )
             os.symlink(
-                _symlink_copy_text(store_root_path, cur_rel, link_target),
+                _symlink_copy_text_from_final(store_root_path, cur_rel, final),
                 target_path,
             )
         elif stat.S_ISREG(st.st_mode):
-            mode = _copied_file_mode(st)
+            mode = (
+                _session_mount_mode(st, is_dir=False)
+                if session_mount
+                else _copied_file_mode(st)
+            )
             in_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
             try:
                 with (
@@ -530,7 +638,11 @@ def _copy_prep_tree_at(
             except OSError:
                 raise
         elif stat.S_ISDIR(st.st_mode):
-            mode = _copied_file_mode(st)
+            mode = (
+                _session_mount_mode(st, is_dir=True)
+                if session_mount
+                else _copied_file_mode(st)
+            )
             target_path.mkdir(mode=mode, exist_ok=True)
             os.chmod(target_path, mode)
             sub = os.open(
@@ -543,6 +655,7 @@ def _copy_prep_tree_at(
                     sub,
                     cur_rel / name,
                     target_path,
+                    session_mount=session_mount,
                 )
             finally:
                 os.close(sub)
@@ -1005,7 +1118,14 @@ class DepCache:
         src_fd = _open_store_dir(self.root, src_rel)
         try:
             _validate_prep_tree_at(src_fd, store_root_path, src_fd, Path("."))
-            _copy_prep_tree_at(src_fd, store_root_path, src_fd, Path("."), dst)
+            _copy_prep_tree_at(
+                src_fd,
+                store_root_path,
+                src_fd,
+                Path("."),
+                dst,
+                session_mount=True,
+            )
         finally:
             os.close(src_fd)
 
