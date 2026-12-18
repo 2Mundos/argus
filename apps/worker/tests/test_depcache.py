@@ -854,6 +854,40 @@ def test_quarantine_moves_an_attempt_intact_and_refuses_bad_paths(
     assert outside.is_dir()
 
 
+def test_fence_markers_are_durable_fail_closed_and_hidden_from_entries(
+    tmp_path: Path,
+) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    cache.use_store()
+    inst = cache.root / "scratch" / "inst-1"
+    attempt = inst / "probe"
+    cache._mkdir_private(inst)
+    cache._mkdir_private(attempt)
+    t1, t2 = "a" * 32, "b" * 32
+    moved = cache.quarantine_attempt(attempt, "key1", fence_token=t1)
+    assert moved is not None
+    assert cache.quarantine_entries("inst-1", "key1") == [moved]  # no marker listed
+    assert cache.fence_tokens(moved) == [t1]
+    cache.fence_attempt(moved, "key1", t2)  # in place for an existing entry
+    assert cache.fence_tokens(moved) == [t1, t2]
+    cache.clear_fence(moved, t1)
+    assert cache.fence_tokens(moved) == [t2]
+    cache.clear_fence(moved, t2)
+    assert cache.fence_tokens(moved) == []
+    with pytest.raises(StoreUntrusted):
+        cache.fence_attempt(moved, "key1", "not-a-token")
+    marker = moved.parent / (moved.name + ".scrubfence")
+    marker.write_text("garbage\n")  # unreadable fences can never be cleared
+    assert cache.fence_tokens(moved) == ["unreadable"]
+    cache.clear_fence(moved, t1)
+    assert cache.fence_tokens(moved) == ["unreadable"]
+    marker.unlink()
+    orphan = moved.parent / "gone-1234.scrubfence"
+    orphan.write_text(t1 + "\n")  # a crash after the marker, before the move
+    cache.drop_orphan_fences("inst-1", "key1")
+    assert not orphan.exists()
+
+
 def test_read_json_under_store_closes_every_fd_on_malformed_json(
     tmp_path: Path,
 ) -> None:

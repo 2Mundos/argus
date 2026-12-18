@@ -926,6 +926,8 @@ class StateDocker(PrepDocker):
         self.create_gate: asyncio.Event | None = None
         self.late_creates = 0
         self.hang_create = False
+        self.register_on_cancel = True  # False: the abandoned create has not landed yet
+        self.pending_tokens: list[str] = []
         self._scrub_seq = 0
 
     async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
@@ -1001,12 +1003,24 @@ async def _scrub_create(
         if self.create_gate is not None:
             await self.create_gate.wait()
     except asyncio.CancelledError:
-        register()  # the daemon finishes a create whose client went away
-        self.late_creates += 1
+        if self.register_on_cancel:
+            register()  # the daemon finishes a create whose client went away
+            self.late_creates += 1
+        else:
+            self.pending_tokens.append(token)  # it may still land, any time later
         raise
     return 0, register() + "\n", ""
 
 
+def _land_late(self: StateDocker, token: str) -> str:
+    """The daemon finally completes an abandoned create (never started)."""
+    self._scrub_seq += 1
+    cid = f"scrub-{self._scrub_seq}"
+    self.scrubs[cid] = token
+    return cid
+
+
+StateDocker.land_late = _land_late  # type: ignore[attr-defined] -- split out to keep the class readable
 StateDocker._scrub_create = _scrub_create  # type: ignore[attr-defined] -- split out to keep the class readable
 
 
@@ -1423,6 +1437,127 @@ async def test_quarantine_keeps_the_exact_id_and_a_restart_recovers_by_it(
     assert newer in docker.by_id and newer in docker.running_ids
     expected = {original_id} if original == "alive" else set()
     assert _destructive_targets(docker, mark) == expected
+
+
+@pytest.mark.parametrize("lands", [True, False])
+async def test_unsettled_helper_create_fences_the_attempt_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lands: bool
+) -> None:
+    """The helper create times out and the daemon has not answered: the attempt is
+    fenced durably, nothing is mutated or deleted and no start is issued, in the same
+    worker and after a restart. Only observing the late container (removed by id,
+    never started) releases the fence; its absence never does."""
+    fake = fake_with_task()
+    docker = StateDocker()
+    docker.hang_create = True
+    docker.register_on_cancel = False
+    session = ScriptedSession([])
+    monkeypatch.setattr("argus_worker.loop._REOWN_CREATE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("argus_worker.loop._REOWN_SETTLE_TIMEOUT_S", 0.01)
+
+    def plant() -> None:
+        (_session_attempt(session) / "cache" / "sentinel").write_text("keep")
+
+    session.steps = [Call(plant), done()]
+    worker, _factory, _resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
+    )
+    cache = worker.dep_cache
+    real_discard = cache.discard_attempt
+    foreign = {"on": True}
+    discards: list[Path] = []
+
+    def discard(path: Path) -> frozenset[tuple[int, int]]:
+        discards.append(path)
+        return frozenset({(4242, 4242)}) if foreign["on"] else real_discard(path)
+
+    cache.discard_attempt = discard  # type: ignore[method-assign] -- pretend foreign debris
+    await worker.run()
+    assert session.stopped == 1
+    assert "POST /accounts/release" in fake.seen()
+    assert fake.seen()[-1] == LEAVE
+    assert not _session_attempt(session).exists()
+    (token,) = docker.pending_tokens
+    (key,) = cache.quarantine_keys("inst-1")
+    (entry,) = cache.quarantine_entries("inst-1", key)
+    assert (entry / "cache" / "sentinel").read_text() == "keep"  # untouched
+    assert cache.fence_tokens(entry) == [token]  # durable marker beside the entry
+    assert not any(c[0] == "start" for c in docker.calls)
+    mark = len(docker.calls)
+    seen_discards = len(discards)
+
+    (tmp_path / "restart").mkdir()
+    restarted, _f2, _r2 = _eco_worker(
+        tmp_path / "restart", docker, [EcosystemRef(id="uv", lockfile="uv.lock")],
+        ScriptedSession([]),
+    )  # fmt: skip
+    restarted.dep_cache = DepCache(cache.root)
+    restarted.dep_cache.discard_attempt = discard  # type: ignore[method-assign] -- same spy
+    for w in (worker, restarted):  # same worker, then a restarted one
+        await w._sweep_quarantine()
+        assert (entry / "cache" / "sentinel").read_text() == "keep"
+        assert restarted.dep_cache.fence_tokens(entry) == [token]  # absence is no proof
+        assert len(discards) == seen_discards  # not even a removal attempt
+    assert _destructive_targets(docker, mark) == set()
+    if not lands:
+        assert not any(c[0] == "start" for c in docker.calls)
+        return
+    late = docker.land_late(token)  # the daemon completes the create much later
+    foreign["on"] = False
+    await restarted._sweep_quarantine()
+    assert _destructive_targets(docker, mark) == {late}  # removed by id only
+    assert not any(c[0] == "start" for c in docker.calls)  # never started
+    assert docker.scrubs == {}
+    assert restarted.dep_cache.quarantine_keys("inst-1") == []  # released and cleaned
+
+
+@pytest.mark.parametrize("how", ["timeout", "cancel"])
+@pytest.mark.parametrize("observed", [False, True])
+async def test_unsettled_create_calls_the_fence_unless_the_container_was_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str, observed: bool
+) -> None:
+    docker = StateDocker()
+    docker.hang_create = True
+    docker.register_on_cancel = observed
+    worker = _scrub_worker(tmp_path, docker)
+    monkeypatch.setattr(
+        "argus_worker.loop._REOWN_CREATE_TIMEOUT_S", 0.01 if how == "timeout" else 60
+    )
+    monkeypatch.setattr("argus_worker.loop._REOWN_SETTLE_TIMEOUT_S", 0.01)
+    fenced: list[str] = []
+    task = asyncio.ensure_future(
+        worker._reown_attempt("/src", 1001, 1001, on_unsettled=fenced.append)
+    )
+    if how == "cancel":
+        await docker.create_started.wait()
+        task.cancel()
+    expected = asyncio.CancelledError if how == "cancel" else TimeoutError
+    with pytest.raises(expected):
+        await task
+    assert not any(c[0] == "start" for c in docker.calls)
+    if observed:  # the late create landed during settling: seen, removed, settled
+        assert fenced == [] and docker.scrubs == {}
+    else:  # unknown outcome: fenced before the exception leaves
+        assert fenced == docker.pending_tokens and len(fenced) == 1
+
+
+async def test_unpersistable_fence_blocks_scratch_in_memory(tmp_path: Path) -> None:
+    docker = StateDocker()
+    worker = _scrub_worker(tmp_path, docker)
+
+    def broken(path: Path, key: str, token: str) -> None:
+        raise OSError("disk full")
+
+    worker.dep_cache.fence_attempt = broken  # type: ignore[method-assign] -- force the failure
+    worker._fence(worker.dep_cache, Path("/x"), "k", "a" * 32)
+    assert await worker._scratch_is_idle() is False
+    task = SimpleNamespace(project="demo", prompt_trust="orchestrator")
+    assert (
+        await worker._prepare_deps(
+            task, "argus-inst-1-n-1", str(tmp_path / "workspace")
+        )
+        is None
+    )  # type: ignore[arg-type] -- minimal task stand-in
 
 
 async def test_optional_prep_failure_runs_cold(tmp_path: Path) -> None:

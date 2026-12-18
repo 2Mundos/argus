@@ -771,6 +771,47 @@ def _remove_under_store(root: Path, path: Path) -> None:
         os.close(parent_fd)
 
 
+_FENCE_SUFFIX = ".scrubfence"
+_FENCE_TOKEN = re.compile(r"[0-9a-f]{32}")
+
+
+def _append_fence(dir_fd: int, name: str, token: str) -> None:
+    """Append one token to a fence marker and make it durable (file and directory)."""
+    if not _FENCE_TOKEN.fullmatch(token):
+        raise StoreUntrusted("a fence token must be 32 hex characters")
+    fd = os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=dir_fd,
+    )
+    try:
+        os.write(fd, token.encode() + b"\n")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.fsync(dir_fd)
+
+
+def _read_fence(dir_fd: int, name: str) -> list[str]:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return ["unreadable"]
+    try:
+        raw = os.read(fd, 4096)
+    except OSError:
+        return ["unreadable"]
+    finally:
+        os.close(fd)
+    lines = [ln for ln in raw.decode(errors="replace").split() if ln]
+    if not lines or any(not _FENCE_TOKEN.fullmatch(ln) for ln in lines):
+        return ["unreadable"]  # fail closed: this fence can never be cleared
+    return lines
+
+
 def _purge_at(parent_fd: int, name: str, blockers: set[tuple[int, int]]) -> bool:
     """Remove `name` below `parent_fd`; True when it is gone.
 
@@ -1538,7 +1579,9 @@ class DepCache:
         os.close(_open_store_dir(self.root, rel))
         return str(self.root / rel)
 
-    def quarantine_attempt(self, attempt_dir: Path, key: str) -> Path | None:
+    def quarantine_attempt(
+        self, attempt_dir: Path, key: str, *, fence_token: str | None = None
+    ) -> Path | None:
         """Move an attempt copy out of `scratch/` without touching its contents.
 
         `key` is the session container's name. Nothing is read, changed or deleted
@@ -1562,12 +1605,78 @@ class DepCache:
                 if not stat.S_ISDIR(st.st_mode) or not _worker_owns(st):
                     raise StoreUntrusted("an attempt directory changed type or owner")
                 dest = f"{rel.parts[-1][:100]}-{uuid.uuid4().hex[:8]}"
+                if fence_token is not None:  # durable before the rename, never after
+                    _append_fence(dst_fd, dest + _FENCE_SUFFIX, fence_token)
                 os.rename(rel.parts[-1], dest, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
             finally:
                 os.close(dst_fd)
         finally:
             os.close(src_fd)
         return self.root / qrel / dest
+
+    def fence_attempt(self, attempt_dir: Path, key: str, token: str) -> None:
+        """Fence an attempt whose helper creation is unsettled: a scratch attempt is
+        marked and moved to quarantine, a quarantine entry is marked in place."""
+        rel = self._attempt_rel(attempt_dir)
+        if rel.parts[0] == "quarantine":
+            self.fence_entry(attempt_dir, token)
+        else:
+            self.quarantine_attempt(attempt_dir, key, fence_token=token)
+
+    def fence_entry(self, entry: Path, token: str) -> None:
+        """Durably mark a quarantined entry as fenced by an unsettled helper creation."""
+        rel = self._attempt_rel(entry)
+        if rel.parts[0] != "quarantine":
+            raise StoreUntrusted("only a quarantine entry can be fenced in place")
+        dir_fd = _open_store_dir(self.root, Path(*rel.parts[:-1]))
+        try:
+            _append_fence(dir_fd, rel.parts[-1] + _FENCE_SUFFIX, token)
+        finally:
+            os.close(dir_fd)
+
+    def fence_tokens(self, entry: Path) -> list[str]:
+        """Unsettled helper-creation tokens fencing `entry`; a marker that cannot be
+        read or parsed counts as a fence that can never be resolved."""
+        rel = self._attempt_rel(entry)
+        dir_fd = _open_store_dir(self.root, Path(*rel.parts[:-1]))
+        try:
+            return _read_fence(dir_fd, rel.parts[-1] + _FENCE_SUFFIX)
+        finally:
+            os.close(dir_fd)
+
+    def clear_fence(self, entry: Path, token: str) -> None:
+        rel = self._attempt_rel(entry)
+        dir_fd = _open_store_dir(self.root, Path(*rel.parts[:-1]))
+        name = rel.parts[-1] + _FENCE_SUFFIX
+        try:
+            have = _read_fence(dir_fd, name)
+            if "unreadable" in have:
+                return  # fail closed: a damaged marker is never rewritten
+            left = [t for t in have if t != token]
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=dir_fd)
+            for t in left:
+                _append_fence(dir_fd, name, t)
+        finally:
+            os.close(dir_fd)
+
+    def drop_orphan_fences(self, instance: str, key: str) -> None:
+        """Remove fence markers whose attempt directory no longer exists (a crash
+        between writing the marker and moving the directory): nothing is left to fence."""
+        self.use_store()
+        base = Path("quarantine", instance, key)
+        try:
+            fd = _open_store_dir(self.root, base)
+        except FileNotFoundError:
+            return
+        try:
+            names = set(os.listdir(fd))
+            for n in names:
+                if n.endswith(_FENCE_SUFFIX) and n[: -len(_FENCE_SUFFIX)] not in names:
+                    with contextlib.suppress(OSError):
+                        os.unlink(n, dir_fd=fd)
+        finally:
+            os.close(fd)
 
     def scratch_children(self, instance: str) -> list[Path]:
         self.use_store()
@@ -1582,7 +1691,11 @@ class DepCache:
     def quarantine_entries(self, instance: str, key: str) -> list[Path]:
         self.use_store()
         base = Path("quarantine", instance, key)
-        return [self.root / base / n for n in self._quarantine_names(base)]
+        return [
+            self.root / base / n
+            for n in self._quarantine_names(base)
+            if not n.endswith(_FENCE_SUFFIX)
+        ]
 
     def _quarantine_names(self, rel: Path) -> list[str]:
         try:
