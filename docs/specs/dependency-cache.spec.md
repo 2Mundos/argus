@@ -240,7 +240,9 @@ fsync fails, it is undone, no helper is created and the attempt stays untouched 
 `scratch/` for the normal idle-gated cleanup. Nothing inside a fenced entry is read,
 changed or deleted, in this worker or after a restart. Only observing the late
 container (found by its token label, removed by id, never started) releases the
-fence, by renaming the suffix back; a sweep that merely finds nothing leaves it in
+fence, by renaming the suffix back, and only once the creation is settled and a
+removal pass has confirmed no container of the token remains; a removal that times
+out, errors or is cancelled keeps the fence; a sweep that merely finds nothing leaves it in
 place, a malformed fence name never releases, and a failed release stays fenced.
 Fenced entries therefore stay until the late container appears or an operator renames
 the entry; the daemon offers no acknowledgement or idempotency key that would prove an

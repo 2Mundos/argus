@@ -929,6 +929,8 @@ class StateDocker(PrepDocker):
         self.hang_create = False
         self.register_on_cancel = True  # False: the abandoned create has not landed yet
         self.pending_tokens: list[str] = []
+        self.rm_started = asyncio.Event()
+        self.rm_mode = "ok"  # helper removal: ok | hang | error | raise
         self.on_create: Callable[[], None] | None = None
         self.on_start: Callable[[], None] | None = None
         self._scrub_seq = 0
@@ -982,6 +984,13 @@ class StateDocker(PrepDocker):
             )
         if args[0] == "rm" and args[-1] in self.scrubs:
             self.calls.append(args)
+            self.rm_started.set()
+            if self.rm_mode == "hang":
+                await asyncio.Event().wait()
+            if self.rm_mode == "raise":
+                raise DockerError("docker daemon is gone")
+            if self.rm_mode == "error":
+                return 1, "", "removal of container is already in progress"
             for cid in args[2:]:
                 self.scrubs.pop(cid, None)
                 self.running_scrubs.discard(cid)
@@ -1563,6 +1572,82 @@ async def test_unsettled_create_is_reported_unless_the_container_was_seen(
         await task
     assert not any(c[0] == "start" for c in docker.calls)
     assert state.settled is observed  # only seeing the container settles it
+
+
+@pytest.mark.parametrize("rm_mode", ["hang", "error", "raise"])
+async def test_a_helper_that_cannot_be_removed_keeps_the_fence_until_it_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rm_mode: str
+) -> None:
+    """The helper was created (so its creation is settled) but removing it times out,
+    errors or the daemon is gone: it may still mount the tree, so the fence stays,
+    nothing is read, changed or deleted, and a restart does not guess. Only when a
+    later pass removes the helper by id and confirms it gone is the fence lifted."""
+    fake = fake_with_task()
+    docker = StateDocker()
+    docker.rm_mode = rm_mode
+    docker.hang_helper = True  # the helper outlives its CLI, still mounting the tree
+    session = ScriptedSession([])
+    monkeypatch.setattr("argus_worker.loop._REOWN_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("argus_worker.loop._REOWN_REMOVE_TIMEOUT_S", 0.01)
+
+    def plant() -> None:
+        (_session_attempt(session) / "cache" / "sentinel").write_text("keep")
+
+    session.steps = [Call(plant), done()]
+    worker, foreign, asked = _fenced_worker(tmp_path, docker, session, fake)
+    cache = worker.dep_cache
+    await worker.run()
+    assert session.stopped == 1
+    assert "POST /accounts/release" in fake.seen()
+    assert fake.seen()[-1] == LEAVE
+    (key,) = cache.quarantine_keys("inst-1")
+    (entry,) = cache.quarantine_entries("inst-1", key)
+    assert cache.fence_token(entry) is not None  # the fence was not lifted
+    assert (entry / "cache" / "sentinel").read_text() == "keep"
+    assert len(asked) == 1  # the tree was never inspected or deleted again
+    (late,) = docker.scrubs  # the helper is still there, still holding the tree
+    mark = len(docker.calls)
+
+    restarted = _restart(tmp_path, docker, cache.root)
+    await restarted._sweep_quarantine()  # daemon still failing: still fenced
+    assert (entry / "cache" / "sentinel").read_text() == "keep"
+    assert cache.fence_token(entry) is not None
+    assert not any(c[0] == "start" for c in docker.calls[mark:])
+
+    docker.rm_mode = "ok"  # the daemon recovers
+    foreign["on"] = False
+    await restarted._sweep_quarantine()
+    assert docker.scrubs == {}
+    assert late in {i for c in docker.calls[mark:] if c[0] == "rm" for i in c[2:]}
+    assert restarted.dep_cache.quarantine_keys("inst-1") == []  # real recovery
+
+
+async def test_a_cancelled_removal_keeps_the_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelled while the helper removal is in flight: the fence is not lifted."""
+    docker = StateDocker()
+    docker.rm_mode = "hang"
+    docker.hang_helper = True
+    monkeypatch.setattr("argus_worker.loop._REOWN_TIMEOUT_S", 0.01)
+    session = ScriptedSession([])
+    worker, _foreign, asked = _fenced_worker(
+        tmp_path, docker, session, fake_with_task()
+    )
+    cache = worker.dep_cache
+    cache.use_store()
+    attempt = cache.root / "scratch" / "inst-1" / "c-1-preps" / "uv-abc"
+    cache._mkdir_private(attempt)
+    (attempt / "sentinel").write_text("keep")
+    task = asyncio.ensure_future(worker._discard_attempt(cache, attempt, "k" * 8))
+    await docker.rm_started.wait()  # the removal is in flight
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    (entry,) = cache.quarantine_entries("inst-1", "k" * 8)
+    assert cache.fence_token(entry) is not None
+    assert (entry / "sentinel").read_text() == "keep"
+    assert len(asked) == 1
 
 
 @pytest.mark.parametrize("failure", ["rename", "fsync"])

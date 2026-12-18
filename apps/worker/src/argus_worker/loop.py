@@ -73,6 +73,7 @@ _FENCE_HEX = re.compile(r"[0-9a-f]{32}")
 _REOWN_TIMEOUT_S = 30
 _REOWN_CREATE_TIMEOUT_S = 20
 _REOWN_SETTLE_TIMEOUT_S = 20
+_REOWN_REMOVE_TIMEOUT_S = 10
 _SCRUB_LABEL = "argus.scrub"
 _REOWN_MOUNT = "/attempt"
 
@@ -213,11 +214,14 @@ class ScrubUnsettled(TimeoutError):
 
 @dataclass
 class ScrubState:
-    """Whether one helper creation is settled: its docker client answered, or a
-    container carrying its token was observed. Unsettled means the daemon may still
-    create it later, so the fence around the attempt must stay."""
+    """Two independent facts about one helper. `settled`: its creation is known (its
+    docker client answered, or a container carrying its token was observed); unsettled
+    means the daemon may still create it later. `removed`: a removal pass completed and
+    a re-query showed no container of the token. The fence around the attempt may be
+    lifted only when both hold; a helper that may still mount the tree keeps it."""
 
     settled: bool = False
+    removed: bool = False
 
 
 class Worker:
@@ -867,7 +871,7 @@ class Worker:
                 except ScrubUnsettled:
                     return  # fenced by name: nothing may touch it until observed
                 finally:
-                    if state.settled:
+                    if state.settled and state.removed:
                         try:
                             path = await asyncio.to_thread(cache.fence_end, path, token)
                         except OSError as err:
@@ -1029,6 +1033,7 @@ class Worker:
                 )
         finally:
             seen = await asyncio.shield(self._remove_scrub(token))
+            state.removed = True  # only reached when removal was confirmed
             state.settled = state.settled or seen
             if not state.settled and not isinstance(
                 sys.exc_info()[1], asyncio.CancelledError
@@ -1057,7 +1062,8 @@ class Worker:
         seen = False
         for _ in range(3):
             code, out, _ = await asyncio.wait_for(
-                docker.run("ps", "-a", "-q", "--no-trunc", "--filter", flt), 10
+                docker.run("ps", "-a", "-q", "--no-trunc", "--filter", flt),
+                _REOWN_REMOVE_TIMEOUT_S,
             )
             if code != 0:
                 continue
@@ -1065,7 +1071,9 @@ class Worker:
             if not ids:
                 return seen
             seen = True
-            await asyncio.wait_for(docker.run("rm", "-f", *ids), 10)
+            await asyncio.wait_for(
+                docker.run("rm", "-f", *ids), _REOWN_REMOVE_TIMEOUT_S
+            )
         raise DockerError("scrub helper could not be confirmed absent")
 
     async def _run_in_container(
