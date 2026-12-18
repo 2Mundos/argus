@@ -273,8 +273,12 @@ def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
         path = path.parent
     published_cache = published / "cache"
     published_cache.mkdir(mode=0o700)
-    (published_cache / "marker").write_bytes(b"published-original")
+    published_marker = b"published-plain"
+    published_runner = b"#!/bin/sh\npublished-exec\n"
+    (published_cache / "marker").write_bytes(published_marker)
     os.chmod(published_cache / "marker", 0o644)
+    (published_cache / "runner").write_bytes(published_runner)
+    os.chmod(published_cache / "runner", 0o755)
     rel = cache.prep_store_relpath(published, "cache")
     attempt_dir = cache.root / "scratch" / "inst-1" / "probe"
     try:
@@ -285,8 +289,10 @@ def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
         )
         mount_arg = f"{attempt_dir}:{attempt_dir}"
         script = (
-            f"test -r {cache_dir}/marker && "
-            f"printf %s container-write > {cache_dir}/marker && "
+            f"test -r {cache_dir}/marker && test -x {cache_dir}/runner && "
+            f"printf %s container-plain > {cache_dir}/marker && "
+            f"printf '%s\\n' '#!/bin/sh' 'container-exec' > {cache_dir}/runner && "
+            f"test -x {cache_dir}/runner && "
             f"touch {cache_dir}/brand-new"
         )
         probe = subprocess.run(
@@ -310,9 +316,16 @@ def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
             timeout=120,
         )
         assert probe.returncode == 0, probe.stderr
-        assert (cache_dir / "marker").read_bytes() == b"container-write"
+        assert (cache_dir / "marker").read_bytes() == b"container-plain"
+        assert (cache_dir / "runner").read_bytes() == b"#!/bin/sh\ncontainer-exec\n"
         assert (cache_dir / "brand-new").is_file()
-        assert (published_cache / "marker").read_bytes() == b"published-original"
+        assert (published_cache / "marker").read_bytes() == published_marker
+        assert (published_cache / "runner").read_bytes() == published_runner
+        for path in attempt_dir.rglob("*"):
+            if path.is_file() or path.is_dir():
+                assert path.lstat().st_mode & 0o7000 == 0
+        pub_mode = published_cache.stat().st_mode & 0o777
+        assert pub_mode == 0o700
     finally:
         cache.discard_dir(attempt_dir)
 

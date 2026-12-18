@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -22,6 +23,7 @@ from argus_worker.workspace.depcache import (
     DepCache,
     DepScope,
     StoreUntrusted,
+    _session_mount_mode,
     from_env,
     locked_artifacts,
     wheel_fits,
@@ -757,7 +759,7 @@ def test_nested_directory_symlinks_resolve_in_store(tmp_path: Path) -> None:
     assert dest.joinpath("wheels-v3/pypi/pkg").read_bytes() == b"via-alias"
 
 
-def test_symlink_targets_that_traverse_a_symlink_directory_name_are_rejected(
+def test_directory_alias_symlink_chains_validate_copy_and_resolve(
     tmp_path: Path,
 ) -> None:
     cache = DepCache(_private_store(tmp_path))
@@ -771,33 +773,20 @@ def test_symlink_targets_that_traverse_a_symlink_directory_name_are_rejected(
     cache_dir = published / "cache"
     real = cache_dir / "real"
     (real / "nested").mkdir(parents=True, mode=0o755)
-    (real / "nested" / "f").write_bytes(b"secret")
+    (real / "nested" / "f").write_bytes(b"via-alias-chain")
     (cache_dir / "alias").symlink_to("real")
     wheels = cache_dir / "wheels"
     wheels.mkdir(mode=0o755)
-    (wheels / "bad").symlink_to("../alias/nested/f")
-    with pytest.raises(StoreUntrusted, match="symlinked directory name"):
-        cache.prep_store_relpath(published, "cache")
-
-
-def test_symlink_targets_may_use_the_real_directory_name(tmp_path: Path) -> None:
-    cache = DepCache(_private_store(tmp_path))
-    digest = "3" * 64
-    published = cache.root / "preps" / SCOPE.key / "uv" / digest
-    published.mkdir(parents=True, mode=0o700)
-    path = published
-    while path != cache.root:
-        os.chmod(path, 0o700)
-        path = path.parent
-    cache_dir = published / "cache"
-    real = cache_dir / "real"
-    (real / "nested").mkdir(parents=True, mode=0o755)
-    (real / "nested" / "f").write_bytes(b"ok")
-    (cache_dir / "alias").symlink_to("real")
-    wheels = cache_dir / "wheels"
-    wheels.mkdir(mode=0o755)
-    (wheels / "good").symlink_to("../real/nested/f")
-    cache.prep_store_relpath(published, "cache")
+    (wheels / "via-alias").symlink_to("../alias/nested/f")
+    rel = cache.prep_store_relpath(published, "cache")
+    dest = attempt_scratch(cache, "alias-chain") / "cache"
+    cache.link_prep_store(rel, dest)
+    assert dest.joinpath("wheels/via-alias").read_bytes() == b"via-alias-chain"
+    src_stat = (cache_dir / "real" / "nested" / "f").stat()
+    copy_stat = (dest / "real" / "nested" / "f").stat()
+    assert stat.S_IMODE(copy_stat.st_mode) == _session_mount_mode(
+        src_stat, is_dir=False
+    )
 
 
 def test_literal_dir_open_failures_do_not_leak_fds(tmp_path: Path) -> None:

@@ -415,8 +415,6 @@ def _session_mount_mode(st: os.stat_result, *, is_dir: bool) -> int:
     base = _copied_file_mode(st)
     if is_dir:
         return (base | 0o007) & 0o777
-    if base & 0o111:
-        return (base | 0o007) & 0o777
     return (base | 0o006) & 0o777
 
 
@@ -514,7 +512,9 @@ def _resolve_contained_dir_rel(
             )
         if not stat.S_ISDIR(st.st_mode):
             raise StoreUntrusted("prep store path is not a directory")
-        return dir_rel
+        if resolved_parent == Path("."):
+            return Path(name)
+        return resolved_parent / name
     finally:
         for fd in close:
             os.close(fd)
@@ -577,47 +577,6 @@ def _entry_mode_at_rel(
         os.close(parent_fd)
 
 
-def _assert_no_symlink_dir_names_in_target(
-    store_root_fd: int,
-    store_root_path: Path,
-    parent_rel: Path,
-    target: str,
-) -> None:
-    """Reject targets that traverse a symlinked directory name (e.g. alias/nested/f)."""
-    parts = Path(target).parts
-    if len(parts) <= 1:
-        return
-    current = parent_rel
-    for part in parts[:-1]:
-        if part == "..":
-            if current == Path("."):
-                raise StoreUntrusted("prep store symlink escapes the store")
-            parent = current.parent
-            current = parent if parent.parts else Path(".")
-            continue
-        if part == ".":
-            continue
-        resolved_parent = _resolve_contained_dir_rel(
-            store_root_fd, store_root_path, current
-        )
-        parent_fd, close = _open_literal_dir_at_rel(store_root_fd, resolved_parent)
-        try:
-            st = os.stat(part, dir_fd=parent_fd, follow_symlinks=False)
-            if stat.S_ISLNK(st.st_mode):
-                raise StoreUntrusted(
-                    "prep store symlink references a symlinked directory name"
-                )
-            if not stat.S_ISDIR(st.st_mode):
-                return
-        except FileNotFoundError:
-            return
-        finally:
-            for fd in close:
-                os.close(fd)
-            os.close(parent_fd)
-        current = current / part if current != Path(".") else Path(part)
-
-
 def _verify_prep_symlink(
     store_root_fd: int,
     store_root_path: Path,
@@ -625,9 +584,6 @@ def _verify_prep_symlink(
     target: str,
 ) -> Path:
     try:
-        _assert_no_symlink_dir_names_in_target(
-            store_root_fd, store_root_path, parent_rel, target
-        )
         dest = _dest_rel_from_symlink(store_root_path, parent_rel, target)
         final = _resolve_contained_entry_rel(store_root_fd, store_root_path, dest)
         _entry_mode_at_rel(store_root_fd, store_root_path, final)

@@ -178,17 +178,16 @@ containers use the project image user (typically uid 1000) with each
 `PreparedEco.attempt_dir` bind-mounted host path-for-path (`loop._run_in_container`;
 `UV_CACHE_DIR` points at `attempt_dir/cache` on the host). Published `preps/` stores
 stay worker-private `0700`; only **attempt copies** under `scratch/<instance>/…`
-apply `_session_mount_mode` (other read/write on regular files, other `rwx` on
-directories inside the copied tree) so the session uid (typically 1000) can read and
-mutate copied cache bytes without chown while published `preps/` and store roots stay
+apply `_session_mount_mode` (other read/write on regular files while preserving
+execute bits within `0o777`, other `rwx` on directories inside the copied tree) so
+the session uid (typically 1000) can read and mutate copied cache bytes—including
+`0755` executables—without chown while published `preps/` and store roots stay
 worker-private. `test_prep_attempt_cache_cross_uid_rw_on_copied_files` runs
 `docker run --user 1001:1001` with production-shaped `attempt_dir` bind mounts so a
-container uid distinct from the host owner must read, rewrite an existing `0644` file,
-and create a new one, without changing the published store tree.
-Contained symlinks are resolved with a depth cap and cycle detection. Link targets
-whose path crosses a symlinked **directory** name (for example `../alias/nested/f`
-when `alias` points at `real`) are refused; targets that use the real directory name
-(for example `../real/nested/f`) remain valid.
+container uid distinct from the host owner must rewrite existing `0644` and `0755`
+files and create a new one, without changing the published store tree.
+Contained symlinks are resolved with a depth cap and cycle detection, including
+directory-alias chains (`alias` → `real`, then `../alias/nested/f`).
 
 **Limits.** Checks are point-in-time `lstat` walks and `O_NOFOLLOW` opens, not
 directory file descriptors held for the whole attempt. A privileged attacker who
