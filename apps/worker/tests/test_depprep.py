@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from argus_core.runtime import EcosystemRef
 from argus_worker.runner import SubprocessDocker
+from argus_worker.workspace import depprep
 from argus_worker.workspace.depcache import DepCache, DepScope
 from argus_worker.workspace.depprep import DepPrep, _make_prep_out_dir
 
@@ -213,7 +214,7 @@ async def test_prep_container_is_credential_free_and_isolated(tmp_path: Path) ->
     for call in docker.prep_calls():
         flat = " ".join(call)
         assert "--read-only" in flat and "no-new-privileges" in flat
-        assert "1000:1000" in flat
+        assert f"{os.getuid()}:{os.getgid()}" in flat  # the worker's own identity
         for secret in ("TOKEN", "Bearer", "PROXY", "Authorization"):
             assert secret not in flat
         mount_args = [call[i + 1] for i, a in enumerate(call) if a == "-v"]
@@ -675,3 +676,180 @@ async def test_real_prep_container_seeds_an_offline_uv_cache(
         cache.discard_dir(prepared.attempt_dir)
         if session_ws.is_dir():
             shutil.rmtree(session_ws, ignore_errors=True)
+
+
+def test_prep_identity_is_the_workers_own_and_never_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(depprep.os, "getuid", lambda: 4242)
+    monkeypatch.setattr(depprep.os, "getgid", lambda: 4343)
+    assert depprep.prep_identity() == (4242, 4343)
+    monkeypatch.setattr(depprep.os, "getuid", lambda: 0)
+    assert depprep.prep_identity() == (1000, 1000)  # a root worker is not mirrored
+
+
+def test_prep_output_dir_stays_private_when_the_container_is_the_worker(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "out"
+    _make_prep_out_dir(out, widen=False)
+    assert (out.stat().st_mode & 0o777) == 0o700
+
+
+_REAL = pytest.mark.skipif(
+    not os.environ.get("ARGUS_DEPPREP_DOCKER_TESTS"),
+    reason="opt-in real-Docker prep test (ARGUS_DEPPREP_DOCKER_TESTS=1)",
+)
+
+
+def _real_workspace(tmp_path: Path) -> Path:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "x"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
+        'dependencies = ["packaging"]\n\n[tool.uv]\npackage = false\n'
+    )
+    lock = subprocess.run(
+        ["uv", "lock"], cwd=ws, capture_output=True, text=True, timeout=120
+    )
+    assert lock.returncode == 0, lock.stderr
+    return ws
+
+
+async def _real_prepare(prep: DepPrep, ws: Path, cache: DepCache, image: str):
+    return await prep.prepare(
+        scope=DepScope("demo", "orchestrator"),
+        workspace=ws,
+        image=image,
+        image_id="sha256:" + "b" * 64,
+        ecosystems=[EcosystemRef(id="uv", lockfile="uv.lock")],
+        scratch=_prep_scratch(cache, "scratch"),
+    )
+
+
+def _published(cache: DepCache) -> list[Path]:
+    return [
+        p for p in cache.root.glob("preps/*/uv/*") if p.name not in ("tmp", ".lock")
+    ]
+
+
+def _run_dirs(cache: DepCache) -> list[Path]:
+    return list(cache.root.glob("preps/*/uv/tmp/*"))
+
+
+def _readable_tree(root: Path) -> list[str]:
+    return [str(p) for p in root.rglob("*") if not os.access(p, os.R_OK)]
+
+
+@_REAL
+@pytest.mark.skipif(os.getuid() == 0, reason="root is not a supported prep identity")
+@pytest.mark.parametrize("umask", [0o022, 0o077])
+async def test_real_prep_publishes_and_a_distinct_session_uid_reuses_it_offline(
+    tmp_path: Path, owned_dep_cache_stores: list[Path], umask: int
+) -> None:
+    """Real container prep (seed + offline probe) under a restrictive umask, host
+    validation and publication, then a session container as a *different* uid (with
+    the host gid) running `uv sync --offline` from the attempt's private copy."""
+    ws = _real_workspace(tmp_path)
+    cache = DepCache(tmp_path / "store")
+    owned_dep_cache_stores.append(cache.root.resolve())
+    image = os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+    old = os.umask(umask)
+    try:
+        outcome = await _real_prepare(
+            DepPrep(cache, SubprocessDocker()), ws, cache, image
+        )
+    finally:
+        os.umask(old)
+    assert outcome.failures == [], outcome.failures
+    assert _readable_tree(cache.root) == []  # nothing the worker cannot read or remove
+    assert _run_dirs(cache) == []  # per-run directory removed
+    prepared = outcome.prepared[0]
+    session_ws = tmp_path / "session"
+    shutil.copytree(ws, session_ws, ignore=shutil.ignore_patterns(".venv"))
+    session_ws.chmod(0o777)
+    try:
+        run = subprocess.run(
+            [
+                "docker", "run", "--rm", "--network", "none",
+                "--user", f"{os.getuid() + 1}:{os.getgid()}",
+                "-v", f"{session_ws}:/work",
+                "-v", f"{prepared.env['UV_CACHE_DIR']}:/uvcache",
+                "-e", "UV_CACHE_DIR=/uvcache", "-e", "HOME=/tmp",
+                image, "sh", "-c",
+                "cd /work && uv sync --frozen --offline && uv run --frozen "
+                "--offline python -c 'import packaging; print(packaging.__version__)'",
+            ],
+            capture_output=True, text=True, timeout=180,
+        )  # fmt: skip
+        assert run.returncode == 0, run.stderr
+        assert run.stdout.strip()
+    finally:
+        cache.discard_dir(prepared.attempt_dir)
+        shutil.rmtree(session_ws, ignore_errors=True)
+
+
+@_REAL
+@pytest.mark.skipif(os.getuid() == 0, reason="root is not a supported prep identity")
+async def test_real_prep_with_a_foreign_uid_fails_closed_and_publishes_nothing(
+    tmp_path: Path, owned_dep_cache_stores: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mismatch this design removes: a prep container whose uid is not the
+    worker's cannot traverse the worker's private per-run directories. It must fail
+    and leave nothing published or behind (no widening of the private store)."""
+    ws = _real_workspace(tmp_path)
+    cache = DepCache(tmp_path / "store")
+    owned_dep_cache_stores.append(cache.root.resolve())
+    image = os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+    monkeypatch.setattr(depprep, "prep_identity", lambda: (os.getuid() + 234, 1234))
+    outcome = await _real_prepare(DepPrep(cache, SubprocessDocker()), ws, cache, image)
+    assert outcome.prepared == [] and len(outcome.failures) == 1
+    assert _published(cache) == []
+    assert _readable_tree(cache.root) == []
+
+
+class _HostileRealDocker(SubprocessDocker):
+    """Runs the real seed container, then a second real one (same uid) that plants
+    malformed symlinks in its output, as a compromised prep could."""
+
+    def __init__(self, image: str) -> None:
+        self.image = image
+
+    async def run(self, *args, **kw):  # type: ignore[no-untyped-def] -- passthrough of docker CLI args
+        result = await super().run(*args, **kw)
+        if "--network" not in args and "--rm" in args and result[0] == 0:
+            out = next(a for a in args if a.endswith(":/prep/out")).split(":")[0]
+            plant = (
+                "ln -s /etc/passwd /prep/out/cache/abs-link; "
+                "ln -s ../../../../../etc /prep/out/cache/up-link; "
+                "ln -s loop /prep/out/cache/loop"
+            )
+            await super().run(
+                "run", "--rm", "--user", "{}:{}".format(*depprep.prep_identity()),
+                "-v", f"{out}:/prep/out", self.image, "sh", "-c", plant,
+            )  # fmt: skip
+        return result
+
+
+@_REAL
+@pytest.mark.skipif(os.getuid() == 0, reason="root is not a supported prep identity")
+async def test_real_prep_with_malformed_symlinks_publishes_nothing_and_cleans_up(
+    tmp_path: Path, owned_dep_cache_stores: list[Path]
+) -> None:
+    ws = _real_workspace(tmp_path)
+    cache = DepCache(tmp_path / "store")
+    owned_dep_cache_stores.append(cache.root.resolve())
+    image = os.environ.get(
+        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
+    )
+    outcome = await _real_prepare(
+        DepPrep(cache, _HostileRealDocker(image)), ws, cache, image
+    )
+    assert outcome.prepared == [] and len(outcome.failures) == 1
+    assert "untrusted" in outcome.failures[0].error
+    assert _published(cache) == []  # no published key
+    assert _run_dirs(cache) == []  # the per-run directory is gone

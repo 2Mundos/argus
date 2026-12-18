@@ -173,7 +173,13 @@ store-relative text so the attempt directory is self-contained, and preserve eac
 entry's permission bits (`0o777` mask) without setuid, setgid, or sticky. Admission
 only chmods temporaries the supervisor just created under a validated scope lock.
 
-**Prep/session UID.** Prep containers run as `1000:1000` (`depprep`). Session
+**Prep/session UID.** Prep containers run as the worker's own `uid:gid`
+(`depprep.prep_identity`), so the private per-run directories stay `0700`, the output
+is owned by the worker and can be validated, renamed and removed with no widened
+permission. A prep uid that differs from the worker's cannot traverse those
+directories and fails closed with nothing published (real-Docker test); a root worker
+is not a supported way to run dependency preparation (it would fall back to the
+unprivileged `1000:1000`, which cannot reach the per-run directories either). Session
 containers use the project image user (typically uid 1000) with each
 `PreparedEco.attempt_dir` bind-mounted host path-for-path (`loop._run_in_container`;
 `UV_CACHE_DIR` points at `attempt_dir/cache` on the host). Published `preps/` stores
@@ -331,7 +337,7 @@ image id, and the prep schema — inside the trust scope of 3.2, under
 Preparation never runs in the supervisor process. It runs
 `uv sync --frozen --all-packages` (uv) or `pnpm fetch` (pnpm) in a one-shot
 container from the selected project image: read-only root, all capabilities
-dropped, `no-new-privileges`, uid 1000, tmpfs `/tmp`, a copy of the workspace
+dropped, `no-new-privileges`, the worker's uid, tmpfs `/tmp`, a copy of the workspace
 mounted read-only (generated trees and `.env*`/`.npmrc` excluded), the output
 scratch as the only writable mount, and no credential env. A second run with
 `--network none` must reproduce the install offline from the produced store

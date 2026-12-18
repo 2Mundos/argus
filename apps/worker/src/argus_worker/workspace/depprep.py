@@ -47,6 +47,21 @@ PREP_CONTAINER_UID = (
     1000  # session task images expect this uid on bind-mounted prep trees
 )
 PREP_TIMEOUT_S = 1800
+
+
+def prep_identity() -> tuple[int, int]:
+    """The uid:gid the prep container runs as: the worker's own, so everything it
+    writes is owned by the worker (the private per-run directories stay 0700 and the
+    output can be validated, renamed and removed with no widened permissions). A root
+    worker keeps the historical unprivileged `PREP_CONTAINER_UID`; the per-run
+    directories are then not reachable by it, which is why root is not a supported
+    way to run dependency preparation."""
+    uid, gid = os.getuid(), os.getgid()
+    if uid == 0:
+        return PREP_CONTAINER_UID, PREP_CONTAINER_UID
+    return uid, gid
+
+
 INPUT_DIR = "/prep/input"
 OUT_DIR = "/prep/out"
 _EXCLUDED_DIRS = {
@@ -243,13 +258,15 @@ def _acquire(cache: DepCache, base: Path) -> int:
     return cache.open_directory_lock(base)
 
 
-def _make_prep_out_dir(out_dir: Path) -> None:
-    """Create the prep container's writable output dir, immune to the umask.
+def _make_prep_out_dir(out_dir: Path, *, widen: bool = True) -> None:
+    """Create the prep container's output dir, immune to the umask.
 
     `mkdir(mode=0o777)` is masked by the umask, so a prep container running as a uid
-    other than the worker's could not write. Only this freshly created directory is
-    widened, through its own fd; it sits in a private per-run directory and is never
-    published (only the store the container produced is moved out of it).
+    other than the worker's could not write. With `widen` only this freshly created
+    directory is widened, through its own fd; it sits in a private per-run directory
+    and is never published (only the store the container produced is moved out of
+    it). A container running as the worker's own uid needs no widening (`widen` off)
+    and the directory stays 0700.
     """
     os.mkdir(out_dir, 0o700)
     fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -257,7 +274,8 @@ def _make_prep_out_dir(out_dir: Path) -> None:
         st = os.fstat(fd)
         if st.st_uid != os.getuid():
             raise PrepError("the prep output directory is not owned by the worker")
-        os.fchmod(fd, 0o777)
+        if widen:
+            os.fchmod(fd, 0o777)
     finally:
         os.close(fd)
 
@@ -397,7 +415,7 @@ class DepPrep:
                     symlinks=True,
                     ignore=_ignore_input,
                 )
-                _make_prep_out_dir(out_dir)
+                _make_prep_out_dir(out_dir, widen=prep_identity()[0] != os.getuid())
                 rel_dir = (Path(INPUT_DIR) / eco.lockfile).parent.as_posix()
                 await self._run_prep(
                     adapter,
@@ -490,7 +508,7 @@ class DepPrep:
             "--security-opt",
             "no-new-privileges",
             "--user",
-            "1000:1000",
+            "{}:{}".format(*prep_identity()),
             "--tmpfs",
             "/tmp:rw,nosuid,size=1g",  # noqa: S108 - a container tmpfs path
         ]
