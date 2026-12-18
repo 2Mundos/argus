@@ -789,6 +789,15 @@ def test_directory_alias_symlink_chains_validate_copy_and_resolve(
     )
 
 
+def test_session_mount_mode_widens_group_and_other_bits() -> None:
+    plain = os.stat_result((0o100644, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    exec_file = os.stat_result((0o100755, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    private_dir = os.stat_result((0o040700, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    assert _session_mount_mode(plain, is_dir=False) == 0o666
+    assert _session_mount_mode(exec_file, is_dir=False) == 0o777
+    assert _session_mount_mode(private_dir, is_dir=True) == 0o777
+
+
 def test_literal_dir_open_failures_do_not_leak_fds(tmp_path: Path) -> None:
     cache = DepCache(_private_store(tmp_path))
     digest = "4" * 64

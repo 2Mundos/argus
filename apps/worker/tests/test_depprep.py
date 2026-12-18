@@ -13,7 +13,11 @@ from pathlib import Path
 import pytest
 from argus_core.runtime import EcosystemRef
 from argus_worker.runner import SubprocessDocker
-from argus_worker.workspace.depcache import DepCache, DepScope
+from argus_worker.workspace.depcache import (
+    DepCache,
+    DepScope,
+    _scrub_tree_as_session_identity,
+)
 from argus_worker.workspace.depprep import DepPrep
 
 
@@ -248,16 +252,16 @@ _SESSION_CONTAINER_TEST_UID = 1001
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker not on PATH")
 def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
-    tmp_path: Path, request: pytest.FixtureRequest
+    tmp_path: Path, owned_dep_cache_stores: list[Path]
 ) -> None:
-    """Session containers use uid 1000; use 1001 here to mismatch the host owner."""
+    """Session uid 1001 with the host owner's gid exercises group-before-other permission checks."""
     if os.getuid() == 0:
         pytest.skip(reason="root bypasses realistic session uid checks")
+    host_gid = os.getgid()
     store_root = tmp_path / "store"
     store_root.mkdir(mode=0o700)
     cache = DepCache(store_root)
-    owned: list[Path] = request.node._owned_dep_cache_stores  # type: ignore[attr-defined]
-    owned.append(cache.root.resolve())
+    owned_dep_cache_stores.append(cache.root.resolve())
     digest = "9" * 64
     published = (
         cache.root
@@ -284,6 +288,10 @@ def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
     try:
         cache.link_prep_store(rel, attempt_dir / "cache")
         cache_dir = attempt_dir / "cache"
+        marker_mode = (cache_dir / "marker").stat().st_mode & 0o777
+        runner_mode = (cache_dir / "runner").stat().st_mode & 0o777
+        assert marker_mode == 0o666
+        assert runner_mode == 0o777
         image = os.environ.get(
             "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
         )
@@ -293,7 +301,9 @@ def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
             f"printf %s container-plain > {cache_dir}/marker && "
             f"printf '%s\\n' '#!/bin/sh' 'container-exec' > {cache_dir}/runner && "
             f"test -x {cache_dir}/runner && "
-            f"touch {cache_dir}/brand-new"
+            f"touch {cache_dir}/brand-new && "
+            f"mkdir -p {cache_dir}/session-private/nested && "
+            f"chmod 700 {cache_dir}/session-private"
         )
         probe = subprocess.run(
             [
@@ -303,7 +313,7 @@ def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
                 "--network",
                 "none",
                 "--user",
-                f"{_SESSION_CONTAINER_TEST_UID}:{_SESSION_CONTAINER_TEST_UID}",
+                f"{_SESSION_CONTAINER_TEST_UID}:{host_gid}",
                 "-v",
                 mount_arg,
                 image,
@@ -326,8 +336,16 @@ def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
                 assert path.lstat().st_mode & 0o7000 == 0
         pub_mode = published_cache.stat().st_mode & 0o777
         assert pub_mode == 0o700
+        assert (cache_dir / "session-private").is_dir()
     finally:
-        cache.discard_dir(attempt_dir)
+        if attempt_dir.exists():
+            cache.discard_dir(
+                attempt_dir,
+                session_uid=_SESSION_CONTAINER_TEST_UID,
+                session_gid=host_gid,
+                scrub_image=image,
+            )
+        assert not attempt_dir.exists()
 
 
 async def test_prep_copy_keeps_bin_executables_runnable(tmp_path: Path) -> None:
@@ -476,7 +494,9 @@ async def test_quota_evicts_the_least_recent_preparation(tmp_path: Path) -> None
     not os.environ.get("ARGUS_DEPPREP_DOCKER_TESTS"),
     reason="opt-in real-Docker prep test (ARGUS_DEPPREP_DOCKER_TESTS=1)",
 )
-async def test_real_prep_container_seeds_an_offline_uv_cache(tmp_path: Path) -> None:
+async def test_real_prep_container_seeds_an_offline_uv_cache(
+    tmp_path: Path, owned_dep_cache_stores: list[Path]
+) -> None:
     """One real prep container (seed + offline probe), then a host `uv sync`
     offline from the attempt's private cache copy."""
     ws = tmp_path / "ws"
@@ -490,6 +510,7 @@ async def test_real_prep_container_seeds_an_offline_uv_cache(tmp_path: Path) -> 
     )
     assert lock.returncode == 0, lock.stderr
     cache = DepCache(tmp_path / "store")
+    owned_dep_cache_stores.append(cache.root.resolve())
     prep = DepPrep(cache, SubprocessDocker())
     image = os.environ.get(
         "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
@@ -503,36 +524,54 @@ async def test_real_prep_container_seeds_an_offline_uv_cache(tmp_path: Path) -> 
         scratch=_prep_scratch(cache, "scratch"),
     )
     assert outcome.failures == [], outcome.failures
-    env = outcome.prepared[0].env
+    prepared = outcome.prepared[0]
+    env = prepared.env
     session_ws = tmp_path / "session"
     shutil.copytree(ws, session_ws, ignore=shutil.ignore_patterns(".venv"))
+    session_uid = 1000
+    session_gid = os.getgid()
     # The session sync runs in the same image as the prep (one uv version and
     # one cache format), offline, against the attempt's private cache copy.
-    run = subprocess.run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "-v",
-            f"{session_ws}:/work",
-            "-v",
-            f"{env['UV_CACHE_DIR']}:/uvcache",
-            "-e",
-            "UV_CACHE_DIR=/uvcache",
-            "-e",
-            "HOME=/tmp",
-            image,
-            "sh",
-            "-c",
-            "cd /work && uv sync --frozen --offline "
-            "&& uv run --frozen --offline python -c "
-            "'import packaging; print(packaging.__version__)'",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    assert run.returncode == 0, run.stderr
-    assert run.stdout.strip()
+    try:
+        run = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "--user",
+                f"{session_uid}:{session_gid}",
+                "-v",
+                f"{session_ws}:/work",
+                "-v",
+                f"{env['UV_CACHE_DIR']}:/uvcache",
+                "-e",
+                "UV_CACHE_DIR=/uvcache",
+                "-e",
+                "HOME=/tmp",
+                image,
+                "sh",
+                "-c",
+                "cd /work && uv sync --frozen --offline "
+                "&& uv run --frozen --offline python -c "
+                "'import packaging; print(packaging.__version__)'",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert run.returncode == 0, run.stderr
+        assert run.stdout.strip()
+    finally:
+        cache.discard_dir(
+            prepared.attempt_dir,
+            session_uid=session_uid,
+            session_gid=session_gid,
+            scrub_image=image,
+        )
+        if session_ws.is_dir():
+            _scrub_tree_as_session_identity(
+                session_ws, uid=session_uid, gid=session_gid, image=image
+            )
+            shutil.rmtree(session_ws, ignore_errors=True)

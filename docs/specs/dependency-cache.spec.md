@@ -178,14 +178,14 @@ containers use the project image user (typically uid 1000) with each
 `PreparedEco.attempt_dir` bind-mounted host path-for-path (`loop._run_in_container`;
 `UV_CACHE_DIR` points at `attempt_dir/cache` on the host). Published `preps/` stores
 stay worker-private `0700`; only **attempt copies** under `scratch/<instance>/…`
-apply `_session_mount_mode` (other read/write on regular files while preserving
-execute bits within `0o777`, other `rwx` on directories inside the copied tree) so
-the session uid (typically 1000) can read and mutate copied cache bytes—including
-`0755` executables—without chown while published `preps/` and store roots stay
-worker-private. `test_prep_attempt_cache_cross_uid_rw_on_copied_files` runs
-`docker run --user 1001:1001` with production-shaped `attempt_dir` bind mounts so a
-container uid distinct from the host owner must rewrite existing `0644` and `0755`
-files and create a new one, without changing the published store tree.
+apply `_session_mount_mode` (group and other read/write on regular files, group and
+other `rwx` on directories inside the copied tree, masked to `0o777`) so a session
+container whose uid differs from the worker but shares the host owner gid still
+passes POSIX permission checks. `test_prep_attempt_cache_cross_uid_rw_on_copied_files`
+runs `docker run --user 1001:<host gid>` with production-shaped `attempt_dir` bind
+mounts. Session debris the container owns (including private `0700` directories) is
+removed via a one-shot `docker run` scrub as that uid/gid when the worker `openat`
+tree walk cannot traverse it, then the attempt tree is deleted as today.
 Contained symlinks are resolved with a depth cap and cycle detection, including
 directory-alias chains (`alias` → `real`, then `../alias/nested/f`).
 

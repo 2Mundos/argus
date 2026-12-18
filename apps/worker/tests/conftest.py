@@ -7,17 +7,21 @@ from pathlib import Path
 import pytest
 from argus_api.main import app
 
+_owned_dep_cache_stores = pytest.StashKey[list[Path]]()
 
-def register_owned_dep_cache_store(request: pytest.FixtureRequest, root: Path) -> None:
-    stores: list[Path] = request.node._owned_dep_cache_stores  # type: ignore[attr-defined]
-    stores.append(root.resolve())
+
+@pytest.fixture
+def owned_dep_cache_stores(request: pytest.FixtureRequest) -> list[Path]:
+    """Tmp-path dep-cache roots whose scratch trees this test may register for teardown."""
+    stores: list[Path] = request.node.stash[_owned_dep_cache_stores]
+    return stores
 
 
 @pytest.fixture(autouse=True)
 def _discard_owned_dep_cache_scratch(request: pytest.FixtureRequest) -> Iterator[None]:
     """Remove scratch only under dep-cache stores this test registered (under tmp_path)."""
     owned: list[Path] = []
-    request.node._owned_dep_cache_stores = owned  # type: ignore[attr-defined]
+    request.node.stash[_owned_dep_cache_stores] = owned
     yield
     for root in owned:
         scratch = root / "scratch"

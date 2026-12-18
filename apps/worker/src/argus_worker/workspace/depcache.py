@@ -23,6 +23,7 @@ import platform as _platform
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import tomllib
 from collections.abc import Generator, Iterable, Iterator, Mapping
@@ -52,6 +53,8 @@ _PREP_STORE_NAMES = frozenset({"cache", "store"})
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 # Must match `depprep` prep containers (`--user`); session task containers use the same uid.
 _PREP_SESSION_CONTAINER_UID = 1000
+_SESSION_SCRUB_IMAGE_ENV = "ARGUS_SESSION_SCRUB_IMAGE"
+_SESSION_SCRUB_IMAGE_DEFAULT = "ghcr.io/astral-sh/uv:python3.12-bookworm"
 _PREP_SYMLINK_MAX_DEPTH = 40
 # Prep container mount points (`depprep.OUT_DIR`); uv may emit absolute symlinks here.
 _PREP_CONTAINER_CACHE_PATH = "/prep/out/cache"
@@ -411,11 +414,15 @@ def _copied_file_mode(st: os.stat_result) -> int:
 
 
 def _session_mount_mode(st: os.stat_result, *, is_dir: bool) -> int:
-    """Attempt copies bind-mounted into session containers (typically uid 1000; see spec 3.7)."""
+    """Attempt copies bind-mounted into session containers (typically uid 1000; see spec 3.7).
+
+    Group and other bits are both widened: session containers often run with the host
+    owner's gid, and POSIX checks group before other.
+    """
     base = _copied_file_mode(st)
     if is_dir:
-        return (base | 0o007) & 0o777
-    return (base | 0o006) & 0o777
+        return (base | 0o077) & 0o777
+    return (base | 0o066) & 0o777
 
 
 def _resolve_prep_symlink_rel(parent_rel: Path, target: str) -> Path:
@@ -725,6 +732,55 @@ def _open_scope_lock(root: Path, scope_key: str) -> int:
         os.close(scopes_fd)
         os.close(root_fd)
     return lock_fd
+
+
+def _scrub_tree_as_session_identity(
+    path: Path,
+    *,
+    uid: int,
+    gid: int,
+    image: str | None = None,
+) -> None:
+    """Remove contents a session uid created under a bind-mounted attempt directory."""
+    if not path.is_dir():
+        return
+    docker = shutil.which("docker")
+    if docker is None:
+        raise OSError(
+            errno.EPERM, "docker required to scrub foreign-owned attempt debris"
+        )
+    resolved = path.resolve()
+    image = image or os.environ.get(
+        _SESSION_SCRUB_IMAGE_ENV, _SESSION_SCRUB_IMAGE_DEFAULT
+    )
+    mount = f"{resolved}:{resolved}"
+    script = f'find "{resolved}" -mindepth 1 -delete'
+    proc = subprocess.run(
+        [
+            docker,
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-v",
+            mount,
+            "--user",
+            f"{uid}:{gid}",
+            image,
+            "sh",
+            "-c",
+            script,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise OSError(
+            proc.returncode,
+            f"session scrub failed: {proc.stderr.strip() or proc.stdout.strip()}",
+        )
 
 
 def _rmtree_at(parent_fd: int, name: str) -> None:
@@ -1427,12 +1483,28 @@ class DepCache:
     def discard(self, prepared: Prepared) -> None:
         self.remove_under_store(prepared.dir)
 
-    def discard_dir(self, path: Path) -> None:
+    def discard_dir(
+        self,
+        path: Path,
+        *,
+        session_uid: int | None = None,
+        session_gid: int | None = None,
+        scrub_image: str | None = None,
+    ) -> None:
         self.use_store()
         rel = self._assert_under_store(path)
         _assert_scratch_layout(rel)
-        if path.exists() or path.is_symlink():
-            self._verify_exists_under(path)
+        if not path.exists() and not path.is_symlink():
+            return
+        self._verify_exists_under(path)
+        try:
+            _remove_under_store(self.root, path)
+        except OSError as err:
+            if err.errno not in (errno.EACCES, errno.EPERM):
+                raise
+            uid = _PREP_SESSION_CONTAINER_UID if session_uid is None else session_uid
+            gid = os.getgid() if session_gid is None else session_gid
+            _scrub_tree_as_session_identity(path, uid=uid, gid=gid, image=scrub_image)
             _remove_under_store(self.root, path)
 
 
