@@ -116,6 +116,32 @@ async def test_stop_escalates_to_sigkill_when_sigterm_is_ignored() -> None:
     assert {c[-1] for c in docker.calls if c[0] in ("kill", "rm")} == {STOP_ID}
 
 
+@pytest.mark.parametrize("hung", ["kill", "rm"])
+async def test_stop_bounds_every_docker_call_and_reports_it(hung: str) -> None:
+    """A hung kill or rm is cancelled at its own deadline (its client is the one
+    cancelled, nothing is left in flight) and the stop reports False."""
+
+    class Hanging(StubDocker):
+        inflight = 0
+
+        async def run(self, *args: str) -> tuple[int, str, str]:
+            if args[0] == hung:
+                self.calls.append(args)
+                self.inflight += 1
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    self.inflight -= 1
+            return await super().run(*args)
+
+    docker = Hanging()
+    _owned(docker)
+    ok = await ContainerRunner(docker, "inst-1").stop(
+        STOP_ID, 5, name=STOP_NAME, call_timeout_s=0.01
+    )
+    assert ok is False and docker.inflight == 0
+
+
 @pytest.mark.parametrize("case", ["no-id", "absent", "foreign", "wrong-name"])
 async def test_stop_never_acts_without_a_verified_id(case: str) -> None:
     """Names are reused: nothing is killed or removed unless the exact recorded id

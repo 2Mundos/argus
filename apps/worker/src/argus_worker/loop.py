@@ -82,6 +82,8 @@ _REOWN_TIMEOUT_S = 30
 _REOWN_CREATE_TIMEOUT_S = 20
 _REOWN_SETTLE_TIMEOUT_S = 20
 _REOWN_REMOVE_TIMEOUT_S = 10
+_LAUNCH_REAP_TIMEOUT_S = 60
+_LAUNCH_STOP_TIMEOUT_S = 30
 _SCRUB_LABEL = "argus.scrub"
 _REOWN_MOUNT = "/attempt"
 
@@ -1038,6 +1040,18 @@ class Worker:
             self._attempt_cids[name] = cid
 
     async def _reap_launch(self, token: str) -> str | None:
+        """`_reap_launch_unbounded` under one deadline: the whole recovery (lookup,
+        stop, confirmation) is cancelled, with its docker clients killed and reaped,
+        when it overruns. The launch record then stays and scratch stays blocked."""
+        try:
+            return await asyncio.wait_for(
+                self._reap_launch_unbounded(token), _LAUNCH_REAP_TIMEOUT_S
+            )
+        except TimeoutError:
+            log.warning("launch %s recovery timed out; its record stays", token)
+            return None
+
+    async def _reap_launch_unbounded(self, token: str) -> str | None:
         """Find the container of one launch record by its label, stop it by id after
         proving it ours, and drop the record. Returns its id, or None when nothing
         was observed or anything could not be proven (the record then stays)."""
@@ -1054,8 +1068,16 @@ class Worker:
             if not ids or not all(_CONTAINER_ID.fullmatch(i) for i in ids):
                 return None
             for cid in ids:
-                await self.runner.stop(cid, self.settings.stop_grace_s)
-                if not await self.runner.confirm_stopped(None, container_id=cid):
+                try:
+                    await asyncio.wait_for(
+                        self.runner.stop(cid, self.settings.stop_grace_s),
+                        _LAUNCH_STOP_TIMEOUT_S,
+                    )  # overrunning cancels (kills, reaps) its docker clients
+                except TimeoutError:
+                    log.warning("stop of launch %s overran; confirming by id", token)
+                if not await self.runner.confirm_stopped(
+                    None, container_id=cid, attempts=1
+                ):
                     return None
         except Exception as err:
             log.warning("launch %s unresolved: %s", token, err)

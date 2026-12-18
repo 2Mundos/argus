@@ -266,6 +266,14 @@ of its name is never proof, so a launch that never lands blocks scratch cleanup 
 an operator removes the record after checking the daemon. Nothing is ever acted on by
 name. With no attempt directory mounted (or no cache) no record is needed.
 
+Recovery of a launch is bounded end to end: each docker call of the stop has its own
+deadline, the stop as a whole and the whole recovery have another, and an overrun
+cancels the call, which kills and reaps its docker client, so none stays behind. An
+overrun is not a failure to proceed: the worker confirms by id (inspect) whether the
+container is stopped; only that proof lets the record go and the attempt be cleaned.
+Otherwise the record stays, the mounted directories stay untouched and scratch stays
+blocked, in this worker and after a restart, while the task and its leases move on.
+
 **Unsettled creation.** Reaping the docker client proves nothing about the daemon: a
 `create` whose client was abandoned (timeout or cancellation, and no container of its
 token seen) may still land later, and the absence of the container is not proof that

@@ -425,24 +425,42 @@ class ContainerRunner:
         return ("running" if running != "false" else "stopped", cid)
 
     async def stop(
-        self, container_id: str | None, grace_s: float, *, name: str | None = None
-    ) -> None:
+        self,
+        container_id: str | None,
+        grace_s: float,
+        *,
+        name: str | None = None,
+        call_timeout_s: float = 10.0,
+    ) -> bool:
         """SIGTERM, wait up to `grace_s`, then SIGKILL, then remove: only the
         container with this exact id, and only after it is proved to be ours. A
         missing id (never launched, or a start that never returned one) or a name
-        alone is never enough to act on: names are reused."""
+        alone is never enough to act on: names are reused.
+
+        Every docker call is bounded by `call_timeout_s` (the wait by `grace_s`); a
+        call that overruns is cancelled, which kills and reaps its docker client, and
+        the stop gives up. Returns True only when every step answered; a False
+        proves nothing, so callers must confirm with `confirm_stopped`."""
         if not container_id:
-            return
-        proof = await self._identify(container_id, name, call_timeout_s=10.0)
+            return True
+        proof = await self._identify(container_id, name, call_timeout_s=call_timeout_s)
         if proof is None or proof[0] in ("absent", "foreign"):
-            return
+            return proof is not None
         cid = proof[1]
-        await self.docker.run("kill", "--signal", "SIGTERM", cid)
         try:
-            await asyncio.wait_for(self.docker.run("wait", cid), grace_s)
-        except TimeoutError:
-            await self.docker.run("kill", "--signal", "SIGKILL", cid)
-        await self.docker.run("rm", "-f", cid)
+            await asyncio.wait_for(
+                self.docker.run("kill", "--signal", "SIGTERM", cid), call_timeout_s
+            )
+            try:
+                await asyncio.wait_for(self.docker.run("wait", cid), grace_s)
+            except TimeoutError:
+                await asyncio.wait_for(
+                    self.docker.run("kill", "--signal", "SIGKILL", cid), call_timeout_s
+                )
+            await asyncio.wait_for(self.docker.run("rm", "-f", cid), call_timeout_s)
+        except (TimeoutError, DockerError, OSError):
+            return False
+        return True
 
     async def confirm_stopped(
         self,

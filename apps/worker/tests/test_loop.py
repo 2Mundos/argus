@@ -7,6 +7,7 @@ import shutil
 import stat
 import subprocess
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1099,6 +1100,8 @@ class LaunchDocker(StateDocker):
         self.launches: dict[str, str] = {}  # launch token -> container name
         self.landed: dict[str, str] = {}  # container id -> launch token
         self.run_calls = 0
+        self.hang_verbs: set[str] = set()  # verbs that hang on a landed container
+        self.inflight = 0  # docker clients started and not yet finished or reaped
 
     def land(self, token: str, *, running: bool = True) -> str:
         """The daemon finally creates (and starts) a container whose launch was
@@ -1112,6 +1115,13 @@ class LaunchDocker(StateDocker):
 
     async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
         verb = args[0]
+        if verb in self.hang_verbs and args[-1] in self.landed:
+            self.calls.append(args)
+            self.inflight += 1
+            try:
+                await asyncio.Event().wait()  # cancelled when the caller gives up
+            finally:
+                self.inflight -= 1
         if verb == "run" and "-d" in args and self.launch_mode != "ok":
             self.calls.append(args)
             self.run_calls += 1
@@ -1540,6 +1550,70 @@ async def test_a_source_retargeted_after_validation_is_caught_and_stopped_by_id(
     assert {c[-1] for c in docker.calls if c[0] in ("kill", "rm")} == {cid}
     assert "POST /tasks/{id}/fail" in fake.seen()
     assert canary.read_text() == "private"
+
+
+@pytest.mark.parametrize("verb", ["kill", "rm", "wait"])
+async def test_a_hung_docker_stop_during_launch_recovery_is_bounded_and_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verb: str
+) -> None:
+    """The launch left a container visible by its label and the stop of it hangs
+    (kill, rm or wait). Recovery is bounded: the hung docker client is cancelled and
+    reaped (none left running), the worker moves on (task failed, leases released,
+    later work not blocked on it), and the attempt is cleaned only if the container
+    is then proved stopped by id. A container that cannot be proved stopped keeps its
+    record, the mounted directories untouched and scratch blocked, across a restart,
+    until a later pass recovers it. Unrelated containers are never touched."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.launch_mode = "cli_error"
+    docker.hang_verbs = {verb}
+    session = ScriptedSession([done()])
+    worker = _launch_worker(tmp_path, docker, session, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    worker.settings = replace(worker.settings, stop_grace_s=0)
+    monkeypatch.setattr("argus_worker.loop._LAUNCH_STOP_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.loop._LAUNCH_REAP_TIMEOUT_S", 0.5)
+    plant = docker.on_run
+    landed: list[str] = []
+
+    def at_run(args: tuple[str, ...]) -> None:
+        if plant is not None:
+            plant(args)
+        token = next(a for a in args if a.startswith(LaunchDocker.LABEL))
+        landed.append(docker.land(token[len(LaunchDocker.LABEL) :]))  # it started
+
+    docker.on_run = at_run
+    bystander = "b" * 64  # another attempt's container of this instance, same daemon
+    docker.by_id[bystander] = ("argus-inst-1-other-9", "inst-1")
+    docker.running_ids.add(bystander)
+    await worker.run()
+    (late,) = landed
+    assert docker.inflight == 0  # every hung docker client was cancelled and reaped
+    assert "POST /tasks/{id}/fail" in fake.seen() and fake.seen()[-1] == LEAVE
+    touched = {c[-1] for c in docker.calls if c[0] in ("kill", "rm")}
+    assert touched <= {late} and bystander in docker.running_ids
+    stopped = late not in docker.running_ids  # kill got through unless it was the hang
+    if verb == "kill":
+        assert not stopped
+        # unconfirmed: the record stays, the mounted attempt is parked untouched
+        assert len(cache.launch_tokens("inst-1")) == 1
+        assert _planted(cache) and not await worker._scratch_is_idle()
+        restarted = _restart(tmp_path, docker, cache.root)
+        assert not await restarted._scratch_is_idle()  # still blocked after restart
+        assert _planted(cache) and docker.inflight == 0
+        docker.hang_verbs = set()  # the daemon recovers
+        assert await restarted._scratch_is_idle()
+        await restarted._sweep_quarantine()
+        assert cache.launch_tokens("inst-1") == []
+        assert not _planted(cache)
+        assert late not in docker.running_ids
+    else:
+        # the term signal got through and by-id inspection proves it stopped
+        assert stopped
+        assert cache.launch_tokens("inst-1") == []
+        assert not _planted(cache) and await worker._scratch_is_idle()
+    assert bystander in docker.running_ids and bystander in docker.by_id
 
 
 def _scrub_worker(tmp_path: Path, docker: StateDocker) -> Worker:
