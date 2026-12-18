@@ -382,6 +382,48 @@ class ContainerRunner:
             raise DockerError(text)
         return out.strip()
 
+    async def create(self, spec: ContainerSpec) -> str:
+        """`docker create`: the container exists, stopped, and none of its image's
+        code has run. Returns its immutable id. The caller validates what the daemon
+        made (`mount_sources`) and only then calls `begin`."""
+        if spec.instance_id != self.instance_id:
+            raise SpecError("the container must carry this worker's instance label")
+        validate_spec(spec, self.forbidden_values)
+        code, out, err = await self.docker.run("create", *build_run_args(spec)[2:])
+        if code != 0:
+            text = f"docker create failed: {err.strip()[:300]}"
+            if "error response from daemon" in err.lower():
+                raise LaunchRefused(text)
+            raise DockerError(text)
+        return out.strip()
+
+    async def begin(self, container_id: str) -> None:
+        """Start a container made by `create`, by its exact id."""
+        code, _out, err = await self.docker.run("start", container_id)
+        if code != 0:
+            raise DockerError(f"docker start failed: {err.strip()[:300]}")
+
+    async def remove_created(
+        self, container_id: str, *, call_timeout_s: float = 10.0
+    ) -> bool:
+        """Force-remove one container by id after proving it ours, and confirm it is
+        gone. True only on that confirmation; a started container is killed by the
+        removal, a never-started one simply disappears, so it cannot start later."""
+        proof = await self._identify(container_id, None, call_timeout_s=call_timeout_s)
+        if proof is None or proof[0] == "foreign":
+            return False
+        if proof[0] != "absent":
+            try:
+                await asyncio.wait_for(
+                    self.docker.run("rm", "-f", proof[1]), call_timeout_s
+                )
+            except (TimeoutError, DockerError, OSError):
+                return False
+            proof = await self._identify(
+                container_id, None, call_timeout_s=call_timeout_s
+            )
+        return proof is not None and proof[0] == "absent"
+
     async def wait(self, name: str) -> ExitInfo:
         out = await self._ok("wait", name)
         code = int(out.strip() or "0")
@@ -524,8 +566,10 @@ class ContainerRunner:
     async def mount_sources(
         self, container_id: str, *, call_timeout_s: float = 10.0
     ) -> list[str] | None:
-        """The host paths the daemon says it bound into this exact container, or None
-        when it cannot say (which callers treat as untrusted)."""
+        """The host paths the daemon recorded for this exact container's bind mounts,
+        or None when it cannot say (which callers treat as untrusted). Docker reports
+        the path as it was given (a symlink stays a symlink) and resolves it when the
+        container starts, so callers canonicalise it themselves, right before start."""
         try:
             code, out, _ = await asyncio.wait_for(
                 self.docker.run(
@@ -540,7 +584,7 @@ class ContainerRunner:
             )
         except (TimeoutError, DockerError, OSError):
             return None
-        return out.split("\n")[:-1] if code == 0 and out.endswith("\n") else None
+        return [line for line in out.split("\n") if line] if code == 0 else None
 
     async def live_containers(
         self, *, call_timeout_s: float = 10.0

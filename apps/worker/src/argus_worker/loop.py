@@ -84,6 +84,8 @@ _REOWN_SETTLE_TIMEOUT_S = 20
 _REOWN_REMOVE_TIMEOUT_S = 10
 _LAUNCH_REAP_TIMEOUT_S = 60
 _LAUNCH_STOP_TIMEOUT_S = 30
+_START_TIMEOUT_S = 120
+_DISCARD_TIMEOUT_S = 10
 _SCRUB_LABEL = "argus.scrub"
 _REOWN_MOUNT = "/attempt"
 
@@ -253,6 +255,7 @@ class Worker:
         # session running); any other record on disk is resolved by `_reap_launch`
         self._active_launches: set[str] = set()
         self._attempt_launch: dict[str, str] = {}
+        self._unsettled: set[str] = set()  # attempts whose container may still start
         self.dep_cache = dep_cache
         self.dep_prep = dep_prep
         self.ca = ca
@@ -816,6 +819,8 @@ class Worker:
         stopped = False
         cid = self._attempt_cids.pop(name, None)
         token = self._attempt_launch.pop(name, None)
+        unsettled = name in self._unsettled
+        self._unsettled.discard(name)
         if token is not None and cid is not None:
             self._active_launches.discard(token)
         key = cid or _LEFTOVER_KEY  # the quarantine persists the exact container id
@@ -823,7 +828,7 @@ class Worker:
             # a launch that gave no id may still produce a container: the absence of
             # its name proves nothing, so only a known id can confirm a stop
             stopped = (
-                cid is not None or token is None
+                (cid is not None or token is None) and not unsettled
             ) and await self.runner.confirm_stopped(name, container_id=cid)
             if not stopped:
                 log.warning("container %s is not confirmed stopped; quarantining", name)
@@ -1005,6 +1010,27 @@ class Worker:
         self._active_launches.add(token)
         return replace(spec, launch_token=token)
 
+    async def _discard_created(self, name: str, cid: str) -> None:
+        """Remove a container that was created (and perhaps asked to start) but is not
+        going to be used, by its exact id, and confirm it gone: a removed container
+        cannot start later. The launch record goes only on that confirmation;
+        otherwise it stays, the attempt's directories are not cleaned and scratch
+        stays blocked until the recovery pass proves the container stopped."""
+        try:
+            gone = await self.runner.remove_created(
+                cid, call_timeout_s=_DISCARD_TIMEOUT_S
+            )
+        except Exception as err:
+            log.warning("created container %s not removed: %s", cid, err)
+            gone = False
+        if gone:
+            await self._launch_known(name)
+            return
+        self._unsettled.add(name)
+        token = self._attempt_launch.get(name)
+        if token is not None:
+            self._active_launches.discard(token)  # the recovery pass owns it now
+
     async def _launch_known(self, name: str) -> None:
         """The start returned an id: the record is no longer needed. A record that
         cannot be removed stays (it only ever blocks, never frees, scratch)."""
@@ -1075,8 +1101,10 @@ class Worker:
                     )  # overrunning cancels (kills, reaps) its docker clients
                 except TimeoutError:
                     log.warning("stop of launch %s overran; confirming by id", token)
-                if not await self.runner.confirm_stopped(
-                    None, container_id=cid, attempts=1
+                # a stopped container could still be started by a request in flight;
+                # only its removal, confirmed by id, rules that out
+                if not await self.runner.remove_created(
+                    cid, call_timeout_s=_DISCARD_TIMEOUT_S
                 ):
                     return None
         except Exception as err:
@@ -1328,11 +1356,11 @@ class Worker:
             return
         try:
             async with log_span(log, "container_start"):
-                self._attempt_cids[name] = await self.runner.start(launch_spec)
+                self._attempt_cids[name] = await self.runner.create(launch_spec)
         except BaseException as err:
             # No id came back. Only a daemon error response (or a spec rejected
             # before docker was called) proves nothing was created; anything else
-            # may still produce a running container that mounts the attempt.
+            # may still produce a container that mounts the attempt.
             await asyncio.shield(self._launch_unknown(name, err))
             if not isinstance(err, DockerError | ValueError):
                 raise
@@ -1341,15 +1369,31 @@ class Worker:
             else:
                 await self._deliver_fail(task, f"container start failed: {err}")
             return
-        await self._launch_known(name)
-        if not await self._mounts_match(name, expected):
-            await self.runner.stop(
-                self._attempt_cids.get(name), s.stop_grace_s, name=name
-            )
-            await self._deliver_fail(
-                task, "container start failed: its mounts are not the validated ones"
-            )
+        # The container exists, stopped: none of the image's code has run. What the
+        # daemon actually bound is checked, by its exact id, before anything starts.
+        cid = self._attempt_cids[name]
+        failure = ""
+        try:
+            if await self._mounts_match(name, expected):
+                await asyncio.wait_for(self.runner.begin(cid), _START_TIMEOUT_S)
+            else:
+                failure = "its mounts are not the validated ones"
+        except BaseException as err:
+            # a start whose outcome is unknown may still happen: remove by id
+            await asyncio.shield(self._discard_created(name, cid))
+            if not isinstance(err, DockerError | OSError | TimeoutError):
+                raise
+            failure = str(err) or type(err).__name__
+        else:
+            if failure:
+                await asyncio.shield(self._discard_created(name, cid))
+        if failure:
+            if self._abandoned(claim):
+                await self._release(leases)
+            else:
+                await self._deliver_fail(task, f"container start failed: {failure}")
             return
+        await self._launch_known(name)
         if self._abandoned(claim):  # while the container was starting
             await self.runner.stop(
                 self._attempt_cids.get(name), s.stop_grace_s, name=name

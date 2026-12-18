@@ -863,7 +863,7 @@ class _LocalExecDocker:
         verb = args[0]
         if verb == "ps":
             return 0, "", ""
-        if verb == "run":
+        if verb in ("run", "create"):
             env: dict[str, str] = {}
             i = 1
             while i < len(args):

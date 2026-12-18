@@ -415,3 +415,58 @@ async def test_subprocess_docker_cancel_kills_and_reaps_its_own_cli(
         await call
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)  # killed and reaped before the cancellation completed
+
+
+@pytest.mark.parametrize("retarget", [False, True])
+async def test_real_create_validates_mounts_before_any_image_code_runs(
+    tmp_path: Path, retarget: bool
+) -> None:
+    """Disposable container, real daemon: `create` leaves the image's command unrun;
+    what the daemon bound is read by exact id; a source that resolves elsewhere is
+    removed without ever starting (the marker its command would write never exists),
+    and a valid one starts and runs its command."""
+    import subprocess
+    import uuid
+
+    image = os.environ.get("ARGUS_DEPPREP_TEST_IMAGE", "")
+    if not image or not _docker_has_image(image):
+        pytest.skip(reason="no local disposable image (ARGUS_DEPPREP_TEST_IMAGE)")
+    inst = f"t{uuid.uuid4().hex[:8]}"
+    want, other = tmp_path / "want", tmp_path / "other"
+    want.mkdir(mode=0o777)
+    other.mkdir(mode=0o777)
+    want.chmod(0o777)
+    other.chmod(0o777)
+    link = tmp_path / "src"
+    link.symlink_to(other if retarget else want, target_is_directory=True)
+    runner = ContainerRunner(SubprocessDocker(), inst)
+    s = ContainerSpec(
+        name=f"argus-{inst}-1",
+        image=image,
+        instance_id=inst,
+        task_id="t1",
+        mounts=(Mount(str(link), "/w"),),
+        command=("sh", "-c", "touch /w/executed"),
+        tmpfs=(),
+    )
+    cid = await runner.create(s)
+    try:
+        assert not (want / "executed").exists() and not (other / "executed").exists()
+        sources = await runner.mount_sources(cid)
+        assert sources == [str(link)]  # recorded as given, resolved only at start
+        assert [os.path.realpath(x) for x in sources] == [
+            os.path.realpath(other if retarget else want)
+        ]
+        if [os.path.realpath(x) for x in sources] != [os.path.realpath(want)]:
+            assert await runner.remove_created(cid) is True
+            assert not (other / "executed").exists()  # never started
+            assert await runner._identify(cid, None, call_timeout_s=10) == (
+                "absent",
+                "",
+            )
+            return
+        await runner.begin(cid)
+        info = await runner.wait(s.name)
+        assert info.code == 0 and (want / "executed").exists()
+    finally:
+        subprocess.run(["docker", "rm", "-f", cid], capture_output=True, check=False)

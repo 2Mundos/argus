@@ -242,11 +242,18 @@ dependency cache the worker requires that source to be a real directory (a symli
 even to a harmless place, is refused as it can be retargeted), opened without
 following links and identical to what was inspected, whose canonical path does not
 overlap the store in either direction; a missing source is judged through its
-canonical parent. Otherwise no container is started and the task fails. After the
-launch the host paths the daemon reports for that exact container id must be the ones
-validated; a mismatch stops the container by id before any session runs. This narrows
-the window between the check and the daemon's own resolution and detects a retarget
-inside it; it does not close it, because Docker cannot be handed an opened directory.
+canonical parent. Otherwise no container is started and the task fails. The container
+is then only *created* (`docker create`): none of the image's code runs yet. The host
+paths the daemon recorded for that exact container id (Docker reports a path as given
+and resolves it when the container starts) are canonicalised and must be the ones
+validated; on a mismatch the container is removed by id and confirmed gone, and it is
+never started. Only then is `docker start <id>` issued. If a create, or a start whose
+outcome is unknown (timeout, cancellation, error), leaves a container that might still
+start, it is removed by id and confirmed absent before the launch record is dropped
+and the attempt cleaned; otherwise the record stays and the recovery pass (which also
+accepts only a confirmed removal) owns it. This narrows the window between the check
+and the daemon's own resolution at start and detects a retarget before it; it does not
+close it, because Docker cannot be handed an opened directory.
 
 **Durable ancestors.** A fence or a launch record is only relied on once every
 directory above it is durable: each component of `quarantine/<instance>/<key>` and

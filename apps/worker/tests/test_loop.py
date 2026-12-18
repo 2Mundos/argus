@@ -736,7 +736,7 @@ async def test_cleanup_failure_never_skips_teardown_or_lease_release(
         worker.dep_cache.discard_attempt = lambda path: frozenset({(4242, 4242)})  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
 
         async def refuse(*args: str, **kw: object) -> tuple[int, str, str]:
-            if args[0] == "create":
+            if args[0] == "create" and "--entrypoint" in args:
                 raise DockerError("docker is gone")
             return await PrepDocker.run(docker, *args)
 
@@ -958,7 +958,11 @@ class StateDocker(PrepDocker):
         ):
             self.calls.append(args)
             return 0, f"{self.last_id}|/{self.task_name}|inst-1|true\n", ""
-        if args[0] == "run" and "--label" in args and "--entrypoint" not in args:
+        if (
+            args[0] in ("run", "create")
+            and "--label" in args
+            and "--entrypoint" not in args
+        ):
             self.task_name = args[args.index("--name") + 1]
         if args[0] == "rm" and not self.kill_works:
             self.calls.append(args)  # `docker rm` has no effect: it stays alive
@@ -1101,6 +1105,9 @@ class LaunchDocker(StateDocker):
         self.landed: dict[str, str] = {}  # container id -> launch token
         self.run_calls = 0
         self.hang_verbs: set[str] = set()  # verbs that hang on a landed container
+        self.hang_start = False
+        self.hung = asyncio.Event()  # a hung docker call is in flight
+        self.hang_mounts = False
         self.inflight = 0  # docker clients started and not yet finished or reaped
 
     def land(self, token: str, *, running: bool = True) -> str:
@@ -1115,14 +1122,25 @@ class LaunchDocker(StateDocker):
 
     async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
         verb = args[0]
-        if verb in self.hang_verbs and args[-1] in self.landed:
+        if (verb == "start" and self.hang_start) or (
+            verb == "inspect" and self.hang_mounts and any(".Mounts" in a for a in args)
+        ):
             self.calls.append(args)
             self.inflight += 1
+            self.hung.set()
             try:
                 await asyncio.Event().wait()  # cancelled when the caller gives up
             finally:
                 self.inflight -= 1
-        if verb == "run" and "-d" in args and self.launch_mode != "ok":
+        if verb in self.hang_verbs and args[-1] in self.landed:
+            self.calls.append(args)
+            self.inflight += 1
+            self.hung.set()
+            try:
+                await asyncio.Event().wait()  # cancelled when the caller gives up
+            finally:
+                self.inflight -= 1
+        if verb == "create" and "--entrypoint" not in args and self.launch_mode != "ok":
             self.calls.append(args)
             self.run_calls += 1
             token = next(a for a in args if a.startswith(self.LABEL))[len(self.LABEL) :]
@@ -1140,7 +1158,7 @@ class LaunchDocker(StateDocker):
             if self.launch_mode == "daemon_error":
                 return 125, "", "docker: Error response from daemon: Conflict."
             return 125, "", "error: connection reset by peer"
-        if verb == "run" and "-d" in args:
+        if verb == "create" and "--entrypoint" not in args:
             self.run_calls += 1
             token = next((a for a in args if a.startswith(self.LABEL)), "")[
                 len(self.LABEL) :
@@ -1149,7 +1167,10 @@ class LaunchDocker(StateDocker):
                 self.launches[token] = args[args.index("--name") + 1]
             if self.on_run is not None:
                 self.on_run(args)
-            return await super().run(*args)
+            result = await super().run(*args)
+            if token and result[0] == 0:
+                self.landed[result[1].strip()] = token  # findable by its launch label
+            return result
         if verb == "ps" and any(a.startswith(f"label={self.LABEL}") for a in args):
             self.calls.append(args)
             want = next(a for a in args if a.startswith(f"label={self.LABEL}"))
@@ -1329,7 +1350,7 @@ async def test_a_successful_launch_drops_its_record_and_runs_normally(
     cache = worker.dep_cache
     assert cache is not None
     await worker.run()
-    (run,) = [c for c in docker.calls if c[0] == "run" and "-d" in c]
+    (run,) = [c for c in docker.calls if c[0] == "create" and "--entrypoint" not in c]
     assert any(a.startswith(LaunchDocker.LABEL) for a in run)  # found without its id
     assert session.stopped == 1
     assert cache.launch_tokens("inst-1") == []
@@ -1479,7 +1500,9 @@ async def test_a_workspace_source_that_is_a_symlink_starts_nothing(
     aim.mkdir(exist_ok=True)
     (ws / "inst-1").symlink_to(aim, target_is_directory=True)
     await worker.run()
-    assert docker.run_calls == 0 and not any(c[0] == "run" for c in docker.calls)
+    assert docker.run_calls == 0 and not any(
+        c[0] in ("run", "create") and "--entrypoint" not in c for c in docker.calls
+    )
     assert "POST /tasks/{id}/fail" in fake.seen()
     assert canary.read_text() == "private"
     assert cache.launch_tokens("inst-1") == []  # nothing was ever recorded to launch
@@ -1521,13 +1544,13 @@ async def test_a_real_sibling_workspace_source_runs_normally(
     assert "POST /tasks/{id}/fail" not in fake.seen()
 
 
-async def test_a_source_retargeted_after_validation_is_caught_and_stopped_by_id(
+async def test_a_source_retargeted_after_validation_never_runs_the_image(
     tmp_path: Path,
 ) -> None:
-    """Best effort, not a proof: the directory is valid when checked and becomes a
-    symlink to the store before the daemon resolves it. The daemon's own report of
-    what it mounted is compared with what was validated; on a mismatch the container
-    is stopped by its id before any session starts."""
+    """The directory is valid when checked and becomes a symlink to the store before
+    the daemon resolves it. The container is only *created*: the daemon's report of
+    what it bound is compared with what was validated before any image code (a
+    hostile entrypoint) can run; on a mismatch it is removed by id, never started."""
     fake = fake_with_task()
     docker = LaunchDocker()
     docker.launch_mode = "ok"
@@ -1545,11 +1568,125 @@ async def test_a_source_retargeted_after_validation_is_caught_and_stopped_by_id(
     docker.on_run = swap
     await worker.run()
     assert docker.run_calls == 1
+    assert docker.started == []  # the image's entrypoint never ran
     assert session.stopped == 0 and not session.started  # no task ran
     (cid,) = docker.mounts
     assert {c[-1] for c in docker.calls if c[0] in ("kill", "rm")} == {cid}
+    assert cid not in docker.by_id  # removed, and confirmed gone
+    assert cache.launch_tokens("inst-1") == []
     assert "POST /tasks/{id}/fail" in fake.seen()
     assert canary.read_text() == "private"
+
+
+async def test_a_valid_launch_validates_the_created_container_before_starting_it(
+    tmp_path: Path,
+) -> None:
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    ws = tmp_path / "ws"
+    (ws / "inst-1").mkdir(parents=True)
+    worker, session = _mount_worker(tmp_path, docker, ws, fake)
+    await worker.run()
+    (cid,) = docker.mounts
+    assert docker.started == [cid] and session.stopped == 1
+    order = [
+        c[0] if c[0] != "inspect" or ".Mounts" not in " ".join(c) else "mounts"
+        for c in docker.calls
+        if c[0] in ("create", "start", "inspect")
+        and (c[0] != "inspect" or ".Mounts" in " ".join(c))
+    ]
+    assert order[:3] == ["create", "mounts", "start"]
+
+
+@pytest.mark.parametrize("hang", ["mounts", "start"])
+async def test_cancelled_between_create_and_start_removes_the_container_by_id(
+    tmp_path: Path, hang: str
+) -> None:
+    """Cancelled while the created container's mounts are being read, or while its
+    start is in flight: the outcome of a start is unknown, so the container is removed
+    by its exact id and confirmed gone (it cannot start later); only then is the
+    attempt cleaned. The image never reached a running state on the first path."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.hang_mounts = hang == "mounts"
+    docker.hang_start = hang == "start"
+    ws = tmp_path / "ws"
+    (ws / "inst-1").mkdir(parents=True)
+    worker, _session = _mount_worker(tmp_path, docker, ws, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    task = asyncio.ensure_future(worker.run())
+    await docker.hung.wait()  # the hung docker call is in flight
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    (cid,) = docker.mounts
+    assert docker.inflight == 0  # the hung client was cancelled and reaped
+    assert docker.started == []
+    assert {c[-1] for c in docker.calls if c[0] in ("kill", "rm")} == {cid}
+    assert cid not in docker.by_id
+    assert cache.launch_tokens("inst-1") == []
+
+
+async def test_a_start_that_times_out_is_removed_by_id_and_fails_the_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.hang_start = True
+    monkeypatch.setattr("argus_worker.loop._START_TIMEOUT_S", 0.05)
+    ws = tmp_path / "ws"
+    (ws / "inst-1").mkdir(parents=True)
+    worker, session = _mount_worker(tmp_path, docker, ws, fake)
+    await worker.run()
+    (cid,) = docker.mounts
+    assert docker.inflight == 0 and docker.started == []
+    assert {c[-1] for c in docker.calls if c[0] in ("kill", "rm")} == {cid}
+    assert cid not in docker.by_id and not session.started
+    assert "POST /tasks/{id}/fail" in fake.seen()
+
+
+async def test_an_unconfirmed_removal_keeps_the_record_and_the_attempt_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mismatching container cannot be removed (the daemon hangs on rm): it is
+    stopped (never started), but nothing proves it gone, so the launch record stays,
+    the mounted attempt is not cleaned and scratch stays blocked, also after a
+    restart, until a later pass removes it by id."""
+    fake = fake_with_task()
+    docker = LaunchDocker()
+    docker.hang_verbs = {"rm"}
+    monkeypatch.setattr("argus_worker.loop._DISCARD_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.loop._LAUNCH_STOP_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.loop._LAUNCH_REAP_TIMEOUT_S", 0.5)
+    ws = tmp_path / "ws"
+    (ws / "inst-1").mkdir(parents=True)
+    worker, session = _mount_worker(tmp_path, docker, ws, fake)
+    cache = worker.dep_cache
+    assert cache is not None
+    docker.on_run = _sentinel_on_run(cache.root)
+    other = ws / "other"
+    other.mkdir()
+
+    def swap(args: tuple[str, ...]) -> None:
+        _sentinel_on_run(cache.root)(args)
+        (ws / "inst-1").rmdir()
+        (ws / "inst-1").symlink_to(other, target_is_directory=True)  # not the root
+
+    docker.on_run = swap
+    await worker.run()
+    (cid,) = docker.mounts
+    assert docker.started == [] and docker.inflight == 0 and not session.started
+    assert len(cache.launch_tokens("inst-1")) == 1
+    assert _planted(cache) and not await worker._scratch_is_idle()
+    restarted = _restart(tmp_path, docker, cache.root)
+    assert not await restarted._scratch_is_idle()
+    assert _planted(cache)
+    docker.hang_verbs = set()  # the daemon recovers
+    assert await restarted._scratch_is_idle()
+    await restarted._sweep_quarantine()
+    assert cid not in docker.by_id and cache.launch_tokens("inst-1") == []
+    assert not _planted(cache) and docker.started == []
 
 
 @pytest.mark.parametrize("verb", ["kill", "rm", "wait"])
@@ -1594,8 +1731,8 @@ async def test_a_hung_docker_stop_during_launch_recovery_is_bounded_and_safe(
     touched = {c[-1] for c in docker.calls if c[0] in ("kill", "rm")}
     assert touched <= {late} and bystander in docker.running_ids
     stopped = late not in docker.running_ids  # kill got through unless it was the hang
-    if verb == "kill":
-        assert not stopped
+    if verb == "rm":
+        assert stopped  # the kill went through, but nothing proves it removed
         # unconfirmed: the record stays, the mounted attempt is parked untouched
         assert len(cache.launch_tokens("inst-1")) == 1
         assert _planted(cache) and not await worker._scratch_is_idle()
@@ -1609,8 +1746,8 @@ async def test_a_hung_docker_stop_during_launch_recovery_is_bounded_and_safe(
         assert not _planted(cache)
         assert late not in docker.running_ids
     else:
-        # the term signal got through and by-id inspection proves it stopped
-        assert stopped
+        # `rm -f` itself kills and removes: gone, proved by id, whatever hung before
+        assert stopped and late not in docker.by_id
         assert cache.launch_tokens("inst-1") == []
         assert not _planted(cache) and await worker._scratch_is_idle()
     assert bystander in docker.running_ids and bystander in docker.by_id
@@ -1676,7 +1813,7 @@ async def test_cancel_while_creating_waits_for_the_creation_and_removes_it(
     docker.create_gate.set()  # the daemon creates the container after the cancel
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert not any(c[0] == "start" for c in docker.calls)
+    assert not _helper_starts(docker.calls)
     _assert_only_ours_removed(docker)
 
 
@@ -1692,7 +1829,7 @@ async def test_create_that_outlives_its_timeouts_is_still_removed(
     with pytest.raises(TimeoutError):
         await worker._reown_attempt("/src", 1001, 1001)
     assert docker.late_creates == 1  # the abandoned create landed anyway
-    assert not any(c[0] == "start" for c in docker.calls)
+    assert not _helper_starts(docker.calls)
     _assert_only_ours_removed(docker)
 
 
@@ -1910,6 +2047,20 @@ async def test_failed_quarantine_of_a_live_container_stays_untouched_until_it_st
     assert resolver2.holds == []
 
 
+def _helper_calls(calls: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
+    """Re-own helper creates and starts (not the session container's)."""
+    return [
+        c
+        for c in calls
+        if (c[0] == "create" and "--entrypoint" in c)
+        or (c[0] == "start" and c[-1].startswith("scrub-"))
+    ]
+
+
+def _helper_starts(calls: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
+    return [c for c in _helper_calls(calls) if c[0] == "start"]
+
+
 def _destructive_targets(docker: StateDocker, start: int = 0) -> set[str]:
     return {c[-1] for c in docker.calls[start:] if c[0] in ("kill", "rm", "stop")}
 
@@ -2057,7 +2208,7 @@ async def test_unsettled_helper_create_fences_the_attempt_across_restart(
     (entry,) = cache.quarantine_entries("inst-1", key)
     assert (entry / "cache" / "sentinel").read_text() == "keep"  # untouched
     assert cache.fence_token(entry) == token  # the fence is the entry's name
-    assert not any(c[0] == "start" for c in docker.calls)
+    assert not _helper_starts(docker.calls)
     mark, seen_asked = len(docker.calls), len(asked)
 
     restarted = _restart(tmp_path, docker, cache.root)
@@ -2069,13 +2220,13 @@ async def test_unsettled_helper_create_fences_the_attempt_across_restart(
         assert len(asked) == seen_asked  # not even a removal attempt
     assert _destructive_targets(docker, mark) == set()
     if not lands:
-        assert not any(c[0] == "start" for c in docker.calls)
+        assert not _helper_starts(docker.calls)
         return
     late = docker.land_late(token)  # the daemon completes the create much later
     foreign["on"] = False
     await restarted._sweep_quarantine()
     assert _destructive_targets(docker, mark) == {late}  # removed by id only
-    assert not any(c[0] == "start" for c in docker.calls)  # never started
+    assert not _helper_starts(docker.calls)  # never started
     assert docker.scrubs == {}
     assert restarted.dep_cache.quarantine_keys("inst-1") == []  # lifted and cleaned
 
@@ -2108,7 +2259,7 @@ async def test_unsettled_create_is_reported_unless_the_container_was_seen(
         expected = TimeoutError
     with pytest.raises(expected):
         await task
-    assert not any(c[0] == "start" for c in docker.calls)
+    assert not _helper_starts(docker.calls)
     assert state.settled is observed  # only seeing the container settles it
 
 
@@ -2150,7 +2301,7 @@ async def test_a_helper_that_cannot_be_removed_keeps_the_fence_until_it_is_gone(
     await restarted._sweep_quarantine()  # daemon still failing: still fenced
     assert (entry / "cache" / "sentinel").read_text() == "keep"
     assert cache.fence_token(entry) is not None
-    assert not any(c[0] == "start" for c in docker.calls[mark:])
+    assert not _helper_starts(docker.calls[mark:])
 
     docker.rm_mode = "ok"  # the daemon recovers
     foreign["on"] = False
@@ -2210,7 +2361,7 @@ async def test_a_fence_whose_ancestors_are_not_durable_never_creates_the_helper(
     holder["root"] = cache.root
     await worker.run()
     assert session.stopped == 1 and "POST /accounts/release" in fake.seen()
-    assert not any(c[0] in ("create", "start") for c in docker.calls)
+    assert not _helper_calls(docker.calls)
     found = [p for p in cache.root.rglob("sentinel") if p.is_file()]
     assert [p.read_text() for p in found] == ["keep"]
     assert not any(".f-" in str(p) for p in cache.root.rglob("*"))
@@ -2257,7 +2408,7 @@ async def test_a_fence_that_cannot_be_persisted_prevents_the_helper_and_recovers
     monkeypatch.setattr(os, "fsync", real_fsync)
     assert session.stopped == 1
     assert "POST /accounts/release" in fake.seen()
-    assert not any(c[0] in ("create", "start") for c in docker.calls)  # no helper
+    assert not _helper_calls(docker.calls)  # no helper
     assert (sibling / "keep").read_text() == "keep"  # unrelated attempt untouched
     # the attempt is intact wherever it ended up, with no fence name anywhere
     found = [p for p in cache.root.rglob("sentinel") if p.is_file()]
@@ -2344,7 +2495,7 @@ async def test_crash_mid_helper_is_recovered_from_the_on_disk_image(
     restarted = _restart(tmp_path, survivor, image["store"])
     await restarted._sweep_quarantine()
     assert survivor.scrubs == {}  # the running helper was removed by id
-    assert not any(c[0] == "start" for c in survivor.calls)
+    assert not _helper_starts(survivor.calls)
     assert {c[-1] for c in survivor.calls if c[0] == "rm"} == set(image["scrubs"])
     assert restarted.dep_cache.quarantine_keys("inst-1") == []  # cleaned for real
 

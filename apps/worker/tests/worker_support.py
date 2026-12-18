@@ -331,6 +331,7 @@ class StubDocker:
         self.last_id = ""
         self.running_ids: set[str] = set()  # ids `inspect` reports as running
         self._ids = 0
+        self.started: list[str] = []  # ids `docker start` was issued for
         self.mounts: dict[
             str, list[str]
         ] = {}  # id -> host paths as the daemon resolved them
@@ -342,15 +343,17 @@ class StubDocker:
         return self._released.setdefault(name, asyncio.Event())
 
     def verbs(self) -> list[str]:
-        return [c[0] for c in self.calls]
+        """Docker verbs issued; a session container launch (`create` + `start`) is
+        reported as `run`, the one thing most tests ask about."""
+        return ["run" if c[0] == "create" else c[0] for c in self.calls]
 
     def run_args(self) -> list[str]:
-        return list(next(c for c in self.calls if c[0] == "run"))
+        return list(next(c for c in self.calls if c[0] in ("run", "create")))
 
     async def run(self, *args: str) -> tuple[int, str, str]:
         self.calls.append(args)
         verb = args[0]
-        if verb == "run":
+        if verb in ("run", "create"):
             self._ids += 1
             cid = f"{self._ids:064x}"
             # the daemon follows symlinks in a bind source when it creates the container
@@ -364,6 +367,9 @@ class StubDocker:
                 self.by_id[cid] = (args[args.index("--name") + 1], label)
                 self.last_id = cid
             return 0, cid + "\n", ""
+        if verb == "start" and args[-1] in self.by_id:
+            self.started.append(args[-1])
+            return 0, args[-1] + "\n", ""
         if verb == "wait":
             name = self._name(args[1])
             if name in self.exits:
@@ -378,7 +384,8 @@ class StubDocker:
             found = self.mounts.get(args[-1])
             if found is None:
                 return 1, "", f"Error: No such container: {args[-1]}"
-            return 0, "".join(f"{m}\n" for m in found), ""
+            # the template prints one path per line and the CLI adds a final newline
+            return 0, "".join(f"{m}\n" for m in found) + "\n", ""
         if verb == "inspect" and "--type" in args:
             ref = args[-1]
             cid = next(

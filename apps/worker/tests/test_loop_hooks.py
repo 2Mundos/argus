@@ -255,7 +255,7 @@ async def test_a_claim_that_ends_while_the_container_starts_gets_no_session(
 
     class SlowStart(StubDocker):
         async def run(self, *args: str) -> tuple[int, str, str]:
-            if args[0] == "run":
+            if args[0] in ("run", "create"):
                 await end_claim(worker, fake, ending)
             return await super().run(*args)
 
