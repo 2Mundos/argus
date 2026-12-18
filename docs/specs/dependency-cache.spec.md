@@ -187,8 +187,17 @@ mounts.
 
 **Attempt cleanup.** Nothing is run inside the task container, and no path the task
 can change is handed to a recursive tool. After teardown and lease release the worker
-asks docker whether the session container is stopped (`ContainerRunner.confirm_stopped`:
-bounded `inspect`, then `kill`/`rm -f` and a re-check). Only a confirmed stop allows
+asks docker whether the session container is stopped (`ContainerRunner.confirm_stopped`).
+Ownership is proved first: `inspect --type container` on the immutable container id
+recorded when the worker started it (by name only when the start never returned) must
+report the exact name and this instance's `argus.worker.instance` label, and the name
+must start with `argus-<instance>-`. Only then is a running container killed and
+removed, by its full id, and re-checked. No such container means nothing of ours
+runs. A foreign, unlabelled or look-alike container, an unparseable answer or an
+unreachable daemon is "not confirmed" and nothing is killed or removed. The synthetic
+`leftover` quarantine key names no container at all (the startup orphan reaper already
+handled a crashed predecessor) and is never looked up; any other quarantine key must be
+one of this worker's container names. Only a confirmed stop allows
 destructive steps; otherwise the attempt's directories are moved, untouched, to
 `quarantine/<instance>/<container>/` (a rename by directory fd; the task's bind mount
 follows the inode) and nothing is deleted, chmod-ed or harvested.

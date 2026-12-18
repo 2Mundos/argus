@@ -326,6 +326,7 @@ class StubDocker:
         self.exits: dict[str, tuple[int, bool]] = {}
         self.orphans: list[str] = []
         self._released: dict[str, asyncio.Event] = {}
+        self.owned: dict[str, str] = {}  # live container name -> instance label
 
     def _event(self, name: str) -> asyncio.Event:
         return self._released.setdefault(name, asyncio.Event())
@@ -340,6 +341,9 @@ class StubDocker:
         self.calls.append(args)
         verb = args[0]
         if verb == "run":
+            if "--name" in args and "--label" in args:
+                label = args[args.index("--label") + 1].split("=", 1)[1]
+                self.owned[args[args.index("--name") + 1]] = label
             return 0, "cid123\n", ""
         if verb == "wait":
             name = args[1]
@@ -351,6 +355,15 @@ class StubDocker:
             if args[2] == "SIGKILL" or self.honors_sigterm:
                 self._event(args[3]).set()
             return 0, "", ""
+        if verb == "inspect" and "--type" in args:
+            ref = args[-1]
+            name = next((n for n in self.owned if ref in (n, "cid123")), None)
+            if name is None:
+                return 1, "", f"Error: No such container: {ref}"
+            return 0, f"cid123|/{name}|{self.owned[name]}|false\n", ""
+        if verb == "rm":
+            for n in [n for n in self.owned if args[-1] in (n, "cid123")]:
+                del self.owned[n]
         if verb == "inspect":
             oom = self.exits.get(args[-1], (0, False))[1]
             return 0, "true" if oom else "false", ""

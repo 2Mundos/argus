@@ -180,3 +180,141 @@ async def test_stream_lines_hands_over_each_line_and_keeps_all_output() -> None:
     out = await _stream_lines(reader, on_line)
     assert seen == ['{"a":1}', '{"b":2}', "tail"]  # the oversized line is skipped
     assert out == b'{"a":1}\n{"b":2}\n' + long + b"\ntail"
+
+
+class InspectDocker:
+    """Answers `inspect` from a table and records every call."""
+
+    def __init__(self, answer: tuple[int, str, str]) -> None:
+        self.answer = answer
+        self.calls: list[tuple[str, ...]] = []
+
+    async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
+        self.calls.append(args)
+        return self.answer if args[0] == "inspect" else (0, "", "")
+
+    def destructive(self) -> list[tuple[str, ...]]:
+        return [c for c in self.calls if c[0] in ("kill", "rm", "stop")]
+
+
+CID = "a" * 64
+OWN = "argus-inst-1-task-1"
+
+
+@pytest.mark.parametrize(
+    ("name", "answer"),
+    [
+        ("leftover", (0, f"{CID}|/leftover|inst-1|true", "")),  # synthetic key
+        ("postgres", (0, f"{CID}|/postgres|inst-1|true", "")),  # foreign name
+        ("argus-inst-2-task-1", (0, f"{CID}|/x|inst-1|true", "")),  # other instance
+        (OWN, (0, f"{CID}|/{OWN}|other|true", "")),  # foreign label
+        (OWN, (0, f"{CID}|/{OWN}||true", "")),  # unlabelled
+        (OWN, (0, f"{CID}|/someone-else|inst-1|true", "")),  # not that name
+        (OWN, (0, f"{CID}|/{OWN}|inst-1-b|true", "")),  # instance prefix clash
+        (OWN, (0, "garbage", "")),  # unparseable
+        (OWN, (1, "", "Cannot connect to the Docker daemon")),  # daemon trouble
+    ],
+)
+async def test_confirm_stopped_never_touches_what_it_cannot_prove_is_its_own(
+    name: str, answer: tuple[int, str, str]
+) -> None:
+    docker = InspectDocker(answer)
+    runner = ContainerRunner(docker, "inst-1")
+    assert await runner.confirm_stopped(name, attempts=2) is False
+    assert docker.destructive() == []
+
+
+async def test_confirm_stopped_refuses_an_id_that_is_not_the_recorded_one() -> None:
+    docker = InspectDocker((0, f"{'b' * 64}|/{OWN}|inst-1|true", ""))
+    runner = ContainerRunner(docker, "inst-1")
+    assert await runner.confirm_stopped(OWN, container_id=CID) is False
+    assert docker.destructive() == []
+    assert docker.calls[0][-1] == CID  # asked by immutable id, not by name
+
+
+async def test_confirm_stopped_never_launched_means_nothing_of_ours_runs() -> None:
+    docker = InspectDocker((1, "", "Error: No such container: " + OWN))
+    runner = ContainerRunner(docker, "inst-1")
+    assert await runner.confirm_stopped(OWN) is True
+    assert docker.destructive() == []
+
+
+async def test_confirm_stopped_kills_its_own_running_container_by_full_id() -> None:
+    docker = InspectDocker((0, f"{CID}|/{OWN}|inst-1|true", ""))
+    runner = ContainerRunner(docker, "inst-1")
+    assert await runner.confirm_stopped(OWN, container_id=CID, attempts=1) is False
+    assert docker.destructive() == [
+        ("kill", "--signal", "SIGKILL", CID),
+        ("rm", "-f", CID),
+    ]
+    stopped = InspectDocker((0, f"{CID}|/{OWN}|inst-1|false", ""))
+    assert await ContainerRunner(stopped, "inst-1").confirm_stopped(OWN) is True
+    assert stopped.destructive() == []
+
+
+def _docker_has_image(image: str) -> bool:
+    import shutil
+    import subprocess
+
+    if shutil.which("docker") is None:
+        return False
+    probe = subprocess.run(
+        ["docker", "image", "inspect", image], capture_output=True, check=False
+    )
+    return probe.returncode == 0
+
+
+async def test_confirm_stopped_with_real_disposable_containers() -> None:
+    """Only a disposable container this test labelled as its own is ever removed."""
+    import subprocess
+    import uuid
+
+    image = os.environ.get("ARGUS_DEPPREP_TEST_IMAGE", "")
+    if not image or not _docker_has_image(image):
+        pytest.skip(reason="no local disposable image (ARGUS_DEPPREP_TEST_IMAGE)")
+    taken = subprocess.run(
+        ["docker", "ps", "-a", "-q", "--filter", "name=^leftover$"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    if taken:
+        pytest.skip(reason="a container literally named leftover already exists")
+    inst = f"t{uuid.uuid4().hex[:8]}"
+    own, foreign, synthetic = f"argus-{inst}-run-1", f"argus-{inst}-look-1", "leftover"
+    made: list[str] = []
+
+    def start(name: str, label: str) -> str:
+        out = subprocess.run(
+            ["docker", "run", "-d", "--name", name, "--label",
+             f"argus.worker.instance={label}", "--network", "none",
+             "--entrypoint", "sleep", image, "300"],
+            capture_output=True, text=True, check=True,
+        )  # fmt: skip
+        made.append(out.stdout.strip())
+        return out.stdout.strip()
+
+    def running(cid: str) -> bool:
+        out = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Running}}", cid],
+            capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        return out.stdout.strip() == "true"
+
+    try:
+        own_id = start(own, inst)
+        foreign_id = start(foreign, "someone-else")
+        synthetic_id = start(synthetic, "someone-else")
+        runner = ContainerRunner(SubprocessDocker(), inst)
+        assert await runner.confirm_stopped(foreign, attempts=1) is False
+        assert await runner.confirm_stopped(synthetic, attempts=1) is False
+        assert running(foreign_id) and running(synthetic_id)  # untouched
+        assert await runner.confirm_stopped(f"argus-{inst}-never-1") is True
+        assert await runner.confirm_stopped(own, container_id=own_id) is True
+        assert not running(own_id)  # its own container was killed by id
+        assert running(foreign_id) and running(synthetic_id)
+    finally:
+        for cid in made:
+            subprocess.run(
+                ["docker", "rm", "-f", cid], capture_output=True, check=False
+            )

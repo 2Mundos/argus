@@ -904,17 +904,19 @@ class StateDocker(PrepDocker):
         self.kill_works = True
         self.hang_helper = False
         self.helper_started = asyncio.Event()
+        self.task_name = ""
 
     async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
-        if args[0] == "inspect" and "{{.State.Running}}" in args:
+        if args[0] == "inspect" and "--type" in args and self.alive:
             self.calls.append(args)
-            if self.alive:
-                return 0, "true\n", ""
-            return 0, "false\n", ""
-        if args[0] in ("kill", "rm") and self.kill_works and not self.hang_helper:
-            self.calls.append(args)
-            self.alive = False
+            return 0, f"cid123|/{self.task_name}|inst-1|true\n", ""
+        if args[0] == "run" and "--label" in args and "--entrypoint" not in args:
+            self.task_name = args[args.index("--name") + 1]
+        if args[0] == "rm" and not self.kill_works:
+            self.calls.append(args)  # `docker rm` has no effect: it stays alive
             return 0, "", ""
+        if args[0] in ("kill", "rm") and "cid123" in args and self.kill_works:
+            self.alive = False
         if "--entrypoint" in args:
             self.calls.append(args)
             self.helper_started.set()
@@ -1028,6 +1030,97 @@ async def test_undeletable_scratch_leftover_is_parked_not_fatal(tmp_path: Path) 
     assert cache.quarantine_keys("inst-1") == ["leftover"]
     (entry,) = cache.quarantine_entries("inst-1", "leftover")
     (entry / "locked").chmod(0o700)
+
+
+class ForeignNamesDocker(StateDocker):
+    """Every container name that is asked about belongs to someone else."""
+
+    async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
+        if args[0] == "inspect" and "--type" in args:
+            self.calls.append(args)
+            ref = args[-1]
+            return 0, f"{'f' * 64}|/{ref}|someone-else|true\n", ""
+        return await super().run(*args)
+
+
+def _touched(docker: StateDocker, *names: str) -> list[tuple[str, ...]]:
+    return [
+        c
+        for c in docker.calls
+        if c[0] in ("kill", "rm", "stop") and any(n in c for n in names)
+    ]
+
+
+async def test_never_launched_attempt_with_a_foreign_namesake_kills_nothing(
+    tmp_path: Path,
+) -> None:
+    """A required prep failure holds the task before any container exists; a stranger
+    that happens to carry the attempt's name is neither killed nor removed, and the
+    attempt's directories are quarantined rather than deleted."""
+    fake = fake_with_task()
+    docker = ForeignNamesDocker()
+    docker.fail = True
+    session = ScriptedSession([done()])
+    worker, factory, resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
+    )
+    await worker.run()
+    assert factory.created == 0 and len(resolver.holds) == 1
+    inspected = [c[-1] for c in docker.calls if c[0] == "inspect"]
+    assert inspected and all(n.startswith("argus-inst-1-") for n in inspected)
+    assert _touched(docker, *inspected, "f" * 64) == []
+    assert fake.seen()[-1] == LEAVE
+
+
+async def test_own_container_is_removed_by_recorded_id_not_name(
+    tmp_path: Path,
+) -> None:
+    fake = fake_with_task()
+    docker = StateDocker()
+    session = ScriptedSession([])
+
+    def plant() -> None:
+        docker.alive = True  # outlives the polite stop, dies to SIGKILL by id
+
+    session.steps = [Call(plant), done()]
+    worker, _factory, _resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
+    )
+    await worker.run()
+    assert ("kill", "--signal", "SIGKILL", "cid123") in docker.calls
+    assert ("rm", "-f", "cid123") in docker.calls
+    assert worker.dep_cache.quarantine_keys("inst-1") == []  # confirmed, so deleted
+    assert not _session_attempt(session).exists()
+
+
+async def test_synthetic_leftover_key_never_asks_docker_about_a_namesake(
+    tmp_path: Path,
+) -> None:
+    docker = ForeignNamesDocker()
+    session = ScriptedSession([done()])
+    worker, _factory, _resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session
+    )
+    cache = worker.dep_cache
+    cache.use_store()
+    parked = cache.root / "scratch" / "inst-1" / "old-attempt"
+    cache._mkdir_private(parked)
+    (parked / "f").write_text("x")
+    cache.quarantine_attempt(parked, "leftover")
+    await worker._sweep_quarantine()
+    assert cache.quarantine_keys("inst-1") == []  # swept without any container proof
+    assert not any(c[0] in ("inspect", "kill", "rm") for c in docker.calls)
+    # any other key must be one of ours, so a stranger's name never reaches docker
+    cache.quarantine_attempt(_mk_attempt(cache, "other"), "postgres")
+    await worker._sweep_quarantine()
+    assert cache.quarantine_keys("inst-1") == ["postgres"]
+    assert not any(c[0] in ("inspect", "kill", "rm") for c in docker.calls)
+
+
+def _mk_attempt(cache: DepCache, name: str) -> Path:
+    path = cache.root / "scratch" / "inst-1" / name
+    cache._mkdir_private(path)
+    return path
 
 
 async def test_optional_prep_failure_runs_cold(tmp_path: Path) -> None:

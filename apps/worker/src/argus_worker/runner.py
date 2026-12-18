@@ -15,6 +15,11 @@ from pathlib import Path
 from typing import Protocol
 
 INSTANCE_LABEL = "argus.worker.instance"
+_INSPECT_FORMAT = (
+    '{{.Id}}|{{.Name}}|{{index .Config.Labels "'
+    + INSTANCE_LABEL
+    + '"}}|{{.State.Running}}'
+)
 TASK_LABEL = "argus.worker.task"
 
 # Env names that never belong in the container. The opaque proxy lease token is the
@@ -373,14 +378,27 @@ class ContainerRunner:
         await self.docker.run("rm", "-f", name)
 
     async def confirm_stopped(
-        self, name: str, *, attempts: int = 3, call_timeout_s: float = 10.0
+        self,
+        name: str,
+        *,
+        container_id: str | None = None,
+        attempts: int = 3,
+        call_timeout_s: float = 10.0,
     ) -> bool:
-        """True only when docker says the container is not running or does not exist.
+        """True only when this worker's own container is provably not running.
 
-        A still-running or unanswerable container is killed and removed, then asked
-        again; every docker call is bounded. False means "could not confirm", and
-        callers must then leave the container's files alone.
+        Ownership is proved before anything is touched: `inspect --type container` on
+        the immutable `container_id` (or, when none was recorded because the start
+        never returned, on the name) must report the exact name or id and carry this
+        instance's label. Only then is a running container killed and removed, by its
+        full id, never by name. No container at all means nothing of ours runs. A
+        name that is not one of ours, a foreign or unlabelled container, or a docker
+        answer that cannot be parsed or obtained is "not confirmed", and nothing is
+        killed or removed.
         """
+        if not name.startswith(f"argus-{self.instance_id}-"):
+            return False
+        want_id = (container_id or "").strip()
 
         async def ask(*args: str) -> tuple[int, str, str] | None:
             try:
@@ -389,15 +407,36 @@ class ContainerRunner:
                 return None
 
         for _ in range(attempts):
-            got = await ask("inspect", "-f", "{{.State.Running}}", name)
-            if got is not None:
-                code, out, err = got
-                if code == 0 and out.strip() == "false":
+            got = await ask(
+                "inspect",
+                "--type",
+                "container",
+                "-f",
+                _INSPECT_FORMAT,
+                want_id or name,
+            )
+            if got is None:
+                continue
+            code, out, err = got
+            if code != 0:
+                if "no such" in err.lower():
                     return True
-                if code != 0 and "no such" in err.lower():
-                    return True
-            await ask("kill", "--signal", "SIGKILL", name)
-            await ask("rm", "-f", name)
+                continue
+            fields = out.strip().split("|")
+            if len(fields) != 4:
+                return False
+            cid, cname, label, running = fields
+            if (
+                label != self.instance_id
+                or cname != f"/{name}"
+                or not cid
+                or (want_id and not cid.startswith(want_id))
+            ):
+                return False  # not provably ours: touch nothing
+            if running == "false":
+                return True
+            await ask("kill", "--signal", "SIGKILL", cid)
+            await ask("rm", "-f", cid)
         return False
 
     async def reap_orphans(self) -> list[str]:

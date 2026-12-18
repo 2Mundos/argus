@@ -210,6 +210,7 @@ class Worker:
         dep_prep: DepPrep | None = None,
     ) -> None:
         self.hooks = hooks
+        self._attempt_cids: dict[str, str] = {}
         self.dep_cache = dep_cache
         self.dep_prep = dep_prep
         self.ca = ca
@@ -761,7 +762,9 @@ class Worker:
             return
         stopped = False
         try:
-            stopped = await self.runner.confirm_stopped(name)
+            stopped = await self.runner.confirm_stopped(
+                name, container_id=self._attempt_cids.pop(name, None)
+            )
             if not stopped:
                 log.warning("container %s is not confirmed stopped; quarantining", name)
             await self._finish_ecosystems(preps, name, stopped)
@@ -821,9 +824,7 @@ class Worker:
         instance = self.settings.instance_id
         try:
             for key in (await asyncio.to_thread(cache.quarantine_keys, instance))[:3]:
-                if key == skip or not await self.runner.confirm_stopped(
-                    key, attempts=1, call_timeout_s=5
-                ):
+                if key == skip or not await self._quarantine_owner_gone(key):
                     continue
                 for entry in await asyncio.to_thread(
                     cache.quarantine_entries, instance, key
@@ -833,6 +834,14 @@ class Worker:
                 return
         except Exception as err:
             log.warning("quarantine sweep failed: %s", err)
+
+    async def _quarantine_owner_gone(self, key: str) -> bool:
+        """The synthetic `leftover` key names no container (the startup reaper already
+        removed a crashed predecessor's); any other key must be one of this worker's
+        container names and is proved by label and name, never by killing a stranger."""
+        if key == _LEFTOVER_KEY:
+            return True
+        return await self.runner.confirm_stopped(key, attempts=1, call_timeout_s=5)
 
     async def _reown_attempt(self, source: str, uid: int, gid: int) -> None:
         """`chmod -fR a+rwX` on one mounted attempt directory, as the uid that owns
@@ -936,7 +945,7 @@ class Worker:
         )
         try:
             async with log_span(log, "container_start"):
-                await self.runner.start(spec)
+                self._attempt_cids[name] = await self.runner.start(spec)
         except (DockerError, ValueError) as err:
             if self._abandoned(claim):
                 await self._release(leases)
