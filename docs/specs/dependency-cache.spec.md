@@ -232,16 +232,19 @@ never selected. The helper is only ever started from an id the create returned.
 **Unsettled creation.** Reaping the docker client proves nothing about the daemon: a
 `create` whose client was abandoned (timeout or cancellation, and no container of its
 token seen) may still land later, and the absence of the container is not proof that
-it never will. Such an attempt is fenced: a marker `<entry>.scrubfence` holding the
-token is written and fsynced next to the quarantined entry before the directory is
-moved, and nothing in that entry is read, changed or deleted while the marker exists,
-in this worker or after a restart. Only observing the late container (found by its
-token label, removed by id, never started) releases the fence; a sweep that merely
-finds nothing leaves it in place. A marker that cannot be parsed never releases. If the
-marker cannot be written, scratch cleanup is blocked in memory instead. Fenced entries
-therefore stay until the late container appears or an operator deletes the marker; the
-daemon offers no acknowledgement or idempotency key that would prove an abandoned
-create can no longer land, so this document does not claim one. A late container is
+it never will. So the fence is written before any helper exists, as the entry's own
+name: one fsynced rename moves the attempt into quarantine (or renames the quarantined
+entry in place) to `<entry>.f-<token>`. There is no marker file and no in-memory
+fallback, so there is no window between "fenced" and "moved". If the rename or its
+fsync fails, it is undone, no helper is created and the attempt stays untouched in
+`scratch/` for the normal idle-gated cleanup. Nothing inside a fenced entry is read,
+changed or deleted, in this worker or after a restart. Only observing the late
+container (found by its token label, removed by id, never started) releases the
+fence, by renaming the suffix back; a sweep that merely finds nothing leaves it in
+place, a malformed fence name never releases, and a failed release stays fenced.
+Fenced entries therefore stay until the late container appears or an operator renames
+the entry; the daemon offers no acknowledgement or idempotency key that would prove an
+abandoned create can no longer land, so this document does not claim one. A late container is
 inert (created, never started). The host then
 removes the tree again, for at most three rounds. Debris that survives, or any
 cleanup error, moves the attempt to quarantine instead of leaving it in `scratch/`,

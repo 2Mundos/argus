@@ -771,45 +771,8 @@ def _remove_under_store(root: Path, path: Path) -> None:
         os.close(parent_fd)
 
 
-_FENCE_SUFFIX = ".scrubfence"
 _FENCE_TOKEN = re.compile(r"[0-9a-f]{32}")
-
-
-def _append_fence(dir_fd: int, name: str, token: str) -> None:
-    """Append one token to a fence marker and make it durable (file and directory)."""
-    if not _FENCE_TOKEN.fullmatch(token):
-        raise StoreUntrusted("a fence token must be 32 hex characters")
-    fd = os.open(
-        name,
-        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
-        0o600,
-        dir_fd=dir_fd,
-    )
-    try:
-        os.write(fd, token.encode() + b"\n")
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.fsync(dir_fd)
-
-
-def _read_fence(dir_fd: int, name: str) -> list[str]:
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
-    except FileNotFoundError:
-        return []
-    except OSError:
-        return ["unreadable"]
-    try:
-        raw = os.read(fd, 4096)
-    except OSError:
-        return ["unreadable"]
-    finally:
-        os.close(fd)
-    lines = [ln for ln in raw.decode(errors="replace").split() if ln]
-    if not lines or any(not _FENCE_TOKEN.fullmatch(ln) for ln in lines):
-        return ["unreadable"]  # fail closed: this fence can never be cleared
-    return lines
+_FENCE_NAME = re.compile(r"\.f-([0-9a-f]{32})$")
 
 
 def _purge_at(parent_fd: int, name: str, blockers: set[tuple[int, int]]) -> bool:
@@ -1605,78 +1568,81 @@ class DepCache:
                 if not stat.S_ISDIR(st.st_mode) or not _worker_owns(st):
                     raise StoreUntrusted("an attempt directory changed type or owner")
                 dest = f"{rel.parts[-1][:100]}-{uuid.uuid4().hex[:8]}"
-                if fence_token is not None:  # durable before the rename, never after
-                    _append_fence(dst_fd, dest + _FENCE_SUFFIX, fence_token)
+                if fence_token is not None:
+                    dest += f".f-{fence_token}"
                 os.rename(rel.parts[-1], dest, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+                try:
+                    os.fsync(dst_fd)
+                    os.fsync(src_fd)
+                except OSError:
+                    if fence_token is None:
+                        pass  # a plain quarantine is best effort
+                    else:  # a fence must be durable or must not exist: undo it
+                        os.rename(
+                            dest, rel.parts[-1], src_dir_fd=dst_fd, dst_dir_fd=src_fd
+                        )
+                        raise
             finally:
                 os.close(dst_fd)
         finally:
             os.close(src_fd)
         return self.root / qrel / dest
 
-    def fence_attempt(self, attempt_dir: Path, key: str, token: str) -> None:
-        """Fence an attempt whose helper creation is unsettled: a scratch attempt is
-        marked and moved to quarantine, a quarantine entry is marked in place."""
+    def fence_begin(self, attempt_dir: Path, key: str, token: str) -> Path:
+        """Fence an attempt *before* a helper creation that may end unsettled, in one
+        atomic rename: a scratch attempt moves into quarantine, a quarantine entry is
+        renamed in place, and the new name ends in `.f-<token>`. The fence is the name,
+        so there is no marker to fail to write and no instant at which the attempt is
+        quarantined but unfenced (or fenced but still in scratch). If the rename or its
+        directory fsync fails nothing is left changed and no helper may be created.
+        Returns the entry's new path."""
+        if not _FENCE_TOKEN.fullmatch(token):
+            raise StoreUntrusted("a fence token must be 32 hex characters")
         rel = self._attempt_rel(attempt_dir)
-        if rel.parts[0] == "quarantine":
-            self.fence_entry(attempt_dir, token)
-        else:
-            self.quarantine_attempt(attempt_dir, key, fence_token=token)
+        if _FENCE_NAME.search(rel.parts[-1]) or ".f-" in rel.parts[-1]:
+            raise StoreUntrusted("the attempt is already fenced")
+        if rel.parts[0] == "scratch":
+            moved = self.quarantine_attempt(attempt_dir, key, fence_token=token)
+            if moved is None:
+                raise FileNotFoundError(errno.ENOENT, "the attempt directory is gone")
+            return moved
+        parent_fd = _open_store_dir(self.root, Path(*rel.parts[:-1]))
+        try:
+            old, new = rel.parts[-1], f"{rel.parts[-1]}.f-{token}"
+            os.rename(old, new, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            try:
+                os.fsync(parent_fd)
+            except OSError:
+                os.rename(new, old, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                raise
+        finally:
+            os.close(parent_fd)
+        return attempt_dir.parent / new
 
-    def fence_entry(self, entry: Path, token: str) -> None:
-        """Durably mark a quarantined entry as fenced by an unsettled helper creation."""
+    def fence_end(self, entry: Path, token: str) -> Path:
+        """Lift a fence once its helper creation is settled: rename the entry back.
+        A failure leaves the entry fenced, which is the safe direction."""
         rel = self._attempt_rel(entry)
-        if rel.parts[0] != "quarantine":
-            raise StoreUntrusted("only a quarantine entry can be fenced in place")
-        dir_fd = _open_store_dir(self.root, Path(*rel.parts[:-1]))
+        suffix = f".f-{token}"
+        if not rel.parts[-1].endswith(suffix):
+            raise StoreUntrusted("the attempt is not fenced by this token")
+        parent_fd = _open_store_dir(self.root, Path(*rel.parts[:-1]))
         try:
-            _append_fence(dir_fd, rel.parts[-1] + _FENCE_SUFFIX, token)
+            plain = rel.parts[-1][: -len(suffix)]
+            os.rename(rel.parts[-1], plain, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            with contextlib.suppress(OSError):
+                os.fsync(parent_fd)  # losing this only reverts to the fenced name
         finally:
-            os.close(dir_fd)
+            os.close(parent_fd)
+        return entry.parent / plain
 
-    def fence_tokens(self, entry: Path) -> list[str]:
-        """Unsettled helper-creation tokens fencing `entry`; a marker that cannot be
-        read or parsed counts as a fence that can never be resolved."""
-        rel = self._attempt_rel(entry)
-        dir_fd = _open_store_dir(self.root, Path(*rel.parts[:-1]))
-        try:
-            return _read_fence(dir_fd, rel.parts[-1] + _FENCE_SUFFIX)
-        finally:
-            os.close(dir_fd)
-
-    def clear_fence(self, entry: Path, token: str) -> None:
-        rel = self._attempt_rel(entry)
-        dir_fd = _open_store_dir(self.root, Path(*rel.parts[:-1]))
-        name = rel.parts[-1] + _FENCE_SUFFIX
-        try:
-            have = _read_fence(dir_fd, name)
-            if "unreadable" in have:
-                return  # fail closed: a damaged marker is never rewritten
-            left = [t for t in have if t != token]
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(name, dir_fd=dir_fd)
-            for t in left:
-                _append_fence(dir_fd, name, t)
-        finally:
-            os.close(dir_fd)
-
-    def drop_orphan_fences(self, instance: str, key: str) -> None:
-        """Remove fence markers whose attempt directory no longer exists (a crash
-        between writing the marker and moving the directory): nothing is left to fence."""
-        self.use_store()
-        base = Path("quarantine", instance, key)
-        try:
-            fd = _open_store_dir(self.root, base)
-        except FileNotFoundError:
-            return
-        try:
-            names = set(os.listdir(fd))
-            for n in names:
-                if n.endswith(_FENCE_SUFFIX) and n[: -len(_FENCE_SUFFIX)] not in names:
-                    with contextlib.suppress(OSError):
-                        os.unlink(n, dir_fd=fd)
-        finally:
-            os.close(fd)
+    @staticmethod
+    def fence_token(entry: Path) -> str | None:
+        """The token fencing `entry` (from its name), "unreadable" for a damaged fence
+        name that can never be cleared, or None when it is not fenced."""
+        if m := _FENCE_NAME.search(entry.name):
+            return m.group(1)
+        return "unreadable" if ".f-" in entry.name else None
 
     def scratch_children(self, instance: str) -> list[Path]:
         self.use_store()
@@ -1691,11 +1657,7 @@ class DepCache:
     def quarantine_entries(self, instance: str, key: str) -> list[Path]:
         self.use_store()
         base = Path("quarantine", instance, key)
-        return [
-            self.root / base / n
-            for n in self._quarantine_names(base)
-            if not n.endswith(_FENCE_SUFFIX)
-        ]
+        return [self.root / base / n for n in self._quarantine_names(base)]
 
     def _quarantine_names(self, rel: Path) -> list[str]:
         try:

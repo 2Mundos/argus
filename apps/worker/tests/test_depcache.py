@@ -854,38 +854,68 @@ def test_quarantine_moves_an_attempt_intact_and_refuses_bad_paths(
     assert outside.is_dir()
 
 
-def test_fence_markers_are_durable_fail_closed_and_hidden_from_entries(
-    tmp_path: Path,
+def test_fence_is_an_atomic_rename_that_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cache = DepCache(_private_store(tmp_path))
     cache.use_store()
     inst = cache.root / "scratch" / "inst-1"
-    attempt = inst / "probe"
     cache._mkdir_private(inst)
-    cache._mkdir_private(attempt)
     t1, t2 = "a" * 32, "b" * 32
-    moved = cache.quarantine_attempt(attempt, "key1", fence_token=t1)
-    assert moved is not None
-    assert cache.quarantine_entries("inst-1", "key1") == [moved]  # no marker listed
-    assert cache.fence_tokens(moved) == [t1]
-    cache.fence_attempt(moved, "key1", t2)  # in place for an existing entry
-    assert cache.fence_tokens(moved) == [t1, t2]
-    cache.clear_fence(moved, t1)
-    assert cache.fence_tokens(moved) == [t2]
-    cache.clear_fence(moved, t2)
-    assert cache.fence_tokens(moved) == []
+
+    def make(name: str) -> Path:
+        path = inst / name
+        cache._mkdir_private(path)
+        (path / "f").write_text(name)
+        return path
+
+    attempt = make("probe")
+    fenced = cache.fence_begin(attempt, "key1", t1)  # scratch -> quarantine, fenced
+    assert not attempt.exists() and (fenced / "f").read_text() == "probe"
+    assert cache.fence_token(fenced) == t1
+    assert cache.quarantine_entries("inst-1", "key1") == [fenced]
+    with pytest.raises(StoreUntrusted):  # one fence at a time
+        cache.fence_begin(fenced, "key1", t2)
     with pytest.raises(StoreUntrusted):
-        cache.fence_attempt(moved, "key1", "not-a-token")
-    marker = moved.parent / (moved.name + ".scrubfence")
-    marker.write_text("garbage\n")  # unreadable fences can never be cleared
-    assert cache.fence_tokens(moved) == ["unreadable"]
-    cache.clear_fence(moved, t1)
-    assert cache.fence_tokens(moved) == ["unreadable"]
-    marker.unlink()
-    orphan = moved.parent / "gone-1234.scrubfence"
-    orphan.write_text(t1 + "\n")  # a crash after the marker, before the move
-    cache.drop_orphan_fences("inst-1", "key1")
-    assert not orphan.exists()
+        cache.fence_end(fenced, t2)  # wrong token
+    plain = cache.fence_end(fenced, t1)
+    assert cache.fence_token(plain) is None and (plain / "f").read_text() == "probe"
+    again = cache.fence_begin(plain, "key1", t2)  # an entry is fenced in place
+    assert again.parent == plain.parent and cache.fence_token(again) == t2
+    assert cache.fence_token(Path("/x/entry.f-nothex")) == "unreadable"
+    with pytest.raises(StoreUntrusted):
+        cache.fence_begin(make("other"), "key1", "not-a-token")
+
+    # a failure while persisting leaves nothing fenced and nothing moved
+    real_rename, real_fsync = os.rename, os.fsync
+
+    def bad_rename(src: object, dst: object, **kw: object) -> None:
+        raise OSError(5, "EIO")
+
+    victim = make("victim")
+    monkeypatch.setattr(os, "rename", bad_rename)
+    with pytest.raises(OSError, match="EIO"):
+        cache.fence_begin(victim, "key1", t1)
+    monkeypatch.setattr(os, "rename", real_rename)
+    assert (victim / "f").read_text() == "victim"
+
+    def bad_fsync(fd: int) -> None:
+        raise OSError(5, "EIO")
+
+    monkeypatch.setattr(os, "fsync", bad_fsync)
+    with pytest.raises(OSError, match="EIO"):
+        cache.fence_begin(victim, "key1", t1)  # renamed, then undone
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    assert (victim / "f").read_text() == "victim"
+    assert cache.quarantine_entries("inst-1", "key1") == [again]
+    with pytest.raises(OSError):  # the entry itself, fenced in place, also rolls back
+        monkeypatch.setattr(os, "fsync", bad_fsync)
+        try:
+            cache.fence_begin(cache.fence_end(again, t2), "key1", t1)
+        finally:
+            monkeypatch.setattr(os, "fsync", real_fsync)
+    (kept,) = cache.quarantine_entries("inst-1", "key1")
+    assert cache.fence_token(kept) is None and (kept / "f").read_text() == "probe"
 
 
 def test_read_json_under_store_closes_every_fd_on_malformed_json(

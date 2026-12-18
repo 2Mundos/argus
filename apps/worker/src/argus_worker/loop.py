@@ -12,7 +12,7 @@ import logging
 import re
 import sys
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -69,6 +69,7 @@ log = logging.getLogger("argus_worker")
 _REOWN_ROUNDS = 3
 _LEFTOVER_KEY = "leftover"
 _CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
+_FENCE_HEX = re.compile(r"[0-9a-f]{32}")
 _REOWN_TIMEOUT_S = 30
 _REOWN_CREATE_TIMEOUT_S = 20
 _REOWN_SETTLE_TIMEOUT_S = 20
@@ -210,6 +211,15 @@ class ScrubUnsettled(TimeoutError):
     before it answered, and nothing proves the daemon will not still create it."""
 
 
+@dataclass
+class ScrubState:
+    """Whether one helper creation is settled: its docker client answered, or a
+    container carrying its token was observed. Unsettled means the daemon may still
+    create it later, so the fence around the attempt must stay."""
+
+    settled: bool = False
+
+
 class Worker:
     def __init__(
         self,
@@ -225,7 +235,6 @@ class Worker:
     ) -> None:
         self.hooks = hooks
         self._attempt_cids: dict[str, str] = {}
-        self._fence_unpersisted = False
         self.dep_cache = dep_cache
         self.dep_prep = dep_prep
         self.ca = ca
@@ -830,37 +839,45 @@ class Worker:
     ) -> None:
         """Host-side removal. Entries another uid left unreadable are first
         re-permissioned by a bounded one-shot container of the operator's own agent
-        image (never the project image) running as that uid; debris that survives is
-        quarantined so it cannot block later scratch cleanup. A helper creation whose
-        outcome is unknown fences the attempt durably (see `_fence`)."""
-
-        def fence(token: str) -> None:
-            self._fence(cache, attempt_dir, key, token)
-
-        try:
-            for _ in range(_REOWN_ROUNDS):
-                owners = await asyncio.to_thread(cache.discard_attempt, attempt_dir)
-                if not owners:
+        image (never the project image) running as that uid. Before each helper is
+        created the attempt is fenced by one atomic rename into quarantine (the fence
+        is part of the entry's name), so a creation that ends unsettled leaves the
+        attempt protected without any further write; if the fence cannot be made no
+        helper is created at all. The fence is lifted only once the creation is
+        settled."""
+        path = attempt_dir
+        moved = path.relative_to(cache.root).parts[0] == "quarantine"
+        for _ in range(_REOWN_ROUNDS):
+            owners = await asyncio.to_thread(cache.discard_attempt, path)
+            if not owners:
+                if moved:
+                    await asyncio.to_thread(
+                        cache.drop_quarantine_key, self.settings.instance_id, key
+                    )
+                return
+            for uid, gid in sorted(owners):
+                token = uuid.uuid4().hex
+                path = await asyncio.to_thread(cache.fence_begin, path, key, token)
+                moved = True
+                state = ScrubState()
+                stuck = False
+                try:
+                    source = await asyncio.to_thread(cache.attempt_mount_source, path)
+                    await self._reown_attempt(source, uid, gid, token, state)
+                except ScrubUnsettled:
+                    return  # fenced by name: nothing may touch it until observed
+                finally:
+                    if state.settled:
+                        try:
+                            path = await asyncio.to_thread(cache.fence_end, path, token)
+                        except OSError as err:
+                            log.warning("scrub fence stays on %s: %s", path, err)
+                            stuck = True
+                if stuck:
                     return
-                source = await asyncio.to_thread(
-                    cache.attempt_mount_source, attempt_dir
-                )
-                for uid, gid in sorted(owners):
-                    await self._reown_attempt(source, uid, gid, on_unsettled=fence)
-        except ScrubUnsettled:
-            return  # already fenced and quarantined; nothing else may touch it
-        if await asyncio.to_thread(cache.discard_attempt, attempt_dir) and quarantine:
-            await self._quarantine(cache, attempt_dir, key)
-
-    def _fence(self, cache: DepCache, attempt_dir: Path, key: str, token: str) -> None:
-        """Synchronously and durably fence an attempt whose helper creation is unknown:
-        a marker is written (and fsynced) before the directory is moved to quarantine.
-        If that cannot be persisted, scratch is blocked in memory instead."""
-        try:
-            cache.fence_attempt(attempt_dir, key, token)
-        except Exception as err:
-            log.error("could not persist the scrub fence for %s: %s", attempt_dir, err)
-            self._fence_unpersisted = True
+        left = await asyncio.to_thread(cache.discard_attempt, path)
+        if left and not moved and quarantine:
+            await self._quarantine(cache, path, key)
 
     async def _sweep_quarantine(self, skip: str = "") -> None:
         """Retry one quarantined container group, only if its container is gone and
@@ -873,15 +890,15 @@ class Worker:
             for key in (await asyncio.to_thread(cache.quarantine_keys, instance))[:20]:
                 if key == skip or not await self._quarantine_owner_gone(key):
                     continue
-                await asyncio.to_thread(cache.drop_orphan_fences, instance, key)
                 entries = await asyncio.to_thread(
                     cache.quarantine_entries, instance, key
                 )
                 handled = 0
                 for entry in entries:
-                    if not await self._fence_resolved(cache, entry):
+                    released = await self._fence_resolved(cache, entry)
+                    if released is None:
                         continue  # still fenced: no mutation of any kind
-                    await self._discard_attempt(cache, entry, key, quarantine=False)
+                    await self._discard_attempt(cache, released, key, quarantine=False)
                     handled += 1
                 if entries and not handled:
                     continue  # nothing could progress; look at the next group
@@ -890,34 +907,28 @@ class Worker:
         except Exception as err:
             log.warning("quarantine sweep failed: %s", err)
 
-    async def _fence_resolved(self, cache: DepCache, entry: Path) -> bool:
-        """True when `entry` has no fence, or every fence was settled by *observing*
-        the late helper container and removing it by id (it is never started). The
-        mere absence of the container proves nothing and leaves the fence in place."""
-        tokens = await asyncio.to_thread(cache.fence_tokens, entry)
-        for token in tokens:
-            if not re.fullmatch(r"[0-9a-f]{32}", token):
-                return False
-            try:
-                seen = await self._remove_scrub(token)
-            except Exception as err:
-                log.warning("scrub fence %s unresolved: %s", token, err)
-                return False
-            if not seen:
-                return False
-            await asyncio.to_thread(cache.clear_fence, entry, token)
-        return True
+    async def _fence_resolved(self, cache: DepCache, entry: Path) -> Path | None:
+        """The entry's unfenced path, or None while it stays fenced. A fence is lifted
+        only by *observing* the late helper container and removing it by id (it is
+        never started); the mere absence of the container proves nothing."""
+        token = cache.fence_token(entry)
+        if token is None:
+            return entry
+        if not _FENCE_HEX.fullmatch(token):
+            return None
+        try:
+            if not await self._remove_scrub(token):
+                return None
+            return await asyncio.to_thread(cache.fence_end, entry, token)
+        except Exception as err:
+            log.warning("scrub fence %s unresolved: %s", token, err)
+            return None
 
     async def _scratch_is_idle(self) -> bool:
         """True only when docker positively reports no container of this instance that
         could still hold a scratch directory open. This is a fact about docker, not
         about this process, so it survives a failed quarantine, later attempts and a
         worker restart; an unanswered query counts as "not idle"."""
-        if self._fence_unpersisted:
-            log.warning(
-                "dependency scratch left untouched: a scrub fence is unpersisted"
-            )
-            return False
         live = await self.runner.live_containers()
         if live is None or live:
             log.warning(
@@ -945,7 +956,8 @@ class Worker:
         source: str,
         uid: int,
         gid: int,
-        on_unsettled: Callable[[str], None] | None = None,
+        token: str | None = None,
+        state: ScrubState | None = None,
     ) -> None:
         """`chmod -fR a+rwX` on one mounted attempt directory, as the uid that owns
         the debris, using the operator-configured agent image (not the project
@@ -958,7 +970,8 @@ class Worker:
         before returning; nothing else is looked at.
         """
         docker = self.runner.docker
-        token = uuid.uuid4().hex
+        token = token or uuid.uuid4().hex
+        state = state if state is not None else ScrubState()
         create = asyncio.ensure_future(
             docker.run(
                 "create",
@@ -994,17 +1007,17 @@ class Worker:
                 _REOWN_MOUNT,
             )
         )
-        settled = False  # True once the create client itself returned an answer
-        seen = False  # True once a container of this token was observed
         try:
             try:
                 made = await asyncio.wait_for(
                     asyncio.shield(create), _REOWN_CREATE_TIMEOUT_S
                 )
             except (TimeoutError, asyncio.CancelledError):
-                settled = await self._settle(create)  # never abandon one in flight
+                state.settled = await self._settle(
+                    create
+                )  # never abandon one in flight
                 raise
-            settled = True
+            state.settled = True
             if made[0] != 0 or not made[1].strip():
                 raise DockerError(f"scrub helper not created: {made[2].strip()[:200]}")
             code, _, err = await asyncio.wait_for(
@@ -1015,16 +1028,14 @@ class Worker:
                     "attempt re-own as %s:%s exited %s: %s", uid, gid, code, err[:200]
                 )
         finally:
-            try:
-                seen = await asyncio.shield(self._remove_scrub(token))
-            finally:
-                if not (settled or seen):
-                    # The abandoned create may still land in the daemon: absence now
-                    # proves nothing. Fence the attempt durably; never start anything.
-                    if on_unsettled is not None:
-                        on_unsettled(token)
-                    if not isinstance(sys.exc_info()[1], asyncio.CancelledError):
-                        raise ScrubUnsettled(f"helper creation {token} is unsettled")
+            seen = await asyncio.shield(self._remove_scrub(token))
+            state.settled = state.settled or seen
+            if not state.settled and not isinstance(
+                sys.exc_info()[1], asyncio.CancelledError
+            ):
+                # The abandoned create may still land: absence proves nothing, and
+                # the attempt is already fenced by name. Never start anything.
+                raise ScrubUnsettled(f"helper creation {token} is unsettled")
 
     async def _settle(self, create: asyncio.Future[tuple[int, str, str]]) -> bool:
         """Let a pending creation finish (bounded), then drop its client process.
