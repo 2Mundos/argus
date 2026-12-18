@@ -186,21 +186,31 @@ runs `docker run --user 1001:<host gid>` with production-shaped `attempt_dir` bi
 mounts.
 
 **Attempt cleanup.** Nothing is run inside the task container, and no path the task
-can change is ever handed to a recursive tool. After the session container is stopped
-and its leases are released, `loop._finish_ecosystems` calls
-`DepCache.discard_attempt`: a removal anchored on directory fds with `O_NOFOLLOW`
-(a planted symlink is unlinked, never followed; worker-owned directories left
-unreadable get their owner bits back through the fd just opened). Entries another uid
-made unreadable or unwritable (mode `000` trees from a session whose uid differs from
-the worker) are reported as `(uid, gid)` owners. For each owner the worker runs one
-throwaway container from the session image as exactly that `uid:gid`, with no
-network, no capabilities, `no-new-privileges`, a read-only root, and only that attempt
-directory mounted at `/attempt`; its single command is `chmod -R a+rwX /attempt`
-(fixed operand, symlinks are not traversed, so it can only change files that uid
-already owns inside the mount). The host then removes the tree again, for at most
-three rounds. Cleanup never raises into the attempt: an error or an unavailable
-helper image is logged, the debris stays until a later cleanup, and teardown, lease
-release and the dependency harvest are not skipped.
+can change is handed to a recursive tool. After teardown and lease release the worker
+asks docker whether the session container is stopped (`ContainerRunner.confirm_stopped`:
+bounded `inspect`, then `kill`/`rm -f` and a re-check). Only a confirmed stop allows
+destructive steps; otherwise the attempt's directories are moved, untouched, to
+`quarantine/<instance>/<container>/` (a rename by directory fd; the task's bind mount
+follows the inode) and nothing is deleted, chmod-ed or harvested.
+
+With a confirmed stop, `DepCache.discard_attempt` removes the tree with directory fds
+and `O_NOFOLLOW` (a planted symlink is unlinked, never followed; worker-owned
+directories left unreadable get their owner bits back through the fd just opened).
+Entries another uid made unreadable or unwritable are reported as `(uid, gid)` owners.
+For each owner the worker runs one throwaway container from the **operator's agent
+image** (`ARGUS_AGENT_IMAGE`; never the project runtime image, which the project
+controls) as exactly that `uid:gid`, with no network, no capabilities,
+`no-new-privileges`, a read-only root, a 30 s timeout (killed and removed on timeout
+or cancellation, labelled for orphan reaping) and only that attempt directory mounted
+at `/attempt`; its single command is `chmod -f -R a+rwX /attempt`. The host then
+removes the tree again, for at most three rounds. Debris that survives, or any
+cleanup error, moves the attempt to quarantine instead of leaving it in `scratch/`,
+so it cannot block later scratch cleanup; a scratch leftover the host cannot delete
+(a crash's debris) is parked the same way. After each attempt the worker retries at
+most one quarantined container group, only once docker confirms that container is
+gone. Cleanup never raises into the attempt: teardown, lease release and the
+dependency harvest are not skipped, and a stop that cannot be confirmed also skips the
+harvest. Quarantine is not yet counted by [disk pressure](disk-pressure.spec.md).
 Contained symlinks are resolved with a depth cap and cycle detection, including
 directory-alias chains (`alias` → `real`, then `../alias/nested/f`).
 

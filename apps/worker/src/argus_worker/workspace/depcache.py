@@ -25,6 +25,7 @@ import shutil
 import stat
 import tempfile
 import tomllib
+import uuid
 from collections.abc import Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1498,21 +1499,31 @@ class DepCache:
     def discard(self, prepared: Prepared) -> None:
         self.remove_under_store(prepared.dir)
 
+    def _attempt_rel(self, path: Path) -> Path:
+        """The store-relative path of an attempt copy: a scratch directory below an
+        instance, or an entry of `quarantine/<instance>/<container>/`."""
+        self.use_store()
+        rel = self._assert_under_store(path)
+        if rel.parts and rel.parts[0] == "quarantine":
+            if len(rel.parts) != 4 or not _INSTANCE_SEGMENT.fullmatch(rel.parts[1]):
+                raise StoreUntrusted("a quarantine path must name one attempt entry")
+            return rel
+        _assert_scratch_layout(rel)
+        if len(rel.parts) < 3:
+            raise StoreUntrusted("attempt path is too broad")
+        return rel
+
     def discard_attempt(self, attempt_dir: Path) -> frozenset[tuple[int, int]]:
-        """Remove an attempt copy after its session container stopped.
+        """Remove an attempt copy once its session container is confirmed stopped.
 
         Every step is anchored on directory fds with `O_NOFOLLOW`, so a symlink the
         task planted is unlinked, never followed. Worker-owned directories that the
         session left unreadable are fixed through their own fd. Entries that another
         uid made unreadable or unwritable cannot be removed from here: the result is
         the set of `(uid, gid)` owners that block the removal, empty when the tree is
-        gone. Raises for anything else (a path outside the scratch layout, I/O errors).
+        gone. Raises for anything else (a path outside the layout, I/O errors).
         """
-        self.use_store()
-        rel = self._assert_under_store(attempt_dir)
-        _assert_scratch_layout(rel)
-        if len(rel.parts) < 3:
-            raise StoreUntrusted("attempt discard path is too broad")
+        rel = self._attempt_rel(attempt_dir)
         parent_fd = _open_store_dir(self.root, Path(*rel.parts[:-1]))
         blockers: set[tuple[int, int]] = set()
         try:
@@ -1523,13 +1534,75 @@ class DepCache:
 
     def attempt_mount_source(self, attempt_dir: Path) -> str:
         """The host path of an attempt directory that exists as a real directory."""
-        self.use_store()
-        rel = self._assert_under_store(attempt_dir)
-        _assert_scratch_layout(rel)
-        if len(rel.parts) < 3:
-            raise StoreUntrusted("attempt path is too broad")
+        rel = self._attempt_rel(attempt_dir)
         os.close(_open_store_dir(self.root, rel))
         return str(self.root / rel)
+
+    def quarantine_attempt(self, attempt_dir: Path, key: str) -> Path | None:
+        """Move an attempt copy out of `scratch/` without touching its contents.
+
+        `key` is the session container's name. Nothing is read, changed or deleted
+        inside the tree, so a task that is somehow still running keeps its bind mount
+        (it follows the inode) and later scratch cleanup never meets this debris.
+        Only an entry the worker owns is moved; None when it is already gone.
+        """
+        rel = self._attempt_rel(attempt_dir)
+        if rel.parts[0] != "scratch" or not _safe_segment(key):
+            raise StoreUntrusted("only scratch attempts can be quarantined")
+        qrel = Path("quarantine", rel.parts[1], key)
+        _mkdir_private_openat(self.root, qrel)
+        src_fd = _open_store_dir(self.root, Path(*rel.parts[:-1]))
+        try:
+            dst_fd = _open_store_dir(self.root, qrel)
+            try:
+                try:
+                    st = os.stat(rel.parts[-1], dir_fd=src_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return None
+                if not stat.S_ISDIR(st.st_mode) or not _worker_owns(st):
+                    raise StoreUntrusted("an attempt directory changed type or owner")
+                dest = f"{rel.parts[-1][:100]}-{uuid.uuid4().hex[:8]}"
+                os.rename(rel.parts[-1], dest, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+            finally:
+                os.close(dst_fd)
+        finally:
+            os.close(src_fd)
+        return self.root / qrel / dest
+
+    def scratch_children(self, instance: str) -> list[Path]:
+        self.use_store()
+        base = Path("scratch", instance)
+        return [self.root / base / n for n in self._quarantine_names(base)]
+
+    def quarantine_keys(self, instance: str) -> list[str]:
+        """Container names that have quarantined attempts for this instance."""
+        self.use_store()
+        return self._quarantine_names(Path("quarantine", instance))
+
+    def quarantine_entries(self, instance: str, key: str) -> list[Path]:
+        self.use_store()
+        base = Path("quarantine", instance, key)
+        return [self.root / base / n for n in self._quarantine_names(base)]
+
+    def _quarantine_names(self, rel: Path) -> list[str]:
+        try:
+            fd = _open_store_dir(self.root, rel)
+        except FileNotFoundError:
+            return []
+        try:
+            return sorted(n for n in os.listdir(fd) if _safe_segment(n))
+        finally:
+            os.close(fd)
+
+    def drop_quarantine_key(self, instance: str, key: str) -> None:
+        """Remove the (empty) per-container quarantine directory."""
+        self.use_store()
+        parent_fd = _open_store_dir(self.root, Path("quarantine", instance))
+        try:
+            with contextlib.suppress(FileNotFoundError, OSError):
+                os.rmdir(key, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
 
     def discard_dir(self, path: Path) -> None:
         self.use_store()

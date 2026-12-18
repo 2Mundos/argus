@@ -372,6 +372,34 @@ class ContainerRunner:
             await self.docker.run("kill", "--signal", "SIGKILL", name)
         await self.docker.run("rm", "-f", name)
 
+    async def confirm_stopped(
+        self, name: str, *, attempts: int = 3, call_timeout_s: float = 10.0
+    ) -> bool:
+        """True only when docker says the container is not running or does not exist.
+
+        A still-running or unanswerable container is killed and removed, then asked
+        again; every docker call is bounded. False means "could not confirm", and
+        callers must then leave the container's files alone.
+        """
+
+        async def ask(*args: str) -> tuple[int, str, str] | None:
+            try:
+                return await asyncio.wait_for(self.docker.run(*args), call_timeout_s)
+            except (TimeoutError, DockerError, OSError):
+                return None
+
+        for _ in range(attempts):
+            got = await ask("inspect", "-f", "{{.State.Running}}", name)
+            if got is not None:
+                code, out, err = got
+                if code == 0 and out.strip() == "false":
+                    return True
+                if code != 0 and "no such" in err.lower():
+                    return True
+            await ask("kill", "--signal", "SIGKILL", name)
+            await ask("rm", "-f", name)
+        return False
+
     async def reap_orphans(self) -> list[str]:
         """Remove every container labelled for this instance: what a crashed
         predecessor left behind. Returns the removed ids."""

@@ -42,7 +42,13 @@ from argus_worker.api_client import (
 )
 from argus_worker.config import WorkerSettings
 from argus_worker.proxy_ca import PROXY_HINT, ProxyCa, ProxyUnavailable
-from argus_worker.runner import ContainerRunner, ContainerSpec, DockerError, Mount
+from argus_worker.runner import (
+    INSTANCE_LABEL,
+    ContainerRunner,
+    ContainerSpec,
+    DockerError,
+    Mount,
+)
 from argus_worker.runtime import ProjectRuntimeResolver
 from argus_worker.sessions.base import (
     Directive,
@@ -59,6 +65,8 @@ from argus_worker.workspace.depprep import DepPrep, PreparedEco, PrepFailure
 log = logging.getLogger("argus_worker")
 
 _REOWN_ROUNDS = 3
+_LEFTOVER_KEY = "leftover"
+_REOWN_TIMEOUT_S = 30
 _REOWN_MOUNT = "/attempt"
 
 MAX_TRANSIENT_RETRIES = 3
@@ -626,8 +634,7 @@ class Worker:
                 claim, task, leases, name, deps, image, runtime_selection, preps
             )
         finally:
-            await self._finish_ecosystems(preps, image)
-            await self._finish_deps(deps, workspace)
+            await self._finish_attempt_dirs(name, deps, preps, workspace)
 
     async def _prepare_deps(
         self, task: ClaimedTask, name: str, workspace: str | None
@@ -640,7 +647,17 @@ class Worker:
         scratch = cache.root / "scratch" / self.settings.instance_id
         scope = DepScope(task.project, str(task.prompt_trust))
         try:
-            await asyncio.to_thread(cache.discard_dir, scratch)  # a crash's leftover
+            try:
+                await asyncio.to_thread(cache.discard_dir, scratch)  # crash leftover
+            except OSError as err:
+                # Debris the worker cannot delete must not block every later task:
+                # park it in quarantine (the startup orphan reaper already ran).
+                log.warning("dependency scratch cleanup failed: %s", err)
+                for child in await asyncio.to_thread(
+                    cache.scratch_children, self.settings.instance_id
+                ):
+                    await self._quarantine(cache, child, _LEFTOVER_KEY)
+                await asyncio.to_thread(cache.discard_dir, scratch)
             deps = await asyncio.to_thread(
                 cache.prepare, scope, Path(workspace), scratch / name
             )
@@ -727,82 +744,150 @@ class Worker:
             return
         await self.project_runtime.hold(task, error)
 
-    async def _finish_ecosystems(
-        self, preps: Sequence[PreparedEco], image: str | None
+    async def _finish_attempt_dirs(
+        self,
+        name: str,
+        deps: Prepared | None,
+        preps: Sequence[PreparedEco],
+        workspace: str | None,
     ) -> None:
-        """Remove the attempt copies once the session container is gone.
+        """Dispose of the attempt's cache directories after its container is gone.
 
-        Never raises: a failure here must not skip the rest of the attempt's cleanup.
+        Destructive steps run only once docker confirms the container stopped; when
+        that cannot be confirmed the directories are moved to quarantine untouched.
+        Never raises (cancellation aside): teardown and lease release already happened.
         """
+        if self.dep_cache is None:
+            return
+        stopped = False
+        try:
+            stopped = await self.runner.confirm_stopped(name)
+            if not stopped:
+                log.warning("container %s is not confirmed stopped; quarantining", name)
+            await self._finish_ecosystems(preps, name, stopped)
+        finally:
+            if stopped:
+                await self._finish_deps(deps, workspace)
+            elif deps is not None:
+                await self._quarantine(self.dep_cache, deps.dir, name)
+        await self._sweep_quarantine(skip=name)
+
+    async def _quarantine(self, cache: DepCache, path: Path, key: str) -> None:
+        try:
+            await asyncio.to_thread(cache.quarantine_attempt, path, key)
+        except Exception as err:
+            log.warning("quarantine of %s failed: %s", path, err)
+
+    async def _finish_ecosystems(
+        self, preps: Sequence[PreparedEco], name: str, stopped: bool
+    ) -> None:
         cache = self.dep_cache
         if cache is None:
             return
         for got in preps:
+            if not stopped:
+                await self._quarantine(cache, got.attempt_dir, name)
+                continue
             try:
-                await self._discard_attempt(cache, got.attempt_dir, image)
+                await self._discard_attempt(cache, got.attempt_dir, name)
             except Exception as err:
                 log.warning(
                     "prep attempt cleanup failed for %s: %s", got.attempt_dir, err
                 )
+                await self._quarantine(cache, got.attempt_dir, name)
 
     async def _discard_attempt(
-        self, cache: DepCache, attempt_dir: Path, image: str | None
+        self, cache: DepCache, attempt_dir: Path, key: str, *, quarantine: bool = True
     ) -> None:
-        """Host-side removal; entries the session's uid left unreadable are first
-        re-permissioned by a one-shot container running as that uid."""
+        """Host-side removal. Entries another uid left unreadable are first
+        re-permissioned by a bounded one-shot container of the operator's own agent
+        image (never the project image) running as that uid; debris that survives is
+        quarantined so it cannot block later scratch cleanup."""
         for _ in range(_REOWN_ROUNDS):
             owners = await asyncio.to_thread(cache.discard_attempt, attempt_dir)
             if not owners:
                 return
             source = await asyncio.to_thread(cache.attempt_mount_source, attempt_dir)
             for uid, gid in sorted(owners):
-                await self._reown_attempt(
-                    source, image or self.settings.options.agent_image, uid, gid
-                )
-        await asyncio.to_thread(cache.discard_attempt, attempt_dir)
+                await self._reown_attempt(source, uid, gid)
+        if await asyncio.to_thread(cache.discard_attempt, attempt_dir) and quarantine:
+            await self._quarantine(cache, attempt_dir, key)
 
-    async def _reown_attempt(self, source: str, image: str, uid: int, gid: int) -> None:
-        """`chmod -R a+rwX` on one mounted attempt directory, as the uid that owns the
-        debris. The operand is the fixed mount point, nothing is shared with the host
-        besides that mount, and the container has no network, no capabilities and a
-        read-only root, so it can only touch what that uid already owns in the attempt."""
-        code, _, err = await self.runner.docker.run(
-            "run",
-            "--rm",
-            "--pull",
-            "never",
-            "--name",
-            f"argus-scrub-{uuid.uuid4().hex[:12]}",
-            "--network",
-            "none",
-            "--read-only",
-            "--cap-drop",
-            "ALL",
-            "--security-opt",
-            "no-new-privileges",
-            "--pids-limit",
-            "64",
-            "--memory",
-            "128m",
-            "--user",
-            f"{uid}:{gid}",
-            "--entrypoint",
-            "chmod",
-            "-v",
-            f"{source}:{_REOWN_MOUNT}",
-            image,
-            "-R",
-            "a+rwX",
-            _REOWN_MOUNT,
-        )
-        if code != 0:  # the debris of other uids stays; the next round reports it
-            log.warning(
-                "attempt re-own as %s:%s exited %s: %s",
-                uid,
-                gid,
-                code,
-                err.strip()[:200],
+    async def _sweep_quarantine(self, skip: str = "") -> None:
+        """Retry one quarantined container group, only if its container is gone."""
+        cache = self.dep_cache
+        if cache is None:
+            return
+        instance = self.settings.instance_id
+        try:
+            for key in (await asyncio.to_thread(cache.quarantine_keys, instance))[:3]:
+                if key == skip or not await self.runner.confirm_stopped(
+                    key, attempts=1, call_timeout_s=5
+                ):
+                    continue
+                for entry in await asyncio.to_thread(
+                    cache.quarantine_entries, instance, key
+                ):
+                    await self._discard_attempt(cache, entry, key, quarantine=False)
+                await asyncio.to_thread(cache.drop_quarantine_key, instance, key)
+                return
+        except Exception as err:
+            log.warning("quarantine sweep failed: %s", err)
+
+    async def _reown_attempt(self, source: str, uid: int, gid: int) -> None:
+        """`chmod -fR a+rwX` on one mounted attempt directory, as the uid that owns
+        the debris, using the operator-configured agent image (not the project
+        image). Fixed operand, no network, no capabilities, read-only root, labelled
+        for orphan reaping, killed on timeout or cancellation."""
+        name = f"argus-scrub-{uuid.uuid4().hex[:12]}"
+        try:
+            code, _, err = await asyncio.wait_for(
+                self.runner.docker.run(
+                    "run",
+                    "--rm",
+                    "--pull",
+                    "never",
+                    "--name",
+                    name,
+                    "--label",
+                    f"{INSTANCE_LABEL}={self.settings.instance_id}",
+                    "--network",
+                    "none",
+                    "--read-only",
+                    "--cap-drop",
+                    "ALL",
+                    "--security-opt",
+                    "no-new-privileges",
+                    "--pids-limit",
+                    "64",
+                    "--memory",
+                    "128m",
+                    "--user",
+                    f"{uid}:{gid}",
+                    "--entrypoint",
+                    "chmod",
+                    "-v",
+                    f"{source}:{_REOWN_MOUNT}",
+                    self.settings.options.agent_image,
+                    "-f",
+                    "-R",
+                    "a+rwX",
+                    _REOWN_MOUNT,
+                ),
+                _REOWN_TIMEOUT_S,
             )
+        except (TimeoutError, asyncio.CancelledError):
+            await asyncio.shield(self._kill_scrub(name))
+            raise
+        if code != 0:  # chmod -f still exits 1 on entries it does not own
+            log.debug(
+                "attempt re-own as %s:%s exited %s: %s", uid, gid, code, err[:200]
+            )
+
+    async def _kill_scrub(self, name: str) -> None:
+        for args in (("kill", "--signal", "SIGKILL", name), ("rm", "-f", name)):
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.runner.docker.run(*args), 10)
 
     async def _run_in_container(
         self,

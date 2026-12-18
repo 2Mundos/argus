@@ -822,6 +822,38 @@ def test_discard_attempt_refuses_broad_paths_and_never_follows_links(
     assert (outside / "f").read_text() == "keep"
 
 
+def test_quarantine_moves_an_attempt_intact_and_refuses_bad_paths(
+    tmp_path: Path,
+) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    cache.use_store()
+    inst = cache.root / "scratch" / "inst-1"
+    attempt = inst / "probe"
+    cache._mkdir_private(inst)
+    cache._mkdir_private(attempt)
+    (attempt / "f").write_text("data")
+    moved = cache.quarantine_attempt(attempt, "argus-c1")
+    assert moved is not None and (moved / "f").read_text() == "data"
+    assert not attempt.exists()
+    assert cache.quarantine_keys("inst-1") == ["argus-c1"]
+    assert cache.quarantine_entries("inst-1", "argus-c1") == [moved]
+    assert cache.quarantine_attempt(attempt, "argus-c1") is None  # already gone
+    with pytest.raises(StoreUntrusted):  # only scratch attempts move
+        cache.quarantine_attempt(moved, "argus-c1")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = inst / "linked"
+    link.symlink_to(outside)
+    with pytest.raises(OSError):  # a swapped-in link is never renamed or followed
+        cache.quarantine_attempt(link, "argus-c1")
+    with pytest.raises(StoreUntrusted):
+        cache.quarantine_attempt(attempt, "../escape")
+    assert cache.discard_attempt(moved) == frozenset()  # quarantine entries purge
+    cache.drop_quarantine_key("inst-1", "argus-c1")
+    assert cache.quarantine_keys("inst-1") == []
+    assert outside.is_dir()
+
+
 def test_read_json_under_store_closes_every_fd_on_malformed_json(
     tmp_path: Path,
 ) -> None:

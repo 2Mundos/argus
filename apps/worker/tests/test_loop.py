@@ -7,6 +7,7 @@ import shutil
 import stat
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -455,9 +456,9 @@ class StubResolver:
             project="demo",
             declared=True,
             image=SelectedImage(
-                ref="argus-agent:test",
+                ref="project-runtime:test",
                 id="sha256:" + "a" * 64,
-                base_ref="argus-agent:test",
+                base_ref="project-runtime:test",
                 base_id="sha256:" + "b" * 64,
                 platform="linux/amd64",
             ),
@@ -466,7 +467,7 @@ class StubResolver:
         self.holds: list[str] = []
 
     async def prepare(self, task: object) -> RuntimeOutcome:
-        return RuntimeOutcome(image="argus-agent:test", selection=self.selection)
+        return RuntimeOutcome(image="project-runtime:test", selection=self.selection)
 
     async def hold(self, task: object, error: str) -> None:
         self.holds.append(error)
@@ -767,7 +768,11 @@ class RealHelperDocker(PrepDocker):
         self.helper_calls: list[tuple[str, ...]] = []
         self.verbs_at_helper: list[list[str]] = []
 
+    container = ""
+
     async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
+        if args[0] == "run" and "--entrypoint" not in args:
+            self.container = args[args.index("--name") + 1]
         if "--entrypoint" not in args:
             return await super().run(*args)
         self.helper_calls.append(args)
@@ -859,40 +864,170 @@ async def test_dead_container_cross_uid_debris_is_reowned_then_removed(
         assert owners <= {f"{_FOREIGN_UID}:{_FOREIGN_GID}"}
         assert docker.helper_calls
         for call in docker.helper_calls:
-            assert call[-3:] == ("-R", "a+rwX", "/attempt")
+            assert call[-4:] == ("-f", "-R", "a+rwX", "/attempt")
             assert "--network" in call and "--cap-drop" in call
+            # the operator's agent image, never the project's session image
+            assert "argus-agent:test" in call and "project-runtime:test" not in call
         # the task container was torn down before any helper container started
         assert "kill" in docker.verbs_at_helper[0] or "rm" in docker.verbs_at_helper[0]
         if helper_works:
             assert not attempt.exists()
-        else:
-            assert attempt.exists()  # debris stays, and nothing else broke
+        else:  # the debris is parked in quarantine, scratch is clean again
+            assert not attempt.exists()
+            cache = worker.dep_cache
+            (entry,) = cache.quarantine_entries("inst-1", docker.container)
+            assert entry.is_dir()
+            cache.discard_dir(cache.root / "scratch" / "inst-1")  # no longer poisoned
     finally:
         # leave nothing behind for the test runner, whatever happened above
-        for held in cache_dir:
-            if held.is_dir():
-                subprocess.run(
-                    [
-                        "docker",
-                        "run",
-                        "--rm",
-                        "--network",
-                        "none",
-                        "--user",
-                        f"{_FOREIGN_UID}:{_FOREIGN_GID}",
-                        "--entrypoint",
-                        "chmod",
-                        "-v",
-                        f"{held}:/attempt",
-                        image,
-                        "-R",
-                        "a+rwX",
-                        "/attempt",
-                    ],
-                    capture_output=True,
-                    check=False,
-                )
-                shutil.rmtree(held, ignore_errors=True)
+        cache = worker.dep_cache
+        for entry in sorted((cache.root / "quarantine").glob("*/*/*")):
+            subprocess.run(
+                [
+                    "docker", "run", "--rm", "--network", "none",
+                    "--user", f"{_FOREIGN_UID}:{_FOREIGN_GID}",
+                    "--entrypoint", "chmod", "-v", f"{entry}:/attempt",
+                    image, "-f", "-R", "a+rwX", "/attempt",
+                ],
+                capture_output=True,
+                check=False,
+            )  # fmt: skip
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+class StateDocker(PrepDocker):
+    """PrepDocker whose task container may refuse to die; helper runs can hang."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.alive = False
+        self.kill_works = True
+        self.hang_helper = False
+        self.helper_started = asyncio.Event()
+
+    async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
+        if args[0] == "inspect" and "{{.State.Running}}" in args:
+            self.calls.append(args)
+            if self.alive:
+                return 0, "true\n", ""
+            return 0, "false\n", ""
+        if args[0] in ("kill", "rm") and self.kill_works and not self.hang_helper:
+            self.calls.append(args)
+            self.alive = False
+            return 0, "", ""
+        if "--entrypoint" in args:
+            self.calls.append(args)
+            self.helper_started.set()
+            if self.hang_helper:
+                await asyncio.Event().wait()
+            return 0, "", ""
+        return await super().run(*args)
+
+
+async def test_unconfirmed_stop_quarantines_untouched_and_never_destroys(
+    tmp_path: Path,
+) -> None:
+    """The container survives the stop: no delete, no helper, no chmod; the trees are
+    moved aside intact, scratch is clean for the next task, and teardown and lease
+    release still happened. Once it is really gone, a sweep removes the quarantine."""
+    fake = fake_with_task()
+    docker = StateDocker()
+    session = ScriptedSession([])
+
+    def plant() -> None:
+        attempt = _session_attempt(session)
+        (attempt / "cache" / "live-write").write_text("still running")
+        docker.alive = True
+        docker.kill_works = False  # `docker kill`/`rm` have no effect
+
+    session.steps = [Call(plant), done()]
+    worker, _factory, _resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
+    )
+    await worker.run()
+    cache = worker.dep_cache
+    attempt = _session_attempt(session)
+    assert session.stopped == 1
+    assert "POST /accounts/release" in fake.seen()
+    assert fake.seen()[-1] == LEAVE
+    assert not attempt.exists()
+    assert not any("--entrypoint" in c for c in docker.calls)
+    (key,) = cache.quarantine_keys("inst-1")
+    entries = cache.quarantine_entries("inst-1", key)
+    live = [e / "cache" / "live-write" for e in entries]
+    assert [p.read_text() for p in live if p.exists()] == ["still running"]
+    cache.discard_dir(cache.root / "scratch" / "inst-1")  # scratch not poisoned
+    # the container finally dies: the next sweep may delete the quarantine
+    docker.alive = False
+    await worker._sweep_quarantine()
+    assert cache.quarantine_keys("inst-1") == []
+
+
+@pytest.mark.parametrize("how", ["timeout", "cancel"])
+async def test_reown_helper_is_bounded_and_killed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    docker = StateDocker()
+    docker.hang_helper = True
+    session = ScriptedSession([done()])
+    worker, _factory, _resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session
+    )
+    monkeypatch.setattr(
+        "argus_worker.loop._REOWN_TIMEOUT_S", 0.01 if how == "timeout" else 60
+    )
+    docker.kill_works = True
+    task = asyncio.ensure_future(worker._reown_attempt("/src", 1001, 1001))
+    if how == "cancel":
+        await docker.helper_started.wait()
+        task.cancel()
+    with pytest.raises((TimeoutError, asyncio.CancelledError)):
+        await task
+    name = next(c[c.index("--name") + 1] for c in docker.calls if "--entrypoint" in c)
+    assert ("kill", "--signal", "SIGKILL", name) in docker.calls
+    assert ("rm", "-f", name) in docker.calls
+
+
+async def test_hung_helper_quarantines_and_still_releases_everything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = fake_with_task()
+    docker = StateDocker()
+    docker.hang_helper = True
+    session = ScriptedSession([done()])
+    worker, _factory, _resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
+    )
+    monkeypatch.setattr("argus_worker.loop._REOWN_TIMEOUT_S", 0.01)
+    worker.dep_cache.discard_attempt = lambda path: frozenset({(4242, 4242)})  # type: ignore[method-assign] -- pretend foreign debris
+    await worker.run()
+    assert session.stopped == 1
+    assert "POST /accounts/release" in fake.seen()
+    assert fake.seen()[-1] == LEAVE
+    assert worker.dep_cache.quarantine_keys("inst-1")  # parked, not lost
+
+
+async def test_undeletable_scratch_leftover_is_parked_not_fatal(tmp_path: Path) -> None:
+    docker = StateDocker()
+    session = ScriptedSession([done()])
+    worker, _factory, _resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session
+    )
+    cache = worker.dep_cache
+    cache.use_store()
+    leftover = cache.root / "scratch" / "inst-1" / "old-attempt"
+    cache._mkdir_private(leftover)
+    (leftover / "locked").mkdir()
+    (leftover / "locked" / "f").write_text("x")
+    (leftover / "locked").chmod(0)  # the host cannot delete this tree with rmtree
+    task = SimpleNamespace(project="demo", prompt_trust="orchestrator")
+    deps = await worker._prepare_deps(
+        task, "argus-inst-1-t-1", str(tmp_path / "workspace")
+    )  # type: ignore[arg-type] -- minimal task stand-in
+    assert deps is not None  # the cache still works for the new task
+    assert cache.quarantine_keys("inst-1") == ["leftover"]
+    (entry,) = cache.quarantine_entries("inst-1", "leftover")
+    (entry / "locked").chmod(0o700)
 
 
 async def test_optional_prep_failure_runs_cold(tmp_path: Path) -> None:
