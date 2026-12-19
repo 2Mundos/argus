@@ -914,7 +914,6 @@ async def test_upstream_error_before_response_is_logged(
     db: Database, cursor_lease: MemorySecretStore, upstream, make_rig
 ) -> None:
     async def drop_request(head: str, reader, writer: asyncio.StreamWriter) -> None:
-        await reader.readuntil(b"\r\n\r\n")
         writer.close()
 
     up = await upstream(responder=drop_request)

@@ -516,12 +516,13 @@ def test_host_trust_is_revalidated_and_reuse_still_hits(tmp_path: Path) -> None:
     assert len(cache.prepare(SCOPE, ws, attempt_scratch(cache, "s2")).report.hits) == 1
 
 
-def test_a_world_writable_ancestor_refuses_the_store(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", [0o777, 0o1777])
+def test_a_world_writable_ancestor_refuses_the_store(tmp_path: Path, mode: int) -> None:
     safe = tmp_path / "safe"
     safe.mkdir(mode=0o700)
     hostile = safe / "hostile"
-    hostile.mkdir(mode=0o777)
-    os.chmod(hostile, 0o777)
+    hostile.mkdir()
+    hostile.chmod(mode)
     store = hostile / "store"
     store.mkdir(mode=0o700)
     cache = DepCache(store)

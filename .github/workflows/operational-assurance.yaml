@@ -19,6 +19,7 @@ jobs:
   # host.docker.internal.
   docker-integration:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -29,6 +30,7 @@ jobs:
   # cluster. Pods reach the test's Argus through the kind network's gateway.
   kubernetes-integration:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -50,6 +52,7 @@ jobs:
   # Advisories appear without code changes.
   audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6

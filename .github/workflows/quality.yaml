@@ -21,8 +21,11 @@ permissions:
   contents: read
 
 jobs:
+  # Every job is bounded: the slowest healthy one (python) takes about 7 minutes, and
+  # the default is 6 hours. pytest ends a stuck test well before (pyproject.toml).
   python:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -67,6 +70,7 @@ jobs:
 
   node:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -89,6 +93,7 @@ jobs:
   # a green status). Buildx + actions/cache keeps layer reuse across runs.
   image:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Decide whether image inputs changed
@@ -189,6 +194,7 @@ jobs:
   # On PRs, skip when its inputs did not change.
   companion-images:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Decide whether companion image inputs changed
@@ -226,6 +232,7 @@ jobs:
   # packages/worker-tools/ did not change.
   tools-layer:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Decide whether tools-layer inputs changed
@@ -283,6 +290,7 @@ jobs:
   # the image as the workload. On PRs, skips when its inputs (or the credential proxy) did not change.
   worker-agent:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Decide whether worker-agent inputs changed
@@ -335,6 +343,7 @@ jobs:
   # so a required "docker-integration" check gets a green status.
   docker-integration:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Decide whether Docker runtime inputs changed
@@ -370,6 +379,7 @@ jobs:
   # so a required "kubernetes-integration" check gets a green status.
   kubernetes-integration:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Decide whether Kubernetes target inputs changed
@@ -413,6 +423,7 @@ jobs:
 
   docs:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - run: python3 scripts/validate_docs.py
@@ -425,6 +436,7 @@ jobs:
   # checked on push to main and manual runs as the baseline proof.
   path-gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -444,6 +456,7 @@ jobs:
   # only the PR range is checked.
   language-validation:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -468,6 +481,7 @@ jobs:
 
   secret-scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -486,6 +500,7 @@ jobs:
 
   audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # Advisories appear without code changes: run on a schedule-like manual trigger and on lockfile PRs.
     if: github.event_name == 'workflow_dispatch'
     steps:

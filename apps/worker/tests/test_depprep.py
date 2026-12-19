@@ -262,12 +262,8 @@ async def test_an_incomplete_published_dir_is_reprepared(tmp_path: Path) -> None
     assert meta["adapter"] == "uv" and len(meta["digest"]) == 64
 
 
-@pytest.mark.skipif(os.getuid() == 0, reason="root ignores directory permissions")
-@pytest.mark.parametrize("umask", [0o022, 0o077])
-def test_prep_output_dir_is_writable_by_a_distinct_uid_under_any_umask(
-    tmp_path: Path, umask: int
-) -> None:
-    """A container uid other than the worker's can write the fresh output dir."""
+def _local_prep_image() -> str:
+    """The prep test image, or skip: these tests never pull it."""
     image = os.environ.get(
         "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
     )
@@ -278,6 +274,16 @@ def test_prep_output_dir_is_writable_by_a_distinct_uid_under_any_umask(
         != 0
     ):
         pytest.skip(reason="docker or the prep test image is not available")
+    return image
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root ignores directory permissions")
+@pytest.mark.parametrize("umask", [0o022, 0o077])
+def test_prep_output_dir_is_writable_by_a_distinct_uid_under_any_umask(
+    tmp_path: Path, umask: int
+) -> None:
+    """A container uid other than the worker's can write the fresh output dir."""
+    image = _local_prep_image()
     out_dir = tmp_path / "out"
     old = os.umask(umask)
     try:
@@ -316,19 +322,13 @@ def test_prep_output_dir_refuses_an_existing_or_swapped_path(tmp_path: Path) -> 
 _SESSION_CONTAINER_TEST_UID = 1001
 
 
-def _docker_prep_image() -> str:
-    return os.environ.get(
-        "ARGUS_DEPPREP_TEST_IMAGE", "ghcr.io/astral-sh/uv:python3.12-bookworm"
-    )
-
-
-@pytest.mark.skipif(shutil.which("docker") is None, reason="docker not on PATH")
 def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
     tmp_path: Path, owned_dep_cache_stores: list[Path]
 ) -> None:
     """Session uid 1001 with the host owner's gid exercises group-before-other permission checks."""
     if os.getuid() == 0:
         pytest.skip(reason="root bypasses realistic session uid checks")
+    image = _local_prep_image()
     host_gid = os.getgid()
     store_root = tmp_path / "store"
     store_root.mkdir(mode=0o700)
@@ -357,7 +357,6 @@ def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
     os.chmod(published_cache / "runner", 0o755)
     rel = cache.prep_store_relpath(published, "cache")
     attempt_dir = cache.root / "scratch" / "inst-1" / "probe"
-    image = _docker_prep_image()
     container = f"argus-depprep-cross-uid-{os.getpid()}"
     mount_arg = f"{attempt_dir}:{attempt_dir}"
     try:
