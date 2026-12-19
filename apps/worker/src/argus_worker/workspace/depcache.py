@@ -38,6 +38,8 @@ log = logging.getLogger("argus_worker")
 LOCKFILES = ("uv.lock", "package-lock.json", "npm-shrinkwrap.json")
 MAX_LOCKFILE_BYTES = 32 * 1024 * 1024
 DEFAULT_MAX_BYTES = 2 * 1024**3
+# Directly in the home: below a 0775 ~/.local (umask 002 hosts) the store is refused.
+DEFAULT_SCRATCH_DIR = "~/.argus-worker-scratch"
 DEFAULT_MAX_BLOB_BYTES = 512 * 1024**2
 # Harvest reads at most this many files from one attempt's private directory.
 MAX_HARVEST_FILES = 20_000
@@ -137,12 +139,14 @@ def _workspaces_canonical(workspaces: Path) -> Path:
     return Path(os.path.realpath(workspaces))
 
 
-def _assert_no_workspace_overlap(store: Path, workspaces: Path) -> None:
+def _assert_no_workspace_overlap(
+    store: Path, workspaces: Path, *, label: str = "ARGUS_DEP_CACHE_DIR"
+) -> None:
     ws = _workspaces_canonical(workspaces)
     store_c = _canonical_overlap_path(store)
     if _dirs_overlap(store_c, ws):
         raise StoreUntrusted(
-            "ARGUS_DEP_CACHE_DIR must not overlap ARGUS_WORKSPACES_ROOT: "
+            f"{label} must not overlap ARGUS_WORKSPACES_ROOT: "
             "task containers mount the workspaces root"
         )
 
@@ -1177,8 +1181,10 @@ class DepCache:
         max_bytes: int = DEFAULT_MAX_BYTES,
         max_blob_bytes: int = DEFAULT_MAX_BLOB_BYTES,
         workspaces_root: Path | str | None = None,
+        blobs: bool = True,
     ) -> None:
         self.root = Path(root).expanduser()
+        self.blobs = blobs  # False: a store for session scratch only, nothing cached
         self.max_bytes = max_bytes
         self.max_blob_bytes = max_blob_bytes
         self._workspaces_root = (
@@ -1479,6 +1485,40 @@ class DepCache:
         for art in locked_artifacts(workspace, scope.platform):
             self._materialize(prepared, art)
         return prepared
+
+    def make_session_scratch(self, scratch: Path) -> Path:
+        """A fresh attempt directory for the session's `TMPDIR` and caches. The session
+        may run as another uid, so it is open to all; its parents stay `0700`."""
+        self.assert_scratch(scratch)
+        if scratch.exists() or scratch.is_symlink():
+            self._verify_exists_under(scratch)
+            _remove_under_store(self.root, scratch)
+        for path in (scratch, scratch / "tmp", scratch / "cache"):
+            self._mkdir_private(path)
+        for path in (scratch, scratch / "tmp", scratch / "cache"):
+            os.chmod(path, 0o777)  # noqa: S103 - reachable only through the bind mount
+        return scratch
+
+    def scratch_bytes(self, scratch: Path) -> int:
+        """Allocated bytes below an attempt directory a session is writing to: walked
+        by directory fds, never through a link; what vanishes or cannot be read is not
+        counted."""
+        fd = _open_store_dir(self.root, self._attempt_rel(scratch))
+        total = 0
+        linked: set[int] = set()
+        try:
+            for _, _, files, dir_fd in os.fwalk(".", dir_fd=fd, follow_symlinks=False):
+                for name in files:
+                    with contextlib.suppress(OSError):
+                        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                        if st.st_nlink > 1:
+                            if st.st_ino in linked:
+                                continue
+                            linked.add(st.st_ino)
+                        total += st.st_blocks * 512
+        finally:
+            os.close(fd)
+        return total
 
     def _materialize(self, prepared: Prepared, art: LockedArtifact) -> None:
         self._assert_scope_layout(prepared.scope)
@@ -1950,25 +1990,48 @@ def _remove(path: Path) -> None:
 def from_env(env: Mapping[str, str], workspaces_root: str) -> DepCache | None:
     """`ARGUS_DEP_CACHE_DIR` turns the cache on; unset leaves every install cold.
     The store must lie outside the workspaces root, which task containers mount."""
-    root = (env.get("ARGUS_DEP_CACHE_DIR") or "").strip()
-    if not root:
+    key = "ARGUS_DEP_CACHE_DIR"
+    if not (env.get(key) or "").strip():
         return None
-    store = _normalize_config_dir(root, label="ARGUS_DEP_CACHE_DIR")
-    tasks = _normalize_config_dir(workspaces_root, label="ARGUS_WORKSPACES_ROOT")
-    try:
-        _assert_no_workspace_overlap(store, tasks)
-    except StoreUntrusted as err:
-        raise ValueError(str(err)) from err
-    try:
-        os.lstat(store)
-    except OSError as err:
-        if err.errno != errno.ENOENT:
-            raise ValueError("ARGUS_DEP_CACHE_DIR is not readable") from err
-    else:
-        st = os.lstat(store)
-        if stat.S_ISLNK(st.st_mode):
-            raise ValueError("ARGUS_DEP_CACHE_DIR must not be a symbolic link")
     max_bytes = int(env.get("ARGUS_DEP_CACHE_MAX_BYTES") or DEFAULT_MAX_BYTES)
     if max_bytes <= 0:
         raise ValueError("ARGUS_DEP_CACHE_MAX_BYTES must be positive")
+    store, tasks = _configured_store(env[key], key, workspaces_root)
     return DepCache(store, max_bytes=max_bytes, workspaces_root=tasks)
+
+
+def store_from_env(env: Mapping[str, str], workspaces_root: str) -> DepCache | None:
+    """The worker's private store: the dependency cache's when it is on, else one that
+    only holds session scratch (3.9), else None (`ARGUS_WORKER_SCRATCH_DIR=off`)."""
+    key = "ARGUS_WORKER_SCRATCH_DIR"
+    raw = (env.get(key) or "").strip()
+    cache = from_env(env, workspaces_root)
+    if cache is not None:
+        if raw not in ("", "off"):
+            raise ValueError(
+                f"{key} names a directory but the scratch lives in ARGUS_DEP_CACHE_DIR; "
+                "set only one of them"
+            )
+        return cache
+    if raw == "off":
+        return None
+    store, tasks = _configured_store(raw or DEFAULT_SCRATCH_DIR, key, workspaces_root)
+    return DepCache(store, workspaces_root=tasks, blobs=False)
+
+
+def _configured_store(raw: str, key: str, workspaces_root: str) -> tuple[Path, Path]:
+    store = _normalize_config_dir(raw, label=key)
+    tasks = _normalize_config_dir(workspaces_root, label="ARGUS_WORKSPACES_ROOT")
+    try:
+        _assert_no_workspace_overlap(store, tasks, label=key)
+    except StoreUntrusted as err:
+        raise ValueError(str(err)) from err
+    try:
+        st = os.lstat(store)
+    except OSError as err:
+        if err.errno != errno.ENOENT:
+            raise ValueError(f"{key} is not readable") from err
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"{key} must not be a symbolic link")
+    return store, tasks

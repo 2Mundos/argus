@@ -11,6 +11,7 @@ values are mirrored from `packages/worker-tools/security/proxy_harness.py`
 import base64
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import cast
@@ -30,6 +31,15 @@ CA_CONTAINER_PATH = "/etc/argus/proxy-ca.pem"
 # addition to the file; OpenSSL clients already read it by default.
 SYSTEM_CERT_DIR = "/etc/ssl/certs"
 HOME = "/tmp/argus-home"  # noqa: S108 - a container tmpfs path
+# Where the attempt's disk-backed scratch is mounted. Below /tmp, so an engine sandbox
+# that lets a command write /tmp (Codex `workspace-write`) covers it unchanged.
+SCRATCH = "/tmp/argus-scratch"  # noqa: S108 - a container path
+SCRATCH_ENV = {
+    "TMPDIR": f"{SCRATCH}/tmp",  # noqa: S108 - a container path
+    "XDG_CACHE_HOME": f"{SCRATCH}/cache",
+    "UV_CACHE_DIR": f"{SCRATCH}/cache/uv",
+    "npm_config_cache": f"{SCRATCH}/cache/npm",
+}
 
 CLAUDE_SENTINEL = "sk-ant-oat01-ARGUS-SENTINEL-not-a-credential"
 CODEX_SENTINEL_ACCESS = "ARGUS-CODEX-SENTINEL-not-a-credential"
@@ -62,6 +72,8 @@ class ProxySettings:
     connect_url: str | None = None
     ca_file: str | None = None
     dsh_enabled: bool = False
+    # Where this attempt's temporary files and package caches live, when not in HOME.
+    storage_env: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -131,7 +143,7 @@ def base_env(proxy: ProxySettings, home: str = HOME) -> dict[str, str]:
         }
     if proxy.connect_url:
         env |= {"HTTPS_PROXY": proxy.connect_url, "https_proxy": proxy.connect_url}
-    return env
+    return env | dict(proxy.storage_env)
 
 
 def _delivery(lease: AccountLease) -> tuple[str, str | None]:

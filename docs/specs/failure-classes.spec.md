@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-10-24
-updated: 2026-12-10
+updated: 2026-12-19
 ---
 
 # Failure classes
@@ -689,6 +689,21 @@ as `worker_env` with `<why>` as `error`, instead of failing it. The task prompt
 says to use it only when the workspace, tools or credentials are missing, not
 when the work is hard. Any other `FAIL:` is `worker_fail`.
 
+**Full session storage.** The native worker blocks an attempt as `worker_env` itself when
+the session ran out of space, so it spends no attempt, the work is checkpointed as after
+any block, and the environment retry budget (3.2) bounds the loop. The `error` starts with
+the volume, its use and what bounds it. It happens when:
+
+- the session scratch is over its limit ([dependency cache](dependency-cache.spec.md) 3.9);
+- an attempt ends as `worker_fail` or `session_lost`, or its COMPLETE is refused with
+  `deliverable_missing` after the last nudge, while `/tmp` or the disk behind the scratch
+  is full: less than a tenth free, or less than 256 MiB on a larger volume. The original
+  failure text follows. A nudge sent meanwhile names the full volume, so the session may
+  free space and deliver.
+
+Any other reason keeps its class. "No space left on device" in the failure text never
+changes the class; the measured use is added to the error.
+
 ## 3.5 Text-classifier evidence rule
 
 **A failure class is attributed from evidence the work cannot write: a
@@ -711,6 +726,7 @@ and whether the model's or the work's own output can forge it.
 | `overlays/codex-usage-limit.ts codexUsageLimitFailure()` | Structured `codexErrorInfo`/`code`/`type` field, or runner-prefixed text | `LIMIT_TEXT` anchored at `^` after `NOTICE_PREFIX` strip; structured path bypasses text match | No | No — anchored after prefix strip |
 | `argus.ts` stall causes (`argus-stall-causes.test.ts`) | Channel's own stall detection logic | Channel-side, not from model output | No | No — channel-internal |
 | `argus-oom` OOM classification | Container runtime `docker inspect` structured data: `OOMKilled`, `ExitCode 137`, `Name` | Structured field (3.2.1) | Yes (137 required) | No — only container runtime data |
+| `loop.py read_storage()` — full session storage | The worker's own `df -Pk` in the live container when the attempt ends, or its measurement of the scratch directory | Structured fields of the two known mount points | No | Partly: a task can fill its own volume, and the effect is a block that a human lifts, at most 5 times; its words change nothing |
 
 A model `FAIL:` reply is not classified, but the channel checks the harness's own evidence first: a
 provider limit line in the agent log tail (`classifyLogTail`) takes the account-exhausted or

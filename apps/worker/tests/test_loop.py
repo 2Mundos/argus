@@ -22,6 +22,7 @@ from argus_worker.proxy_ca import ProxyCa
 from argus_worker.runner import INSTANCE_LABEL, ContainerSpec, DockerError, Mount
 from argus_worker.runtime import RuntimeOutcome
 from argus_worker.sessions.base import Call, Directive, ScriptedSession, Wait
+from argus_worker.sessions.wiring import base_env
 from argus_worker.workspace.depcache import DepCache, DepScope
 from argus_worker.workspace.depprep import DepPrep, PrepFailure
 from worker_support import (
@@ -3035,8 +3036,9 @@ def _fenced_worker(
     off), so the re-own helper path is taken. Returns the worker, the switch, and the
     list of paths `discard_attempt` was asked about."""
     worker, _factory, _resolver = _eco_worker(
-        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
-    )
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake,
+        {"ARGUS_WORKER_SCRATCH_DIR": "off"},  # one attempt directory: the prepared one
+    )  # fmt: skip
     cache = worker.dep_cache
     real = cache.discard_attempt
     foreign = {"on": True}
@@ -3443,6 +3445,9 @@ async def test_successful_prep_env_and_mount_reach_the_session(
     assert session.env["UV_OFFLINE"] == "1" and session.env["UV_FROZEN"] == "true"
     cache_dir = Path(session.env["UV_CACHE_DIR"])
     assert cache_dir.name == "cache"
+    # every engine's `docker exec -e` carries the prepared cache, not a default over it
+    assert session.ctx is not None
+    assert base_env(session.ctx.proxy)["UV_CACHE_DIR"] == str(cache_dir)
     session_runs = [c for c in docker.calls if "sleep" in c]
     assert session_runs and f"{cache_dir.parent}:{cache_dir.parent}" in session_runs[0]
     flat = " ".join(" ".join(c) for c in session_runs)

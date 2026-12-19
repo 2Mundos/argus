@@ -40,11 +40,15 @@ Steps and the local agent image build:
 | `ARGUS_KEEP_ALIVE` | `0`: leave after one task |
 | `ARGUS_PROXY_CA_DIR` | worker-owned host directory for the proxy CA copy (default `~/.local/state/argus-worker/<instance>`) |
 | `ARGUS_WORKER_CPUS`, `_MEMORY`, `_PIDS` | container limits (2, 4g, 512) |
+| `ARGUS_WORKER_TMPFS_SIZE` | size of the container's memory-backed `/tmp` (512m); counts against the memory limit |
+| `ARGUS_WORKER_SCRATCH_DIR` | private host directory for each attempt's disk-backed `TMPDIR` and package caches (default `~/.argus-worker-scratch`, or inside `ARGUS_DEP_CACHE_DIR` when that is set); `off`: keep them in `/tmp` |
+| `ARGUS_WORKER_SCRATCH_SIZE` | limit of one attempt's scratch (10g); over it the task is blocked as `worker_env` |
 | `ARGUS_WORKER_SECCOMP`, `_APPARMOR`, `_CODEX_BWRAP` | profiles from `packages/worker-tools/security/` and the Codex bwrap hook |
 
 ## Container rules
 
-Read-only root filesystem, tmpfs for `/tmp` and `/run`, all capabilities dropped,
+Read-only root filesystem, tmpfs for `/tmp` and `/run`, one private disk-backed scratch at
+`/tmp/argus-scratch` ([spec](../../docs/specs/dependency-cache.spec.md) 3.9), all capabilities dropped,
 `no-new-privileges`, CPU, memory and PID limits, and the `argus.worker.instance`
 label. The Docker socket is never mounted. A spec is refused before Docker runs when
 it mounts a socket, carries `ARGUS_AGENT_TOKEN`, a credential-shaped variable, or a

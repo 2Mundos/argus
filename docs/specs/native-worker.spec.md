@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-08
-updated: 2026-12-18
+updated: 2026-12-19
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -116,7 +116,7 @@ directly with `apps/api`:
     REST API (register, heartbeat, claim, complete, fail, block, ask, steers,
     leases, usage, milestones, attach, changes, command-blocked).
   - `runner.py` — direct async Docker container lifecycle (read-only root,
-    tmpfs, CPU/memory/PID quotas, AppArmor/seccomp, Codex `bwrap` profile,
+    tmpfs, disk-backed [session scratch](dependency-cache.spec.md), CPU/memory/PID quotas, AppArmor/seccomp, Codex `bwrap` profile,
     `argus.worker.instance` labels, deterministic SIGTERM→SIGKILL teardown).
     The container runs `sleep infinity` under `--init` whatever the image's CMD,
     so the session can `docker exec` into it and SIGTERM stops it at once.
@@ -944,7 +944,8 @@ Reproduced on v0.42.0 inside a native task container:
   `uv venv --python 3.12`, `uv sync` for a version the image lacks) tries a temporary file
   there: `Could not create temporary file ... Read-only file system (os error 30)`. This is the
   same for tasks with and without `repository:write`; Codex adds nothing for `/home/node`.
-  `base_env` now sets `UV_CACHE_DIR` in the task-scoped `HOME` tmpfs and `UV_PYTHON_DOWNLOADS=never`,
+  `base_env` now sets `UV_CACHE_DIR` to the attempt's own cache (the disk-backed session scratch,
+  dependency-cache 3.9; the task-scoped `HOME` tmpfs without one) and `UV_PYTHON_DOWNLOADS=never`,
   so the image's pinned interpreters are still found offline and a missing one is a clean "no
   interpreter found" error, never an EROFS or a download attempt. Packages are not installable
   without network: the sanctioned paths are the per-attempt wheelhouse of the dependency cache

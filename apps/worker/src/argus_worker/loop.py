@@ -13,7 +13,7 @@ import re
 import sys
 import threading
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -53,6 +53,7 @@ from argus_worker.runner import (
     DockerError,
     LaunchRefused,
     Mount,
+    session_tmpfs,
 )
 from argus_worker.runtime import ProjectRuntimeResolver
 from argus_worker.sessions.base import (
@@ -63,7 +64,12 @@ from argus_worker.sessions.base import (
 )
 from argus_worker.sessions.bridge import needs_host_gateway
 from argus_worker.sessions.exec import DockerExec
-from argus_worker.sessions.wiring import CA_CONTAINER_PATH, ProxySettings
+from argus_worker.sessions.wiring import (
+    CA_CONTAINER_PATH,
+    SCRATCH,
+    SCRATCH_ENV,
+    ProxySettings,
+)
 from argus_worker.workspace.depcache import (
     DepCache,
     DepScope,
@@ -93,6 +99,16 @@ MAX_TRANSIENT_RETRIES = 3
 # A COMPLETE refused for a missing deliverable is sent back this often before the
 # task fails (the NanoClaw channel resends up to MAX_RESENDS = 3).
 MAX_DELIVERABLE_NUDGES = 3
+
+TMP = "/tmp"  # noqa: S108 - a container path
+_MIB = 1024 * 1024
+_STORAGE_TIMEOUT_S = 10
+# Failures a full session volume explains; a provider's or the engine route's own
+# failure keeps its class.
+_STORAGE_REASONS = frozenset({"worker_fail", "session_lost"})
+_ENOSPC = re.compile(
+    r"no space left on device|\bENOSPC\b|\berrno 28\b|\bos error 28\b", re.IGNORECASE
+)
 
 # Providers the credential proxy deliberately does not carry: a `local` lease holds no
 # secret and is used as delivered.
@@ -147,6 +163,35 @@ def deliverable_missing_nudge(message: str) -> str:
         "then complete again in this attempt. For an existing or merged PR, name its "
         "URL in a progress message or COMPLETE; do not create a replacement PR."
     )
+
+
+@dataclass(frozen=True)
+class Storage:
+    """The session's writable volumes when it was asked about: `full` names the one
+    that is out of space and what bounds it, None when none is."""
+
+    use: str = ""
+    full: str | None = None
+
+
+def read_storage(df: str, tmpfs_size: str) -> Storage:
+    """Read `df -Pk`. A volume is full below a tenth free, or below 256 MiB for a
+    larger one: the write that failed may have been removed again since."""
+    use: list[str] = []
+    full: str | None = None
+    for line in df.splitlines():
+        f = line.split()
+        if len(f) < 6 or f[-1] not in (TMP, SCRATCH) or not (f[1] + f[3]).isdigit():
+            continue
+        size, free = int(f[1]) // 1024, int(f[3]) // 1024
+        use.append(f"{f[-1]} {free} MiB free of {size} MiB")
+        if full is None and int(f[3]) * 1024 < min(int(f[1]) * 1024 // 10, 256 * _MIB):
+            full = f"session storage is full: {use[-1]}; " + (
+                f"it is memory-backed and bounded by ARGUS_WORKER_TMPFS_SIZE={tmpfs_size}"
+                if f[-1] == TMP
+                else "free disk space on the worker host"
+            )
+    return Storage("; ".join(use), full)
 
 
 def undelivered_reply_error(err: ArgusError, *, max_len: int = 2000) -> str:
@@ -213,6 +258,9 @@ class Attempt:
     nudged: set[str] = field(default_factory=set)
     deliverable_nudges: int = 0
     completed: bool = False
+    scratch_full: asyncio.Future[str] = field(
+        default_factory=lambda: asyncio.get_running_loop().create_future()
+    )  # set once, when the scratch outgrew its limit
 
     @property
     def number(self) -> int:
@@ -288,6 +336,7 @@ class Worker:
         self._acks: list[str] = []
         self._heartbeat_task: asyncio.Task[None] | None = None
         self.heartbeat_interval_s = 30
+        self.scratch_check_s = 30.0
 
     # -- lifecycle -----------------------------------------------------------------
 
@@ -681,6 +730,7 @@ class Worker:
         if session_workdir := getattr(self.hooks, "session_workdir", None):
             workspace = session_workdir()
         deps = await self._prepare_deps(task, name, workspace)
+        scratch = await self._prepare_scratch(name, cleared=deps is not None)
         preps: list[PreparedEco] = []
         try:
             preps, failure = await self._prepare_ecosystems(
@@ -695,10 +745,56 @@ class Worker:
                 await self._release(leases)
                 return
             await self._run_in_container(
-                claim, task, leases, name, deps, image, runtime_selection, preps
+                claim,
+                task,
+                leases,
+                name,
+                deps,
+                image,
+                runtime_selection,
+                preps,
+                scratch,
             )
         finally:
-            await self._finish_attempt_dirs(name, deps, preps, workspace)
+            await self._finish_attempt_dirs(name, deps, preps, workspace, scratch)
+
+    async def _clear_scratch(self, cache: DepCache) -> None:
+        """Remove what an earlier attempt or a crash left under this instance's
+        scratch. Only call it once docker reports nothing of this instance alive."""
+        scratch = cache.root / "scratch" / self.settings.instance_id
+        try:
+            await asyncio.to_thread(cache.discard_dir, scratch)  # crash leftover
+        except OSError as err:
+            # Debris the worker cannot delete must not block every later task:
+            # park it in quarantine (the startup orphan reaper already ran).
+            log.warning("dependency scratch cleanup failed: %s", err)
+            for child in await asyncio.to_thread(
+                cache.scratch_children, self.settings.instance_id
+            ):
+                await self._quarantine(cache, child, _LEFTOVER_KEY)
+            await asyncio.to_thread(cache.discard_dir, scratch)
+
+    async def _prepare_scratch(self, name: str, *, cleared: bool) -> Path | None:
+        """The attempt's disk-backed `TMPDIR` and package caches (dependency-cache spec
+        3.9). None keeps them in the container's `/tmp`: never a failed attempt."""
+        cache = self.dep_cache
+        if cache is None or not self.settings.scratch:
+            return None
+        try:
+            if not cleared:
+                if not await self._scratch_is_idle():
+                    raise OSError("an earlier container may still use it")
+                await self._clear_scratch(cache)
+            path = cache.root / "scratch" / self.settings.instance_id / f"{name}-tmp"
+            return await asyncio.to_thread(cache.make_session_scratch, path)
+        except OSError as err:
+            log.warning(
+                "session scratch unavailable, temporary files and caches stay in the "
+                "container's %s /tmp: %s",
+                self.settings.tmpfs_size,
+                err,
+            )
+            return None
 
     async def _prepare_deps(
         self, task: ClaimedTask, name: str, workspace: str | None
@@ -706,24 +802,14 @@ class Worker:
         """The attempt's private dependency cache directory; None leaves installs
         cold. A cache failure never fails the attempt."""
         cache = self.dep_cache
-        if cache is None or not task.project or workspace is None:
+        if cache is None or not cache.blobs or not task.project or workspace is None:
             return None
         scratch = cache.root / "scratch" / self.settings.instance_id
         scope = DepScope(task.project, str(task.prompt_trust))
         if not await self._scratch_is_idle():
             return None  # cold install; nothing under scratch is touched
         try:
-            try:
-                await asyncio.to_thread(cache.discard_dir, scratch)  # crash leftover
-            except OSError as err:
-                # Debris the worker cannot delete must not block every later task:
-                # park it in quarantine (the startup orphan reaper already ran).
-                log.warning("dependency scratch cleanup failed: %s", err)
-                for child in await asyncio.to_thread(
-                    cache.scratch_children, self.settings.instance_id
-                ):
-                    await self._quarantine(cache, child, _LEFTOVER_KEY)
-                await asyncio.to_thread(cache.discard_dir, scratch)
+            await self._clear_scratch(cache)
             deps = await asyncio.to_thread(
                 cache.prepare, scope, Path(workspace), scratch / name
             )
@@ -825,6 +911,7 @@ class Worker:
         deps: Prepared | None,
         preps: Sequence[PreparedEco],
         workspace: str | None,
+        scratch: Path | None = None,
     ) -> None:
         """Dispose of the attempt's cache directories after its container is gone.
 
@@ -854,7 +941,8 @@ class Worker:
             ) and await self.runner.confirm_stopped(name, container_id=cid)
             if not stopped:
                 log.warning("container %s is not confirmed stopped; quarantining", name)
-            await self._finish_ecosystems(preps, key, stopped)
+            dirs = [got.attempt_dir for got in preps]
+            await self._finish_dirs([*dirs, scratch] if scratch else dirs, key, stopped)
         finally:
             if stopped:
                 await self._finish_deps(deps, workspace)
@@ -868,23 +956,19 @@ class Worker:
         except Exception as err:
             log.warning("quarantine of %s failed: %s", path, err)
 
-    async def _finish_ecosystems(
-        self, preps: Sequence[PreparedEco], key: str, stopped: bool
-    ) -> None:
+    async def _finish_dirs(self, dirs: Sequence[Path], key: str, stopped: bool) -> None:
         cache = self.dep_cache
         if cache is None:
             return
-        for got in preps:
+        for path in dirs:
             if not stopped:
-                await self._quarantine(cache, got.attempt_dir, key)
+                await self._quarantine(cache, path, key)
                 continue
             try:
-                await self._discard_attempt(cache, got.attempt_dir, key)
+                await self._discard_attempt(cache, path, key)
             except Exception as err:
-                log.warning(
-                    "prep attempt cleanup failed for %s: %s", got.attempt_dir, err
-                )
-                await self._quarantine(cache, got.attempt_dir, key)
+                log.warning("attempt directory cleanup failed for %s: %s", path, err)
+                await self._quarantine(cache, path, key)
 
     async def _discard_attempt(
         self, cache: DepCache, attempt_dir: Path, key: str, *, quarantine: bool = True
@@ -1379,6 +1463,7 @@ class Worker:
         image: str | None,
         runtime_selection: Selection | None,
         preps: Sequence[PreparedEco] = (),
+        scratch: Path | None = None,
     ) -> None:
         s = self.settings
         root = f"{s.options.workspaces_root}/{s.instance_id}"
@@ -1386,7 +1471,9 @@ class Worker:
             task.execution is not None
             and task.execution.harness.selector.adapter == "codex"
         )
-        dep_env = deps.env() if deps else {}
+        # A prepared cache wins over the scratch default of the same variable.
+        dep_env = dict(SCRATCH_ENV) if scratch else {}
+        dep_env |= deps.env() if deps else {}
         for got in preps:
             dep_env |= got.env
         container_env = self._container_env(task, leases) | dep_env
@@ -1405,10 +1492,12 @@ class Worker:
                 *((self.ca.mount,) if self.ca else ()),
                 *dep_mounts,
                 *prep_mounts,
+                *((Mount(str(scratch), SCRATCH),) if scratch else ()),
             ),
             cpus=s.cpus,
             memory=s.memory,
             pids_limit=s.pids_limit,
+            tmpfs=session_tmpfs(s.tmpfs_size),
             seccomp_profile=s.seccomp_profile,
             apparmor_profile=s.apparmor_profile,
             codex_bwrap=s.codex_bwrap and is_codex,
@@ -1424,7 +1513,7 @@ class Worker:
                     "container start failed: a mount source is untrusted",
                 )
             return
-        launch_spec = await self._launch_begin(spec, bool(deps or preps))
+        launch_spec = await self._launch_begin(spec, bool(deps or preps or scratch))
         if launch_spec is None:
             if self._abandoned(claim):
                 await self._release(leases)
@@ -1541,6 +1630,7 @@ class Worker:
                     connect_url,
                     CA_CONTAINER_PATH if self.ca else None,
                     s.dsh_enabled,
+                    dep_env,
                 ),
                 reporter=self.client,
                 engines_dir=s.engines_dir,
@@ -1559,6 +1649,7 @@ class Worker:
         cur.exited = asyncio.ensure_future(self.runner.wait(name))
         self.current, self.preparing = cur, None
         pump = asyncio.create_task(self._pump(cur))
+        watch = asyncio.create_task(self._watch_scratch(cur, scratch))
         for secret in connect_secrets:
             register_redacted_secret(secret)
         pending: asyncio.Future[Directive | None] | None = None
@@ -1580,10 +1671,16 @@ class Worker:
                 async with log_span(
                     log, "session_turn", provider=leases["engine"].provider
                 ) as turn:
-                    kind, value = await self._race(cur, pending)
+                    kind, value = await self._race(cur, pending, storage=True)
                     if kind in ("lost", "stop"):
                         turn.set_outcome("lost" if kind == "lost" else "cancelled")
                 if kind in ("lost", "stop"):
+                    return
+                if kind == "storage":
+                    msg = await self._before_terminal(
+                        task, cur.container, "fail", value
+                    )
+                    await self._deliver_block(task, f"worker_env: {msg or value}")
                     return
                 if kind == "exited":
                     info = value
@@ -1608,11 +1705,12 @@ class Worker:
                         "session_lost",
                         "the engine session ended without a result",
                     )
-                    await self._deliver_fail(
-                        task,
-                        msg or "the engine session ended without a result",
-                        "session_lost",
-                    )
+                    msg = msg or "the engine session ended without a result"
+                    full, msg = await self._storage_verdict(cur, msg)
+                    if full:
+                        await self._deliver_block(task, msg)
+                    else:
+                        await self._deliver_fail(task, msg, "session_lost")
                     return
                 try:
                     if await self._handle(cur, directive):
@@ -1631,9 +1729,10 @@ class Worker:
                 await asyncio.wait({starting})
             if pending is not None:
                 pending.cancel()
-            pump.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await pump
+            for side in (pump, watch):
+                side.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await side
             await self._teardown(cur)
             self.current = None
             await self._release(leases)
@@ -1658,8 +1757,55 @@ class Worker:
         log.error("lease preflight failed: %s", err)
         await self._deliver_fail(task, f"{err.code}: {err.message}")
 
-    async def _race(self, cur: Attempt, fut: asyncio.Future[Any]) -> tuple[str, Any]:
-        """Wait for `fut`, the claim being lost, a stop, or the container exiting.
+    async def _watch_scratch(self, cur: Attempt, scratch: Path | None) -> None:
+        """Bound the scratch: a bind mount has no size of its own, so its use is
+        measured and an attempt over the limit ends (dependency-cache spec 3.9)."""
+        cache, limit = self.dep_cache, self.settings.scratch_max_bytes
+        if cache is None or scratch is None:
+            return
+        while True:
+            try:
+                used = await asyncio.to_thread(cache.scratch_bytes, scratch)
+            except Exception as err:  # awaited in the teardown path: never raise there
+                log.warning("session scratch not measured: %s", err)
+                used = 0
+            if used > limit:
+                cur.scratch_full.set_result(
+                    f"session storage is full: {SCRATCH} (TMPDIR and package caches) "
+                    f"holds {used // _MIB} MiB, over the {limit // _MIB} MiB of "
+                    "ARGUS_WORKER_SCRATCH_SIZE"
+                )
+                return
+            await asyncio.sleep(self.scratch_check_s)
+
+    async def _storage(self, cur: Attempt) -> Storage:
+        """Measured in the live container, never read from what the session said."""
+        try:
+            _, out, _ = await asyncio.wait_for(
+                self.runner.docker.run(
+                    "exec", cur.container_id or cur.container, "df", "-Pk", TMP, SCRATCH
+                ),
+                _STORAGE_TIMEOUT_S,
+            )
+        except (TimeoutError, DockerError, OSError):
+            return Storage()
+        return read_storage(out, self.settings.tmpfs_size)
+
+    async def _storage_verdict(self, cur: Attempt, text: str) -> tuple[bool, str]:
+        """Whether a full volume is why the attempt ends, and its text. Words alone
+        ("No space left on device") only add the measured use to the same failure."""
+        storage = await self._storage(cur)
+        if storage.full:
+            return True, f"worker_env: {storage.full}. {text}"
+        if storage.use and _ENOSPC.search(text):
+            return False, f"{text[:1700]} (session storage now: {storage.use})"
+        return False, text
+
+    async def _race(
+        self, cur: Attempt, fut: asyncio.Future[Any], *, storage: bool = False
+    ) -> tuple[str, Any]:
+        """Wait for `fut`, the claim being lost, a stop, or the container exiting; with
+        `storage`, also for the scratch outgrowing its limit.
         `fut` is never cancelled here, so a later race can pick it up again."""
         assert cur.exited is not None
         waiters = {
@@ -1667,9 +1813,10 @@ class Worker:
             asyncio.ensure_future(self.stop.wait()): "stop",
         }
         try:
-            await asyncio.wait(
-                {fut, cur.exited, *waiters}, return_when=asyncio.FIRST_COMPLETED
-            )
+            watched = {fut, cur.exited, *waiters}
+            if storage:
+                watched.add(cur.scratch_full)
+            await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
         finally:
             for w in waiters:
                 w.cancel()
@@ -1679,6 +1826,8 @@ class Worker:
             return "stop", None
         if fut.done():
             return "value", fut.result()
+        if storage and cur.scratch_full.done():
+            return "storage", cur.scratch_full.result()
         return "exited", cur.exited.result()
 
     async def _pump(self, cur: Attempt) -> None:
@@ -1805,12 +1954,18 @@ class Worker:
                     "repeat your delegation step and continue."
                 )
                 raise Nudged
+            reason = d.reason or "worker_fail"
+            if reason in _STORAGE_REASONS:
+                full, err_msg = await self._storage_verdict(cur, err_msg)
+                if full:
+                    await self._deliver_block(task, err_msg)
+                    return True
             await self._deliver_failure_directive(
                 cur,
                 d,
                 attempt,
                 err_msg,
-                d.reason or "worker_fail",
+                reason,
                 failed_role=d.failed_role,
                 exec_reason=d.execution_reason,
             )
@@ -1955,7 +2110,12 @@ class Worker:
                     cur.deliverable_nudges += 1
                     if fn := getattr(self.hooks, "on_deliverable_missing", None):
                         fn()
-                    await cur.session.inject(deliverable_missing_nudge(err.message))
+                    nudge = deliverable_missing_nudge(err.message)
+                    if full := (await self._storage(cur)).full:
+                        nudge += (
+                            f" The {full}: delete what you no longer need there first."
+                        )
+                    await cur.session.inject(nudge)
                     raise Nudged from err
                 nudgeable = err.code in (
                     "validation_failed",
@@ -1970,9 +2130,15 @@ class Worker:
                     )
                     raise Nudged from err
                 if err.permanent:
+                    text = undelivered_reply_error(err)
+                    if err.code == "deliverable_missing":
+                        full, text = await self._storage_verdict(cur, text)
+                        if full:
+                            await self._deliver_block(cur.task, text)
+                            raise GaveUp from err
                     await self._deliver_fail(
                         cur.task,
-                        undelivered_reply_error(err),
+                        text,
                         "channel_error",
                         details=err.details or None,
                     )
@@ -2002,16 +2168,30 @@ class Worker:
         *,
         details: list[str] | None = None,
     ) -> None:
+        await self._deliver_terminal(
+            lambda: self.client.fail(
+                task.id,
+                task.attempt,
+                error,
+                reason,
+                details=details,
+                oom_kill=oom_kill,
+            )
+        )
+
+    async def _deliver_block(self, task: ClaimedTask, error: str) -> None:
+        """End the attempt as the worker's environment: it spends no attempt, the
+        workspace is checkpointed as after any block, and an operator unblocks."""
+        log.error("attempt blocked: %s", error[:300])
+        async with log_span(log, "report", kind="block"):
+            await self._deliver_terminal(
+                lambda: self.client.block(task.id, task.attempt, "worker_env", error)
+            )
+
+    async def _deliver_terminal(self, make: Callable[[], Awaitable[Any]]) -> None:
         for _ in range(MAX_TRANSIENT_RETRIES):
             try:
-                await self.client.fail(
-                    task.id,
-                    task.attempt,
-                    error,
-                    reason,
-                    details=details,
-                    oom_kill=oom_kill,
-                )
+                await make()
                 return
             except ArgusError as err:
                 if err.status == 409 or err.permanent:

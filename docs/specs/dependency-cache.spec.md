@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2026-12-18
+updated: 2026-12-19
 ---
 
 # Dependency download cache for native workers
@@ -122,6 +122,9 @@ the same scope lock, below the quota.
   `ARGUS_WORKSPACES_ROOT` (task containers mount that root); `argus-worker`
   refuses to start otherwise.
 - `ARGUS_DEP_CACHE_MAX_BYTES`: per-scope quota, positive.
+
+The session scratch (3.9) has its own settings. With the cache off the worker still
+keeps a private store for it, which caches nothing.
 
 ## 3.7 Host store trust
 
@@ -447,6 +450,52 @@ Prep reads the checked-out workspace at prep time (on the first attempt that
 is the base commit). Private indexes are not served: no credentials enter the
 prep container, so a lockfile pinning private artifacts fails prep instead of
 receiving secrets.
+
+## 3.9 Session scratch
+
+The container's `/tmp` is a tmpfs: memory-backed, counted against the container's
+memory limit and small. `HOME` lives there, because engine files in it carry the
+attempt's proxy token and must not reach the host's disk. Temporary files and package
+caches do not belong there: a test run and a uv cache filled it together, and the agent
+could no longer even open its pull request.
+
+Each attempt therefore gets one disk-backed directory,
+`<store>/scratch/<instance>/<container>-tmp/`, mounted read-write at
+`/tmp/argus-scratch`. It holds `TMPDIR`, `XDG_CACHE_HOME`, `UV_CACHE_DIR` and
+`npm_config_cache` (`wiring.SCRATCH_ENV`). A prepared or private cache of this spec wins
+over the default of the same variable, in the container's environment and in every
+engine's `docker exec`.
+
+- **Isolation.** One attempt, one directory, outside the workspace. It is `0777` for a
+  session of any uid, and only its owner reaches it on the host because the directories
+  above it stay `0700`. The target is below `/tmp`, so an engine sandbox that allows
+  `/tmp` (Codex `workspace-write`) needs no other rule. Unlike `/tmp` it is not
+  `noexec`; neither is the workspace.
+- **Lifecycle.** It follows every rule of 3.7: mount validation, the launch record, and
+  removal only once docker confirms by id that the container stopped, quarantine
+  otherwise. It is never reused.
+- **Bound.** A bind mount has no size of its own, and a kernel quota needs root. The
+  worker measures the allocated bytes every 30 s; an attempt over
+  `ARGUS_WORKER_SCRATCH_SIZE` is blocked as `worker_env`
+  ([failure classes](failure-classes.spec.md) 3.4). Writes may pass the limit until the
+  next measurement. It stops a runaway, not a hostile task, which can fill the
+  workspace's disk just as well.
+- **Fallback.** When the store is untrusted or an earlier container may still be alive,
+  the attempt runs with everything in `/tmp`, as before, and the worker logs why.
+
+Settings:
+
+- `ARGUS_WORKER_SCRATCH_DIR`: the store when the cache is off; default
+  `~/.argus-worker-scratch` (the trust rules of 3.7 refuse a path below a group-writable
+  `~/.local`). `off` keeps everything in `/tmp`. With the cache on the scratch lives in
+  `ARGUS_DEP_CACHE_DIR`, and naming another directory is refused at start.
+- `ARGUS_WORKER_SCRATCH_SIZE`: the limit of one attempt, default `10g`.
+- `ARGUS_WORKER_TMPFS_SIZE`: the size of `/tmp`, default `512m`. What it holds counts
+  against `ARGUS_WORKER_MEMORY`.
+
+Because the store now exists by default, so do its launch rules: an image that declares
+`VOLUME`, or a workspace path another user could retarget, is refused (3.7) unless the
+scratch is `off` and the cache is not configured.
 
 ## 3.8 Known limitations
 

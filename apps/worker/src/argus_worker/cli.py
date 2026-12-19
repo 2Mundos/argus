@@ -28,8 +28,7 @@ from argus_worker.sessions.base import SessionFactory
 from argus_worker.sessions.paired import NativeSessionFactory
 from argus_worker.sessions.wiring import CA_CONTAINER_PATH
 from argus_worker.supervisor import SupervisorSettings, serve_supervisor
-from argus_worker.workspace.depcache import DepCache
-from argus_worker.workspace.depcache import from_env as depcache_from_env
+from argus_worker.workspace.depcache import DepCache, store_from_env
 from argus_worker.workspace.depprep import DepPrep
 from argus_worker.workspace.pressure import PressureSettings
 from argus_worker.workspace.pressure import settings_from_env as pressure_from_env
@@ -45,9 +44,10 @@ def install_signals(worker: Worker, loop: asyncio.AbstractEventLoop) -> None:
 async def serve(
     settings: WorkerSettings,
     factory: SessionFactory,
-    dep_cache: DepCache | None = None,
+    store: DepCache | None = None,
     disk_pressure: PressureSettings | None = None,
 ) -> None:
+    dep_cache = store if store is not None and store.blobs else None
     client = ArgusClient(settings.api_url)
     docker = SubprocessDocker()
     runner = ContainerRunner(
@@ -88,7 +88,7 @@ async def serve(
         hooks=hooks,
         ca=ca,
         runtime=project_runtime,
-        dep_cache=dep_cache,
+        dep_cache=store,
         dep_prep=dep_prep,
     )
     install_signals(worker, asyncio.get_running_loop())
@@ -134,7 +134,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(args_list)
     try:
         settings = WorkerSettings.from_env()
-        dep_cache = depcache_from_env(os.environ, settings.options.workspaces_root)
+        store = store_from_env(os.environ, settings.options.workspaces_root)
         disk_pressure = pressure_from_env(os.environ)
     except (ConfigError, ValueError) as err:
         print(f"argus-worker: {err}", file=sys.stderr)
@@ -143,7 +143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     configure_logging(level, settings.log_format)
     register_redacted_secret(settings.bootstrap_token)
     try:
-        asyncio.run(serve(settings, NativeSessionFactory(), dep_cache, disk_pressure))
+        asyncio.run(serve(settings, NativeSessionFactory(), store, disk_pressure))
     except ProxyUnavailable as err:
         print(f"argus-worker: {err}", file=sys.stderr)
         return 2

@@ -93,6 +93,14 @@ class Mount:
     read_only: bool = False
 
 
+def session_tmpfs(size: str = "512m") -> tuple[str, ...]:
+    """The memory-backed mounts of a session container; `size` bounds `/tmp`."""
+    return (
+        f"/tmp:rw,nosuid,size={size}",  # noqa: S108 - a container path
+        "/run:rw,nosuid,size=16m",
+    )
+
+
 @dataclass(frozen=True)
 class ContainerSpec:
     name: str
@@ -105,10 +113,7 @@ class ContainerSpec:
     cpus: str = "2"
     memory: str = "4g"
     pids_limit: int = 512
-    tmpfs: tuple[str, ...] = (
-        "/tmp:rw,nosuid,size=512m",  # noqa: S108 - a container path
-        "/run:rw,nosuid,size=16m",
-    )
+    tmpfs: tuple[str, ...] = session_tmpfs()
     seccomp_profile: Path | None = None
     apparmor_profile: str | None = None
     codex_bwrap: bool = False
