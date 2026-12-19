@@ -1,6 +1,7 @@
 """Worker settings, read from the environment once at startup."""
 
 import os
+import re
 import socket
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -29,6 +30,8 @@ DEFAULT_SECCOMP = "packages/worker-tools/security/argus-codex-worker.seccomp.jso
 DEFAULT_APPARMOR = "argus-codex-worker"
 DEFAULT_ENGINES_DIR = "packages/worker-tools/engines"
 DEFAULT_PROXY_CA_DIR = "~/.local/state/argus-worker"
+DEFAULT_TMPFS_SIZE = "512m"
+DEFAULT_SCRATCH_SIZE = "10g"
 
 
 class ConfigError(ValueError):
@@ -40,6 +43,15 @@ def _required(env: Mapping[str, str], key: str) -> str:
     if not value:
         raise ConfigError(f"{key} is required")
     return value
+
+
+def _size(env: Mapping[str, str], key: str, default: str) -> tuple[str, int]:
+    """A size such as `512m` or `10g`: its docker spelling and its bytes."""
+    text = env.get(key, "").strip().lower() or default
+    match = re.fullmatch(r"([1-9][0-9]{0,8})([kmg])", text)
+    if match is None:
+        raise ConfigError(f"{key} must be a size such as 512m or 10g")
+    return text, int(match[1]) * 1024 ** (" kmg".index(match[2]))
 
 
 def _cache_reclaim(raw: str) -> CacheReclaimMode:
@@ -65,7 +77,10 @@ class WorkerSettings:
     cpus: str = "2"
     memory: str = "4g"
     pids_limit: int = 512
-    tmpfs_size: str = "512m"
+    tmpfs_size: str = DEFAULT_TMPFS_SIZE  # the container's memory-backed /tmp
+    # Disk-backed TMPDIR and package caches of one attempt (dependency-cache 3.9).
+    scratch: bool = True
+    scratch_max_bytes: int = 10 * 1024**3
     stop_grace_s: int = 20
     claim_wait_s: float = 20.0
     seccomp_profile: Path | None = None
@@ -106,6 +121,8 @@ class WorkerSettings:
             raise ConfigError(str(err)) from err
         instance_id = env.get("ARGUS_WORKER_INSTANCE", "").strip() or name
         cache_reclaim = _cache_reclaim(env.get("ARGUS_WORKER_CACHE_RECLAIM", ""))
+        tmpfs_size, _ = _size(env, "ARGUS_WORKER_TMPFS_SIZE", DEFAULT_TMPFS_SIZE)
+        _, scratch_max = _size(env, "ARGUS_WORKER_SCRATCH_SIZE", DEFAULT_SCRATCH_SIZE)
         return cls(
             api_url=_required(env, "ARGUS_URL"),
             bootstrap_token=_required(env, "ARGUS_BOOTSTRAP_TOKEN"),
@@ -116,6 +133,9 @@ class WorkerSettings:
             cpus=env.get("ARGUS_WORKER_CPUS", "2"),
             memory=env.get("ARGUS_WORKER_MEMORY", "4g"),
             pids_limit=int(env.get("ARGUS_WORKER_PIDS", "512")),
+            tmpfs_size=tmpfs_size,
+            scratch=env.get("ARGUS_WORKER_SCRATCH_DIR", "").strip() != "off",
+            scratch_max_bytes=scratch_max,
             seccomp_profile=Path(seccomp) if seccomp else None,
             apparmor_profile=env.get("ARGUS_WORKER_APPARMOR", DEFAULT_APPARMOR) or None,
             codex_bwrap=env.get("ARGUS_WORKER_CODEX_BWRAP", "0") == "1",
