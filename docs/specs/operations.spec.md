@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-12-16
+updated: 2026-12-18
 ---
 
 # Operations Spec
@@ -38,8 +38,9 @@ and the dashboard's Home.
 ## 3.1 Liveness and readiness are different questions
 
 - `GET /healthz`: cheap, unauthenticated, reads the database once. "The process
-  is up." Unchanged.
-- `GET /readyz`: unauthenticated, `200` or `503`, body lists each check as
+  is up." Body: `{"status": "ok", "version": "<running version>"}`.
+- `GET /readyz`: unauthenticated, `200` or `503`, body carries `status`, `version` (the same
+  `ops.VERSION` as `argus_build_info`, also on 503) and lists each check as
   `ok` | `degraded` | `failing`. It answers "can Argus do its job":
 
   | Check | Failing when | Notes |

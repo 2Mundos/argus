@@ -61,7 +61,7 @@ from argus_api.knowledge.routes import router as knowledge_router
 from argus_api.model_policy import router as models_router
 from argus_api.modeltrace.routes import router as model_trace_router
 from argus_api.onboarding import router as onboarding_router
-from argus_api.ops import LoopStats, ReadinessCache, supervise_task
+from argus_api.ops import VERSION, LoopStats, ReadinessCache, supervise_task
 from argus_api.ops_routes import probes as probes_router
 from argus_api.ops_routes import router as ops_router
 from argus_api.orchestrator_builtin import loop as builtin_loop
@@ -578,7 +578,7 @@ def _error(
 async def healthz(request: Request) -> dict[str, str]:
     async with get_db(request).read() as conn:
         await conn.execute("SELECT 1")
-    return {"status": "ok"}
+    return {"status": "ok", "version": VERSION}
 
 
 # Mounted last: it matches every path the API did not. Unset in development,
