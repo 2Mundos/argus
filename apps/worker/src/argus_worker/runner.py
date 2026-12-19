@@ -62,8 +62,8 @@ class LaunchTokenLookup:
         return cls("proved", container_id)
 
 
-# Env names that never belong in the container. The opaque proxy lease token is the
-# one credential-shaped name that does.
+# Env names that never belong in the container, except the opaque proxy lease token
+# and the exact names in `_NON_SECRET_NAMES`.
 _SECRET_NAME = re.compile(
     r"(KEY|SECRET|PASSWORD|OAUTH|CREDENTIAL|TOKEN)", re.IGNORECASE
 )
@@ -74,6 +74,9 @@ _NON_SECRET_NAMES = frozenset(
         "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
         "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
         "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS",
+        # Random, minted by this worker for one attempt; opens nothing outside it
+        # (`delivery.scope_merge_authorization`).
+        "ARGUS_MERGE_AUTH_KEY",
     }
 )
 _PROXY_ENV_NAMES = frozenset({"HTTPS_PROXY", "https_proxy"})
@@ -318,8 +321,9 @@ def check_env(
     proxy_urls: Collection[str] = (),
 ) -> None:
     """Refuse an env that would hand a process a credential. A credential-shaped name
-    is allowed only as the proxy token prefix, or (`opaque_values`, for an engine's
-    own variable such as `ANTHROPIC_API_KEY`) carrying a proxy token or a sentinel.
+    is allowed only as the proxy token prefix, as an exact name in `_NON_SECRET_NAMES`,
+    or (`opaque_values`, for an engine's own variable such as `ANTHROPIC_API_KEY`)
+    carrying a proxy token or a sentinel. No name may carry one of `forbidden_values`.
     `HTTPS_PROXY` / `https_proxy` may carry a listed `proxy_urls` CONNECT endpoint."""
     for name, value in env.items():
         if name in _FORBIDDEN_NAMES:

@@ -48,7 +48,16 @@ NanoClaw and OneCLI (completed through Phase 6):
   host.
 - **No relaxation of the credential boundary.** `ARGUS_AGENT_TOKEN`, raw provider
   API keys, OAuth credentials, and raw forge tokens never enter the task
-  container environment, filesystem, or image.
+  container environment, filesystem, or image. Before each container start and each
+  `docker exec`, `runner.check_env` refuses a variable whose value is a secret the host
+  holds, whatever its name (only `HTTPS_PROXY` may carry the attempt's own CONNECT URL),
+  and a credential-shaped name (`KEY`, `SECRET`, `PASSWORD`, `OAUTH`, `CREDENTIAL`,
+  `TOKEN`) unless it is an `ARGUS_PROXY_TOKEN*` lease token, carries an opaque value
+  allowed for that exec, or is one of the exact names listed as non-secret:
+  Claude Code's three token-limit settings and `ARGUS_MERGE_AUTH_KEY`. The last is a random
+  key the worker mints for one attempt of a merge-authorized task; `argus-task merge` needs
+  it in the container, and it opens nothing outside that attempt
+  ([GitHub repositories](github-repositories.spec.md) 3.4).
 - **No `sysbox` or inner-Docker mode.** Host-native supervision removes the
   nested Docker problem completely; `nanoclaw-sandbox` is retired without
   replacement.

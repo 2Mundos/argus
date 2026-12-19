@@ -7,10 +7,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from argus_core.accounts import AccountLease
 from argus_core.tasks import ClaimedTask
 from argus_worker import delivery as d
+from argus_worker.hooks import NativeAttemptHooks
+from argus_worker.runner import ContainerRunner, ContainerSpec, SpecError
 from argus_worker.sessions.engine import build_prompt
-from worker_support import task_json
+from argus_worker.sessions.exec import DockerExec
+from worker_support import StubDocker, lease_json, task_json
 
 ROOT = Path(__file__).resolve().parents[3]
 CASES = json.loads(
@@ -137,6 +141,44 @@ def test_independent_review_binds_pr_and_sha_once_approved() -> None:
     assert env["ARGUS_MERGE_AUTHORIZED"] == d.merge_authorization_token(
         env["ARGUS_MERGE_AUTH_KEY"], "t1", 3, ("450", SHA)
     )
+
+
+@pytest.mark.parametrize("may_merge", [True, False])
+async def test_the_issued_env_passes_the_container_and_exec_credential_checks(
+    may_merge: bool,
+) -> None:
+    """The worker mints `ARGUS_MERGE_AUTH_KEY` itself, so its own credential check must
+    let it through, and only while the value is not a secret the host holds."""
+    connect = "http://agent-1:connect-pw@172.17.0.1:10256"
+    t = task(
+        auto_merge=may_merge,
+        project_repository="https://github.com/acme/widget",
+        git_identity={"name": "A", "email": "a@example.com"},
+    )
+    hooks = NativeAttemptHooks(None, group_dir="/g", git_ca_path="/ca.pem")  # type: ignore[arg-type] — hooks need no API client to build the env
+    env: dict[str, str] = {}
+    lease = AccountLease.model_validate(lease_json(connect_url=connect))
+    hooks.container_env(t, env, {"engine": lease})
+    assert absent(env) is not may_merge
+
+    docker = StubDocker()
+    spec = ContainerSpec("c1", "agent:1", "inst-1", "t1", env)
+    await ContainerRunner(docker, "inst-1", forbidden_values=["host"]).start(spec)
+    await DockerExec(
+        docker, "c1", forbidden_values=["host", connect], proxy_urls=[connect]
+    ).run(["true"], env=env)
+    want = {f"{n}={env[n]}" for n in NAMES if may_merge}
+    launched, execed = docker.calls
+    for args in (launched, execed):
+        assert {a for a in args if a.startswith(NAMES)} == want
+
+    if may_merge:
+        held = [env["ARGUS_MERGE_AUTH_KEY"]]
+        with pytest.raises(SpecError, match="a secret the host holds"):
+            await ContainerRunner(docker, "inst-1", forbidden_values=held).start(spec)
+        with pytest.raises(SpecError, match="a secret the host holds"):
+            await DockerExec(docker, "c1", forbidden_values=held).run(["true"], env=env)
+        assert docker.calls == [launched, execed]
 
 
 def test_token_formula_is_pinned() -> None:

@@ -71,6 +71,8 @@ def test_run_args_are_locked_down() -> None:
         {"env": {"OPENAI_API_KEY": "x"}},
         {"env": {"GITHUB_TOKEN": "x"}},
         {"env": {"HARMLESS": "agent-secret"}},
+        {"env": {"ARGUS_MERGE_AUTH_KEY_2": "x"}},
+        {"env": {"ARGUS_MERGE_AUTH_TOKEN": "x"}},
         {"codex_bwrap": True, "seccomp_profile": None},
     ],
 )
