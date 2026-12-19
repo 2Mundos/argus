@@ -1,13 +1,34 @@
 """Shared fixtures for the worker tests."""
 
+import os
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from argus_api.main import app
+from argus_worker.workspace import depcache
 
 _owned_dep_cache_stores = pytest.StashKey[list[Path]]()
+
+
+@pytest.fixture(autouse=True)
+def _trust_host_temp_root(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """The dependency cache refuses a store below a directory others can write, and the
+    host's temp root usually is one (`/tmp`, 1777). Accept the directories above pytest's
+    base only: everything a test creates is still checked."""
+    above = {
+        (st.st_dev, st.st_ino)
+        for st in map(os.stat, tmp_path_factory.getbasetemp().parents)
+    }
+    real = depcache._ancestor_ok
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            depcache,
+            "_ancestor_ok",
+            lambda st: (st.st_dev, st.st_ino) in above or real(st),
+        )
+        yield
 
 
 @pytest.fixture

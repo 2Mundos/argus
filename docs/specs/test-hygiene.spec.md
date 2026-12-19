@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-05
-updated: 2026-11-05
+updated: 2026-12-19
 ---
 
 # Test hygiene checks
@@ -49,6 +49,19 @@ One comment on the line above names the rule and the reason:
 `# check-tests: allow sleep — fake CLI must outlive the poll` (`//` in TS). A
 directive with no reason suppresses nothing. Without `--strict` the script only
 reports.
+
+## 3.4 A stuck test ends and is named
+
+`faulthandler_timeout` with `faulthandler_exit_on_timeout` in `pyproject.toml` bounds
+every pytest run, local or CI: a test still running after 300 s (setup and teardown
+included) dumps all thread stacks and its process exits. Under `pytest -n` xdist then
+reports `worker crashed while running <test>`, replaces the worker and finishes the
+rest. It is a backstop for hangs, not a per-test budget. Each job of
+`quality.yaml` and `operational-assurance.yaml` also has `timeout-minutes: 30`.
+
+Worker tests accept the directories above pytest's base temp directory as trusted
+(`apps/worker/tests/conftest.py`): the dependency cache refuses a store below a
+directory others can write, such as `/tmp`.
 
 # 4. Open Questions
 

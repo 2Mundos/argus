@@ -53,5 +53,9 @@ python-version = "3.12"
 addopts = "--import-mode=importlib"
 pythonpath = [".", "apps/api/tests", "apps/worker/tests", "scripts"]
 asyncio_mode = "auto"
+# A test stuck this long dumps every thread's stack and ends its process; under xdist
+# the run goes on and names the test. The slowest test takes about 30 s.
+faulthandler_timeout = 300
+faulthandler_exit_on_timeout = true
 # Live preview data under /data can contain agent-written *.py that is not a test.
 norecursedirs = ["data", ".*", "build", "dist", "node_modules", "__pycache__"]

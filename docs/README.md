@@ -498,6 +498,8 @@ why you are here.
 
 ### Postmortems
 
+- [Worker tests hung CI because the temp root was not trusted](postmortems/2026-12-19.ci-pytest-hang.ref.md) —
+  a store below `/tmp` was refused, 13 tests waited forever and no job had a time limit (#784)
 - [Integration validation and credential changes failed open](postmortems/2026-11-12.integration-rbac-validation.ref.md) —
   incomplete protocol, authorization and store evidence masked validation and cancellation failures
 - [Repository preflight blamed credentials when OneCLI published no policy rule](postmortems/2026-11-05.onecli-policy-rule-materialization.ref.md) —
