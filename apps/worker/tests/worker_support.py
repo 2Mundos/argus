@@ -351,7 +351,7 @@ class StubDocker:
     def run_args(self) -> list[str]:
         return list(next(c for c in self.calls if c[0] in ("run", "create")))
 
-    async def run(self, *args: str) -> tuple[int, str, str]:
+    async def run(self, *args: str, stdin: str | None = None) -> tuple[int, str, str]:
         self.calls.append(args)
         verb = args[0]
         if verb in ("run", "create"):
