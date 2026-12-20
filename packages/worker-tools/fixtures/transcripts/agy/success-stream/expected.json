@@ -1,0 +1,21 @@
+{
+  "result": {
+    "status": "SUCCESS"
+  },
+  "authRejected": false,
+  "usage": {
+    "measurement": "measured",
+    "input_tokens": 600,
+    "output_tokens": 60,
+    "cached_input_tokens": 300,
+    "cost_usd": null,
+    "model": "gemini-3.1-pro",
+    "turns": 1
+  },
+  "sessionTail": {
+    "exitCode": null,
+    "oomKill": false,
+    "bytes": 2337,
+    "truncated": false
+  }
+}

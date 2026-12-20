@@ -9,6 +9,7 @@ TEXT = {
     "codex": 'CODEX_VERSION="{v}"\n',
     "copilot": 'VERSION="${{COPILOT_CLI_VERSION:-{v}}}"\n',
     "cursor": 'VERSION="${{CURSOR_AGENT_VERSION:-{v}}}"\n',
+    "agy": 'VERSION="${{AGY_VERSION:-{v}}}"\n',
 }
 
 

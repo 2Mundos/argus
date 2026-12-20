@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-03
-updated: 2026-12-10
+updated: 2026-12-20
 ---
 
 # Login clients
@@ -55,7 +55,7 @@ for Antigravity `agy`, matching the publisher's release manifest).
 | --- | --- | --- |
 | `claude` | 2.1.296 | Anthropic's release bucket (`claude-code-releases/<version>/<platform>/claude`; the release manifest lists the checksums), `linux-x64` / `linux-arm64`, the `-musl` variants when the C library is not glibc |
 | `codex` | 0.162.1 | GitHub release `rust-v0.162.1`, `codex-<arch>-unknown-linux-musl.tar.gz` (static), one member extracted |
-| `agy` | 1.5.12 | Google Antigravity release bucket (`1.5.12-5281398513336320/linux-{x64,arm}/cli_linux_{x64,arm64}.tar.gz`, SHA-512 verified, matching `install-agy.sh`), `antigravity` member extracted |
+| `agy` | 1.6.1 | Google Antigravity release bucket (`1.6.1-5833254750781440/linux-{x64,arm}/cli_linux_{x64,arm64}.tar.gz`, SHA-512 verified, matching `install-agy.sh`), `antigravity` member extracted |
 
 Codex matches the agent image ([engines](engines.spec.md)): 0.162.1 is the
 `engine-pins.sh` pin. Claude does not: the agent images run 2.1.341, while the

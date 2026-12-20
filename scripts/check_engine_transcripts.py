@@ -38,6 +38,10 @@ PINS: dict[str, tuple[str, str]] = {
         f"{ENGINE_DIR}/install-cursor-agent.sh",
         r'^VERSION="\$\{CURSOR_AGENT_VERSION:-([^}]+)\}"',
     ),
+    "agy": (
+        f"{ENGINE_DIR}/install-agy.sh",
+        r'^VERSION="\$\{AGY_VERSION:-([^}]+)\}"',
+    ),
 }
 
 

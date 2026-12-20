@@ -165,14 +165,14 @@ async def test_sha512_archive_verifies_and_rejects_mismatch(
     archive = tgz("antigravity", BINARY)
     digest = hashlib.sha512(archive).hexdigest()
     p = Pin(
-        "1.5.12",
+        "1.6.1",
         "https://x/cli_linux_x64.tar.gz",
         member="antigravity",
         sha512=digest,
     )
     use(monkeypatch, p, archive)
     path = await clients.ensure(settings, "agy")
-    assert path == settings.data_dir / "tools" / "agy-1.5.12" / "agy"
+    assert path == settings.data_dir / "tools" / "agy-1.6.1" / "agy"
     assert path.read_bytes() == BINARY
 
     bad = Pin(

@@ -31,7 +31,7 @@ _CODEX = (
     "https://github.com/openai/codex/releases/download/rust-v0.162.1"
     "/codex-{0}-unknown-linux-musl.tar.gz"
 )
-_AGY_BUILD = "1.5.12-5281398513336320"
+_AGY_BUILD = "1.6.1-5833254750781440"
 _AGY = (
     "https://storage.googleapis.com/antigravity-public/antigravity-cli"
     f"/{_AGY_BUILD}/{{subdir}}/{{tarball}}"
@@ -62,7 +62,7 @@ def _codex(arch: str, sha256: str) -> Pin:
 
 def _agy(subdir: str, tarball: str, sha512: str) -> Pin:
     return Pin(
-        "1.5.12",
+        "1.6.1",
         _AGY.format(subdir=subdir, tarball=tarball),
         member="antigravity",
         sha512=sha512,
@@ -78,14 +78,14 @@ _CODEX_ARM64 = _codex(
 _AGY_X64 = _agy(
     "linux-x64",
     "cli_linux_x64.tar.gz",
-    "26de25fccb3fbf0b093e090ce14a14ac1df1ec3e90ef4ea6106887d3a81b0cc9"
-    "edb0dadea7b9101d07f9606eba159062a6fb7b78e91b73f7520684a24db73428",
+    "30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968ad"
+    "f7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0",
 )
 _AGY_ARM64 = _agy(
     "linux-arm",
     "cli_linux_arm64.tar.gz",
-    "1030d89ce9e5cb39509e272cb89b71fde0e0d5d6527b7392525d5ef2683da54f"
-    "b49230449107486d91c02ded39a678faaa649b2041304a6cf82a3a332d5819d9",
+    "285b61051acd1d6ff45caf837e7ec8c967fd19ebaae3f9f497f1e1518d90c7ee"
+    "d0cff59a5d210d59f52488655868e405f4fef4cd3d9c9908cd7288edf75cd474",
 )
 
 # (client, platform) -> pin; platform is linux-<arch>[-musl].

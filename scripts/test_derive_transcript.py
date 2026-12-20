@@ -20,8 +20,8 @@ def test_native_parsers_derive_the_committed_expected_json(case: Path) -> None:
         return (case / name).read_text() if (case / name).exists() else ""
 
     expected = json.loads(read("expected.json"))
-    # The server's generic-failure classifier has no native port: NanoClaw-only.
-    expected["sessionTail"].pop("failure")
+    # Older NanoClaw-derived cases include `sessionTail.failure`; native-derived cases omit it.
+    expected["sessionTail"].pop("failure", None)
     assert (
         derive_case(case.parent.name, read("events.jsonl"), read("stderr.txt"))
         == expected
@@ -29,7 +29,7 @@ def test_native_parsers_derive_the_committed_expected_json(case: Path) -> None:
 
 
 def test_every_native_engine_has_a_committed_case() -> None:
-    assert {c.parent.name for c in CASES} >= {"claude", "codex", "cursor"}
+    assert {c.parent.name for c in CASES} >= {"claude", "codex", "cursor", "agy"}
 
 
 def test_record_transcript_drafts_without_bun_and_refuses_copilot(

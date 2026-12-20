@@ -120,8 +120,8 @@ Antigravity CLI (`argus-delegate agy`):
     `https://oauth2.googleapis.com/token`. No upstream OAuth client secret is
     committed in Argus.
   - **CLI-delegated fallback**: otherwise, resolves `agy` in order from
-    `ARGUS_AGY_BIN`, `PATH`, `~/.local/bin/agy`, or the pinned `agy 1.5.12`
-    client downloaded on first use into `<data_dir>/tools/agy-1.5.12/agy` via
+    `ARGUS_AGY_BIN`, `PATH`, `~/.local/bin/agy`, or the pinned `agy 1.6.1`
+    client downloaded on first use into `<data_dir>/tools/agy-1.6.1/agy` via
     `accounts/clients.py` (SHA-512 verified, matching `install-agy.sh`;
     disabled when `ARGUS_CLIENT_DOWNLOADS=0`, so containerized API deploys
     refresh automatically without bundling `agy` in the API image). Stages the
@@ -299,8 +299,9 @@ Antigravity CLI (`argus-delegate agy`):
     harness turns.
   - Native worker (`sessions/agy.py`) captures `conversation_id` from `result`
     (falling back to `init`) and resumes subsequent in-attempt turns with
-    `--conversation <id>` (kept over `--resume` / `-r`, which were added in
-    `agy 1.5.16` after the pinned `1.5.12` image). `observed_harness_model`
+    `--conversation <id>` (kept over `--resume` / `-r` for compatibility with
+    `agy 1.5.12` as well as the pinned `1.6.1` image; unknown IDs fail loudly
+    starting in `agy 1.5.20`). `observed_harness_model`
     reads `init.model` for `agy` harness executions.
 - **Failure classes**:
   - `agyAuthRejected` detects `UNAUTHENTICATED` / HTTP 401 and 403 in
@@ -338,7 +339,7 @@ Antigravity CLI (`argus-delegate agy`):
 - **Engine catalogue** (public API): Antigravity (`id: "antigravity"`,
   `harness: "nanoclaw provider agy"`, `executor: "agy"`, `account_provider: "google"`)
   has both layers (`harness` and `executor`, deprecated `role: code_executor`),
-  default-on in the agent image via `install-agy.sh` (pinned `1.5.12` tarball,
+  default-on in the agent image via `install-agy.sh` (pinned `1.6.1` tarball,
   SHA-512 verified for both `x64` and `arm64`).
 
 # 4. Open Questions
@@ -377,7 +378,7 @@ Antigravity CLI (`argus-delegate agy`):
   `patch-claude-rate-limit.py` (the `auth_expired` failure notice of an agy 401),
   `GoogleCredentialRefresher` and `refreshGoogleSecrets` in `argus-accounts.ts`,
   (ACP harness provider and per-group state mount), `provision.sh`,
-  `engines/install-agy.sh` (SHA-512 pinned `1.5.12` installer),
+  `engines/install-agy.sh` (SHA-512 pinned `1.6.1` installer),
   `engines/patch-engines-dockerfile.py`, `engines/install-engines.sh`,
   `engines/smoke.sh`, `engines/argus-delegate.mjs`, `engines/livelog.mjs`,
   `engines/usage.mjs`, `engines/model-policy.mjs`, `engines/model-policy.defaults.json`,
@@ -387,8 +388,9 @@ Antigravity CLI (`argus-delegate agy`):
   mapping), `AccountDialogs.tsx` (add and replace dialogs), `AccountPin.tsx`,
   `GoogleAccount.tsx`.
 - **Acceptance (automated)**: `make check`; channel/stub/delegate/parser/installer
-  unit tests with fake credentials and the recorded `agy 1.5.12` fixture (no
-  live Google call in CI).
+  unit tests with fake credentials, the recorded `agy 1.5.12` stream fixture,
+  and the `agy 1.6.1` transcript recordings (`transcripts/agy/{success-stream,failure-auth}`;
+  no live Google call in CI).
 - **Acceptance (fleet)**: parent-run `argus-delegate agy --read-only` with an
   explicit model, native CLI exit code `0`, and a controlled nonce echoed in the
   CLI JSON result.
