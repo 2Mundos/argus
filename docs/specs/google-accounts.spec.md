@@ -303,6 +303,15 @@ Antigravity CLI (`argus-delegate agy`):
     `agy 1.5.12` as well as the pinned `1.6.1` image; unknown IDs fail loudly
     starting in `agy 1.5.20`). `observed_harness_model`
     reads `init.model` for `agy` harness executions.
+  - **Harness read-only decision (`agy 1.6.1`).** `sessions/agy.py` keeps
+    `--dangerously-skip-permissions --disable-slash-commands` regardless of
+    `repo_writable` (matching `claude.py` and `cursor.py`; only `codex.py`
+    enforces read-only via `bwrap`). Offline probing against a mock Gemini SSE
+    server showed `--mode plan` alone prevents `run_command` from running even
+    for benign read-only commands (breaking `argus-task` and `git diff` in
+    harness review/response tasks), while
+    `--mode plan --dangerously-skip-permissions` lets `run_command` write files.
+    Read-only `--mode plan` stays scoped to `argus-delegate agy --read-only`.
 - **Failure classes**:
   - `agyAuthRejected` detects `UNAUTHENTICATED` / HTTP 401 and 403 in
     `AGY_ERROR` stderr JSON or `result.error` (`Eligibility check failed:
