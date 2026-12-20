@@ -10,7 +10,11 @@ import os
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+
+from argus_core.quota import classify_quota, reset_of, sanitize_notice
 
 from ._common import parse_instant_ms, safe_int
 
@@ -300,3 +304,161 @@ async def last_claude_api_error(
 def describe_api_error(fact: ApiErrorFact) -> str:
     """One line for a reply or task error: `Claude API error 401 (authentication_error)`."""
     return f"Claude API error {fact.status}{f' ({fact.type})' if fact.type else ''}"
+
+
+_LOG_LINE_LEAD = re.compile(r"^(?:\[[^\]]*\]\s*|\d{4}-\d\d-\d\d[T ]\S+\s+)+")
+_NOTICE_PREFIX = re.compile(
+    r"^(?:(?:codex |claude )?error:\s*|turn failed:\s*|reconnecting\.{3}\s*\d+\/\d+:\s*)",
+    re.IGNORECASE,
+)
+_CODEX_AUTH_LINE = re.compile(
+    r"^(?:unexpected status 401\b|workspace routing discovery unauthorized \(401\))",
+    re.IGNORECASE,
+)
+_CODEX_AUTH_REJECTED = re.compile(
+    r"could not parse your authentication token"
+    r"|\bunauthorized_unknown\b"
+    r"|workspace routing discovery unauthorized \(401\)",
+    re.IGNORECASE,
+)
+_CODEX_ENVELOPE = re.compile(r'^\{\s*"error"\s*:|"codexErrorInfo"')
+_AGY_QUOTA_LINE = re.compile(r"^individual quota reached(?:[.!]|$)", re.IGNORECASE)
+_UNDELIVERED = re.compile(r"^<undelivered_(?:text|message)\b[^>]*>\s*", re.IGNORECASE)
+_ANTHROPIC_LIMIT = re.compile(
+    r"""Rate limit \[[^\]\n]*\](?: \(resets ([^)\n]+)\))?"""
+    r"""|You(?:'|\u2019)ve hit your (?:session|usage|weekly) limit · (resets [^\n"]+)""",
+    re.IGNORECASE,
+)
+
+
+def _iso_utc(when: datetime) -> str:
+    return when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def _quota_failure(
+    code: str,
+    reason: str,
+    *,
+    until: datetime | None = None,
+    reset_status: str = "absent",
+    reset_text: str | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "kind": "exhausted",
+        "code": code,
+        "reason": reason,
+        "source": "log",
+        "resetStatus": reset_status,
+    }
+    if until is not None:
+        out["until"] = _iso_utc(until)
+    if reset_text:
+        out["resetText"] = reset_text
+    return out
+
+
+def describe_log_tail(log_tail: str, lines: int = 3, limit: int = 300) -> str | None:
+    """The final non-empty lines of the redacted agent log, sanitized and bounded."""
+    last = " | ".join(
+        [line.strip() for line in log_tail.split("\n") if line.strip()][-lines:]
+    )
+    return sanitize_notice(last, limit) or None
+
+
+def classify_log_tail(
+    log_tail: str,
+    account_provider: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Port of NanoClaw `classifyLogTail`: match only the held provider's own limit
+    or auth-rejection line in the session log tail."""
+    if account_provider == "openai":
+        for line in reversed(log_tail.split("\n")):
+            text = _LOG_LINE_LEAD.sub("", line.strip())
+            envelope = text.startswith("{") and bool(_CODEX_ENVELOPE.search(text))
+            if (
+                not envelope
+                and not _NOTICE_PREFIX.search(text)
+                and not _CODEX_AUTH_LINE.search(text)
+            ):
+                continue
+            hit = classify_quota(text, "openai", now)
+            if hit is not None:
+                return _quota_failure(
+                    hit.code,
+                    hit.reason,
+                    until=hit.until,
+                    reset_status=hit.reset_status,
+                    reset_text=hit.reset_text,
+                )
+            if _CODEX_AUTH_REJECTED.search(text):
+                return {
+                    "kind": "auth_rejected",
+                    "reason": sanitize_notice(text),
+                    "source": "log",
+                }
+        return None
+    if account_provider == "google":
+        for line in reversed(log_tail.split("\n")):
+            text = _UNDELIVERED.sub("", _LOG_LINE_LEAD.sub("", line.strip()))
+            if not _AGY_QUOTA_LINE.search(text):
+                continue
+            hit = classify_quota(text, "google", now)
+            if hit is not None:
+                return _quota_failure(
+                    hit.code,
+                    hit.reason,
+                    until=hit.until,
+                    reset_status=hit.reset_status,
+                    reset_text=hit.reset_text,
+                )
+        return None
+    if account_provider != "anthropic":
+        return None
+    hits = list(_ANTHROPIC_LIMIT.finditer(log_tail))
+    if not hits:
+        return None
+    last = hits[-1]
+    raw_reset = last.group(2) or last.group(1)
+    if raw_reset:
+        body = raw_reset if last.group(2) else f"resets {raw_reset}"
+        until, _, _ = reset_of(body, now)
+        if until is not None:
+            iso = _iso_utc(until)
+            return _quota_failure(
+                "quota_exhausted",
+                f"Rate limit reached (resets {iso})",
+                until=until,
+                reset_status="stated",
+            )
+    return _quota_failure("quota_exhausted", "Rate limit reached")
+
+
+def classify_generic_failure_tail(
+    failure: dict[str, Any],
+    tail_text: str,
+    account_provider: str | None = None,
+    api_error: ApiErrorFact | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Port of NanoClaw `classifyGenericFailureTail`: refine a placeholder failure with
+    a provider limit line in the last 2 KiB, else the API error or last log lines."""
+    quota = classify_log_tail(
+        bound_tail(tail_text, STDERR_TAIL_INLINE_BYTES).text,
+        account_provider,
+        now,
+    )
+    if quota is not None:
+        return quota
+    cause = (
+        describe_api_error(api_error)
+        if api_error is not None
+        else describe_log_tail(tail_text)
+    )
+    if not cause:
+        return failure
+    label = "api" if api_error is not None else "log"
+    return {
+        **failure,
+        "reason": f"{failure['reason']} ({label}: {cause})"[:1000],
+    }

@@ -16,6 +16,10 @@
     "exitCode": null,
     "oomKill": false,
     "bytes": 2337,
-    "truncated": false
+    "truncated": false,
+    "failure": {
+      "kind": "failed",
+      "reason": "the agent run failed (log: {\"event\": \"step_update\", \"step_update\": {\"conversation_id\": \"d11420b1-5918-401d-89e2-66f629e8c39a\", \"step_index\": 0, \"state\": \"DONE\", \"step_type\": \"user_input\"}} | {\"event\": \"step_update\", \"step_update\": {\"conversation_id\": \"d11420b1-5918-401d-89e2-66f629e8c39a\", \"step_index\": 1, \"state\": \"DONE\", \"s)"
+    }
   }
 }

@@ -12,6 +12,10 @@
     "exitCode": null,
     "oomKill": false,
     "bytes": 2723,
-    "truncated": false
+    "truncated": false,
+    "failure": {
+      "kind": "failed",
+      "reason": "the agent run failed (log: {\"event\": \"result\", \"result\": {\"conversation_id\": \"fb91a250-7719-4938-af17-6d72f3307c6b\", \"status\": \"ERROR\", \"response\": \"\", \"error\": \"agent executor error: generating and executing: Error 401, Message: API key not valid. Please pass a valid API key., Status: UNAUTHENTICATED, Details: []\", \"duration)"
+    }
   }
 }

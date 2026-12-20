@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-08
-updated: 2026-12-19
+updated: 2026-12-20
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -577,12 +577,11 @@ functional until Phase 6:
    [DIR]"` ([integrations](integrations.spec.md) 3.6) runs the Kubernetes and MCP
    end-to-end scenarios against `argus_worker.integrations` in process, and
    `scripts/check_engine_transcripts.py` / `scripts/record_transcript.py` derive
-   claude, codex, cursor and agy transcripts with `argus_worker` parsers
-   (`--derive worker`, the default). Still NanoClaw-only: the installed Codex
-   provider consuming the MCP session (skipped natively), `sessionTail.failure`
-   (generic-failure classifier, no Python port), and Copilot transcripts
-   (`--derive nanoclaw`, needs bun; the parser is not ported). These are gaps in
-   the gate, not passes.
+   claude, codex, cursor and agy transcripts with `argus_worker` parsers,
+   including `sessionTail.failure` (`--derive worker`, the default). Still
+   NanoClaw-only: the installed Codex provider consuming the MCP session
+   (skipped natively) and Copilot transcripts (`--derive nanoclaw`, needs bun;
+   the parser is not ported). These are gaps in the gate, not passes.
 6. **Phase 5 (Default Flip & Deprecation Release):** For one release cycle,
    new installations and explicit `argus worker setup` default to the native
    worker and Credential Proxy. The switch does not rewrite existing execution

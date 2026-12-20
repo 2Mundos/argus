@@ -20,8 +20,6 @@ def test_native_parsers_derive_the_committed_expected_json(case: Path) -> None:
         return (case / name).read_text() if (case / name).exists() else ""
 
     expected = json.loads(read("expected.json"))
-    # Older NanoClaw-derived cases include `sessionTail.failure`; native-derived cases omit it.
-    expected["sessionTail"].pop("failure", None)
     assert (
         derive_case(case.parent.name, read("events.jsonl"), read("stderr.txt"))
         == expected
