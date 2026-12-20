@@ -6,10 +6,10 @@
 Prints what `argus_worker.sessions` and `argus_worker.relays.stderr_tail` derive from a
 recording, in the shape of `expected.json` (packages/worker-tools/fixtures/transcripts/
 README.md). It replaces `transcripts-derive.ts` (bun) for the engines whose parser
-exists in apps/worker: claude, codex, cursor and agy. Not derived here, so
-`scripts/record_transcript.py --derive nanoclaw` stays the only way to draft them:
-`sessionTail.failure` (the server's generic-failure classifier has no Python port) and
-Copilot (the native worker does not run it).
+exists in apps/worker: claude, codex, cursor and agy, including `sessionTail.failure`
+(`classify_generic_failure_tail`). Not derived here, so
+`scripts/record_transcript.py --derive nanoclaw` stays the only way to draft Copilot
+(the native worker does not run it).
 """
 
 import argparse
@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from argus_worker.relays.stderr_tail import (
+    classify_generic_failure_tail,
     is_oom_kill,
     read_session_evidence,
     session_tail,
@@ -36,6 +37,13 @@ from argus_worker.sessions.usage import parse_usage
 NOW = datetime(2026, 10, 20, 22, 6, 0, tzinfo=UTC)
 REPLAY_CONTAINER = "argus-transcript-replay"
 NATIVE_ENGINES = ("claude", "codex", "cursor", "agy")
+GENERIC_NOTICE = "the agent run failed"
+ENGINE_PROVIDER = {
+    "claude": "anthropic",
+    "codex": "openai",
+    "cursor": "cursor",
+    "agy": "google",
+}
 
 
 def _last(events: list[dict[str, Any]], pred: Any) -> dict[str, Any]:
@@ -101,9 +109,12 @@ def _agy(events: list[dict[str, Any]], stdout: str) -> dict[str, Any]:
 DERIVE = {"claude": _claude, "codex": _codex, "cursor": _cursor, "agy": _agy}
 
 
-async def derive_session_tail(stdout: str, stderr: str) -> dict[str, Any]:
+async def derive_session_tail(
+    stdout: str, stderr: str, provider: str | None = None
+) -> dict[str, Any]:
     """The tail a replayed run leaves: read as `docker logs` streams, with no
-    `docker inspect` recorded (no exit code, no OOM flag), redacted and capped."""
+    `docker inspect` recorded (no exit code, no OOM flag), redacted, capped and
+    refined by `classify_generic_failure_tail`."""
 
     async def run(args: list[str]) -> tuple[str, str]:
         if args[0] == "inspect":
@@ -112,16 +123,23 @@ async def derive_session_tail(stdout: str, stderr: str) -> dict[str, Any]:
 
     evidence = await read_session_evidence(run, REPLAY_CONTAINER)
     tail = session_tail(evidence)
+    failure = classify_generic_failure_tail(
+        {"kind": "failed", "reason": GENERIC_NOTICE},
+        tail.text,
+        provider,
+        now=NOW,
+    )
     return {
         "exitCode": evidence.exit_code,
         "oomKill": is_oom_kill(evidence, REPLAY_CONTAINER),
         "bytes": tail.bytes,
         "truncated": tail.truncated,
+        "failure": failure,
     }
 
 
 def derive_case(engine: str, stdout: str, stderr: str = "") -> dict[str, Any]:
-    """Everything expected.json holds for one case except `sessionTail.failure`."""
+    """Everything expected.json holds for one case."""
     if engine not in DERIVE:
         raise ValueError(
             f"no native parser for {engine!r} (native: {', '.join(NATIVE_ENGINES)})"
@@ -129,7 +147,9 @@ def derive_case(engine: str, stdout: str, stderr: str = "") -> dict[str, Any]:
     events = json_objects(stdout)
     return {
         **DERIVE[engine](events, stdout),
-        "sessionTail": asyncio.run(derive_session_tail(stdout, stderr)),
+        "sessionTail": asyncio.run(
+            derive_session_tail(stdout, stderr, ENGINE_PROVIDER[engine])
+        ),
     }
 
 

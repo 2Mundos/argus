@@ -113,8 +113,9 @@ they must come from real engine output, not hand-written strings.
   line as JSON.
 - **expected.json** is drafted by `scripts/derive_transcript.py`, which uses the
   `argus_worker` parsers (`--derive worker`, the default; claude, codex, cursor,
-  agy). `--derive nanoclaw` uses `transcripts-derive.ts` (needs `bun`); it is the
-  only path for `copilot` and for `sessionTail.failure`, which have no Python port.
+  agy, including `sessionTail.failure`). `--derive nanoclaw` uses
+  `transcripts-derive.ts` (needs `bun`); it is the only path for `copilot`,
+  which has no Python port.
 - **Review:** a person checks the redaction and the expected values before
   committing.
 

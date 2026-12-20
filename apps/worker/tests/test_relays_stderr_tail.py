@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 from argus_worker.relays.stderr_tail import (
@@ -14,7 +15,10 @@ from argus_worker.relays.stderr_tail import (
     SessionEvidence,
     bound_head,
     bound_tail,
+    classify_generic_failure_tail,
+    classify_log_tail,
     describe_api_error,
+    describe_log_tail,
     inline_excerpt,
     is_oom_kill,
     last_claude_api_error,
@@ -223,3 +227,85 @@ class TestClaudeApiError:
         fact = await last_claude_api_error(tmp_path, since)
         assert fact == ApiErrorFact(401, "authentication_error")
         assert describe_api_error(fact) == "Claude API error 401 (authentication_error)"
+
+
+def test_classify_log_tail_and_generic_failure_tail() -> None:
+    now = datetime(2026, 10, 20, 22, 6, 0, tzinfo=UTC)
+    base = {"kind": "failed", "reason": "the agent run failed"}
+
+    assert describe_log_tail("  \n line 1 \n line 2 \n line 3 \n line 4 \n") == (
+        "line 2 | line 3 | line 4"
+    )
+    assert describe_log_tail("   \n\t ") is None
+
+    # Anthropic session limit with UTC clock time.
+    anth = classify_log_tail(
+        "noise\nYou've hit your session limit · resets 2am (UTC)\n",
+        "anthropic",
+        now,
+    )
+    assert anth == {
+        "kind": "exhausted",
+        "code": "quota_exhausted",
+        "reason": "Rate limit reached (resets 2026-10-21T02:00:00.000Z)",
+        "source": "log",
+        "resetStatus": "stated",
+        "until": "2026-10-21T02:00:00.000Z",
+    }
+    # Provider mismatch does not match.
+    assert (
+        classify_log_tail(
+            "You've hit your session limit · resets 2am (UTC)", "openai", now
+        )
+        is None
+    )
+
+    # OpenAI Codex structured auth rejection and error-prefixed quota line.
+    codex_auth = classify_log_tail(
+        "[2026-10-20] Error: Could not parse your authentication token",
+        "openai",
+        now,
+    )
+    assert codex_auth is not None and codex_auth["kind"] == "auth_rejected"
+    assert codex_auth["source"] == "log"
+    # Plain assistant text without error prefix or envelope never matches.
+    assert (
+        classify_log_tail("I saw Could not parse your authentication token", "openai")
+        is None
+    )
+
+    # Google Agy quota line (including undelivered wrapper).
+    agy_q = classify_log_tail(
+        "<undelivered_text>Individual quota reached. Resets in 2h30m.",
+        "google",
+        now,
+    )
+    assert agy_q is not None and agy_q["kind"] == "exhausted"
+    assert agy_q["code"] == "quota_exhausted"
+    assert agy_q["until"] == "2026-10-21T00:36:00.000Z"
+    assert agy_q["source"] == "log"
+
+    # Generic failure refinement prefers quota, then API error, then log tail.
+    assert classify_generic_failure_tail(base, "", "anthropic", now=now) == base
+    with_api = classify_generic_failure_tail(
+        base, "last line", "anthropic", ApiErrorFact(401, "authentication_error"), now
+    )
+    assert with_api == {
+        "kind": "failed",
+        "reason": "the agent run failed (api: Claude API error 401 (authentication_error))",
+    }
+    with_log = classify_generic_failure_tail(base, "boom\nexit=1", "cursor", now=now)
+    assert with_log == {
+        "kind": "failed",
+        "reason": "the agent run failed (log: boom | exit=1)",
+    }
+    assert (
+        classify_generic_failure_tail(
+            base,
+            "<undelivered_text>Individual quota reached. Resets in 2h30m.",
+            "google",
+            ApiErrorFact(500, "api_error"),
+            now,
+        )
+        == agy_q
+    )
