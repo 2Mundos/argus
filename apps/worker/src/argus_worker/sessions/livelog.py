@@ -5,7 +5,7 @@ outcome uses (`json_objects`) and turned into short lines in the format of the d
 `livelog.mjs`: the assistant's text, `▸ tool arg`, a bounded result or error and the
 final status. Never the prompt, the reasoning, raw tool output or patch diffs. Lines are
 redacted here (3.2 patterns and the turn's secret-looking env values) and again by the
-relay and the API. Engines other than Claude and Codex give no lines.
+relay and the API. Engines other than Claude, Codex and Agy give no lines.
 """
 
 import json
@@ -214,10 +214,86 @@ def codex_event_lines(
     return lines
 
 
+def agy_event_lines(
+    ev: Event, secrets: tuple[str, ...], state: dict[str, Any]
+) -> list[str]:
+    """Lines of one `agy --output-format stream-json` event (port of `agyEventLines`
+    in `packages/worker-tools/engines/livelog.mjs`)."""
+    seen: set[str] = state.setdefault("seen", set())
+    partial: str = state.setdefault("partial", "")
+    lines: list[str] = []
+
+    def emit(raw: str) -> None:
+        for line in _text_lines(raw, secrets):
+            if not line.strip() or line in seen:
+                continue
+            if len(seen) < STARTED_MAX:
+                seen.add(line)
+            lines.append(line)
+
+    match ev.get("event"):
+        case "init":
+            init = ev.get("init")
+            model = init.get("model") if isinstance(init, dict) else None
+            lines.append(
+                f"agy started ({_cut(model, 80)})"
+                if isinstance(model, str) and model
+                else "agy started"
+            )
+        case "step_update":
+            step = ev.get("step_update")
+            if not isinstance(step, dict):
+                return lines
+            delta = step.get("text_delta")
+            step_type = step.get("step_type")
+            if isinstance(delta, str) and delta and step_type != "user_input":
+                partial += delta.replace("\r\n", "\n")
+                cut_at = partial.rfind("\n")
+                if cut_at >= 0:
+                    emit(partial[:cut_at])
+                    partial = partial[cut_at + 1 :]
+                state["partial"] = partial
+            elif (
+                isinstance(step_type, str)
+                and step_type not in ("user_input", "agent_response", "error_message")
+                and step.get("state") == "DONE"
+            ):
+                tool_name = step.get("tool_name")
+                name = (
+                    tool_name if isinstance(tool_name, str) and tool_name else step_type
+                )
+                lines.append(f"agy step: {_cut(_one_line(name), RESULT_MAX)}")
+        case "result":
+            state["partial"] = ""
+            if partial:
+                emit(partial)
+            res = ev.get("result")
+            if isinstance(res, dict):
+                if res.get("status") == "SUCCESS":
+                    response = res.get("response")
+                    if isinstance(response, str):
+                        emit(response)
+                    lines.append("agy finished")
+                else:
+                    detail = (
+                        res.get("error")
+                        or res.get("finished_reason")
+                        or res.get("status")
+                        or ""
+                    )
+                    lines.append(
+                        f"agy finished with an error: {_cut(_one_line(redact(str(detail), secrets)), RESULT_MAX)}"
+                    )
+        case _:
+            pass
+    return lines
+
+
 Formatter = Callable[[Event, tuple[str, ...], dict[str, Any]], list[str]]
 FORMATTERS: dict[str, Formatter] = {
     "claude": claude_event_lines,
     "codex": codex_event_lines,
+    "agy": agy_event_lines,
 }
 
 

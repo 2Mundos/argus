@@ -8,6 +8,7 @@ import pytest
 from argus_core.accounts import AccountKind, AccountLease, ProxyDelivery
 from argus_core.model_trace import ModelTraceReport
 from argus_core.tasks import ClaimedTask
+from argus_worker.sessions.agy import AgyEngine
 from argus_worker.sessions.base import SessionContext
 from argus_worker.sessions.claude import ClaudeEngine
 from argus_worker.sessions.engine import EngineSession
@@ -162,3 +163,38 @@ async def test_legacy_harness_reports_without_an_execution_contract() -> None:
         "m-1",
     )
     assert execution.observed_model == "claude-sonnet-5-5"
+
+
+@pytest.mark.asyncio
+async def test_agy_harness_reports_observed_model_from_init() -> None:
+    fixture = (FIXTURES / "agy-stream.jsonl").read_text()
+    task = _task(None)
+    session = EngineSession(_Wrapped(AgyEngine()), task, model="gemini-3.1-pro")
+    lease = AccountLease(
+        lease_id="lease-google-1",
+        account_id="acct-google-1",
+        name="google",
+        provider="google",
+        kind=AccountKind.API_KEY,
+        role="engine",
+        credential={},
+        proxy=ProxyDelivery(token="pt", base_url=None),
+    )
+    session.attach(
+        SessionContext(
+            exec=_Exec(fixture),
+            leases={"engine": lease},
+            workdir="/ws",
+            proxy=ProxySettings(connect_url="http://agent:pw@127.0.0.1:10256"),
+            now=lambda: NOW,
+        )
+    )
+    await session.start(task, {})
+    directive = await session.next_directive()
+    assert directive is not None and directive.kind == "complete"
+    reports = [ModelTraceReport.model_validate(r) for r in session.model_reports]
+    execution = reports[1].executions[0]
+    assert execution.engine == "agy"
+    assert execution.observed_model == "gemini-3.1-pro"
+    assert execution.evidence == "cli_output"
+    assert execution.evidence_reason is None

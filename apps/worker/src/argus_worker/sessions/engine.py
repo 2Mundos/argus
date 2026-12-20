@@ -91,17 +91,27 @@ def _usage_weight(value: object) -> float:
 
 
 def observed_harness_model(engine: str, stdout: str) -> str | None:
-    """The model Claude's stream-json printed for a turn, if it named one.
+    """The model a harness stream-json printed for a turn, if it named one.
 
-    Claude's `system/init` model is preferred; otherwise the dominant `modelUsage`
-    entry of its result event. Other engines print no verified served model.
+    For Claude, `system/init` is preferred, else the dominant `modelUsage` entry of
+    its result event. For Agy, `init.model`. Other engines print no verified model.
     """
-    if engine != "claude":
+    if engine not in ("claude", "agy"):
         return None
     try:
         events = json_objects(stdout)
     except (TypeError, ValueError):
         return None
+    if engine == "agy":
+        init = next(
+            (
+                e
+                for e in events
+                if e.get("event") == "init" and isinstance(e.get("init"), dict)
+            ),
+            None,
+        )
+        return _valid_model(init["init"].get("model")) if init is not None else None
     init = next(
         (e for e in events if e.get("type") == "system" and e.get("subtype") == "init"),
         None,
