@@ -148,7 +148,11 @@ async def test_a_scratch_over_its_limit_blocks_the_attempt(tmp_path: Path) -> No
     scratch = _scratch(worker)
 
     def write() -> None:
-        (scratch / "tmp" / "big").write_bytes(b"x" * 2 * 1024 * 1024)
+        # Stage outside scratch and rename atomically so the background
+        # scratch_bytes poller cannot observe a partially allocated file.
+        staged = tmp_path / "big"
+        staged.write_bytes(b"x" * 2 * 1024 * 1024)
+        os.replace(staged, scratch / "tmp" / "big")
 
     session.steps = [Call(write), Wait(asyncio.Event())]  # never ends by itself
     await worker.run()
