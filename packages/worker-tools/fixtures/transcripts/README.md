@@ -3,7 +3,7 @@
 Real engine output, recorded once and replayed in tests without Docker, a model
 or the network. Design: [engine transcript replay](../../../../docs/drafts/2026-11-04.engine-transcript-replay.draft.md).
 
-**Status:** seven cases are committed:
+**Status:** nine cases are committed:
 
 | Case | Recording |
 | --- | --- |
@@ -14,6 +14,8 @@ or the network. Design: [engine transcript replay](../../../../docs/drafts/2026-
 | `claude/failure-oom` | Container memory-cap kill at startup: no events, so no `events.jsonl`, only `stderr.txt`. Not an in-session OOM of a long run. |
 | `codex/failure-unauth` | Real pinned codex-cli 0.162.1 unauthenticated 401 capture. |
 | `cursor/success-stream` | Cursor agent CLI stream-json, success. |
+| `agy/success-stream` | Real pinned `agy 1.6.1` stream-json run against a local mock Gemini SSE server, success. |
+| `agy/failure-auth` | Real pinned `agy 1.6.1` stream-json and stderr capture against a local mock Gemini 401 `UNAUTHENTICATED` response. |
 
 The three Claude failures come from disposable runs of the candidate image, not Argus
 task attempts. `transcripts.test.ts` replays every committed case. A case without
@@ -69,6 +71,7 @@ the ones the deriver in `transcripts-derive.ts` actually produces.
 | `claude` | `result.is_error`, `result.subtype`, `result.terminal_reason`, `rateLimitError`, `rateLimitFailure`, `authExpiredError`, `authExpiredFailure` |
 | `codex` | `turnFailed`, `codexUsageLimitFailure`, `usage` (from `turn.completed`) |
 | `cursor` | `result.is_error`, `result.subtype`, `usageRecordPresent`, `usage` (token counts, `cost_usd`, `model`, `turns`) |
+| `agy` | `result.status`, `result.finished_reason`, `authRejected`, `usage` (token counts, `cost_usd`, `model`, `turns`) |
 | `copilot` | `authRejected`, `usage`. Replayed from `stdout.txt` only if a case is recorded; none is. |
 | every engine | `sessionTail`: `exitCode`, `oomKill`, `bytes`, `truncated` and `failure` from the server's generic-failure path (`readSessionEvidence`, `sessionTail`, `classifyGenericFailureTail`) over the recording's stdout and stderr, under the engine's provider. |
 

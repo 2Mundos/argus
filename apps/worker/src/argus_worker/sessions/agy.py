@@ -77,8 +77,8 @@ class AgyEngine:
         if run.effort:
             argv += ["--effort", run.effort]
         if run.session_id:
-            # `--resume` / `-r` aliases were added in agy 1.5.16; keep `--conversation`
-            # for the pinned agy 1.5.12 image.
+            # `--resume` / `-r` aliases were added in agy 1.5.16; `--conversation`
+            # works across both 1.5.12 and 1.6.1+.
             argv += ["--conversation", run.session_id]
         return Command((*argv, "-p", run.prompt))
 

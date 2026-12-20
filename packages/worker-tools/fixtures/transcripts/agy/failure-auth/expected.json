@@ -1,0 +1,17 @@
+{
+  "result": {
+    "status": "ERROR",
+    "finished_reason": "error"
+  },
+  "authRejected": true,
+  "usage": {
+    "measurement": "not_reported",
+    "reason": "no_usage_in_result"
+  },
+  "sessionTail": {
+    "exitCode": null,
+    "oomKill": false,
+    "bytes": 2723,
+    "truncated": false
+  }
+}

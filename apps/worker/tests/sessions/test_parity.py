@@ -6,11 +6,13 @@ from pathlib import Path
 
 import pytest
 from argus_core.quota import classify_quota
+from argus_worker.sessions.agy import AgyEngine
 from argus_worker.sessions.claude import claude_outcome
 from argus_worker.sessions.codex import CodexEngine
 from argus_worker.sessions.cursor import CursorEngine
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.failures import (
+    agy_auth_rejected,
     claude_quota,
     codex_turn_failure_text,
     codex_usage_limit_failure,
@@ -117,6 +119,32 @@ def test_cursor_success_stream_transcript_matches_expected_json() -> None:
 
     outcome = CursorEngine().parse(ExecResult(0, events_text, stderr), NOW)
     assert outcome.kind == "complete"
+    assert outcome.usage == expected["usage"]
+
+
+@pytest.mark.parametrize("case", ["success-stream", "failure-auth"])
+def test_agy_transcripts_match_expected_json(case: str) -> None:
+    events_text, stderr, expected = _read_transcript("agy", case)
+    assert agy_auth_rejected(events_text) is expected["authRejected"]
+    usage = parse_usage("agy", events_text)
+    assert usage == expected["usage"]
+
+    events = json_objects(events_text)
+    result = next(
+        (e.get("result") for e in reversed(events) if e.get("event") == "result"),
+        {},
+    )
+    assert isinstance(result, dict)
+    for key, val in expected["result"].items():
+        assert result.get(key) == val
+
+    outcome = AgyEngine().parse(
+        ExecResult(0 if case.startswith("success") else 3, events_text, stderr), NOW
+    )
+    if case == "failure-auth":
+        assert outcome.kind == "auth"
+    else:
+        assert outcome.kind == "complete"
     assert outcome.usage == expected["usage"]
 
 
