@@ -132,7 +132,35 @@ def test_agy_engine_api_key_and_oauth_modes_and_parse() -> None:
     ok = eng.parse(ExecResult(0, AGY_STREAM.read_text(), ""), NOW)
     assert ok.kind == "complete"
     assert ok.text == "Checking the repository.\nAll tests pass.\n"
+    assert ok.session_id == "d15d7789-7a20-4062-a652-c79b17fea52f"
     assert ok.usage is not None and ok.usage["model"] == "gemini-3.1-pro"
+    assert eng.resumable is True
+
+    resumed = eng.command(
+        Run("follow up", "gemini-3.1-pro", "/ws", session_id=ok.session_id)
+    )
+    assert "--conversation" in resumed.argv
+    conv_idx = resumed.argv.index("--conversation")
+    assert resumed.argv[conv_idx + 1] == "d15d7789-7a20-4062-a652-c79b17fea52f"
+    assert "--resume" not in resumed.argv
+
+    # Fall back to init.conversation_id when the run fails before a result event.
+    init_only = eng.parse(
+        ExecResult(
+            1,
+            json.dumps(
+                {
+                    "event": "init",
+                    "conversation_id": "conv-init-1",
+                    "init": {"model": "gemini-3.1-pro"},
+                }
+            ),
+            "boom",
+        ),
+        NOW,
+    )
+    assert init_only.kind == "fail"
+    assert init_only.session_id == "conv-init-1"
 
     for err_out in (
         'AGY_ERROR: {"status":"UNAUTHENTICATED","error_code":401}',

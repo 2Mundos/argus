@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-21
-updated: 2026-12-12
+updated: 2026-12-20
 ---
 
 # Task live log
@@ -229,13 +229,17 @@ run. URL schemes are bounded to 16 characters; names, URL users and passwords ar
   installed by `patch-harness-usage.py` next to the usage hooks. Harness engines other
   than Claude and Codex write no log (open question).
 - The [native worker](native-worker.spec.md) has no SDK harness: its engine turns run
-  `claude -p --output-format stream-json` and `codex exec --json` in the task container.
+  `claude -p --output-format stream-json`, `codex exec --json` and
+  `agy --output-format stream-json` in the task container.
   `EngineSession` streams each stdout line, as it arrives, into
   `sessions/livelog.py` (`LiveLines`), which decodes it with the worker's own outcome
   parser (`failures.json_objects`) and formats it like the delegate executors in 3.7:
   for Claude, the assistant text, `▸ Tool arg`, a bounded result (`  ↳ …`) or error
   (`  ✗ error: …`), `claude started` / `claude finished` (or `… with an error: …`); for
-  Codex, the lines listed for `argus-delegate codex` in 3.7. Never shown: the prompt,
+  Codex, the lines listed for `argus-delegate codex` in 3.7; for Agy, `agy started`,
+  deduplicated `step_update` response text (buffered to newlines so line-level
+  redaction runs before emission), `agy step: <name>` for completed tool steps, and
+  `agy finished` (or `… with an error: …`). Never shown: the prompt,
   `thinking` / `reasoning`, raw or unbounded tool output, patch diffs. Lines are redacted
   with the 3.2 patterns and the turn's secret-looking environment values, and again by
   the relay. `LiveLogRelay` with `source="worker"` posts them directly (no spool file),
@@ -247,7 +251,7 @@ run. URL schemes are bounded to 16 characters; names, URL users and passwords ar
   silent still goes quiet under the API's 20-minute threshold; between turns it posts
   nothing. Both sources are drained together (5 s deadline) before COMPLETE, FAIL and
   ASK. A posting failure never fails or slows the turn. Other native engines (Cursor,
-  Agy, Muse, paired executors) give no harness lines.
+  Muse, paired executors) give no harness lines.
 - Posted lines are a liveness signal: `tasks/log.py` sets `output_at` and clears
   `quiet_at` on every accepted batch, and the quiet sweep (`tasks/expiry.py`
   `flag_quiet`) counts `output_at` among the last signals, so a native task that posts
@@ -259,8 +263,8 @@ run. URL schemes are bounded to 16 characters; names, URL users and passwords ar
 - The `claude`, `agent` (Cursor) and `codex` delegate executors are parsed into
   readable lines; `opencode` and `copilot` give keepalive lines only, as their output
   formats are not verified. The harness live log covers the Claude Agent SDK, the
-  Codex app-server and the native worker's Claude and Codex turns; other harness
-  engines (Cursor, Copilot, custom, local, Agy, Muse) write none.
+  Codex app-server and the native worker's Claude, Codex and Agy turns; other harness
+  engines (Cursor, Copilot, custom, local, Muse) write none.
 - Retention: no path deletes tasks, so a task's log lives as long as the task, bounded
   to 2000 lines for each of three attempts. A future task purge must delete its
   `task_log` rows first (the foreign key refuses otherwise).

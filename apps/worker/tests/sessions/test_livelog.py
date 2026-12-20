@@ -1,12 +1,22 @@
 """Live log lines of native engine turns (task live log spec 3.8)."""
 
 import json
+from pathlib import Path
 from typing import Any
 
 from argus_worker.sessions.livelog import (
     BUFFER_MAX_LINES,
     LiveLines,
     env_secrets,
+)
+
+AGY_STREAM = (
+    Path(__file__).resolve().parents[4]
+    / "packages"
+    / "worker-tools"
+    / "engines"
+    / "fixtures"
+    / "agy-stream.jsonl"
 )
 
 PROMPT = "SECRET PROMPT: implement the feature"
@@ -168,8 +178,86 @@ def test_codex_json_events_become_short_lines_without_reasoning_or_diffs() -> No
     ]
 
 
-def test_other_engines_give_no_lines_and_the_buffer_is_bounded() -> None:
+def test_agy_stream_json_becomes_short_redacted_lines() -> None:
+    fixture_lines = AGY_STREAM.read_text().splitlines()
+    assert run("agy", fixture_lines) == [
+        "agy started (gemini-3.1-pro)",
+        "Checking the repository.",
+        "All tests pass.",
+        "agy finished",
+    ]
+
+    secret = "canary-" + "z" * 12
+    out = run(
+        "agy",
+        jl(
+            {"event": "init", "init": {"model": "gemini-3.1-pro"}},
+            {
+                "event": "step_update",
+                "step_update": {"step_type": "user_input", "text_delta": PROMPT},
+            },
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_type": "agent_response",
+                    "state": "RUNNING",
+                    "text_delta": "Part one ",
+                },
+            },
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_type": "agent_response",
+                    "state": "DONE",
+                    "text_delta": f"key {secret}\nTail",
+                },
+            },
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_type": "tool_call",
+                    "state": "DONE",
+                    "tool_name": "run_command",
+                },
+            },
+            {
+                "event": "step_update",
+                "step_update": {"step_type": "error_message", "state": "DONE"},
+            },
+            {
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "response": "Final-only line",
+                },
+            },
+        ),
+        {"GEMINI_API_KEY": secret},
+    )
+    assert out == [
+        "agy started (gemini-3.1-pro)",
+        "Part one key [redacted]",
+        "agy step: run_command",
+        "Tail",
+        "Final-only line",
+        "agy finished",
+    ]
+    assert PROMPT not in "\n".join(out)
+    assert run(
+        "agy",
+        jl(
+            {
+                "event": "result",
+                "result": {"status": "ERROR", "error": f"bad key {secret}"},
+            }
+        ),
+        {"GEMINI_API_KEY": secret},
+    ) == ["agy finished with an error: bad key [redacted]"]
     assert run("agy", jl({"type": "turn.completed"})) == []
+
+
+def test_other_engines_give_no_lines_and_the_buffer_is_bounded() -> None:
+    assert run("muse", jl({"type": "turn.completed"})) == []
     live = LiveLines()
     live.begin("codex", {})
     for _ in range(BUFFER_MAX_LINES + 3):

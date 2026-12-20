@@ -26,9 +26,31 @@ from argus_worker.sessions.usage import parse_usage
 from argus_worker.sessions.wiring import Wiring
 
 
+def _conversation_id(events: list[dict[str, object]]) -> str | None:
+    for event in reversed(events):
+        if event.get("event") == "result":
+            body = event.get("result")
+            if isinstance(body, dict) and isinstance(body.get("conversation_id"), str):
+                cid = body["conversation_id"].strip()
+                if cid:
+                    return cid
+            if isinstance(event.get("conversation_id"), str):
+                cid = str(event["conversation_id"]).strip()
+                if cid:
+                    return cid
+    for event in events:
+        if event.get("event") == "init" and isinstance(
+            event.get("conversation_id"), str
+        ):
+            cid = str(event["conversation_id"]).strip()
+            if cid:
+                return cid
+    return None
+
+
 class AgyEngine:
     name = "agy"
-    resumable = False
+    resumable = True
 
     def __init__(self) -> None:
         self.api_key_mode = False
@@ -54,17 +76,22 @@ class AgyEngine:
             argv += ["--model", run.model]
         if run.effort:
             argv += ["--effort", run.effort]
+        if run.session_id:
+            # `--resume` / `-r` aliases were added in agy 1.5.16; keep `--conversation`
+            # for the pinned agy 1.5.12 image.
+            argv += ["--conversation", run.session_id]
         return Command((*argv, "-p", run.prompt))
 
     def parse(self, result: ExecResult, now: datetime) -> Outcome:
         usage = parse_usage("agy", result.stdout)
         events = json_objects(result.stdout)
+        session_id = _conversation_id(events)
         final = next((e for e in reversed(events) if e.get("event") == "result"), None)
         body = final.get("result") if final else None
         if isinstance(body, dict) and body.get("status") == "SUCCESS":
             text = body.get("response")
             if isinstance(text, str) and is_agy_auth_message(text):
-                return Outcome("auth", text, usage=usage)
+                return Outcome("auth", text, session_id=session_id, usage=usage)
             # agy ends a spent plan as a normal turn: the notice is the response, or the
             # response is empty after the notice was streamed.
             notice = agy_quota_notice(text)
@@ -72,23 +99,37 @@ class AgyEngine:
                 notice = agy_stream_quota_notice(events)
             hit = classify_quota(notice, "google", now) if notice else None
             if hit is not None:
-                return Outcome("quota", hit.reason, hit, usage=usage)
+                return Outcome(
+                    "quota", hit.reason, hit, session_id=session_id, usage=usage
+                )
             return Outcome(
-                "complete", text if isinstance(text, str) else "", usage=usage
+                "complete",
+                text if isinstance(text, str) else "",
+                session_id=session_id,
+                usage=usage,
             )
         out = f"{result.stdout}\n{result.stderr}"
         text = tail(out)
         if agy_auth_rejected(out) or "proxy_credential_expired" in out:
-            return Outcome("auth", text, usage=usage)
+            return Outcome("auth", text, session_id=session_id, usage=usage)
         err_msg = body.get("error") if isinstance(body, dict) else None
         for candidate in (err_msg, result.stderr):
             if isinstance(candidate, str) and candidate.strip():
                 for line in candidate.splitlines():
                     hit = classify_quota(line.strip(), "google", now)
                     if hit is not None:
-                        return Outcome("quota", hit.reason, hit, usage=usage)
+                        return Outcome(
+                            "quota",
+                            hit.reason,
+                            hit,
+                            session_id=session_id,
+                            usage=usage,
+                        )
         return Outcome(
-            "fail", text or f"agy exited with code {result.code}", usage=usage
+            "fail",
+            text or f"agy exited with code {result.code}",
+            session_id=session_id,
+            usage=usage,
         )
 
     async def close(self) -> None:

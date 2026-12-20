@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-19
-updated: 2026-12-10
+updated: 2026-12-20
 ---
 
 # Google (Antigravity) accounts: import, harness and executor lease, delegated CLI
@@ -294,7 +294,14 @@ Antigravity CLI (`argus-delegate agy`):
     plus `init.model` and `result.num_turns`. Failed zero-token runs report
     `not_reported`.
   - `livelog.mjs` streams `init`, `step_update` (`agent_response` `text_delta`
-    and tool calls), and `result` events.
+    and tool calls), and `result` events; the native worker's
+    `sessions/livelog.py` (`agy_event_lines`) formats the same events for Agy
+    harness turns.
+  - Native worker (`sessions/agy.py`) captures `conversation_id` from `result`
+    (falling back to `init`) and resumes subsequent in-attempt turns with
+    `--conversation <id>` (kept over `--resume` / `-r`, which were added in
+    `agy 1.5.16` after the pinned `1.5.12` image). `observed_harness_model`
+    reads `init.model` for `agy` harness executions.
 - **Failure classes**:
   - `agyAuthRejected` detects `UNAUTHENTICATED` / HTTP 401 and 403 in
     `AGY_ERROR` stderr JSON or `result.error` (`Eligibility check failed:
