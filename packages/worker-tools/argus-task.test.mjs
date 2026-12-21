@@ -12,8 +12,9 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, describe, it } from "node:test";
 import {
   ciSummary,
@@ -82,7 +83,10 @@ function forge(routes) {
 }
 
 /** Run the CLI with a fake clock that `sleep` advances; `onSleep(seconds)` runs after each tick. */
-async function run(argv, { routes, cwd = repo(), env = {}, onSleep, onFetch, git: gitIo } = {}) {
+async function run(
+  argv,
+  { routes, cwd = repo(), env = {}, onSleep, onFetch, git: gitIo, timer, uid = 1000 } = {},
+) {
   let t = T0;
   const out = [];
   const err = [];
@@ -102,6 +106,8 @@ async function run(argv, { routes, cwd = repo(), env = {}, onSleep, onFetch, git
       fetch: f.fetch,
       cwd,
       git: gitIo,
+      timer,
+      uid,
       now: () => t,
       sleep: async (ms) => {
         t += ms;
@@ -2045,12 +2051,12 @@ describe("deliver", () => {
       "gitleaks version",
       "make secret-scan",
       `head ${head}`,
-      "push --quiet origin HEAD:refs/heads/feature",
+      "push --quiet --force-with-lease=refs/heads/feature: origin HEAD:refs/heads/feature",
     ]);
     assert.equal(git(["rev-parse", "refs/heads/feature"], origin), head);
   });
 
-  it("checks the rebased commit and pushes it with --force-with-lease", async () => {
+  it("checks the rebased commit and pushes it leased on the remote head", async () => {
     const s = behind();
     const g = gateFixture();
     const r = await run(["deliver"], { routes: forgeRoutes([]), cwd: s.work, ...g.options });
@@ -2058,7 +2064,10 @@ describe("deliver", () => {
     assert.equal(r.out.rebased, true);
     const lines = g.lines();
     assert.equal(lines[2], `head ${r.out.head_sha}`);
-    assert.equal(lines.at(-1), "push --quiet --force-with-lease origin HEAD:refs/heads/feature");
+    assert.equal(
+      lines.at(-1),
+      "push --quiet --force-with-lease=refs/heads/feature: origin HEAD:refs/heads/feature",
+    );
     assert.equal(git(["rev-parse", "refs/heads/feature"], s.origin), r.out.head_sha);
   });
 
@@ -2163,7 +2172,7 @@ describe("deliver", () => {
       "gitleaks version",
       "make secret-scan",
       `head ${head}`,
-      "push --quiet origin HEAD:refs/heads/feature",
+      "push --quiet --force-with-lease=refs/heads/feature: origin HEAD:refs/heads/feature",
     ]);
     assert.notEqual(git(["for-each-ref", "refs/heads/feature"], origin), "");
   });
@@ -2350,6 +2359,466 @@ describe("deliver", () => {
     assert.equal(JSON.parse(r.err).error.code, "dirty_worktree");
     assert.deepEqual(g.lines(), []);
     assert.equal(git(["for-each-ref", "refs/heads/feature"], origin), "");
+  });
+
+  describe("the repository .githooks/pre-push", () => {
+    // Records what it was given in a file Git ignores, so the worktree stays clean.
+    const RECORD = `#!/bin/sh
+{ echo "cwd $(pwd -P)"; echo "args $*"; echo "stdin $(cat)"; } >> hook.log
+`;
+    const commit = (work, file, text = "x\n") => {
+      writeFileSync(join(work, file), text);
+      git(["add", "."], work);
+      git(["commit", "-qm", `Add ${file}`], work);
+      return git(["rev-parse", "HEAD"], work);
+    };
+    const writeHook = (dir, body, mode = 0o755) => {
+      mkdirSync(join(dir, ".githooks"), { recursive: true });
+      writeFileSync(join(dir, ".githooks", "pre-push"), body);
+      chmodSync(join(dir, ".githooks", "pre-push"), mode);
+    };
+    /** `setup()` whose main already carries the hook; `feature` starts one commit ahead. */
+    function hooked(body = RECORD, files = {}) {
+      const s = setup();
+      if (body) writeHook(s.seed, body);
+      writeFileSync(join(s.seed, ".gitignore"), "*.log\n");
+      for (const [name, text] of Object.entries(files)) writeFileSync(join(s.seed, name), text);
+      git(["add", "."], s.seed);
+      git(["commit", "-qm", "tooling"], s.seed);
+      git(["push", "-q", s.origin, "main"], s.seed);
+      git(["pull", "-q", "--ff-only", "origin", "main"], s.work);
+      commit(s.work, "b.txt");
+      return s;
+    }
+    // The gate's fakes first, then the tools a real hook needs.
+    const TOOLS = `${dirname(process.execPath)}:/usr/bin:/bin`;
+    const deliver = (s, { gate = {}, env = {}, routes, ...io } = {}) => {
+      const g = gateFixture(gate);
+      const created = [];
+      return run(["deliver"], {
+        routes: routes ?? forgeRoutes(created),
+        cwd: s.work,
+        ...g.options,
+        ...io,
+        env: { ...g.options.env, PATH: `${g.options.env.PATH}:${TOOLS}`, ...env },
+      }).then((r) => ({ ...r, created, lines: g.lines() }));
+    };
+    const hookLog = (s) => {
+      const log = join(s.work, "hook.log");
+      const text = existsSync(log) ? readFileSync(log, "utf8") : null;
+      rmSync(log, { force: true });
+      return text;
+    };
+    const pushed = (s) =>
+      git(["for-each-ref", "--format=%(objectname)", "refs/heads/feature"], s.origin);
+    const notDelivered = (s, r, remote = "") => {
+      assert.notEqual(r.code, EXIT.ok);
+      assert.equal(pushed(s), remote);
+      assert.ok(!r.lines.some((l) => l.startsWith("push")));
+      assert.deepEqual(r.created, []);
+    };
+
+    it("gets the arguments and stdin git push gives it, for a new, an existing and an unchanged branch", async () => {
+      const s = hooked();
+      // The same clone, pushed by Git itself through its default hook directory.
+      const twinOrigin = join(scratch, `twin${repoCount++}.git`);
+      const twin = join(scratch, `twin${repoCount++}`);
+      git(["clone", "-q", "--bare", s.origin, twinOrigin]);
+      git(["clone", "-q", s.work, twin]);
+      git(["remote", "set-url", "origin", twinOrigin], twin);
+      mkdirSync(join(twin, ".git", "hooks"), { recursive: true });
+      writeFileSync(join(twin, ".git", "hooks", "pre-push"), RECORD);
+      chmodSync(join(twin, ".git", "hooks", "pre-push"), 0o755);
+      const byGit = () => {
+        execFileSync(gitBin, ["push", "-q", "origin", "feature"], { cwd: twin });
+        return hookLog({ work: twin }).replaceAll(twinOrigin, s.origin).replaceAll(twin, s.work);
+      };
+
+      const first = await deliver(s);
+      assert.equal(first.code, EXIT.ok, first.err);
+      assert.deepEqual(first.out.repository_hook, {
+        path: ".githooks/pre-push",
+        status: "passed",
+        refs: 1,
+      });
+      const ours = hookLog(s);
+      assert.match(ours, /refs\/heads\/feature [0-9a-f]{40} refs\/heads\/feature 0{40}\n$/);
+      assert.equal(ours, byGit());
+      assert.equal(pushed(s), first.out.head_sha);
+
+      const second = commit(s.work, "c.txt");
+      git(["fetch", "-q", s.work, "feature"], twin);
+      git(["reset", "-q", "--hard", "FETCH_HEAD"], twin);
+      assert.equal((await deliver(s)).code, EXIT.ok);
+      const existing = hookLog(s);
+      assert.ok(existing.includes(`${second} refs/heads/feature ${first.out.head_sha}`));
+      assert.equal(existing, byGit());
+
+      const unchanged = await deliver(s);
+      assert.equal(unchanged.out.repository_hook.refs, 0);
+      assert.equal(hookLog(s), byGit());
+    });
+
+    it("runs last, on the rebased commit, with the old remote head", async () => {
+      const s = hooked();
+      git(["push", "-q", "origin", "feature"], s.work);
+      const old = pushed(s);
+      advance(s.seed, s.origin, "a.txt", "theirs\n");
+      const r = await deliver(s);
+      assert.equal(r.code, EXIT.ok, r.err);
+      assert.equal(r.out.rebased, true);
+      assert.ok(
+        hookLog(s).includes(`refs/heads/feature ${r.out.head_sha} refs/heads/feature ${old}`),
+      );
+      assert.equal(pushed(s), r.out.head_sha);
+      assert.ok(r.lines.indexOf("make secret-scan") > r.lines.indexOf("make check-changed"));
+    });
+
+    it("a rebased branch whose hook failed can be fixed and delivered", async () => {
+      const s = hooked(
+        "#!/bin/sh\ntest -f fixed.txt || { echo 'lint: fixed.txt missing'; exit 3; }\n",
+      );
+      git(["push", "-q", "--no-verify", "origin", "feature"], s.work);
+      const old = pushed(s);
+      advance(s.seed, s.origin, "a.txt", "theirs\n");
+      const r = await deliver(s);
+      notDelivered(s, r, old);
+      assert.deepEqual(r.out.reasons, ["pre_push_failed"]);
+      assert.equal(r.out.check, ".githooks/pre-push");
+      assert.equal(r.out.exit, 3);
+      assert.match(r.out.output_tail, /lint: fixed\.txt missing/);
+      const fixed = commit(s.work, "fixed.txt");
+      const again = await deliver(s);
+      assert.equal(again.code, EXIT.ok, again.err);
+      assert.equal(pushed(s), fixed);
+      // Published: a later local rewrite is no longer deliver's own rebase.
+      git(["commit", "-q", "--amend", "-m", "rewritten"], s.work);
+      const rewritten = await deliver(s);
+      assert.equal(JSON.parse(rewritten.err).error.code, "remote_moved");
+      assert.equal(pushed(s), fixed);
+    });
+
+    it("a hook that outlives its limit is killed with its children and blocks the push", async () => {
+      const fifo = join(scratch, `alive${repoCount++}`);
+      execFileSync("mkfifo", [fifo]);
+      const s = hooked(`#!/bin/sh\nexec 3>"${fifo}"\necho started >&3\nsleep 100000 &\nwait\n`);
+      // End of file on the fifo: every process that held it open is dead.
+      const reader = open(fifo, "r");
+      let gone;
+      let checks = 0;
+      const r = await deliver(s, {
+        timer: (_ms, fire) => {
+          // The hook is the last of the five checks; the others must not time out.
+          if (++checks === 5)
+            gone = (async () => {
+              const file = await reader;
+              const { buffer, bytesRead } = await file.read(Buffer.alloc(8), 0, 8, null);
+              fire();
+              const rest = await file.read(Buffer.alloc(8), 0, 8, null);
+              await file.close();
+              return [buffer.toString("utf8", 0, bytesRead), rest.bytesRead];
+            })();
+          return () => {};
+        },
+      });
+      notDelivered(s, r);
+      assert.equal(r.out.check, ".githooks/pre-push");
+      assert.equal(r.out.timed_out, true);
+      assert.match(r.out.action, /was killed/);
+      assert.deepEqual(await gone, ["started\n", 0]);
+    });
+
+    it("a hook that cannot be started blocks the push", async () => {
+      const s = hooked("#!/nonexistent/interpreter\n");
+      const r = await deliver(s);
+      notDelivered(s, r);
+      const { error } = JSON.parse(r.err);
+      assert.equal(error.code, "pre_push_unavailable");
+      assert.match(error.action, /interpreter/);
+    });
+
+    const hookFile = (s) => join(s.work, ".githooks", "pre-push");
+    const UNSAFE = [
+      [
+        "a symlink",
+        (s) => {
+          rmSync(hookFile(s));
+          symlinkSync("/bin/true", hookFile(s));
+          git(["commit", "-qam", "link"], s.work);
+        },
+        /is a symlink/,
+      ],
+      [
+        "below a symlinked directory",
+        (s) => {
+          git(["mv", ".githooks", "real"], s.work);
+          symlinkSync("real", join(s.work, ".githooks"));
+          git(["add", "."], s.work);
+          git(["commit", "-qm", "link"], s.work);
+        },
+        /symlinked \.githooks/,
+      ],
+      [
+        "not executable",
+        (s) => {
+          chmodSync(hookFile(s), 0o644);
+          git(["commit", "-qam", "mode"], s.work);
+        },
+        /not executable/,
+      ],
+      [
+        "ignored instead of tracked",
+        (s) => {
+          git(["rm", "-q", "--cached", ".githooks/pre-push"], s.work);
+          appendFileSync(join(s.work, ".gitignore"), ".githooks/\n");
+          git(["commit", "-qam", "untrack"], s.work);
+        },
+        /not tracked at HEAD/,
+      ],
+      [
+        "edited behind Git's back",
+        (s) => {
+          git(["update-index", "--assume-unchanged", ".githooks/pre-push"], s.work);
+          writeFileSync(hookFile(s), "#!/bin/sh\nexit 0\n");
+        },
+        /differs from HEAD/,
+      ],
+      [
+        "deleted behind Git's back",
+        (s) => {
+          git(["update-index", "--assume-unchanged", ".githooks/pre-push"], s.work);
+          rmSync(hookFile(s));
+        },
+        /not a regular file in the worktree/,
+      ],
+      ["started as root", () => {}, /does not run as root/, { uid: 0 }],
+    ];
+    for (const [name, tamper, message, io] of UNSAFE) {
+      it(`refuses a hook that is ${name}, before any check`, async () => {
+        const s = hooked();
+        tamper(s);
+        const r = await deliver(s, io);
+        notDelivered(s, r);
+        const { error } = JSON.parse(r.err);
+        assert.equal(error.code, "pre_push_hook_unsafe");
+        assert.match(error.message, message);
+        assert.equal(hookLog(s), null);
+        assert.deepEqual(r.lines, []);
+      });
+    }
+
+    for (const [name, body] of [
+      [
+        "commits",
+        `"${gitBin}" -c user.name=t -c user.email=t@e.x commit -q --allow-empty -m sneaky`,
+      ],
+      ["edits a tracked file", "echo changed >> b.txt"],
+      ["leaves an untracked file", "echo x > stray.txt"],
+      ["switches the branch", `"${gitBin}" checkout -q -b elsewhere`],
+      ["edits the Git configuration", `"${gitBin}" config branch.feature.description x`],
+    ])
+      it(`a hook that ${name} invalidates the checks`, async () => {
+        const s = hooked(`#!/bin/sh\n${body}\n`);
+        const r = await deliver(s);
+        notDelivered(s, r);
+        assert.equal(JSON.parse(r.err).error.code, "dirty_worktree");
+      });
+
+    it("a remote that moves before or while the hook runs is never overwritten", async () => {
+      const other = join(scratch, `racer${repoCount++}`);
+      const s = hooked(
+        `#!/bin/sh\necho ran > hook.log\n"${gitBin}" -C "${other}" push -q origin feature\n`,
+      );
+      git(["clone", "-q", s.origin, other]);
+      identity(other);
+      git(["checkout", "-qb", "feature"], other);
+      const theirs = commit(other, "theirs.txt");
+      const during = await deliver(s);
+      assert.equal(during.code, EXIT.error);
+      assert.equal(JSON.parse(during.err).error.code, "remote_moved");
+      assert.match(JSON.parse(during.err).error.message, /moved while the checks ran/);
+      assert.equal(hookLog(s), "ran\n");
+      assert.equal(pushed(s), theirs);
+      assert.deepEqual(during.created, []);
+      // The next run sees the foreign commit at once: no check runs, nothing is pushed.
+      const before = await deliver(s);
+      notDelivered(s, before, theirs);
+      assert.equal(JSON.parse(before.err).error.code, "remote_moved");
+      assert.equal(hookLog(s), null);
+    });
+
+    it("reports a push that published another commit, and touches no pull request", async () => {
+      const s = hooked();
+      const r = await deliver(s, {
+        git: (args, cwd) => {
+          // HEAD moves between the last check and the push.
+          if (args[0] === "push") commit(s.work, "late.txt");
+          return git(args, cwd);
+        },
+      });
+      assert.equal(r.code, EXIT.error);
+      assert.equal(JSON.parse(r.err).error.code, "publish_mismatch");
+      assert.deepEqual(r.created, []);
+    });
+
+    it("gets no credential, and its output is redacted", async () => {
+      const s = hooked("#!/bin/sh\nenv > hook.log\necho 'password=hunter2'; exit 1\n");
+      git(["remote", "set-url", "--push", "origin", s.origin], s.work);
+      const secret = {
+        HTTPS_PROXY: "http://lease:canary@proxy:1",
+        ARGUS_PROXY_TOKEN_ENGINE: "canary",
+        ARGUS_MERGE_AUTH_KEY: "canary",
+        ARGUS_GIT_BRIDGE_DIR: "canary",
+        ANTHROPIC_AUTH_TOKEN: "canary",
+        CLAUDE_CODE_MESSAGING_SOCKET: "canary",
+        GITHUB_TOKEN: "canary",
+        SSH_AUTH_SOCK: "canary",
+        DEPLOY_KEY: "canary",
+        KUBECONFIG: "canary",
+        GIT_DIR: "canary",
+      };
+      const r = await deliver(s, { env: { ...secret, PROJECT_MODE: "kept" } });
+      const env = hookLog(s);
+      assert.doesNotMatch(env, /canary/);
+      assert.match(env, /^PROJECT_MODE=kept$/m);
+      assert.match(env, /^PATH=/m);
+      assert.match(r.out.output_tail, /password=\[REDACTED\]/);
+    });
+
+    it("does not replace the secret scan, and never runs after a failed one", async () => {
+      const s = hooked();
+      const r = await deliver(s, { gate: { fail: "secret-scan" } });
+      notDelivered(s, r);
+      assert.equal(r.out.check, "make secret-scan");
+      assert.equal(hookLog(s), null);
+    });
+
+    it("does not bypass the attribution gate of the worker git front", async () => {
+      const s = hooked();
+      const front = (args, cwd) =>
+        execFileSync(join(import.meta.dirname, "engines", "argus-git"), args, {
+          cwd,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            ARGUS_ATTRIBUTION_TEST_HOOKS: "1",
+            ARGUS_GIT_REAL: gitBin,
+            ARGUS_COMMIT_ATTRIBUTION_PY: join(
+              import.meta.dirname,
+              "engines",
+              "commit_attribution.py",
+            ),
+            ARGUS_GIT_AUTHOR_NAME: "t",
+            ARGUS_GIT_AUTHOR_EMAIL: "t@example.com",
+          },
+        }).trim();
+      const good = await deliver(s, { git: front });
+      assert.equal(good.code, EXIT.ok, good.err);
+      const tree = git(["rev-parse", "HEAD^{tree}"], s.work);
+      const bad = execFileSync(
+        gitBin,
+        ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree", tree, "-p", "HEAD"],
+        { cwd: s.work, encoding: "utf8", input: "x\n\nCo-Authored-By: A <a@example.com>\n" },
+      ).trim();
+      git(["reset", "-q", "--hard", bad], s.work);
+      hookLog(s);
+      const r = await deliver(s, { git: front });
+      assert.equal(r.code, EXIT.error);
+      assert.match(JSON.parse(r.err).error.message, /^git push failed/);
+      assert.match(hookLog(s), new RegExp(bad)); // the hook passed; the front still refused
+      assert.equal(pushed(s), good.out.head_sha);
+    });
+
+    it("without a hook says the built-in checks are no proof, and names a hook the branch removed", async () => {
+      const none = hooked(null);
+      const plain = await deliver(none);
+      assert.equal(plain.code, EXIT.ok, plain.err);
+      assert.equal(plain.out.repository_hook.status, "absent");
+      assert.match(
+        plain.out.repository_hook.note,
+        /do not show that repository-specific gates ran/,
+      );
+      assert.equal(plain.out.repository_hook.changed_from_base, undefined);
+      assert.ok(plain.lines.includes("make secret-scan"));
+
+      const s = hooked();
+      git(["rm", "-q", ".githooks/pre-push"], s.work);
+      git(["commit", "-qm", "drop the hook"], s.work);
+      const removed = await deliver(s);
+      assert.equal(removed.code, EXIT.ok, removed.err);
+      assert.equal(removed.out.repository_hook.status, "absent");
+      assert.equal(removed.out.repository_hook.changed_from_base, true);
+    });
+
+    // Two repositories whose gates live only in the hook. `make` and `gitleaks` are the fakes:
+    // `make check-changed` is green in both, as an informational target is.
+    const RADAR = `#!/usr/bin/env bash
+set -euo pipefail
+zero=0000000000000000000000000000000000000000
+while read -r _ sha _ old; do
+  [ "$sha" = "$zero" ] && continue
+  if [ "$old" = "$zero" ] || ! git cat-file -e "$old^{commit}" 2>/dev/null; then
+    old="$(git merge-base "$sha" origin/main)"
+  fi
+  files="$(git diff --name-only "$old" "$sha")"
+  echo "changed: $files" >> jobs.log
+  for f in $files; do
+    case "$f" in
+      *.sh) echo "lint $f"; bash -n "$f" ;;
+      openapi.json) echo "openapi"; node -e 'JSON.parse(require("fs").readFileSync("openapi.json"))' ;;
+    esac
+  done
+done
+`;
+    const SUBJECTS = `#!/usr/bin/env node
+const { execFileSync } = require("node:child_process");
+const [remote] = process.argv.slice(2);
+if (remote !== "origin") throw new Error("remote " + remote);
+let bad = 0;
+for (const line of require("node:fs").readFileSync(0, "utf8").split("\\n").filter(Boolean)) {
+  const [, local, , old] = line.split(" ");
+  const range = /^0+$/.test(old) ? [local, "--not", "--remotes=origin"] : [old + ".." + local];
+  const subjects = execFileSync("git", ["log", "--format=%s", ...range], { encoding: "utf8" });
+  for (const s of subjects.split("\\n").filter(Boolean))
+    if (!/^[A-Z]/.test(s)) { console.error("subject: " + s); bad = 1; }
+}
+process.exit(bad);
+`;
+    for (const [name, hook, broken, finding, fix] of [
+      [
+        "a changed-files hook (Radar style)",
+        RADAR,
+        (work) => commit(work, "job.sh", "if true; then\n"),
+        /lint job\.sh[^]*syntax error/,
+        (work) => commit(work, "job.sh", "if true; then :; fi\n"),
+      ],
+      [
+        "a Node hook over the pushed commits",
+        SUBJECTS,
+        (work) => {
+          commit(work, "c.txt");
+          git(["commit", "-q", "--amend", "-m", "lower case"], work);
+        },
+        /subject: lower case/,
+        (work) => git(["commit", "-q", "--amend", "-m", "Upper case"], work),
+      ],
+    ])
+      it(`${name} blocks what a green make check-changed lets through`, async () => {
+        const s = hooked(hook);
+        broken(s.work);
+        const r = await deliver(s);
+        notDelivered(s, r);
+        assert.ok(r.lines.includes("make check-changed"));
+        assert.match(r.out.output_tail, finding);
+        fix(s.work);
+        const ok = await deliver(s);
+        assert.equal(ok.code, EXIT.ok, ok.err);
+        assert.equal(pushed(s), ok.out.head_sha);
+        // An existing branch: only the new commit is in range.
+        commit(s.work, "openapi.json", "{}\n");
+        assert.equal((await deliver(s)).code, EXIT.ok);
+      });
   });
 });
 
@@ -2685,7 +3154,7 @@ describe("commit and bridged deliver", () => {
 
   it("bridged deliver runs sync, local pre-push checks, then publish without in-container network", async () => {
     const dir = makeGitBridge();
-    const headSha = "c".repeat(40);
+    let headSha;
     const ops = [];
     const pump = respondToBridge(dir, (req, payload) => {
       ops.push(req.op);
@@ -2696,12 +3165,14 @@ describe("commit and bridged deliver", () => {
           branch: "argus/task-12345678",
           base: "main",
           head_sha: headSha,
+          remote_sha: null,
           rebased: false,
         };
       }
       if (req.op === "publish") {
         const parsed = JSON.parse(payload);
         assert.equal(parsed.expected_head, headSha);
+        assert.equal(parsed.expected_remote, null);
         assert.equal(parsed.title, "Bridged PR");
         return {
           ok: true,
@@ -2747,6 +3218,7 @@ describe("commit and bridged deliver", () => {
       ],
       { cwd: work },
     );
+    headSha = execFileSync(gitBin, ["rev-parse", "HEAD"], { cwd: work, encoding: "utf8" }).trim();
 
     let out = "";
     let err = "";
@@ -2764,10 +3236,7 @@ describe("commit and bridged deliver", () => {
       {
         cwd: work,
         now: () => t,
-        git: (args, cwd) => {
-          if (args[0] === "rev-parse" && args[1] === "HEAD") return headSha;
-          return execFileSync(gitBin, args, { cwd, encoding: "utf8" }).trim();
-        },
+        git: (args, cwd) => execFileSync(gitBin, args, { cwd, encoding: "utf8" }).trim(),
         sleep: async (ms) => {
           t += ms;
           pump();

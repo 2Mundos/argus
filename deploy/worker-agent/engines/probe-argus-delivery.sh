@@ -143,6 +143,42 @@ test -z "$(/usr/bin/git -C "$bare" for-each-ref refs/heads/argus/task-probe)" ||
   echo "negative test: branch was pushed despite missing gitleaks" >&2; exit 1
 }
 
+# The repository pre-push hook runs in this container, before the push, without the session
+# credentials (docs/specs/task-helpers.spec.md 3.14): a failing hook publishes nothing, a passing
+# one publishes exactly the commit it was given. The forge itself is unreachable here.
+mkdir "$repo/.githooks"
+cat > "$repo/.githooks/pre-push" <<'"'"'EOF'"'"'
+#!/bin/sh
+{ echo "uid $(id -u)"; echo "args $*"; cat; env; } > hook.log
+test -e .git/allow-push
+EOF
+chmod +x "$repo/.githooks/pre-push"
+echo hook.log >> "$repo/.git/info/exclude"
+/usr/bin/git -C "$repo" add .githooks
+/usr/bin/git -C "$repo" commit -q -m "add repository hook"
+/usr/bin/git -C "$repo" config core.hooksPath /usr/local/lib/argus/git-hooks
+head="$(/usr/bin/git -C "$repo" rev-parse HEAD)"
+deliver_hooked() {
+  (cd "$repo" && HTTPS_PROXY="http://lease:canary@127.0.0.1:9" ARGUS_PROXY_TOKEN_ENGINE=canary \
+    ARGUS_GIT_AUTHOR_NAME="Argus Probe" ARGUS_GIT_AUTHOR_EMAIL="probe@example.invalid" \
+    ARGUS_REPOSITORY_URL="https://github.com/example/repo.git" \
+    ARGUS_REPOSITORIES_JSON="{\"example\":\"https://github.com/example/repo.git\"}" \
+    /usr/local/bin/argus-task deliver --base main 2>&1) || true
+}
+pushed_head() { /usr/bin/git -C "$bare" for-each-ref --format="%(objectname)" refs/heads/argus/task-probe; }
+out="$(deliver_hooked)"
+printf "%s" "$out" | grep -q "pre_push_failed" && test -z "$(pushed_head)" || {
+  echo "a failing repository hook did not block the push: $out" >&2; exit 1
+}
+touch "$repo/.git/allow-push"
+out="$(deliver_hooked)"
+test "$(pushed_head)" = "$head" || { echo "the checked commit was not published: $out" >&2; exit 1; }
+grep -qx "uid 1000" "$repo/hook.log" && grep -qx "args origin $bare" "$repo/hook.log" &&
+  grep -Eqx "refs/heads/argus/task-probe $head refs/heads/argus/task-probe 0{40}" "$repo/hook.log" || {
+  echo "unexpected hook input:" >&2; cat "$repo/hook.log" >&2; exit 1
+}
+if grep -q canary "$repo/hook.log"; then echo "the hook was given a session credential" >&2; exit 1; fi
+
 echo "argus delivery toolchain ok (gitleaks=$gl_ver pnpm=$pnpm_ver python=$("$py_bin" --version) chromium=$chromium_ver)"
 '
 

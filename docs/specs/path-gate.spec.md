@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-18
-updated: 2026-11-19
+updated: 2026-12-21
 ---
 
 # Path and type gate
@@ -66,7 +66,8 @@ only way to add an unusual file.
   repositories without the script (the path policy is Argus-specific); there the check
   is skipped and the result carries `checks_not_applicable: [{check, reason}]`. Only a
   clear absence counts (a dangling symlink still runs and fails). Every other
-  pre-push check (`make check-changed`, gitleaks, `make secret-scan`) runs either way.
+  pre-push check (`make check-changed`, gitleaks, `make secret-scan`, a repository
+  `.githooks/pre-push`) runs either way.
 - CI job `path-gate`: the PR check against the base sha, and `--all` on every run.
 - Models are told in `AGENTS.md` and the worker prompt's delivery-path sentence
   (`integrations/nanoclaw/argus.ts`): scratch text, PR bodies and logs go under

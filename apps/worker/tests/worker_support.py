@@ -472,3 +472,58 @@ def make_worker(
     worker = Worker(settings, client, factory, runner, ca=ca)
     fake.on_idle = worker.request_stop
     return worker, docker, factory
+
+
+# Runs a command under BOTH Landlock (writes allowed only beneath listed paths, so `.git`
+# is kernel-enforced read-only) AND seccomp BPF (`connect(2)` returns kernel `EPERM`,
+# reproducing Codex bwrap/seccomp network isolation with zero direct sandbox egress).
+SECCOMP_LANDLOCK_EXEC = """# seccomp_landlock_exec.py PATH... -- CMD...
+import ctypes
+import os
+import platform
+import struct
+import sys
+
+CREATE_RULESET, ADD_RULE, RESTRICT_SELF = 444, 445, 446
+WRITE_FILE = 1 << 1
+DIR_WRITES = sum(1 << b for b in (4, 5, 6, 7, 8, 9, 10, 11, 12))
+REFER, TRUNCATE = 1 << 13, 1 << 14
+SYS_CONNECT = {"x86_64": 42, "aarch64": 203}.get(platform.machine())
+if SYS_CONNECT is None:
+    sys.exit(f"unsupported arch for seccomp test: {platform.machine()}")
+
+libc = ctypes.CDLL(None, use_errno=True)
+abi = libc.syscall(CREATE_RULESET, None, 0, 1)
+if abi < 1:
+    sys.exit(f"landlock unavailable: {os.strerror(ctypes.get_errno())}")
+file_rights = WRITE_FILE | (TRUNCATE if abi >= 3 else 0)
+dir_rights = file_rights | DIR_WRITES | (REFER if abi >= 2 else 0)
+attr = struct.pack("Q", dir_rights)
+ruleset = libc.syscall(CREATE_RULESET, attr, len(attr), 0)
+if ruleset < 0:
+    sys.exit(f"landlock_create_ruleset: {os.strerror(ctypes.get_errno())}")
+split = sys.argv.index("--")
+for path in sys.argv[1:split]:
+    fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+    rights = dir_rights if os.path.isdir(path) else file_rights
+    rule = struct.pack("=Qi", rights, fd)
+    if libc.syscall(ADD_RULE, ruleset, 1, rule, 0) != 0:
+        sys.exit(f"landlock_add_rule {path}: {os.strerror(ctypes.get_errno())}")
+    os.close(fd)
+if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.syscall(RESTRICT_SELF, ruleset, 0) != 0:
+    sys.exit(f"landlock_restrict_self: {os.strerror(ctypes.get_errno())}")
+
+# Install seccomp BPF filter: SYS_connect -> EPERM (errno 1), all else ALLOW.
+prog = [
+    struct.pack("HBBI", 0x20, 0, 0, 0),
+    struct.pack("HBBI", 0x15, 0, 1, SYS_CONNECT),
+    struct.pack("HBBI", 0x06, 0, 0, 0x00050001),
+    struct.pack("HBBI", 0x06, 0, 0, 0x7FFF0000),
+]
+raw = b"".join(prog)
+buf = ctypes.create_string_buffer(raw)
+fprog = struct.pack("HP", len(prog), ctypes.addressof(buf))
+if libc.prctl(22, 2, fprog, 0, 0) != 0:
+    sys.exit(f"prctl seccomp: {os.strerror(ctypes.get_errno())}")
+os.execvp(sys.argv[split + 1], sys.argv[split + 1 :])
+"""

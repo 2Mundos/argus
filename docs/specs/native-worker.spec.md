@@ -850,8 +850,11 @@ filesystem:
   attribution trailers (`commit_attribution.py` parity), validated relative staging paths
   (never `.git` or escaping symlinks), and no raw credentials (remote git and PR calls
   route exclusively through the attempt's Credential Proxy). Pre-push checks
-  (`scripts/check_paths.py`, `make check-changed`, `gitleaks`, `make secret-scan`)
-  continue executing inside the sandboxed container between `sync` and `publish`. Upon PR
+  (`scripts/check_paths.py`, `make check-changed`, `gitleaks`, `make secret-scan`, then the
+  repository's `.githooks/pre-push`, [task helpers](task-helpers.spec.md) 3.14)
+  execute inside the sandboxed container between `sync` and `publish`, never on the host.
+  `publish` refuses when the remote task branch moved since `sync`, pushes the verified SHA
+  under a lease on that head, and reads the branch back before touching the PR. Upon PR
   creation/update, `GitBridgeRelay` invokes `hooks.py` to post `pr_opened` immediately so
   PR binding happens before CI observation.
 - **Mediated CI observation and `pr-ready` (`forge_read`, 2026-12-13).** On `v0.35.0`
@@ -936,7 +939,8 @@ identified four gaps and their ownership boundaries:
    declaration (`python 3.13`, `node 22`, `git`, required `chromium`, `gitleaks 8.30.1`)
    and the same declaration plus `pnpm 10.0.0`, running
    `deploy/worker-agent/engines/probe-argus-delivery.sh` offline as `uid=1000` (including
-   negative missing-browser and missing-`gitleaks` checks, preinstalled-browser preservation,
+   negative missing-browser and missing-`gitleaks` checks, a repository pre-push hook that
+   blocks and then passes a delivery, preinstalled-browser preservation,
    and the isolated sandbox-ON headless Chromium smoke via `deploy/browser-helper/smoke.mjs`).
    `.github/workflows/release.yaml` gates `argus-worker-agent` pushes per
    architecture on `probe-worker-tools.sh` (enforced by

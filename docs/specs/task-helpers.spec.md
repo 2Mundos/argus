@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-02
-updated: 2026-12-17
+updated: 2026-12-21
 ---
 
 # Task helpers (`argus-task`)
@@ -265,8 +265,8 @@ creates the PR or updates the open one for the branch, and prints `{url, number,
 head_sha, created}`. If the branch is behind its base it rebases first, only when the
 rebase applies cleanly; on a conflict it aborts the rebase it started, leaves the branch
 as it was, and exits 12 with `reasons: ["rebase_conflict"]` and the conflicting paths. It
-never force-pushes a branch it did not just rebase, and pushes with `--force-with-lease`
-when it did.
+never rewrites a branch it did not rebase itself, and every push is leased on the remote head
+the checks saw (3.14).
 
 With `ARGUS_REVIEW_BEFORE_PR=on` ([settings](settings.spec.md) 3.14) and no open PR for
 the branch, `deliver` runs the same checks and push but creates no PR: it prints
@@ -290,9 +290,10 @@ rebase). It posts nothing when the head did not move or no open PR existed. A fa
 comment shows as `undo_note: "failed"` in the output (`"posted"` otherwise) and never
 fails the delivery.
 
-Before any remote update, after any rebase, `deliver` runs the checks `.githooks/pre-push`
-runs for a developer push, on the exact commit it pushes: `make check-changed`, then
-`gitleaks version` and `make secret-scan`. Worker checkouts do not enable that hook (their
+Before any remote update, after any rebase, `deliver` runs, in this order and on the exact
+commit it pushes: the path check ([path gate](path-gate.spec.md) 3.4), `make check-changed`,
+`gitleaks version`, `make secret-scan`, and last the repository's own `.githooks/pre-push`
+when HEAD has one (3.14). Worker checkouts do not enable that hook in Git (their
 `core.hooksPath` is the Argus commit-attribution hook), so the gate is in `deliver`. It needs
 a clean worktree with no untracked files at HEAD, and it fails closed: a failing check exits
 12 with `reasons: ["pre_push_failed"]`, the check name, its exit status and the last bytes of
@@ -313,8 +314,10 @@ version` probe), or check output reporting a missing runtime binary (`pnpm`, `uv
 interactive download of `pnpm`), exits 1 (`pre_push_unavailable`); HEAD or the worktree
 changing during the checks is refused (`dirty_worktree`; the `action` names
 `argus-task commit` when `ARGUS_GIT_BRIDGE_DIR` offers git-write, otherwise plain
-`git commit`). Unlike the hook it never skips the secret scan. The checks run with
-`GIT_*` variables removed, and `make hooks` and `--no-verify` are not used.
+`git commit`). The secret scan always runs, whatever the repository hook does. The checks run
+from the top of the worktree with `GIT_*` variables removed, each in its own process group
+with a 40 minute limit; the whole group is killed when the check ends, times out or `deliver`
+is stopped. `make hooks` and `--no-verify` are not used.
 
 `merge-base --is-ancestor` exiting 1 means the branch is behind; any other failure is a Git
 error. Any other Git failure exits 1 with a bounded error (`git_failed`: subcommand, exit
@@ -592,12 +595,13 @@ and network is restricted ([native worker](native-worker.spec.md) 3.11), so dire
   co-author trailer rejection before running hardened host git.
 - **Bridged `argus-task deliver`.** When `ARGUS_GIT_BRIDGE_DIR` is set and its status file
   advertises `capability: "git-write"` with `sync` and `publish`, `deliver` performs
-  read-only checks locally, calls bridge `sync` (fetch base + clean rebase on host), runs
-  `prePushChecks` (`scripts/check_paths.py`, `make check-changed`, `gitleaks`,
-  `make secret-scan`) inside the sandboxed container on the exact synced `HEAD`, and calls
-  bridge `publish` (host verifies exact `HEAD`, clean tree, `pr_body_refs_only`, outgoing
-  commit attribution, pushes `HEAD:refs/heads/<task_branch>` through the Credential Proxy,
-  creates or updates the PR through the Credential Proxy, and immediately posts `pr_opened`
+  read-only checks locally, calls bridge `sync` (fetch base + clean rebase on host; the
+  receipt carries `remote_sha`, the task branch's head on the remote or null), runs
+  `prePushChecks` (3.6, with the repository hook of 3.14) inside the sandboxed container on
+  the exact synced `HEAD`, and calls bridge `publish` (host verifies exact `HEAD`, clean tree,
+  an unmoved remote head, `pr_body_refs_only`, outgoing commit attribution, pushes
+  `<verified sha>:refs/heads/<task_branch>` through the Credential Proxy, reads the branch
+  back, creates or updates the PR through the Credential Proxy, and immediately posts `pr_opened`
   progress to Argus so the PR is bound before `wait ci`).
 - **Mediated forge reads (`forge_read`) and read-only `.git` signals.** Under Codex's
   network-isolated `workspace-write` sandbox, direct `createGatewayFetch` calls from
@@ -617,6 +621,78 @@ and network is restricted ([native worker](native-worker.spec.md) 3.11), so dire
   symlink-safe `O_NOFOLLOW` checks) while keeping `interrupt` readable from
   `<git_dir>/argus/interrupt`. Without `ARGUS_GIT_BRIDGE_DIR`, all commands use the
   direct forge helper path unchanged.
+
+## 3.14 The repository pre-push hook
+
+`make check-changed` means what each repository makes it mean: in Argus it runs the checks, in
+another repository it may only list the affected CI jobs. A green `make check-changed` is
+therefore not evidence that a repository's gates ran. When HEAD has `.githooks/pre-push`,
+`deliver` runs it as the last check, on both paths: direct (Claude and every engine whose
+`.git` is writable) and bridged (Codex).
+
+**Where it runs.** Only in `argus-task`, as the unprivileged task user inside the task
+container, and under Codex inside its command sandbox (`.git` read-only, no network). The
+host never runs it: host git passes `core.hooksPath=/dev/null`, and the bridge has no
+operation that runs a check. `argus-task` refuses to run it as root. The container is the
+boundary; the hook is repository code, as trusted as `make check-changed`, and no more.
+Its environment is that of the session without `GIT_*`, `ARGUS_*`, engine variables
+(`CLAUDE*`, `CODEX*`, `ANTHROPIC_*`, `OPENAI_*`), `KUBECONFIG`, names that look like a
+credential, and any value holding a URL with user info. The last one is the credential proxy,
+so a hook has no authenticated network: install dependencies before `deliver`. This keeps
+credentials from being handed to the hook; it does not hide them from a hostile process of
+the same user, which the agent's own commands already are.
+
+**When it applies.** The hook is judged at HEAD, not by what lies on disk:
+
+| `.githooks/pre-push` | Result |
+| --- | --- |
+| Not in HEAD and not on disk | Fallback (below) |
+| Regular file, mode 100755 at HEAD, same bytes and executable on disk | It runs |
+| Symlink, or below a symlinked `.githooks`; not tracked (also when ignored); missing or different on disk; not executable | `pre_push_hook_unsafe`, nothing is pushed |
+
+Git ignores a non-executable hook with a hint. `deliver` refuses instead: a gate that is
+present but silently off is the failure this section exists for. The way out is a commit that
+fixes or removes the hook, which reviewers see; a hook the branch changed or removed relative
+to the base is reported as `changed_from_base: true`.
+
+**Git's contract.** The hook starts in the top of the worktree with the arguments
+`origin <push URL>` (user info removed from an http URL) and one stdin line, as for
+`git push origin <branch>`:
+
+    refs/heads/<branch> <verified HEAD> refs/heads/<branch> <remote head>
+
+The remote head is read from the remote after the rebase. For a new branch it is all zeros. A
+remote head whose object is not available here is a commit this clone has never seen: Git would
+run the hook with that OID and then reject the push; `deliver` refuses first (`remote_moved`,
+below), so no check runs for a push that cannot happen. When the remote branch is already at
+HEAD there is nothing to push and stdin is empty, as in Git; the result then says `refs: 0`. Exit 0 passes, anything
+else fails the delivery with `pre_push_failed` and the end of the output, redacted. A timeout
+adds `timed_out: true`. A hook that cannot be started is `pre_push_unavailable`.
+
+**Bound to one commit.** HEAD, the branch, a clean worktree and the Git configuration are read
+before the first check and again after the last; any difference is `dirty_worktree` and nothing
+is pushed. No result is kept: every `deliver` syncs and checks again, and the bridge requests
+use a fresh id each time, so an earlier receipt never answers for a later run. The push is
+leased on the remote head the hook was given (`--force-with-lease=<ref>:<oid>`, empty for a new
+branch). That head must be an ancestor of HEAD, or, after a rebase `deliver` made itself, the
+remote-tracking head, so commits nobody here has seen are never overwritten. Otherwise, or
+when the remote moves while the checks run, the error is `remote_moved`. A rebase stays
+`deliver`'s own until it is published (`.git/argus/deliver-rebase.json`; the bridge keeps it in
+memory for the attempt), so a hook that fails after the rebase can be fixed and delivered again. After the push the
+branch is read back and must be the verified commit (`publish_mismatch`), before any PR is
+created or updated. The host pushes the verified SHA itself; the direct path pushes `HEAD`,
+because the worker git front accepts only branch sources, and relies on the read-back.
+
+**Not run twice.** `git push` in a worker checkout finds only the Argus hook directory, which
+has no `pre-push`. `make check-changed` and the secret scan still run beside a hook that calls
+them itself: whether it does cannot be known from outside, and dropping them would drop a gate.
+In Argus the pass record makes the second `make check-changed` cheap where `.git` is writable.
+
+**Fallback without a hook.** The checks of 3.6 run and must pass, the secret scan included.
+The result says `repository_hook: {status: "absent", note}`, and the note states that these
+checks do not show that repository-specific gates ran. With a hook the result says
+`{path, status: "passed", refs}`. Hooks elsewhere (`.husky`, `lefthook`, a user's
+`core.hooksPath`) are not looked for: name them from `.githooks/pre-push`.
 
 # 4. Open Questions
 
@@ -649,7 +725,7 @@ and network is restricted ([native worker](native-worker.spec.md) 3.11), so dire
   unknown), `merge` gating only the current head (an old head's failure with a green new
   head merges that head; a green head replaced by a failed or pending one is refused),
   `ci-digest --sha`, the host ignoring an earlier attempt's or another task's record, `deliver` on
-  a clean rebase and on a conflict, the pre-push gate (order, the rebased commit, a failing check or scanner, a dirty tree; no push on failure), the `waiting` kind validation, the host's symlink
+  a clean rebase and on a conflict, the pre-push gate (order, the rebased commit, a failing check or scanner, a dirty tree; no push on failure), the repository hook (see the verification boundary), the `waiting` kind validation, the host's symlink
   refusals at each component, FIFOs, stale records and repost timing. `attach`
   (`argus-task-attach.test.mjs`, the real CLI against the real bridge with a fake store
   that keeps the bytes): the receipt and its checks, same-bytes retry, the hashed-name
@@ -692,4 +768,13 @@ and network is restricted ([native worker](native-worker.spec.md) 3.11), so dire
 
 - Commands: `make test` (runs `packages/worker-tools/argus-task.test.mjs`, `argus-task-merge.test.mjs`, `argus-task-attach.test.mjs` and `argus-task-signals.test.ts`); `uv run pytest -q -p no:cacheprovider integrations/nanoclaw/tests/test_attach_packaging.py`.
 - Verified: unit and fixture level with a fake forge, an injected clock and a fake store; the attach CLI runs against the real bridge with a fake store.
-- Not verified: a real forge or CI provider, the helpers inside a deployed worker image, real harness CLIs, and production.
+- Verified for the repository hook (3.14): the direct path in `argus-task.test.mjs` on real
+  temporary repositories (parity with what `git push` gives the same hook, failure, timeout,
+  unsafe hooks, mutation, remote races, credentials, a changed-files hook and a Node hook);
+  the bridged path in `apps/worker/tests/test_delivery_toolchain.py` with the real host relay
+  outside a kernel sandbox, once under Landlock and seccomp (CI) and once under `codex sandbox`
+  with the adapter's settings (skipped where the Codex CLI or user namespaces are missing, as in
+  CI); the lease and the pending rebase in `test_relays_git_bridge.py`; and the direct path as
+  uid 1000 without network in the worker image by `probe-argus-delivery.sh` (CI `worker-agent`).
+- Not verified: a real forge or CI provider, real harness CLIs with a model turn, another
+  project's own hook in its runtime image, and production.

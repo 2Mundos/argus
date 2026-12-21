@@ -900,6 +900,23 @@ def _undo_note_body(
     )
 
 
+def _refused(refusal: Refusal) -> GitBridgeStored:
+    return {
+        "ok": False,
+        "code": refusal.code,
+        "message": refusal.message,
+        "retryable": refusal.retryable,
+    }
+
+
+def _remote_moved(branch: str, detail: str) -> Refusal:
+    return Refusal(
+        "remote_moved",
+        f"origin/{branch} {detail}; nothing was pushed. Look at the commits on the "
+        "remote branch before running `argus-task deliver` again",
+    )
+
+
 class GitBridgeRelay(SpoolRelay):
     """Serves narrowly scoped host-side git write operations for one writable attempt."""
 
@@ -938,7 +955,9 @@ class GitBridgeRelay(SpoolRelay):
         self._review_before_pr = review_before_pr
         self._forge_client_factory = forge_client_factory
         self._on_pr_published = on_pr_published
-        self._last_rebase: tuple[str, str] | None = None
+        # The head this relay's own rebase produced, until it is published: a failed check
+        # in between must not turn the rewritten branch into an unpublishable one.
+        self._unpublished_rebase: str | None = None
         self._read_served = 0
         bridge_dir = git_bridge_path(group_dir)
         super().__init__(
@@ -1314,8 +1333,6 @@ class GitBridgeRelay(SpoolRelay):
         author_email = lines[2] if len(lines) > 2 else self.git_identity.email
         committer_name = lines[3] if len(lines) > 3 else self.git_identity.name
         committer_email = lines[4] if len(lines) > 4 else self.git_identity.email
-        # A new commit invalidates any earlier recorded rebase state.
-        self._last_rebase = None
         return {
             "ok": True,
             "op": "commit",
@@ -1518,15 +1535,84 @@ class GitBridgeRelay(SpoolRelay):
                 "message": str(err)[:300],
                 "retryable": False,
             }
-        self._last_rebase = (head_sha, base) if rebased else None
+        if rebased:
+            self._unpublished_rebase = head_sha
+        # The pre-push checks run on this pair in the sandbox, which has no network.
+        rewritten = await self._rewritten(real_ws, real_root, head_sha)
+        remote_sha = await self._observe_remote(
+            real_ws, real_root, branch, head_sha, rewritten
+        )
+        if isinstance(remote_sha, Refusal):
+            return _refused(remote_sha)
         return {
             "ok": True,
             "op": "sync",
             "branch": branch,
             "base": base,
             "head_sha": head_sha,
+            "remote_sha": remote_sha,
             "rebased": rebased,
         }
+
+    async def _rewritten(self, real_ws: str, real_root: str, head: str) -> bool:
+        """Whether `head` carries a rebase this relay made and has not published."""
+        if self._unpublished_rebase is None:
+            return False
+        try:
+            await self._local_git(
+                ["merge-base", "--is-ancestor", self._unpublished_rebase, head],
+                real_ws,
+                real_root,
+            )
+        except GitError:
+            return False
+        return True
+
+    async def _remote_head(
+        self, real_ws: str, real_root: str, branch: str
+    ) -> str | Refusal | None:
+        """The task branch's head on the remote now; None when it has no such branch."""
+        ref = f"refs/heads/{branch}"
+        try:
+            out = await self._remote_git(
+                ["ls-remote", "origin", ref], real_ws, real_root
+            )
+        except GitError as err:
+            return Refusal("git_failed", str(err)[:300], True)
+        for line in out.split("\n"):
+            sha, _, name = line.partition("\t")
+            if name == ref:
+                if not _SHA40.fullmatch(sha):
+                    return Refusal("git_failed", f"unexpected remote head for {branch}")
+                return sha
+        return None
+
+    async def _observe_remote(
+        self, real_ws: str, real_root: str, branch: str, head: str, rebased: bool
+    ) -> str | Refusal | None:
+        """The remote head this push would replace, or a refusal when replacing it would
+        drop commits: it must be in HEAD, or after a rebase be the head this workspace
+        last saw."""
+        remote = await self._remote_head(real_ws, real_root, branch)
+        if remote is None or isinstance(remote, Refusal):
+            return remote
+        # An unknown object or ref fails too: commits this workspace has never seen.
+        with contextlib.suppress(GitError):
+            await self._local_git(
+                ["merge-base", "--is-ancestor", remote, head], real_ws, real_root
+            )
+            return remote
+        with contextlib.suppress(GitError):
+            seen = await self._local_git(
+                ["rev-parse", "-q", "--verify", f"refs/remotes/origin/{branch}"],
+                real_ws,
+                real_root,
+            )
+            if rebased and seen == remote:
+                return remote
+        return _remote_moved(
+            branch, f"is at {remote}, which this branch does not contain"
+        )
 
     # -- publish (deliver phase 3: attribution check + push + PR create/update) -----
 
@@ -1595,6 +1681,17 @@ class GitBridgeRelay(SpoolRelay):
                 "ok": False,
                 "code": "invalid_request",
                 "message": "base must be a valid branch name",
+                "retryable": False,
+            }
+        expected_remote = payload.get("expected_remote")
+        if expected_remote is not None and (
+            not isinstance(expected_remote, str)
+            or not _SHA40.fullmatch(expected_remote)
+        ):
+            return {
+                "ok": False,
+                "code": "invalid_request",
+                "message": "expected_remote must be null or a 40-character lowercase hex SHA",
                 "retryable": False,
             }
         title = payload.get("title")
@@ -1700,8 +1797,14 @@ class GitBridgeRelay(SpoolRelay):
                 "retryable": False,
             }
 
-        # Only force-with-lease when THIS host relay itself recorded the rebase to this head.
-        rebased = self._last_rebase == (head, base)
+        # A rewrite is published only when THIS host relay itself made it.
+        rebased = await self._rewritten(real_ws, real_root, head)
+        remote = await self._observe_remote(real_ws, real_root, branch, head, rebased)
+        if isinstance(remote, Refusal):
+            return _refused(remote)
+        # A helper older than this field sends none: the push is still leased below.
+        if "expected_remote" in payload and remote != expected_remote:
+            return _refused(_remote_moved(branch, "moved while the checks ran"))
         forge = self._forge()
         before: dict[str, Any] | None = None
         if undo_note is not None:
@@ -1715,20 +1818,38 @@ class GitBridgeRelay(SpoolRelay):
                     "retryable": True,
                 }
 
-        push_args = ["push", "--quiet"]
-        if rebased:
-            push_args.append("--force-with-lease")
-        push_args.extend(["origin", f"HEAD:refs/heads/{branch}"])
+        # The verified commit by its SHA, and only over the remote head the checks saw.
+        ref = f"refs/heads/{branch}"
         try:
-            await self._remote_git(push_args, real_ws, real_root)
+            await self._remote_git(
+                [
+                    "push",
+                    "--quiet",
+                    f"--force-with-lease={ref}:{remote or ''}",
+                    "origin",
+                    f"{head}:{ref}",
+                ],
+                real_ws,
+                real_root,
+            )
         except GitError as err:
-            return {
-                "ok": False,
-                "code": "git_failed",
-                "message": str(err)[:300],
-                "retryable": True,
-            }
-        self._last_rebase = None
+            now = await self._remote_head(real_ws, real_root, branch)
+            if not isinstance(now, Refusal) and now != remote:
+                return _refused(_remote_moved(branch, "moved while the checks ran"))
+            return _refused(Refusal("git_failed", str(err)[:300], True))
+        self._unpublished_rebase = None
+        published = await self._remote_head(real_ws, real_root, branch)
+        if isinstance(published, Refusal):
+            return _refused(published)
+        if published != head:
+            return _refused(
+                Refusal(
+                    "publish_mismatch",
+                    f"origin/{branch} is at {published or 'no commit'} after the push, not "
+                    f"at the verified commit {head}; no pull request was created or "
+                    "updated. Run `argus-task deliver` again",
+                )
+            )
 
         try:
             existing = (
