@@ -44,6 +44,7 @@ Every spec in this directory with its status, kept in sync by
 | [Forge integrations: repository credentials per project](forge-integrations.spec.md) | `implemented` |
 | [Gitea helper for workers (`argus-gitea-api`)](gitea-helper.spec.md) | `implemented` |
 | [GitHub repositories](github-repositories.spec.md) | `implemented` |
+| [Goals](goals.spec.md) | `draft` |
 | [Google (Antigravity) accounts: import, harness and executor lease, delegated CLI](google-accounts.spec.md) | `implemented` |
 | [Home](home.spec.md) | `implemented` |
 | [Host Worker Supervisor and Multi-Worker Scaling](host-worker-supervisor.spec.md) | `implemented` |
