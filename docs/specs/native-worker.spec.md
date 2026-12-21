@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-08
-updated: 2026-12-20
+updated: 2026-12-21
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -393,9 +393,11 @@ Every existing engine has an explicit decision in the native worker:
 | **Local** (Ollama / llama.cpp / vLLM) | Harness (bridge) & Executor | **Supported.** Local forwarder + bridge; no secret injection needed. |
 | **Cursor** (`agent`) | Executor | **Supported.** Control-plane API-key exchange in the Credential Proxy resolver + non-secret sentinel `auth.json` + Credential Proxy scoped to `api2.cursor.sh` (`/agent.v1.*`, `/aiserver.v1.*`). `api_key` and login accounts both lease to native workers. |
 | **Agy** (`google`) | Harness & Executor | **Supported.** Native Python `agy.py` session adapter + `argus-delegate agy` + Credential Proxy path-scoped injection. |
-| **Muse** (`muse`) | Harness & Executor | **Supported.** Native Python `muse.py` session adapter + `argus-delegate muse` + Credential Proxy scoped injection. |
+| **Muse** (`muse`) | Harness & Executor | **Supported.** Native Python `muse.py` session adapter (non-resumable: every turn starts fresh) + `argus-delegate muse` + Credential Proxy CONNECT injection scoped to `api.meta.ai`. The container holds only the `META_API_KEY` sentinel, never the key, and Muse needs an explicit model. |
 | **`dsh`** (opt-in) | Executor (`custom`/`local`) | **Supported** (opt-in behind `ARGUS_DSH_ENABLED=true`) via `argus-delegate dsh`. |
 | **Copilot** | Executor | **Deferred.** Not ported to `apps/worker/`; retired with NanoClaw. Flagged "ends with NanoClaw (Phase 6)" in `GET /api/accounts` (`notices`), the Accounts view and `execution.chains` save warnings. |
+
+Resume behavior: `claude`, `codex`, and `agy` (and the bridge-derived `custom`/`local` harnesses) resume on their engine session id across turns, so a steer or lease swap continues the session. `muse` and `cursor` are non-resumable: every turn starts fresh.
 
 ## 3.5 Internal Orchestrator
 
@@ -595,8 +597,9 @@ functional until Phase 6:
    *Progress:* multi-arch
    `argus-worker-agent` images are published by `.github/workflows/release.yaml` and
    pulled by the launcher (§3.2); the `argus-worker` wheelhouses and the venv install
-   (§3.1) are built; the first real publish is the next tagged release, and no
-   wheelhouse has been published or installed from a release yet.
+   (§3.1) are built and attached to every tagged release by the release `finalize`
+   job. Whether a worker venv has been installed from a published wheelhouse, rather
+   than a source checkout, is not recorded.
    Make `argus-worker` +
    Credential Proxy + `builtin` orchestrator the default for one release cycle,
    provide `argus worker migrate`, and emit
@@ -940,7 +943,7 @@ identified four gaps and their ownership boundaries:
    `scripts/test_release_workflow.py`; `argus-nanoclaw-agent` was removed in
    Phase 6).
 
-## 3.12 Response tasks: gates and patch hand-off (2026-12-17)
+## 3.13 Response tasks: gates and patch hand-off (2026-12-17)
 
 Four read-only `response` tasks on v0.41.0 ended with unrun tests and an unpublished diff.
 Reproduced on v0.42.0 inside a native task container:
