@@ -315,6 +315,8 @@ why you are here.
 - [Forge integrations](specs/forge-integrations.spec.md) — Gitea and GitHub tokens
   are a per-project `forge` integration bound to the repository's host, delivered to
   every repository-backed attempt; Accounts are inference-only
+- [Goals](specs/goals.spec.md) — draft for project goals with spec-linked criteria,
+  visual progress, evidence and bounded automatic continuation
 - [Routines](specs/routines.spec.md) — cron-scheduled task templates per project;
   run findings become deduplicated tasks, approval-gated by default
 - [Internal orchestrator](specs/internal-orchestrator.spec.md) — Argus hosts its own
