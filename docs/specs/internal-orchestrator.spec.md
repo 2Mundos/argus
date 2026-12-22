@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-30
-updated: 2026-12-16
+updated: 2026-12-22
 ---
 
 # Internal Orchestrator
@@ -53,10 +53,13 @@ Getting a first account, worker and orchestrator is the
   scale, pool create or requeue-recycle (3.4).
 - **No chat for external orchestrators or workers.** Chat is between admins and
   the internal orchestrator only.
-- **No actions from the chat UI.** No accept, approve or answer buttons in a
-  thread; those stay in Inbox and Tasks, where versions and evidence are checked.
+- **No decision actions from the chat UI.** No accept, approve or answer buttons
+  in a chat thread; those remain in Inbox and Tasks, where versions and evidence
+  are checked. Human messages offer a **Save as goal** shortcut that opens a
+  project goal draft pre-filled from that message ([goals](goals.spec.md) §4.5).
 - **No token streaming** of replies.
-- **No `goal` task kind.** A goal is what an admin asks in a conversation (3.6).
+- **No `goal` task kind.** Persistent objectives live as first-class
+  [goals](goals.spec.md), not a task kind (3.6).
 - **No deletion** of conversations or messages; archive only.
 - **Off by default.** Nothing runs or spends until an admin enables it
   ([single node](single-node.spec.md) 3.5, in spirit: it spends quota unasked).
@@ -257,16 +260,20 @@ Getting a first account, worker and orchestrator is the
   `actor_internal: true` when the agent belongs to the system pool, so the Events
   view can filter "what the internal orchestrator did".
 
-## 3.6 Goals come from conversations
+## 3.6 Goals and conversation task origins
 
-- A request in a conversation is the goal. Tasks the orchestrator creates while
-  working a conversation turn carry **`origin_conversation_id`** (nullable column on
-  `tasks`, set by the server from the turn the agent is in, not from a tool
-  argument). The turn is the one named by the `X-Argus-Chat-Turn` header when the
-  runtime sends it and it is live; otherwise the agent's single turn in flight,
-  else Updates; with several turns in flight and no header, none
+- Persistent, multi-task objectives live as first-class [goals](goals.spec.md)
+  attached to a project, while ad-hoc requests in chat still originate tasks
+  directly. Tasks the orchestrator creates while working a conversation turn
+  carry **`origin_conversation_id`** (nullable column on `tasks`, set by the
+  server from the turn the agent is in, not from a tool argument). The turn is
+  the one named by the `X-Argus-Chat-Turn` header when the runtime sends it and
+  it is live; otherwise the agent's single turn in flight, else Updates; with
+  several turns in flight and no header, none
   ([built-in orchestrator](builtin-orchestrator.spec.md) 3.6). Tasks created in
-  the Updates loop carry the Updates id.
+  the Updates loop carry the Updates id. A human message in chat can be promoted
+  to a goal draft via **Save as goal**, recording `origin_conversation_id` and
+  `origin_message_id` on the goal.
 - A thread lists the tasks it originated (chips with state). Task detail links back
   to its conversation.
 - External orchestrators and humans create tasks as today, with

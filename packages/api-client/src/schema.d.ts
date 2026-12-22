@@ -861,6 +861,68 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agents/me/goals/claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Claim Goal Assessment
+         * @description Long-poll via the in-process event bus for the next pending Automatic
+         *     goal assessment, reserving one cycle atomically.
+         */
+        get: operations["claim_goal_assessment_api_agents_me_goals_claim_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/me/goals/{goal_id}/cycles/{cycle_id}/finish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Finish Goal Cycle
+         * @description Finish, release, or abort a reserved goal cycle.
+         */
+        post: operations["finish_goal_cycle_api_agents_me_goals__goal_id__cycles__cycle_id__finish_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/me/goals/{goal_id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Goal Usage
+         * @description Record per-step model spend during a goal cycle against the shared
+         *     orchestrator daily budget.
+         */
+        post: operations["post_goal_usage_api_agents_me_goals__goal_id__usage_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agents/me/heartbeat": {
         parameters: {
             query?: never;
@@ -1714,6 +1776,311 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/goals/{goal_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Goal */
+        get: operations["get_goal_api_goals__goal_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Edit Goal Draft */
+        patch: operations["edit_goal_draft_api_goals__goal_id__patch"];
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/activate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Activate Goal */
+        post: operations["activate_goal_api_goals__goal_id__activate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel Goal */
+        post: operations["cancel_goal_api_goals__goal_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Compare Goal Spec
+         * @description Compare a spec goal's pinned revision with the latest commit on its ref.
+         */
+        get: operations["compare_goal_spec_api_goals__goal_id__compare_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Complete Goal */
+        post: operations["complete_goal_api_goals__goal_id__complete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/confirm-criteria": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm Goal Criteria
+         * @description Admin-only: confirm criteria as trusted operator requirements or withdraw.
+         */
+        post: operations["confirm_goal_criteria_api_goals__goal_id__confirm_criteria_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/criteria/{criterion_id}/verdict": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Review Goal Criterion */
+        post: operations["review_goal_criterion_api_goals__goal_id__criteria__criterion_id__verdict_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/escalate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Escalate Goal
+         * @description Open a human-audience goal decision in Inbox.
+         */
+        post: operations["escalate_goal_api_goals__goal_id__escalate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/evidence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Submit Goal Evidence */
+        post: operations["submit_goal_evidence_api_goals__goal_id__evidence_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Goal History */
+        get: operations["get_goal_history_api_goals__goal_id__history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/mode": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update Goal Mode
+         * @description Admin-only: switch mode while paused or extend cycle budget.
+         */
+        patch: operations["update_goal_mode_api_goals__goal_id__mode_patch"];
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Pause Goal */
+        post: operations["pause_goal_api_goals__goal_id__pause_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/reopen": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reopen Goal */
+        post: operations["reopen_goal_api_goals__goal_id__reopen_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resume Goal */
+        post: operations["resume_goal_api_goals__goal_id__resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/revisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Adopt Goal Revision
+         * @description Admin-only: adopt a new revision on a paused or draft goal.
+         */
+        post: operations["adopt_goal_revision_api_goals__goal_id__revisions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/tasks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Link Goal Task */
+        post: operations["link_goal_task_api_goals__goal_id__tasks_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/tasks/{task_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Unlink Goal Task */
+        delete: operations["unlink_goal_task_api_goals__goal_id__tasks__task_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/inbox": {
         parameters: {
             query?: never;
@@ -2341,8 +2708,9 @@ export interface paths {
          *     dependency, `to` the task waiting for it), read in one snapshot, at most 500
          *     nodes, newest first with their dependencies; `truncated` says some were left
          *     out. Archived tasks and tasks `succeeded` over 7 days ago with no unfinished
-         *     dependent are left out unless `include_done=true`. A dependency in another
-         *     project is a stub node. Workers only see tasks they have leased.
+         *     dependent are left out unless `include_done=true`. With `goal_id`, anchors
+         *     on the goal's linked tasks and their transitive dependencies (including tasks
+         *     past the 7-day done cutoff); workers get 403 on `goal_id`.
          */
         get: operations["get_task_graph_api_projects__name__task_graph_get"];
         put?: never;
@@ -2387,6 +2755,73 @@ export interface paths {
          *     this grants no write access and no credential reaches the caller.
          */
         post: operations["checkout_project_api_projects__slug__checkout_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{slug}/goals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Project Goals
+         * @description List a project's goals; completed and cancelled goals stay hidden unless
+         *     `include_closed=true`.
+         */
+        get: operations["list_project_goals_api_projects__slug__goals_get"];
+        put?: never;
+        /**
+         * Create Project Goal
+         * @description Create a new goal draft in a non-`global` project.
+         */
+        post: operations["create_project_goal_api_projects__slug__goals_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{slug}/goals/inspection-task": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Goal Inspection Task
+         * @description Create an explicit repository inspection task when the forge API cannot
+         *     serve a spec file (billed separately from subsequent goal automation).
+         */
+        post: operations["create_goal_inspection_task_api_projects__slug__goals_inspection_task_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{slug}/goals/preview-spec": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview Goal Spec
+         * @description Resolve ref to a commit and read a Markdown spec via PrChecker outside any
+         *     write transaction, proposing initial criteria deterministically.
+         */
+        post: operations["preview_goal_spec_api_projects__slug__goals_preview_spec_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4867,6 +5302,55 @@ export interface components {
             turn_id?: string | null;
             usage?: components["schemas"]["TurnUsage"] | null;
         };
+        /** AgentGoalClaim */
+        AgentGoalClaim: {
+            /** Cycle Budget */
+            cycle_budget: number;
+            /** Cycle Id */
+            cycle_id: string;
+            /** Cycle Number */
+            cycle_number: number;
+            goal: components["schemas"]["GoalDetail"];
+            /** Goal Version */
+            goal_version: number;
+            /** Pending Reasons */
+            pending_reasons?: string[];
+        };
+        /** AgentGoalCycleFinish */
+        AgentGoalCycleFinish: {
+            /** Failure Class */
+            failure_class?: string | null;
+            /** Failure Criterion Id */
+            failure_criterion_id?: string | null;
+            /**
+             * Had Model Spend
+             * @default false
+             */
+            had_model_spend?: boolean;
+            /**
+             * No Progress
+             * @default false
+             */
+            no_progress?: boolean;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "completed" | "waiting" | "blocked" | "dispatched" | "paused" | "aborted";
+            /** Pause Reason */
+            pause_reason?: string | null;
+            /**
+             * Summary
+             * @default
+             */
+            summary?: string;
+        };
+        /** AgentGoalUsageReport */
+        AgentGoalUsageReport: {
+            /** Cycle Id */
+            cycle_id: string;
+            usage: components["schemas"]["TurnUsage"];
+        };
         /** AgentHygiene */
         AgentHygiene: {
             /** Age Buckets */
@@ -6682,6 +7166,30 @@ export interface components {
             must_contain?: string[];
         };
         /**
+         * CriterionInput
+         * @description One proposed or authored acceptance criterion.
+         */
+        CriterionInput: {
+            /** Evidence Requirement */
+            evidence_requirement: string;
+            /**
+             * Human Only
+             * @default false
+             */
+            human_only?: boolean;
+            /** Id */
+            id?: string | null;
+            /** Outcome */
+            outcome: string;
+            /** Source Ref */
+            source_ref?: string | null;
+        };
+        /**
+         * CriterionStatus
+         * @enum {string}
+         */
+        CriterionStatus: "open" | "needs_review" | "verified";
+        /**
          * CustomConfig
          * @description The non-secret configuration of a `custom` account.
          */
@@ -8398,6 +8906,11 @@ export interface components {
          * @enum {string}
          */
         EvidenceClass: "recorded_metadata" | "receipt_only" | "current_read" | "unobserved" | "unknown";
+        /**
+         * EvidenceKind
+         * @enum {string}
+         */
+        EvidenceKind: "task_artifact" | "task_delivery" | "independent_review" | "human_observation" | "external_check";
         /** EvidenceRef */
         EvidenceRef: {
             /** Head Sha */
@@ -8955,6 +9468,599 @@ export interface components {
             /** Reason */
             reason: string;
         };
+        /** GoalActivate */
+        GoalActivate: {
+            /** Cycle Budget */
+            cycle_budget?: number | null;
+            /** Expected Version */
+            expected_version: number;
+            mode?: components["schemas"]["GoalMode"] | null;
+        };
+        /** GoalBlockingInfo */
+        GoalBlockingInfo: {
+            /** Blocking Task Ids */
+            blocking_task_ids?: string[];
+            /** Decision Ids */
+            decision_ids?: string[];
+            /** Reason */
+            reason: string;
+        };
+        /** GoalCancel */
+        GoalCancel: {
+            /** Expected Version */
+            expected_version: number;
+            /** Reason */
+            reason?: string | null;
+        };
+        /** GoalComplete */
+        GoalComplete: {
+            /** Expected Version */
+            expected_version: number;
+        };
+        /** GoalConfirmCriteria */
+        GoalConfirmCriteria: {
+            /** Confirmed */
+            confirmed: boolean;
+            /** Expected Version */
+            expected_version: number;
+        };
+        /** GoalCreate */
+        GoalCreate: {
+            /**
+             * Confirm Criteria
+             * @default false
+             */
+            confirm_criteria?: boolean;
+            /** Criteria */
+            criteria: components["schemas"]["CriterionInput"][];
+            /**
+             * Cycle Budget
+             * @default 6
+             */
+            cycle_budget?: number;
+            /** @default track_only */
+            mode?: components["schemas"]["GoalMode"];
+            /** Origin Conversation Id */
+            origin_conversation_id?: string | null;
+            /** Origin Message Id */
+            origin_message_id?: string | null;
+            source: components["schemas"]["GoalSource"];
+            /** Title */
+            title: string;
+        };
+        /** GoalCriterion */
+        GoalCriterion: {
+            /** Evidence Requirement */
+            evidence_requirement: string;
+            /** Goal Id */
+            goal_id: string;
+            /**
+             * Human Only
+             * @default false
+             */
+            human_only?: boolean;
+            /** Id */
+            id: string;
+            /** Linked Task Ids */
+            linked_task_ids?: string[];
+            /** Outcome */
+            outcome: string;
+            /** Position */
+            position: number;
+            /** Revision */
+            revision: number;
+            /** Source Ref */
+            source_ref?: string | null;
+            status: components["schemas"]["CriterionStatus"];
+            /** Tested Revision */
+            tested_revision?: string | null;
+            /** Verdict Rationale */
+            verdict_rationale?: string | null;
+            /** Verified At */
+            verified_at?: string | null;
+            /** Verified By */
+            verified_by?: string | null;
+            /** Verified Evidence Id */
+            verified_evidence_id?: string | null;
+            /** Verified Revision */
+            verified_revision?: number | null;
+        };
+        /** GoalCriterionVerdictCreate */
+        GoalCriterionVerdictCreate: {
+            /** Evidence Id */
+            evidence_id?: string | null;
+            /** Rationale */
+            rationale: string;
+            /** Tested Revision */
+            tested_revision?: string | null;
+            verdict: components["schemas"]["VerdictKind"];
+        };
+        /** GoalDecisionRef */
+        GoalDecisionRef: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Id */
+            id: string;
+            /** Question */
+            question: string;
+            /** State */
+            state: string;
+        };
+        /** GoalDetail */
+        GoalDetail: {
+            /** Activated At */
+            activated_at?: string | null;
+            blocking?: components["schemas"]["GoalBlockingInfo"] | null;
+            /** Cancelled At */
+            cancelled_at?: string | null;
+            /** Completed At */
+            completed_at?: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Criteria */
+            criteria?: components["schemas"]["GoalCriterion"][];
+            /** Criteria Confirmed */
+            criteria_confirmed: boolean;
+            /** Criteria Confirmed At */
+            criteria_confirmed_at?: string | null;
+            /** Criteria Confirmed By */
+            criteria_confirmed_by?: string | null;
+            /** Cycle Budget */
+            cycle_budget: number;
+            /** Cycles Used */
+            cycles_used: number;
+            /** Evidence */
+            evidence?: components["schemas"]["GoalEvidence"][];
+            final_report?: components["schemas"]["GoalFinalReport"] | null;
+            /** Id */
+            id: string;
+            idle_reason?: components["schemas"]["IdleReason"] | null;
+            /** Latest Change */
+            latest_change?: string | null;
+            mode: components["schemas"]["GoalMode"];
+            /** Needs Review Count */
+            needs_review_count: number;
+            /** Next Action */
+            next_action?: string | null;
+            /** Open Count */
+            open_count: number;
+            /** Open Decisions */
+            open_decisions?: components["schemas"]["GoalDecisionRef"][];
+            /** Origin Conversation Id */
+            origin_conversation_id?: string | null;
+            /** Pause Reason */
+            pause_reason?: string | null;
+            /** Project */
+            project: string;
+            /** Revision */
+            revision: number;
+            /** Revisions */
+            revisions?: components["schemas"]["GoalRevision"][];
+            source: components["schemas"]["GoalSource"];
+            state: components["schemas"]["GoalState"];
+            /** Tasks */
+            tasks?: components["schemas"]["GoalTaskLink"][];
+            /** Title */
+            title: string;
+            /** Total Criteria */
+            total_criteria: number;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Verdicts */
+            verdicts?: components["schemas"]["GoalVerdict"][];
+            /** Verified Count */
+            verified_count: number;
+            /** Version */
+            version: number;
+        };
+        /** GoalDraftEdit */
+        GoalDraftEdit: {
+            /** Criteria */
+            criteria?: components["schemas"]["CriterionInput"][] | null;
+            /** Cycle Budget */
+            cycle_budget?: number | null;
+            /** Expected Version */
+            expected_version: number;
+            mode?: components["schemas"]["GoalMode"] | null;
+            source?: components["schemas"]["GoalSource"] | null;
+            /** Title */
+            title?: string | null;
+        };
+        /** GoalEscalateCreate */
+        GoalEscalateCreate: {
+            /** Criterion Ids */
+            criterion_ids?: string[];
+            /** Options */
+            options?: string[] | null;
+            /** Question */
+            question: string;
+        };
+        /** GoalEvidence */
+        GoalEvidence: {
+            /** Artifact Id */
+            artifact_id?: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Criterion Ids */
+            criterion_ids: string[];
+            /** Goal Id */
+            goal_id: string;
+            /** Id */
+            id: string;
+            kind: components["schemas"]["EvidenceKind"];
+            /** Reference */
+            reference?: string | null;
+            /** Revision */
+            revision: number;
+            /** Submitted By */
+            submitted_by: string;
+            /** Summary */
+            summary: string;
+            /** Task Id */
+            task_id?: string | null;
+            /** Tested Revision */
+            tested_revision?: string | null;
+        };
+        /** GoalEvidenceCreate */
+        GoalEvidenceCreate: {
+            /** Artifact Id */
+            artifact_id?: string | null;
+            /** Criterion Ids */
+            criterion_ids: string[];
+            kind: components["schemas"]["EvidenceKind"];
+            /** Reference */
+            reference?: string | null;
+            /** Summary */
+            summary: string;
+            /** Task Id */
+            task_id?: string | null;
+            /** Tested Revision */
+            tested_revision?: string | null;
+        };
+        /** GoalFinalReport */
+        GoalFinalReport: {
+            /**
+             * Completed At
+             * Format: date-time
+             */
+            completed_at: string;
+            /** Completed By */
+            completed_by: string;
+            /** Criteria */
+            criteria: components["schemas"]["GoalCriterion"][];
+            /** Evidence */
+            evidence: components["schemas"]["GoalEvidence"][];
+            /** Revision */
+            revision: number;
+            source: components["schemas"]["GoalSource"];
+            /** Verdicts */
+            verdicts: components["schemas"]["GoalVerdict"][];
+        };
+        /** GoalHistoryEntry */
+        GoalHistoryEntry: {
+            /** Actor */
+            actor: string;
+            /**
+             * At
+             * Format: date-time
+             */
+            at: string;
+            /** Data */
+            data?: {
+                [key: string]: unknown;
+            };
+            /** Id */
+            id: number;
+            /** Kind */
+            kind: string;
+            /** Revision */
+            revision?: number | null;
+        };
+        /** GoalHistoryPage */
+        GoalHistoryPage: {
+            /** Items */
+            items: components["schemas"]["GoalHistoryEntry"][];
+        };
+        /** GoalInspectionTaskRequest */
+        GoalInspectionTaskRequest: {
+            /** Path */
+            path: string;
+            /** Ref */
+            ref?: string | null;
+            /** Section */
+            section?: string | null;
+        };
+        /**
+         * GoalLinkProvenance
+         * @enum {string}
+         */
+        GoalLinkProvenance: "launched_by_goal" | "linked_existing";
+        /** GoalList */
+        GoalList: {
+            /** Items */
+            items: components["schemas"]["GoalSummary"][];
+        };
+        /**
+         * GoalMode
+         * @enum {string}
+         */
+        GoalMode: "track_only" | "automatic";
+        /** GoalModeUpdate */
+        GoalModeUpdate: {
+            /** Cycle Budget */
+            cycle_budget?: number | null;
+            /** Expected Version */
+            expected_version: number;
+            mode?: components["schemas"]["GoalMode"] | null;
+        };
+        /** GoalPause */
+        GoalPause: {
+            /** Expected Version */
+            expected_version: number;
+            /** Reason */
+            reason?: string | null;
+        };
+        /** GoalReopen */
+        GoalReopen: {
+            /** Criterion Ids */
+            criterion_ids?: string[];
+            /** Expected Version */
+            expected_version: number;
+            /** Reason */
+            reason?: string | null;
+        };
+        /** GoalResume */
+        GoalResume: {
+            /** Cycle Budget */
+            cycle_budget?: number | null;
+            /** Expected Version */
+            expected_version: number;
+        };
+        /** GoalRevision */
+        GoalRevision: {
+            /** Confirmed At */
+            confirmed_at?: string | null;
+            /** Confirmed By */
+            confirmed_by?: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Criteria Confirmed */
+            criteria_confirmed: boolean;
+            /** Criteria Count */
+            criteria_count: number;
+            /** Note */
+            note?: string | null;
+            /** Revision */
+            revision: number;
+            source: components["schemas"]["GoalSource"];
+        };
+        /** GoalRevisionCreate */
+        GoalRevisionCreate: {
+            /** Confirm Criteria */
+            confirm_criteria?: boolean | null;
+            /** Criteria */
+            criteria: components["schemas"]["CriterionInput"][];
+            /** Expected Version */
+            expected_version: number;
+            /** Note */
+            note?: string | null;
+            source?: components["schemas"]["GoalSource"] | null;
+            /** Title */
+            title?: string | null;
+        };
+        /**
+         * GoalSource
+         * @description Pinned source of truth for a goal: either a repository Markdown spec or text.
+         */
+        GoalSource: {
+            /** Commit Sha */
+            commit_sha?: string | null;
+            /** Excerpt */
+            excerpt?: string | null;
+            /** Excluded Sections */
+            excluded_sections?: string[];
+            kind: components["schemas"]["GoalSourceKind"];
+            /** Objective */
+            objective?: string | null;
+            /** Path */
+            path?: string | null;
+            /** Ref */
+            ref?: string | null;
+            /** Section */
+            section?: string | null;
+        };
+        /**
+         * GoalSourceKind
+         * @enum {string}
+         */
+        GoalSourceKind: "spec" | "text";
+        /** GoalSpecCompareResponse */
+        GoalSpecCompareResponse: {
+            /**
+             * Changed
+             * @default false
+             */
+            changed?: boolean;
+            /**
+             * Diff
+             * @default
+             */
+            diff?: string;
+            /** Error */
+            error?: string | null;
+            /** Latest Commit */
+            latest_commit?: string | null;
+            /** Latest Excerpt */
+            latest_excerpt?: string | null;
+            /** Latest Excluded Sections */
+            latest_excluded_sections?: string[];
+            /** Latest Ref */
+            latest_ref?: string | null;
+            /** Pinned Commit */
+            pinned_commit?: string | null;
+            /** Proposed Criteria */
+            proposed_criteria?: components["schemas"]["CriterionInput"][];
+        };
+        /** GoalSpecPreviewRequest */
+        GoalSpecPreviewRequest: {
+            /** Path */
+            path: string;
+            /** Ref */
+            ref?: string | null;
+            /** Section */
+            section?: string | null;
+        };
+        /** GoalSpecPreviewResponse */
+        GoalSpecPreviewResponse: {
+            /**
+             * Can Request Inspection Task
+             * @default false
+             */
+            can_request_inspection_task?: boolean;
+            /** Commit Sha */
+            commit_sha?: string | null;
+            /** Error */
+            error?: string | null;
+            /** Excerpt */
+            excerpt?: string | null;
+            /** Excluded Sections */
+            excluded_sections?: string[];
+            /** Ok */
+            ok: boolean;
+            /** Path */
+            path: string;
+            /** Proposed Criteria */
+            proposed_criteria?: components["schemas"]["CriterionInput"][];
+            /** Ref */
+            ref?: string | null;
+            /** Section */
+            section?: string | null;
+        };
+        /**
+         * GoalState
+         * @enum {string}
+         */
+        GoalState: "draft" | "active" | "paused" | "completed" | "cancelled";
+        /** GoalSummary */
+        GoalSummary: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Criteria Confirmed */
+            criteria_confirmed: boolean;
+            /** Cycle Budget */
+            cycle_budget: number;
+            /** Cycles Used */
+            cycles_used: number;
+            /** Id */
+            id: string;
+            idle_reason?: components["schemas"]["IdleReason"] | null;
+            /** Latest Change */
+            latest_change?: string | null;
+            mode: components["schemas"]["GoalMode"];
+            /** Needs Review Count */
+            needs_review_count: number;
+            /** Next Action */
+            next_action?: string | null;
+            /** Open Count */
+            open_count: number;
+            /** Origin Conversation Id */
+            origin_conversation_id?: string | null;
+            /** Pause Reason */
+            pause_reason?: string | null;
+            /** Project */
+            project: string;
+            /** Revision */
+            revision: number;
+            state: components["schemas"]["GoalState"];
+            /** Title */
+            title: string;
+            /** Total Criteria */
+            total_criteria: number;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Verified Count */
+            verified_count: number;
+            /** Version */
+            version: number;
+        };
+        /** GoalTaskLink */
+        GoalTaskLink: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Criterion Ids */
+            criterion_ids?: string[];
+            /** Linked By */
+            linked_by: string;
+            provenance: components["schemas"]["GoalLinkProvenance"];
+            /** Task Id */
+            task_id: string;
+            /** Task State */
+            task_state?: string | null;
+            /** Task Title */
+            task_title?: string | null;
+        };
+        /** GoalTaskLinkCreate */
+        GoalTaskLinkCreate: {
+            /** Criterion Ids */
+            criterion_ids?: string[];
+            /** @default linked_existing */
+            provenance?: components["schemas"]["GoalLinkProvenance"];
+            /** Task Id */
+            task_id: string;
+        };
+        /** GoalVerdict */
+        GoalVerdict: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Criterion Id */
+            criterion_id: string;
+            /** Evidence Id */
+            evidence_id?: string | null;
+            /** Goal Id */
+            goal_id: string;
+            /** Id */
+            id: string;
+            /** Rationale */
+            rationale: string;
+            /** Reviewer */
+            reviewer: string;
+            /** Revision */
+            revision: number;
+            /** Tested Revision */
+            tested_revision?: string | null;
+            verdict: components["schemas"]["VerdictKind"];
+        };
         /** GraphEdge */
         GraphEdge: {
             /** From */
@@ -8970,6 +10076,8 @@ export interface components {
             failed_dependencies: string[];
             /** Id */
             id: string;
+            /** In Goal */
+            in_goal?: boolean | null;
             /** Kind */
             kind: string;
             /** Priority */
@@ -9196,6 +10304,11 @@ export interface components {
             /** Lost Holding Claims */
             lost_holding_claims: number;
         };
+        /**
+         * IdleReason
+         * @enum {string}
+         */
+        IdleReason: "waiting" | "blocked";
         /** ImageChoice */
         ImageChoice: {
             /** Capabilities */
@@ -14523,6 +15636,27 @@ export interface components {
             /** Expected Version */
             expected_version: string;
         };
+        /** TaskGoalCriterionRef */
+        TaskGoalCriterionRef: {
+            /** Id */
+            id: string;
+            /** Outcome */
+            outcome: string;
+            status: components["schemas"]["CriterionStatus"];
+        };
+        /** TaskGoalLink */
+        TaskGoalLink: {
+            /** Criteria */
+            criteria?: components["schemas"]["TaskGoalCriterionRef"][];
+            /** Goal Id */
+            goal_id: string;
+            /** Goal Project */
+            goal_project: string;
+            goal_state: components["schemas"]["GoalState"];
+            /** Goal Title */
+            goal_title: string;
+            provenance: components["schemas"]["GoalLinkProvenance"];
+        };
         /** TaskGraph */
         TaskGraph: {
             /** Edges */
@@ -14734,6 +15868,8 @@ export interface components {
              * @enum {string}
              */
             forge_review: "required" | "off";
+            /** Goal Links */
+            goal_links?: components["schemas"]["TaskGoalLink"][];
             /** Harness Account */
             harness_account?: string | null;
             harness_model?: components["schemas"]["HarnessModel"] | null;
@@ -15349,6 +16485,11 @@ export interface components {
             /** Error Type */
             type: string;
         };
+        /**
+         * VerdictKind
+         * @enum {string}
+         */
+        VerdictKind: "verify" | "reject" | "revoke";
         /**
          * Verification
          * @description Whether the stored bytes are the ones uploaded. Says nothing about whether
@@ -17687,6 +18828,106 @@ export interface operations {
             };
         };
     };
+    claim_goal_assessment_api_agents_me_goals_claim_get: {
+        parameters: {
+            query?: {
+                wait_s?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentGoalClaim"] | null;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    finish_goal_cycle_api_agents_me_goals__goal_id__cycles__cycle_id__finish_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+                cycle_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentGoalCycleFinish"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_goal_usage_api_agents_me_goals__goal_id__usage_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentGoalUsageReport"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatUsageAck"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     heartbeat_api_agents_me_heartbeat_post: {
         parameters: {
             query?: never;
@@ -19082,6 +20323,624 @@ export interface operations {
             };
         };
     };
+    get_goal_api_goals__goal_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    edit_goal_draft_api_goals__goal_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalDraftEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    activate_goal_api_goals__goal_id__activate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalActivate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_goal_api_goals__goal_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalCancel"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    compare_goal_spec_api_goals__goal_id__compare_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalSpecCompareResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    complete_goal_api_goals__goal_id__complete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalComplete"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_goal_criteria_api_goals__goal_id__confirm_criteria_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalConfirmCriteria"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    review_goal_criterion_api_goals__goal_id__criteria__criterion_id__verdict_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+                criterion_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalCriterionVerdictCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    escalate_goal_api_goals__goal_id__escalate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalEscalateCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDecisionRef"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    submit_goal_evidence_api_goals__goal_id__evidence_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalEvidenceCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalEvidence"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_goal_history_api_goals__goal_id__history_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalHistoryPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_goal_mode_api_goals__goal_id__mode_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalModeUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    pause_goal_api_goals__goal_id__pause_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalPause"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reopen_goal_api_goals__goal_id__reopen_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalReopen"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resume_goal_api_goals__goal_id__resume_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalResume"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    adopt_goal_revision_api_goals__goal_id__revisions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalRevisionCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    link_goal_task_api_goals__goal_id__tasks_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalTaskLinkCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unlink_goal_task_api_goals__goal_id__tasks__task_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     inbox_api_inbox_get: {
         parameters: {
             query?: {
@@ -20161,6 +22020,7 @@ export interface operations {
         parameters: {
             query?: {
                 include_done?: boolean;
+                goal_id?: string | null;
             };
             header?: never;
             path: {
@@ -20247,6 +22107,144 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProjectCheckout"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_project_goals_api_projects__slug__goals_get: {
+        parameters: {
+            query?: {
+                include_closed?: boolean;
+            };
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_project_goal_api_projects__slug__goals_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_goal_inspection_task_api_projects__slug__goals_inspection_task_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalInspectionTaskRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Task"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_goal_spec_api_projects__slug__goals_preview_spec_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalSpecPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalSpecPreviewResponse"];
                 };
             };
             /** @description Validation Error */

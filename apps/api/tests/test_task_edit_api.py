@@ -27,6 +27,7 @@ _TASK_READ_EXTRA = frozenset(
         "merge",
         "forge_review",
         "pr_gate",
+        "goal_links",
     }
 )
 

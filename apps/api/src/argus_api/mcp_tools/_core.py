@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 import httpx2 as httpx
 from argus_core.auth import Scope
 from argus_core.conversations import CHAT_TURN_HEADER
+from argus_core.goals import GOAL_CYCLE_HEADER
 from argus_core.logging import current_req_id, log_context
 from fastapi import FastAPI
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
@@ -331,6 +332,9 @@ async def _call(
     turn = (ctx.headers or {}).get(CHAT_TURN_HEADER.lower())
     if turn:
         headers = {CHAT_TURN_HEADER: turn, **(headers or {})}
+    goal_cycle = (ctx.headers or {}).get(GOAL_CYCLE_HEADER.lower())
+    if goal_cycle:
+        headers = {GOAL_CYCLE_HEADER: goal_cycle, **(headers or {})}
     req_id = current_req_id()
     if req_id:
         headers = {"X-Request-ID": req_id, **(headers or {})}

@@ -382,6 +382,10 @@ async def _next_claimable(
         ).value
     )
     live = ts(now - TURN_TIMEOUT)
+    from argus_api.goals.cycles import live_goal_cycle_count
+
+    live_goals = await live_goal_cycle_count(conn, now)
+    chat_limit = max(0, limit - live_goals)
     async with conn.execute(
         "SELECT m.* FROM messages m"
         " JOIN conversations c ON c.id = m.conversation_id"
@@ -392,7 +396,7 @@ async def _next_claimable(
         "   FROM messages d JOIN conversations dc ON dc.id = d.conversation_id"
         "   WHERE d.state = 'delivered' AND d.delivered_at > ? AND dc.kind = 'chat'))"
         " ORDER BY m.created_at, m.id LIMIT 1",
-        (live, limit, live),
+        (live, chat_limit, live),
     ) as cur:
         return await cur.fetchone()
 
@@ -819,7 +823,10 @@ async def record_step_usage(
 async def daily_spend_usd(
     conn: aiosqlite.Connection, now: datetime
 ) -> tuple[float, bool]:
-    """Spend since 00:00 UTC and whether any unpriced/unknown rows exist today."""
+    """Spend since 00:00 UTC across chat turns and goal cycles, plus whether any
+    unpriced/unknown rows exist today."""
+    from argus_api.goals.cycles import daily_goal_spend_usd
+
     day_start = now.strftime("%Y-%m-%dT00:00:00+00:00")
     async with conn.execute(
         "SELECT coalesce(sum(cost_usd), 0),"
@@ -829,7 +836,8 @@ async def daily_spend_usd(
     ) as cur:
         row = await cur.fetchone()
     assert row is not None
-    return float(row[0]), bool(row[1])
+    goal_spend, goal_unpriced = await daily_goal_spend_usd(conn, now)
+    return float(row[0]) + goal_spend, bool(row[1]) or goal_unpriced
 
 
 async def daily_cap_reached(conn: aiosqlite.Connection, now: datetime, path) -> bool:

@@ -290,12 +290,19 @@ async def create_task(
     x_argus_chat_turn: Annotated[
         str | None, Header(min_length=1, max_length=80, include_in_schema=False)
     ] = None,
+    x_argus_goal_cycle: Annotated[
+        str | None, Header(min_length=1, max_length=80, include_in_schema=False)
+    ] = None,
 ) -> Task:
     """Orchestrators and admins create any task; workers only subtasks of a task
     they hold. Past the per-agent hourly limit, an agent's new tasks wait for
     human approval (a `policy` decision) instead of being refused. A retry with
     the same `Idempotency-Key` and body returns the task the first call created;
     the same key with another body is 409 `idempotency_key_reused`."""
+    import hashlib
+
+    from argus_api.goals import fencing as goal_fencing
+
     if body.integrations and caller.scope is not Scope.ADMIN:
         # A credential grant is an operator decision (integrations spec 3.6).
         raise ForbiddenError(
@@ -305,8 +312,21 @@ async def create_task(
     as_worker = caller.agent_id if caller.scope is Scope.WORKER else None
     limit = settings.max_tasks_per_agent_hour
     hourly_limit = limit if caller.agent_id is not None and limit > 0 else None
+    digest = hashlib.sha256(
+        body.model_dump_json(exclude_unset=True).encode()
+    ).hexdigest()
     async with db.write() as tx:
-        return await service.create_task(
+        live_cycle, dedup_task_id = await goal_fencing.check_create_dispatch(
+            tx.conn,
+            tx.now,
+            caller,
+            x_argus_goal_cycle,
+            project=body.project,
+            digest=digest,
+        )
+        if dedup_task_id is not None:
+            return await service.get_task(tx.conn, dedup_task_id)
+        task = await service.create_task(
             tx,
             body,
             caller.actor,
@@ -316,6 +336,11 @@ async def create_task(
             chat_turn=x_argus_chat_turn,
             dsh_enabled=settings.dsh_enabled,
         )
+        if live_cycle is not None:
+            await goal_fencing.record_create_dispatch(
+                tx, live_cycle, task.id, digest, caller.actor
+            )
+        return task
 
 
 @router.get("/queue")
@@ -626,7 +651,9 @@ async def get_task(
 ) -> views.TaskRead:
     async with db.snapshot() as snap:
         await require_task_readable(snap.conn, caller, task_id)
-        return await views.read_task(snap.conn, task_id, snap.now)
+        return await views.read_task(
+            snap.conn, task_id, snap.now, include_goals=caller.scope is not Scope.WORKER
+        )
 
 
 @router.get("/{task_id}/reviews")
@@ -1078,9 +1105,20 @@ async def block_task(
 
 @router.post("/{task_id}/unblock")
 async def unblock_task(
-    task_id: str, db: DbDep, caller: ManagerDep, reset_execution_route: bool = False
+    task_id: str,
+    db: DbDep,
+    caller: ManagerDep,
+    reset_execution_route: bool = False,
+    x_argus_goal_cycle: Annotated[
+        str | None, Header(min_length=1, max_length=80, include_in_schema=False)
+    ] = None,
 ) -> Task:
+    from argus_api.goals import fencing as goal_fencing
+
     async with db.write() as tx:
+        await goal_fencing.check_and_record_release_dispatch(
+            tx, caller, x_argus_goal_cycle, task_id=task_id, kind="unblock_task"
+        )
         task = await service.unblock(tx, task_id, caller.actor)
         if reset_execution_route:
             await execution_routes.reset(tx, task_id, caller.actor)
@@ -1095,13 +1133,21 @@ async def retry_task(
     caller: ManagerDep,
     body: RetryOverrides | None = None,
     reset_execution_route: bool = False,
+    x_argus_goal_cycle: Annotated[
+        str | None, Header(min_length=1, max_length=80, include_in_schema=False)
+    ] = None,
 ) -> Task:
     """Return a `failed` task to `ready` with a fresh window of attempts (409
     `task_not_failed` otherwise). The optional body overrides harness_model,
     executor_model, account_providers, difficulty, deliverable, priority and
     budget_usd in the same transaction, with the edit rules; any other key is 422
     `immutable_field`, an invalid value 422, and a refused retry writes nothing."""
+    from argus_api.goals import fencing as goal_fencing
+
     async with db.write() as tx:
+        await goal_fencing.check_and_record_release_dispatch(
+            tx, caller, x_argus_goal_cycle, task_id=task_id, kind="retry_task"
+        )
         task = await service.retry(
             tx, task_id, caller.actor, body, dsh_enabled=settings.dsh_enabled
         )
@@ -1368,13 +1414,19 @@ async def force_accept_task(
     request: Request,
     db: DbDep,
     caller: ManagerDep,
+    x_argus_goal_cycle: Annotated[
+        str | None, Header(min_length=1, max_length=80, include_in_schema=False)
+    ] = None,
 ) -> Task:
     """Owner action: end a non-terminal task as `succeeded` with the disposition
     `force_accepted` and the required reason, skipping review and deliverable
     gates. Releases an active claim without a failure, cancels open decisions and
     review children, and never writes to the forge. A terminal task answers 409
     `task_not_open` and changes nothing."""
+    from argus_api.goals import fencing as goal_fencing
     from argus_api.orchestrator import require_not_internal_orchestrator
+
+    goal_fencing.refuse_restricted(x_argus_goal_cycle, action="force_accept_task")
 
     forge = None
     async with db.read() as conn:

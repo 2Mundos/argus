@@ -273,6 +273,9 @@ async def _apply(
     from argus_api.tasks import delivery_process
 
     await delivery_process.refresh_stored(tx, row["id"])
+    from argus_api.goals import cycles as goal_cycles
+
+    await goal_cycles.on_linked_task_transition(tx, row["id"], new, data)
     return new
 
 

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-05
-updated: 2026-12-14
+updated: 2026-12-22
 ---
 
 # Task graph
@@ -28,17 +28,23 @@ which chains are blocked and by what.
 
 ## 3.1 API
 
-- `GET /api/projects/{name}/task-graph?include_done=` (any dashboard caller;
-  workers only see tasks they leased, as on the task list; `404` for an unknown
-  project, `403 project_scope` for a worker with no lease in it) → MCP
-  `get_task_graph(project, include_done?)`, listed to orchestrators and admins.
-  Both call one service function (`tasks/graph.py`).
+- `GET /api/projects/{name}/task-graph?include_done=&goal_id=` (any dashboard
+  caller; workers only see tasks they leased, as on the task list; `404` for an
+  unknown project, `403 project_scope` for a worker with no lease in it, and
+  `403` for workers when `goal_id` is supplied) → MCP
+  `get_task_graph(project, include_done?, goal_id?)`, listed to orchestrators
+  and admins. Both call one service function (`tasks/graph.py`).
 - Response: `nodes` (id, title, state, kind, priority, block_reason,
-  `failed_dependencies`, `project`) and `edges` (`{from: depends_on_id, to:
-  task_id}`), read in one snapshot. `failed_dependencies` lists a `pending`
-  node's `failed` or `cancelled` dependencies (as in the inbox); other nodes
-  have none. Nodes are ordered by `created_at`, then id; edges by `from`, then
-  `to`.
+  `failed_dependencies`, `project`, `in_goal`) and `edges` (`{from:
+  depends_on_id, to: task_id}`), read in one snapshot. When `goal_id` is set,
+  the selection anchors on tasks linked to that goal and their transitive
+  dependencies (ignoring the 7-day done cutoff so completed goal work remains
+  visible, while preserving the 500-node cap), setting `in_goal: true` on
+  goal-linked tasks and `in_goal: false` on dependency nodes outside the goal
+  ([goals](goals.spec.md) §3.1). Without `goal_id`, `in_goal` is `null`.
+  `failed_dependencies` lists a `pending` node's `failed` or `cancelled`
+  dependencies (as in the inbox); other nodes have none. Nodes are ordered by
+  `created_at`, then id; edges by `from`, then `to`.
 - Selection: the project's non-archived tasks, newest first, each added with its
   dependencies inside the project (transitively), so no edge points at a missing
   node. At most 500 nodes. The first task whose dependencies do not fit in what

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-04
-updated: 2026-12-16
+updated: 2026-12-22
 ---
 
 # Built-in Orchestrator Runtime
@@ -413,14 +413,22 @@ requires it.
   Anthropic; a result body starting with `ERROR` for OpenAI-compatible
   providers). Each call has the client timeout of 60 s. `wait_for_events` waits at
   most 30 s, so it fits.
-- **Origin of created tasks.** `mcp_server._call` forwards `X-Argus-Chat-Turn` to
-  REST. `task_origin` uses it when it names a turn whose claimed message is
-  `delivered` and younger than `TURN_TIMEOUT`, and takes that turn's conversation.
-  Otherwise it falls back to today's inference. Tasks created by the built-in
-  therefore carry the right `origin_conversation_id` even with several turns in
-  flight. Today's inference gives none in that case. A caller that is not the
-  system pool's agent is ignored, as before. The header is transport metadata from
-  the runtime, never a tool argument the model can set.
+- **Origin of created tasks and goal turns.** `mcp_server._call` forwards
+  `X-Argus-Chat-Turn` and `X-Argus-Goal-Cycle` to REST. `task_origin` uses
+  `X-Argus-Chat-Turn` when it names a turn whose claimed message is `delivered`
+  and younger than `TURN_TIMEOUT`, and takes that turn's conversation. Otherwise
+  it falls back to today's inference. Tasks created by the built-in therefore
+  carry the right `origin_conversation_id` even with several turns in flight.
+  For automatic [goal](goals.spec.md) assessments, a concurrent claim loop polls
+  `GET /agents/me/goals/claim`, runs the turn with `X-Argus-Goal-Cycle` on every
+  tool call (excluding `create_task_draft`, `publish_task_drafts`, `run_routine`
+  and `force_accept_task`, which the server also refuses with `403
+  goal_turn_restricted`), reports step usage to
+  `POST /agents/me/goals/{id}/usage` against the shared daily budget, and
+  finishes via `POST /agents/me/goals/{id}/cycles/{cycle_id}/finish`. The compact
+  goal tools (`list_goals`, `get_goal`, `manage_goal`, `review_goal_criterion`)
+  are included in the core tool profile. Both headers are transport metadata
+  from the runtime, never tool arguments the model can set.
 
 ## 3.7 The turn
 

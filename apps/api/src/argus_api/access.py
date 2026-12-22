@@ -130,6 +130,11 @@ async def require_decision_readable(
         row = await cur.fetchone()
     if row is None:
         return  # let the store raise not_found
+    if row["subject_type"] == "goal":
+        raise ForbiddenError(
+            "workers may not read goal decisions",
+            code="worker_forbidden",
+        )
     if row["subject_type"] == "task":
         if not await has_leased_task(conn, agent_id, row["subject_id"]):
             raise ForbiddenError(

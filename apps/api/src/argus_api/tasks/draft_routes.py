@@ -19,9 +19,19 @@ router = APIRouter(prefix="/task-drafts", tags=["task-drafts"])
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
-async def create_draft(body: TaskDraftBody, db: DbDep, caller: ManagerDep) -> TaskDraft:
+async def create_draft(
+    body: TaskDraftBody,
+    db: DbDep,
+    caller: ManagerDep,
+    x_argus_goal_cycle: Annotated[
+        str | None, Header(min_length=1, max_length=80, include_in_schema=False)
+    ] = None,
+) -> TaskDraft:
     """Save a task definition that nothing can claim until it is published. Field
     rules are the task's; title, spec, acceptance and project may wait for publish."""
+    from argus_api.goals import fencing as goal_fencing
+
+    goal_fencing.refuse_restricted(x_argus_goal_cycle, action="create_task_draft")
     async with db.write() as tx:
         return await drafts.create_draft(tx, body, caller.actor)
 
@@ -42,11 +52,17 @@ async def publish_drafts(
     x_argus_chat_turn: Annotated[
         str | None, Header(min_length=1, max_length=80, include_in_schema=False)
     ] = None,
+    x_argus_goal_cycle: Annotated[
+        str | None, Header(min_length=1, max_length=80, include_in_schema=False)
+    ] = None,
 ) -> PublishResult:
     """Validate drafts and create their tasks in one transaction. `atomic` (the
     default) publishes all or none; `partial` publishes each valid draft and reports
     the others. In-batch `depends_on_drafts` become the new task ids. A repeat with
     the same `idempotency_key` and request returns the stored answer."""
+    from argus_api.goals import fencing as goal_fencing
+
+    goal_fencing.refuse_restricted(x_argus_goal_cycle, action="publish_task_drafts")
     limit = settings.max_tasks_per_agent_hour
     hourly_limit = limit if caller.agent_id is not None and limit > 0 else None
     async with db.write() as tx:

@@ -304,8 +304,14 @@ function QuietClaimCard({ item, onOpenTask }: { item: InboxItem; onOpenTask: () 
   );
 }
 
-/** Task subjects get "<Project> - <title>"; the project is not on the decision, so it is looked up. */
-function DecisionSubject({ decision }: { decision: DecisionDetail }) {
+/** Task subjects get "<Project> - <title>"; goal subjects link straight to the goal. */
+function DecisionSubject({
+  decision,
+  project,
+}: {
+  decision: DecisionDetail;
+  project?: string | null;
+}) {
   const isTask = decision.subject_type === "task" && decision.subject_title != null;
   const { data: task } = useLiveData(
     (signal) =>
@@ -320,6 +326,15 @@ function DecisionSubject({ decision }: { decision: DecisionDetail }) {
     [decision.subject_id],
   );
   if (isTask && task) return <TaskLabel title={task.title} project={task.project} />;
+  if (decision.subject_type === "goal" && project) {
+    return (
+      <a
+        href={`#projects/${encodeURIComponent(project)}/goals/${encodeURIComponent(decision.subject_id)}`}
+      >
+        {decision.subject_title ?? shortId(decision.subject_id)}
+      </a>
+    );
+  }
   return <>{decision.subject_title ?? shortId(decision.subject_id)}</>;
 }
 
@@ -378,7 +393,7 @@ function DecisionCard(props: {
         <span className="muted small">
           for {decision.audience} · {decision.subject_type.replace("knowledge_", "")}{" "}
           <strong>
-            <DecisionSubject decision={decision} />
+            <DecisionSubject decision={decision} project={item.project} />
           </strong>{" "}
           · <DateChip at={decision.created_at} /> by {actor(decision.requested_by)}
         </span>

@@ -454,6 +454,9 @@ def _effects(decision: Decision) -> list[Effect] | Literal["unknown"]:
             for o in decision.options or []
         ]
 
+    if kind is DecisionKind.QUESTION and subject == "goal":
+        effect = "records the answer on the goal and wakes an active Automatic goal"
+        return [Effect(choice=o, effect=effect) for o in decision.options or ["text"]]
     if kind is DecisionKind.QUESTION and subject == "task":
         effect = (
             "the answer becomes a clarification on the task; the task returns to ready"

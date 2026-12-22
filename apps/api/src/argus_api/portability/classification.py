@@ -45,6 +45,15 @@ HISTORY_TABLES = (
     "conversation_usage",
     "message_attachments",
     "artifacts",
+    "goals",
+    "goal_revisions",
+    "goal_criteria",
+    "goal_task_links",
+    "goal_task_criteria",
+    "goal_evidence",
+    "goal_verdicts",
+    "goal_cycles",
+    "goal_usage",
 )
 
 # Tier `bytes`: bulky rows, exported only with `bytes: true`.
@@ -57,6 +66,7 @@ NEVER_TABLES = (
     "account_leases",
     "repository_leases",
     "task_lease_grants",
+    "goal_pending_assessments",
     "instances",
     "host_supervisors",
     "runtime_hosts",

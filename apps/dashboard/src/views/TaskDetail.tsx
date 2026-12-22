@@ -701,6 +701,29 @@ export function TaskDetail({
                   <dd>{task.depends_on.map(shortId).join(", ")}</dd>
                 </div>
               )}
+              {(task.goal_links?.length ?? 0) > 0 && (
+                <div className="task-fact task-fact-wide">
+                  <dt>Goals</dt>
+                  <dd>
+                    {task.goal_links?.map((gl, idx) => (
+                      <span key={gl.goal_id}>
+                        {idx > 0 ? ", " : ""}
+                        <a
+                          href={`#projects/${encodeURIComponent(task.project)}/goals/${encodeURIComponent(gl.goal_id)}`}
+                        >
+                          {gl.goal_title}
+                        </a>
+                        {(gl.criteria?.length ?? 0) > 0 && (
+                          <span className="muted small">
+                            {" "}
+                            ({gl.criteria?.map((c) => c.outcome).join(", ")})
+                          </span>
+                        )}
+                      </span>
+                    ))}
+                  </dd>
+                </div>
+              )}
             </dl>
             <TaskCostTile taskId={taskId} />
             <TaskWorkspacePreservations taskId={taskId} defaultAttempt={task.attempt} />

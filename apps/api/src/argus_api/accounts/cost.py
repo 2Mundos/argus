@@ -206,31 +206,33 @@ async def _orchestrator_figures(
     start: datetime,
     end: datetime,
 ) -> Acc:
-    """Sum conversation_usage for the window (internal-orchestrator 3.7).
+    """Sum conversation_usage and goal_usage for the window
+    (internal-orchestrator 3.7, goals 3.4 #2).
 
     `cost_usd` was priced when the turn was recorded; we sum stored figures.
     """
     acc = Acc()
-    async with conn.execute(
-        "SELECT model, measurement, count(*),"
-        " sum(input_tokens), sum(output_tokens), sum(cost_usd)"
-        " FROM conversation_usage WHERE at > ? AND at <= ?"
-        " GROUP BY model, measurement",
-        (ts(start), ts(end)),
-    ) as cur:
-        async for model, measurement, n, i, o, cost in cur:
-            n = int(n)
-            acc.runs += n
-            if measurement == "unknown":
-                acc.not_reported += n
-                continue
-            acc.measured += n
-            for k, v in enumerate((i, o)):
-                if v is not None:
-                    acc.tokens[k] = (acc.tokens[k] or 0) + int(v)
-            if measurement == "unpriced":
-                acc.unpriced += n
-                acc.unpriced_models.add(model or NO_MODEL)
-            elif cost is not None:
-                acc.estimated = (acc.estimated or 0.0) + float(cost)
+    for table in ("conversation_usage", "goal_usage"):
+        async with conn.execute(
+            f"SELECT model, measurement, count(*),"  # noqa: S608
+            f" sum(input_tokens), sum(output_tokens), sum(cost_usd)"
+            f" FROM {table} WHERE at > ? AND at <= ?"
+            " GROUP BY model, measurement",
+            (ts(start), ts(end)),
+        ) as cur:
+            async for model, measurement, n, i, o, cost in cur:
+                n = int(n)
+                acc.runs += n
+                if measurement == "unknown":
+                    acc.not_reported += n
+                    continue
+                acc.measured += n
+                for k, v in enumerate((i, o)):
+                    if v is not None:
+                        acc.tokens[k] = (acc.tokens[k] or 0) + int(v)
+                if measurement == "unpriced":
+                    acc.unpriced += n
+                    acc.unpriced_models.add(model or NO_MODEL)
+                elif cost is not None:
+                    acc.estimated = (acc.estimated or 0.0) + float(cost)
     return acc

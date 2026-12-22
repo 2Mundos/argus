@@ -16,6 +16,8 @@ import { useLiveData } from "../live";
 import { Markdown } from "../Markdown";
 import { Working } from "../Working";
 import { useNow } from "./Activity";
+import { GOAL_DRAFT_PREFILL_KEY } from "./GoalDraftForm";
+import { projectHash } from "./Projects";
 
 function messageRole(author: string): "human" | "orchestrator" | "system" {
   if (author === "system") return "system";
@@ -216,6 +218,8 @@ export function Chat({ onOpenSetup }: { onOpenSetup?: (step?: 1 | 2 | 3) => void
   const [error, setError] = useState<string>();
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<File[]>([]);
+  const [goalPickerMsgId, setGoalPickerMsgId] = useState<string | null>(null);
+  const [goalProjects, setGoalProjects] = useState<{ slug: string; name: string }[] | null>(null);
   const action = useAction();
   const box = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
@@ -545,31 +549,116 @@ export function Chat({ onOpenSetup }: { onOpenSetup?: (step?: 1 | 2 | 3) => void
             {items.map((m) => {
               const role = messageRole(m.author);
               return (
-                <article key={m.id} className={`chat-msg chat-msg-${role}`}>
-                  {m.body ? <Markdown>{m.body}</Markdown> : null}
-                  {(m.attachments ?? []).length > 0 && (
-                    <ul className="chat-msg-files">
-                      {(m.attachments ?? []).map((a) => (
-                        <li key={a.id}>
-                          <button
-                            type="button"
-                            className="chat-msg-file"
-                            onClick={() =>
-                              download(
-                                `/api/conversations/${m.conversation_id}/attachments/${a.id}/content`,
-                                a.filename,
-                              )
+                <div key={m.id} className={`chat-msg-wrap chat-msg-wrap-${role}`}>
+                  <article className={`chat-msg chat-msg-${role}`}>
+                    {m.body ? <Markdown>{m.body}</Markdown> : null}
+                    {(m.attachments ?? []).length > 0 && (
+                      <ul className="chat-msg-files">
+                        {(m.attachments ?? []).map((a) => (
+                          <li key={a.id}>
+                            <button
+                              type="button"
+                              className="chat-msg-file"
+                              onClick={() =>
+                                download(
+                                  `/api/conversations/${m.conversation_id}/attachments/${a.id}/content`,
+                                  a.filename,
+                                )
+                              }
+                            >
+                              {a.filename}
+                              <span className="muted small">{formatSize(a.size)}</span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {m.truncated && <p className="muted small">Truncated</p>}
+                  </article>
+                  {role === "human" && m.body && (
+                    <div className="chat-msg-actions">
+                      <button
+                        type="button"
+                        className="link small chat-save-goal"
+                        onClick={async () => {
+                          const firstLine = (m.body.split("\n")[0] ?? "").slice(0, 80);
+                          const openGoalDraft = (slug: string) => {
+                            try {
+                              sessionStorage.setItem(
+                                GOAL_DRAFT_PREFILL_KEY,
+                                JSON.stringify({
+                                  title: firstLine,
+                                  body: m.body,
+                                  origin_conversation_id: m.conversation_id,
+                                  origin_message_id: m.id,
+                                }),
+                              );
+                            } catch {
+                              // ignore storage errors
                             }
-                          >
-                            {a.filename}
-                            <span className="muted small">{formatSize(a.size)}</span>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
+                            window.location.hash = `${projectHash(slug, "goals")}?new=1`;
+                          };
+                          let projects = goalProjects;
+                          if (!projects) {
+                            try {
+                              const all = await call(api.GET("/api/projects"));
+                              projects = all
+                                .filter((p) => p.slug !== "global")
+                                .map((p) => ({ slug: p.slug, name: p.name }));
+                              setGoalProjects(projects);
+                            } catch {
+                              return;
+                            }
+                          }
+                          if (projects.length === 1 && projects[0]) {
+                            openGoalDraft(projects[0].slug);
+                          } else {
+                            setGoalPickerMsgId(goalPickerMsgId === m.id ? null : m.id);
+                          }
+                        }}
+                      >
+                        Save as goal
+                      </button>
+                      {goalPickerMsgId === m.id && goalProjects && (
+                        <span className="chat-goal-picker small">
+                          {goalProjects.length === 0 ? (
+                            <span className="muted">No workspace projects yet.</span>
+                          ) : (
+                            <>
+                              Project:{" "}
+                              {goalProjects.map((p) => (
+                                <button
+                                  key={p.slug}
+                                  type="button"
+                                  className="compact"
+                                  onClick={() => {
+                                    try {
+                                      sessionStorage.setItem(
+                                        GOAL_DRAFT_PREFILL_KEY,
+                                        JSON.stringify({
+                                          title: (m.body.split("\n")[0] ?? "").slice(0, 80),
+                                          body: m.body,
+                                          origin_conversation_id: m.conversation_id,
+                                          origin_message_id: m.id,
+                                        }),
+                                      );
+                                    } catch {
+                                      // ignore storage errors
+                                    }
+                                    setGoalPickerMsgId(null);
+                                    window.location.hash = `${projectHash(p.slug, "goals")}?new=1`;
+                                  }}
+                                >
+                                  {p.name}
+                                </button>
+                              ))}
+                            </>
+                          )}
+                        </span>
+                      )}
+                    </div>
                   )}
-                  {m.truncated && <p className="muted small">Truncated</p>}
-                </article>
+                </div>
               );
             })}
             {pending && <Working label={pending.label} rolling={pending.rolling} />}

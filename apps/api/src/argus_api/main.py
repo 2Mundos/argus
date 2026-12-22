@@ -54,6 +54,8 @@ from argus_api.fleet.storage_usage import StorageScanner
 from argus_api.fleet.targets import InProcessTarget, TargetRegistry
 from argus_api.fleet.termination_preserve import TerminationPreserver
 from argus_api.fleet.workspace_cleanup import WorkspaceCleaner
+from argus_api.goals import cycles as goal_cycles
+from argus_api.goals.routes import router as goals_router
 from argus_api.integrations import forge_move
 from argus_api.integrations.routes import router as integrations_router
 from argus_api.kinds.routes import router as kinds_router
@@ -147,6 +149,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             await accounts.reconcile_secrets(tx, secrets)
         async with db.write() as tx:
             await independent_review.backfill_manual_reviews(tx)
+        async with db.write() as tx:
+            await goal_cycles.recover_interrupted_cycles(tx)
         if secrets_error is None:
             await forge_move.move_forge_accounts(db, secrets)
         if generated:
@@ -507,6 +511,7 @@ for router in (
     proxy_router,
     runtime_router,
     routines_router,
+    goals_router,
 ):
     api.include_router(router)
 app.include_router(api)

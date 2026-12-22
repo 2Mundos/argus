@@ -6,6 +6,7 @@ import { PageHeader } from "../PageHeader";
 import { fetchSettings } from "../settings";
 import { useHash } from "../unsaved";
 import { GitIdentityEditor } from "./GitIdentityEditor";
+import { ProjectGoals } from "./ProjectGoals";
 import { ProjectGraph } from "./ProjectGraph";
 import { ProjectRepositoryDialog } from "./ProjectRepositoryDialog";
 import { Settings, settingsHash } from "./Settings";
@@ -44,6 +45,7 @@ export function taskCounts(tasks: Record<string, number>): [string, number][] {
 
 const SECTIONS = {
   overview: "Overview",
+  goals: "Goals",
   tasks: "Tasks",
   graph: "Graph",
   settings: "Settings",
@@ -51,12 +53,25 @@ const SECTIONS = {
 } as const;
 type Section = keyof typeof SECTIONS;
 
-/** `#projects` lists every project; `#projects/<slug>[/<section>]` opens one. */
-export function projectRoute(hash: string): { slug: string | null; section: Section } {
-  const [, slug, section] = hash.replace(/^#/, "").split("/");
+/** `#projects` lists every project; `#projects/<slug>[/<section>[/<id>][?query]]` opens one. */
+export function projectRoute(hash: string): {
+  slug: string | null;
+  section: Section;
+  goalId: string | null;
+  newGoal: boolean;
+  goalFilter: string | null;
+} {
+  const [pathPart = "", queryPart] = hash.replace(/^#/, "").split("?");
+  const [, slug, section, subId] = pathPart.split("/");
+  const params = new URLSearchParams(queryPart ?? "");
+  const resolvedSection: Section =
+    section && section in SECTIONS ? (section as Section) : "overview";
   return {
     slug: slug ? decodeURIComponent(slug) : null,
-    section: section && section in SECTIONS ? (section as Section) : "overview",
+    section: resolvedSection,
+    goalId: resolvedSection === "goals" && subId ? decodeURIComponent(subId) : null,
+    newGoal: resolvedSection === "goals" && params.get("new") === "1",
+    goalFilter: resolvedSection === "graph" ? params.get("goal_id") : null,
   };
 }
 
@@ -182,7 +197,14 @@ export function Projects() {
               ))}
               <a href={settingsHash(selected.slug)}>Other settings</a>
             </nav>
-            {route.section === "tasks" ? (
+            {route.section === "goals" ? (
+              <ProjectGoals
+                key={`${selected.slug}:${route.goalId ?? ""}:${route.newGoal ? "new" : ""}`}
+                project={selected.slug}
+                goalId={route.goalId}
+                startNew={route.newGoal}
+              />
+            ) : route.section === "tasks" ? (
               <Tasks project={selected.slug} showHeader={false} />
             ) : route.section === "settings" ? (
               <Settings scope={selected.slug} showHeader={false} />
@@ -191,7 +213,11 @@ export function Projects() {
                 <TaskDefaultsEditor key={selected.slug} project={selected.slug} />
               </div>
             ) : route.section === "graph" ? (
-              <ProjectGraph key={selected.slug} project={selected.slug} />
+              <ProjectGraph
+                key={`${selected.slug}:${route.goalFilter ?? ""}`}
+                project={selected.slug}
+                goalId={route.goalFilter}
+              />
             ) : (
               <ProjectCard
                 key={selected.slug}

@@ -56,6 +56,7 @@ DROP_TABLES = (
     "workspace_cleanup_runs",
     "artifacts",
     "message_attachments",  # bytes live in the artifact store, which is not copied
+    "goal_pending_assessments",  # live wake queue; dev seed must not launch goal cycles
 )
 # Dropped unless `--accounts`; a child must be listed before its parent.
 ACCOUNT_TABLES = (
@@ -76,6 +77,15 @@ KEEP_TABLES = (
     "conversations",
     "decisions",
     "events",
+    "goal_criteria",
+    "goal_cycles",
+    "goal_evidence",
+    "goal_revisions",
+    "goal_task_criteria",
+    "goal_task_links",
+    "goal_usage",
+    "goal_verdicts",
+    "goals",
     "knowledge_pages",
     "knowledge_proposals",
     "knowledge_revisions",
