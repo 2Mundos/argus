@@ -77,6 +77,7 @@ NEVER_TABLES = (
     "account_quota",
     "account_quota_probe",
     "account_credit",
+    "project_spec_index_cache",
     "knowledge_fts",
     "knowledge_fts_config",
     "knowledge_fts_content",

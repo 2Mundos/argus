@@ -73,7 +73,9 @@ without waiting for a cache miss. Storage stays bounded by pruning the
 oldest cache rows after an insert.
 
 Writes go through `Database.write()` and take `indexed_at` from `tx.now`.
-Forge calls stay outside the write transaction.
+Forge calls stay outside the write transaction. The cache is local and
+reconstructable, so instance export never includes it
+([instance export](instance-export.spec.md) 3.1).
 
 ## 3.3 Read spec status from frontmatter
 
