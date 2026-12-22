@@ -1,7 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, call, type GoalMode, type GoalSpecPreviewResponse } from "../api";
+import {
+  api,
+  call,
+  type GoalMode,
+  type GoalSpecPreviewResponse,
+  type ProjectSpecItem,
+  type ProjectSpecStatus,
+} from "../api";
+import { relative } from "../format";
 import { useLiveData } from "../live";
 import { Markdown } from "../Markdown";
+import { SpecStatusBadge } from "../SpecStatusBadge";
 import { type CriterionDraft, emptyCriterion } from "./GoalDraftForm";
 import {
   addEmptyCriterion,
@@ -21,6 +30,20 @@ function titleFromPath(path: string): string {
   return base.replace(/[-_]/g, " ");
 }
 
+const STATUS_FILTERS: { id: ProjectSpecStatus | "other"; label: string }[] = [
+  { id: "implemented", label: "Implemented" },
+  { id: "partial", label: "Partial" },
+  { id: "draft", label: "Draft" },
+  { id: "deferred", label: "Deferred" },
+  { id: "superseded", label: "Superseded" },
+  { id: "unknown", label: "Unknown" },
+  { id: "other", label: "Other Markdown" },
+];
+
+function itemFilterId(item: ProjectSpecItem): ProjectSpecStatus | "other" {
+  return item.status ?? "other";
+}
+
 export function ProjectSpecs({
   project,
   initialPath,
@@ -31,6 +54,10 @@ export function ProjectSpecs({
   const [refInput, setRefInput] = useState("");
   const [appliedRef, setAppliedRef] = useState("");
   const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<ProjectSpecStatus | "other" | "all">("all");
+  const [listNonce, setListNonce] = useState(0);
+  const [previewNonce, setPreviewNonce] = useState(0);
+  const refreshOnce = useRef(false);
   const [selectedPath, setSelectedPath] = useState<string | null>(initialPath ?? null);
   const [sectionInput, setSectionInput] = useState("");
   const [appliedSection, setAppliedSection] = useState<string | null>(null);
@@ -57,27 +84,54 @@ export function ProjectSpecs({
     error: listError,
     reload,
   } = useLiveData(
-    (signal) =>
-      call(
+    (signal) => {
+      const refresh = refreshOnce.current;
+      refreshOnce.current = false;
+      return call(
         api.GET("/api/projects/{slug}/specs", {
           params: {
             path: { slug: project },
-            query: { ref: appliedRef.trim() || null },
+            query: {
+              ref: appliedRef.trim() || null,
+              refresh: refresh || undefined,
+            },
           },
           signal,
         }),
-      ),
-    [project, appliedRef],
+      );
+    },
+    [project, appliedRef, listNonce],
   );
 
-  const items = useMemo(() => {
+  const searched = useMemo(() => {
     const needle = search.trim().toLowerCase();
     return (data?.items ?? []).filter(
       (item) => !needle || item.path.toLowerCase().includes(needle),
     );
   }, [data, search]);
 
+  const statusCounts = useMemo(() => {
+    const counts: Record<ProjectSpecStatus | "other", number> = {
+      implemented: 0,
+      partial: 0,
+      draft: 0,
+      deferred: 0,
+      superseded: 0,
+      unknown: 0,
+      other: 0,
+    };
+    for (const item of data?.items ?? []) counts[itemFilterId(item)] += 1;
+    return counts;
+  }, [data]);
+
+  const items = useMemo(() => {
+    if (statusFilter === "all") return searched;
+    return searched.filter((item) => itemFilterId(item) === statusFilter);
+  }, [searched, statusFilter]);
+
   const selectedItem = (data?.items ?? []).find((item) => item.path === selectedPath);
+  const previewStatus = preview?.status ?? selectedItem?.status ?? null;
+  const previewUpdated = preview?.status_updated ?? selectedItem?.status_updated ?? null;
 
   function specsHash(path: string): string {
     return `${projectHash(project, "specs")}?path=${encodeURIComponent(path)}`;
@@ -159,7 +213,7 @@ export function ProjectSpecs({
     return () => {
       cancelled = true;
     };
-  }, [project, selectedPath, appliedRef, appliedSection]);
+  }, [project, selectedPath, appliedRef, appliedSection, previewNonce]);
 
   async function createInspectionTask() {
     if (!selectedPath) return;
@@ -283,7 +337,18 @@ export function ProjectSpecs({
               />
             </label>
             <button type="submit" className="compact">
-              Load
+              Load ref
+            </button>
+            <button
+              type="button"
+              className="compact"
+              onClick={() => {
+                refreshOnce.current = true;
+                setListNonce((n) => n + 1);
+                setPreviewNonce((n) => n + 1);
+              }}
+            >
+              Refresh
             </button>
           </form>
         </header>
@@ -296,7 +361,19 @@ export function ProjectSpecs({
                 on <code>{data.ref}</code>
               </>
             )}
+            {data.indexed_at && (
+              <>
+                {" "}
+                · Indexed {relative(data.indexed_at)}
+                {data.cache_hit ? " · from cache" : ""}
+              </>
+            )}
             {data.truncated && " · listing truncated by the forge or the item cap"}
+          </p>
+        )}
+        {data?.ok && data.statuses_complete === false && (
+          <p className="notice small" role="status">
+            Some spec statuses could not be read; those files show as unknown.
           </p>
         )}
         {listError && (
@@ -330,12 +407,33 @@ export function ProjectSpecs({
                 placeholder="Filter by path…"
               />
             </label>
+            <div className="specs-filters" role="group" aria-label="Filter by status">
+              <button
+                type="button"
+                className={`specs-filter${statusFilter === "all" ? " is-selected" : ""}`}
+                aria-pressed={statusFilter === "all"}
+                onClick={() => setStatusFilter("all")}
+              >
+                All {(data.items ?? []).length}
+              </button>
+              {STATUS_FILTERS.map((filter) => (
+                <button
+                  key={filter.id}
+                  type="button"
+                  className={`specs-filter${statusFilter === filter.id ? " is-selected" : ""}`}
+                  aria-pressed={statusFilter === filter.id}
+                  onClick={() => setStatusFilter(filter.id)}
+                >
+                  {filter.label} {statusCounts[filter.id]}
+                </button>
+              ))}
+            </div>
             {(data.items ?? []).length === 0 ? (
               <p className="muted">
                 No Markdown files found in this repository at the selected ref.
               </p>
             ) : items.length === 0 ? (
-              <p className="muted">No specs match the search.</p>
+              <p className="muted">No specs match the current filters.</p>
             ) : (
               <div className="specs-grid">
                 <ul className="specs-list">
@@ -347,7 +445,10 @@ export function ProjectSpecs({
                         aria-pressed={item.path === selectedPath}
                         onClick={() => selectPath(item.path)}
                       >
-                        <code>{item.path}</code>
+                        <span className="specs-item-main">
+                          <code>{item.path}</code>
+                          {item.status && <SpecStatusBadge status={item.status} />}
+                        </span>
                         {(item.goals ?? []).length > 0 && (
                           <span className="badge">
                             {(item.goals ?? []).length} goal
@@ -364,6 +465,10 @@ export function ProjectSpecs({
                     <>
                       <header className="specs-preview-head">
                         <code>{selectedPath}</code>
+                        {previewStatus && <SpecStatusBadge status={previewStatus} />}
+                        {previewUpdated && (
+                          <span className="muted small">updated {previewUpdated}</span>
+                        )}
                         {preview?.commit_sha && (
                           <span className="muted small">
                             @ <code>{preview.commit_sha.slice(0, 12)}</code>

@@ -3145,7 +3145,8 @@ export interface paths {
         /**
          * List Project Specs
          * @description List a project's Markdown specs at one resolved commit, annotated with
-         *     open or draft goals (project-specs spec 3.1).
+         *     open or draft goals (project-specs spec 3.1). `refresh=true` rebuilds the
+         *     exact-commit cache from the forge.
          */
         get: operations["list_project_specs_api_projects__slug__specs_get"];
         put?: never;
@@ -9978,6 +9979,11 @@ export interface components {
             ref?: string | null;
             /** Section */
             section?: string | null;
+            status?: components["schemas"]["ProjectSpecStatus"] | null;
+            /** Status Created */
+            status_created?: string | null;
+            /** Status Updated */
+            status_updated?: string | null;
         };
         /**
          * GoalState
@@ -12902,16 +12908,34 @@ export interface components {
             path: string;
             /** Size */
             size?: number | null;
+            status?: components["schemas"]["ProjectSpecStatus"] | null;
+            /** Status Created */
+            status_created?: string | null;
+            /** Status Updated */
+            status_updated?: string | null;
         };
+        /**
+         * ProjectSpecStatus
+         * @description Canonical spec/draft frontmatter status, plus `unknown` when it cannot be read.
+         * @enum {string}
+         */
+        ProjectSpecStatus: "implemented" | "partial" | "draft" | "deferred" | "superseded" | "unknown";
         /**
          * ProjectSpecsResponse
          * @description Markdown files listed at one resolved commit (project-specs spec 3.1).
          */
         ProjectSpecsResponse: {
+            /**
+             * Cache Hit
+             * @default false
+             */
+            cache_hit?: boolean;
             /** Commit Sha */
             commit_sha?: string | null;
             /** Error */
             error?: string | null;
+            /** Indexed At */
+            indexed_at?: string | null;
             /** Items */
             items?: components["schemas"]["ProjectSpecItem"][];
             /** Ok */
@@ -12920,6 +12944,11 @@ export interface components {
             project: string;
             /** Ref */
             ref?: string | null;
+            /**
+             * Statuses Complete
+             * @default true
+             */
+            statuses_complete?: boolean;
             /**
              * Truncated
              * @default false
@@ -23128,6 +23157,7 @@ export interface operations {
         parameters: {
             query?: {
                 ref?: string | null;
+                refresh?: boolean;
             };
             header?: never;
             path: {

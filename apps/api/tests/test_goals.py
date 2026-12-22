@@ -4,10 +4,14 @@ task-graph anchor, task back-links, and compact MCP tools (goals spec)."""
 
 import httpx2 as httpx
 import pytest
+from argus_api.auth import Identity
 from argus_api.db import Database
+from argus_api.goals import service as goals_service
+from argus_api.goals.markdown import spec_frontmatter, strip_frontmatter
 from argus_api.secrets import MemorySecretStore
 from argus_api.tasks import delivery as delivery_mod
-from argus_core.goals import SPEC_MAX_BYTES
+from argus_core.auth import Scope
+from argus_core.goals import SPEC_INDEX_CACHE_MAX_ROWS, SPEC_MAX_BYTES
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from test_mcp import ADMIN_TOKEN, client, register, tool  # noqa: F401  (fixtures)
@@ -320,6 +324,7 @@ async def test_forge_tree_listing_filters_markdown_and_reports_truncation(
                             "type": "blob",
                             "mode": "100644",
                             "size": 123,
+                            "sha": "a" * 40,
                         },
                         {"path": "src/main.py", "type": "blob", "mode": "100644"},
                         {"path": "docs", "type": "tree", "mode": "040000"},
@@ -361,6 +366,7 @@ async def test_forge_tree_listing_filters_markdown_and_reports_truncation(
         "README.md",
     ]
     assert res.entries[0].size == 123
+    assert res.entries[0].blob_sha == "a" * 40
 
 
 async def test_forge_tree_listing_finds_markdown_after_many_non_md_blobs(
@@ -410,7 +416,10 @@ def test_list_project_specs_links_goals_and_refuses_worker_and_global(
 ) -> None:
     _create_project(client, "speclist", "https://github.com/acme/speclist")
 
-    async def fake_list(self, conn, repo, *, ref=None, max_items=500):
+    async def fake_resolve(self, conn, repo, ref=None):
+        return delivery_mod.ForgeRefResult(ok=True, ref="main", commit_sha="e" * 40)
+
+    async def fake_list(self, conn, repo, *, ref=None, commit_sha=None, max_items=500):
         return delivery_mod.ForgeTreeResult(
             ok=True,
             ref="main",
@@ -418,13 +427,25 @@ def test_list_project_specs_links_goals_and_refuses_worker_and_global(
             entries=[
                 delivery_mod.ForgeTreeEntry(path="README.md", size=10),
                 delivery_mod.ForgeTreeEntry(
-                    path="docs/specs/payments.spec.md", size=42
+                    path="docs/specs/payments.spec.md",
+                    size=42,
+                    blob_sha="b" * 40,
                 ),
             ],
             truncated=False,
         )
 
+    async def fake_status(self, conn, repo, entries, **kwargs):
+        return {
+            "docs/specs/payments.spec.md": (
+                "---\nstatus: implemented\ncreated: 2026-12-01\n"
+                "updated: 2026-12-22\n---\n# Payments\n"
+            )
+        }, True
+
+    monkeypatch.setattr(delivery_mod.PrChecker, "resolve_spec_ref", fake_resolve)
     monkeypatch.setattr(delivery_mod.PrChecker, "list_markdown_files", fake_list)
+    monkeypatch.setattr(delivery_mod.PrChecker, "read_spec_status_blobs", fake_status)
 
     created = client.post(
         "/api/projects/speclist/goals",
@@ -463,6 +484,12 @@ def test_list_project_specs_links_goals_and_refuses_worker_and_global(
     assert len(linked) == 1
     assert linked[0]["id"] == goal_id
     assert linked[0]["state"] == "draft"
+    assert body["items"][0]["status"] == "implemented"
+    assert body["items"][0]["status_updated"] == "2026-12-22"
+    assert body["items"][1]["status"] is None
+    assert body["cache_hit"] is False
+    assert body["statuses_complete"] is True
+    assert body["indexed_at"]
 
     # Goal summaries carry the pinned source for list rendering.
     goals = client.get("/api/projects/speclist/goals", headers=ADMIN)
@@ -486,6 +513,294 @@ def test_list_project_specs_links_goals_and_refuses_worker_and_global(
     assert norepo.status_code == 200, norepo.text
     assert norepo.json()["ok"] is False
     assert "no configured repository" in norepo.json()["error"]
+
+
+def test_spec_frontmatter_parser_and_preview_strips_header() -> None:
+    text = (
+        "---\nstatus: partial\ncreated: 2026-12-01\nupdated: 2026-12-22\n---\n"
+        "# Payments\n\n- [ ] Charge card\n"
+    )
+    meta = spec_frontmatter("docs/specs/payments.spec.md", text)
+    assert meta.status is not None and meta.status.value == "partial"
+    assert meta.created == "2026-12-01"
+    assert meta.updated == "2026-12-22"
+    assert meta.body.startswith("# Payments")
+    assert "status:" not in strip_frontmatter(text)
+
+    missing = spec_frontmatter("docs/specs/payments.spec.md", "# No header\n")
+    assert missing.status is not None and missing.status.value == "unknown"
+
+    ordinary = spec_frontmatter("README.md", text)
+    assert ordinary.status is None
+    assert ordinary.body.startswith("# Payments")
+
+
+def test_preview_spec_exposes_status_and_strips_frontmatter(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _create_project(client, "specstat", "https://github.com/acme/specstat")
+    body = (
+        "---\nstatus: draft\ncreated: 2026-12-01\nupdated: 2026-12-20\n---\n"
+        "# Draft spec\n\n- [ ] Ship it\n"
+    )
+
+    async def fake_read_md(self, conn, repo, path, *, ref=None, max_bytes=256 * 1024):
+        return delivery_mod.ForgeFileResult(
+            ok=True, path=path, commit_sha="a" * 40, ref=ref or "main", content=body
+        )
+
+    monkeypatch.setattr(delivery_mod.PrChecker, "read_markdown_file", fake_read_md)
+    prev = client.post(
+        "/api/projects/specstat/goals/preview-spec",
+        headers=ADMIN,
+        json={"path": "docs/drafts/payments.draft.md"},
+    )
+    assert prev.status_code == 200, prev.text
+    payload = prev.json()
+    assert payload["ok"] is True
+    assert payload["status"] == "draft"
+    assert payload["status_updated"] == "2026-12-20"
+    assert payload["excerpt"].startswith("# Draft spec")
+    assert "status: draft" not in payload["excerpt"]
+
+
+def _spec_index_fakes(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    sha: str = "e" * 40,
+    contents: dict[str, str] | None = None,
+    complete: bool = True,
+    list_ok: bool = True,
+) -> dict[str, int]:
+    calls = {"resolve": 0, "list": 0, "status": 0}
+
+    async def fake_resolve(self, conn, repo, ref=None):
+        calls["resolve"] += 1
+        return delivery_mod.ForgeRefResult(ok=True, ref=ref or "main", commit_sha=sha)
+
+    async def fake_list(self, conn, repo, *, ref=None, commit_sha=None, max_items=500):
+        calls["list"] += 1
+        if not list_ok:
+            return delivery_mod.ForgeTreeResult(
+                ok=False, ref=ref, commit_sha=sha, error="forge tree failed"
+            )
+        return delivery_mod.ForgeTreeResult(
+            ok=True,
+            ref=ref or "main",
+            commit_sha=sha,
+            entries=[
+                delivery_mod.ForgeTreeEntry(
+                    path="docs/specs/payments.spec.md",
+                    size=42,
+                    blob_sha="b" * 40,
+                ),
+                delivery_mod.ForgeTreeEntry(path="README.md", size=10),
+            ],
+            truncated=False,
+        )
+
+    async def fake_status(self, conn, repo, entries, **kwargs):
+        calls["status"] += 1
+        return (
+            contents
+            if contents is not None
+            else {
+                "docs/specs/payments.spec.md": (
+                    "---\nstatus: implemented\ncreated: 2026-12-01\n"
+                    "updated: 2026-12-22\n---\n# Payments\n"
+                )
+            }
+        ), complete
+
+    monkeypatch.setattr(delivery_mod.PrChecker, "resolve_spec_ref", fake_resolve)
+    monkeypatch.setattr(delivery_mod.PrChecker, "list_markdown_files", fake_list)
+    monkeypatch.setattr(delivery_mod.PrChecker, "read_spec_status_blobs", fake_status)
+    return calls
+
+
+def test_project_spec_index_cache_hit_refresh_and_live_goals(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _create_project(client, "speclist", "https://github.com/acme/speclist")
+    calls = _spec_index_fakes(monkeypatch)
+
+    first = client.get("/api/projects/speclist/specs", headers=ADMIN)
+    assert first.status_code == 200, first.text
+    assert first.json()["cache_hit"] is False
+    assert calls["list"] == 1
+
+    second = client.get("/api/projects/speclist/specs", headers=ADMIN)
+    assert second.status_code == 200, second.text
+    assert second.json()["cache_hit"] is True
+    assert calls["list"] == 1
+    assert calls["status"] == 1
+
+    created = client.post(
+        "/api/projects/speclist/goals",
+        headers=ADMIN,
+        json={
+            "title": "Payments v1",
+            "source": {
+                "kind": "spec",
+                "path": "docs/specs/payments.spec.md",
+                "ref": "main",
+                "commit_sha": "e" * 40,
+            },
+            "criteria": [
+                {
+                    "outcome": "Charge card via Stripe",
+                    "evidence_requirement": "pytest artifact",
+                }
+            ],
+            "mode": "track_only",
+        },
+    )
+    assert created.status_code == 201, created.text
+    cached = client.get("/api/projects/speclist/specs", headers=ADMIN).json()
+    assert cached["cache_hit"] is True
+    assert cached["items"][0]["goals"][0]["id"] == created.json()["id"]
+    assert calls["list"] == 1
+
+    refreshed = client.get(
+        "/api/projects/speclist/specs?refresh=true", headers=ADMIN
+    ).json()
+    assert refreshed["cache_hit"] is False
+    assert calls["list"] == 2
+
+
+def test_project_spec_index_invalidates_when_ref_head_moves(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _create_project(client, "specmove", "https://github.com/acme/specmove")
+    head = {"sha": "a" * 40}
+    lists = {"n": 0}
+
+    async def fake_resolve(self, conn, repo, ref=None):
+        return delivery_mod.ForgeRefResult(
+            ok=True, ref=ref or "main", commit_sha=head["sha"]
+        )
+
+    async def fake_list(self, conn, repo, *, ref=None, commit_sha=None, max_items=500):
+        lists["n"] += 1
+        return delivery_mod.ForgeTreeResult(
+            ok=True,
+            ref=ref or "main",
+            commit_sha=commit_sha,
+            entries=[
+                delivery_mod.ForgeTreeEntry(
+                    path="docs/specs/payments.spec.md", size=10, blob_sha="b" * 40
+                )
+            ],
+        )
+
+    async def fake_status(self, conn, repo, entries, **kwargs):
+        return {
+            "docs/specs/payments.spec.md": (
+                "---\nstatus: draft\ncreated: 2026-12-01\nupdated: 2026-12-02\n---\n# P\n"
+            )
+        }, True
+
+    monkeypatch.setattr(delivery_mod.PrChecker, "resolve_spec_ref", fake_resolve)
+    monkeypatch.setattr(delivery_mod.PrChecker, "list_markdown_files", fake_list)
+    monkeypatch.setattr(delivery_mod.PrChecker, "read_spec_status_blobs", fake_status)
+
+    first = client.get("/api/projects/specmove/specs", headers=ADMIN).json()
+    assert first["cache_hit"] is False
+    assert lists["n"] == 1
+    head["sha"] = "c" * 40
+    moved = client.get("/api/projects/specmove/specs", headers=ADMIN).json()
+    assert moved["commit_sha"] == "c" * 40
+    assert moved["cache_hit"] is False
+    assert lists["n"] == 2
+
+
+def test_project_spec_index_does_not_cache_failed_reads(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _create_project(client, "specfail", "https://github.com/acme/specfail")
+    _spec_index_fakes(monkeypatch, list_ok=False)
+    failed = client.get("/api/projects/specfail/specs", headers=ADMIN)
+    assert failed.status_code == 200, failed.text
+    assert failed.json()["ok"] is False
+
+    async def _count() -> int:
+        async with (
+            _db(client).read() as conn,
+            conn.execute("SELECT COUNT(*) AS n FROM project_spec_index_cache") as cur,
+        ):
+            row = await cur.fetchone()
+            return int(row["n"])
+
+    assert _run(client, _count) == 0
+
+
+def test_project_spec_index_marks_incomplete_status_reads(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _create_project(client, "specpart", "https://github.com/acme/specpart")
+    _spec_index_fakes(monkeypatch, contents={}, complete=False)
+    listed = client.get("/api/projects/specpart/specs", headers=ADMIN).json()
+    assert listed["ok"] is True
+    assert listed["statuses_complete"] is False
+    assert listed["items"][0]["status"] == "unknown"
+
+
+async def test_project_spec_index_survives_reopen_and_prunes(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin = Identity("t-admin", Scope.ADMIN, None, "test")
+    path = tmp_path / "argus.db"
+    db = await Database.open(path, readers=2)
+    try:
+        async with db.write() as tx:
+            await tx.conn.execute(
+                "UPDATE projects SET repository_url = ? WHERE slug = 'demo'",
+                ("https://github.com/acme/demo",),
+            )
+            for i in range(SPEC_INDEX_CACHE_MAX_ROWS):
+                await tx.conn.execute(
+                    "INSERT INTO project_spec_index_cache"
+                    " (repo_key, commit_sha, items_json, truncated, statuses_complete,"
+                    " indexed_at) VALUES (?, ?, '[]', 0, 1, ?)",
+                    (
+                        f"github/acme/old{i}",
+                        f"{i:040x}",
+                        f"2025-01-01T00:00:{i % 60:02d}.{i:06d}Z",
+                    ),
+                )
+
+        _spec_index_fakes(monkeypatch, sha="f" * 40)
+        checker = delivery_mod.PrChecker(MemorySecretStore())
+        first = await goals_service.list_project_specs(db, checker, "demo", None, admin)
+        assert first.ok is True
+        assert first.cache_hit is False
+
+        async with db.read() as conn:
+            async with conn.execute(
+                "SELECT COUNT(*) AS n FROM project_spec_index_cache"
+            ) as cur:
+                row = await cur.fetchone()
+                assert int(row["n"]) == SPEC_INDEX_CACHE_MAX_ROWS
+            async with conn.execute(
+                "SELECT 1 FROM project_spec_index_cache WHERE commit_sha = ?",
+                ("f" * 40,),
+            ) as cur:
+                assert await cur.fetchone() is not None
+    finally:
+        await db.close()
+
+    reopened = await Database.open(path, readers=2)
+    try:
+        checker = delivery_mod.PrChecker(MemorySecretStore())
+        again = await goals_service.list_project_specs(
+            reopened, checker, "demo", None, admin
+        )
+        assert again.ok is True
+        assert again.cache_hit is True
+        assert again.items[0].status is not None
+        assert again.items[0].status.value == "implemented"
+    finally:
+        await reopened.close()
 
 
 # -- Evidence, Verdicts, Human-only, Complete, Reopen, Revisions -----------------

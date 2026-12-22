@@ -67,6 +67,7 @@ export type EvidenceKind = components["schemas"]["EvidenceKind"];
 export type VerdictKind = components["schemas"]["VerdictKind"];
 export type GoalSpecPreviewResponse = components["schemas"]["GoalSpecPreviewResponse"];
 export type ProjectSpecItem = components["schemas"]["ProjectSpecItem"];
+export type ProjectSpecStatus = components["schemas"]["ProjectSpecStatus"];
 export type ProjectSpecsResponse = components["schemas"]["ProjectSpecsResponse"];
 export type GoalSpecCompareResponse = components["schemas"]["GoalSpecCompareResponse"];
 export type TaskGoalLink = components["schemas"]["TaskGoalLink"];

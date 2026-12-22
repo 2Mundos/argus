@@ -12,6 +12,7 @@ authorization separately.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import re
@@ -49,11 +50,18 @@ from argus_core.delivery import (
     ShaFact,
 )
 from argus_core.fleet import validate_repository_url
-from argus_core.goals import SPEC_LIST_MAX_ITEMS, SPEC_LIST_MAX_TREE_SCAN
+from argus_core.goals import (
+    SPEC_LIST_MAX_ITEMS,
+    SPEC_LIST_MAX_TREE_SCAN,
+    SPEC_MAX_BYTES,
+    SPEC_STATUS_CONCURRENCY,
+    SPEC_STATUS_MAX_TOTAL_BYTES,
+)
 from argus_core.tasks import Task, TaskState
 
 from argus_api.db import utcnow
 from argus_api.fleet import service as fleet
+from argus_api.goals.markdown import is_status_document
 from argus_api.secrets import SecretStore, ref_name
 
 log = logging.getLogger(__name__)
@@ -635,6 +643,27 @@ class ForgeTreeEntry:
 
     path: str
     size: int | None = None
+    blob_sha: str | None = None
+
+
+@dataclass(frozen=True)
+class ForgeRefResult:
+    """Resolved listing ref and exact commit (project-specs spec 3.2)."""
+
+    ok: bool
+    ref: str | None = None
+    commit_sha: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ForgeBlobResult:
+    """Outcome of a bounded git-blob read used for spec status (project-specs spec 3.3)."""
+
+    ok: bool
+    content: str | None = None
+    size: int | None = None
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1193,6 +1222,148 @@ class PrChecker:
             return sha.lower()
         return None
 
+    async def resolve_spec_ref(
+        self,
+        conn: aiosqlite.Connection,
+        repo: tuple[str, str, str],
+        ref: str | None = None,
+    ) -> ForgeRefResult:
+        """Resolve the listing ref (default branch when omitted) to an exact
+        commit before cache lookup (project-specs spec 3.2)."""
+        if await self.login(conn, PrRef(*repo, 0)) is None:
+            return ForgeRefResult(
+                ok=False,
+                error="no forge integration credential is configured for this repository",
+            )
+        chosen_ref = (ref or "").strip() or await self.default_branch(conn, repo)
+        if not chosen_ref:
+            return ForgeRefResult(
+                ok=False,
+                error="could not resolve the repository's default branch from the forge",
+            )
+        commit_sha = await self.resolve_commit(conn, repo, chosen_ref)
+        if commit_sha is None:
+            return ForgeRefResult(
+                ok=False,
+                ref=chosen_ref,
+                error=f"could not resolve ref '{chosen_ref}' to a commit on the forge",
+            )
+        return ForgeRefResult(ok=True, ref=chosen_ref, commit_sha=commit_sha)
+
+    def _decode_forge_blob(
+        self, body: dict[str, Any], *, max_bytes: int
+    ) -> ForgeBlobResult:
+        declared_size = body.get("size")
+        if isinstance(declared_size, int) and declared_size > max_bytes:
+            return ForgeBlobResult(
+                ok=False,
+                size=declared_size,
+                error=f"spec file exceeds the {max_bytes // 1024} KiB size cap ({declared_size} bytes)",
+            )
+        encoding = body.get("encoding")
+        raw_content = body.get("content")
+        if encoding != "base64" or not isinstance(raw_content, str):
+            return ForgeBlobResult(
+                ok=False,
+                error="the forge response did not include inline base64 file content",
+            )
+        try:
+            decoded = base64.b64decode(raw_content.encode("ascii"), validate=False)
+        except (ValueError, UnicodeEncodeError):
+            return ForgeBlobResult(
+                ok=False, error="the forge returned malformed base64 content"
+            )
+        if len(decoded) > max_bytes:
+            return ForgeBlobResult(
+                ok=False,
+                size=len(decoded),
+                error=f"spec file exceeds the {max_bytes // 1024} KiB size cap ({len(decoded)} bytes)",
+            )
+        try:
+            text = decoded.decode("utf-8")
+        except UnicodeDecodeError:
+            return ForgeBlobResult(ok=False, error="spec file is not valid UTF-8 text")
+        return ForgeBlobResult(ok=True, content=text, size=len(decoded))
+
+    async def read_git_blob(
+        self,
+        conn: aiosqlite.Connection,
+        repo: tuple[str, str, str],
+        blob_sha: str,
+        *,
+        max_bytes: int = SPEC_MAX_BYTES,
+    ) -> ForgeBlobResult:
+        """Read one git blob by SHA through the project's forge (project-specs
+        spec 3.3). Outside any write transaction."""
+        sha = blob_sha.strip().lower()
+        if not _FULL_SHA.fullmatch(sha):
+            return ForgeBlobResult(
+                ok=False, error="blob SHA must be a full commit hash"
+            )
+        got = await self._send(conn, repo, "GET", f"/git/blobs/{quote(sha, safe='')}")
+        if got is None:
+            return ForgeBlobResult(
+                ok=False, error="the forge API could not be reached to read a spec blob"
+            )
+        status_code, body = got
+        if status_code != 200 or not isinstance(body, dict):
+            return ForgeBlobResult(
+                ok=False,
+                error=f"the forge API returned HTTP {status_code} while reading a spec blob",
+            )
+        return self._decode_forge_blob(body, max_bytes=max_bytes)
+
+    async def read_spec_status_blobs(
+        self,
+        conn: aiosqlite.Connection,
+        repo: tuple[str, str, str],
+        entries: list[ForgeTreeEntry],
+        *,
+        max_bytes: int = SPEC_MAX_BYTES,
+        max_total_bytes: int = SPEC_STATUS_MAX_TOTAL_BYTES,
+        concurrency: int = SPEC_STATUS_CONCURRENCY,
+    ) -> tuple[dict[str, str], bool]:
+        """Bounded blob reads for spec/draft files. Returns path→text for
+        successful reads and whether every status document was read."""
+        targets = [entry for entry in entries if is_status_document(entry.path)]
+        if not targets:
+            return {}, True
+        complete = True
+        reserved = 0
+        eligible: list[ForgeTreeEntry] = []
+        for entry in targets:
+            if entry.size is not None and entry.size > max_bytes:
+                complete = False
+                continue
+            if not entry.blob_sha:
+                complete = False
+                continue
+            cost = entry.size if entry.size is not None else max_bytes
+            if reserved + cost > max_total_bytes:
+                complete = False
+                continue
+            reserved += cost
+            eligible.append(entry)
+        semaphore = asyncio.Semaphore(max(1, concurrency))
+
+        async def read_one(entry: ForgeTreeEntry) -> tuple[str, ForgeBlobResult]:
+            async with semaphore:
+                assert entry.blob_sha is not None
+                return entry.path, await self.read_git_blob(
+                    conn, repo, entry.blob_sha, max_bytes=max_bytes
+                )
+
+        contents: dict[str, str] = {}
+        if eligible:
+            for path, result in await asyncio.gather(
+                *(read_one(entry) for entry in eligible)
+            ):
+                if not result.ok or result.content is None:
+                    complete = False
+                    continue
+                contents[path] = result.content
+        return contents, complete
+
     async def read_markdown_file(
         self,
         conn: aiosqlite.Connection,
@@ -1204,8 +1375,6 @@ class PrChecker:
     ) -> ForgeFileResult:
         """Read one Markdown file at a resolved commit SHA via the project's forge
         integration, outside any write transaction (goals spec 3.1)."""
-        import base64
-
         normalized, err = validate_spec_path(path)
         if err or normalized is None:
             return ForgeFileResult(ok=False, path=path, error=err)
@@ -1282,52 +1451,25 @@ class PrChecker:
                 commit_sha=commit_sha,
                 error=f"spec file exceeds the {max_bytes // 1024} KiB size cap ({declared_size} bytes)",
             )
-        encoding = body.get("encoding")
-        raw_content = body.get("content")
-        if encoding != "base64" or not isinstance(raw_content, str):
-            return ForgeFileResult(
-                ok=False,
-                path=normalized,
-                ref=chosen_ref,
-                commit_sha=commit_sha,
-                error="the forge response did not include inline base64 file content",
-                can_request_inspection_task=True,
+        decoded = self._decode_forge_blob(body, max_bytes=max_bytes)
+        if not decoded.ok or decoded.content is None:
+            inspection = decoded.error is not None and (
+                "base64" in decoded.error or "inline" in decoded.error
             )
-        try:
-            decoded = base64.b64decode(raw_content.encode("ascii"), validate=False)
-        except (ValueError, UnicodeEncodeError):
             return ForgeFileResult(
                 ok=False,
                 path=normalized,
                 ref=chosen_ref,
                 commit_sha=commit_sha,
-                error="the forge returned malformed base64 content",
-                can_request_inspection_task=True,
-            )
-        if len(decoded) > max_bytes:
-            return ForgeFileResult(
-                ok=False,
-                path=normalized,
-                ref=chosen_ref,
-                commit_sha=commit_sha,
-                error=f"spec file exceeds the {max_bytes // 1024} KiB size cap ({len(decoded)} bytes)",
-            )
-        try:
-            text = decoded.decode("utf-8")
-        except UnicodeDecodeError:
-            return ForgeFileResult(
-                ok=False,
-                path=normalized,
-                ref=chosen_ref,
-                commit_sha=commit_sha,
-                error="spec file is not valid UTF-8 text",
+                error=decoded.error,
+                can_request_inspection_task=inspection,
             )
         return ForgeFileResult(
             ok=True,
             path=normalized,
             ref=chosen_ref,
             commit_sha=commit_sha,
-            content=text,
+            content=decoded.content,
         )
 
     async def list_markdown_files(
@@ -1336,29 +1478,33 @@ class PrChecker:
         repo: tuple[str, str, str],
         *,
         ref: str | None = None,
+        commit_sha: str | None = None,
         max_items: int = SPEC_LIST_MAX_ITEMS,
     ) -> ForgeTreeResult:
         """List regular Markdown files at a resolved commit via the project's
         forge integration, outside any write transaction (project-specs spec
         3.1). Bounded: at most `max_items` files, with truncation reported."""
-        if await self.login(conn, PrRef(*repo, 0)) is None:
-            return ForgeTreeResult(
-                ok=False,
-                error="no forge integration credential is configured for this repository",
-            )
-        chosen_ref = (ref or "").strip() or await self.default_branch(conn, repo)
-        if not chosen_ref:
-            return ForgeTreeResult(
-                ok=False,
-                error="could not resolve the repository's default branch from the forge",
-            )
-        commit_sha = await self.resolve_commit(conn, repo, chosen_ref)
-        if commit_sha is None:
+        chosen_ref = (ref or "").strip() or None
+        resolved_sha = (commit_sha or "").strip().lower() or None
+        if resolved_sha is None or chosen_ref is None:
+            resolved = await self.resolve_spec_ref(conn, repo, ref)
+            if not resolved.ok or resolved.commit_sha is None:
+                return ForgeTreeResult(
+                    ok=False,
+                    ref=resolved.ref,
+                    commit_sha=resolved.commit_sha,
+                    error=resolved.error,
+                )
+            chosen_ref = resolved.ref
+            resolved_sha = resolved.commit_sha
+        elif await self.login(conn, PrRef(*repo, 0)) is None:
             return ForgeTreeResult(
                 ok=False,
                 ref=chosen_ref,
-                error=f"could not resolve ref '{chosen_ref}' to a commit on the forge",
+                commit_sha=resolved_sha,
+                error="no forge integration credential is configured for this repository",
             )
+        commit_sha = resolved_sha
         got = await self._send(
             conn,
             repo,
@@ -1410,11 +1556,15 @@ class PrChecker:
             if err or normalized is None:
                 continue
             size = item.get("size")
+            blob_sha = item.get("sha")
             entries.append(
                 ForgeTreeEntry(
                     path=normalized,
                     size=size
                     if isinstance(size, int) and not isinstance(size, bool)
+                    else None,
+                    blob_sha=blob_sha.lower()
+                    if isinstance(blob_sha, str) and _FULL_SHA.fullmatch(blob_sha)
                     else None,
                 )
             )

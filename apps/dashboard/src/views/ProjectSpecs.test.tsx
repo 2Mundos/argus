@@ -3,7 +3,11 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProjectSpecs } from "./ProjectSpecs";
 
-const h = vi.hoisted(() => ({ calls: [] as string[], mode: "repo" as string }));
+const h = vi.hoisted(() => ({
+  calls: [] as string[],
+  mode: "repo" as string,
+  incomplete: false,
+}));
 
 vi.hoisted(() => {
   const Base = globalThis.Request;
@@ -23,13 +27,19 @@ vi.hoisted(() => {
     commit_sha: "a".repeat(40),
     truncated: false,
     error: null,
+    indexed_at: "2026-12-22T12:00:00Z",
+    cache_hit: true,
+    statuses_complete: true,
     items: [
       {
         path: "docs/specs/payments.spec.md",
         size: 42,
         goals: [{ id: "goal-9", title: "Payments v1", state: "active" }],
+        status: "implemented",
+        status_created: "2026-12-01",
+        status_updated: "2026-12-22",
       },
-      { path: "README.md", size: 10, goals: [] },
+      { path: "README.md", size: 10, goals: [], status: null },
     ],
   };
   const NO_REPO = {
@@ -49,6 +59,9 @@ vi.hoisted(() => {
     section: "Functional requirements",
     excerpt: "## Functional requirements\n- [ ] Charge card via Stripe\n",
     excluded_sections: ["Non-goals"],
+    status: "implemented",
+    status_created: "2026-12-01",
+    status_updated: "2026-12-22",
     proposed_criteria: [
       {
         outcome: "Charge card via Stripe",
@@ -77,7 +90,12 @@ vi.hoisted(() => {
     else if (method === "POST" && url.includes("/api/projects/demo/goals")) {
       body = { id: "goal-new", version: 1 };
     } else if (url.includes("/specs")) {
-      body = h.mode === "repo" ? SPECS : NO_REPO;
+      body =
+        h.mode === "repo"
+          ? h.incomplete
+            ? { ...SPECS, statuses_complete: false, cache_hit: false }
+            : SPECS
+          : NO_REPO;
     }
     return new Response(JSON.stringify(body), {
       headers: { "Content-Type": "application/json" },
@@ -101,6 +119,7 @@ vi.mock("../live", async () => {
 beforeEach(() => {
   h.calls.length = 0;
   h.mode = "repo";
+  h.incomplete = false;
   window.location.hash = "#projects/demo/specs";
 });
 
@@ -111,6 +130,9 @@ describe("ProjectSpecs", () => {
     render(<ProjectSpecs project="demo" />);
     await waitFor(() => expect(screen.getByText("docs/specs/payments.spec.md")).toBeTruthy());
     expect(screen.getByText("README.md")).toBeTruthy();
+    expect(screen.getAllByLabelText("Status: implemented").length).toBeGreaterThan(0);
+    expect(screen.getByText(/from cache/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Load ref" })).toBeTruthy();
     // The already-linked goal is shown on the preview.
     await waitFor(() => expect(screen.getByText(/Payments v1 \(active\)/)).toBeTruthy());
     await waitFor(() => expect(screen.getByText(/2 proposed criteria/)).toBeTruthy());
@@ -139,5 +161,20 @@ describe("ProjectSpecs", () => {
     render(<ProjectSpecs project="demo" />);
     await waitFor(() => expect(screen.getByText(/no configured repository/)).toBeTruthy());
     expect(screen.getByText("Set a repository").getAttribute("href")).toBe("#projects/demo");
+  });
+
+  it("filters by status, warns when indexing is incomplete, and refreshes", async () => {
+    h.incomplete = true;
+    render(<ProjectSpecs project="demo" />);
+    await waitFor(() =>
+      expect(screen.getByText(/Some spec statuses could not be read/)).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Other Markdown 1/ }));
+    expect(screen.getByRole("button", { name: /README\.md/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /docs\/specs\/payments\.spec\.md/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() =>
+      expect(h.calls.some((c) => c.includes("/specs") && c.includes("refresh=true"))).toBe(true),
+    );
   });
 });

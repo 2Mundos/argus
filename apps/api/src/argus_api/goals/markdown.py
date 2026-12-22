@@ -1,5 +1,6 @@
 """Deterministic Markdown section slicing, criterion extraction and diffing
-(docs/specs/goals.spec.md 3.1).
+(docs/specs/goals.spec.md 3.1). Frontmatter status parsing matches
+`scripts/check_specs.py` (project-specs spec 3.3).
 
 Runs with no model call so spec and text drafts work with the orchestrator
 disabled.
@@ -7,11 +8,12 @@ disabled.
 
 from __future__ import annotations
 
+import datetime as dt
 import difflib
 import re
 from dataclasses import dataclass
 
-from argus_core.goals import CriterionInput
+from argus_core.goals import CriterionInput, ProjectSpecStatus
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
@@ -19,6 +21,11 @@ _CHECKLIST_RE = re.compile(r"^\s*[-*+]\s+\[([ xX])\]\s+(.+?)\s*$")
 _BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+(.+?)\s*$")
 _SECTION_NUM_RE = re.compile(r"^§?\s*(\d+(?:\.\d+)*)\b")
 _MAX_PROPOSED = 25
+_FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
+_SPEC_STATUSES = frozenset(
+    s.value for s in ProjectSpecStatus if s is not ProjectSpecStatus.UNKNOWN
+)
+_FRONTMATTER_FIELDS = ("status", "created", "updated")
 
 
 @dataclass(frozen=True)
@@ -27,6 +34,84 @@ class MarkdownHeading:
     title: str
     start_line: int  # 1-based inclusive
     end_line: int  # 1-based inclusive
+
+
+@dataclass(frozen=True)
+class SpecFrontmatter:
+    """Parsed status metadata. `body` is the Markdown after a fenced header."""
+
+    status: ProjectSpecStatus | None
+    created: str | None
+    updated: str | None
+    body: str
+    had_frontmatter: bool
+
+
+def is_status_document(path: str) -> bool:
+    """True for `*.spec.md` and `*.draft.md` (project-specs spec 3.3)."""
+    lower = path.lower()
+    return lower.endswith((".spec.md", ".draft.md"))
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, str] | None, str, bool]:
+    """Split a leading YAML fence. Returns (meta, body, had_frontmatter).
+
+    The parser is dependency-free and matches `scripts/check_specs.py`.
+    """
+    match = _FRONTMATTER.match(text)
+    if not match:
+        return None, text, False
+    meta: dict[str, str] = {}
+    for line in match.group(1).splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            meta[key.strip()] = value.split("#", 1)[0].strip()
+    return meta, text[match.end() :], True
+
+
+def _frontmatter_date(value: str | None) -> str | None:
+    try:
+        return dt.date.fromisoformat(value or "").isoformat()
+    except ValueError:
+        return None
+
+
+def spec_frontmatter(path: str, text: str) -> SpecFrontmatter:
+    """Status metadata for one listed file, stripping a fenced header from `body`."""
+    meta, body, had = parse_frontmatter(text)
+    if not is_status_document(path):
+        return SpecFrontmatter(None, None, None, body if had else text, had)
+    created = _frontmatter_date(meta.get("created") if meta else None)
+    updated = _frontmatter_date(meta.get("updated") if meta else None)
+    status_raw = meta.get("status") if meta else None
+    valid = (
+        meta is not None
+        and all(field in meta for field in _FRONTMATTER_FIELDS)
+        and status_raw in _SPEC_STATUSES
+        and created is not None
+        and updated is not None
+    )
+    if not valid:
+        return SpecFrontmatter(
+            ProjectSpecStatus.UNKNOWN,
+            created,
+            updated,
+            body if had else text,
+            had,
+        )
+    return SpecFrontmatter(
+        ProjectSpecStatus(status_raw),
+        created,
+        updated,
+        body,
+        True,
+    )
+
+
+def strip_frontmatter(text: str) -> str:
+    """Markdown body with a leading YAML fence removed when present."""
+    _, body, had = parse_frontmatter(text)
+    return body if had else text
 
 
 @dataclass(frozen=True)

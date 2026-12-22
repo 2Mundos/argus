@@ -68,17 +68,21 @@ async def manage_goal(
     """Manage a goal's lifecycle, scope, task links, or human escalation.
     `project` is required for `list_specs`, `preview_spec` and `create`;
     `goal_id` for all other actions. Pass action fields in `payload` (for
-    `list_specs`, an optional `ref`; for `unlink_task`, `payload.task_id`)."""
+    `list_specs`, optional `ref` and `refresh`; for `unlink_task`, `payload.task_id`)."""
     body = payload or {}
     if action == "list_specs":
         if not project:
             raise ToolError("project is required for list_specs")
         ref = body.get("ref")
+        refresh = body.get("refresh") is True
         return await _call(
             ctx,
             "GET",
             f"/projects/{project}/specs",
-            params={"ref": ref if isinstance(ref, str) and ref else None},
+            params={
+                "ref": ref if isinstance(ref, str) and ref else None,
+                "refresh": refresh or None,
+            },
         )
     if action == "preview_spec":
         if not project:

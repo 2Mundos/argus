@@ -14645,6 +14645,38 @@
               }
             ],
             "title": "Section"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectSpecStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status_created": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Created"
+          },
+          "status_updated": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Updated"
           }
         },
         "required": [
@@ -22908,6 +22940,38 @@
               }
             ],
             "title": "Size"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectSpecStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status_created": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Created"
+          },
+          "status_updated": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Updated"
           }
         },
         "required": [
@@ -22916,9 +22980,27 @@
         "title": "ProjectSpecItem",
         "type": "object"
       },
+      "ProjectSpecStatus": {
+        "description": "Canonical spec/draft frontmatter status, plus `unknown` when it cannot be read.",
+        "enum": [
+          "implemented",
+          "partial",
+          "draft",
+          "deferred",
+          "superseded",
+          "unknown"
+        ],
+        "title": "ProjectSpecStatus",
+        "type": "string"
+      },
       "ProjectSpecsResponse": {
         "description": "Markdown files listed at one resolved commit (project-specs spec 3.1).",
         "properties": {
+          "cache_hit": {
+            "default": false,
+            "title": "Cache Hit",
+            "type": "boolean"
+          },
           "commit_sha": {
             "anyOf": [
               {
@@ -22940,6 +23022,18 @@
               }
             ],
             "title": "Error"
+          },
+          "indexed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Indexed At"
           },
           "items": {
             "items": {
@@ -22966,6 +23060,11 @@
               }
             ],
             "title": "Ref"
+          },
+          "statuses_complete": {
+            "default": true,
+            "title": "Statuses Complete",
+            "type": "boolean"
           },
           "truncated": {
             "default": false,
@@ -46299,7 +46398,7 @@
     },
     "/api/projects/{slug}/specs": {
       "get": {
-        "description": "List a project's Markdown specs at one resolved commit, annotated with\nopen or draft goals (project-specs spec 3.1).",
+        "description": "List a project's Markdown specs at one resolved commit, annotated with\nopen or draft goals (project-specs spec 3.1). `refresh=true` rebuilds the\nexact-commit cache from the forge.",
         "operationId": "list_project_specs_api_projects__slug__specs_get",
         "parameters": [
           {
@@ -46327,6 +46426,16 @@
                 }
               ],
               "title": "Ref"
+            }
+          },
+          {
+            "in": "query",
+            "name": "refresh",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Refresh",
+              "type": "boolean"
             }
           }
         ],
