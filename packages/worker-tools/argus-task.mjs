@@ -1403,8 +1403,9 @@ const WATCHER = 'read -r _; kill -s KILL -- "-$1"';
 /**
  * Run one check in `cwd`: `{status, output, timedOut}`, or `{startError}` when it cannot start.
  * It gets its own process group, killed whole when the check ends, times out or deliver itself
- * ends in any way, so nothing it left behind edits the worktree later. Output goes to a file: a
- * pipe would stay open for as long as any stray child holds it.
+ * ends in any way; only a child that starts a session of its own escapes that. Output goes to a
+ * file: a pipe would stay open for as long as any stray child holds it. Input comes from a file:
+ * Node's pipes are sockets, and in the Codex sandbox a Node hook reads those as empty.
  */
 export async function runCheck(argv, cwd, env, { input, timer = startTimer } = {}) {
   // The hook unsets the git variables a hook inherits; a check's own git must act on this worktree.
@@ -1414,6 +1415,8 @@ export async function runCheck(argv, cwd, env, { input, timer = startTimer } = {
   const dir = mkdtempSync(join(tmpdir(), "argus-check-"));
   const log = join(dir, "output");
   const out = openSync(log, "wx", 0o600);
+  writeFileSync(join(dir, "input"), input ?? "", { flag: "wx", mode: 0o600 });
+  const stdin = openSync(join(dir, "input"), "r");
   try {
     let child;
     try {
@@ -1421,7 +1424,7 @@ export async function runCheck(argv, cwd, env, { input, timer = startTimer } = {
         cwd,
         env: childEnv,
         detached: true,
-        stdio: [input === undefined ? "ignore" : "pipe", out, out],
+        stdio: [stdin, out, out],
       });
     } catch (error) {
       return { startError: error.code ?? error.message }; // some failures throw instead of emitting
@@ -1443,10 +1446,6 @@ export async function runCheck(argv, cwd, env, { input, timer = startTimer } = {
     });
     watcher.on("error", () => {});
     watcher.stdin.on("error", () => {});
-    if (input !== undefined) {
-      child.stdin.on("error", () => {}); // a check may exit without reading its input
-      child.stdin.end(input);
-    }
     let timedOut = false;
     const cancel = timer(PRE_PUSH_TIMEOUT_MS, () => {
       timedOut = true;
@@ -1458,6 +1457,7 @@ export async function runCheck(argv, cwd, env, { input, timer = startTimer } = {
     watcher.kill("SIGKILL");
     return { status, timedOut, output: fileTail(log, PRE_PUSH_READ_BYTES) };
   } finally {
+    closeSync(stdin);
     closeSync(out);
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1876,8 +1876,10 @@ async function deliver(api, o, ctx) {
         `${changed.length} changed path(s) block the rebase: ${changed.slice(0, 5).join(", ")}; ${commitAction}`,
         commitAction,
       );
+    // Before the rebase: a rewritten branch must never exist without this record. On a conflict the
+    // worker is asked to do the same rebase by hand.
     const old = gitStep(git, ["rev-parse", "HEAD"], cwd);
-    const replaced = () => gitStep(git, ["update-ref", `${replacedRefs(branch)}${old}`, old], cwd);
+    gitStep(git, ["update-ref", `${replacedRefs(branch)}${old}`, old], cwd);
     try {
       git(["rebase", "--quiet", "FETCH_HEAD"], cwd);
     } catch (error) {
@@ -1899,7 +1901,6 @@ async function deliver(api, o, ctx) {
       }
       if (failure) throw failure;
       if (!conflicts.length) throw gitError(["rebase"], error);
-      replaced(); // the worker is asked to do this rebase by hand
       return {
         code: EXIT.not_ready,
         result: {
@@ -1911,7 +1912,6 @@ async function deliver(api, o, ctx) {
         },
       };
     }
-    replaced();
     rebased = true;
   }
   // After any rebase, so the checks run on the commit that is pushed.

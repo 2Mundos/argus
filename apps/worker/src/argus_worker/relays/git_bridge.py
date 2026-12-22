@@ -913,7 +913,8 @@ def _remote_moved(branch: str, detail: str) -> Refusal:
     return Refusal(
         "remote_moved",
         f"origin/{branch} {detail}; nothing was pushed. Run `argus-task deliver` again; "
-        "if it still refuses, someone else pushed to this branch: report it as a blocker",
+        "if it still refuses, that branch has commits this workspace does not know: "
+        "report it as a blocker",
     )
 
 
@@ -1488,6 +1489,12 @@ class GitBridgeRelay(SpoolRelay):
                 }
             try:
                 old = await self._local_git(["rev-parse", "HEAD"], real_ws, real_root)
+                # Before the rebase: a rewritten branch must never exist without it.
+                await self._local_git(
+                    ["update-ref", f"{_replaced_refs(branch)}{old}", old],
+                    real_ws,
+                    real_root,
+                )
             except GitError as err:
                 return _refused(Refusal("git_failed", str(err)[:300]))
             rebase_git = (
@@ -1531,14 +1538,6 @@ class GitBridgeRelay(SpoolRelay):
                     "retryable": False,
                 }
             rebased = True
-            try:
-                await self._local_git(
-                    ["update-ref", f"{_replaced_refs(branch)}{old}", old],
-                    real_ws,
-                    real_root,
-                )
-            except GitError as err:
-                return _refused(Refusal("git_failed", str(err)[:300]))
 
         try:
             head_sha = await self._local_git(["rev-parse", "HEAD"], real_ws, real_root)

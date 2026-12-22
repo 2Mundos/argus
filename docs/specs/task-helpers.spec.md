@@ -317,7 +317,7 @@ changing during the checks is refused (`dirty_worktree`; the `action` names
 `git commit`). The secret scan always runs, whatever the repository hook does. The checks run
 from the top of the worktree with `GIT_*` variables removed, each in its own process group
 with a 40 minute limit; the whole group is killed when the check ends, times out or `deliver`
-ends, also by SIGKILL. A file hidden from `git status` (assume-unchanged, skip-worktree) is
+ends, also by SIGKILL (a child that starts its own session escapes this). A file hidden from `git status` (assume-unchanged, skip-worktree) is
 refused as `dirty_worktree`. `make hooks` and `--no-verify` are not used.
 
 `merge-base --is-ancestor` exiting 1 means the branch is behind; any other failure is a Git
@@ -628,21 +628,21 @@ and network is restricted ([native worker](native-worker.spec.md) 3.11), so dire
 `make check-changed` means what each repository makes it mean: in Argus it runs the checks, in
 another repository it may only list the affected CI jobs. A green `make check-changed` is
 therefore not evidence that a repository's gates ran. When HEAD has `.githooks/pre-push`,
-`deliver` runs it as the last check, on both paths: direct (Claude and every engine whose
-`.git` is writable) and bridged (Codex).
+`deliver` runs it as the last check, on both paths: direct (Claude and every engine whose `.git`
+is writable) and bridged (Codex).
 
 **Where it runs.** Only in `argus-task`, as the unprivileged task user inside the task
-container, and under Codex inside its command sandbox (`.git` read-only, no network). The
-host never runs it: host git passes `core.hooksPath=/dev/null`, and the bridge has no
-operation that runs a check. `argus-task` refuses to run it as root. The container is the
-boundary; the hook is repository code, as trusted as `make check-changed`, and no more.
-Its environment is that of the session without `GIT_*`, `ARGUS_*`, engine variables
-(`CLAUDE*`, `CODEX*`, `ANTHROPIC_*`, `OPENAI_*`), `KUBECONFIG`, names that look like a
-credential, and any value holding a URL with user info; the commit identity (`ARGUS_GIT_AUTHOR_NAME`,
-`_EMAIL`) stays, because the worker git front refuses commits without it. The last pattern is the credential proxy,
-so a hook has no authenticated network: install dependencies before `deliver`. This keeps
-credentials from being handed to the hook; it does not hide them from a hostile process of
-the same user, which the agent's own commands already are.
+container, and under Codex inside its command sandbox (`.git` read-only, no network). The host
+never runs it: host git passes `core.hooksPath=/dev/null`, and the bridge has no operation that
+runs a check. `argus-task` refuses to run it as root. The container is the boundary; the hook is
+repository code, as trusted as `make check-changed`, and no more. Its environment is that of the
+session without `GIT_*`, `ARGUS_*`, engine variables (`CLAUDE*`, `CODEX*`, `ANTHROPIC_*`,
+`OPENAI_*`), `KUBECONFIG`, names that look like a credential, and any value holding a URL with
+user info; the commit identity (`ARGUS_GIT_AUTHOR_NAME`, `_EMAIL`) stays, because the worker git
+front refuses commits without it. The last pattern is the credential proxy, so a hook has no
+authenticated network: install dependencies before `deliver`. This keeps credentials from being
+handed to the hook; it does not hide them from a hostile process of the same user, which the
+agent's own commands already are.
 
 **When it applies.** The hook is judged at HEAD, not by what lies on disk:
 
@@ -652,14 +652,14 @@ the same user, which the agent's own commands already are.
 | Regular file, mode 100755 at HEAD, same bytes and executable on disk | It runs |
 | Symlink, or below a symlinked `.githooks`; not tracked (also when ignored); not executable | `pre_push_hook_unsafe`, nothing is pushed |
 
-Git ignores a non-executable hook with a hint. `deliver` refuses instead: a gate that is
-present but silently off is the failure this section exists for. The way out is a commit that
-fixes or removes the hook, which reviewers see; a hook the branch changed or removed relative
-to the base is reported as `changed_from_base: true`.
+Git ignores a non-executable hook with a hint. `deliver` refuses instead: a gate that is present
+but silently off is the failure this section exists for. The way out is a commit that fixes or
+removes the hook, which reviewers see; a hook the branch changed or removed relative to the base
+is reported as `changed_from_base: true`.
 
-**Git's contract.** The hook starts in the top of the worktree with the arguments
-`origin <push URL>` (user info removed from an http URL) and one stdin line, as for
-`git push origin <branch>`:
+**Git's contract.** The hook starts in the top of the worktree with the arguments `origin <push
+URL>` (user info removed from an http URL) and one stdin line, as for `git push origin
+<branch>`:
 
     refs/heads/<branch> <verified HEAD> refs/heads/<branch> <remote head>
 
@@ -670,10 +670,12 @@ below), so no check runs for a push that cannot happen.
 
 One case differs from Git on purpose. When the remote branch is already at HEAD, Git runs the
 hook with empty stdin, and most hooks then check nothing. Nothing tells `deliver` whether that
-push went through the gate, so the hook gets the line of a new branch and checks all of it; the
-result says `already_published: true`. Exit 0 passes, anything
-else fails the delivery with `pre_push_failed` and the end of the output, redacted. A timeout
-adds `timed_out: true`. A hook that cannot be started is `pre_push_unavailable`.
+push went through the gate, so the hook gets the line of a new branch; the result says
+`already_published: true`. This does not undo a raw `git push` past `deliver`: as with Git,
+commits already in the remote head are outside the range a later push hands the hook, and a hook
+that looks only for commits on no remote finds none. Exit 0 passes, anything else fails the
+delivery with `pre_push_failed` and the end of the output, redacted. A timeout adds `timed_out:
+true`. A hook that cannot be started is `pre_push_unavailable`.
 
 **Bound to one commit.** HEAD, the branch, a clean worktree and the Git configuration are read
 before the first check and again after the last; any difference is `dirty_worktree` and nothing
@@ -681,28 +683,28 @@ is pushed. No result is kept: every `deliver` syncs and checks again, and the br
 use a fresh id each time, so an earlier receipt never answers for a later run. The push is
 leased on the remote head the hook was given (`--force-with-lease=<ref>:<oid>`, empty for a new
 branch). That head must be an ancestor of HEAD, or of what the branch was before a rebase that
-`deliver` made, or asked for on a conflict. Having fetched a commit is not enough, so commits
-of others are never overwritten. Otherwise, or when the remote moves while the checks run, the
+`deliver` made, or asked for on a conflict. Having fetched a commit is not enough, so commits of
+others are never overwritten. Otherwise, or when the remote moves while the checks run, the
 error is `remote_moved`. The replaced heads are kept as `refs/argus/replaced/<branch>/<oid>`
 until the branch is published, by the direct path and the bridge alike, so a hook that fails
-after the rebase can be fixed and delivered again, also in a later attempt. A push that
-reports an error but landed counts as published. After the push the
-branch is read back and must be the verified commit (`publish_mismatch`), before any PR is
-created or updated. The host pushes the verified SHA itself; the direct path pushes `HEAD`,
-because the worker git front accepts only branch sources: it reads HEAD again right before and
-relies on the read-back for the moment that is left.
+after the rebase can be fixed and delivered again, also in a later attempt on the same workspace
+(a checkpoint restored elsewhere does not carry them). A push that reports an error but landed
+counts as published. After the push the branch is read back and must be the verified commit
+(`publish_mismatch`), before any PR is created or updated. The host pushes the verified SHA
+itself; the direct path pushes `HEAD`, because the worker git front accepts only branch sources:
+it reads HEAD again right before and relies on the read-back for the moment that is left.
 
 **Not run twice.** `git push` in a worker checkout finds only the Argus hook directory, which
 has no `pre-push`. `make check-changed` and the secret scan still run beside a hook that calls
 them itself: whether it does cannot be known from outside, and dropping them would drop a gate.
 In Argus the pass record makes the second `make check-changed` cheap where `.git` is writable.
 
-**Fallback without a hook.** The checks of 3.6 run and must pass, the secret scan included.
-The result says `repository_hook: {status: "absent", note}`, and the note states that these
-checks do not show that repository-specific gates ran. With a hook the result says
-`{path, status: "passed"}`; in a failed delivery `status` is `failed`, or `not_run` when an
-earlier check stopped it. Hooks elsewhere (`.husky`, `lefthook`, a user's
-`core.hooksPath`) are not looked for: name them from `.githooks/pre-push`.
+**Fallback without a hook.** The checks of 3.6 run and must pass, the secret scan included. The
+result says `repository_hook: {status: "absent", note}`, and the note states that these checks
+do not show that repository-specific gates ran. With a hook the result says `{path, status:
+"passed"}`; in a failed delivery `status` is `failed`, or `not_run` when an earlier check
+stopped it. Hooks elsewhere (`.husky`, `lefthook`, a user's `core.hooksPath`) are not looked
+for: name them from `.githooks/pre-push`.
 
 # 4. Open Questions
 

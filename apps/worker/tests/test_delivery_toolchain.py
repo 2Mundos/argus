@@ -623,32 +623,37 @@ async def test_full_check_fallback_runs_and_catches_missing_pnpm(
 
 
 # Records what it was given and what the sandbox lets it do, then gates on the tree. The log
-# is Git-ignored, so the worktree stays clean.
-_SANDBOX_HOOK = """#!/usr/bin/env python3
-import json, os, socket, sys
-from pathlib import Path
-
-def attempt(action):
-    try:
-        action()
-        return "allowed"
-    except OSError as err:
-        return type(err).__name__
-
-report = {
-    "args": sys.argv[1:],
-    "stdin": sys.stdin.read(),
-    "cwd": os.getcwd(),
-    "uid": os.getuid(),
-    "write_git": attempt(lambda: Path(".git/hook-probe").write_text("x")),
-    "write_outside": attempt(lambda: Path(PROBE_FILE).write_text("x")),
-    "connect": attempt(lambda: socket.create_connection(("127.0.0.1", PROBE_PORT), 5)),
-    "env": sorted(k for k, v in os.environ.items() if "canary" in v),
-}
-with open("hook.jsonl", "a") as fh:
-    fh.write(json.dumps(report) + chr(10))
-if Path("docs/blocked.md").exists():
-    sys.exit("gate: docs/blocked.md must not be pushed")
+# is Git-ignored, so the worktree stays clean. In Node, the strictest reader of its stdin: in
+# the Codex sandbox it takes a socket for an empty input.
+_SANDBOX_HOOK = """#!/usr/bin/env node
+const fs = require("node:fs");
+const attempt = (path) => {
+  try { fs.writeFileSync(path, "x"); return "allowed"; } catch (e) { return e.code; }
+};
+const connect = () => new Promise((settle) => {
+  try {
+    require("node:net").connect(PROBE_PORT, "127.0.0.1")
+      .on("connect", () => settle("allowed")).on("error", (e) => settle(e.code));
+  } catch (e) { settle(e.code); }
+});
+let stdin = "";
+process.stdin.on("data", (d) => { stdin += d; }).on("end", async () => {
+  fs.appendFileSync("hook.jsonl", JSON.stringify({
+    args: process.argv.slice(2),
+    stdin,
+    cwd: process.cwd(),
+    uid: process.getuid(),
+    write_git: attempt(".git/hook-probe"),
+    write_outside: attempt(PROBE_FILE),
+    connect: await connect(),
+    env: Object.keys(process.env).filter((k) => process.env[k].includes("canary")),
+  }) + String.fromCharCode(10));
+  if (fs.existsSync("docs/blocked.md")) {
+    console.error("gate: docs/blocked.md must not be pushed");
+    process.exit(1);
+  }
+  process.exit(0);
+});
 """
 
 
@@ -698,7 +703,7 @@ async def test_repository_pre_push_hook_runs_only_inside_the_sandbox(
     outside = REPO_ROOT / f".hook-probe-{tmp_path.name}"
     hook = _SANDBOX_HOOK.replace(
         "PROBE_PORT", str(listener.sockets[0].getsockname()[1])
-    ).replace("PROBE_FILE", repr(str(outside)))
+    ).replace("PROBE_FILE", json.dumps(str(outside)))
     tid = "77777777-aaaa-4bbb-8ccc-000000000007"
     g_dir, ws, bare, prs, relay = await _prepare_bridged_workspace(tmp_path, tid, hook)
     with (ws / ".git" / "info" / "exclude").open("a") as fh:
@@ -758,7 +763,7 @@ async def test_repository_pre_push_hook_runs_only_inside_the_sandbox(
         out = _parse_json_line(res.stdout)
         assert out["repository_hook"]["status"] == "passed"
         assert remote() == out["head_sha"] == head
-        denied = {"PermissionError", "OSError", "ConnectionRefusedError"}
+        denied = {"EPERM", "EACCES", "EROFS", "ECONNREFUSED"}
         run = runs()[-1]
         assert run["args"] == ["origin", REPO_URL]
         assert run["stdin"] == f"{ref} {head} {ref} {'0' * 40}\n"
