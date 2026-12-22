@@ -2,8 +2,9 @@ name: Release
 # Builds and publishes a tagged release (docs/specs/releases.spec.md). Tags are
 # cut by `make release`; dispatch rebuilds an existing tag. The GitHub release
 # and `latest` come last, only once the API image and both worker manifests
-# are verified and both argus-worker wheelhouses are built and checked
-# (publish -> worker-images -> worker-manifests, worker-wheelhouse -> finalize).
+# are verified and both argus-worker wheelhouses are built and checked.
+# `meta` checks the tag; `publish`, `worker-images` and `worker-wheelhouse`
+# then run in parallel (worker-manifests -> finalize).
 on:
   push:
     tags: ["v*"]
@@ -22,7 +23,7 @@ permissions:
   packages: write
 
 jobs:
-  publish:
+  meta:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -53,6 +54,15 @@ jobs:
             echo "owner=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
           } >> "$GITHUB_OUTPUT"
 
+  publish:
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -66,13 +76,25 @@ jobs:
 
       - name: Build and push the image
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
-          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          IMAGE: ${{ needs.meta.outputs.image }}
         run: |
           set -euo pipefail
+          retry() {
+            local n=1
+            until "$@"; do
+              if [ "$n" -ge 3 ]; then
+                echo "giving up after $n attempts: $*" >&2
+                return 1
+              fi
+              echo "attempt $n failed, retrying: $*" >&2
+              sleep $((n * 5))
+              n=$((n + 1))
+            done
+          }
           # Only the versioned tag: `latest` moves in `finalize`, with the complete set.
           # Multi-arch (amd64 for servers, arm64 for Apple silicon Docker and ARM hosts).
-          docker buildx build --platform linux/amd64,linux/arm64 --push -f deploy/Dockerfile.api \
+          retry docker buildx build --platform linux/amd64,linux/arm64 --push -f deploy/Dockerfile.api \
             --build-arg ARGUS_VERSION="$TAG" \
             --label org.opencontainers.image.version="$TAG" \
             --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
@@ -84,7 +106,7 @@ jobs:
   # pushes `<tag>-<arch>`; `worker-manifests` joins and verifies it under the
   # release tag, and `finalize` publishes the release.
   worker-images:
-    needs: publish
+    needs: meta
     strategy:
       fail-fast: false
       matrix:
@@ -111,11 +133,23 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push the worker image
         env:
-          TAG: ${{ needs.publish.outputs.tag }}
-          OWNER: ${{ needs.publish.outputs.owner }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          OWNER: ${{ needs.meta.outputs.owner }}
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
+          retry() {
+            local n=1
+            until "$@"; do
+              if [ "$n" -ge 3 ]; then
+                echo "giving up after $n attempts: $*" >&2
+                return 1
+              fi
+              echo "attempt $n failed, retrying: $*" >&2
+              sleep $((n * 5))
+              n=$((n + 1))
+            done
+          }
           # The standalone agent image of native workers (native-worker.spec.md 3.2, 3.6):
           # build.sh stages the context and resolves the engine pins; the labels are what
           # the launcher and the manifest verification check.
@@ -125,14 +159,14 @@ jobs:
             --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
             --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           deploy/worker-agent/engines/probe-worker-tools.sh "$native:$TAG-$ARCH"
-          docker push "$native:$TAG-$ARCH"
+          retry docker push "$native:$TAG-$ARCH"
 
   # The argus-worker wheelhouse of each architecture (native-worker.spec.md 3.1): wheels of
   # argus-worker, argus-core and every locked dependency, which `argus worker setup --native`
   # installs offline into a private venv. Built natively so sdist-only packages compile for
   # the right architecture here, never on the host. `finalize` attaches the tarballs.
   worker-wheelhouse:
-    needs: publish
+    needs: meta
     strategy:
       fail-fast: false
       matrix:
@@ -149,7 +183,7 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - name: Build and check the wheelhouse
         env:
-          TAG: ${{ needs.publish.outputs.tag }}
+          TAG: ${{ needs.meta.outputs.tag }}
           ARCH: ${{ matrix.arch }}
         run: python3 scripts/build_worker_wheelhouse.py --tag "$TAG" --arch "$ARCH" --out wheelhouse-out
       - uses: actions/upload-artifact@v7
@@ -159,7 +193,7 @@ jobs:
           if-no-files-found: error
 
   worker-manifests:
-    needs: [publish, worker-images]
+    needs: [meta, publish, worker-images]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -173,14 +207,26 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Join and verify the per-architecture images
         env:
-          TAG: ${{ needs.publish.outputs.tag }}
-          OWNER: ${{ needs.publish.outputs.owner }}
-          IMAGE: ${{ needs.publish.outputs.image }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          OWNER: ${{ needs.meta.outputs.owner }}
+          IMAGE: ${{ needs.meta.outputs.image }}
         run: |
           set -euo pipefail
+          retry() {
+            local n=1
+            until "$@"; do
+              if [ "$n" -ge 3 ]; then
+                echo "giving up after $n attempts: $*" >&2
+                return 1
+              fi
+              echo "attempt $n failed, retrying: $*" >&2
+              sleep $((n * 5))
+              n=$((n + 1))
+            done
+          }
           # Re-running creates the same manifests again. `latest` is not touched here.
           for image in "$OWNER/argus-worker-agent"; do
-            docker buildx imagetools create -t "$image:$TAG" "$image:$TAG-amd64" "$image:$TAG-arm64"
+            retry docker buildx imagetools create -t "$image:$TAG" "$image:$TAG-amd64" "$image:$TAG-arm64"
           done
           # The release is ready only with both images, each in both architectures
           # and labelled with this version (docs/specs/releases.spec.md 3.9).
@@ -196,7 +242,7 @@ jobs:
   # The only job that makes the release public: it needs the API image and all
   # verified worker manifests and both wheelhouses, so install.sh's latest release always has them.
   finalize:
-    needs: [publish, worker-manifests, worker-wheelhouse]
+    needs: [meta, publish, worker-manifests, worker-wheelhouse]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -217,7 +263,7 @@ jobs:
 
       - name: Verify the wheelhouses
         env:
-          TAG: ${{ needs.publish.outputs.tag }}
+          TAG: ${{ needs.meta.outputs.tag }}
         run: |
           set -euo pipefail
           # Before `latest` moves or a release exists: both architectures, each with a
@@ -230,26 +276,38 @@ jobs:
 
       - name: Promote latest
         env:
-          TAG: ${{ needs.publish.outputs.tag }}
-          OWNER: ${{ needs.publish.outputs.owner }}
-          IMAGE: ${{ needs.publish.outputs.image }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          OWNER: ${{ needs.meta.outputs.owner }}
+          IMAGE: ${{ needs.meta.outputs.image }}
         run: |
           set -euo pipefail
+          retry() {
+            local n=1
+            until "$@"; do
+              if [ "$n" -ge 3 ]; then
+                echo "giving up after $n attempts: $*" >&2
+                return 1
+              fi
+              echo "attempt $n failed, retrying: $*" >&2
+              sleep $((n * 5))
+              n=$((n + 1))
+            done
+          }
           # latest follows the newest release only: rebuilding an older tag leaves it.
           newest=$(git tag -l 'v*.*.*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
           if [ "$TAG" != "$newest" ]; then
             echo "Not tagging latest: $TAG is older than $newest"; exit 0
           fi
           for image in "$IMAGE" "$OWNER/argus-worker-agent"; do
-            docker buildx imagetools create -t "$image:latest" "$image:$TAG"
+            retry docker buildx imagetools create -t "$image:latest" "$image:$TAG"
           done
 
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.publish.outputs.tag }}
-          NOTES: ${{ needs.publish.outputs.notes }}
-          IMAGE: ${{ needs.publish.outputs.image }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          NOTES: ${{ needs.meta.outputs.notes }}
+          IMAGE: ${{ needs.meta.outputs.image }}
         run: |
           set -euo pipefail
           # install.sh is an asset so the README can fetch releases/latest/download/install.sh;

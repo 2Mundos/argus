@@ -50,6 +50,7 @@ def validate(wf: dict[str, Any]) -> list[str]:
         if "permissions" in job and job["permissions"] != PERMISSIONS:
             errs.append(f"{name}: permissions differ from the workflow's")
     for name in (
+        "meta",
         "publish",
         "worker-images",
         "worker-manifests",
@@ -58,21 +59,28 @@ def validate(wf: dict[str, Any]) -> list[str]:
     ):
         if name not in jobs:
             return [*errs, f"missing job {name}"]
-    if "publish" not in needs(jobs, "worker-images"):
-        errs.append("worker-images must need publish")
+    if "meta" not in needs(jobs, "publish"):
+        errs.append("publish must need meta")
+    if "meta" not in needs(jobs, "worker-images"):
+        errs.append("worker-images must need meta")
+    if "publish" in needs(jobs, "worker-images"):
+        errs.append("worker-images must not wait for publish")
+    if "meta" not in needs(jobs, "worker-wheelhouse"):
+        errs.append("worker-wheelhouse must need meta")
+    if "publish" in needs(jobs, "worker-wheelhouse"):
+        errs.append("worker-wheelhouse must not wait for publish")
     if not {"publish", "worker-images"} <= needs(jobs, "worker-manifests"):
         errs.append("worker-manifests must need publish and worker-images")
     if "worker-manifests" not in needs(jobs, "finalize"):
         errs.append("finalize must need worker-manifests")
     if not {
+        "meta",
         "publish",
         "worker-images",
         "worker-manifests",
         "worker-wheelhouse",
     } <= ancestors(jobs, "finalize"):
         errs.append("finalize must follow every build job")
-    if "publish" not in needs(jobs, "worker-wheelhouse"):
-        errs.append("worker-wheelhouse must need publish")
     if "worker-wheelhouse" not in needs(jobs, "finalize"):
         errs.append("finalize must need worker-wheelhouse")
     for name, job in jobs.items():
@@ -114,15 +122,25 @@ def validate(wf: dict[str, Any]) -> list[str]:
         (
             "argus-worker-agent",
             'deploy/worker-agent/engines/probe-worker-tools.sh "$native:$TAG-$ARCH"',
-            'docker push "$native:$TAG-$ARCH"',
+            'retry docker push "$native:$TAG-$ARCH"',
         ),
     ):
         probe_idx = img_runs.find(probe_cmd)
         push_idx = img_runs.find(push_cmd)
         if probe_idx < 0:
             errs.append(f"worker-images does not probe {label} before push")
-        elif push_idx >= 0 and probe_idx > push_idx:
+        elif push_idx < 0:
+            errs.append(f"worker-images does not retry the {label} push")
+        elif probe_idx > push_idx:
             errs.append(f"worker-images probes {label} after push")
+    publish_runs = "\n".join(str(s.get("run", "")) for s in jobs["publish"]["steps"])
+    if "retry docker buildx build" not in publish_runs or "--push" not in publish_runs:
+        errs.append("publish does not retry the API image push")
+    manifest_runs = "\n".join(
+        str(s.get("run", "")) for s in jobs["worker-manifests"]["steps"]
+    )
+    if "retry docker buildx imagetools create" not in manifest_runs:
+        errs.append("worker-manifests does not retry the manifest join")
     all_runs = "\n".join(
         str(s.get("run", "")) for j in jobs.values() for s in j.get("steps", [])
     )
@@ -193,10 +211,10 @@ def test_release_workflow_is_ordered_and_least_privilege(
     assert validate(workflow) == []
 
 
-def test_release_workflow_takes_the_tag_and_notes_from_publish(
+def test_release_workflow_takes_the_tag_and_notes_from_meta(
     workflow: dict[str, Any],
 ) -> None:
-    out = workflow["jobs"]["publish"]["outputs"]
+    out = workflow["jobs"]["meta"]["outputs"]
     assert {"tag", "notes", "image", "owner"} <= set(out)
 
 
@@ -209,7 +227,16 @@ def mutate(wf: dict[str, Any], fn: Any) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("fn", "expected"),
     [
-        (lambda j: j["worker-images"].pop("needs"), "worker-images must need publish"),
+        (lambda j: j["worker-images"].pop("needs"), "worker-images must need meta"),
+        (
+            lambda j: j["worker-images"].update(needs=["meta", "publish"]),
+            "worker-images must not wait for publish",
+        ),
+        (lambda j: j["publish"].pop("needs"), "publish must need meta"),
+        (
+            lambda j: j["worker-wheelhouse"].update(needs=["meta", "publish"]),
+            "worker-wheelhouse must not wait for publish",
+        ),
         (
             lambda j: j["worker-manifests"].update(needs=["publish"]),
             "worker-manifests must need publish and worker-images",
@@ -328,14 +355,44 @@ def mutate(wf: dict[str, Any], fn: Any) -> dict[str, Any]:
                     {
                         **s,
                         "run": str(s.get("run", "")).replace(
-                            'deploy/worker-agent/engines/probe-worker-tools.sh "$native:$TAG-$ARCH"\ndocker push "$native:$TAG-$ARCH"',
-                            'docker push "$native:$TAG-$ARCH"\ndeploy/worker-agent/engines/probe-worker-tools.sh "$native:$TAG-$ARCH"',
+                            'deploy/worker-agent/engines/probe-worker-tools.sh "$native:$TAG-$ARCH"\nretry docker push "$native:$TAG-$ARCH"',
+                            'retry docker push "$native:$TAG-$ARCH"\ndeploy/worker-agent/engines/probe-worker-tools.sh "$native:$TAG-$ARCH"',
                         ),
                     }
                     for s in j["worker-images"]["steps"]
                 ]
             ),
             "worker-images probes argus-worker-agent after push",
+        ),
+        (
+            lambda j: j["worker-images"].update(
+                steps=[
+                    {
+                        **s,
+                        "run": str(s.get("run", "")).replace(
+                            'retry docker push "$native:$TAG-$ARCH"',
+                            'docker push "$native:$TAG-$ARCH"',
+                        ),
+                    }
+                    for s in j["worker-images"]["steps"]
+                ]
+            ),
+            "worker-images does not retry the argus-worker-agent push",
+        ),
+        (
+            lambda j: j["publish"].update(
+                steps=[
+                    {
+                        **s,
+                        "run": str(s.get("run", "")).replace(
+                            "retry docker buildx build",
+                            "docker buildx build",
+                        ),
+                    }
+                    for s in j["publish"]["steps"]
+                ]
+            ),
+            "publish does not retry the API image push",
         ),
     ],
 )
