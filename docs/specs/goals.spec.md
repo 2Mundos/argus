@@ -37,10 +37,15 @@ next. A worker can finish its assignment while the goal remains open.
 
 ## 3.1 Start from a spec or a request
 
-**New goal** in a project's Goals tab starts with a repository path, optional
-section and desired outcome. **Use text instead** works without a repository.
-**Save as goal** on a chat request opens the same draft with the request and
-conversation link. A conversation can originate several goals. Existing
+**New goal** in a project's Goals tab opens the project's
+[specs browser](project-specs.spec.md), which lists the repository's
+Markdown files, previews one pinned to its commit, and starts a goal from
+its extracted criteria after the execution mode is confirmed; the draft
+form's typed repository path, optional section and desired outcome remain
+as a fallback for a path the browser did not list. **Use text instead**
+works without a repository. **Save as goal** on a chat request opens the
+same draft with the request and conversation link. A conversation can
+originate several goals. Existing
 [conversation attribution](internal-orchestrator.spec.md#36-goals-and-conversation-task-origins)
 stays intact. Ordinary messages never enable continuation implicitly.
 
@@ -302,7 +307,9 @@ evidence. A paused or cancelled goal never wakes itself.
    role checks on both transports, update `orchestrator_builtin/tools.py`
    classification, run `make openapi` and report the `make tool-tokens` delta.
 2. **Dashboard and companion spec updates.** Add the project Goals tab,
-   coverage view, history, graph focus and chat **Save as goal** shortcut.
+   coverage view, history, graph focus and chat **Save as goal** shortcut,
+   plus the Specs tab and its listing route from
+   [project specs](project-specs.spec.md).
    Update [dashboard navigation](dashboard-navigation.spec.md),
    [task graph](task-graph.spec.md),
    [internal orchestrator](internal-orchestrator.spec.md) (§2, §3.6, §3.8 for

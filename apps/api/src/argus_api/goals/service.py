@@ -53,6 +53,9 @@ from argus_core.goals import (
     GoalTaskLinkCreate,
     GoalVerdict,
     IdleReason,
+    ProjectSpecGoalRef,
+    ProjectSpecItem,
+    ProjectSpecsResponse,
     TaskGoalCriterionRef,
     TaskGoalLink,
     VerdictKind,
@@ -249,6 +252,77 @@ async def preview_spec(
         excluded_sections=sliced.excluded_sections,
         proposed_criteria=sliced.proposed_criteria,
         can_request_inspection_task=False,
+    )
+
+
+async def list_project_specs(
+    db: Database,
+    checker: delivery.PrChecker,
+    project: str,
+    ref: str | None,
+    caller: Identity,
+) -> ProjectSpecsResponse:
+    """List a project's Markdown specs at one resolved commit, annotating each
+    with its open or draft goals (project-specs spec 3.1). Runs outside any
+    write transaction."""
+    require_goal_reader(caller)
+    async with db.read() as conn:
+        await _ensure_project(conn, project)
+        repo = (await delivery.repositories(conn)).get(project)
+        if repo is None:
+            return ProjectSpecsResponse(
+                ok=False,
+                project=project,
+                ref=ref,
+                error="this project has no configured repository; configure a "
+                "repository to browse specs",
+            )
+        listed = await checker.list_markdown_files(conn, repo, ref=ref)
+        async with conn.execute(
+            "SELECT id, title, state, source_json FROM goals"
+            " WHERE project = ? AND state NOT IN ('completed', 'cancelled')"
+            " ORDER BY updated_at DESC, id DESC",
+            (project,),
+        ) as cur:
+            goal_rows = list(await cur.fetchall())
+    if not listed.ok:
+        return ProjectSpecsResponse(
+            ok=False,
+            project=project,
+            ref=listed.ref,
+            commit_sha=listed.commit_sha,
+            error=listed.error or "could not list repository files",
+        )
+    goals_by_path: dict[str, list[ProjectSpecGoalRef]] = {}
+    for grow in goal_rows:
+        gsource = GoalSource.model_validate_json(grow["source_json"])
+        if gsource.kind is not GoalSourceKind.SPEC or not gsource.path:
+            continue
+        goals_by_path.setdefault(gsource.path, []).append(
+            ProjectSpecGoalRef(
+                id=grow["id"],
+                title=grow["title"],
+                state=GoalState(grow["state"]),
+            )
+        )
+    entries = sorted(
+        listed.entries,
+        key=lambda e: (not e.path.lower().endswith(".spec.md"), e.path.lower()),
+    )
+    return ProjectSpecsResponse(
+        ok=True,
+        project=project,
+        ref=listed.ref,
+        commit_sha=listed.commit_sha,
+        items=[
+            ProjectSpecItem(
+                path=entry.path,
+                size=entry.size,
+                goals=goals_by_path.get(entry.path, []),
+            )
+            for entry in entries
+        ],
+        truncated=listed.truncated,
     )
 
 
@@ -2184,6 +2258,7 @@ async def _assemble_core(
             elif verified_count == len(criteria) and criteria:
                 next_action = "All criteria verified — ready to complete"
 
+    summary_source = GoalSource.model_validate_json(row["source_json"])
     summary = GoalSummary(
         id=goal_id,
         project=row["project"],
@@ -2204,6 +2279,8 @@ async def _assemble_core(
         next_action=next_action,
         latest_change=row["latest_change"],
         origin_conversation_id=row["origin_conversation_id"],
+        source_kind=summary_source.kind,
+        source_path=summary_source.path,
         created_at=datetime.fromisoformat(row["created_at"]),
         updated_at=datetime.fromisoformat(row["updated_at"]),
     )

@@ -3135,6 +3135,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{slug}/specs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Project Specs
+         * @description List a project's Markdown specs at one resolved commit, annotated with
+         *     open or draft goals (project-specs spec 3.1).
+         */
+        get: operations["list_project_specs_api_projects__slug__specs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{slug}/task-defaults": {
         parameters: {
             query?: never;
@@ -9645,6 +9666,9 @@ export interface components {
             /** Revisions */
             revisions?: components["schemas"]["GoalRevision"][];
             source: components["schemas"]["GoalSource"];
+            source_kind?: components["schemas"]["GoalSourceKind"] | null;
+            /** Source Path */
+            source_path?: string | null;
             state: components["schemas"]["GoalState"];
             /** Tasks */
             tasks?: components["schemas"]["GoalTaskLink"][];
@@ -9993,6 +10017,9 @@ export interface components {
             project: string;
             /** Revision */
             revision: number;
+            source_kind?: components["schemas"]["GoalSourceKind"] | null;
+            /** Source Path */
+            source_path?: string | null;
             state: components["schemas"]["GoalState"];
             /** Title */
             title: string;
@@ -12852,6 +12879,52 @@ export interface components {
         ProjectRepositoryChange: {
             /** Repository Url */
             repository_url: string | null;
+        };
+        /**
+         * ProjectSpecGoalRef
+         * @description An open or draft goal already started from one spec path.
+         */
+        ProjectSpecGoalRef: {
+            /** Id */
+            id: string;
+            state: components["schemas"]["GoalState"];
+            /** Title */
+            title: string;
+        };
+        /**
+         * ProjectSpecItem
+         * @description One Markdown file in a project's repository at the listed commit.
+         */
+        ProjectSpecItem: {
+            /** Goals */
+            goals?: components["schemas"]["ProjectSpecGoalRef"][];
+            /** Path */
+            path: string;
+            /** Size */
+            size?: number | null;
+        };
+        /**
+         * ProjectSpecsResponse
+         * @description Markdown files listed at one resolved commit (project-specs spec 3.1).
+         */
+        ProjectSpecsResponse: {
+            /** Commit Sha */
+            commit_sha?: string | null;
+            /** Error */
+            error?: string | null;
+            /** Items */
+            items?: components["schemas"]["ProjectSpecItem"][];
+            /** Ok */
+            ok: boolean;
+            /** Project */
+            project: string;
+            /** Ref */
+            ref?: string | null;
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated?: boolean;
         };
         /**
          * ProjectStats
@@ -23038,6 +23111,39 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_project_specs_api_projects__slug__specs_get: {
+        parameters: {
+            query?: {
+                ref?: string | null;
+            };
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectSpecsResponse"];
                 };
             };
             /** @description Validation Error */

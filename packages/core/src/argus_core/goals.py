@@ -14,6 +14,8 @@ DEFAULT_CYCLE_BUDGET = 6
 MIN_CYCLE_BUDGET = 1
 MAX_CYCLE_BUDGET = 50
 SPEC_MAX_BYTES = 256 * 1024  # bounded forge file reader cap (256 KiB)
+SPEC_LIST_MAX_ITEMS = 500  # bounded Markdown listing cap (project-specs spec 3.1)
+SPEC_LIST_MAX_TREE_SCAN = 100_000  # CPU guard while scanning forge tree blobs
 
 
 class GoalState(StrEnum):
@@ -223,6 +225,8 @@ class GoalSummary(BaseModel):
     next_action: str | None = None
     latest_change: str | None = None
     origin_conversation_id: str | None = None
+    source_kind: GoalSourceKind | None = None
+    source_path: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -297,6 +301,34 @@ class GoalSpecPreviewResponse(BaseModel):
     proposed_criteria: list[CriterionInput] = Field(default_factory=list)
     error: str | None = None
     can_request_inspection_task: bool = False
+
+
+class ProjectSpecGoalRef(BaseModel):
+    """An open or draft goal already started from one spec path."""
+
+    id: str
+    title: str
+    state: GoalState
+
+
+class ProjectSpecItem(BaseModel):
+    """One Markdown file in a project's repository at the listed commit."""
+
+    path: str
+    size: int | None = None
+    goals: list[ProjectSpecGoalRef] = Field(default_factory=list)
+
+
+class ProjectSpecsResponse(BaseModel):
+    """Markdown files listed at one resolved commit (project-specs spec 3.1)."""
+
+    ok: bool
+    project: str
+    ref: str | None = None
+    commit_sha: str | None = None
+    items: list[ProjectSpecItem] = Field(default_factory=list)
+    truncated: bool = False
+    error: str | None = None
 
 
 class GoalSpecCompareResponse(BaseModel):

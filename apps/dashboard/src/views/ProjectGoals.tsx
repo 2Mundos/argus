@@ -18,6 +18,7 @@ export function ProjectGoals({
   const [includeClosed, setIncludeClosed] = useState(false);
   const [creating, setCreating] = useState(Boolean(startNew));
   const [prefill, setPrefill] = useState<GoalDraftPrefill | null>(null);
+  const [preferText, setPreferText] = useState(false);
 
   useEffect(() => {
     if (startNew) {
@@ -59,14 +60,17 @@ export function ProjectGoals({
       <GoalDraftForm
         project={project}
         initialPrefill={prefill}
+        defaultSourceKind={preferText ? "text" : undefined}
         onCancel={() => {
           setCreating(false);
           setPrefill(null);
+          setPreferText(false);
           if (startNew) window.location.hash = projectHash(project, "goals");
         }}
         onCreated={(g) => {
           setCreating(false);
           setPrefill(null);
+          setPreferText(false);
           window.location.hash = `${projectHash(project, "goals")}/${encodeURIComponent(g.id)}`;
         }}
       />
@@ -86,10 +90,22 @@ export function ProjectGoals({
         </label>
         <button
           type="button"
+          onClick={() => {
+            setPrefill(null);
+            setPreferText(true);
+            setCreating(true);
+          }}
+        >
+          Text goal
+        </button>
+        <button
+          type="button"
           className="primary"
           onClick={() => {
             setPrefill(null);
-            setCreating(true);
+            setPreferText(false);
+            setCreating(false);
+            window.location.hash = projectHash(project, "specs");
           }}
         >
           New goal
@@ -107,8 +123,8 @@ export function ProjectGoals({
       {!data && !error && <p className="muted">Loading goals…</p>}
       {data && data.items.length === 0 && (
         <p className="muted">
-          No {includeClosed ? "" : "open "}goals yet. Create one from a repository spec, text, or a
-          chat message.
+          No {includeClosed ? "" : "open "}goals yet. Create one from a{" "}
+          <a href={projectHash(project, "specs")}>repository spec</a>, from text, or a chat message.
         </p>
       )}
       {data && data.items.length > 0 && (
@@ -135,7 +151,19 @@ export function ProjectGoals({
                   </div>
                 </div>
                 <div className="goal-row-meta small muted">
-                  <span>{g.next_action ?? ""}</span>
+                  <span>
+                    {g.source_kind === "spec" && g.source_path && (
+                      <>
+                        <a
+                          href={`${projectHash(project, "specs")}?path=${encodeURIComponent(g.source_path)}`}
+                        >
+                          <code>{g.source_path}</code>
+                        </a>{" "}
+                        ·{" "}
+                      </>
+                    )}
+                    {g.next_action ?? ""}
+                  </span>
                   <span>
                     {g.latest_change ? `${g.latest_change} · ` : ""}
                     <DateChip at={g.updated_at} />

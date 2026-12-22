@@ -137,6 +137,7 @@ describe("projectRoute goals routing", () => {
       goalId: null,
       newGoal: false,
       goalFilter: null,
+      specPath: null,
     });
     expect(projectRoute("#projects/demo/goals/goal-1")).toEqual({
       slug: "demo",
@@ -144,6 +145,7 @@ describe("projectRoute goals routing", () => {
       goalId: "goal-1",
       newGoal: false,
       goalFilter: null,
+      specPath: null,
     });
     expect(projectRoute("#projects/demo/goals?new=1")).toEqual({
       slug: "demo",
@@ -151,6 +153,7 @@ describe("projectRoute goals routing", () => {
       goalId: null,
       newGoal: true,
       goalFilter: null,
+      specPath: null,
     });
     expect(projectRoute("#projects/demo/graph?goal_id=goal-1")).toEqual({
       slug: "demo",
@@ -158,6 +161,23 @@ describe("projectRoute goals routing", () => {
       goalId: null,
       newGoal: false,
       goalFilter: "goal-1",
+      specPath: null,
+    });
+    expect(projectRoute("#projects/demo/specs")).toEqual({
+      slug: "demo",
+      section: "specs",
+      goalId: null,
+      newGoal: false,
+      goalFilter: null,
+      specPath: null,
+    });
+    expect(projectRoute("#projects/demo/specs?path=docs%2Fspecs%2Fbilling.spec.md")).toEqual({
+      slug: "demo",
+      section: "specs",
+      goalId: null,
+      newGoal: false,
+      goalFilter: null,
+      specPath: "docs/specs/billing.spec.md",
     });
   });
 });
@@ -173,6 +193,9 @@ describe("ProjectGoals", () => {
     render(<ProjectGoals project="demo" goalId="goal-1" />);
     await waitFor(() => expect(screen.getByText("Ship billing v2")).toBeTruthy());
     expect(screen.getByText("Answer in Inbox").getAttribute("href")).toBe("#inbox");
+    expect(screen.getByText("docs/specs/billing.spec.md").closest("a")?.getAttribute("href")).toBe(
+      "#projects/demo/specs?path=docs%2Fspecs%2Fbilling.spec.md",
+    );
     expect(screen.getByText("Work graph").getAttribute("href")).toBe(
       "#projects/demo/graph?goal_id=goal-1",
     );
@@ -184,5 +207,12 @@ describe("ProjectGoals", () => {
     expect(seg1.getAttribute("aria-pressed")).toBe("true");
     fireEvent.keyDown(seg1, { key: "ArrowRight" });
     await waitFor(() => expect(seg2.getAttribute("aria-pressed")).toBe("true"));
+  });
+
+  it("sends New goal to the specs browser", async () => {
+    render(<ProjectGoals project="demo" />);
+    await waitFor(() => expect(screen.getByText("Ship billing v2")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "New goal" }));
+    expect(window.location.hash).toBe("#projects/demo/specs");
   });
 });

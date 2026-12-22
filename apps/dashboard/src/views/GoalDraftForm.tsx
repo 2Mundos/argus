@@ -7,6 +7,15 @@ import {
   type GoalSourceKind,
   type GoalSpecPreviewResponse,
 } from "../api";
+import { Markdown } from "../Markdown";
+import {
+  addEmptyCriterion,
+  clampCycleBudget,
+  cleanGoalCriteria,
+  GoalStartEditor,
+  validateGoalStartCommon,
+} from "./GoalStartEditor";
+import { projectHash } from "./Projects";
 
 export const GOAL_DRAFT_PREFILL_KEY = "argus.goalDraftPrefill";
 
@@ -17,7 +26,7 @@ export interface GoalDraftPrefill {
   origin_message_id?: string | null;
 }
 
-interface CriterionDraft {
+export interface CriterionDraft {
   key: string;
   outcome: string;
   evidence_requirement: string;
@@ -25,7 +34,7 @@ interface CriterionDraft {
   human_only: boolean;
 }
 
-function emptyCriterion(index: number): CriterionDraft {
+export function emptyCriterion(index: number): CriterionDraft {
   return {
     key: `c-${Date.now()}-${index}`,
     outcome: "",
@@ -49,15 +58,19 @@ export function consumeGoalPrefill(): GoalDraftPrefill | null {
 export function GoalDraftForm({
   project,
   initialPrefill,
+  defaultSourceKind,
   onCancel,
   onCreated,
 }: {
   project: string;
   initialPrefill?: GoalDraftPrefill | null;
+  defaultSourceKind?: GoalSourceKind;
   onCancel: () => void;
   onCreated: (goal: GoalDetail) => void;
 }) {
-  const [sourceKind, setSourceKind] = useState<GoalSourceKind>(initialPrefill ? "text" : "spec");
+  const [sourceKind, setSourceKind] = useState<GoalSourceKind>(
+    initialPrefill ? "text" : (defaultSourceKind ?? "spec"),
+  );
   const [title, setTitle] = useState(initialPrefill?.title ?? "");
   const [specPath, setSpecPath] = useState("");
   const [specRef, setSpecRef] = useState("");
@@ -170,32 +183,18 @@ export function GoalDraftForm({
 
   async function submit(andActivate: boolean) {
     setError(null);
-    const cleaned = criteria
-      .map((c) => ({
-        outcome: c.outcome.trim(),
-        evidence_requirement: c.evidence_requirement.trim() || "Typed evidence confirming outcome",
-        source_ref: c.source_ref.trim() || null,
-        human_only: c.human_only,
-      }))
-      .filter((c) => c.outcome.length > 0);
-    if (!title.trim()) {
-      setError("Goal title is required.");
+    const commonError = validateGoalStartCommon(title, criteria, andActivate, mode, autoConfirmed);
+    if (commonError) {
+      setError(commonError);
       return;
     }
-    if (cleaned.length === 0) {
-      setError("Add at least one acceptance criterion.");
-      return;
-    }
+    const cleaned = cleanGoalCriteria(criteria);
     if (sourceKind === "spec" && !commitSha) {
       setError("Preview the spec file first so the commit SHA is pinned, or switch to text.");
       return;
     }
     if (sourceKind === "text" && !objective.trim()) {
       setError("Goal objective text is required.");
-      return;
-    }
-    if (andActivate && mode === "automatic" && !autoConfirmed) {
-      setError("Confirm automatic continuation mode and cycle budget before activating.");
       return;
     }
     setSaving(true);
@@ -217,7 +216,7 @@ export function GoalDraftForm({
             },
             criteria: cleaned,
             mode,
-            cycle_budget: Math.max(1, Math.min(50, Number(cycleBudget) || 6)),
+            cycle_budget: clampCycleBudget(cycleBudget),
             confirm_criteria: confirmCriteria,
             origin_conversation_id: initialPrefill?.origin_conversation_id ?? null,
             origin_message_id: initialPrefill?.origin_message_id ?? null,
@@ -277,6 +276,10 @@ export function GoalDraftForm({
       {sourceKind === "spec" ? (
         <fieldset className="goal-fieldset">
           <legend>Repository spec source</legend>
+          <p className="small">
+            <a href={projectHash(project, "specs")}>Browse repository specs</a> to pick a file and
+            pin its commit, or enter a path:
+          </p>
           <div className="goal-form-row">
             <label>
               Markdown path
@@ -321,11 +324,26 @@ export function GoalDraftForm({
             </button>
           </div>
           {preview?.ok && (
-            <p className="notice small" role="status">
-              Pinned commit <code>{preview.commit_sha?.slice(0, 12)}</code> ·{" "}
-              {(preview.proposed_criteria ?? []).length} proposed criteria
-              {excludedSections.length > 0 && <> · {excludedSections.length} excluded section(s)</>}
-            </p>
+            <>
+              <p className="notice small" role="status">
+                Pinned commit <code>{preview.commit_sha?.slice(0, 12)}</code> ·{" "}
+                {(preview.proposed_criteria ?? []).length} proposed criteria
+                {excludedSections.length > 0 && (
+                  <> · {excludedSections.length} excluded section(s)</>
+                )}
+              </p>
+              {excludedSections.length > 0 && (
+                <p className="muted small">Excluded sections: {excludedSections.join(", ")}</p>
+              )}
+              {excerpt && (
+                <details className="goal-disclosure">
+                  <summary>Pinned excerpt</summary>
+                  <div className="goal-source-body">
+                    <Markdown>{excerpt}</Markdown>
+                  </div>
+                </details>
+              )}
+            </>
           )}
           {preview && !preview.ok && (
             <div className="goal-fallback" role="status">
@@ -361,126 +379,25 @@ export function GoalDraftForm({
         </label>
       )}
 
-      <label>
-        Title
-        <input
-          type="text"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          placeholder="Concise goal title"
-        />
-      </label>
-
-      <fieldset className="goal-fieldset">
-        <legend>Acceptance criteria ({criteria.length})</legend>
-        <div className="goal-criteria-editor">
-          {criteria.map((c, idx) => (
-            <div key={c.key} className="goal-criterion-edit">
-              <div className="goal-form-row">
-                <label className="grow">
-                  Criterion {idx + 1} outcome
-                  <input
-                    type="text"
-                    value={c.outcome}
-                    onChange={(e) => updateCriterion(idx, { outcome: e.target.value })}
-                    placeholder="Observable outcome that must be true"
-                  />
-                </label>
-                <label className="check small goal-human-toggle">
-                  <input
-                    type="checkbox"
-                    checked={c.human_only}
-                    onChange={(e) => updateCriterion(idx, { human_only: e.target.checked })}
-                  />
-                  Human only
-                </label>
-                {criteria.length > 1 && (
-                  <button type="button" className="link small" onClick={() => removeCriterion(idx)}>
-                    Remove
-                  </button>
-                )}
-              </div>
-              <div className="goal-form-row">
-                <label className="grow">
-                  Evidence requirement
-                  <input
-                    type="text"
-                    value={c.evidence_requirement}
-                    onChange={(e) => updateCriterion(idx, { evidence_requirement: e.target.value })}
-                    placeholder="e.g. pytest pass artifact or CI run URL"
-                  />
-                </label>
-                <label>
-                  Source ref (optional)
-                  <input
-                    type="text"
-                    value={c.source_ref}
-                    onChange={(e) => updateCriterion(idx, { source_ref: e.target.value })}
-                    placeholder="e.g. Section 3.2"
-                  />
-                </label>
-              </div>
-            </div>
-          ))}
-        </div>
-        <button
-          type="button"
-          className="compact"
-          onClick={() => setCriteria((prev) => [...prev, emptyCriterion(prev.length)])}
-        >
-          + Add criterion
-        </button>
-      </fieldset>
-
-      <div className="goal-form-row">
-        <label>
-          Execution mode
-          <select value={mode} onChange={(e) => setMode(e.target.value as GoalMode)}>
-            <option value="track_only">Track only (operator-driven)</option>
-            <option value="automatic">Automatic (bounded orchestrator cycles)</option>
-          </select>
-        </label>
-        <label>
-          Cycle budget (1–50)
-          <input
-            type="number"
-            min={1}
-            max={50}
-            value={cycleBudget}
-            onChange={(e) => setCycleBudget(Number(e.target.value))}
-          />
-        </label>
-      </div>
-
-      <label className="check small">
-        <input
-          type="checkbox"
-          checked={confirmCriteria}
-          onChange={(e) => setConfirmCriteria(e.target.checked)}
-        />
-        Confirm criteria as trusted admin requirements (admin token required)
-      </label>
-
-      {mode === "automatic" && (
-        <label className="check small">
-          <input
-            type="checkbox"
-            checked={autoConfirmed}
-            onChange={(e) => setAutoConfirmed(e.target.checked)}
-          />
-          I confirm automatic continuation may run up to {cycleBudget} orchestrator assessment
-          cycles and dispatch bounded tasks under this project&apos;s budget.
-        </label>
-      )}
-
-      <div className="goal-inline-actions">
-        <button type="button" disabled={saving} onClick={() => submit(false)}>
-          {saving ? "Saving…" : "Save draft"}
-        </button>
-        <button type="button" className="primary" disabled={saving} onClick={() => submit(true)}>
-          {saving ? "Activating…" : "Create & activate"}
-        </button>
-      </div>
+      <GoalStartEditor
+        title={title}
+        onTitleChange={setTitle}
+        criteria={criteria}
+        onUpdateCriterion={updateCriterion}
+        onRemoveCriterion={removeCriterion}
+        onAddCriterion={() => setCriteria((prev) => addEmptyCriterion(prev))}
+        mode={mode}
+        onModeChange={setMode}
+        cycleBudget={cycleBudget}
+        onCycleBudgetChange={setCycleBudget}
+        confirmCriteria={confirmCriteria}
+        onConfirmCriteriaChange={setConfirmCriteria}
+        autoConfirmed={autoConfirmed}
+        onAutoConfirmedChange={setAutoConfirmed}
+        saving={saving}
+        onSaveDraft={() => void submit(false)}
+        onActivate={() => void submit(true)}
+      />
     </div>
   );
 }

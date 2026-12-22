@@ -35,6 +35,7 @@ from argus_core.goals import (
     GoalSpecPreviewRequest,
     GoalSpecPreviewResponse,
     GoalTaskLinkCreate,
+    ProjectSpecsResponse,
 )
 from argus_core.knowledge import SLUG_PATTERN
 from argus_core.tasks import Task
@@ -53,6 +54,21 @@ GoalCycleHeader = Annotated[
 
 
 # -- Project-scoped goal routes -------------------------------------------------
+
+
+@router.get("/projects/{slug}/specs")
+async def list_project_specs(
+    slug: Slug,
+    request: Request,
+    db: DbDep,
+    caller: CallerDep,
+    ref: Annotated[str | None, Query(max_length=200)] = None,
+) -> ProjectSpecsResponse:
+    """List a project's Markdown specs at one resolved commit, annotated with
+    open or draft goals (project-specs spec 3.1)."""
+    return await service.list_project_specs(
+        db, request.app.state.pr_checker, slug, ref, caller
+    )
 
 
 @router.post("/projects/{slug}/goals/preview-spec")
