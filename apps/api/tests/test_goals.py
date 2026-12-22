@@ -301,6 +301,193 @@ async def test_forge_reader_rejects_oversized_file(
     assert "256" in (res.error or "") or "large" in (res.error or "").lower()
 
 
+async def test_forge_tree_listing_filters_markdown_and_reports_truncation(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sha = "d" * 40
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if "/git/trees/" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "sha": sha,
+                    "truncated": True,
+                    "tree": [
+                        {
+                            "path": "docs/specs/payments.spec.md",
+                            "type": "blob",
+                            "mode": "100644",
+                            "size": 123,
+                        },
+                        {"path": "src/main.py", "type": "blob", "mode": "100644"},
+                        {"path": "docs", "type": "tree", "mode": "040000"},
+                        {
+                            "path": "README.md",
+                            "type": "blob",
+                            "mode": "100644",
+                            "size": 10,
+                        },
+                        {
+                            "path": "link.md",
+                            "type": "blob",
+                            "mode": "120000",
+                            "size": 5,
+                        },
+                        {"path": "../evil.md", "type": "blob", "mode": "100644"},
+                    ],
+                },
+            )
+        if "/branches/" in url:
+            return httpx.Response(200, json={"commit": {"sha": sha}})
+        return httpx.Response(200, json={"default_branch": "main"})
+
+    checker = delivery_mod.PrChecker(
+        MemorySecretStore(), transport=httpx.MockTransport(handler)
+    )
+
+    async def fake_login(conn, ref):
+        return ("ghp_test_token", "pat")
+
+    monkeypatch.setattr(checker, "login", fake_login)
+    async with db.read() as conn:
+        res = await checker.list_markdown_files(conn, ("github", "acme", "repo"))
+    assert res.ok is True
+    assert res.commit_sha == sha
+    assert res.truncated is True
+    assert [e.path for e in res.entries] == [
+        "docs/specs/payments.spec.md",
+        "README.md",
+    ]
+    assert res.entries[0].size == 123
+
+
+async def test_forge_tree_listing_finds_markdown_after_many_non_md_blobs(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Markdown must not be missed when many non-markdown blobs precede it in the tree."""
+    sha = "c" * 40
+    tree = [
+        {"path": f"src/module{i}.py", "type": "blob", "mode": "100644"}
+        for i in range(12_000)
+    ]
+    tree.append(
+        {
+            "path": "docs/specs/late.spec.md",
+            "type": "blob",
+            "mode": "100644",
+            "size": 9,
+        }
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if "/git/trees/" in url:
+            return httpx.Response(
+                200, json={"sha": sha, "truncated": False, "tree": tree}
+            )
+        if "/branches/" in url:
+            return httpx.Response(200, json={"commit": {"sha": sha}})
+        return httpx.Response(200, json={"default_branch": "main"})
+
+    checker = delivery_mod.PrChecker(
+        MemorySecretStore(), transport=httpx.MockTransport(handler)
+    )
+
+    async def fake_login(conn, ref):
+        return ("ghp_test_token", "pat")
+
+    monkeypatch.setattr(checker, "login", fake_login)
+    async with db.read() as conn:
+        res = await checker.list_markdown_files(conn, ("github", "acme", "repo"))
+    assert res.ok is True
+    assert [e.path for e in res.entries] == ["docs/specs/late.spec.md"]
+
+
+def test_list_project_specs_links_goals_and_refuses_worker_and_global(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _create_project(client, "speclist", "https://github.com/acme/speclist")
+
+    async def fake_list(self, conn, repo, *, ref=None, max_items=500):
+        return delivery_mod.ForgeTreeResult(
+            ok=True,
+            ref="main",
+            commit_sha="e" * 40,
+            entries=[
+                delivery_mod.ForgeTreeEntry(path="README.md", size=10),
+                delivery_mod.ForgeTreeEntry(
+                    path="docs/specs/payments.spec.md", size=42
+                ),
+            ],
+            truncated=False,
+        )
+
+    monkeypatch.setattr(delivery_mod.PrChecker, "list_markdown_files", fake_list)
+
+    created = client.post(
+        "/api/projects/speclist/goals",
+        headers=ADMIN,
+        json={
+            "title": "Payments v1",
+            "source": {
+                "kind": "spec",
+                "path": "docs/specs/payments.spec.md",
+                "ref": "main",
+                "commit_sha": "e" * 40,
+            },
+            "criteria": [
+                {
+                    "outcome": "Charge card via Stripe",
+                    "evidence_requirement": "pytest artifact",
+                }
+            ],
+            "mode": "track_only",
+        },
+    )
+    assert created.status_code == 201, created.text
+    goal_id = created.json()["id"]
+
+    listed = client.get("/api/projects/speclist/specs", headers=ADMIN)
+    assert listed.status_code == 200, listed.text
+    body = listed.json()
+    assert body["ok"] is True
+    assert body["commit_sha"] == "e" * 40
+    # *.spec.md sorts before other Markdown.
+    assert [i["path"] for i in body["items"]] == [
+        "docs/specs/payments.spec.md",
+        "README.md",
+    ]
+    linked = body["items"][0]["goals"]
+    assert len(linked) == 1
+    assert linked[0]["id"] == goal_id
+    assert linked[0]["state"] == "draft"
+
+    # Goal summaries carry the pinned source for list rendering.
+    goals = client.get("/api/projects/speclist/goals", headers=ADMIN)
+    assert goals.status_code == 200, goals.text
+    summary = goals.json()["items"][0]
+    assert summary["source_kind"] == "spec"
+    assert summary["source_path"] == "docs/specs/payments.spec.md"
+
+    worker = register(client, "worker")
+    denied = client.get(
+        "/api/projects/speclist/specs",
+        headers={"Authorization": f"Bearer {worker}"},
+    )
+    assert denied.status_code == 403
+
+    global_res = client.get("/api/projects/global/specs", headers=ADMIN)
+    assert global_res.status_code == 422
+
+    _create_project(client, "norepo")
+    norepo = client.get("/api/projects/norepo/specs", headers=ADMIN)
+    assert norepo.status_code == 200, norepo.text
+    assert norepo.json()["ok"] is False
+    assert "no configured repository" in norepo.json()["error"]
+
+
 # -- Evidence, Verdicts, Human-only, Complete, Reopen, Revisions -----------------
 
 

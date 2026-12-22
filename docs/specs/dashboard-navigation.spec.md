@@ -14,7 +14,8 @@ the page. On a narrow screen the menu moves to a bar across the top.
 
 # 2. Non-Goals
 
-- No new pages, and no change to what any page shows.
+- No new top-level menu entries, and no change to what existing pages show
+  beyond the project Specs tab ([project specs](project-specs.spec.md)).
 - No change to the live status bar. There is no page search and no top bar of its
   own: the menu replaces them.
 - No breaking of links: every existing hash (`#setup/accounts`, `#workers/pools`, the
@@ -43,9 +44,12 @@ the page. On a narrow screen the menu moves to a bar across the top.
   the number of those tasks that are blocked. Global shows its knowledge
   page count. Repository and Git author controls live inside the project.
   The list opens a project at `#projects/<slug>` and its tabs at
-  `#projects/<slug>/<tab>` (Overview, Goals, Tasks, Graph, Settings, Task
-  defaults: [goals](goals.spec.md), [task defaults](task-defaults.spec.md) 3.7,
-  [task graph](task-graph.spec.md) 3.2). Goals open at
+  `#projects/<slug>/<tab>` (Overview, Specs, Goals, Tasks, Graph, Settings, Task
+  defaults: [project specs](project-specs.spec.md),
+  [goals](goals.spec.md), [task defaults](task-defaults.spec.md) 3.7,
+  [task graph](task-graph.spec.md) 3.2). Specs open at
+  `#projects/<slug>/specs` (with a selected preview at `?path=<repository-path>`).
+  Goals open at
   `#projects/<slug>/goals` (with detail at `#projects/<slug>/goals/<id>` and new
   drafts at `#projects/<slug>/goals?new=1`), and the Graph tab accepts
   `?goal_id=<id>` to focus on one goal's work. The Tasks tab is the task board
@@ -75,8 +79,9 @@ the page. On a narrow screen the menu moves to a bar across the top.
 
 # 5. Constraints
 
-Dashboard only; no API, schema or wire change. English copy. Tests do not sleep or
-poll.
+Dashboard routing here; the specs listing wire API is specified in
+[project specs](project-specs.spec.md). No schema change. English copy. Tests do
+not sleep or poll.
 
 # 6. Implementation Consequences
 

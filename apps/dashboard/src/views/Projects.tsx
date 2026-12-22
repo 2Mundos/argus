@@ -9,6 +9,7 @@ import { GitIdentityEditor } from "./GitIdentityEditor";
 import { ProjectGoals } from "./ProjectGoals";
 import { ProjectGraph } from "./ProjectGraph";
 import { ProjectRepositoryDialog } from "./ProjectRepositoryDialog";
+import { ProjectSpecs } from "./ProjectSpecs";
 import { Settings, settingsHash } from "./Settings";
 import { TaskDefaultsEditor } from "./TaskDefaultsEditor";
 import { Tasks } from "./Tasks";
@@ -45,6 +46,7 @@ export function taskCounts(tasks: Record<string, number>): [string, number][] {
 
 const SECTIONS = {
   overview: "Overview",
+  specs: "Specs",
   goals: "Goals",
   tasks: "Tasks",
   graph: "Graph",
@@ -60,6 +62,7 @@ export function projectRoute(hash: string): {
   goalId: string | null;
   newGoal: boolean;
   goalFilter: string | null;
+  specPath: string | null;
 } {
   const [pathPart = "", queryPart] = hash.replace(/^#/, "").split("?");
   const [, slug, section, subId] = pathPart.split("/");
@@ -72,6 +75,7 @@ export function projectRoute(hash: string): {
     goalId: resolvedSection === "goals" && subId ? decodeURIComponent(subId) : null,
     newGoal: resolvedSection === "goals" && params.get("new") === "1",
     goalFilter: resolvedSection === "graph" ? params.get("goal_id") : null,
+    specPath: resolvedSection === "specs" ? params.get("path") : null,
   };
 }
 
@@ -197,7 +201,13 @@ export function Projects() {
               ))}
               <a href={settingsHash(selected.slug)}>Other settings</a>
             </nav>
-            {route.section === "goals" ? (
+            {route.section === "specs" ? (
+              <ProjectSpecs
+                key={`${selected.slug}:${route.specPath ?? ""}`}
+                project={selected.slug}
+                initialPath={route.specPath}
+              />
+            ) : route.section === "goals" ? (
               <ProjectGoals
                 key={`${selected.slug}:${route.goalId ?? ""}:${route.newGoal ? "new" : ""}`}
                 project={selected.slug}

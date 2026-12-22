@@ -13517,6 +13517,27 @@
           "source": {
             "$ref": "#/components/schemas/GoalSource"
           },
+          "source_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GoalSourceKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Path"
+          },
           "state": {
             "$ref": "#/components/schemas/GoalState"
           },
@@ -14739,6 +14760,27 @@
           "revision": {
             "title": "Revision",
             "type": "integer"
+          },
+          "source_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GoalSourceKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Path"
           },
           "state": {
             "$ref": "#/components/schemas/GoalState"
@@ -22817,6 +22859,125 @@
           "repository_url"
         ],
         "title": "ProjectRepositoryChange",
+        "type": "object"
+      },
+      "ProjectSpecGoalRef": {
+        "description": "An open or draft goal already started from one spec path.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/GoalState"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "state"
+        ],
+        "title": "ProjectSpecGoalRef",
+        "type": "object"
+      },
+      "ProjectSpecItem": {
+        "description": "One Markdown file in a project's repository at the listed commit.",
+        "properties": {
+          "goals": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectSpecGoalRef"
+            },
+            "title": "Goals",
+            "type": "array"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "ProjectSpecItem",
+        "type": "object"
+      },
+      "ProjectSpecsResponse": {
+        "description": "Markdown files listed at one resolved commit (project-specs spec 3.1).",
+        "properties": {
+          "commit_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Commit Sha"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectSpecItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "project": {
+            "title": "Project",
+            "type": "string"
+          },
+          "ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ref"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "project"
+        ],
+        "title": "ProjectSpecsResponse",
         "type": "object"
       },
       "ProjectStats": {
@@ -46133,6 +46294,72 @@
         "summary": "Get Project Override",
         "tags": [
           "settings"
+        ]
+      }
+    },
+    "/api/projects/{slug}/specs": {
+      "get": {
+        "description": "List a project's Markdown specs at one resolved commit, annotated with\nopen or draft goals (project-specs spec 3.1).",
+        "operationId": "list_project_specs_api_projects__slug__specs_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+              "title": "Slug",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ref",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Ref"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSpecsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Project Specs",
+        "tags": [
+          "goals"
         ]
       }
     },

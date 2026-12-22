@@ -43,6 +43,7 @@ async def get_goal(
 async def manage_goal(
     ctx: Context,
     action: Literal[
+        "list_specs",
         "preview_spec",
         "create",
         "edit",
@@ -65,9 +66,20 @@ async def manage_goal(
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Manage a goal's lifecycle, scope, task links, or human escalation.
-    `project` is required for `preview_spec` and `create`; `goal_id` for all
-    other actions. Pass action fields in `payload` (for `unlink_task`, `payload.task_id`)."""
+    `project` is required for `list_specs`, `preview_spec` and `create`;
+    `goal_id` for all other actions. Pass action fields in `payload` (for
+    `list_specs`, an optional `ref`; for `unlink_task`, `payload.task_id`)."""
     body = payload or {}
+    if action == "list_specs":
+        if not project:
+            raise ToolError("project is required for list_specs")
+        ref = body.get("ref")
+        return await _call(
+            ctx,
+            "GET",
+            f"/projects/{project}/specs",
+            params={"ref": ref if isinstance(ref, str) and ref else None},
+        )
     if action == "preview_spec":
         if not project:
             raise ToolError("project is required for preview_spec")

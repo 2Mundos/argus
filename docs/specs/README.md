@@ -76,6 +76,7 @@ Every spec in this directory with its status, kept in sync by
 | [Progress milestones](progress-milestones.spec.md) | `implemented` |
 | [Project code availability](project-code-availability.spec.md) | `implemented` |
 | [Project runtime images](project-runtime.spec.md) | `implemented` |
+| [Project specs browser](project-specs.spec.md) | `implemented` |
 | [Prompt-data isolation (task spec, knowledge, child tasks)](prompt-data-isolation.spec.md) | `implemented` |
 | [Session resume: resume the same native conversation after an interruption](quota-resume.spec.md) | `implemented` |
 | [Releases](releases.spec.md) | `implemented` |

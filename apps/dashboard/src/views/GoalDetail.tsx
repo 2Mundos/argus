@@ -13,6 +13,7 @@ import {
 } from "../api";
 import { DateChip } from "../DateChip";
 import { useLiveData } from "../live";
+import { Markdown } from "../Markdown";
 import { TaskStateBadge } from "../TaskStateBadge";
 import { projectHash } from "./Projects";
 
@@ -790,13 +791,22 @@ export function GoalDetail({
         </header>
         {goal.source.path && (
           <p className="small">
-            <code>{goal.source.path}</code>
+            {goal.source.kind === "spec" ? (
+              <a
+                href={`${projectHash(project, "specs")}?path=${encodeURIComponent(goal.source.path)}`}
+              >
+                <code>{goal.source.path}</code>
+              </a>
+            ) : (
+              <code>{goal.source.path}</code>
+            )}
             {goal.source.commit_sha && (
               <>
                 {" "}
                 @ <code>{goal.source.commit_sha.slice(0, 12)}</code>
               </>
             )}
+            {goal.source.section && <> · Section {goal.source.section}</>}
           </p>
         )}
         {excludedSections.length > 0 && (
@@ -818,10 +828,18 @@ export function GoalDetail({
             )}
           </div>
         )}
-        {(goal.source.excerpt || goal.source.objective) && (
+        {goal.source.excerpt && (
           <details className="goal-disclosure">
             <summary>Pinned source text</summary>
-            <pre className="goal-source-body">{goal.source.excerpt ?? goal.source.objective}</pre>
+            <div className="goal-source-body">
+              <Markdown>{goal.source.excerpt}</Markdown>
+            </div>
+          </details>
+        )}
+        {!goal.source.excerpt && goal.source.objective && (
+          <details className="goal-disclosure">
+            <summary>Pinned source text</summary>
+            <pre className="goal-source-body">{goal.source.objective}</pre>
           </details>
         )}
       </section>

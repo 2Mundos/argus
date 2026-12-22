@@ -317,6 +317,8 @@ why you are here.
   every repository-backed attempt; Accounts are inference-only
 - [Goals](specs/goals.spec.md) — draft for project goals with spec-linked criteria,
   visual progress, evidence and bounded automatic continuation
+- [Project specs browser](specs/project-specs.spec.md) — browse a project's
+  repository Markdown specs and turn one into an active goal
 - [Routines](specs/routines.spec.md) — cron-scheduled task templates per project;
   run findings become deduplicated tasks, approval-gated by default
 - [Internal orchestrator](specs/internal-orchestrator.spec.md) — Argus hosts its own

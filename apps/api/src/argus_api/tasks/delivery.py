@@ -49,6 +49,7 @@ from argus_core.delivery import (
     ShaFact,
 )
 from argus_core.fleet import validate_repository_url
+from argus_core.goals import SPEC_LIST_MAX_ITEMS, SPEC_LIST_MAX_TREE_SCAN
 from argus_core.tasks import Task, TaskState
 
 from argus_api.db import utcnow
@@ -626,6 +627,26 @@ def _created_before(item: Any, since: datetime) -> bool:
     except ValueError:
         return False
     return created is not None and created.tzinfo is not None and created < since
+
+
+@dataclass(frozen=True)
+class ForgeTreeEntry:
+    """One regular Markdown file in a repository tree listing."""
+
+    path: str
+    size: int | None = None
+
+
+@dataclass(frozen=True)
+class ForgeTreeResult:
+    """Outcome of a bounded recursive tree listing (project-specs spec 3.1)."""
+
+    ok: bool
+    ref: str | None = None
+    commit_sha: str | None = None
+    entries: list[ForgeTreeEntry] = field(default_factory=list)
+    truncated: bool = False
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1307,6 +1328,102 @@ class PrChecker:
             ref=chosen_ref,
             commit_sha=commit_sha,
             content=text,
+        )
+
+    async def list_markdown_files(
+        self,
+        conn: aiosqlite.Connection,
+        repo: tuple[str, str, str],
+        *,
+        ref: str | None = None,
+        max_items: int = SPEC_LIST_MAX_ITEMS,
+    ) -> ForgeTreeResult:
+        """List regular Markdown files at a resolved commit via the project's
+        forge integration, outside any write transaction (project-specs spec
+        3.1). Bounded: at most `max_items` files, with truncation reported."""
+        if await self.login(conn, PrRef(*repo, 0)) is None:
+            return ForgeTreeResult(
+                ok=False,
+                error="no forge integration credential is configured for this repository",
+            )
+        chosen_ref = (ref or "").strip() or await self.default_branch(conn, repo)
+        if not chosen_ref:
+            return ForgeTreeResult(
+                ok=False,
+                error="could not resolve the repository's default branch from the forge",
+            )
+        commit_sha = await self.resolve_commit(conn, repo, chosen_ref)
+        if commit_sha is None:
+            return ForgeTreeResult(
+                ok=False,
+                ref=chosen_ref,
+                error=f"could not resolve ref '{chosen_ref}' to a commit on the forge",
+            )
+        got = await self._send(
+            conn,
+            repo,
+            "GET",
+            f"/git/trees/{quote(commit_sha, safe='')}?recursive=1",
+        )
+        if got is None:
+            return ForgeTreeResult(
+                ok=False,
+                ref=chosen_ref,
+                commit_sha=commit_sha,
+                error="the forge API could not be reached to list repository files",
+            )
+        status_code, body = got
+        if status_code != 200 or not isinstance(body, dict):
+            return ForgeTreeResult(
+                ok=False,
+                ref=chosen_ref,
+                commit_sha=commit_sha,
+                error=f"the forge API returned HTTP {status_code} while listing "
+                "repository files",
+            )
+        tree = body.get("tree")
+        if not isinstance(tree, list):
+            return ForgeTreeResult(
+                ok=False,
+                ref=chosen_ref,
+                commit_sha=commit_sha,
+                error="the forge returned a malformed tree listing",
+            )
+        truncated = body.get("truncated") is True
+        entries: list[ForgeTreeEntry] = []
+        for index, item in enumerate(tree):
+            if len(entries) >= max_items:
+                truncated = True
+                break
+            if index >= SPEC_LIST_MAX_TREE_SCAN:
+                truncated = True
+                break
+            if not isinstance(item, dict) or item.get("type") != "blob":
+                continue
+            mode = item.get("mode")
+            if isinstance(mode, str) and mode not in ("100644", "100755"):
+                continue
+            raw_path = item.get("path")
+            if not isinstance(raw_path, str):
+                continue
+            normalized, err = validate_spec_path(raw_path)
+            if err or normalized is None:
+                continue
+            size = item.get("size")
+            entries.append(
+                ForgeTreeEntry(
+                    path=normalized,
+                    size=size
+                    if isinstance(size, int) and not isinstance(size, bool)
+                    else None,
+                )
+            )
+        return ForgeTreeResult(
+            ok=True,
+            ref=chosen_ref,
+            commit_sha=commit_sha,
+            entries=entries,
+            truncated=truncated,
         )
 
     async def create_pull_request(
