@@ -16,6 +16,9 @@ MAX_CYCLE_BUDGET = 50
 SPEC_MAX_BYTES = 256 * 1024  # bounded forge file reader cap (256 KiB)
 SPEC_LIST_MAX_ITEMS = 500  # bounded Markdown listing cap (project-specs spec 3.1)
 SPEC_LIST_MAX_TREE_SCAN = 100_000  # CPU guard while scanning forge tree blobs
+SPEC_STATUS_CONCURRENCY = 8  # parallel forge blob reads for spec status
+SPEC_STATUS_MAX_TOTAL_BYTES = 4 * 1024 * 1024  # aggregate decoded status-read budget
+SPEC_INDEX_CACHE_MAX_ROWS = 200  # oldest exact-commit spec indexes pruned after insert
 
 
 class GoalState(StrEnum):
@@ -290,6 +293,17 @@ class GoalSpecPreviewRequest(BaseModel):
     section: str | None = Field(default=None, max_length=200)
 
 
+class ProjectSpecStatus(StrEnum):
+    """Canonical spec/draft frontmatter status, plus `unknown` when it cannot be read."""
+
+    IMPLEMENTED = "implemented"
+    PARTIAL = "partial"
+    DRAFT = "draft"
+    DEFERRED = "deferred"
+    SUPERSEDED = "superseded"
+    UNKNOWN = "unknown"
+
+
 class GoalSpecPreviewResponse(BaseModel):
     ok: bool
     path: str
@@ -301,6 +315,9 @@ class GoalSpecPreviewResponse(BaseModel):
     proposed_criteria: list[CriterionInput] = Field(default_factory=list)
     error: str | None = None
     can_request_inspection_task: bool = False
+    status: ProjectSpecStatus | None = None
+    status_created: str | None = None
+    status_updated: str | None = None
 
 
 class ProjectSpecGoalRef(BaseModel):
@@ -317,6 +334,9 @@ class ProjectSpecItem(BaseModel):
     path: str
     size: int | None = None
     goals: list[ProjectSpecGoalRef] = Field(default_factory=list)
+    status: ProjectSpecStatus | None = None
+    status_created: str | None = None
+    status_updated: str | None = None
 
 
 class ProjectSpecsResponse(BaseModel):
@@ -329,6 +349,9 @@ class ProjectSpecsResponse(BaseModel):
     items: list[ProjectSpecItem] = Field(default_factory=list)
     truncated: bool = False
     error: str | None = None
+    indexed_at: datetime | None = None
+    cache_hit: bool = False
+    statuses_complete: bool = True
 
 
 class GoalSpecCompareResponse(BaseModel):

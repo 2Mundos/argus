@@ -6221,6 +6221,61 @@ label.header-toggle {
   border-radius: var(--radius);
   overflow-wrap: anywhere;
 }
+.specs-item-main {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.3rem;
+  min-width: 0;
+}
+.specs-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.specs-filter {
+  font-size: 12px;
+  padding: 0.18rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+}
+.specs-filter.is-selected {
+  border-color: var(--accent);
+  background: var(--surface-2);
+}
+.badge.spec-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  text-transform: none;
+}
+.badge.spec-status svg {
+  display: block;
+  width: 0.85rem;
+  height: 0.85rem;
+}
+.badge.spec-status-implemented {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+}
+.badge.spec-status-partial {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+}
+.badge.spec-status-draft {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+.badge.spec-status-deferred,
+.badge.spec-status-superseded {
+  color: var(--muted);
+}
+.badge.spec-status-unknown {
+  color: var(--muted);
+  border-style: dashed;
+}
 .specs-item.is-selected {
   border-color: var(--accent);
   background: var(--surface-2);

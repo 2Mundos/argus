@@ -39,8 +39,9 @@ next. A worker can finish its assignment while the goal remains open.
 
 **New goal** in a project's Goals tab opens the project's
 [specs browser](project-specs.spec.md), which lists the repository's
-Markdown files, previews one pinned to its commit, and starts a goal from
-its extracted criteria after the execution mode is confirmed; the draft
+Markdown files with cached frontmatter status, previews one pinned to its
+commit, and starts a goal from its extracted criteria after the execution
+mode is confirmed; the draft
 form's typed repository path, optional section and desired outcome remain
 as a fallback for a path the browser did not list. **Use text instead**
 works without a repository. **Save as goal** on a chat request opens the

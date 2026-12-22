@@ -13,6 +13,7 @@ import aiosqlite
 from argus_core.auth import Scope
 from argus_core.decisions import Audience, DecisionKind
 from argus_core.goals import (
+    SPEC_INDEX_CACHE_MAX_ROWS,
     SPEC_MAX_BYTES,
     CriterionInput,
     CriterionStatus,
@@ -56,6 +57,7 @@ from argus_core.goals import (
     ProjectSpecGoalRef,
     ProjectSpecItem,
     ProjectSpecsResponse,
+    ProjectSpecStatus,
     TaskGoalCriterionRef,
     TaskGoalLink,
     VerdictKind,
@@ -73,7 +75,12 @@ from argus_api.errors import (
 )
 from argus_api.events import record
 from argus_api.goals import cycles, fencing
-from argus_api.goals.markdown import slice_spec, unified_diff
+from argus_api.goals.markdown import (
+    slice_spec,
+    spec_frontmatter,
+    strip_frontmatter,
+    unified_diff,
+)
 from argus_api.tasks import delivery
 
 TERMINAL_TASK_STATES = frozenset(
@@ -231,7 +238,8 @@ async def preview_spec(
             error=read.error or "could not read spec file",
             can_request_inspection_task=read.can_request_inspection_task,
         )
-    sliced = slice_spec(read.content, body.section)
+    meta = spec_frontmatter(read.path, read.content)
+    sliced = slice_spec(meta.body, body.section)
     if sliced.error:
         return GoalSpecPreviewResponse(
             ok=False,
@@ -241,6 +249,9 @@ async def preview_spec(
             section=body.section,
             error=sliced.error,
             can_request_inspection_task=False,
+            status=meta.status,
+            status_created=meta.created,
+            status_updated=meta.updated,
         )
     return GoalSpecPreviewResponse(
         ok=True,
@@ -252,47 +263,120 @@ async def preview_spec(
         excluded_sections=sliced.excluded_sections,
         proposed_criteria=sliced.proposed_criteria,
         can_request_inspection_task=False,
+        status=meta.status,
+        status_created=meta.created,
+        status_updated=meta.updated,
     )
 
 
-async def list_project_specs(
+def _repo_cache_key(repo: tuple[str, str, str]) -> str:
+    return f"{repo[0]}/{repo[1]}/{repo[2]}".lower()
+
+
+def _parse_indexed_at(raw: str) -> datetime:
+    return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+
+
+async def _load_spec_index_cache(
+    conn: aiosqlite.Connection, repo_key: str, commit_sha: str
+) -> tuple[list[ProjectSpecItem], bool, bool, datetime] | None:
+    async with conn.execute(
+        "SELECT items_json, truncated, statuses_complete, indexed_at"
+        " FROM project_spec_index_cache WHERE repo_key = ? AND commit_sha = ?",
+        (repo_key, commit_sha),
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None:
+        return None
+    try:
+        raw_items = json.loads(row["items_json"])
+        items = [
+            ProjectSpecItem.model_validate({**item, "goals": []})
+            for item in raw_items
+            if isinstance(item, dict)
+        ]
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    return (
+        items,
+        bool(row["truncated"]),
+        bool(row["statuses_complete"]),
+        _parse_indexed_at(row["indexed_at"]),
+    )
+
+
+def _spec_index_payload(items: list[ProjectSpecItem]) -> str:
+    return json.dumps(
+        [
+            {
+                "path": item.path,
+                "size": item.size,
+                "status": item.status.value if item.status is not None else None,
+                "status_created": item.status_created,
+                "status_updated": item.status_updated,
+            }
+            for item in items
+        ],
+        separators=(",", ":"),
+    )
+
+
+async def _store_via_write(
     db: Database,
-    checker: delivery.PrChecker,
-    project: str,
-    ref: str | None,
-    caller: Identity,
-) -> ProjectSpecsResponse:
-    """List a project's Markdown specs at one resolved commit, annotating each
-    with its open or draft goals (project-specs spec 3.1). Runs outside any
-    write transaction."""
-    require_goal_reader(caller)
-    async with db.read() as conn:
-        await _ensure_project(conn, project)
-        repo = (await delivery.repositories(conn)).get(project)
-        if repo is None:
-            return ProjectSpecsResponse(
-                ok=False,
-                project=project,
-                ref=ref,
-                error="this project has no configured repository; configure a "
-                "repository to browse specs",
-            )
-        listed = await checker.list_markdown_files(conn, repo, ref=ref)
-        async with conn.execute(
-            "SELECT id, title, state, source_json FROM goals"
-            " WHERE project = ? AND state NOT IN ('completed', 'cancelled')"
-            " ORDER BY updated_at DESC, id DESC",
-            (project,),
-        ) as cur:
-            goal_rows = list(await cur.fetchall())
-    if not listed.ok:
-        return ProjectSpecsResponse(
-            ok=False,
-            project=project,
-            ref=listed.ref,
-            commit_sha=listed.commit_sha,
-            error=listed.error or "could not list repository files",
+    repo_key: str,
+    commit_sha: str,
+    payload: str,
+    truncated: bool,
+    statuses_complete: bool,
+) -> datetime:
+    indexed_at: datetime | None = None
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "INSERT INTO project_spec_index_cache"
+            " (repo_key, commit_sha, items_json, truncated, statuses_complete, indexed_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (repo_key, commit_sha) DO UPDATE SET"
+            " items_json = excluded.items_json,"
+            " truncated = excluded.truncated,"
+            " statuses_complete = excluded.statuses_complete,"
+            " indexed_at = excluded.indexed_at",
+            (
+                repo_key,
+                commit_sha,
+                payload,
+                int(truncated),
+                int(statuses_complete),
+                ts(tx.now),
+            ),
         )
+        async with tx.conn.execute(
+            "SELECT COUNT(*) AS n FROM project_spec_index_cache"
+        ) as cur:
+            count_row = await cur.fetchone()
+        extra = int(count_row["n"]) - SPEC_INDEX_CACHE_MAX_ROWS if count_row else 0
+        if extra > 0:
+            await tx.conn.execute(
+                "DELETE FROM project_spec_index_cache WHERE (repo_key, commit_sha) IN ("
+                " SELECT repo_key, commit_sha FROM project_spec_index_cache"
+                " ORDER BY indexed_at ASC, repo_key ASC, commit_sha ASC LIMIT ?"
+                ")",
+                (extra,),
+            )
+        indexed_at = tx.now
+    assert indexed_at is not None
+    return indexed_at
+
+
+async def _goal_refs_by_path(
+    conn: aiosqlite.Connection, project: str
+) -> dict[str, list[ProjectSpecGoalRef]]:
+    async with conn.execute(
+        "SELECT id, title, state, source_json FROM goals"
+        " WHERE project = ? AND state NOT IN ('completed', 'cancelled')"
+        " ORDER BY updated_at DESC, id DESC",
+        (project,),
+    ) as cur:
+        goal_rows = list(await cur.fetchall())
     goals_by_path: dict[str, list[ProjectSpecGoalRef]] = {}
     for grow in goal_rows:
         gsource = GoalSource.model_validate_json(grow["source_json"])
@@ -305,24 +389,132 @@ async def list_project_specs(
                 state=GoalState(grow["state"]),
             )
         )
+    return goals_by_path
+
+
+def _annotate_spec_items(
+    items: list[ProjectSpecItem], goals_by_path: dict[str, list[ProjectSpecGoalRef]]
+) -> list[ProjectSpecItem]:
+    return [
+        item.model_copy(update={"goals": goals_by_path.get(item.path, [])})
+        for item in items
+    ]
+
+
+def _status_fields(
+    path: str, content: str | None
+) -> tuple[ProjectSpecStatus | None, str | None, str | None]:
+    if content is None:
+        if path.lower().endswith((".spec.md", ".draft.md")):
+            return ProjectSpecStatus.UNKNOWN, None, None
+        return None, None, None
+    meta = spec_frontmatter(path, content)
+    return meta.status, meta.created, meta.updated
+
+
+async def list_project_specs(
+    db: Database,
+    checker: delivery.PrChecker,
+    project: str,
+    ref: str | None,
+    caller: Identity,
+    *,
+    refresh: bool = False,
+) -> ProjectSpecsResponse:
+    """List a project's Markdown specs at one resolved commit, using the
+    exact-commit cache unless `refresh` is set, then annotate live goal links
+    (project-specs spec 3.1-3.2). Forge reads stay outside write transactions."""
+    require_goal_reader(caller)
+    async with db.read() as conn:
+        await _ensure_project(conn, project)
+        repo = (await delivery.repositories(conn)).get(project)
+        if repo is None:
+            return ProjectSpecsResponse(
+                ok=False,
+                project=project,
+                ref=ref,
+                error="this project has no configured repository; configure a "
+                "repository to browse specs",
+            )
+        resolved = await checker.resolve_spec_ref(conn, repo, ref)
+        if not resolved.ok or resolved.commit_sha is None:
+            return ProjectSpecsResponse(
+                ok=False,
+                project=project,
+                ref=resolved.ref or ref,
+                commit_sha=resolved.commit_sha,
+                error=resolved.error or "could not resolve repository ref",
+            )
+        repo_key = _repo_cache_key(repo)
+        cached = (
+            None
+            if refresh
+            else await _load_spec_index_cache(conn, repo_key, resolved.commit_sha)
+        )
+        if cached is not None:
+            items, truncated, statuses_complete, indexed_at = cached
+            goals_by_path = await _goal_refs_by_path(conn, project)
+            return ProjectSpecsResponse(
+                ok=True,
+                project=project,
+                ref=resolved.ref,
+                commit_sha=resolved.commit_sha,
+                items=_annotate_spec_items(items, goals_by_path),
+                truncated=truncated,
+                indexed_at=indexed_at,
+                cache_hit=True,
+                statuses_complete=statuses_complete,
+            )
+        listed = await checker.list_markdown_files(
+            conn, repo, ref=resolved.ref, commit_sha=resolved.commit_sha
+        )
+        if not listed.ok:
+            return ProjectSpecsResponse(
+                ok=False,
+                project=project,
+                ref=listed.ref or resolved.ref,
+                commit_sha=listed.commit_sha or resolved.commit_sha,
+                error=listed.error or "could not list repository files",
+            )
+        contents, statuses_complete = await checker.read_spec_status_blobs(
+            conn, repo, listed.entries
+        )
     entries = sorted(
         listed.entries,
         key=lambda e: (not e.path.lower().endswith(".spec.md"), e.path.lower()),
     )
-    return ProjectSpecsResponse(
-        ok=True,
-        project=project,
-        ref=listed.ref,
-        commit_sha=listed.commit_sha,
-        items=[
+    cached_items: list[ProjectSpecItem] = []
+    for entry in entries:
+        status, created, updated = _status_fields(entry.path, contents.get(entry.path))
+        cached_items.append(
             ProjectSpecItem(
                 path=entry.path,
                 size=entry.size,
-                goals=goals_by_path.get(entry.path, []),
+                status=status,
+                status_created=created,
+                status_updated=updated,
             )
-            for entry in entries
-        ],
+        )
+    indexed_at = await _store_via_write(
+        db,
+        repo_key,
+        resolved.commit_sha,
+        _spec_index_payload(cached_items),
+        listed.truncated,
+        statuses_complete,
+    )
+    async with db.read() as conn:
+        goals_by_path = await _goal_refs_by_path(conn, project)
+    return ProjectSpecsResponse(
+        ok=True,
+        project=project,
+        ref=listed.ref or resolved.ref,
+        commit_sha=resolved.commit_sha,
+        items=_annotate_spec_items(cached_items, goals_by_path),
         truncated=listed.truncated,
+        indexed_at=indexed_at,
+        cache_hit=False,
+        statuses_complete=statuses_complete,
     )
 
 
@@ -401,7 +593,7 @@ async def compare_with_latest(
             latest_commit=read.commit_sha,
             error=read.error or "could not read latest spec from forge",
         )
-    sliced = slice_spec(read.content, source.section)
+    sliced = slice_spec(strip_frontmatter(read.content), source.section)
     if sliced.error:
         return GoalSpecCompareResponse(
             pinned_commit=source.commit_sha,

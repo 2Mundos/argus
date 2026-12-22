@@ -63,11 +63,13 @@ async def list_project_specs(
     db: DbDep,
     caller: CallerDep,
     ref: Annotated[str | None, Query(max_length=200)] = None,
+    refresh: bool = False,
 ) -> ProjectSpecsResponse:
     """List a project's Markdown specs at one resolved commit, annotated with
-    open or draft goals (project-specs spec 3.1)."""
+    open or draft goals (project-specs spec 3.1). `refresh=true` rebuilds the
+    exact-commit cache from the forge."""
     return await service.list_project_specs(
-        db, request.app.state.pr_checker, slug, ref, caller
+        db, request.app.state.pr_checker, slug, ref, caller, refresh=refresh
     )
 
 

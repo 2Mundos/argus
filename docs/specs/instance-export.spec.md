@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-10
-updated: 2026-12-10
+updated: 2026-12-22
 ---
 
 # Instance export and import
@@ -29,8 +29,8 @@ only) and the dashboard section Settings, Instance, "Move this instance".
 - No merge into a non-empty instance; no incremental or scheduled export.
 - No plaintext secrets mode.
 - Admin tokens, the age key, the credential-proxy CA, agents and their tokens,
-  leases, runtime instances and builds, quota observations, checkpoints and
-  workspaces are never exported.
+  leases, runtime instances and builds, quota observations, the project spec
+  index cache, checkpoints and workspaces are never exported.
 
 # 3. Decisions Made
 
@@ -44,7 +44,7 @@ when a table in `sqlite_master` has none.
 | config | projects, project_runtimes, settings, accounts, integrations, pools (not the system pool `orchestrator`), task_kinds, routines, knowledge pages, revisions and proposals, task drafts and their publications | always |
 | history | tasks and everything keyed by them (deps, attempts, steers, delivery dispatches, execution routes and selections, model executions, events, usage, decisions, creation keys), conversations, messages, attachments and artifacts rows | unless `history:false` |
 | bytes | `task_log`, `task_changes`, artifact and attachment file bytes | `bytes:true` |
-| never | the list in 2, `knowledge_fts` (rebuilt on import) | never |
+| never | the list in 2, `knowledge_fts` (rebuilt on import), `project_spec_index_cache` (rebuilt on the next listing) | never |
 
 With `history:false`, `routines.last_task_id` and `task_drafts.published_task_id`
 are exported as null. `bytes:true` needs history.
