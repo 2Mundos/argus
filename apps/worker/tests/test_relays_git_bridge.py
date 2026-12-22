@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ from argus_worker.workspace.checkout import (
     task_branch,
     task_workspace_path,
 )
+from argus_worker.workspace.git import GitTimeout, git_with_env
 
 TASK_ID = "11111111-2222-3333-4444-555555555555"
 OTHER_TASK_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -1115,3 +1117,154 @@ async def test_publish_invokes_on_pr_published_callback(tmp_path: Path) -> None:
     )
     await relay.poll()
     assert published == [(42, "https://github.com/acme/widget/pull/42", sha)]
+
+
+async def test_publish_is_bound_to_the_remote_head_the_checks_saw(
+    tmp_path: Path,
+) -> None:
+    """Between `sync` and `publish` the repository's checks run for minutes: a branch that
+    moved meanwhile is refused, a move that beats the push loses to the lease, a push that
+    lands is a success whatever it reported, and a rebase whose checks failed stays
+    publishable, also by the next attempt's relay, but only over what it replaced."""
+    group_dir, ws, bare = await _make_repo_workspace(tmp_path)
+    bridge_dir = reset_git_bridge(group_dir, writable=True)
+    assert bridge_dir is not None
+    ref = f"refs/heads/{task_branch(TASK_ID)}"
+    # The real `origin`, so Git keeps its remote-tracking refs, with its URL rewritten.
+    to_bare = git_with_env(
+        {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.{bare}.insteadOf",
+            "GIT_CONFIG_VALUE_0": REPO_URL,
+        }
+    )
+    before_push: list[Callable[[], object]] = []
+    lose_reply = False
+
+    async def remote_git(args: list[str], cwd: str, ceiling: str) -> str:
+        if args[0] == "push" and before_push:
+            before_push.pop()()
+        out = await to_bare(args, cwd, ceiling)
+        if args[0] == "push" and lose_reply:
+            raise GitTimeout("git push timed out")
+        return out
+
+    opened: list[str] = []
+
+    def forge(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=[])
+        opened.append(json.loads(request.content)["head"])
+        return httpx.Response(201, json={"number": 1, "html_url": "https://x/1"})
+
+    def new_relay() -> GitBridgeRelay:
+        return GitBridgeRelay(
+            group_dir,
+            TASK_ID,
+            1,
+            lambda: True,
+            writable=True,
+            repository_url=REPO_URL,
+            git_identity=IDENTITY,
+            remote_git=remote_git,
+            forge_client_factory=lambda: httpx.AsyncClient(
+                transport=httpx.MockTransport(forge)
+            ),
+        )
+
+    relay = new_relay()
+    calls = 0
+
+    async def ask(op: str, payload: Any, **extra: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        _enqueue(
+            bridge_dir, op=op, payload=data, extra=extra, request_id=f"{calls:032x}"
+        )
+        await relay.poll()
+        return _receipts(bridge_dir)[-1]
+
+    async def commit(text: str) -> str:
+        (ws / "work.md").write_text(text)
+        rec = await ask("commit", text.encode(), all=True, paths=[])
+        return rec["sha"]
+
+    async def sync() -> dict[str, Any]:
+        return await ask("sync", {"base": "main"})
+
+    async def publish(synced: dict[str, Any]) -> dict[str, Any]:
+        return await ask(
+            "publish",
+            {
+                "expected_head": synced["head_sha"],
+                "expected_remote": synced["remote_sha"],
+                "base": "main",
+            },
+        )
+
+    def remote() -> str:
+        return _git_sync(bare, "for-each-ref", "--format=%(objectname)", ref)
+
+    def foreign(name: str, onto: str, target: str = ref) -> str:
+        """A commit by someone else on `target`."""
+        tree = _git_sync(bare, "rev-parse", f"{onto}^{{tree}}")
+        sha = _git_sync(bare, "commit-tree", tree, "-p", onto, "-m", name)
+        _git_sync(bare, "update-ref", target, sha)
+        return sha
+
+    # A new branch that appears while the checks run.
+    await commit("docs: one")
+    synced = await sync()
+    assert synced["remote_sha"] is None
+    theirs = foreign("theirs", "refs/heads/main")
+    refused = await publish(synced)
+    assert refused["error"]["code"] == "remote_moved"
+    assert remote() == theirs
+    # The next sync already refuses: those commits are unknown here.
+    assert (await sync())["error"]["code"] == "remote_moved"
+    _git_sync(bare, "update-ref", "-d", ref)
+
+    # It appears between the host's own look and its push: the lease refuses.
+    synced = await sync()
+    before_push.append(lambda: foreign("racer", "refs/heads/main"))
+    refused = await publish(synced)
+    assert refused["error"]["code"] == "remote_moved"
+    assert opened == []
+    _git_sync(bare, "update-ref", "-d", ref)
+
+    # Unmoved: the exact synced commit is published, and is the next old head.
+    synced = await sync()
+    assert (await publish(synced))["ok"] is True
+    assert remote() == synced["head_sha"]
+    published = synced["head_sha"]
+    synced = await sync()
+    assert synced["remote_sha"] == published
+    # A move that drops nothing still is not what the checks were given.
+    _git_sync(bare, "update-ref", "-d", ref)
+    assert (await publish(synced))["error"]["code"] == "remote_moved"
+    _git_sync(bare, "update-ref", ref, published)
+
+    # The base moves, sync rebases, the checks fail (no publish), a fix is committed.
+    foreign("base moves", "refs/heads/main", "refs/heads/main")
+    first = await sync()
+    assert first["rebased"] is True
+    assert first["remote_sha"] == published
+    fixed = await commit("docs: fix the check")
+    # The attempt ends there; the next one has a new relay on the same workspace.
+    bridge_dir = reset_git_bridge(group_dir, writable=True)
+    assert bridge_dir is not None
+    relay = new_relay()
+    second = await sync()
+    assert (second["rebased"], second["remote_sha"]) == (False, published)
+    # The rebase is ours, a foreign commit on the old head is not, fetched or not.
+    foreign("late", ref)
+    assert (await sync())["error"]["code"] == "remote_moved"
+    _git_sync(ws, "fetch", "-q", str(bare), f"+{ref}:refs/remotes/origin/x")
+    assert (await sync())["error"]["code"] == "remote_moved"
+    _git_sync(bare, "update-ref", ref, published)
+    synced = await sync()
+    lose_reply = True
+    assert (await publish(synced))["ok"] is True
+    assert remote() == fixed
+    assert _git_sync(ws, "for-each-ref", "refs/argus") == ""

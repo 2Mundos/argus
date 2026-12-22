@@ -10,6 +10,7 @@ repository and fake forge across:
   - full-check fallback (lockfile/manifest change + missing merge base)
   - negative missing-tool cases (`gitleaks` missing, `pnpm` missing) failing closed
     before publication
+  - a repository `.githooks/pre-push` inside a kernel-enforced sandbox (task helpers 3.14)
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +33,13 @@ from argus_worker.relays.git_bridge import (
     git_bridge_path,
     reset_git_bridge,
 )
-from argus_worker.workspace.checkout import prepare_task_workspace, task_branch
-from argus_worker.workspace.git import default_git
+from argus_worker.workspace.checkout import (
+    WORKER_GIT_HOOKS_PATH,
+    prepare_task_workspace,
+    task_branch,
+)
+from argus_worker.workspace.git import default_git, git_with_env
+from worker_support import SECCOMP_LANDLOCK_EXEC
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 ARGUS_TASK_MJS = REPO_ROOT / "packages" / "worker-tools" / "argus-task.mjs"
@@ -99,7 +106,7 @@ def _path_without(tmp_path: Path, excluded: set[str]) -> str:
 
 
 def _seed_disposable_argus_repo(
-    tmp_path: Path, task_id: str
+    tmp_path: Path, task_id: str, hook: str | None = None
 ) -> tuple[Path, Path, Path]:
     """Create a disposable git repo shaped like Argus with real `scripts/check_changed.py`,
     real `Makefile` check targets, real `uv` + `pnpm` wiring, and a bare remote."""
@@ -207,6 +214,11 @@ def _seed_disposable_argus_repo(
         "\t$(PNPM) build\n"
     )
 
+    if hook is not None:
+        (seed / ".githooks").mkdir()
+        (seed / ".githooks" / "pre-push").write_text(hook)
+        (seed / ".githooks" / "pre-push").chmod(0o755)
+
     _git_sync(seed, "add", ".")
     _git_sync(seed, "commit", "-q", "-m", "seed disposable argus fixture")
     bare = tmp_path / f"bare-{task_id[:8]}.git"
@@ -217,9 +229,10 @@ def _seed_disposable_argus_repo(
 async def _prepare_bridged_workspace(
     tmp_path: Path,
     task_id: str,
+    hook: str | None = None,
 ) -> tuple[Path, Path, Path, list[dict[str, Any]], GitBridgeRelay]:
     """Prepare a task workspace + host GitBridgeRelay talking to a local bare repo and fake forge."""
-    _, bare, group_dir = _seed_disposable_argus_repo(tmp_path, task_id)
+    _, bare, group_dir = _seed_disposable_argus_repo(tmp_path, task_id, hook)
     group_dir.mkdir(parents=True, exist_ok=True)
     res = await prepare_task_workspace(
         group_dir=str(group_dir),
@@ -253,9 +266,13 @@ async def _prepare_bridged_workspace(
     reset_git_bridge(group_dir, writable=True)
 
     # Host remote git routes `origin` to the local bare repo without leaving credentials in .git/config.
-    async def _remote_git(args: list[str], cwd: str, *rest: Any, **kw: Any):
-        rewritten = [str(bare) if a == "origin" else a for a in args]
-        return await default_git(rewritten, cwd, *rest, **kw)
+    remote_git = git_with_env(
+        {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.{bare}.insteadOf",
+            "GIT_CONFIG_VALUE_0": REPO_URL,
+        }
+    )
 
     created_prs: list[dict[str, Any]] = []
 
@@ -294,7 +311,7 @@ async def _prepare_bridged_workspace(
         repository_url=REPO_URL,
         git_identity=IDENTITY,
         local_git=default_git,
-        remote_git=_remote_git,
+        remote_git=remote_git,
         forge_client_factory=lambda: httpx.AsyncClient(
             transport=httpx.MockTransport(_fake_forge)
         ),
@@ -602,4 +619,200 @@ async def test_full_check_fallback_runs_and_catches_missing_pnpm(
             assert d_ok.returncode == 0, d_ok.stdout + d_ok.stderr
             assert len(prs) == 1
     finally:
+        await relay.stop()
+
+
+# Records what it was given and what the sandbox lets it do, then gates on the tree. The log
+# is Git-ignored, so the worktree stays clean. In Node, the strictest reader of its stdin: in
+# the Codex sandbox it takes a socket for an empty input.
+_SANDBOX_HOOK = """#!/usr/bin/env node
+const fs = require("node:fs");
+const attempt = (path) => {
+  try { fs.writeFileSync(path, "x"); return "allowed"; } catch (e) { return e.code; }
+};
+const connect = () => new Promise((settle) => {
+  try {
+    require("node:net").connect(PROBE_PORT, "127.0.0.1")
+      .on("connect", () => settle("allowed")).on("error", (e) => settle(e.code));
+  } catch (e) { settle(e.code); }
+});
+let stdin = "";
+process.stdin.on("data", (d) => { stdin += d; }).on("end", async () => {
+  fs.appendFileSync("hook.jsonl", JSON.stringify({
+    args: process.argv.slice(2),
+    stdin,
+    cwd: process.cwd(),
+    uid: process.getuid(),
+    write_git: attempt(".git/hook-probe"),
+    write_outside: attempt(PROBE_FILE),
+    connect: await connect(),
+    env: Object.keys(process.env).filter((k) => process.env[k].includes("canary")),
+  }) + String.fromCharCode(10));
+  if (fs.existsSync("docs/blocked.md")) {
+    console.error("gate: docs/blocked.md must not be pushed");
+    process.exit(1);
+  }
+  process.exit(0);
+});
+"""
+
+
+def _codex_sandbox(bridge: Path, home: Path) -> list[str]:
+    """`codex sandbox` with the settings the Codex adapter writes for a writable task."""
+    home.mkdir()
+    return [
+        "env",
+        f"CODEX_HOME={home}",
+        "codex",
+        "sandbox",
+        "-c",
+        'sandbox_mode="workspace-write"',
+        "-c",
+        f"sandbox_workspace_write.writable_roots={json.dumps([str(bridge)])}",
+        "--",
+    ]
+
+
+def _codex_sandbox_works() -> bool:
+    if shutil.which("codex") is None:
+        return False
+    probe = subprocess.run(
+        ["codex", "sandbox", "--", "true"], capture_output=True, check=False
+    )
+    return probe.returncode == 0
+
+
+@pytest.mark.skipif(
+    shutil.which("gitleaks") is None,
+    reason="gitleaks binary is required on PATH for real delivery regression",
+)
+@pytest.mark.parametrize("sandbox", ["landlock-seccomp", "codex"])
+async def test_repository_pre_push_hook_runs_only_inside_the_sandbox(
+    tmp_path: Path, sandbox: str
+) -> None:
+    """A bridged deliver, sandboxed by the kernel, with the real host relay outside: the hook
+    gets Git's input for a new, an existing and a rebased branch, cannot write `.git`, write
+    outside the workspace or reach the network, and a failure publishes nothing."""
+    if sandbox == "codex" and not _codex_sandbox_works():
+        pytest.skip("needs the codex CLI and unprivileged user namespaces")
+    reached = asyncio.Event()
+    listener = await asyncio.start_server(
+        lambda _r, w: (reached.set(), w.close()), "127.0.0.1", 0
+    )
+    # Not under the temporary directory, which the Codex sandbox leaves writable.
+    outside = REPO_ROOT / f".hook-probe-{tmp_path.name}"
+    hook = _SANDBOX_HOOK.replace(
+        "PROBE_PORT", str(listener.sockets[0].getsockname()[1])
+    ).replace("PROBE_FILE", json.dumps(str(outside)))
+    tid = "77777777-aaaa-4bbb-8ccc-000000000007"
+    g_dir, ws, bare, prs, relay = await _prepare_bridged_workspace(tmp_path, tid, hook)
+    with (ws / ".git" / "info" / "exclude").open("a") as fh:
+        fh.write("hook.jsonl\n")
+    bridge = git_bridge_path(g_dir)
+    ref = f"refs/heads/{task_branch(tid)}"
+    if sandbox == "codex":
+        prefix = _codex_sandbox(bridge, tmp_path / "codex-home")
+    else:
+        launcher = tmp_path / "sandbox.py"
+        launcher.write_text(SECCOMP_LANDLOCK_EXEC)
+        writable = [str(p) for p in ws.iterdir() if p.name != ".git"]
+        (ws / "hook.jsonl").touch()
+        writable += [str(ws / "hook.jsonl"), str(ws / "docs"), str(bridge)]
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        prefix = [sys.executable, str(launcher), *writable, str(scratch), "/dev", "--"]
+    env = _delivery_env(g_dir) | {
+        "HTTPS_PROXY": "http://lease:canary@127.0.0.1:9",
+        "ARGUS_PROXY_TOKEN_ENGINE": "canary",
+        "ARGUS_MERGE_AUTH_KEY": "canary",
+        "GITHUB_TOKEN": "canary",
+    }
+    if sandbox != "codex":
+        env["TMPDIR"] = str(tmp_path / "scratch")
+
+    async def commit(name: str) -> str:
+        (ws / "docs" / name).write_text(f"# {name}\n")
+        res = await _run_argus_task(
+            ws, ["commit", "--message", f"docs: add {name}", "--all"], env=env
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        return _parse_json_line(res.stdout)["sha"]
+
+    async def deliver() -> subprocess.CompletedProcess[str]:
+        return await asyncio.to_thread(
+            subprocess.run,
+            [*prefix, "node", str(ARGUS_TASK_MJS), "deliver"],
+            cwd=ws,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    def runs() -> list[dict[str, Any]]:
+        return [json.loads(ln) for ln in (ws / "hook.jsonl").read_text().splitlines()]
+
+    def remote() -> str:
+        return _git_sync(bare, "for-each-ref", "--format=%(objectname)", ref)
+
+    relay.start(0.05)
+    try:
+        # A new branch.
+        head = await commit("one.md")
+        res = await deliver()
+        assert res.returncode == 0, res.stdout + res.stderr
+        out = _parse_json_line(res.stdout)
+        assert out["repository_hook"]["status"] == "passed"
+        assert remote() == out["head_sha"] == head
+        denied = {"EPERM", "EACCES", "EROFS", "ECONNREFUSED"}
+        run = runs()[-1]
+        assert run["args"] == ["origin", REPO_URL]
+        assert run["stdin"] == f"{ref} {head} {ref} {'0' * 40}\n"
+        assert run["cwd"] == os.path.realpath(ws)
+        assert run["uid"] == os.getuid() != 0
+        assert run["write_git"] in denied
+        assert run["write_outside"] in denied
+        assert run["connect"] in denied
+        assert run["env"] == []
+
+        # An existing branch whose hook fails: nothing moves, whatever is retried.
+        await commit("blocked.md")
+        for _ in range(2):
+            res = await deliver()
+            assert res.returncode == 12, res.stdout + res.stderr
+            failed = _parse_json_line(res.stdout)
+            assert failed["check"] == ".githooks/pre-push"
+            assert "must not be pushed" in failed["output_tail"]
+            assert remote() == head
+        assert len(runs()) == 3  # an earlier receipt or result never answers for a run
+
+        # The base moves and the fix lands: the hook sees the rebased commit and old head.
+        tree = _git_sync(bare, "rev-parse", "main^{tree}")
+        base = _git_sync(bare, "commit-tree", tree, "-p", "main", "-m", "base moves")
+        _git_sync(bare, "update-ref", "refs/heads/main", base)
+        (ws / "docs" / "blocked.md").unlink()
+        fixed = await commit("two.md")
+        res = await deliver()
+        assert res.returncode == 0, res.stdout + res.stderr
+        out = _parse_json_line(res.stdout)
+        assert out["rebased"] is True and out["head_sha"] != fixed
+        assert runs()[-1]["stdin"] == f"{ref} {out['head_sha']} {ref} {head}\n"
+        assert remote() == out["head_sha"]
+        assert len(prs) == 1
+
+        # Attribution is still the Argus hook's, in the checkout and on the host.
+        hooks_path = _git_sync(ws, "config", "--get", "core.hooksPath")
+        assert hooks_path == WORKER_GIT_HOOKS_PATH
+        (ws / "docs" / "three.md").write_text("# Three\n")
+        trailer = "docs: three\n\nCo-Authored-By: A <a@example.invalid>"
+        res = await _run_argus_task(
+            ws, ["commit", "--message", trailer, "--all"], env=env
+        )
+        assert _parse_json_line(res.stderr)["error"]["code"] == (
+            "commit_coauthor_trailer"
+        )
+        assert not reached.is_set()
+        assert not outside.exists()
+    finally:
+        outside.unlink(missing_ok=True)
+        listener.close()
         await relay.stop()

@@ -2,15 +2,17 @@
 // Deterministic task helpers for workers (argus-task). Spec: docs/specs/task-helpers.spec.md.
 // Built on the forge clients (argus-gitea-api / argus-github-api): no token, no HTTP
 // client of its own. Each command prints one JSON line and exits with a code from EXIT.
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  accessSync,
   closeSync,
   existsSync,
   constants as fsc,
   fstatSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
@@ -20,6 +22,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   allowlistedRepository,
@@ -94,6 +97,7 @@ function defaultGit(args, cwd) {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: 64 * 1024 * 1024,
   }).trim();
 }
 
@@ -1270,11 +1274,11 @@ function operationInProgress(git, cwd, only) {
 }
 
 // ---- pre-push checks ----
-// Before deliver publishes a branch it runs the checks .githooks/pre-push runs on a developer
-// push (`make check-changed`, then the secret scan) on the exact commit it is about to push.
-// Worker checkouts do not enable that hook (their core.hooksPath is the Argus commit hook), so
-// the gate lives here. Unlike the hook it never skips the scan: a scanner that is not installed
-// means a required check cannot run, and deliver fails closed.
+// Before deliver publishes a branch it runs these checks, then the repository's own
+// .githooks/pre-push, on the exact commit it is about to push. Worker checkouts do not enable
+// that hook in Git (their core.hooksPath is the Argus commit hook), so the gate lives here.
+// The scan is never left to the hook: a scanner that is not installed means a required check
+// cannot run, and deliver fails closed.
 const PRE_PUSH_CHECKS = [
   // First and cheap: a stray or misplaced file is named with its fix, not buried in check-changed output.
   {
@@ -1291,6 +1295,7 @@ const PRE_PUSH_CHECKS = [
 ];
 const PRE_PUSH_TIMEOUT_MS = 40 * 60_000;
 const PRE_PUSH_OUTPUT_BYTES = 2048;
+const PRE_PUSH_READ_BYTES = 64 * 1024 * 1024;
 // A fresh task checkout has no installed dependencies, so a check fails on a missing module or tool.
 // The first matching signature names the sync to run; nothing runs it, and the online install is
 // the fix (never --offline).
@@ -1371,26 +1376,91 @@ function syncAction(output) {
   return undefined;
 }
 
-/** Run one check in the worktree. A missing program is `missing`; a timeout or signal is a failure. */
-function defaultRunCheck(argv, cwd, env) {
+/** Real timer; returns its cancel. Tests inject one to fire the check timeout on demand. */
+const startTimer = (ms, fire) => {
+  const timer = setTimeout(fire, ms);
+  return () => clearTimeout(timer);
+};
+
+/** The last `max` bytes of a file as text. */
+function fileTail(path, max) {
+  const fd = openSync(path, "r");
+  try {
+    const { size } = fstatSync(fd);
+    const buf = Buffer.alloc(Math.min(size, max));
+    readSync(fd, buf, 0, buf.length, size - buf.length);
+    return buf.toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// Holds the read end of a pipe from deliver and kills the check's group when it closes: deliver
+// can be killed outright (a tool timeout), and the check is outside its process group. A shell,
+// not Node: the Codex sandbox forbids the socket calls Node makes on a piped stdin.
+const WATCHER = 'read -r _; kill -s KILL -- "-$1"';
+
+/**
+ * Run one check in `cwd`: `{status, output, timedOut}`, or `{startError}` when it cannot start.
+ * It gets its own process group, killed whole when the check ends, times out or deliver itself
+ * ends in any way; only a child that starts a session of its own escapes that. Output goes to a
+ * file: a pipe would stay open for as long as any stray child holds it. Input comes from a file:
+ * Node's pipes are sockets, and in the Codex sandbox a Node hook reads those as empty.
+ */
+export async function runCheck(argv, cwd, env, { input, timer = startTimer } = {}) {
   // The hook unsets the git variables a hook inherits; a check's own git must act on this worktree.
   const childEnv = Object.fromEntries(
     Object.entries(env).filter(([key]) => !key.startsWith("GIT_")),
   );
-  const r = spawnSync(argv[0], argv.slice(1), {
-    cwd,
-    env: childEnv,
-    encoding: "utf8",
-    timeout: PRE_PUSH_TIMEOUT_MS,
-    maxBuffer: 64 * 1024 * 1024,
-  });
-  if (r.error?.code === "ENOENT") return { missing: true, status: null, output: "" };
-  const errText = r.error ? `${r.error.message}\n` : "";
-  return {
-    missing: false,
-    status: r.status,
-    output: `${r.stdout ?? ""}${r.stderr ?? ""}${errText}`,
-  };
+  const dir = mkdtempSync(join(tmpdir(), "argus-check-"));
+  const log = join(dir, "output");
+  const out = openSync(log, "wx", 0o600);
+  writeFileSync(join(dir, "input"), input ?? "", { flag: "wx", mode: 0o600 });
+  const stdin = openSync(join(dir, "input"), "r");
+  try {
+    let child;
+    try {
+      child = spawn(argv[0], argv.slice(1), {
+        cwd,
+        env: childEnv,
+        detached: true,
+        stdio: [stdin, out, out],
+      });
+    } catch (error) {
+      return { startError: error.code ?? error.message }; // some failures throw instead of emitting
+    }
+    const done = new Promise((settle) => {
+      child.once("error", (error) => settle({ startError: error.code ?? error.message }));
+      child.once("exit", (status) => settle({ status }));
+    });
+    if (child.pid === undefined) return await done;
+    const killGroup = () => {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {} // the group is gone
+    };
+    const watcher = spawn("/bin/sh", ["-c", WATCHER, "sh", String(child.pid)], {
+      env: {},
+      detached: true,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    watcher.on("error", () => {});
+    watcher.stdin.on("error", () => {});
+    let timedOut = false;
+    const cancel = timer(PRE_PUSH_TIMEOUT_MS, () => {
+      timedOut = true;
+      killGroup();
+    });
+    const { status } = await done;
+    cancel();
+    killGroup();
+    watcher.kill("SIGKILL");
+    return { status, timedOut, output: fileTail(log, PRE_PUSH_READ_BYTES) };
+  } finally {
+    closeSync(stdin);
+    closeSync(out);
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /** True when anything, even a dangling symlink, is at the path: only a clear absence is "not applicable". */
@@ -1413,34 +1483,191 @@ function parseViolations(output) {
   }
 }
 
+const HOOK_PATH = ".githooks/pre-push";
+// Session variables a repository hook has no use for: Git's own, Argus's (proxy lease, merge
+// authorization, bridge), the engines', and anything named like a credential (spec 3.14).
+const HOOK_ENV_DROPPED =
+  /^(?:GIT_|ARGUS_|CLAUDE|CODEX|ANTHROPIC_|OPENAI_|KUBECONFIG$)|TOKEN|SECRET|PASSW|CREDENTIAL|COOKIE|AUTH|API_?KEY|(?:^|_)KEY$/i;
+const URL_USERINFO = /:\/\/[^\s/@]*@/;
+
+// The worker git front refuses a commit, also one a hook makes in a repository of its own, without.
+const HOOK_ENV_KEPT = new Set(["ARGUS_GIT_AUTHOR_NAME", "ARGUS_GIT_AUTHOR_EMAIL"]);
+
+function hookEnv(env) {
+  return Object.fromEntries(
+    Object.entries(env).filter(
+      ([key, value]) =>
+        HOOK_ENV_KEPT.has(key) || (!HOOK_ENV_DROPPED.test(key) && !URL_USERINFO.test(value ?? "")),
+    ),
+  );
+}
+
+/** `{mode, oid}` of the hook in commit `rev`, or null when that commit has none. */
+function hookEntry(git, top, rev) {
+  const line = gitStep(git, ["ls-tree", rev, "--", HOOK_PATH], top);
+  const [mode, , oid] = line.split(/\s/);
+  return line ? { mode, oid } : null;
+}
+
 /**
- * Run the pre-push checks on HEAD, the commit deliver is about to push. Returns null when every
- * check passed, or the failed check. A check that does not apply to the repository is pushed onto
- * `notApplicable` and skipped; every other check still runs. Throws when the tree is not clean at HEAD, a check cannot run,
- * or HEAD or the tree changed while the checks ran (the checks would not describe the pushed commit).
+ * The repository pre-push hook as a check, or null when there is none. The worktree is known to
+ * be HEAD; a hook that is not HEAD's regular executable file is refused, never skipped (spec 3.14).
  */
-function prePushChecks(git, cwd, ctx, notApplicable = []) {
+function repositoryHook(git, top, ctx, push, report) {
+  const entry = hookEntry(git, top, push.head);
+  let base;
+  try {
+    base = hookEntry(git, top, "FETCH_HEAD");
+  } catch {} // no fetched base to compare with
+  const changed =
+    base !== undefined && (base?.oid !== entry?.oid || base?.mode !== entry?.mode)
+      ? { changed_from_base: true }
+      : {};
+  const file = join(top, HOOK_PATH);
+  const refuse = (reason, fix = "make it a regular executable file or remove it") => {
+    const action = `${fix}; ${commitActionFor(ctx.env)}`;
+    throw failure(
+      "pre_push_hook_unsafe",
+      `${HOOK_PATH} ${reason}; it was not run and nothing was pushed`,
+      action,
+    );
+  };
+  const stat = (path) => {
+    try {
+      return lstatSync(path);
+    } catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null;
+      throw error;
+    }
+  };
+  const onDisk = stat(file);
+  if (!entry && !onDisk) {
+    report.repository_hook = {
+      path: HOOK_PATH,
+      status: "absent",
+      ...changed,
+      note: "only the built-in checks ran; they do not show that repository-specific gates ran",
+    };
+    return null;
+  }
+  if (stat(dirname(file))?.isSymbolicLink()) refuse("is below a symlinked .githooks");
+  if (!entry) refuse("is not tracked at HEAD", "commit it or delete it");
+  if (!onDisk?.isFile()) refuse("is not a regular file");
+  let executable = entry.mode === "100755";
+  try {
+    accessSync(file, fsc.X_OK);
+  } catch {
+    executable = false;
+  }
+  if (!executable)
+    refuse(
+      "is not executable, so Git would silently skip it",
+      `run \`chmod +x ${HOOK_PATH}\`, or remove it`,
+    );
+  if (ctx.uid === 0) refuse("does not run as root", "run argus-task as the unprivileged task user");
+  // What Git gives the hook of `git push origin <branch>`. For a branch already at HEAD Git lists
+  // no ref; nothing says that push was checked, so the whole branch is, as if it were new.
+  const ref = `refs/heads/${push.branch}`;
+  const published = push.remoteSha === push.head;
+  const old = push.remoteSha === null || published ? "0".repeat(push.head.length) : push.remoteSha;
+  const url = gitStep(git, ["remote", "get-url", "--push", "origin"], top);
+  report.repository_hook = {
+    path: HOOK_PATH,
+    status: "not_run",
+    ...(published ? { already_published: true } : {}),
+    ...changed,
+  };
+  return {
+    name: HOOK_PATH,
+    argv: [file, "origin", url.replace(/^(https?:\/\/)[^/@]*@/i, "$1")],
+    env: hookEnv(ctx.env),
+    input: `${ref} ${push.head} ${ref} ${old}\n`,
+  };
+}
+
+/**
+ * Run the pre-push checks, the repository hook last, on HEAD, the commit deliver is about to
+ * push. `push` is `{branch, remoteSha, head?}`: the remote head read after the sync (null for a
+ * new branch) and, when the host synced, the head it reported. Returns `{head}` when every check
+ * passed, or `{failed}`. What was skipped and what the hook did go to `report`. Throws when the
+ * tree is not clean at HEAD, a check cannot run, or HEAD, the branch, the tree or the Git
+ * configuration changed while the checks ran (they would not describe the pushed commit).
+ */
+async function prePushChecks(git, cwd, ctx, push, report) {
   const commitAction = commitActionFor(ctx.env);
-  const clean = () => gitStep(git, ["status", "--porcelain"], cwd) === "";
-  const head = gitStep(git, ["rev-parse", "HEAD"], cwd);
+  const top = gitStep(git, ["rev-parse", "--show-toplevel"], cwd);
+  const clean = () =>
+    gitStep(git, ["status", "--porcelain", "--untracked-files=normal"], top) === "";
+  const state = () => ({
+    HEAD: gitStep(git, ["rev-parse", "HEAD"], top),
+    "the branch": gitStep(git, ["symbolic-ref", "HEAD"], top),
+    "the Git configuration": gitStep(git, ["config", "--list", "-z"], top),
+  });
+  const head = gitStep(git, ["rev-parse", "HEAD"], top);
   if (!clean())
     throw failure(
       "dirty_worktree",
       `the worktree has changes or untracked files; the pre-push checks need the exact commit; ${commitAction}`,
       commitAction,
     );
-  for (const check of PRE_PUSH_CHECKS) {
-    if (check.onlyIfPresent && !pathExists(resolve(cwd, check.onlyIfPresent))) {
-      notApplicable.push({ check: check.name, reason: `${check.onlyIfPresent} not found` });
+  const moved = (message) =>
+    failure(
+      "dirty_worktree",
+      `${message}; nothing was pushed, run \`argus-task deliver\` again`,
+      "run `argus-task deliver` again without editing files while it runs",
+    );
+  // Lower case is assume-unchanged, S is skip-worktree: status says nothing about these files.
+  const hidden = gitStep(git, ["ls-files", "-v"], top)
+    .split("\n")
+    .find((line) => /^[a-zS] /.test(line));
+  if (hidden) {
+    const file = hidden.slice(2);
+    const action = `run \`git update-index --no-assume-unchanged --no-skip-worktree ${file}\`, commit or restore what then shows as changed, and run \`argus-task deliver\` again`;
+    throw failure(
+      "dirty_worktree",
+      `${file} is hidden from git status, so the checks may not see the commit; ${action}`,
+      action,
+    );
+  }
+  if (push.head !== undefined && push.head !== head)
+    throw moved("HEAD is not the commit the host synced");
+  const before = state();
+  // Judged before the slow checks, so an unusable hook is reported at once.
+  const hook = repositoryHook(git, top, ctx, { ...push, head }, report);
+  for (const check of [...PRE_PUSH_CHECKS, ...(hook ? [hook] : [])]) {
+    if (check.onlyIfPresent && !pathExists(resolve(top, check.onlyIfPresent))) {
+      report.checks_not_applicable = [
+        { check: check.name, reason: `${check.onlyIfPresent} not found` },
+      ];
       continue;
     }
-    const r = ctx.runCheck(check.argv, cwd, ctx.env);
-    if (r.missing)
+    if (check === hook) report.repository_hook.status = "failed"; // until it passed
+    const r = await runCheck(check.argv, top, check.env ?? ctx.env, {
+      input: check.input,
+      timer: ctx.timer,
+    });
+    if (r.startError) {
+      const missing = r.startError === "ENOENT" && check !== hook;
       throw failure(
         "pre_push_unavailable",
-        `${check.argv[0]} is not installed, so ${check.name} cannot run; nothing was pushed`,
-        `${check.argv[0]} is missing from this image: do not push by other means; report it in your reply as a blocker`,
+        missing
+          ? `${check.argv[0]} is not installed, so ${check.name} cannot run; nothing was pushed`
+          : `${check.name} cannot be started (${r.startError}); nothing was pushed`,
+        check === hook
+          ? `check that the interpreter on the first line of ${HOOK_PATH} exists in this image; do not push by other means`
+          : `${check.argv[0]} is missing from this image: do not push by other means; report it in your reply as a blocker`,
       );
+    }
+    if (r.timedOut)
+      return {
+        failed: {
+          check: check.name,
+          exit: null,
+          timed_out: true,
+          output_tail: sanitize(r.output).slice(-PRE_PUSH_OUTPUT_BYTES),
+          action: `${check.name} did not finish in ${PRE_PUSH_TIMEOUT_MS / 60_000} minutes and was killed; find what it waits for (a hook has no network), then run \`argus-task deliver\` again`,
+        },
+      };
     if (check.probe) {
       if (r.status !== 0)
         throw failure(
@@ -1461,22 +1688,74 @@ function prePushChecks(git, cwd, ctx, notApplicable = []) {
       const failed = {
         check: check.name,
         exit: r.status,
-        output_tail: r.output.slice(-PRE_PUSH_OUTPUT_BYTES),
+        output_tail: sanitize(r.output).slice(-PRE_PUSH_OUTPUT_BYTES),
       };
       const violations = check.violations ? parseViolations(r.output) : null;
       if (violations?.length)
-        return { ...failed, violations, action: violations.map((v) => v.action).join("; ") };
+        return {
+          failed: { ...failed, violations, action: violations.map((v) => v.action).join("; ") },
+        };
       const sync = syncAction(r.output);
-      return sync ? { ...failed, action: sync } : failed;
+      return { failed: sync ? { ...failed, action: sync } : failed };
     }
   }
-  if (gitStep(git, ["rev-parse", "HEAD"], cwd) !== head || !clean())
-    throw failure(
-      "dirty_worktree",
-      "HEAD or the worktree changed during the pre-push checks; nothing was pushed, run `argus-task deliver` again",
-      "run `argus-task deliver` again without editing files while it runs",
-    );
-  return null;
+  const now = state();
+  const changed = Object.keys(before).filter((what) => now[what] !== before[what]);
+  if (!clean()) changed.push("the worktree");
+  if (changed.length) throw moved(`${changed.join(" and ")} changed during the pre-push checks`);
+  if (hook) report.repository_hook.status = "passed";
+  return { head };
+}
+
+/** The head of `branch` on the remote right now, or null when the remote has no such branch. */
+function remoteHead(git, cwd, branch) {
+  const ref = `refs/heads/${branch}`;
+  const line = gitStep(git, ["ls-remote", "origin", ref], cwd)
+    .split("\n")
+    .find((l) => l.split("\t")[1] === ref);
+  return line ? line.split("\t")[0] : null;
+}
+
+const remoteMoved = (branch, detail) =>
+  failure(
+    "remote_moved",
+    `origin/${branch} ${detail}; nothing was pushed`,
+    "run `git fetch origin`, look at the commits on the remote branch, bring them into yours if they belong there, then run `argus-task deliver` again",
+  );
+
+const isAncestor = (git, cwd, sha, head) => {
+  try {
+    git(["merge-base", "--is-ancestor", sha, head], cwd);
+    return true;
+  } catch {
+    return false; // also an object this clone does not have
+  }
+};
+
+// The heads deliver replaced by a rebase and has not published yet, one ref each. A failed check
+// in between must not leave a rewritten branch no later run may push. Same refs as the host bridge
+// (relays/git_bridge.py), so a later attempt on either path sees them.
+const replacedRefs = (branch) => `refs/argus/replaced/${branch}/`;
+
+function replacedHeads(git, cwd, branch) {
+  return gitStep(git, ["for-each-ref", "--format=%(objectname)", replacedRefs(branch)], cwd)
+    .split("\n")
+    .filter(Boolean);
+}
+
+/**
+ * Refuse a push that would drop commits: the remote head must be in HEAD, or in what this branch
+ * was before deliver rebased it. A fetched remote head proves neither. Returns whether the push
+ * rewrites the remote branch.
+ */
+function checkRemoteHead(git, cwd, branch, remoteSha) {
+  if (remoteSha === null || isAncestor(git, cwd, remoteSha, "HEAD")) return false;
+  if (replacedHeads(git, cwd, branch).some((old) => isAncestor(git, cwd, remoteSha, old)))
+    return true;
+  throw remoteMoved(
+    branch,
+    `is at ${remoteSha.slice(0, 12)}, a commit this branch does not contain`,
+  );
 }
 
 /** One line, at most 200 characters (PR steward spec 3.4). */
@@ -1597,6 +1876,10 @@ async function deliver(api, o, ctx) {
         `${changed.length} changed path(s) block the rebase: ${changed.slice(0, 5).join(", ")}; ${commitAction}`,
         commitAction,
       );
+    // Before the rebase: a rewritten branch must never exist without this record. On a conflict the
+    // worker is asked to do the same rebase by hand.
+    const old = gitStep(git, ["rev-parse", "HEAD"], cwd);
+    gitStep(git, ["update-ref", `${replacedRefs(branch)}${old}`, old], cwd);
     try {
       git(["rebase", "--quiet", "FETCH_HEAD"], cwd);
     } catch (error) {
@@ -1632,8 +1915,10 @@ async function deliver(api, o, ctx) {
     rebased = true;
   }
   // After any rebase, so the checks run on the commit that is pushed.
-  const notApplicable = [];
-  const failed = prePushChecks(git, cwd, ctx, notApplicable);
+  const remoteSha = remoteHead(git, cwd, branch);
+  const rewritten = checkRemoteHead(git, cwd, branch, remoteSha);
+  const report = {};
+  const { failed, head } = await prePushChecks(git, cwd, ctx, { branch, remoteSha }, report);
   if (failed)
     return {
       code: EXIT.not_ready,
@@ -1642,19 +1927,40 @@ async function deliver(api, o, ctx) {
         base,
         reasons: ["pre_push_failed"],
         action: "fix the failing check, commit the fix, then run deliver again",
-        ...(notApplicable.length ? { checks_not_applicable: notApplicable } : {}),
+        ...report,
         ...failed,
       },
     };
-  const refspec = `HEAD:refs/heads/${branch}`;
   // The head the open PR had before this push; only read when an undo note may be needed.
   const before = undoNote === undefined ? undefined : await api.findOpenPullRequest(branch, base);
-  gitStep(
-    git,
-    ["push", "--quiet", ...(rebased ? ["--force-with-lease"] : []), "origin", refspec],
-    cwd,
-  );
-  const head = gitStep(git, ["rev-parse", "HEAD"], cwd);
+  // The lease is the remote head the checks were given. HEAD, not its SHA: the worker git front
+  // accepts only branch sources, so the branch is read back to prove what was published.
+  if (gitStep(git, ["rev-parse", "HEAD"], cwd) !== head)
+    throw failure(
+      "dirty_worktree",
+      "HEAD changed after the pre-push checks; nothing was pushed",
+      "run `argus-task deliver` again without committing while it runs",
+    );
+  const lease = `--force-with-lease=refs/heads/${branch}:${remoteSha ?? ""}`;
+  try {
+    git(["push", "--quiet", lease, "origin", `HEAD:refs/heads/${branch}`], cwd);
+  } catch (error) {
+    const now = remoteHead(git, cwd, branch);
+    // The push can land and still report an error, such as a lost connection.
+    if (now !== head) {
+      if (now !== remoteSha) throw remoteMoved(branch, "moved while the checks ran");
+      throw gitError(["push"], error);
+    }
+  }
+  for (const old of replacedHeads(git, cwd, branch))
+    gitStep(git, ["update-ref", "-d", `${replacedRefs(branch)}${old}`], cwd);
+  const published = remoteHead(git, cwd, branch);
+  if (published !== head)
+    throw failure(
+      "publish_mismatch",
+      `origin/${branch} is at ${published?.slice(0, 12) ?? "no commit"} after the push, not at the verified commit ${head.slice(0, 12)}; no pull request was created or updated`,
+      "run `argus-task deliver` again without committing or pushing while it runs",
+    );
   const existing = before ?? (await api.findOpenPullRequest(branch, base));
   // `review.before_pr` (settings 3.14): the branch is pushed and Argus opens the PR once
   // independent review approves this exact head. A PR that already exists is kept current.
@@ -1669,7 +1975,7 @@ async function deliver(api, o, ctx) {
         branch,
         base,
         rebased,
-        ...(notApplicable.length ? { checks_not_applicable: notApplicable } : {}),
+        ...report,
         sync: rebased
           ? `rebased the branch onto origin/${base}`
           : `branch already contains origin/${base}; no rebase needed`,
@@ -1689,7 +1995,7 @@ async function deliver(api, o, ctx) {
   const oldHead = before?.head?.sha;
   const undo =
     undoNote !== undefined && oldHead && oldHead !== head
-      ? await postUndoNote(api, before.number, undoNote, branch, oldHead, head, rebased)
+      ? await postUndoNote(api, before.number, undoNote, branch, oldHead, head, rewritten)
       : undefined;
   return {
     code: EXIT.ok,
@@ -1702,7 +2008,7 @@ async function deliver(api, o, ctx) {
       created: !existing,
       rebased,
       ...(undo ? { undo_note: undo } : {}),
-      ...(notApplicable.length ? { checks_not_applicable: notApplicable } : {}),
+      ...report,
       sync: rebased
         ? `rebased the branch onto origin/${base}`
         : `branch already contains origin/${base}; no rebase needed`,
@@ -1812,6 +2118,8 @@ const BRIDGE_REFUSED = new Set([
   "unborn_branch",
   "rebase_conflict",
   "head_mismatch",
+  "remote_moved",
+  "publish_mismatch",
   "pr_body_closing_keyword",
   "push_outgoing_trailer",
   "git_operation_in_progress",
@@ -2709,12 +3017,15 @@ function checkSyncReceipt(rec, want) {
   if (rec.op !== "sync") throw bad("op is not sync");
   if (typeof rec.head_sha !== "string" || !SHA40.test(rec.head_sha))
     throw bad("head_sha is invalid");
+  if (rec.remote_sha !== null && !SHA40.test(rec.remote_sha ?? ""))
+    throw bad("remote_sha is invalid");
   if (typeof rec.branch !== "string" || !rec.branch) throw bad("branch is missing");
   if (typeof rec.base !== "string" || !rec.base) throw bad("base is missing");
   return {
     branch: rec.branch,
     base: rec.base,
     head_sha: rec.head_sha,
+    remote_sha: rec.remote_sha,
     rebased: rec.rebased === true,
   };
 }
@@ -2884,13 +3195,14 @@ async function deliverViaBridge(o, ctx) {
   const capS = waitCap(undefined, ctx.env);
 
   // Phase 1: host fetches origin/<base> and cleanly rebases if behind.
-  const headBefore = gitStep(git, ["rev-parse", "HEAD"], cwd);
+  // Both requests use a fresh id: HEAD alone does not say what the remote or the base look like
+  // now, so an earlier receipt must never answer for this run.
   const syncBuf = Buffer.from(JSON.stringify({ base: reqBase }), "utf8");
   const syncSpool = writeSpoolBuffer(dir, syncBuf, status.max_bytes);
   const syncWant = {
     task_id: status.task_id,
     attempt: status.attempt,
-    request_id: requestId(status.task_id, status.attempt, "sync", headBefore, syncSpool.sha256),
+    request_id: randomBytes(16).toString("hex"),
     bytes: syncSpool.bytes,
     sha256: syncSpool.sha256,
   };
@@ -2925,8 +3237,14 @@ async function deliverViaBridge(o, ctx) {
   }
 
   // Phase 2: pre-push checks run inside the sandboxed container on the exact synced HEAD.
-  const notApplicable = [];
-  const failed = prePushChecks(git, cwd, ctx, notApplicable);
+  const report = {};
+  const { failed } = await prePushChecks(
+    git,
+    cwd,
+    ctx,
+    { branch: synced.branch, remoteSha: synced.remote_sha, head: synced.head_sha },
+    report,
+  );
   if (failed)
     return {
       code: EXIT.not_ready,
@@ -2935,7 +3253,7 @@ async function deliverViaBridge(o, ctx) {
         base: synced.base,
         reasons: ["pre_push_failed"],
         action: "fix the failing check, commit the fix, then run deliver again",
-        ...(notApplicable.length ? { checks_not_applicable: notApplicable } : {}),
+        ...report,
         ...failed,
       },
     };
@@ -2943,6 +3261,7 @@ async function deliverViaBridge(o, ctx) {
   // Phase 3: host verifies exact HEAD + clean tree + attribution, pushes, opens/updates PR.
   const pubPayload = {
     expected_head: synced.head_sha,
+    expected_remote: synced.remote_sha,
     base: synced.base,
     title: o.title ?? null,
     body: body ?? null,
@@ -2953,13 +3272,7 @@ async function deliverViaBridge(o, ctx) {
   const pubWant = {
     task_id: status.task_id,
     attempt: status.attempt,
-    request_id: requestId(
-      status.task_id,
-      status.attempt,
-      "publish",
-      synced.head_sha,
-      pubSpool.sha256,
-    ),
+    request_id: randomBytes(16).toString("hex"),
     bytes: pubSpool.bytes,
     sha256: pubSpool.sha256,
   };
@@ -2976,7 +3289,7 @@ async function deliverViaBridge(o, ctx) {
   return {
     code: EXIT.ok,
     result: {
-      ...(notApplicable.length ? { checks_not_applicable: notApplicable } : {}),
+      ...report,
       ...pubRes.result,
     },
   };
@@ -3229,7 +3542,7 @@ const COMMANDS = {
   },
   deliver: {
     summary:
-      'the one delivery step after you commit: fetch the base, rebase onto it when behind, run the pre-push checks, push, create or update the PR (with ARGUS_REVIEW_BEFORE_PR=on and no open PR, only push: Argus opens it after review approves the head) (with ARGUS_PR_BODY_REFS_ONLY=on a --body-file with a closing keyword before an issue or PR reference is refused before the push: use Refs) (--undo-note "<reason>" leaves an undo comment when the push moves an open PR\'s head); exits 12 on a rebase conflict or failed check. Every error carries an `action`',
+      'the one delivery step after you commit: fetch the base, rebase onto it when behind, run the pre-push checks and any .githooks/pre-push, push, create or update the PR (with ARGUS_REVIEW_BEFORE_PR=on and no open PR, only push: Argus opens it after review approves the head) (with ARGUS_PR_BODY_REFS_ONLY=on a --body-file with a closing keyword before an issue or PR reference is refused before the push: use Refs) (--undo-note "<reason>" leaves an undo comment when the push moves an open PR\'s head); exits 12 on a rebase conflict or failed check. Every error carries an `action`',
     options: { title: "string", "body-file": "string", base: "string", "undo-note": "string" },
     noPr: true,
     run: deliver,
@@ -3360,7 +3673,8 @@ export async function main(argv, env = process.env, io = {}) {
       env,
       git,
       cwd,
-      runCheck: defaultRunCheck,
+      timer: io.timer,
+      uid: io.uid ?? process.getuid?.(),
       dir: definition.local ? null : signalDir(git, cwd),
       now,
       readStdin: io.readStdin,
