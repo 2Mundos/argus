@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-18
-updated: 2026-12-16
+updated: 2026-12-22
 ---
 
 # Releases
@@ -172,29 +172,38 @@ Only a ready release may get a public GitHub release or move `latest`, because
 `install.sh` and the launcher pick the newest GitHub release and then need the
 same version of every artifact ([local workers](local-workers.spec.md) 3.4).
 
-The jobs run in this order, each `needs:` the one before:
+The jobs run in this order:
 
-1. `publish`: checks the tag (3.1) and pushes the API image `vX.Y.Z` only.
-2. `worker-images`: builds `vX.Y.Z-amd64` and `vX.Y.Z-arm64` of
+1. `meta`: checks the tag (3.4) and emits `tag`, `notes`, `image` and `owner`.
+   It is cheap, so the builds can start together once it passes.
+2. In parallel, each needing `meta` and not each other:
+   `publish` pushes the API image `vX.Y.Z` only;
+   `worker-images` builds `vX.Y.Z-amd64` and `vX.Y.Z-arm64` of
    `argus-worker-agent`, one runner per architecture, probes it offline as
    `uid=1000` (`probe-worker-tools.sh`, including `gitleaks 8.30.1` and base
-   delivery tools) before pushing, and pushes both per-arch tags.
-3. `worker-manifests`: joins them into the `vX.Y.Z` manifest, then inspects
-   both `argus` and `argus-worker-agent` and fails unless both platforms and
-   the version label are there. In parallel with 2 and 3, `worker-wheelhouse`
-   builds the `argus-worker` wheelhouse per architecture (`amd64` and `arm64`)
-   and hands both pairs to `finalize`.
+   delivery tools) before pushing, and pushes both per-arch tags;
+   `worker-wheelhouse` builds the `argus-worker` wheelhouse per architecture
+   (`amd64` and `arm64`) and hands both pairs to `finalize`.
+3. `worker-manifests`: needs `publish` and `worker-images`. Joins the per-arch
+   worker images into the `vX.Y.Z` manifest, then inspects both `argus` and
+   `argus-worker-agent` and fails unless both platforms and the version label
+   are there.
 4. `finalize`: first checks both wheelhouse tarballs against their checksums, then
    moves `latest` for both images when the tag is the newest (3.7), then creates
    the GitHub release with `install.sh` and the wheelhouses (or re-attaches them to an
    existing one). It is the only job that does either.
+
+A GHCR push or manifest join (`docker buildx build --push`, `docker push`,
+`docker buildx imagetools create`) retries a transient registry error such as
+`unknown blob` up to three times before the job fails. The probe still runs
+before the first push.
 
 If any build or the manifest job fails, `finalize` does not run: the versioned
 images may exist but no release is public and `latest` stays where it was. Re-run
 the workflow (or dispatch the tag): every step is repeatable. Images and
 manifests are rebuilt under the same tag, `latest` is set to the same manifests,
 `install.sh` and the wheelhouses are uploaded with `--clobber`, and an existing release keeps its
-notes. Every job takes the tag from `publish`, so one run never mixes versions.
+notes. Every job takes the tag from `meta`, so one run never mixes versions.
 
 ## 3.10 One command cuts and tags a release
 
@@ -232,8 +241,9 @@ None.
 - `scripts/release.py`, `scripts/test_release.py` (unit tests plus runs against
   a throwaway repository with a bare remote, covering both phases and `--auto`
   with a stub `gh`), `make release`, `make release-auto`.
-- `.github/workflows/release.yaml`, `scripts/test_release_workflow.py` (job ordering
-  and permissions, with negative cases).
+- `.github/workflows/release.yaml`, `scripts/test_release_workflow.py` (job ordering,
+  parallel builds after `meta`, registry retries, and permissions, with negative
+  cases).
 - `.github/workflows/quality.yaml`: `paths-ignore` for `docs/releases/**` (3.8).
 - `deploy/Dockerfile.api`: `ARG`/`ENV ARGUS_VERSION` and OCI labels.
 - `argus_api.ops.VERSION` reads `ARGUS_VERSION`.
