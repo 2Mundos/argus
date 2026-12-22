@@ -195,8 +195,8 @@ The jobs run in this order:
 
 A GHCR push or manifest join (`docker buildx build --push`, `docker push`,
 `docker buildx imagetools create`) retries a transient registry error such as
-`unknown blob` up to three times before the job fails. The probe still runs
-before the first push.
+`unknown blob` up to four attempts, waiting 30 s, 60 s and 90 s between them,
+before the job fails. The probe still runs before the first push.
 
 If any build or the manifest job fails, `finalize` does not run: the versioned
 images may exist but no release is public and `latest` stays where it was. Re-run
