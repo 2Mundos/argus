@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Generator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -113,7 +113,10 @@ class StatefulForge:
         head_ref: str = "argus/task-branch",
         merge_commit_sha: str | None = None,
     ) -> None:
-        now_iso = datetime.now(UTC).isoformat()
+        # `delivery.implausible` rejects a PR that predates its task. Stamp an
+        # hour ahead so a host clock step between task creation and this write
+        # cannot make `pr_opened` look older than the task.
+        now_iso = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
         self.prs[number] = {
             "number": number,
             "html_url": f"{REPO}/pull/{number}",
