@@ -37,7 +37,7 @@ from argus_worker.workspace.checkout import (
     task_branch,
     task_workspace_path,
 )
-from argus_worker.workspace.git import git_with_env
+from argus_worker.workspace.git import GitTimeout, git_with_env
 
 TASK_ID = "11111111-2222-3333-4444-555555555555"
 OTHER_TASK_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -1123,8 +1123,9 @@ async def test_publish_is_bound_to_the_remote_head_the_checks_saw(
     tmp_path: Path,
 ) -> None:
     """Between `sync` and `publish` the repository's checks run for minutes: a branch that
-    moved meanwhile is refused, a move that beats the push loses to the lease, and a rebase
-    whose checks failed stays publishable, but only over the head this workspace knows."""
+    moved meanwhile is refused, a move that beats the push loses to the lease, a push that
+    lands is a success whatever it reported, and a rebase whose checks failed stays
+    publishable, also by the next attempt's relay, but only over what it replaced."""
     group_dir, ws, bare = await _make_repo_workspace(tmp_path)
     bridge_dir = reset_git_bridge(group_dir, writable=True)
     assert bridge_dir is not None
@@ -1138,11 +1139,15 @@ async def test_publish_is_bound_to_the_remote_head_the_checks_saw(
         }
     )
     before_push: list[Callable[[], object]] = []
+    lose_reply = False
 
     async def remote_git(args: list[str], cwd: str, ceiling: str) -> str:
         if args[0] == "push" and before_push:
             before_push.pop()()
-        return await to_bare(args, cwd, ceiling)
+        out = await to_bare(args, cwd, ceiling)
+        if args[0] == "push" and lose_reply:
+            raise GitTimeout("git push timed out")
+        return out
 
     opened: list[str] = []
 
@@ -1152,19 +1157,22 @@ async def test_publish_is_bound_to_the_remote_head_the_checks_saw(
         opened.append(json.loads(request.content)["head"])
         return httpx.Response(201, json={"number": 1, "html_url": "https://x/1"})
 
-    relay = GitBridgeRelay(
-        group_dir,
-        TASK_ID,
-        1,
-        lambda: True,
-        writable=True,
-        repository_url=REPO_URL,
-        git_identity=IDENTITY,
-        remote_git=remote_git,
-        forge_client_factory=lambda: httpx.AsyncClient(
-            transport=httpx.MockTransport(forge)
-        ),
-    )
+    def new_relay() -> GitBridgeRelay:
+        return GitBridgeRelay(
+            group_dir,
+            TASK_ID,
+            1,
+            lambda: True,
+            writable=True,
+            repository_url=REPO_URL,
+            git_identity=IDENTITY,
+            remote_git=remote_git,
+            forge_client_factory=lambda: httpx.AsyncClient(
+                transport=httpx.MockTransport(forge)
+            ),
+        )
+
+    relay = new_relay()
     calls = 0
 
     async def ask(op: str, payload: Any, **extra: Any) -> dict[str, Any]:
@@ -1243,12 +1251,20 @@ async def test_publish_is_bound_to_the_remote_head_the_checks_saw(
     assert first["rebased"] is True
     assert first["remote_sha"] == published
     fixed = await commit("docs: fix the check")
+    # The attempt ends there; the next one has a new relay on the same workspace.
+    bridge_dir = reset_git_bridge(group_dir, writable=True)
+    assert bridge_dir is not None
+    relay = new_relay()
     second = await sync()
     assert (second["rebased"], second["remote_sha"]) == (False, published)
-    # The rebase is ours, a foreign commit on the old head is not.
+    # The rebase is ours, a foreign commit on the old head is not, fetched or not.
     foreign("late", ref)
     assert (await sync())["error"]["code"] == "remote_moved"
+    _git_sync(ws, "fetch", "-q", str(bare), f"+{ref}:refs/remotes/origin/x")
+    assert (await sync())["error"]["code"] == "remote_moved"
     _git_sync(bare, "update-ref", ref, published)
-    done = await publish(await sync())
-    assert done["ok"] is True
+    synced = await sync()
+    lose_reply = True
+    assert (await publish(synced))["ok"] is True
     assert remote() == fixed
+    assert _git_sync(ws, "for-each-ref", "refs/argus") == ""

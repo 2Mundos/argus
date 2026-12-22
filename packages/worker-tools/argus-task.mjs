@@ -97,6 +97,7 @@ function defaultGit(args, cwd) {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: 64 * 1024 * 1024,
   }).trim();
 }
 
@@ -1394,13 +1395,18 @@ function fileTail(path, max) {
   }
 }
 
+// Holds the read end of a pipe from deliver and kills the check's group when it closes: deliver
+// can be killed outright (a tool timeout), and the check is outside its process group. A shell,
+// not Node: the Codex sandbox forbids the socket calls Node makes on a piped stdin.
+const WATCHER = 'read -r _; kill -s KILL -- "-$1"';
+
 /**
  * Run one check in `cwd`: `{status, output, timedOut}`, or `{startError}` when it cannot start.
- * It gets its own process group, killed whole when the check ends, times out or deliver itself is
- * stopped, so nothing it left behind edits the worktree later. Output goes to a file: a pipe would
- * stay open for as long as any stray child holds it.
+ * It gets its own process group, killed whole when the check ends, times out or deliver itself
+ * ends in any way, so nothing it left behind edits the worktree later. Output goes to a file: a
+ * pipe would stay open for as long as any stray child holds it.
  */
-async function runCheck(argv, cwd, env, { input, timer = startTimer } = {}) {
+export async function runCheck(argv, cwd, env, { input, timer = startTimer } = {}) {
   // The hook unsets the git variables a hook inherits; a check's own git must act on this worktree.
   const childEnv = Object.fromEntries(
     Object.entries(env).filter(([key]) => !key.startsWith("GIT_")),
@@ -1408,31 +1414,35 @@ async function runCheck(argv, cwd, env, { input, timer = startTimer } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "argus-check-"));
   const log = join(dir, "output");
   const out = openSync(log, "wx", 0o600);
-  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
-  let child;
-  const killGroup = () => {
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {} // the group is gone
-  };
-  const onSignal = (signal) => {
-    killGroup();
-    for (const s of signals) process.removeListener(s, onSignal);
-    process.kill(process.pid, signal);
-  };
   try {
-    child = spawn(argv[0], argv.slice(1), {
-      cwd,
-      env: childEnv,
-      detached: true,
-      stdio: [input === undefined ? "ignore" : "pipe", out, out],
-    });
+    let child;
+    try {
+      child = spawn(argv[0], argv.slice(1), {
+        cwd,
+        env: childEnv,
+        detached: true,
+        stdio: [input === undefined ? "ignore" : "pipe", out, out],
+      });
+    } catch (error) {
+      return { startError: error.code ?? error.message }; // some failures throw instead of emitting
+    }
     const done = new Promise((settle) => {
       child.once("error", (error) => settle({ startError: error.code ?? error.message }));
       child.once("exit", (status) => settle({ status }));
     });
     if (child.pid === undefined) return await done;
-    for (const s of signals) process.on(s, onSignal);
+    const killGroup = () => {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {} // the group is gone
+    };
+    const watcher = spawn("/bin/sh", ["-c", WATCHER, "sh", String(child.pid)], {
+      env: {},
+      detached: true,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    watcher.on("error", () => {});
+    watcher.stdin.on("error", () => {});
     if (input !== undefined) {
       child.stdin.on("error", () => {}); // a check may exit without reading its input
       child.stdin.end(input);
@@ -1445,9 +1455,9 @@ async function runCheck(argv, cwd, env, { input, timer = startTimer } = {}) {
     const { status } = await done;
     cancel();
     killGroup();
+    watcher.kill("SIGKILL");
     return { status, timedOut, output: fileTail(log, PRE_PUSH_READ_BYTES) };
   } finally {
-    for (const s of signals) process.removeListener(s, onSignal);
     closeSync(out);
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1480,10 +1490,14 @@ const HOOK_ENV_DROPPED =
   /^(?:GIT_|ARGUS_|CLAUDE|CODEX|ANTHROPIC_|OPENAI_|KUBECONFIG$)|TOKEN|SECRET|PASSW|CREDENTIAL|COOKIE|AUTH|API_?KEY|(?:^|_)KEY$/i;
 const URL_USERINFO = /:\/\/[^\s/@]*@/;
 
+// The worker git front refuses a commit, also one a hook makes in a repository of its own, without.
+const HOOK_ENV_KEPT = new Set(["ARGUS_GIT_AUTHOR_NAME", "ARGUS_GIT_AUTHOR_EMAIL"]);
+
 function hookEnv(env) {
   return Object.fromEntries(
     Object.entries(env).filter(
-      ([key, value]) => !HOOK_ENV_DROPPED.test(key) && !URL_USERINFO.test(value ?? ""),
+      ([key, value]) =>
+        HOOK_ENV_KEPT.has(key) || (!HOOK_ENV_DROPPED.test(key) && !URL_USERINFO.test(value ?? "")),
     ),
   );
 }
@@ -1496,8 +1510,8 @@ function hookEntry(git, top, rev) {
 }
 
 /**
- * The repository pre-push hook as a check, or null when HEAD has none. HEAD decides: a hook that
- * is there but is not exactly HEAD's regular executable file is refused, never skipped (spec 3.14).
+ * The repository pre-push hook as a check, or null when there is none. The worktree is known to
+ * be HEAD; a hook that is not HEAD's regular executable file is refused, never skipped (spec 3.14).
  */
 function repositoryHook(git, top, ctx, push, report) {
   const entry = hookEntry(git, top, push.head);
@@ -1526,7 +1540,6 @@ function repositoryHook(git, top, ctx, push, report) {
       throw error;
     }
   };
-  if (stat(dirname(file))?.isSymbolicLink()) refuse("is below a symlinked .githooks");
   const onDisk = stat(file);
   if (!entry && !onDisk) {
     report.repository_hook = {
@@ -1537,11 +1550,9 @@ function repositoryHook(git, top, ctx, push, report) {
     };
     return null;
   }
+  if (stat(dirname(file))?.isSymbolicLink()) refuse("is below a symlinked .githooks");
   if (!entry) refuse("is not tracked at HEAD", "commit it or delete it");
-  if (entry.mode === "120000" || onDisk?.isSymbolicLink()) refuse("is a symlink");
-  if (!onDisk?.isFile()) refuse("is not a regular file in the worktree", "restore it from HEAD");
-  if (gitStep(git, ["hash-object", "--no-filters", "--", HOOK_PATH], top) !== entry.oid)
-    refuse("differs from HEAD", "commit or restore it");
+  if (!onDisk?.isFile()) refuse("is not a regular file");
   let executable = entry.mode === "100755";
   try {
     accessSync(file, fsc.X_OK);
@@ -1554,17 +1565,23 @@ function repositoryHook(git, top, ctx, push, report) {
       `run \`chmod +x ${HOOK_PATH}\`, or remove it`,
     );
   if (ctx.uid === 0) refuse("does not run as root", "run argus-task as the unprivileged task user");
-  // What Git gives the hook of `git push origin <branch>`; a ref already up to date is not listed.
+  // What Git gives the hook of `git push origin <branch>`. For a branch already at HEAD Git lists
+  // no ref; nothing says that push was checked, so the whole branch is, as if it were new.
   const ref = `refs/heads/${push.branch}`;
-  const refs = push.remoteSha === push.head ? 0 : 1;
-  const old = push.remoteSha ?? "0".repeat(push.head.length);
+  const published = push.remoteSha === push.head;
+  const old = push.remoteSha === null || published ? "0".repeat(push.head.length) : push.remoteSha;
   const url = gitStep(git, ["remote", "get-url", "--push", "origin"], top);
-  report.repository_hook = { path: HOOK_PATH, status: "failed", refs, ...changed };
+  report.repository_hook = {
+    path: HOOK_PATH,
+    status: "not_run",
+    ...(published ? { already_published: true } : {}),
+    ...changed,
+  };
   return {
     name: HOOK_PATH,
     argv: [file, "origin", url.replace(/^(https?:\/\/)[^/@]*@/i, "$1")],
     env: hookEnv(ctx.env),
-    input: refs ? `${ref} ${push.head} ${ref} ${old}\n` : "",
+    input: `${ref} ${push.head} ${ref} ${old}\n`,
   };
 }
 
@@ -1579,15 +1596,13 @@ function repositoryHook(git, top, ctx, push, report) {
 async function prePushChecks(git, cwd, ctx, push, report) {
   const commitAction = commitActionFor(ctx.env);
   const top = gitStep(git, ["rev-parse", "--show-toplevel"], cwd);
-  const clean = () => gitStep(git, ["status", "--porcelain"], top) === "";
-  const state = () =>
-    [
-      ["rev-parse", "HEAD"],
-      ["symbolic-ref", "HEAD"],
-      ["config", "--list", "-z"],
-    ]
-      .map((args) => gitStep(git, args, top))
-      .join("\0\0");
+  const clean = () =>
+    gitStep(git, ["status", "--porcelain", "--untracked-files=normal"], top) === "";
+  const state = () => ({
+    HEAD: gitStep(git, ["rev-parse", "HEAD"], top),
+    "the branch": gitStep(git, ["symbolic-ref", "HEAD"], top),
+    "the Git configuration": gitStep(git, ["config", "--list", "-z"], top),
+  });
   const head = gitStep(git, ["rev-parse", "HEAD"], top);
   if (!clean())
     throw failure(
@@ -1601,6 +1616,19 @@ async function prePushChecks(git, cwd, ctx, push, report) {
       `${message}; nothing was pushed, run \`argus-task deliver\` again`,
       "run `argus-task deliver` again without editing files while it runs",
     );
+  // Lower case is assume-unchanged, S is skip-worktree: status says nothing about these files.
+  const hidden = gitStep(git, ["ls-files", "-v"], top)
+    .split("\n")
+    .find((line) => /^[a-zS] /.test(line));
+  if (hidden) {
+    const file = hidden.slice(2);
+    const action = `run \`git update-index --no-assume-unchanged --no-skip-worktree ${file}\`, commit or restore what then shows as changed, and run \`argus-task deliver\` again`;
+    throw failure(
+      "dirty_worktree",
+      `${file} is hidden from git status, so the checks may not see the commit; ${action}`,
+      action,
+    );
+  }
   if (push.head !== undefined && push.head !== head)
     throw moved("HEAD is not the commit the host synced");
   const before = state();
@@ -1613,6 +1641,7 @@ async function prePushChecks(git, cwd, ctx, push, report) {
       ];
       continue;
     }
+    if (check === hook) report.repository_hook.status = "failed"; // until it passed
     const r = await runCheck(check.argv, top, check.env ?? ctx.env, {
       input: check.input,
       timer: ctx.timer,
@@ -1670,8 +1699,10 @@ async function prePushChecks(git, cwd, ctx, push, report) {
       return { failed: sync ? { ...failed, action: sync } : failed };
     }
   }
-  if (state() !== before || !clean())
-    throw moved("HEAD, the worktree or the Git configuration changed during the pre-push checks");
+  const now = state();
+  const changed = Object.keys(before).filter((what) => now[what] !== before[what]);
+  if (!clean()) changed.push("the worktree");
+  if (changed.length) throw moved(`${changed.join(" and ")} changed during the pre-push checks`);
   if (hook) report.repository_hook.status = "passed";
   return { head };
 }
@@ -1701,18 +1732,30 @@ const isAncestor = (git, cwd, sha, head) => {
   }
 };
 
+// The heads deliver replaced by a rebase and has not published yet, one ref each. A failed check
+// in between must not leave a rewritten branch no later run may push. Same refs as the host bridge
+// (relays/git_bridge.py), so a later attempt on either path sees them.
+const replacedRefs = (branch) => `refs/argus/replaced/${branch}/`;
+
+function replacedHeads(git, cwd, branch) {
+  return gitStep(git, ["for-each-ref", "--format=%(objectname)", replacedRefs(branch)], cwd)
+    .split("\n")
+    .filter(Boolean);
+}
+
 /**
- * Refuse a push that would drop commits: the remote head must be in HEAD, or after a rebase be
- * the head this clone last saw on that branch.
+ * Refuse a push that would drop commits: the remote head must be in HEAD, or in what this branch
+ * was before deliver rebased it. A fetched remote head proves neither. Returns whether the push
+ * rewrites the remote branch.
  */
-function checkRemoteHead(git, cwd, branch, remoteSha, rewritten) {
-  if (remoteSha === null || isAncestor(git, cwd, remoteSha, "HEAD")) return;
-  let seen = null;
-  try {
-    seen = git(["rev-parse", "-q", "--verify", `refs/remotes/origin/${branch}`], cwd);
-  } catch {} // this clone never saw the branch
-  if (rewritten && seen === remoteSha) return;
-  throw remoteMoved(branch, `is at ${remoteSha}, which this branch does not contain`);
+function checkRemoteHead(git, cwd, branch, remoteSha) {
+  if (remoteSha === null || isAncestor(git, cwd, remoteSha, "HEAD")) return false;
+  if (replacedHeads(git, cwd, branch).some((old) => isAncestor(git, cwd, remoteSha, old)))
+    return true;
+  throw remoteMoved(
+    branch,
+    `is at ${remoteSha.slice(0, 12)}, a commit this branch does not contain`,
+  );
 }
 
 /** One line, at most 200 characters (PR steward spec 3.4). */
@@ -1833,6 +1876,8 @@ async function deliver(api, o, ctx) {
         `${changed.length} changed path(s) block the rebase: ${changed.slice(0, 5).join(", ")}; ${commitAction}`,
         commitAction,
       );
+    const old = gitStep(git, ["rev-parse", "HEAD"], cwd);
+    const replaced = () => gitStep(git, ["update-ref", `${replacedRefs(branch)}${old}`, old], cwd);
     try {
       git(["rebase", "--quiet", "FETCH_HEAD"], cwd);
     } catch (error) {
@@ -1854,6 +1899,7 @@ async function deliver(api, o, ctx) {
       }
       if (failure) throw failure;
       if (!conflicts.length) throw gitError(["rebase"], error);
+      replaced(); // the worker is asked to do this rebase by hand
       return {
         code: EXIT.not_ready,
         result: {
@@ -1865,21 +1911,12 @@ async function deliver(api, o, ctx) {
         },
       };
     }
+    replaced();
     rebased = true;
   }
-  // The head deliver's own rebase produced, kept until it is published: a failed check in between
-  // must not leave a rewritten branch that no later run may push.
-  const rebaseFile = ctx.dir ? join(ctx.dir, "deliver-rebase.json") : null;
-  if (rebased && rebaseFile) {
-    mkdirSync(ctx.dir, { recursive: true });
-    writeJson(rebaseFile, { head: gitStep(git, ["rev-parse", "HEAD"], cwd) });
-  }
-  const unpublished = rebaseFile ? readJson(rebaseFile)?.head : null;
-  const rewritten =
-    rebased || (FULL_SHA.test(unpublished ?? "") && isAncestor(git, cwd, unpublished, "HEAD"));
   // After any rebase, so the checks run on the commit that is pushed.
   const remoteSha = remoteHead(git, cwd, branch);
-  checkRemoteHead(git, cwd, branch, remoteSha, rewritten);
+  const rewritten = checkRemoteHead(git, cwd, branch, remoteSha);
   const report = {};
   const { failed, head } = await prePushChecks(git, cwd, ctx, { branch, remoteSha }, report);
   if (failed)
@@ -1898,22 +1935,32 @@ async function deliver(api, o, ctx) {
   const before = undoNote === undefined ? undefined : await api.findOpenPullRequest(branch, base);
   // The lease is the remote head the checks were given. HEAD, not its SHA: the worker git front
   // accepts only branch sources, so the branch is read back to prove what was published.
+  if (gitStep(git, ["rev-parse", "HEAD"], cwd) !== head)
+    throw failure(
+      "dirty_worktree",
+      "HEAD changed after the pre-push checks; nothing was pushed",
+      "run `argus-task deliver` again without committing while it runs",
+    );
   const lease = `--force-with-lease=refs/heads/${branch}:${remoteSha ?? ""}`;
   try {
     git(["push", "--quiet", lease, "origin", `HEAD:refs/heads/${branch}`], cwd);
   } catch (error) {
-    if (remoteHead(git, cwd, branch) !== remoteSha)
-      throw remoteMoved(branch, "moved while the checks ran");
-    throw gitError(["push"], error);
+    const now = remoteHead(git, cwd, branch);
+    // The push can land and still report an error, such as a lost connection.
+    if (now !== head) {
+      if (now !== remoteSha) throw remoteMoved(branch, "moved while the checks ran");
+      throw gitError(["push"], error);
+    }
   }
+  for (const old of replacedHeads(git, cwd, branch))
+    gitStep(git, ["update-ref", "-d", `${replacedRefs(branch)}${old}`], cwd);
   const published = remoteHead(git, cwd, branch);
   if (published !== head)
     throw failure(
       "publish_mismatch",
-      `origin/${branch} is at ${published ?? "no commit"} after the push, not at the verified commit ${head}; no pull request was created or updated`,
+      `origin/${branch} is at ${published?.slice(0, 12) ?? "no commit"} after the push, not at the verified commit ${head.slice(0, 12)}; no pull request was created or updated`,
       "run `argus-task deliver` again without committing or pushing while it runs",
     );
-  if (rebaseFile) rmSync(rebaseFile, { force: true });
   const existing = before ?? (await api.findOpenPullRequest(branch, base));
   // `review.before_pr` (settings 3.14): the branch is pushed and Argus opens the PR once
   // independent review approves this exact head. A PR that already exists is kept current.

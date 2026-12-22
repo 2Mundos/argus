@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -2418,7 +2418,7 @@ describe("deliver", () => {
       assert.deepEqual(r.created, []);
     };
 
-    it("gets the arguments and stdin git push gives it, for a new, an existing and an unchanged branch", async () => {
+    it("gets the arguments and stdin git push gives it, for a new and an existing branch", async () => {
       const s = hooked();
       // The same clone, pushed by Git itself through its default hook directory.
       const twinOrigin = join(scratch, `twin${repoCount++}.git`);
@@ -2439,7 +2439,6 @@ describe("deliver", () => {
       assert.deepEqual(first.out.repository_hook, {
         path: ".githooks/pre-push",
         status: "passed",
-        refs: 1,
       });
       const ours = hookLog(s);
       assert.match(ours, /refs\/heads\/feature [0-9a-f]{40} refs\/heads\/feature 0{40}\n$/);
@@ -2453,10 +2452,23 @@ describe("deliver", () => {
       const existing = hookLog(s);
       assert.ok(existing.includes(`${second} refs/heads/feature ${first.out.head_sha}`));
       assert.equal(existing, byGit());
+    });
 
-      const unchanged = await deliver(s);
-      assert.equal(unchanged.out.repository_hook.refs, 0);
-      assert.equal(hookLog(s), byGit());
+    it("checks a branch somebody already pushed past the gate as a whole", async () => {
+      const s = hooked(`${RECORD}test ! -e bad.txt\n`);
+      const bad = commit(s.work, "bad.txt");
+      git(["push", "-q", "origin", "feature"], s.work);
+      const r = await deliver(s);
+      assert.equal(r.code, EXIT.not_ready);
+      assert.deepEqual(r.out.repository_hook, {
+        path: ".githooks/pre-push",
+        status: "failed",
+        already_published: true,
+      });
+      assert.ok(
+        hookLog(s).endsWith(`refs/heads/feature ${bad} refs/heads/feature ${"0".repeat(40)}\n`),
+      );
+      assert.deepEqual(r.created, []);
     });
 
     it("runs last, on the rebased commit, with the old remote head", async () => {
@@ -2487,15 +2499,90 @@ describe("deliver", () => {
       assert.equal(r.out.check, ".githooks/pre-push");
       assert.equal(r.out.exit, 3);
       assert.match(r.out.output_tail, /lint: fixed\.txt missing/);
-      const fixed = commit(s.work, "fixed.txt");
+      // Amending the rebased commit is as good a fix as a new one.
+      writeFileSync(join(s.work, "fixed.txt"), "x\n");
+      git(["add", "."], s.work);
+      git(["commit", "-q", "--amend", "-m", "Fixed"], s.work);
       const again = await deliver(s);
       assert.equal(again.code, EXIT.ok, again.err);
+      const fixed = git(["rev-parse", "HEAD"], s.work);
       assert.equal(pushed(s), fixed);
       // Published: a later local rewrite is no longer deliver's own rebase.
       git(["commit", "-q", "--amend", "-m", "rewritten"], s.work);
       const rewritten = await deliver(s);
       assert.equal(JSON.parse(rewritten.err).error.code, "remote_moved");
       assert.equal(pushed(s), fixed);
+    });
+
+    it("a published branch rebased by hand after a conflict can be delivered", async () => {
+      const s = hooked();
+      writeFileSync(join(s.work, "a.txt"), "mine\n");
+      git(["commit", "-qam", "mine"], s.work);
+      git(["push", "-q", "origin", "feature"], s.work);
+      advance(s.seed, s.origin, "a.txt", "theirs\n");
+      assert.deepEqual((await deliver(s)).out.reasons, ["rebase_conflict"]);
+      git(["fetch", "-q", "origin", "main"], s.work);
+      assert.throws(() => git(["rebase", "origin/main"], s.work));
+      writeFileSync(join(s.work, "a.txt"), "both\n");
+      git(["add", "a.txt"], s.work);
+      git(["-c", "core.editor=true", "rebase", "--continue"], s.work);
+      const r = await deliver(s);
+      assert.equal(r.code, EXIT.ok, r.err);
+      assert.equal(pushed(s), git(["rev-parse", "HEAD"], s.work));
+    });
+
+    it("a rebase never drops a foreign commit, also not one that was fetched", async () => {
+      const s = hooked();
+      git(["push", "-q", "origin", "feature"], s.work);
+      const other = join(scratch, `other${repoCount++}`);
+      git(["clone", "-q", "-b", "feature", s.origin, other]);
+      identity(other);
+      const theirs = commit(other, "theirs.txt");
+      git(["push", "-q", "origin", "feature"], other);
+      advance(s.seed, s.origin, "a.txt", "theirs\n");
+      for (let i = 0; i < 2; i++) {
+        const r = await deliver(s);
+        notDelivered(s, r, theirs);
+        assert.equal(JSON.parse(r.err).error.code, "remote_moved");
+        assert.match(JSON.parse(r.err).error.message, new RegExp(theirs.slice(0, 12)));
+        git(["fetch", "-q", "origin"], s.work); // seen, still not contained
+      }
+    });
+
+    it("a push that landed but reported an error is a delivery", async () => {
+      const s = hooked();
+      const r = await deliver(s, {
+        git: (args, cwd) => {
+          const out = git(args, cwd);
+          if (args[0] === "push") throw Object.assign(new Error("lost"), { status: 128 });
+          return out;
+        },
+      });
+      assert.equal(r.code, EXIT.ok, r.err);
+      assert.equal(r.created.length, 1);
+      assert.equal(pushed(s), r.out.head_sha);
+    });
+
+    it("a check dies with its children when deliver is killed outright", async () => {
+      const fifo = join(scratch, `orphan${repoCount++}`);
+      execFileSync("mkfifo", [fifo]);
+      const script = `exec 3>"${fifo}"; echo started >&3; sleep 100000 & wait`;
+      const deliverer = spawn(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { runCheck } from ${JSON.stringify(new URL("./argus-task.mjs", import.meta.url).href)};
+           await runCheck(["/bin/sh", "-c", ${JSON.stringify(script)}], "/", process.env);`,
+        ],
+        { stdio: "ignore" },
+      );
+      const file = await open(fifo, "r");
+      const read = async () => (await file.read(Buffer.alloc(8), 0, 8, null)).bytesRead;
+      assert.equal(await read(), 8);
+      deliverer.kill("SIGKILL");
+      assert.equal(await read(), 0);
+      await file.close();
     });
 
     it("a hook that outlives its limit is killed with its children and blocks the push", async () => {
@@ -2528,14 +2615,15 @@ describe("deliver", () => {
       assert.deepEqual(await gone, ["started\n", 0]);
     });
 
-    it("a hook that cannot be started blocks the push", async () => {
-      const s = hooked("#!/nonexistent/interpreter\n");
-      const r = await deliver(s);
-      notDelivered(s, r);
-      const { error } = JSON.parse(r.err);
-      assert.equal(error.code, "pre_push_unavailable");
-      assert.match(error.action, /interpreter/);
-    });
+    for (const interpreter of ["/nonexistent/interpreter", "/etc/passwd/x"])
+      it(`a hook that cannot be started (${interpreter}) blocks the push`, async () => {
+        const s = hooked(`#!${interpreter}\n`);
+        const r = await deliver(s);
+        notDelivered(s, r);
+        const { error } = JSON.parse(r.err);
+        assert.equal(error.code, "pre_push_unavailable");
+        assert.match(error.action, /interpreter/);
+      });
 
     const hookFile = (s) => join(s.work, ".githooks", "pre-push");
     const UNSAFE = [
@@ -2546,7 +2634,7 @@ describe("deliver", () => {
           symlinkSync("/bin/true", hookFile(s));
           git(["commit", "-qam", "link"], s.work);
         },
-        /is a symlink/,
+        /is not a regular file/,
       ],
       [
         "below a symlinked directory",
@@ -2581,7 +2669,7 @@ describe("deliver", () => {
           git(["update-index", "--assume-unchanged", ".githooks/pre-push"], s.work);
           writeFileSync(hookFile(s), "#!/bin/sh\nexit 0\n");
         },
-        /differs from HEAD/,
+        /hidden from git status/,
       ],
       [
         "deleted behind Git's back",
@@ -2589,7 +2677,7 @@ describe("deliver", () => {
           git(["update-index", "--assume-unchanged", ".githooks/pre-push"], s.work);
           rmSync(hookFile(s));
         },
-        /not a regular file in the worktree/,
+        /hidden from git status/,
       ],
       ["started as root", () => {}, /does not run as root/, { uid: 0 }],
     ];
@@ -2600,7 +2688,10 @@ describe("deliver", () => {
         const r = await deliver(s, io);
         notDelivered(s, r);
         const { error } = JSON.parse(r.err);
-        assert.equal(error.code, "pre_push_hook_unsafe");
+        assert.equal(
+          error.code,
+          /hidden/.test(message.source) ? "dirty_worktree" : "pre_push_hook_unsafe",
+        );
         assert.match(error.message, message);
         assert.equal(hookLog(s), null);
         assert.deepEqual(r.lines, []);
@@ -2676,11 +2767,15 @@ describe("deliver", () => {
         DEPLOY_KEY: "canary",
         KUBECONFIG: "canary",
         GIT_DIR: "canary",
+        // Not a credential, and the worker git front refuses every commit without it.
+        ARGUS_GIT_AUTHOR_NAME: "kept",
+        ARGUS_GIT_AUTHOR_EMAIL: "kept",
       };
       const r = await deliver(s, { env: { ...secret, PROJECT_MODE: "kept" } });
       const env = hookLog(s);
       assert.doesNotMatch(env, /canary/);
-      assert.match(env, /^PROJECT_MODE=kept$/m);
+      for (const name of ["PROJECT_MODE", "ARGUS_GIT_AUTHOR_NAME", "ARGUS_GIT_AUTHOR_EMAIL"])
+        assert.match(env, new RegExp(`^${name}=kept$`, "m"));
       assert.match(env, /^PATH=/m);
       assert.match(r.out.output_tail, /password=\[REDACTED\]/);
     });
@@ -2690,6 +2785,7 @@ describe("deliver", () => {
       const r = await deliver(s, { gate: { fail: "secret-scan" } });
       notDelivered(s, r);
       assert.equal(r.out.check, "make secret-scan");
+      assert.equal(r.out.repository_hook.status, "not_run");
       assert.equal(hookLog(s), null);
     });
 
@@ -2741,6 +2837,15 @@ describe("deliver", () => {
       );
       assert.equal(plain.out.repository_hook.changed_from_base, undefined);
       assert.ok(plain.lines.includes("make secret-scan"));
+
+      // A symlinked .githooks with no pre-push behind it is no hook either.
+      const linked = hooked(null);
+      mkdirSync(join(linked.work, "tools"));
+      commit(linked.work, "tools/readme");
+      symlinkSync("tools", join(linked.work, ".githooks"));
+      git(["add", "."], linked.work);
+      git(["commit", "-qm", "link"], linked.work);
+      assert.equal((await deliver(linked)).out.repository_hook.status, "absent");
 
       const s = hooked();
       git(["rm", "-q", ".githooks/pre-push"], s.work);

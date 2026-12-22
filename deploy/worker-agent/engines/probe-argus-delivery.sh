@@ -150,6 +150,7 @@ mkdir "$repo/.githooks"
 cat > "$repo/.githooks/pre-push" <<'"'"'EOF'"'"'
 #!/bin/sh
 { echo "uid $(id -u)"; echo "args $*"; cat; env; } > hook.log
+scratch="$(mktemp -d)" && git init -q "$scratch" && git -C "$scratch" commit -q --allow-empty -m x || exit 3
 test -e .git/allow-push
 EOF
 chmod +x "$repo/.githooks/pre-push"
