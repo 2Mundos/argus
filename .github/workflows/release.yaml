@@ -83,12 +83,12 @@ jobs:
           retry() {
             local n=1
             until "$@"; do
-              if [ "$n" -ge 3 ]; then
+              if [ "$n" -ge 4 ]; then
                 echo "giving up after $n attempts: $*" >&2
                 return 1
               fi
-              echo "attempt $n failed, retrying: $*" >&2
-              sleep $((n * 5))
+              echo "attempt $n failed, retrying in $((n * 30))s: $*" >&2
+              sleep $((n * 30))
               n=$((n + 1))
             done
           }
@@ -141,12 +141,12 @@ jobs:
           retry() {
             local n=1
             until "$@"; do
-              if [ "$n" -ge 3 ]; then
+              if [ "$n" -ge 4 ]; then
                 echo "giving up after $n attempts: $*" >&2
                 return 1
               fi
-              echo "attempt $n failed, retrying: $*" >&2
-              sleep $((n * 5))
+              echo "attempt $n failed, retrying in $((n * 30))s: $*" >&2
+              sleep $((n * 30))
               n=$((n + 1))
             done
           }
@@ -215,12 +215,12 @@ jobs:
           retry() {
             local n=1
             until "$@"; do
-              if [ "$n" -ge 3 ]; then
+              if [ "$n" -ge 4 ]; then
                 echo "giving up after $n attempts: $*" >&2
                 return 1
               fi
-              echo "attempt $n failed, retrying: $*" >&2
-              sleep $((n * 5))
+              echo "attempt $n failed, retrying in $((n * 30))s: $*" >&2
+              sleep $((n * 30))
               n=$((n + 1))
             done
           }
@@ -284,12 +284,12 @@ jobs:
           retry() {
             local n=1
             until "$@"; do
-              if [ "$n" -ge 3 ]; then
+              if [ "$n" -ge 4 ]; then
                 echo "giving up after $n attempts: $*" >&2
                 return 1
               fi
-              echo "attempt $n failed, retrying: $*" >&2
-              sleep $((n * 5))
+              echo "attempt $n failed, retrying in $((n * 30))s: $*" >&2
+              sleep $((n * 30))
               n=$((n + 1))
             done
           }

@@ -7,6 +7,8 @@ of it, never files.
 from __future__ import annotations
 
 import copy
+import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -407,3 +409,33 @@ def test_validator_rejects_widened_workflow_permissions(
 ) -> None:
     workflow["permissions"]["id-token"] = "write"
     assert "workflow permissions changed" in validate(workflow)
+
+
+def test_registry_retries_back_off_long_enough_for_ghcr(
+    workflow: dict[str, Any],
+) -> None:
+    """GHCR can briefly report a just-uploaded blob as unknown."""
+    runs = [
+        str(step.get("run", ""))
+        for job in workflow["jobs"].values()
+        for step in job.get("steps", [])
+        if "retry() {" in str(step.get("run", ""))
+    ]
+    assert runs
+    for run in runs:
+        match = re.search(r"^retry\(\) \{\n.*?^\}$", run, re.M | re.S)
+        assert match, "retry helper not found"
+        script = (
+            match.group(0)
+            + """
+sleep() { printf 'sleep %s\\n' "$1"; }
+calls=0
+flaky() { calls=$((calls + 1)); [ "$calls" -ge 4 ]; }
+retry flaky
+"""
+        )
+        done = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, check=False
+        )
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.splitlines() == ["sleep 30", "sleep 60", "sleep 90"]
