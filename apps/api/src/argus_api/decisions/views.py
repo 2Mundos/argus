@@ -83,7 +83,7 @@ async def list_decisions(
         where.append("d.subject_id = ?")
         params.append(subject_id)
     if project is not None:
-        where.append("coalesce(t.project, kp.project) = ?")
+        where.append("coalesce(t.project, kp.project, g.project) = ?")
         params.append(project)
     if kinds:
         where.append(f"d.kind IN ({','.join('?' * len(kinds))})")

@@ -50,6 +50,24 @@ export type CreateWorkerRequest = components["schemas"]["CreateWorkerRequest"];
 export type PoolCapability = components["schemas"]["PoolCapability"];
 export type ImportReport = components["schemas"]["ImportReport"];
 export type ExportRequest = components["schemas"]["ExportRequest"];
+export type GoalSummary = components["schemas"]["GoalSummary"];
+export type GoalDetail = components["schemas"]["GoalDetail"];
+export type GoalList = components["schemas"]["GoalList"];
+export type GoalCriterion = components["schemas"]["GoalCriterion"];
+export type GoalTaskLink = components["schemas"]["GoalTaskLink"];
+export type GoalEvidence = components["schemas"]["GoalEvidence"];
+export type GoalVerdict = components["schemas"]["GoalVerdict"];
+export type GoalRevision = components["schemas"]["GoalRevision"];
+export type GoalHistoryEntry = components["schemas"]["GoalHistoryEntry"];
+export type GoalMode = components["schemas"]["GoalMode"];
+export type GoalState = components["schemas"]["GoalState"];
+export type GoalSourceKind = components["schemas"]["GoalSourceKind"];
+export type CriterionStatus = components["schemas"]["CriterionStatus"];
+export type EvidenceKind = components["schemas"]["EvidenceKind"];
+export type VerdictKind = components["schemas"]["VerdictKind"];
+export type GoalSpecPreviewResponse = components["schemas"]["GoalSpecPreviewResponse"];
+export type GoalSpecCompareResponse = components["schemas"]["GoalSpecCompareResponse"];
+export type TaskGoalLink = components["schemas"]["TaskGoalLink"];
 
 const TOKEN_KEY = "argus.token";
 

@@ -135,12 +135,14 @@ _ROWS = (
     " WHERE t.state = 'claimed' AND t.pause_reason = 'quota'"
     " UNION ALL"
     " SELECT d.subject_type, d.subject_id,"
-    " coalesce(kp.title, ro.title, ac.name, d.subject_id), coalesce(kp.project, ro.project),"
+    " coalesce(kp.title, ro.title, ac.name, g.title, d.subject_id),"
+    " coalesce(kp.project, ro.project, g.project),"
     " NULL, NULL, NULL, NULL, d.id, d.kind, d.audience, d.created_at, d.id, NULL"
     " FROM decisions d LEFT JOIN knowledge_proposals kp"
     "  ON d.subject_type = 'knowledge_proposal' AND kp.id = d.subject_id"
     " LEFT JOIN routines ro ON d.subject_type = 'routine' AND ro.id = d.subject_id"
     " LEFT JOIN accounts ac ON d.subject_type = 'account' AND ac.id = d.subject_id"
+    " LEFT JOIN goals g ON d.subject_type = 'goal' AND g.id = d.subject_id"
     " WHERE d.state = 'open' AND d.subject_type != 'task'"
 )
 
@@ -317,7 +319,7 @@ def _age(snap: Snapshot, row: Any) -> int:
 def _group_key(row: Any) -> str:
     if row["subject_type"] == "task":
         return f"task:{row['subject_id']}"
-    if row["subject_type"] in ("knowledge_proposal", "routine"):
+    if row["subject_type"] in ("knowledge_proposal", "routine", "goal"):
         return f"{row['subject_type']}:{row['project']}"
     return row["subject_type"]
 

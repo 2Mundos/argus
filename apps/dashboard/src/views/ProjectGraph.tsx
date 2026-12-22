@@ -47,10 +47,21 @@ function GraphStateMark({ state, x, y }: { state: TaskState; x: number; y: numbe
   );
 }
 
-function loadGraph(project: string, includeDone: boolean, signal: AbortSignal) {
+function loadGraph(
+  project: string,
+  includeDone: boolean,
+  goalId: string | null | undefined,
+  signal: AbortSignal,
+) {
   return call(
     api.GET("/api/projects/{name}/task-graph", {
-      params: { path: { name: project }, query: { include_done: includeDone } },
+      params: {
+        path: { name: project },
+        query: {
+          include_done: includeDone,
+          ...(goalId ? { goal_id: goalId } : {}),
+        },
+      },
       signal,
     }),
   );
@@ -100,12 +111,12 @@ function layout(data: Awaited<ReturnType<typeof loadGraph>>, shown: readonly Gro
 }
 
 /** A project's task graph, read-only (task graph 3.2); the live task events refresh it. */
-export function ProjectGraph({ project }: { project: string }) {
+export function ProjectGraph({ project, goalId }: { project: string; goalId?: string | null }) {
   const [includeDone, setIncludeDone] = useState(false);
   const [hovered, setHovered] = useState<string | null>(null);
   const { data, error, reload } = useLiveData(
-    (signal) => loadGraph(project, includeDone, signal),
-    [project, includeDone],
+    (signal) => loadGraph(project, includeDone, goalId, signal),
+    [project, includeDone, goalId],
   );
 
   const [shown, setShown] = useState<readonly Group[]>(GROUPS);
@@ -228,6 +239,15 @@ export function ProjectGraph({ project }: { project: string }) {
           </button>
         </div>
       </div>
+      {goalId && (
+        <p className="notice small" role="status">
+          Showing tasks linked to goal <code>{goalId.slice(0, 8)}</code> and their dependencies.{" "}
+          <a href={`#projects/${encodeURIComponent(project)}/goals/${encodeURIComponent(goalId)}`}>
+            Back to goal
+          </a>{" "}
+          · <a href={`#projects/${encodeURIComponent(project)}/graph`}>Show full project graph</a>
+        </p>
+      )}
       <div className="tg-legend small muted">
         <strong>
           {nodes.length} of {data.nodes.length} tasks
@@ -236,6 +256,7 @@ export function ProjectGraph({ project }: { project: string }) {
         <span>Green outline · ready</span>
         <span>Red outline · stuck</span>
         <span>Dashed · other project</span>
+        {goalId && <span>Muted · dependency outside goal</span>}
       </div>
       {data.truncated && (
         <p className="notice" role="status">
@@ -306,6 +327,7 @@ export function ProjectGraph({ project }: { project: string }) {
                 stuck && "is-stuck",
                 marked && "has-mark",
                 n.project !== project && "is-foreign",
+                n.in_goal === false && "is-goal-dep",
                 related && (related.has(n.id) ? "is-on" : "is-dim"),
               ]
                 .filter(Boolean)

@@ -14,7 +14,7 @@ from fastapi import FastAPI
 
 from argus_api.fleet.targets import InProcessHandle, InProcessRunner
 from argus_api.ops import VERSION
-from argus_api.orchestrator_builtin import tools, turn
+from argus_api.orchestrator_builtin import goal_turn, tools, turn
 from argus_api.orchestrator_builtin.accounts import Engine, Sleep, sleep_or_stop
 from argus_api.orchestrator_builtin.client import (
     BASE_URL,
@@ -58,7 +58,7 @@ class BuiltinLoop:
         heartbeat = asyncio.create_task(self._heartbeat())
         try:
             await self.setup()
-            await self._claim_loop()
+            await asyncio.gather(self._claim_loop(), self._goal_claim_loop())
             if self.turns:
                 await asyncio.wait(self.turns)
         except asyncio.CancelledError:
@@ -136,6 +136,59 @@ class BuiltinLoop:
             task = asyncio.create_task(self._turn(claim))
             self.turns.add(task)
             task.add_done_callback(self.turns.discard)
+
+    async def _goal_claim_loop(self) -> None:
+        while not self.stopping.is_set():
+            if self.engine.lease is None and not await self.engine.wait_for_lease(
+                self.stopping, self.sleep
+            ):
+                return
+            claim = await self.claim_goal_once()
+            if claim is None:
+                continue
+            task = asyncio.create_task(self._goal_turn(claim))
+            self.turns.add(task)
+            task.add_done_callback(self.turns.discard)
+
+    async def claim_goal_once(self) -> dict[str, Any] | None:
+        """One long poll for automatic goal assessments."""
+        poll = asyncio.ensure_future(
+            self.argus.rest(
+                "GET",
+                "/agents/me/goals/claim",
+                params={"wait_s": CLAIM_WAIT_S},
+                read_s=CLAIM_TIMEOUT_S,
+            )
+        )
+        stop = asyncio.ensure_future(self.stopping.wait())
+        try:
+            await asyncio.wait({poll, stop}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop.cancel()
+            if not poll.done():
+                poll.cancel()
+                await asyncio.wait({poll})
+        if poll.cancelled():
+            return None
+        try:
+            res = poll.result()
+        except httpx.HTTPError as exc:
+            self.handle.log(f"error: goal claim {type(exc).__name__}")
+            await sleep_or_stop(self.sleep, CLAIM_RETRY_S, self.stopping)
+            return None
+        if res.status in (401, 403):
+            self.ended = True
+            self.stopping.set()
+            return None
+        if not res.ok:
+            self.handle.log(f"error: goal claim {res.status} {res.code}")
+            await sleep_or_stop(self.sleep, CLAIM_RETRY_S, self.stopping)
+            return None
+        return res.body or None
+
+    async def _goal_turn(self, claim: dict[str, Any]) -> None:
+        assert self.deps is not None
+        await goal_turn.run(self.deps, claim)
 
     async def claim_once(self) -> dict[str, Any] | None:
         """One long poll, given up when the loop is asked to stop."""

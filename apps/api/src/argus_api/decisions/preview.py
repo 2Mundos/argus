@@ -451,6 +451,11 @@ async def _transition(
 def _other_effects(decision: Decision, effect: Effect, add) -> None:
     payload = decision.payload or {}
     match effect:
+        case Effect.GOAL_ANSWER:
+            add(
+                "goal_wake",
+                f"goal {decision.subject_id} records the answer and wakes if active",
+            )
         case Effect.KNOWLEDGE_ACCEPT | Effect.KNOWLEDGE_REJECT:
             verb = "accepted" if effect is Effect.KNOWLEDGE_ACCEPT else "rejected"
             add("knowledge_proposal", f"proposal {decision.subject_id} is {verb}")

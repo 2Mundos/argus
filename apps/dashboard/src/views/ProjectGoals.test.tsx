@@ -1,0 +1,188 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ProjectGoals } from "./ProjectGoals";
+import { projectRoute } from "./Projects";
+
+vi.hoisted(() => {
+  const Base = globalThis.Request;
+  globalThis.Request = class extends Base {
+    constructor(input: RequestInfo | URL, init?: RequestInit) {
+      super(
+        typeof input === "string" && input.startsWith("/") ? `http://localhost${input}` : input,
+        init,
+      );
+    }
+  } as typeof Request;
+
+  const GOALS_LIST = {
+    items: [
+      {
+        id: "goal-1",
+        project: "demo",
+        title: "Ship billing v2",
+        state: "active",
+        mode: "automatic",
+        idle_reason: "blocked",
+        version: 2,
+        revision: 1,
+        criteria_confirmed: true,
+        verified_count: 1,
+        needs_review_count: 0,
+        open_count: 1,
+        total_criteria: 2,
+        cycles_used: 1,
+        cycle_budget: 6,
+        pause_reason: null,
+        next_action: "Answer Inbox decision",
+        latest_change: "Escalated criterion 2",
+        origin_conversation_id: null,
+        created_at: "2026-12-22T10:00:00Z",
+        updated_at: "2026-12-22T11:00:00Z",
+      },
+    ],
+  };
+
+  const GOAL_DETAIL = {
+    ...GOALS_LIST.items[0],
+    source: {
+      kind: "spec",
+      path: "docs/specs/billing.spec.md",
+      ref: "main",
+      commit_sha: "abcdef1234567890abcdef1234567890abcdef12",
+      section: "Requirements",
+      excerpt: "## Requirements\n- Charge card",
+      excluded_sections: ["Non-goals"],
+      objective: null,
+    },
+    criteria: [
+      {
+        id: "c-1",
+        goal_id: "goal-1",
+        revision: 1,
+        position: 0,
+        outcome: "Charge card returns 200",
+        evidence_requirement: "pytest artifact",
+        source_ref: "Requirements",
+        human_only: false,
+        status: "verified",
+        linked_task_ids: [],
+      },
+      {
+        id: "c-2",
+        goal_id: "goal-1",
+        revision: 1,
+        position: 1,
+        outcome: "Invoice PDF matches brand",
+        evidence_requirement: "Human check",
+        source_ref: "Requirements",
+        human_only: true,
+        status: "open",
+        linked_task_ids: [],
+      },
+    ],
+    tasks: [],
+    evidence: [],
+    verdicts: [],
+    revisions: [],
+    open_decisions: [
+      {
+        id: "dec-1",
+        question: "Approve invoice font?",
+        state: "open",
+        created_at: "2026-12-22T11:00:00Z",
+      },
+    ],
+    blocking: {
+      reason: "Waiting on human decision",
+      decision_ids: ["dec-1"],
+      blocking_task_ids: [],
+    },
+    final_report: null,
+    created_by: "admin:1",
+    activated_at: "2026-12-22T10:05:00Z",
+    completed_at: null,
+    cancelled_at: null,
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const body = url.includes("/api/goals/goal-1") ? GOAL_DETAIL : GOALS_LIST;
+    return new Response(JSON.stringify(body), {
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+});
+
+vi.mock("../live", async () => {
+  const { useEffect, useState } = await import("react");
+  return {
+    useLiveData: <T,>(load: (signal: AbortSignal) => Promise<T>, deps: unknown[] = []) => {
+      const [data, setData] = useState<T>();
+      useEffect(() => {
+        load(new AbortController().signal).then(setData);
+      }, deps);
+      return { data, error: undefined, reload: () => {} };
+    },
+  };
+});
+
+afterEach(cleanup);
+
+describe("projectRoute goals routing", () => {
+  it("parses goals list, goal detail, new goal, and graph goal_id filter", () => {
+    expect(projectRoute("#projects/demo/goals")).toEqual({
+      slug: "demo",
+      section: "goals",
+      goalId: null,
+      newGoal: false,
+      goalFilter: null,
+    });
+    expect(projectRoute("#projects/demo/goals/goal-1")).toEqual({
+      slug: "demo",
+      section: "goals",
+      goalId: "goal-1",
+      newGoal: false,
+      goalFilter: null,
+    });
+    expect(projectRoute("#projects/demo/goals?new=1")).toEqual({
+      slug: "demo",
+      section: "goals",
+      goalId: null,
+      newGoal: true,
+      goalFilter: null,
+    });
+    expect(projectRoute("#projects/demo/graph?goal_id=goal-1")).toEqual({
+      slug: "demo",
+      section: "graph",
+      goalId: null,
+      newGoal: false,
+      goalFilter: "goal-1",
+    });
+  });
+});
+
+describe("ProjectGoals", () => {
+  it("renders goals list and goal detail with keyboard-accessible coverage strip", async () => {
+    const { unmount } = render(<ProjectGoals project="demo" />);
+    await waitFor(() => expect(screen.getByText("Ship billing v2")).toBeTruthy());
+    expect(screen.getByText("1 / 2 verified")).toBeTruthy();
+    expect(screen.getByText("Answer Inbox decision")).toBeTruthy();
+    unmount();
+
+    render(<ProjectGoals project="demo" goalId="goal-1" />);
+    await waitFor(() => expect(screen.getByText("Ship billing v2")).toBeTruthy());
+    expect(screen.getByText("Answer in Inbox").getAttribute("href")).toBe("#inbox");
+    expect(screen.getByText("Work graph").getAttribute("href")).toBe(
+      "#projects/demo/graph?goal_id=goal-1",
+    );
+
+    const seg1 = screen.getByRole("button", { name: /Charge card returns 200: Verified/ });
+    const seg2 = screen.getByRole("button", {
+      name: /Invoice PDF matches brand: Open \(human only\)/,
+    });
+    expect(seg1.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.keyDown(seg1, { key: "ArrowRight" });
+    await waitFor(() => expect(seg2.getAttribute("aria-pressed")).toBe("true"));
+  });
+});

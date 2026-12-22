@@ -1,7 +1,7 @@
 ---
-status: draft
+status: implemented
 created: 2026-12-21
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 
 # Goals
@@ -41,7 +41,7 @@ next. A worker can finish its assignment while the goal remains open.
 section and desired outcome. **Use text instead** works without a repository.
 **Save as goal** on a chat request opens the same draft with the request and
 conversation link. A conversation can originate several goals. Existing
-[conversation attribution](internal-orchestrator.spec.md#36-goals-come-from-conversations)
+[conversation attribution](internal-orchestrator.spec.md#36-goals-and-conversation-task-origins)
 stays intact. Ordinary messages never enable continuation implicitly.
 
 For a spec, resolve the project's chosen ref to a commit and read the selected
@@ -319,13 +319,9 @@ evidence. A paused or cancelled goal never wakes itself.
 
 ## Verification boundary
 
-- Run `python3 scripts/check_specs.py`, `python3 scripts/validate_docs.py` and
-  `make language-lint` for the draft. These check documentation only.
-- Before shipping, run `make check` with coverage for scope changes, typed
-  evidence gates (including summary-only and deviation/force-accept refusals),
-  §3.5 role checks, `global` refusal, Inbox goal-decision lifecycle and wake,
-  duplicate events, restart during dispatch, pause/revision races, goal-turn
-  tool restrictions (`403 goal_turn_restricted`) and budget exhaustion. On a
-  disposable node reproduce the example above, supply the missing proof,
-  complete and reopen. Verify that both spec and text drafts work with the
-  orchestrator disabled. No runtime behavior is verified by this draft.
+- Commands:
+  - `uv run pytest apps/api/tests/test_goals.py apps/api/tests/test_goals_automatic.py apps/api/tests/test_builtin_orchestrator.py apps/api/tests/test_task_graph.py`
+  - `pnpm --filter @argus/dashboard typecheck` and `pnpm --filter @argus/dashboard test`
+  - `make check`, `make tool-tokens`, `python3 scripts/check_specs.py`, `python3 scripts/validate_docs.py`, `make language-lint`
+- Verified: unit and integration tests covering `global` refusal, worker/orchestrator/admin §3.5 scope checks on REST and MCP, bounded forge file-and-ref reading (`PrChecker.read_markdown_file`) with path validation and 256 KiB cap, deterministic Markdown extraction and inspection-task fallback, compare-with-latest diff, scope revisions and verification carry-forward, typed evidence and verdict gates (including bare `response`-deliverable refusal, task `succeeded` gate, and `human_only` admin gate), completion and reopen, Inbox `goal:<project>` decisions, task-graph `goal_id` anchor, task detail back-links, automatic cycle coalescing, `X-Argus-Goal-Cycle` fencing, single-dispatch cap and deduplication, `403 goal_turn_restricted` routes, restart recovery before vs after spend, cycle budget exhaustion, repeated unchanged failure escalation, and dashboard Goals list, detail, coverage strip, graph focus, and routing.
+- Not verified: live production forge repositories or live cloud model calls during automatic goal cycles.

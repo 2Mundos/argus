@@ -628,6 +628,40 @@ def _created_before(item: Any, since: datetime) -> bool:
     return created is not None and created.tzinfo is not None and created < since
 
 
+@dataclass(frozen=True)
+class ForgeFileResult:
+    """Outcome of a bounded Markdown file-and-ref read via PrChecker (goals spec 3.1)."""
+
+    ok: bool
+    path: str
+    ref: str | None = None
+    commit_sha: str | None = None
+    content: str | None = None
+    error: str | None = None
+    can_request_inspection_task: bool = False
+
+
+def validate_spec_path(path: str) -> tuple[str | None, str | None]:
+    """Validate a relative repository Markdown path: returns (normalized, error)."""
+    raw = path.strip()
+    if not raw or len(raw) > 500:
+        return None, "spec path must be a non-empty relative Markdown path"
+    if raw.startswith("/") or "\\" in raw or "?" in raw or "#" in raw:
+        return (
+            None,
+            "spec path must be a relative path without leading slash, backslashes, query or fragment",
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None, "spec path contains control characters"
+    parts = raw.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return None, "spec path must not contain empty, '.' or '..' segments"
+    normalized = "/".join(parts)
+    if not normalized.lower().endswith((".md", ".markdown")):
+        return None, "spec path must name a Markdown file (.md or .markdown)"
+    return normalized, None
+
+
 class PrChecker:
     """Reads one PR and its exact-head checks from its forge. Concurrent reads of
     the same PR share one request and a result is reused for CACHE_S seconds."""
@@ -1109,6 +1143,171 @@ class PrChecker:
             return None
         name = got[1].get("default_branch")
         return name if isinstance(name, str) and name else None
+
+    async def resolve_commit(
+        self, conn: aiosqlite.Connection, repo: tuple[str, str, str], ref: str
+    ) -> str | None:
+        """Resolve a branch, tag or commit ref to its exact 40-char commit SHA.
+        Never substitutes another revision."""
+        ref = ref.strip()
+        if not ref:
+            return None
+        if not _FULL_SHA.fullmatch(ref):
+            readable, sha = await self.branch_read(conn, repo, ref)
+            if sha is not None:
+                return sha
+            if not readable:
+                return None
+        github = repository_provider(repo[0]) == "github"
+        endpoint = (
+            f"/commits/{quote(ref, safe='')}"
+            if github
+            else f"/git/commits/{quote(ref, safe='')}"
+        )
+        got = await self._send(conn, repo, "GET", endpoint)
+        if got is None or got[0] != 200 or not isinstance(got[1], dict):
+            return None
+        sha = got[1].get("sha") or got[1].get("id")
+        if isinstance(sha, str) and _FULL_SHA.fullmatch(sha):
+            return sha.lower()
+        return None
+
+    async def read_markdown_file(
+        self,
+        conn: aiosqlite.Connection,
+        repo: tuple[str, str, str],
+        path: str,
+        *,
+        ref: str | None = None,
+        max_bytes: int = 256 * 1024,
+    ) -> ForgeFileResult:
+        """Read one Markdown file at a resolved commit SHA via the project's forge
+        integration, outside any write transaction (goals spec 3.1)."""
+        import base64
+
+        normalized, err = validate_spec_path(path)
+        if err or normalized is None:
+            return ForgeFileResult(ok=False, path=path, error=err)
+        if await self.login(conn, PrRef(*repo, 0)) is None:
+            return ForgeFileResult(
+                ok=False,
+                path=normalized,
+                error="no forge integration credential is configured for this repository",
+                can_request_inspection_task=True,
+            )
+        chosen_ref = (ref or "").strip() or await self.default_branch(conn, repo)
+        if not chosen_ref:
+            return ForgeFileResult(
+                ok=False,
+                path=normalized,
+                error="could not resolve the repository's default branch from the forge",
+                can_request_inspection_task=True,
+            )
+        commit_sha = await self.resolve_commit(conn, repo, chosen_ref)
+        if commit_sha is None:
+            return ForgeFileResult(
+                ok=False,
+                path=normalized,
+                ref=chosen_ref,
+                error=f"could not resolve ref '{chosen_ref}' to a commit on the forge",
+                can_request_inspection_task=True,
+            )
+        encoded = "/".join(quote(seg, safe="") for seg in normalized.split("/"))
+        got = await self._send(
+            conn, repo, "GET", f"/contents/{encoded}?ref={quote(commit_sha, safe='')}"
+        )
+        if got is None:
+            return ForgeFileResult(
+                ok=False,
+                path=normalized,
+                ref=chosen_ref,
+                commit_sha=commit_sha,
+                error="the forge API could not be reached to read the spec file",
+                can_request_inspection_task=True,
+            )
+        status_code, body = got
+        if status_code == 404:
+            return ForgeFileResult(
+                ok=False,
+                path=normalized,
+                ref=chosen_ref,
+                commit_sha=commit_sha,
+                error=f"file '{normalized}' was not found at {commit_sha[:7]}",
+                can_request_inspection_task=False,
+            )
+        if status_code != 200 or not isinstance(body, dict):
+            return ForgeFileResult(
+                ok=False,
+                path=normalized,
+                ref=chosen_ref,
+                commit_sha=commit_sha,
+                error=f"the forge API returned HTTP {status_code} while reading '{normalized}'",
+                can_request_inspection_task=True,
+            )
+        if body.get("type") != "file":
+            return ForgeFileResult(
+                ok=False,
+                path=normalized,
+                ref=chosen_ref,
+                commit_sha=commit_sha,
+                error=f"'{normalized}' is not a regular file",
+            )
+        declared_size = body.get("size")
+        if isinstance(declared_size, int) and declared_size > max_bytes:
+            return ForgeFileResult(
+                ok=False,
+                path=normalized,
+                ref=chosen_ref,
+                commit_sha=commit_sha,
+                error=f"spec file exceeds the {max_bytes // 1024} KiB size cap ({declared_size} bytes)",
+            )
+        encoding = body.get("encoding")
+        raw_content = body.get("content")
+        if encoding != "base64" or not isinstance(raw_content, str):
+            return ForgeFileResult(
+                ok=False,
+                path=normalized,
+                ref=chosen_ref,
+                commit_sha=commit_sha,
+                error="the forge response did not include inline base64 file content",
+                can_request_inspection_task=True,
+            )
+        try:
+            decoded = base64.b64decode(raw_content.encode("ascii"), validate=False)
+        except (ValueError, UnicodeEncodeError):
+            return ForgeFileResult(
+                ok=False,
+                path=normalized,
+                ref=chosen_ref,
+                commit_sha=commit_sha,
+                error="the forge returned malformed base64 content",
+                can_request_inspection_task=True,
+            )
+        if len(decoded) > max_bytes:
+            return ForgeFileResult(
+                ok=False,
+                path=normalized,
+                ref=chosen_ref,
+                commit_sha=commit_sha,
+                error=f"spec file exceeds the {max_bytes // 1024} KiB size cap ({len(decoded)} bytes)",
+            )
+        try:
+            text = decoded.decode("utf-8")
+        except UnicodeDecodeError:
+            return ForgeFileResult(
+                ok=False,
+                path=normalized,
+                ref=chosen_ref,
+                commit_sha=commit_sha,
+                error="spec file is not valid UTF-8 text",
+            )
+        return ForgeFileResult(
+            ok=True,
+            path=normalized,
+            ref=chosen_ref,
+            commit_sha=commit_sha,
+            content=text,
+        )
 
     async def create_pull_request(
         self,

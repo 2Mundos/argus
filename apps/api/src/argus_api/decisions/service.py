@@ -302,6 +302,7 @@ class Effect(StrEnum):
     preview both dispatch on this, so they cannot disagree."""
 
     CLARIFY = "clarify"  # question: add the answer to the spec, unblock the task
+    GOAL_ANSWER = "goal_answer"  # goal question: record answer and wake active goal
     KNOWLEDGE_ACCEPT = "knowledge_accept"
     KNOWLEDGE_REJECT = "knowledge_reject"
     POOL_SCALE_APPROVE = "pool_scale_approve"
@@ -329,6 +330,8 @@ def review_failed_gate(decision: Decision) -> bool:
 
 def effect_of(decision: Decision, choice: str | None) -> Effect:
     match decision.kind:
+        case DecisionKind.QUESTION if decision.subject_type == "goal":
+            return Effect.GOAL_ANSWER
         case DecisionKind.QUESTION:
             return Effect.CLARIFY
         case DecisionKind.KNOWLEDGE:
@@ -422,6 +425,17 @@ async def _apply_answer(
             elif row is not None and row["state"] == "blocked":
                 await tasks.unblock(tx, task_id, caller.actor)
             # else: claimed but paused for a different decision — leave the hold.
+        case Effect.GOAL_ANSWER:
+            from argus_api.goals import service as goals_service
+
+            await goals_service.on_decision_answered(
+                tx,
+                decision.subject_id,
+                decision.id,
+                body.choice,
+                body.text,
+                caller.actor,
+            )
         case Effect.KNOWLEDGE_ACCEPT | Effect.KNOWLEDGE_REJECT as effect:
             await knowledge.resolve_proposal(
                 tx,

@@ -9,6 +9,7 @@ import json
 from typing import Any
 
 from argus_core.conversations import CHAT_TURN_HEADER
+from argus_core.goals import GOAL_CYCLE_HEADER
 
 from argus_api.orchestrator_builtin.client import ArgusClient
 from argus_api.orchestrator_builtin.models import ToolSpec
@@ -27,6 +28,15 @@ HIDDEN = frozenset(
         "force_accept_task",  # owner-authorized only
     }
 )
+# Manager tools blocked server-side during a goal turn (goals spec 3.4 #3).
+GOAL_TURN_RESTRICTED = frozenset(
+    {
+        "create_task_draft",
+        "publish_task_drafts",
+        "run_routine",
+        "force_accept_task",
+    }
+)
 # Offered when the model's context window is known and small (3.6).
 CORE = (
     "get_inbox",
@@ -40,6 +50,10 @@ CORE = (
     "get_task_log",
     "create_task",
     "edit_task",
+    "list_goals",
+    "get_goal",
+    "manage_goal",
+    "review_goal_criterion",
     "search_knowledge",
     "get_knowledge_page",
     "get_settings",
@@ -79,10 +93,16 @@ async def read_skill(argus: ArgusClient) -> str:
     return "\n".join(c.get("text") or "" for c in result["contents"])
 
 
-def offered(tools: list[ToolSpec], context_tokens: int | None) -> list[ToolSpec]:
+def offered(
+    tools: list[ToolSpec],
+    context_tokens: int | None,
+    *,
+    exclude: frozenset[str] = frozenset(),
+) -> list[ToolSpec]:
+    items = [t for t in tools if t.name not in exclude] if exclude else tools
     if context_tokens is not None and context_tokens < CORE_PROFILE_BELOW:
-        return [t for t in tools if t.name in CORE]
-    return tools
+        return [t for t in items if t.name in CORE]
+    return items
 
 
 def cap(text: str) -> str:
@@ -109,18 +129,28 @@ def _text(result: dict[str, Any], name: str) -> str:
 
 
 async def call(
-    argus: ArgusClient, call: ToolCall, offered_names: set[str], turn_id: str
+    argus: ArgusClient,
+    call: ToolCall,
+    offered_names: set[str],
+    turn_id: str | None = None,
+    *,
+    goal_cycle: str | None = None,
 ) -> tuple[str, bool]:
-    """(result text, is_error) for one call, sent with the turn header."""
+    """(result text, is_error) for one call, sent with the turn/cycle header."""
     if call.arguments is None:
         return "arguments are not valid JSON", True
     if call.name not in offered_names:
         return f"unknown tool: {call.name}", True
+    headers: dict[str, str] = {}
+    if turn_id:
+        headers[CHAT_TURN_HEADER] = turn_id
+    if goal_cycle:
+        headers[GOAL_CYCLE_HEADER] = goal_cycle
     try:
         result = await argus.mcp(
             "tools/call",
             {"name": call.name, "arguments": call.arguments},
-            headers={CHAT_TURN_HEADER: turn_id},
+            headers=headers or None,
         )
     except Exception as exc:  # the MCP transport itself failed
         return f"the tool call failed ({type(exc).__name__})", True

@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 import aiosqlite
+from argus_core.goals import TaskGoalLink
 from argus_core.model_trace import ModelsSummary
 from argus_core.tasks import ProgressKind, Review, StallCause, Task, TaskState
 from pydantic import BaseModel, Field
@@ -139,12 +140,16 @@ class TaskRead(Task):
     forge_review: ForgeReview
     # What the PR readiness gate would report; null when no PR is bound.
     pr_gate: PrGate | None = None
+    # Goals and criteria linked to this task (managers only; goals spec 3.2).
+    goal_links: list[TaskGoalLink] = Field(default_factory=list)
 
 
 async def read_task(
     conn: aiosqlite.Connection,
     task_id: str,
     now: datetime,
+    *,
+    include_goals: bool = True,
 ) -> TaskRead:
     """`pr_gate` and the merge inputs come from the stored delivery projection, never
     a forge read; a task not yet refreshed has no gate."""
@@ -182,6 +187,13 @@ async def read_task(
     )
     facts = await service.quiet_facts(conn, task_id, now)
     finalization, workspace = await newest(conn, task_id, task.state, now)
+    goal_links: list[TaskGoalLink] = []
+    if include_goals:
+        from argus_api.goals import service as goals_service
+
+        goal_links = (await goals_service.task_goal_links(conn, [task_id])).get(
+            task_id, []
+        )
     return TaskRead(
         **task.model_dump(),
         quiet_at=facts.quiet_at,
@@ -193,6 +205,7 @@ async def read_task(
         merge=merge,
         forge_review=review,
         pr_gate=readiness.pr_gate(seen, review) if seen else None,
+        goal_links=goal_links,
     )
 
 

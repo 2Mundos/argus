@@ -141,18 +141,21 @@ async def preserve_task_workspace(
 
 @tool(MANAGERS)
 async def get_task_graph(
-    ctx: Context, project: str, include_done: bool = False
+    ctx: Context,
+    project: str,
+    include_done: bool = False,
+    goal_id: str | None = None,
 ) -> dict:
     """A project's task graph in one snapshot: `nodes` (id, title, state, kind,
-    priority, block_reason, failed_dependencies) and `edges` ({from, to}: `to`
-    waits for `from`), at most 500 nodes newest first with their dependencies;
-    `truncated` says some were left out. Archived and long-succeeded tasks are
-    left out unless include_done=true."""
+    priority, block_reason, failed_dependencies, in_goal) and `edges` ({from, to}:
+    `to` waits for `from`), at most 500 nodes newest first with their dependencies;
+    `truncated` says some were left out. Pass `goal_id` to anchor on one goal's
+    linked tasks and their transitive dependencies (ignoring the 7-day done cutoff)."""
     return await _call(
         ctx,
         "GET",
         f"/projects/{project}/task-graph",
-        params={"include_done": include_done or None},
+        params={"include_done": include_done or None, "goal_id": goal_id},
     )
 
 

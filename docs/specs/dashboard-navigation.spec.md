@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-04
-updated: 2026-12-14
+updated: 2026-12-22
 ---
 
 # Dashboard navigation
@@ -43,11 +43,15 @@ the page. On a narrow screen the menu moves to a bar across the top.
   the number of those tasks that are blocked. Global shows its knowledge
   page count. Repository and Git author controls live inside the project.
   The list opens a project at `#projects/<slug>` and its tabs at
-  `#projects/<slug>/<tab>` (Overview, Tasks, Graph, Settings, Task defaults:
-  [task defaults](task-defaults.spec.md) 3.7, [task graph](task-graph.spec.md)
-  3.2). The Tasks tab is the task board filtered to that project (new tasks
-  default to it); the Settings tab is that project's settings scope without the
-  scope picker. Settings opens a project's scope at `#setup/settings/<slug>`.
+  `#projects/<slug>/<tab>` (Overview, Goals, Tasks, Graph, Settings, Task
+  defaults: [goals](goals.spec.md), [task defaults](task-defaults.spec.md) 3.7,
+  [task graph](task-graph.spec.md) 3.2). Goals open at
+  `#projects/<slug>/goals` (with detail at `#projects/<slug>/goals/<id>` and new
+  drafts at `#projects/<slug>/goals?new=1`), and the Graph tab accepts
+  `?goal_id=<id>` to focus on one goal's work. The Tasks tab is the task board
+  filtered to that project (new tasks default to it); the Settings tab is that
+  project's settings scope without the scope picker. Settings opens a project's
+  scope at `#setup/settings/<slug>`.
 - **Unsaved edits** hold navigation: a hash change away from a form with unsaved
   edits asks first, and "no" puts the old hash back.
 - Every entry has its own icon.

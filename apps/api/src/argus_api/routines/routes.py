@@ -13,7 +13,7 @@ from argus_core.routines import (
     RoutineTemplatePatchResult,
     RoutineWrite,
 )
-from fastapi import APIRouter, Path, Response, status
+from fastapi import APIRouter, Header, Path, Response, status
 
 from argus_api.access import require_project_readable
 from argus_api.deps import AdminDep, CallerDep, DbDep, ManagerDep
@@ -99,9 +99,17 @@ async def delete_routine(
 
 @router.post("/routines/{routine_id}/run")
 async def run_routine(
-    routine_id: str, db: DbDep, caller: ManagerDep
+    routine_id: str,
+    db: DbDep,
+    caller: ManagerDep,
+    x_argus_goal_cycle: Annotated[
+        str | None, Header(min_length=1, max_length=80, include_in_schema=False)
+    ] = None,
 ) -> RoutineRunResult:
     """Run it now, even while disabled or paused. If its previous run is still
     open, nothing is created: `skipped: previous_running` (a `routine.skipped`)."""
+    from argus_api.goals import fencing as goal_fencing
+
+    goal_fencing.refuse_restricted(x_argus_goal_cycle, action="run_routine")
     async with db.write() as tx:
         return await runs.run_now(tx, routine_id, caller.actor)
