@@ -14,10 +14,10 @@ DEFAULT_CYCLE_BUDGET = 6
 MIN_CYCLE_BUDGET = 1
 MAX_CYCLE_BUDGET = 50
 SPEC_MAX_BYTES = 256 * 1024  # bounded forge file reader cap (256 KiB)
-SPEC_LIST_MAX_ITEMS = 500  # bounded Markdown listing cap (project-specs spec 3.1)
+SPEC_LIST_MAX_ITEMS = 2000  # bounded Markdown listing cap (project-specs spec 3.1)
 SPEC_LIST_MAX_TREE_SCAN = 100_000  # CPU guard while scanning forge tree blobs
 SPEC_STATUS_CONCURRENCY = 8  # parallel forge blob reads for spec status
-SPEC_STATUS_MAX_TOTAL_BYTES = 4 * 1024 * 1024  # aggregate decoded status-read budget
+SPEC_STATUS_MAX_TOTAL_BYTES = 16 * 1024 * 1024  # aggregate decoded status-read budget
 SPEC_INDEX_CACHE_MAX_ROWS = 200  # oldest exact-commit spec indexes pruned after insert
 
 

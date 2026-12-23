@@ -357,7 +357,7 @@ async def test_forge_tree_listing_filters_markdown_and_reports_truncation(
 
     monkeypatch.setattr(checker, "login", fake_login)
     async with db.read() as conn:
-        res = await checker.list_markdown_files(conn, ("github", "acme", "repo"))
+        res = await checker.list_markdown_files(conn, ("github.com", "acme", "repo"))
     assert res.ok is True
     assert res.commit_sha == sha
     assert res.truncated is True
@@ -409,6 +409,66 @@ async def test_forge_tree_listing_finds_markdown_after_many_non_md_blobs(
         res = await checker.list_markdown_files(conn, ("github", "acme", "repo"))
     assert res.ok is True
     assert [e.path for e in res.entries] == ["docs/specs/late.spec.md"]
+
+
+async def test_gitea_tree_listing_reads_every_page_and_keeps_specs_under_the_cap(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gitea serves a recursive tree in pages, and `truncated` means more follow."""
+    sha = "e" * 40
+
+    def blob(path: str) -> dict[str, str]:
+        return {"path": path, "type": "blob", "mode": "100644"}
+
+    pages = [
+        [blob("AGENTS.md"), blob("docs/releases/v1.md")],
+        [blob("docs/releases/v2.md"), blob("src/main.py")],
+        [blob("docs/specs/late.spec.md")],
+    ]
+    failing_page: int | None = None
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "/git/trees/" in req.url.path:
+            page = int(req.url.params.get("page", "1"))
+            if page == failing_page:
+                return httpx.Response(502, json={})
+            return httpx.Response(
+                200,
+                json={
+                    "sha": sha,
+                    "truncated": page < len(pages),
+                    "tree": pages[page - 1],
+                },
+            )
+        if "/branches/" in req.url.path:
+            return httpx.Response(200, json={"commit": {"id": sha}})
+        return httpx.Response(200, json={"default_branch": "main"})
+
+    checker = delivery_mod.PrChecker(
+        MemorySecretStore(), transport=httpx.MockTransport(handler)
+    )
+
+    async def fake_login(conn, ref):
+        return ("token", "pat")
+
+    monkeypatch.setattr(checker, "login", fake_login)
+    repo = ("git.example.com", "acme", "repo")
+    async with db.read() as conn:
+        full = await checker.list_markdown_files(conn, repo)
+        capped = await checker.list_markdown_files(conn, repo, max_items=2)
+        failing_page = 2
+        failed = await checker.list_markdown_files(conn, repo)
+    assert full.ok is True
+    assert full.truncated is False
+    assert {e.path for e in full.entries} == {
+        "AGENTS.md",
+        "docs/releases/v1.md",
+        "docs/releases/v2.md",
+        "docs/specs/late.spec.md",
+    }
+    assert capped.truncated is True
+    assert [e.path for e in capped.entries] == ["docs/specs/late.spec.md", "AGENTS.md"]
+    assert failed.ok is False
 
 
 def test_list_project_specs_links_goals_and_refuses_worker_and_global(
