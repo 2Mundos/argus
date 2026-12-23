@@ -13,18 +13,22 @@ problems when many agents deliver in parallel:
 
 - **It is slow.** A forge runner with few job slots makes every overlapping PR wait, and
   the wait grows with the number of agents.
-- **It can check the wrong tree.** CI that runs on the PR head, with branch protection
-  that accepts an outdated branch, lets two green PRs break the base together.
+- **It can check the wrong tree.** GitHub `pull_request` workflows, including this
+  repository's Quality workflow (`actions/checkout` on that event), test a synthetic
+  merge of the PR into `base` at CI time. That merge goes stale when `base` moves,
+  and branch protection that accepts an outdated result lets two green PRs break the
+  base together.
 
-This spec adds an optional queue per project. Argus merges each PR with the current
-base in a clean container, runs the project's checks on that result and, in the last
-phase, lands exactly the tree it tested.
+This spec adds an optional queue per project. Argus merges each queued PR with the
+current base in a clean container, runs the project's checks on that result and, in
+the last phase, lands exactly the tree it tested.
 
 In scope: the setting, which PRs enter, the candidate, the verifier, verdicts, the
 shadow comparison with the forge's CI, landing, and the fallback when Argus is down.
 
 The queue is built in phases. **Shadow** (3.1 to 3.7) writes nothing to the forge and
-decides nothing. **Land** (3.8) needs the evidence of 3.7 first.
+decides nothing. **Land** (3.8) needs the evidence of 3.7 first. The first project
+to run in shadow is `radar`.
 
 # 2. Non-Goals
 
@@ -39,6 +43,8 @@ decides nothing. **Land** (3.8) needs the evidence of 3.7 first.
   minutes each, one at a time is enough.
 - Releases, image builds and deployments. They still run from the base branch.
 - Forge webhooks or a required external service ([single-node](single-node.spec.md)).
+- Landing `pr_green` task PRs or PRs that no Argus task owns, in `land` v1 (3.2).
+- Running Docker-dependent CI jobs in the verifier (3.4, 3.7).
 
 # 3. Decisions Made
 
@@ -50,19 +56,36 @@ Key `delivery.merge_queue`, scope `project`, admin only:
 {
   "mode": "off",
   "base": "main",
+  "merge_style": "squash",
+  "forge_checks": ["python", "node"],
+  "approvers": ["alice"],
   "checks": [
     { "name": "python", "command": "make queue-python", "timeout_s": 1200 },
     { "name": "frontend", "command": "make queue-frontend", "timeout_s": 900 }
   ],
-  "resources": { "cpus": 8, "memory_mb": 16384 }
+  "resources": { "cpus": 8, "memory_mb": 16384, "disk_mb": 20480 }
 }
 ```
 
 - `mode`: `off` (default), `shadow` or `land`. Any mode can return to `off` at any
-  time; queued entries are then closed as `cancelled`.
+  time. In-flight verification is cancelled, its container is removed, and queued
+  entries close as `cancelled`.
+- `merge_style`: `merge` or `squash`. Required before `land`. No project merge style
+  exists in code today: `argus-task merge` (`packages/worker-tools/argus-task.mjs`)
+  still accepts `merge`, `squash` or `rebase` per call. `land` refuses `rebase`
+  (3.8).
+- `forge_checks`: the admin list of forge check names the shadow comparison uses
+  (3.7). Required before `shadow` or `land`.
+- `approvers`: forge logins whose `APPROVED` review of the exact head counts as a
+  permitted person's approval (3.2). The PR author is never on this list for their
+  own PR.
 - `checks`: 1 to 20, run in order in one container. Each has a unique name and a
   required timeout: a hang is a failure, never a wait. The first failure ends the run.
-- `resources`: required, with no default. The verifier may share a machine with Argus and its workers.
+- `resources`: required, with no default. The verifier may share a machine with Argus
+  and its workers. `cpus` and `memory_mb` reuse `ContainerSpec`
+  (`apps/api/src/argus_api/fleet/targets.py`). That type has no disk field today;
+  `disk_mb` is added there, or scoped as an explicit workspace quota, in the PR that
+  builds the verifier.
 - The setting lives in Argus, not in the repository, for the reason
   [review policy](review-policy.spec.md) 2 gives: a worker must not be able to edit
   the rules it is checked by.
@@ -72,32 +95,58 @@ needs.
 
 ## 3.2 Which PRs enter
 
-Every open, non-draft PR against `base` can enter, **whether or not Argus created it**.
-A project's PRs also come from people and from agents outside Argus, so a queue for
-Argus PRs alone could leave most of the load on the forge.
+A project's PRs also come from people and from agents outside Argus. Shadow therefore
+observes every eligible PR. Land v1 lands only `pr_merged` task PRs.
 
-- **Shadow:** a PR enters as soon as Argus sees its head, without waiting for the
-  forge. There is no approval requirement, so that the comparison covers every PR. A
-  PR whose forge checks never start is kept and counted as not compared (3.7).
-- **Land:** a PR enters when its exact head is approved: by independent review for a
-  task's PR (`merge_gate_status`), or by a permitted person's approval on the forge
-  for any other PR.
+A PR is eligible when it is open, not a draft, against `base`, and not from a fork.
+Draft and fork reads are not in `tasks/delivery.py` today: `_parse_pr` does not read
+`draft`, and fork detection exists only as Gitea's `head.repo_id` in `_head_branch`.
+The queue adds the draft flag and, on GitHub, `head.repo` against the base
+repository. PRs from forks keep the forge's full CI and a person's merge.
+
+Review tiers ([review policy](review-policy.spec.md)) exist only for a task head.
+`merge_gate_status` (`apps/api/src/argus_api/tasks/independent_review/settlement.py`)
+allows merge when `review.independent` is `off` (the default in
+`packages/core/src/argus_core/settings.py`), when review is waived, or when the
+task is a `code_review`. The `human` tier is enforced later, in settlement
+(`review_policy.human_gate`), after that gate has already allowed the merge. Land
+therefore does not use `merge_gate_status` as its approval.
+
+- **Shadow:** every eligible PR enters as soon as Argus sees its head, without
+  waiting for the forge. There is no approval requirement, so that the comparison
+  covers every PR, including `pr_green` task PRs and PRs no task owns. A PR whose
+  forge checks never start is kept and counted as not compared (3.7). Workers and
+  people still merge as they do today.
+- **Land:** only a `pr_merged` task PR enters, and only when its exact head is
+  approved. Approval is one of: `review.independent_passed` or
+  `review.policy_skipped` for that exact PR and full 40-character head SHA; or a
+  permitted person's forge approval of that exact head (below). A waiver is not
+  approval. A `human`-tier head never enters: after independent review approves
+  that exact head, a person merges it. `pr_green` task PRs and PRs no task owns do
+  not enter; they keep today's path (forge CI, and a worker or a person merges).
+
+A permitted person's forge approval is read with a dedicated paginated review list,
+not the existing reader in `tasks/delivery.py`. That reader counts every review
+including comments, caps at 20 (`REVIEW_CAP`), and matches the head by a 7-character
+prefix. The queue pages until the list ends, keeps a review only when its state is
+`APPROVED`, its `commit_id` equals the full head SHA, and its author login is in
+`approvers` and is not the PR author.
 
 Argus finds PRs by polling, with the project's forge integration and the read budgets
-of [task delivery](task-delivery.spec.md) 3.2. PRs from forks never enter; they keep
-the forge's full CI and a person's merge, also in `land`. `merge_gate_status` is the
-merge-gate result of [pre-merge independent review](pre-merge-independent-review.spec.md);
-a "permitted person" is decided by open question 5.
+of [task delivery](task-delivery.spec.md) 3.2. The queue loop lists open PRs at most
+once per `merge_supersede_interval_s` (60 s today) and stays inside those budgets.
 
 An entry is keyed by project, PR and head SHA. A new head cancels the older entry and
-starts again. Order is first in, first out; one entry per project is verified at a time.
+starts again. Order is first in, first out. When `base` moves and an entry is
+verified again, it keeps its original place. One entry per project is verified at a
+time, and the node runs at most one verification at a time across projects.
 
 ## 3.3 Candidate
 
 The verifier fetches `base` and the PR head and merges them locally. The entry records
 `base_sha`, `head_sha` and the merged result's `tree_sha`. The tree is what matters: a
 merge commit and a squash of the same PR on the same base have the same tree, so the
-queue works with the project's own merge style.
+queue works with `merge` or `squash`.
 
 - The PR branch is never rebased or pushed to, so an approval of its exact head stays
   valid.
@@ -108,26 +157,40 @@ queue works with the project's own merge style.
 The checks run in a new container from the project's verified
 [runtime image](project-runtime.spec.md), with its disposable test services. The
 container is never reused and is not a worker: no model, no agent session, no Argus
-token, no provider account.
+token, no provider account. It has no Docker socket and no privileged mode, so a
+check that starts services through Docker cannot run here.
 
 It has two steps:
 
-1. **Checkout**, with a read-only forge token and network access.
-2. **Checks**, with that token gone. Checks run code from the PR, so they receive no
-   secret. A check that needs one, such as a paid model evaluation, stays on the
+1. **Checkout**, with the queue's read-only checkout credential and network access.
+   The project's forge integration defaults to `read_write`
+   ([forge integrations](forge-integrations.spec.md) 3.2) and is the token workers
+   receive, so checkout does not use it. The checkout credential is a separate
+   read-only secret, stored like other integration secrets and readable only by the
+   queue loop.
+2. **Checks**, with that token gone. Credentials are stripped from git remote URLs,
+   git config and the environment before any check runs. Checks run code from the
+   PR, so they receive no secret. Outbound network is blocked, including the host,
+   other containers, internal services and the Docker bridge. Installs run offline
+   from this attempt's private copy of the dependency cache (below). A check that
+   needs a secret, such as a paid model evaluation, or a Docker socket, stays on the
    forge and is not part of the queue's verdict.
 
 A command such as `make` reads files the PR can change, as the forge's CI does. A PR
 that changes the check definitions can therefore weaken its own verification. The
 project lists those paths under the `human` tier of its review policy: typically the
-`Makefile`, the CI directory, `conftest.py` and the test configuration. `land` refuses to
-start while `review.policy` is not enforced, or while its `human` tier lacks the
-project's check-definition paths (the `Makefile`, the CI directory, the files the
+`Makefile`, the CI directory, `conftest.py` and the test configuration. `review.policy`
+applies only while `review.independent` is on
+(`apps/api/src/argus_api/settings/registry.py`,
+[review policy](review-policy.spec.md) 2). `land` refuses to start unless
+`review.independent` is on, `review.policy` is enforced, and its `human` tier lists
+the project's check-definition paths (the `Makefile`, the CI directory, the files the
 checks read). Argus cannot know every such path, so this guard is a floor, and an
 operator confirms the list when setting `land`.
 
-Dependency caches are mounted read-only
-([dependency cache](dependency-cache.spec.md)), so one PR cannot poison another.
+Each attempt gets a private read-write copy of the
+[dependency cache](dependency-cache.spec.md) store. The store itself is never
+mounted, so one PR cannot poison another.
 
 ## 3.5 Verdicts
 
@@ -146,8 +209,15 @@ row before it is shown to an operator. It is never reported as
 `passed` or `failed`. A failed check is not retried: hiding a flaky test would make
 the verdict worthless.
 
-Each entry keeps the exit code, duration and a bounded log tail per check; full logs
-are artifacts. PR output is untrusted text wherever it is shown to a model.
+In `land`, a PR whose entry is shown to an operator after `infra_error` stays open
+and unmerged. An operator retries the entry or merges on the forge after a full CI
+run. The queue does not retry on its own after that.
+
+Each entry keeps the exit code, duration and a bounded log tail per check. Full logs
+are files of the queue entry. They are not rows in `artifacts`: that table requires
+`task_id` (`0005_kinds_progress_artifacts.sql`), and shadow also observes PRs that
+have no task. A task's queue view may still point at the same files. PR output is
+untrusted text wherever it is shown to a model.
 
 ## 3.6 State
 
@@ -176,10 +246,22 @@ one class:
 forge run that was cancelled or never finished are not compared, and are counted
 separately so that they cannot hide.
 
+Workers merge as soon as forge checks pass, so a slower queue run may be preempted:
+the PR is already merged when the queue would compare. Forge CI tests the synthetic
+merge against `base` at CI time; the queue tests the merge against `base` at
+verification time. The report records both base SHAs (`forge_base_sha` and
+`base_sha`). A comparison whose PR merged before the queue finished is `preempted`.
+A comparison whose two base SHAs differ is `skewed`. Both are counted separately and
+are not `agree`, `missed` or `stricter`.
+
 The comparison uses only the forge jobs that the queue's checks replace, matched by
-an admin-set list of forge check names. An operator records a cause for every
-`missed` and `stricter` entry. The report shows the classes, their causes, and queue
-and run times for both sides.
+`forge_checks` (3.1). An operator records a cause for every `missed` and `stricter`
+entry. The report shows the classes, their causes, queue and run times for both
+sides, and the preempted and skewed counts.
+
+Docker-dependent jobs stay on forge CI. The verifier has no Docker socket, so jobs
+such as Argus Quality `image`, `companion-images`, `tools-layer`, `worker-agent` and
+`docker-integration` cannot run there. The first shadow project is `radar`.
 
 **Leaving shadow** needs all of these:
 
@@ -191,36 +273,63 @@ and run times for both sides.
 - fewer than 5% `infra_error` over the last 50 entries;
 - a person sets `mode` to `land`. Argus never promotes itself.
 
+If a person sets `land` before those criteria are met, Argus warns and requires an
+explicit recorded override: an audit event with the operator and the reason. It does
+not refuse the setting. A human decides.
+
 ## 3.8 Land
 
-Not to be built before 3.7 is met.
+Not to be built before 3.7 is met, or before a recorded override (3.7).
+
+While `land` is on for a project, the queue is the only merger of `pr_merged` task
+PRs. Worker merges stop: `delivery.auto_merge` (`settings/registry.py`),
+`readiness.decide_merge` and `argus-task merge` do not authorize a merge, and
+`input.delivery.allow_merge` does not either. The pre-merge review merge
+continuation stops: `delivery_dispatch.dispatch_merge` does not requeue a worker to
+merge ([pre-merge independent review](pre-merge-independent-review.spec.md) 3.6,
+[task delivery process](task-delivery-process.spec.md)). `pr_green` task PRs and
+PRs no task owns keep today's merge path.
 
 - On `passed`, Argus reads the forge again. The PR must still be open at `head_sha`
-  with its approval, and `base` must still be at `base_sha`. If the base moved, the
-  entry is verified again on the new base.
-- Argus then merges through the forge's API in the project's merge style, pinned to
-  `head_sha`, and reads the new `base` commit back. Its first parent must be `base_sha`
-  and its tree must be `tree_sha`. This keeps a linear history where the project squashes, and
-  marks the PR as merged, which a direct push may not do.
+  with its approval (3.2), and `base` must still be at `base_sha`. If the base moved,
+  the entry is verified again on the new base and keeps its FIFO place.
+- Argus then merges through the forge's API in `merge_style` (`merge` or `squash`),
+  pinned to `head_sha`, and reads the new `base` commit back. Its first parent must
+  be `base_sha` and its tree must be `tree_sha`. `rebase` is excluded: for a
+  multi-commit PR the rebase tip's first parent is the previous replayed commit, not
+  `base_sha`, so the read-back cannot bind the landed commit to the tested base.
+  `argus-task merge` still allows `rebase` today; `land` restricts the project.
+  This keeps a linear history where the project squashes, and marks the PR as
+  merged, which a direct push may not do.
+- If the merge call times out or its outcome is unknown, Argus reads the PR and
+  `base` back before any retry. A merged PR whose read-back matches is treated as
+  landed. A still-open PR at the same head may be retried once. Any other result
+  stops the queue and is shown to an operator.
 - The forge pins the head but not the base, so a person's push can land in between.
   The read-back only **detects** that, after the merge: Argus stops the queue, verifies
   the new `base` and tells an operator. `land` therefore detects and halts; it does
   not prevent, unless open question 2 is resolved. Restricting pushes and merges on
   `base` keeps this rare.
+- After the queue lands a `pr_merged` task PR, the existing settle path runs:
+  `settle_or_wait` / `forge_verdict` see the PR merged on the approved head and
+  accept the task, or leave it for acceptance, as they do when a worker merge lands
+  today. The queue does not accept the task itself.
 - Landing starts with the paths the review policy puts in the `skip` tier, then
   `standard`. The `human` tier always waits for a person.
 - On `failed`, `timed_out` or `conflict`, the PR leaves the queue. A task's PR goes to
-  the [PR steward](pr-steward.spec.md) with the failing check and log; any other PR
-  gets the result as a forge status.
+  the [PR steward](pr-steward.spec.md) with the failing check and log.
 - **Argus writes to the forge here for the first time.** Pre-merge 3.6 ("Argus never
   merges") and PR steward 2 change in the same PR.
 - **The landing credential is separate** from every project integration a worker can
-  receive. It is stored like other integration secrets, readable only by the queue
-  loop, never by a worker or the verifier, and rotated by an admin; its storage and
-  rotation are specified in the PR that builds 3.8. Apart from named people, only it may merge into `base` or post the queue's
-  required status. If a worker token can post that status, a worker can approve itself.
+  receive, and from the checkout credential (3.4). It is stored like other
+  integration secrets, readable only by the queue loop, never by a worker or the
+  verifier, and rotated by an admin; its storage and rotation are specified in the
+  PR that builds 3.8. Apart from named people, only it may merge into `base` or post
+  the queue's required status. If a worker token can post that status, a worker can
+  approve itself.
 - **Forge CI** skips the replaced jobs only for PRs the queue will verify. A nightly
   full run on `base` stays on the forge, as an independent check of the queue.
+  Docker-dependent jobs stay on the forge for every PR.
 - **When Argus is down**, nothing lands through it and nothing is lost. A person can
   run the forge's full CI on a PR and merge it as today, so that path is kept and
   exercised, not only documented.
@@ -235,33 +344,41 @@ Not to be built before 3.7 is met.
 3. Can Gitea's branch protection restrict who posts a required status? If it cannot,
    the merge restriction alone must carry the guarantee. This blocks `land`: it must be
    answered before 3.8 is built.
-4. Can an existing CI job run in the runtime image unchanged? Some catalogue services are
-   still gaps, and a job that starts its services through Docker cannot do so in the
-   verifier.
-5. Which forge approval counts for a PR that Argus did not create, and may its author
-   give it?
-6. How long are entries and logs kept?
+4. How long are entries and logs kept?
+
+Resolved: Docker-dependent CI jobs cannot run in the verifier (no Docker socket) and
+stay on forge CI; `radar` is the first shadow project. Land v1 does not land PRs
+that Argus did not create; a permitted person's approval is an `approvers` login
+with an `APPROVED` review of the exact head, and the author may not give it.
 
 # 5. Constraints
 
 - Off by default, with no required external service and no second scheduler.
-- Checks run under CPU, memory, disk and time limits, and never while the node is
-  under [disk pressure](disk-pressure.spec.md).
-- The verifier has no Docker socket and no privileged mode.
+- Checks run under CPU, memory, disk and time limits. CPU and memory reuse
+  `ContainerSpec`; disk is added or scoped as 3.1 says. Checks never start while
+  the API disk guard (`apps/api/src/argus_api/disk_guard.py`,
+  [operations](operations.spec.md) 3.5) has claim admission `refused`.
+- The verifier has no Docker socket and no privileged mode. During checks it has no
+  outbound network, including internal services and the Docker bridge.
 - A result is bound to its base, head and tree SHA. It is never reused for another.
+- At most one verification runs on the node at a time. Forge polling stays inside
+  the budgets of [task delivery](task-delivery.spec.md) 3.2.
 
 # 6. Implementation Consequences
 
 Suggested order, each its own PR:
 
 1. The setting, the table and the loop, with a fake verifier.
-2. The verifier container and one real project check. This answers open questions 1 and 4.
-3. The comparison, report and queue view; then run one project in shadow.
+2. The verifier container and one real project check. This answers open question 1.
+3. The comparison, report and queue view; then run `radar` in shadow.
 4. Revisit this spec with the shadow evidence before any work on 3.8.
 
 The verifier needs a run mode the runtime path does not have: a container that is not
 an agent session. It should reuse the image build and the container limits of
 `fleet/targets.py` rather than add a second Docker path.
+
+The PR that builds 3.8 also turns off worker merges and merge continuation for a
+project in `land`, and teaches `pr_merged` settlement to accept a queue merge.
 
 ## Verification boundary
 
