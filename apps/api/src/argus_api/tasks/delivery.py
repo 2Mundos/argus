@@ -84,6 +84,8 @@ STATUS_PAGE = 50  # Gitea commit-status history page size (matches CHECK_CAP)
 STATUS_PAGES = (
     10  # pages of status history read at most; a longer history is incomplete
 )
+TREE_PAGE = 1000  # entries per page of a recursive tree (Gitea's default max)
+TREE_PAGES = SPEC_LIST_MAX_TREE_SCAN // TREE_PAGE
 DESC_CAP = 200
 FILES_PAGE = 100  # changed files per page of the PR files read
 FILES_CAP = 300  # more changed files than this and the list is unknown
@@ -1483,7 +1485,8 @@ class PrChecker:
     ) -> ForgeTreeResult:
         """List regular Markdown files at a resolved commit via the project's
         forge integration, outside any write transaction (project-specs spec
-        3.1). Bounded: at most `max_items` files, with truncation reported."""
+        3.1). Bounded: at most `max_items` files, specs and drafts kept first,
+        with truncation reported."""
         chosen_ref = (ref or "").strip() or None
         resolved_sha = (commit_sha or "").strip().lower() or None
         if resolved_sha is None or chosen_ref is None:
@@ -1505,42 +1508,49 @@ class PrChecker:
                 error="no forge integration credential is configured for this repository",
             )
         commit_sha = resolved_sha
-        got = await self._send(
-            conn,
-            repo,
-            "GET",
-            f"/git/trees/{quote(commit_sha, safe='')}?recursive=1",
-        )
-        if got is None:
-            return ForgeTreeResult(
-                ok=False,
-                ref=chosen_ref,
-                commit_sha=commit_sha,
-                error="the forge API could not be reached to list repository files",
+        github = repository_provider(repo[0]) == "github"
+        tree: list[Any] = []
+        truncated = False
+        # Gitea pages a recursive tree and sets `truncated` while more pages follow.
+        # GitHub has no pages: there `truncated` is final.
+        for page in range(1, 2 if github else TREE_PAGES + 1):
+            paging = "" if github else f"&per_page={TREE_PAGE}&page={page}"
+            got = await self._send(
+                conn,
+                repo,
+                "GET",
+                f"/git/trees/{quote(commit_sha, safe='')}?recursive=1{paging}",
             )
-        status_code, body = got
-        if status_code != 200 or not isinstance(body, dict):
-            return ForgeTreeResult(
-                ok=False,
-                ref=chosen_ref,
-                commit_sha=commit_sha,
-                error=f"the forge API returned HTTP {status_code} while listing "
-                "repository files",
-            )
-        tree = body.get("tree")
-        if not isinstance(tree, list):
-            return ForgeTreeResult(
-                ok=False,
-                ref=chosen_ref,
-                commit_sha=commit_sha,
-                error="the forge returned a malformed tree listing",
-            )
-        truncated = body.get("truncated") is True
+            if got is None:
+                return ForgeTreeResult(
+                    ok=False,
+                    ref=chosen_ref,
+                    commit_sha=commit_sha,
+                    error="the forge API could not be reached to list repository files",
+                )
+            status_code, body = got
+            if status_code != 200 or not isinstance(body, dict):
+                return ForgeTreeResult(
+                    ok=False,
+                    ref=chosen_ref,
+                    commit_sha=commit_sha,
+                    error=f"the forge API returned HTTP {status_code} while listing "
+                    "repository files",
+                )
+            batch = body.get("tree")
+            if not isinstance(batch, list):
+                return ForgeTreeResult(
+                    ok=False,
+                    ref=chosen_ref,
+                    commit_sha=commit_sha,
+                    error="the forge returned a malformed tree listing",
+                )
+            tree.extend(batch)
+            truncated = body.get("truncated") is True
+            if not truncated or not batch:
+                break
         entries: list[ForgeTreeEntry] = []
         for index, item in enumerate(tree):
-            if len(entries) >= max_items:
-                truncated = True
-                break
             if index >= SPEC_LIST_MAX_TREE_SCAN:
                 truncated = True
                 break
@@ -1568,6 +1578,10 @@ class PrChecker:
                     else None,
                 )
             )
+        if len(entries) > max_items:
+            truncated = True
+            entries.sort(key=lambda e: not is_status_document(e.path))
+            entries = entries[:max_items]
         return ForgeTreeResult(
             ok=True,
             ref=chosen_ref,

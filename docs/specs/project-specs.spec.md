@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-22
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 
 # Project specs browser
@@ -46,9 +46,13 @@ regular-file blobs whose paths pass the same validation as the spec preview
 carries the resolved commit, each file's path and size when the forge
 reports one, optional status metadata, and the open or draft goals already
 started from that path, so the list shows what is already being pursued.
-The listing is capped (500 Markdown files); when the forge truncates its
-tree response or the cap binds, the response says `truncated: true` instead
-of implying completeness.
+Gitea serves a recursive tree in pages of at most 1,000 entries, so the
+listing reads every page up to 100,000 entries; GitHub serves one response.
+A page that cannot be read fails the listing, so a partial tree is never
+cached. The listing is capped at 2,000 Markdown files, keeping spec and
+draft files ahead of other Markdown. When GitHub truncates its response or
+a cap binds, the response says `truncated: true` instead of implying
+completeness.
 
 A project with no configured repository, and a forge that cannot be read,
 return `ok: false` with an explanation rather than an empty list. The
@@ -82,7 +86,7 @@ reconstructable, so instance export never includes it
 Only paths ending in `.spec.md` or `.draft.md` are status documents.
 Ordinary Markdown has no status. After a cache miss the listing reads those
 blobs with limited concurrency, the existing per-file 256 KiB cap, and an
-aggregate decoded-byte budget. Each successful read is parsed with the same
+aggregate decoded-byte budget (16 MiB). Each successful read is parsed with the same
 canonical frontmatter rules as `scripts/check_specs.py`: `status` is
 `implemented`, `partial`, `draft`, `deferred` or `superseded`, and
 `created` / `updated` are `YYYY-MM-DD`. Missing or invalid frontmatter on a
@@ -156,7 +160,7 @@ selected preview.
 # 5. Constraints
 
 - Single node: listing resolves the ref, then either reads the SQLite index
-  for that exact commit or performs bounded forge GETs (one tree, plus
+  for that exact commit or performs bounded forge GETs (the tree pages, plus
   status blobs for spec and draft files only). No clone. Forge calls stay
   outside write transactions and use TLS with no redirects, through the
   project's configured [forge integration](forge-integrations.spec.md).
@@ -194,7 +198,7 @@ selected preview.
   - `pnpm --filter @argus/dashboard test` and `pnpm --filter @argus/dashboard typecheck`
   - `make openapi`, `make tool-tokens`, `python3 scripts/check_specs.py`, `python3 scripts/validate_docs.py`
 - Verified: fake GitHub/Gitea forge trees (Markdown filtering, sorting,
-  truncation, linked goals, no-repository and worker/`global` refusal),
+  Gitea tree pages, truncation, linked goals, no-repository and worker/`global` refusal),
   frontmatter parsing, exact-commit cache miss/hit, ref-head invalidation,
   explicit refresh, prune, incomplete status reads, live goal annotation,
   and dashboard tests for badges, filters, freshness, warning and refresh.
