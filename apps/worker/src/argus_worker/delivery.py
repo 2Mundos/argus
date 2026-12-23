@@ -579,6 +579,57 @@ HANDOFF_LINE = (
 )
 
 
+# The shape of a structured final reply, next to a `checklist` when one is asked for.
+_ONE_OBJECT = (
+    'in the one JSON object that ends your final reply, `{"summary": "...", '
+    '"data": {...}}` (with `checklist` in the same object when one is asked for)'
+)
+
+
+def allows_noop(task: TaskLike) -> bool:
+    """The task may complete its PR deliverable as an evidenced no-op (task deliverable
+    spec 3.4.1)."""
+    return _get(task, "allow_noop") is True and _deliverable_str(task) in (
+        "pr_open",
+        "pr_green",
+        "pr_merged",
+    )
+
+
+def noop_lines(task: TaskLike) -> list[str]:
+    if not allows_noop(task):
+        return []
+    return [
+        "Exception (allow_noop, from task metadata): when the correct result is no "
+        "repository change (nothing to fix, or no safe fix without an owner decision), "
+        "open no pull request and push no branch. Report it "
+        f'{_ONE_OBJECT}: `data` is `{{"outcome": "noop", "reason": "<why no change is '
+        'correct>", "evidence": ["<command and what it showed>"]}`, with 1 to 20 '
+        "evidence strings. Prose alone is refused, and so is a no-op when the task has a "
+        "pull request, a pushed branch, or uncommitted or unpublished work in the "
+        "workspace. A change you keep is never a no-op: deliver it as above."
+    ]
+
+
+def routine_lines(task: TaskLike) -> list[str]:
+    """The findings contract of a routine run (routines spec 3.3)."""
+    given = _get(task, "input")
+    if not isinstance(given, Mapping) or not given.get("routine"):
+        return []
+    return [
+        "This task is a run of a routine. Report its findings "
+        f'{_ONE_OBJECT}: `data` carries `"findings": [...]` beside any other key it '
+        "needs. `data.findings` is always present: an empty list when there is nothing "
+        "to report.",
+        'Each finding is `{"key": "<stable fingerprint, 1-200 chars>", "title": "...", '
+        '"spec": "...", "acceptance": ["<criterion>"], "priority": <integer>}`. Keep '
+        "`key` the same across runs: a finding whose key matches an open or recently "
+        "closed one is not filed again. Argus files at most the template's "
+        "`max_findings` (default 10). Findings only in the summary or in an attached "
+        "file are not filed.",
+    ]
+
+
 def handoff_lines(task: TaskLike) -> list[str]:
     caps = _get(task, "required_capabilities") or []
     return [] if "repository:write" in caps else [HANDOFF_LINE]
@@ -588,6 +639,8 @@ def delivery_contract_lines(task: TaskLike) -> list[str]:
     """Combined deliverable, grant, and merge-contract lines for the native prompt."""
     return [
         *deliverable_lines(task),
+        *noop_lines(task),
+        *routine_lines(task),
         *grant_lines(task),
         *merge_contract_lines(task),
         *handoff_lines(task),

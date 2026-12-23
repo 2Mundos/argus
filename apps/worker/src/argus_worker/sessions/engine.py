@@ -28,7 +28,7 @@ from argus_core.tasks import ClaimedTask, TaskResult
 from pydantic import ValidationError
 
 from argus_worker.api_client import ArgusError, Role
-from argus_worker.delivery import delivery_contract_lines
+from argus_worker.delivery import allows_noop, delivery_contract_lines
 from argus_worker.runner import DockerError
 from argus_worker.sessions.base import Directive, Reporter, SessionContext
 from argus_worker.sessions.exec import ExecResult
@@ -273,10 +273,29 @@ CHECKLIST_CONTRACT = (
 )
 
 
-def parse_checklist(text: str) -> tuple[str, list[ChecklistReport]]:
-    """The summary and structured checklist of a final reply: the last JSON object in
-    `text` whose `checklist` is a list that validates. Anything else (prose, broken
-    JSON, an invalid entry) is no checklist: status is never inferred from prose."""
+@dataclass(frozen=True)
+class Completion:
+    """What a final reply reports. `data` is the worker's structured output as it wrote
+    it: the server validates it (kind schema, no-op marker, findings)."""
+
+    summary: str
+    checklist: list[ChecklistReport] = field(default_factory=list)
+    data: dict[str, Any] | None = None
+
+
+def _is_envelope(obj: object) -> bool:
+    """A completion object, not some other JSON the reply quotes: a `checklist` list,
+    or a `data` object next to a `summary`."""
+    return isinstance(obj, dict) and (
+        isinstance(obj.get("checklist"), list)
+        or (isinstance(obj.get("data"), dict) and isinstance(obj.get("summary"), str))
+    )
+
+
+def parse_completion(text: str) -> Completion:
+    """The summary, checklist and `data` of a final reply: the last completion object in
+    `text`. Anything else (prose, broken JSON, an invalid checklist entry) reports
+    nothing: neither a status nor an outcome is ever inferred from prose."""
     dec = json.JSONDecoder()
     found: dict[str, Any] | None = None
     i = text.find("{")
@@ -286,20 +305,26 @@ def parse_checklist(text: str) -> tuple[str, list[ChecklistReport]]:
         except ValueError:
             i = text.find("{", i + 1)
             continue
-        if isinstance(obj, dict) and isinstance(obj.get("checklist"), list):
+        if _is_envelope(obj):
             found = obj
         i = text.find("{", end)
     if found is None:
-        return text, []
+        return Completion(text)
+    data = found.get("data")
+    data = data if isinstance(data, dict) else None
     try:
-        reports = [ChecklistReport.model_validate(r) for r in found["checklist"]]
+        reports = [
+            ChecklistReport.model_validate(r) for r in found.get("checklist") or []
+        ]
     except ValidationError:
-        return text, []
+        return Completion(text, data=data)
     summary = found.get("summary")
-    return (summary if isinstance(summary, str) and summary else text), reports
+    return Completion(
+        summary if isinstance(summary, str) and summary else text, reports, data
+    )
 
 
-def missing_checklist_guidance(open_ids: list[str]) -> str:
+def missing_checklist_guidance(open_ids: list[str], *, has_data: bool = False) -> str:
     return (
         "[Argus] Your completion carried no checklist, so every acceptance item is "
         "still unverified (prose in the summary is not evidence). Open acceptance "
@@ -308,6 +333,27 @@ def missing_checklist_guidance(open_ids: list[str]) -> str:
         'verification_missing","evidence":"..."}]}, one entry per open id; `done` '
         "needs non-empty `evidence` with the command and its real output. Use "
         "`pending` or `verification_missing` for what you could not prove."
+        + (
+            " Repeat your `data` object in it: the new reply replaces this one."
+            if has_data
+            else ""
+        )
+    )
+
+
+# How often a no-op is sent back over a workspace that holds work before the task fails.
+MAX_NOOP_GUIDANCE = 2
+_GIT_CHECK_TIMEOUT_S = 60
+# The delegate's own output directory, left out as in engines/changes.mjs.
+_WORK_PATHS = (".", ":(exclude).argus-delegate")
+
+
+def undelivered_work_guidance(why: str) -> str:
+    return (
+        f"[Argus] Your no-op was not sent: {why}. A no-op reports that no change is the "
+        "correct result, so it cannot leave work behind. If the change is the result, "
+        "deliver it as a pull request. If it was only an experiment, discard it. Then "
+        "reply again with the whole JSON object in this same attempt."
     )
 
 
@@ -379,6 +425,7 @@ class EngineSession:
         self._last_prompt = ""
         self._agy_auth_retried = False
         self._checklist_guided = False
+        self._noop_guided = 0
         # The live log lines of the turns; the live log relay takes them (hooks.py).
         self.live = LiveLines()
         # Harness model-observability reports in the shape ModelTraceRelay posts. Each
@@ -725,17 +772,36 @@ class EngineSession:
             self._end_harness("failed")
             self._out.put_nowait(Directive("fail", o.text, reason="provider_failure"))
         elif o.kind == "complete":
-            summary, checklist = parse_checklist(o.text)
-            if not checklist and (open_ids := self._unguided_open_ids()):
+            done = parse_completion(o.text)
+            if not done.checklist and (open_ids := self._unguided_open_ids()):
                 self._checklist_guided = True
-                self._launch(missing_checklist_guidance(open_ids))
+                self._launch(
+                    missing_checklist_guidance(open_ids, has_data=done.data is not None)
+                )
+                return
+            why = await self._undelivered_work() if self._claims_noop(done) else None
+            if why and self._noop_guided < MAX_NOOP_GUIDANCE:
+                self._noop_guided += 1
+                self._pending.append(undelivered_work_guidance(why))
+            if self._pending:  # also a steer that landed during the check
+                self._launch(self._take_pending())
+                return
+            if why:
+                self._end_harness("failed")
+                self._out.put_nowait(
+                    Directive("fail", f"no-op refused: {why}", reason="worker_fail")
+                )
                 return
             self._end_harness("succeeded")
             self._out.put_nowait(
                 Directive(
                     "complete",
                     o.text,
-                    result=TaskResult(summary=summary or "done", checklist=checklist),
+                    result=TaskResult(
+                        summary=done.summary or "done",
+                        checklist=done.checklist,
+                        data=done.data,
+                    ),
                 )
             )
         else:
@@ -743,6 +809,42 @@ class EngineSession:
             self._out.put_nowait(
                 Directive("fail", o.text, reason=o.reason or "worker_fail")
             )
+
+    def _claims_noop(self, done: Completion) -> bool:
+        """A no-op the server may accept (task deliverable spec 3.4.1); it refuses any
+        other one itself."""
+        return allows_noop(self.task) and (done.data or {}).get("outcome") == "noop"
+
+    async def _undelivered_work(self) -> str | None:
+        """What the task checkout holds that no remote has, or None. Argus sees only
+        pushed branches and reported work, so this is read here, by git inside the
+        container (the host runs none over a workspace). Unreadable is not clean."""
+        ctx = self._ctx()
+        unread = "the workspace could not be checked for undelivered work"
+
+        async def git(*args: str) -> str | None:
+            res = await ctx.exec.run(
+                ("git", "-c", "core.fsmonitor=false", *args),
+                env={"GIT_OPTIONAL_LOCKS": "0"},
+                cwd=ctx.workdir,
+            )
+            return res.stdout.strip() if res.code == 0 else None
+
+        try:
+            async with asyncio.timeout(_GIT_CHECK_TIMEOUT_S):
+                dirty = await git("status", "--porcelain", "--", *_WORK_PATHS)
+                ahead = await git(
+                    "rev-list", "--count", "HEAD", "--branches", "--not", "--remotes"
+                )
+        except (DockerError, OSError, TimeoutError):
+            return unread
+        if dirty is None or ahead is None or not ahead.isdigit():
+            return unread
+        if dirty:
+            return f"the workspace has {len(dirty.splitlines())} uncommitted changes"
+        if ahead != "0":
+            return f"the workspace has {ahead} unpublished commit(s)"
+        return None
 
     def _unguided_open_ids(self) -> list[str]:
         """Open acceptance ids to name in the one-time guidance for a completion

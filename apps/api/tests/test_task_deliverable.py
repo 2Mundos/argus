@@ -1987,6 +1987,8 @@ def test_a_plain_summary_is_not_a_noop(client: TestClient) -> None:
     noop_forge(client, task_id)
     res = complete(client, w, claimed, summary="nothing to change")
     assert (res.status_code, code(res)) == (422, "deliverable_missing")
+    # The refusal names the way out this task has, as well as the pull request.
+    assert '"outcome": "noop"' in res.json()["detail"]["details"][0]
 
 
 def test_a_noop_is_refused_with_a_bound_pr(client: TestClient) -> None:

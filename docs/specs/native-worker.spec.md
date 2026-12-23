@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-08
-updated: 2026-12-21
+updated: 2026-12-23
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -800,7 +800,7 @@ after merge on a host that has the profile loaded.
   `security-hardening.spec.md`, `account-selection.spec.md`, `onboarding.spec.md`,
   `pool-editor.spec.md`, `releases.spec.md`, `copilot-accounts.spec.md`.
 
-## 3.10 Structured checklist completion (2026-12-11)
+## 3.10 Structured completion: checklist and data (2026-12-11, 2026-12-23)
 
 The claim carries `acceptance_enabled` (effective `review.acceptance`; false from a
 server that predates it). With acceptance listed and enabled, the native prompt states the
@@ -812,6 +812,15 @@ satisfies an item. When acceptance is on, the claim holds a structured checklist
 with open items and the completion carries none, the session sends one guidance turn
 per attempt naming the open ids and the exact JSON form; the next completion goes
 through unchanged. With acceptance off nothing extra runs.
+
+The same object carries the worker's structured output in `data`, for every engine and
+with or without a checklist: a no-op marker, a routine's findings, a review verdict,
+`review_responses`, a held PR's `head_sha`. The worker takes the last JSON object of the
+reply that has a `checklist` array, or a `data` object next to a `summary` string; other
+JSON the reply quotes is not a report. It forwards `data` as written and the server
+validates it. An invalid checklist does not discard `data`, and the checklist guidance
+turn asks for `data` again, since the new reply replaces the old one. The PR URLs of a
+completion are read from the whole reply, not only from its `summary`.
 
 ## 3.11 Native Codex guarded commit and delivery bridge (2026-12-12)
 

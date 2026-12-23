@@ -1,5 +1,5 @@
-"""The native worker's structured checklist: prompt contract, parsing of the final
-reply, and a one-time guidance for a COMPLETE that omits the checklist while
+"""The native worker's structured completion: prompt contract, parsing of the final
+reply (checklist and `data`), and a one-time guidance for a COMPLETE that omits the checklist while
 acceptance is on (mirrors the NanoClaw `missingChecklistNudge`)."""
 
 import json
@@ -17,6 +17,7 @@ from argus_worker.sessions.engine import (
     Outcome,
     Run,
     build_prompt,
+    parse_completion,
 )
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.wiring import ProxySettings, Wiring
@@ -207,6 +208,7 @@ async def test_missing_checklist_gets_one_guidance_then_goes_through() -> None:
     assert len(engine.prompts) == 2
     guidance = engine.prompts[1]
     assert ID1 in guidance and ID2 in guidance
+    assert "Repeat your `data`" not in guidance
     assert (
         '"checklist":[{"id":"<id>","status":"done|pending|verification_missing"'
         in guidance
@@ -262,3 +264,71 @@ async def test_an_agent_that_never_answers_ends_without_a_directive() -> None:
 async def test_agent_silent_after_the_guidance_ends_without_a_directive() -> None:
     engine, _, d = await _drive(_task(enabled=True), ["no json", None])
     assert d is None and len(engine.prompts) == 2
+
+
+VERDICT = {"verdict": "approve", "findings": [], "head_sha": "a" * 40}
+
+
+@pytest.mark.parametrize(
+    ("text", "summary", "data"),
+    [
+        # the form a review task is asked for, and the last object wins
+        (f"COMPLETE: {json.dumps({'summary': 'ok', 'data': VERDICT})}", "ok", VERDICT),
+        ('{"summary": "a", "data": {"n": 1}} {"summary": "b", "data": {}}', "b", {}),
+        # an invalid checklist proves nothing, but does not take the data with it
+        (
+            text := '{"summary": "x", "checklist": [{"id": "a"}], "data": {"n": 1}}',
+            text,
+            {"n": 1},
+        ),
+        # JSON the reply only quotes, a bare marker and a non-object are not a report
+        (text := 'The API said {"data": {"n": 1}}', text, None),
+        (text := '{"outcome": "noop", "reason": "r", "evidence": ["e"]}', text, None),
+        (text := '{"summary": "x", "data": ["noop"]}', text, None),
+        (text := '{"summary": "x", "data": {"outcome": "noop"', text, None),
+    ],
+)
+def test_data_comes_only_from_a_completion_object(
+    text: str, summary: str, data: dict | None
+) -> None:
+    done = parse_completion(text)
+    assert (done.summary, done.data, done.checklist) == (summary, data, [])
+
+
+async def test_checklist_guidance_asks_for_the_data_again() -> None:
+    first = json.dumps({"summary": "x", "data": {"findings": []}})
+    second = json.dumps(
+        json.loads(_payload(_done(ID1), _done(ID2))) | {"data": {"findings": []}}
+    )
+    engine, _, d = await _drive(_task(enabled=True), [first, second])
+    assert "Repeat your `data` object" in engine.prompts[1]
+    result = _complete(d).result
+    assert result.data == {"findings": []} and len(result.checklist) == 2
+
+
+async def test_a_steer_that_lands_during_the_workspace_check_is_not_lost() -> None:
+    reply = json.dumps({"summary": "x", "data": {"outcome": "noop"}})
+    engine = _Engine([reply, reply])
+    task = ClaimedTask.model_validate(
+        task_json(deliverable="pr_merged", allow_noop=True)
+    )
+    session = EngineSession(engine, task, model="m")
+
+    class SteeredExec(_Exec):
+        async def run(self, argv: Any, **kw: Any) -> ExecResult:
+            if "status" in argv and len(engine.prompts) == 1:
+                await session.inject("look at the Node lockfile too")
+            return ExecResult(0, "0" if "rev-list" in argv else "", "")
+
+    session.attach(
+        SessionContext(
+            exec=SteeredExec(),
+            leases={"engine": _lease()},
+            workdir="/ws",
+            proxy=ProxySettings(),
+            now=lambda: NOW,
+        )
+    )
+    await session.start(task, {})
+    _complete(await session.next_directive())
+    assert engine.prompts[1:] == ["look at the Node lockfile too"]

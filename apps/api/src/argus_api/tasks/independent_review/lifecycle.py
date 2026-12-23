@@ -336,7 +336,12 @@ async def on_parent_complete(
 
     if setting.mode == "off" or row["kind"] == CODE_REVIEW_KIND:
         return False
-    refs = await has_code_delivery(tx.conn, row, result, forge)
+    # An accepted no-op delivered nothing: a PR or commit its text cites is not its own.
+    refs = (
+        None
+        if deliverable.claims_noop(row, result)
+        else await has_code_delivery(tx.conn, row, result, forge)
+    )
     if refs is None:
         await record(
             tx,
