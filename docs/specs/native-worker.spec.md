@@ -392,8 +392,8 @@ Every existing engine has an explicit decision in the native worker:
 | **Custom** (OpenRouter / OpenAI-compat) | Harness (bridge) & Executor (`opencode`, `codex`, `dsh`) | **Supported.** Reuses `anthropic-openai-bridge.mjs` and Credential Proxy. |
 | **Local** (Ollama / llama.cpp / vLLM) | Harness (bridge) & Executor | **Supported.** Local forwarder + bridge; no secret injection needed. |
 | **Cursor** (`agent`) | Executor | **Supported.** Control-plane API-key exchange in the Credential Proxy resolver + non-secret sentinel `auth.json` + Credential Proxy scoped to `api2.cursor.sh` (`/agent.v1.*`, `/aiserver.v1.*`). `api_key` and login accounts both lease to native workers. |
-| **Agy** (`google`) | Harness & Executor | **Supported.** Native Python `agy.py` session adapter + `argus-delegate agy` + Credential Proxy path-scoped injection. |
-| **Muse** (`muse`) | Harness & Executor | **Supported.** Native Python `muse.py` session adapter (non-resumable: every turn starts fresh) + `argus-delegate muse` + Credential Proxy CONNECT injection scoped to `api.meta.ai`. The container holds only the `META_API_KEY` sentinel, never the key, and Muse needs an explicit model. |
+| **Agy** (`google`) | Harness & Executor | **Supported.** Native Python `agy.py` session adapter + `argus-delegate agy` + Credential Proxy path-scoped injection. A worker declares the harness once the image proves the CLI (3.14). |
+| **Muse** (`muse`) | Harness & Executor | **Supported.** Native Python `muse.py` session adapter (non-resumable: every turn starts fresh) + `argus-delegate muse` + Credential Proxy CONNECT injection scoped to `api.meta.ai`. The container holds only the `META_API_KEY` sentinel, never the key, and Muse needs an explicit model. A worker declares the harness only while Muse can run a shell command in its task container, which Muse 1.4.25 cannot today (3.14). |
 | **`dsh`** (opt-in) | Executor (`custom`/`local`) | **Supported** (opt-in behind `ARGUS_DSH_ENABLED=true`) via `argus-delegate dsh`. |
 | **Copilot** | Executor | **Deferred.** Not ported to `apps/worker/`; retired with NanoClaw. Flagged "ends with NanoClaw (Phase 6)" in `GET /api/accounts` (`notices`), the Accounts view and `execution.chains` save warnings. |
 
@@ -993,6 +993,64 @@ Reproduced on v0.42.0 inside a native task container:
   and needs its own decision): `workspace-write` with `writable_roots` limited to the attach
   spool and a task-scoped uv cache directory.
 
+## 3.14 Declared harness capabilities (2026-12-23)
+
+The server gives a worker an execution-chain entry only when the worker's claim names
+every capability of that entry (`execution_routes.reserve`; otherwise the skip is
+`worker_capability_missing`). The claim and the registration carry the worker's own list:
+pool `capabilities` are not read by a native worker.
+
+- **What was wrong.** Phase 4 fixed that list to Claude and Codex
+  (`config.EXECUTION_CAPABILITIES`), the two harnesses it dogfooded in Mode A. Mode B
+  added the Agy and Muse adapters, image installs, proxy scopes and
+  `runtime_providers`, but nothing extended the list, so a chain entry for `agy` or
+  `muse` was skipped by every native worker. Tasks without a chain could reach both
+  adapters, since those are selected by provider and not by capability.
+- **Fixed part.** `execution-chains-v1`, `worker:harness:claude:anthropic` and
+  `worker:harness:codex:openai` are always declared, as before.
+- **Proven part** (`harness_probe.py`, run by `cli.serve` before registration).
+  `worker:harness:agy:google` and `worker:harness:muse:muse` are declared only when the
+  CLI passes a probe in a throwaway container of `ARGUS_AGENT_IMAGE`: the read-only root,
+  dropped capabilities, seccomp and AppArmor profiles and limits of a task container,
+  `--network none`, `--pull never`, no mount, no credential and no proxy URL.
+  - Agy: `agy --version` exits 0. Agy runs commands without a sandbox of its own.
+  - Muse: `muse_shell_probe.py` starts `muse exec` with the session's own arguments
+    (`sessions/muse.py` `exec_argv`) against a loopback stand-in for the Meta API that asks
+    for one `ls`, and passes only when the command's output comes back. An executable that
+    starts is not enough: a harness that cannot run `git` or `argus-task` fails every task
+    it is given.
+- **Fail closed.** No executable, no local image, no Docker, a refused launch or a timeout
+  leaves the capability out with one `harness not declared: <id>: <reason>` warning. The
+  worker still registers and serves Claude and Codex. The probe runs once per worker
+  start, so a new image or profile needs a restart.
+- **Not proven by a capability:** an account, its login, the model or quota. The server
+  decides those per lease, and a disabled account stays unleased
+  (`engine_account_unavailable`). No `worker:executor:*` id is declared, so paired
+  entries behave as before.
+- **A CLI that disappears after the probe** ends the turn as `not_installed` (exit 126 or
+  127 with no engine event); the chain cursor moves to the next entry and the task blocks
+  for a person, as for any other non-quota route failure.
+
+**Muse is not declared today.** Measured on 2026-12-23 with Muse Code 1.4.25 inside a live
+native task container: every shell command fails before it starts. With the
+default sandbox network mode Muse cannot create `/var/tmp/mc-net-*` on the read-only root;
+with `--sandbox-network restricted` or `enabled`, its Bubblewrap gets `Can't mount proc on
+/newroot/proc: Permission denied` from the container profile. File reads and writes and
+the proxied model call work. The choices are the owner's and none is made here: they are in
+[Muse accounts](muse-accounts.spec.md) Open items. When one makes the command run, the
+probe passes and the capability appears with no further change.
+
+**After a release** (owner steps; they use live accounts):
+
+1. Upgrade the worker and read its start log: one `harness declared` or `harness not
+   declared` line for each of the two ids.
+2. `GET /api/agents`: the live worker's `capabilities` agree with the log.
+3. `GET /api/tasks/{id}/route` of a waiting task: `worker_capability_missing` is gone for
+   the `agy` entry. A remaining skip names the next cause, such as
+   `engine_account_unavailable`.
+4. Run one small task on an `agy` entry with an enabled Google subscription account and
+   check its result and `account_usage` row.
+
 ## Verification boundary
 
 - Commands:
@@ -1027,6 +1085,12 @@ Reproduced on v0.42.0 inside a native task container:
     Proxy, Landlock + seccomp guarded Codex commit/deliver/mediated `forge_read`,
     and pinned `codex-cli 0.162.1` `app-server` hook-trust preservation against
     local fake upstreams/forges.
+  - Declared harnesses (3.14): `test_harness_routes.py` runs `cli.serve` with shim CLIs
+    against the real API and Credential Proxy, from the probe to the provider request.
+    By hand on 2026-12-23, offline, with the image's real CLIs: `agy` 1.6.1 (API-key
+    wiring) completed a turn through the proxy and ran a shell command; `muse` 1.4.25
+    completed a turn with login wiring, and its probe failed as described and passed
+    with Muse's sandbox off (a control run only).
   - Repository settings (3.1): all eight cases of `claude_project_settings.py`
     pass offline with Claude Code 2.1.341 inside `argus-worker-agent`.
   - Live deployment smoke: upgraded the live single-node install to `v0.40.0`
@@ -1034,6 +1098,11 @@ Reproduced on v0.42.0 inside a native task container:
     NanoClaw containers removed, owner smoke test passed) and `v0.41.0`
     (NanoClaw removed).
 - Not verified:
+  - An Agy or Muse chain entry on a deployed worker with a real subscription account:
+    login acceptance, the configured model ids and quota. The probe under Docker itself
+    (its flags are asserted, its command was run inside a task container). Agy's OAuth
+    route with the real CLI beyond the hosts and paths in
+    [credential proxy](credential-proxy.spec.md) §4.
   - The 50-task Phase 4 live parity run and full release cycle were explicitly
     waived by the owner on 2026-12-15 (3.6 item 7); this spec does not claim
     either occurred.

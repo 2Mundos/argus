@@ -18,8 +18,9 @@ from argus_core.logging import (
 from argus_worker import __version__
 from argus_worker.workspace.cachereclaim import CACHE_RECLAIM_MODES, CacheReclaimMode
 
-# Phase 4 serves Claude and Codex API-key accounts in Mode A as harnesses; a chain
-# entry with `"runtime": "worker"` is claimable only by a worker that says so.
+# What every worker declares: a chain entry with `"runtime": "worker"` is claimable only
+# by a worker that says so. `harness_probe.py` adds the other harnesses this worker's
+# agent image proves it can run; never add one here without that proof.
 EXECUTION_CAPABILITIES = (
     "execution-chains-v1",
     "worker:harness:claude:anthropic",

@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-23
-updated: 2026-12-09
+updated: 2026-12-23
 ---
 
 # Muse accounts: import, harness and executor lease, delegated CLI
@@ -17,6 +17,18 @@ daemon, no leased Muse credential; see "Verification record"):
 
 Still open, each blocked on an operator action:
 
+- **The native harness cannot run shell commands (owner decision).** Muse 1.4.25's own
+  sandbox cannot start in a native task container, so native workers do not declare
+  `worker:harness:muse:muse` and chain entries for it are skipped as
+  `worker_capability_missing`
+  ([native worker](native-worker.spec.md) 3.14 has the errors and the probe). Options:
+  pass `--disable-sandbox` to the native harness, as §3 "Harness runtime" decided for the
+  NanoClaw one, which leaves the task container as the only boundary; or change the
+  container (a writable `/var/tmp` and a profile that lets Bubblewrap mount `/proc`).
+  Both loosen a sandbox and neither is built.
+- A live native Muse route also needs an enabled Muse subscription account. The configured
+  one was disabled as of 2026-12-23; enabling it is the owner's step, and an API-key account
+  is not a stand-in for it.
 - A worker loop on a leased Muse account in a real agent image, through a
   real OneCLI gateway swap (fleet smoke, §6 acceptance). Blocked: the task
   worker had no `META_API_KEY` sentinel, no OneCLI secret

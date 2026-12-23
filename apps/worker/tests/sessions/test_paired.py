@@ -76,6 +76,12 @@ class FakeExec:
         return ExecResult(0, "", "")
 
 
+MUSE_DONE = {
+    "payload_type": "run.terminal.completed",
+    "payload": {"terminal": "completed", "text": "muse took over"},
+}
+
+
 def _lease(
     provider: str,
     role: LeaseRole = "engine",
@@ -350,7 +356,7 @@ async def test_factory_resolves_engine_from_ctx_leases_and_switches_on_failover(
                 "",
             )
         if argv[0] == "muse":
-            return ExecResult(0, json.dumps({"result": "muse took over"}), "")
+            return ExecResult(0, json.dumps(MUSE_DONE), "")
         # muse runs through sh -c "... && muse exec ..."
         if argv[0] == "sh":
             return ExecResult(0, "", "")
@@ -360,7 +366,7 @@ async def test_factory_resolves_engine_from_ctx_leases_and_switches_on_failover(
         if argv[0] == "sh" and "managed-settings.json" in argv[2]:
             return ExecResult(0, managed, "")
         if argv[0] == "sh" and "muse exec" in argv[2]:
-            return ExecResult(0, json.dumps({"result": "muse took over"}), "")
+            return ExecResult(0, json.dumps(MUSE_DONE), "")
         return handler(argv, env, stdin)
 
     ex = FakeExec(muse_or_claude_handler)
