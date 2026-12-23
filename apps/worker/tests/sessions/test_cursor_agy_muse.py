@@ -309,7 +309,18 @@ def test_muse_engine_requires_model_uses_prompt_file_and_detects_auth() -> None:
     assert "--disable-request-user-input" in script
     assert cmd.stdin == "write tests"
 
-    ok = eng.parse(ExecResult(0, json.dumps({"result": "muse done"}), ""), NOW)
+    # The last records of a real `muse exec --json` run (Muse Code 1.4.25, offline
+    # against a loopback Meta API); earlier text is not the answer.
+    records = [
+        {"payload_type": "run.output.delta", "payload": {"text": "muse "}},
+        {
+            "payload_type": "run.terminal.completed",
+            "payload": {"terminal": "completed", "reason": None, "text": "muse done"},
+        },
+        {"payload_type": "run.usage", "payload": {"calls": 1}},
+    ]
+    stream = "\n".join(json.dumps(r) for r in records)
+    ok = eng.parse(ExecResult(0, stream, ""), NOW)
     assert ok.kind == "complete"
     assert ok.text == "muse done"
     assert ok.usage == {"measurement": "not_reported", "reason": "no_usage_output"}

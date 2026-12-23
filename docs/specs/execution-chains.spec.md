@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-17
-updated: 2026-12-16
+updated: 2026-12-23
 ---
 
 # Execution chains
@@ -639,7 +639,9 @@ Publication and live activation are separate from their local verification.
   from `GET /api/engines` in their existing capabilities registration/claim. These
   declarations are operator/runtime evidence, not inferred from account presence
   or model/recycle callbacks. An old installation with no such declaration stays
-  legacy-only. Do not declare an adapter whose CLI is not installed.
+  legacy-only. Do not declare an adapter whose CLI is not installed. The native worker
+  proves Agy and Muse in its agent image before it declares them
+  ([native worker](native-worker.spec.md) 3.14).
 - Setup Settings exposes all four difficulties at global/project scope. Ordered
   cards edit whole alternatives; scoped Save never materializes inherited lists.
   Capability-driven provider/source controls and server validation share the

@@ -445,6 +445,25 @@ class ContainerRunner:
             raise DockerError(text)
         return out.strip()
 
+    async def probe(
+        self, spec: ContainerSpec, *, timeout_s: float
+    ) -> tuple[int, str, str]:
+        """Run `spec.command` to its end in a throwaway container with the profile of a
+        task container but no network, and never pull its image. A container whose
+        client was abandoned (timeout, cancellation) is removed by its unique name."""
+        if spec.instance_id != self.instance_id:
+            raise SpecError("the container must carry this worker's instance label")
+        validate_spec(spec, self.forbidden_values)
+        flags = ("--rm", "--pull", "never", "--network", "none")
+        try:
+            return await asyncio.wait_for(
+                self.docker.run("run", *flags, *build_run_args(spec)[2:]), timeout_s
+            )
+        except (TimeoutError, asyncio.CancelledError):
+            with contextlib.suppress(TimeoutError, DockerError, OSError):
+                await asyncio.wait_for(self.docker.run("rm", "-f", spec.name), 10)
+            raise
+
     async def begin(self, container_id: str) -> None:
         """Start a container made by `create`, by its exact id."""
         code, _out, err = await self.docker.run("start", container_id)

@@ -6,6 +6,7 @@ import os
 import signal
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 
 from argus_core.logging import (
     configure_logging,
@@ -16,6 +17,7 @@ from argus_core.logging import (
 from argus_worker import __version__
 from argus_worker.api_client import ArgusClient
 from argus_worker.config import ConfigError, WorkerSettings
+from argus_worker.harness_probe import probed_harnesses
 from argus_worker.hooks import NativeAttemptHooks, docker_run_adapter
 from argus_worker.integrations.install import IntegrationTransports
 from argus_worker.integrations.mcp import mcp_broker_from_env
@@ -55,6 +57,8 @@ async def serve(
         settings.instance_id,
         forbidden_values=[settings.bootstrap_token],
     )
+    proven = await probed_harnesses(settings, runner, factory.runtime_providers)
+    settings = replace(settings, capabilities=(*settings.capabilities, *proven))
     opts = settings.options
     ca = ProxyCa(settings.proxy_ca_dir)
     route = kubernetes_route_from_env(os.environ)

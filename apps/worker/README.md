@@ -16,6 +16,7 @@ and engines catalog (3e) are not part of this phase.
 | `api_client.py` | typed `httpx2` client: register, heartbeat, leave, claim, proxy CA, complete, fail, block, ask, progress, accounts, artifacts |
 | `runner.py` | Docker lifecycle: run arguments, spec validation, teardown, orphan reaping |
 | `proxy_ca.py` | fetches the credential proxy CA, stores it 0644, and builds the read-only mount |
+| `harness_probe.py`, `muse_shell_probe.py` | before registration: which of the Agy and Muse harnesses the agent image can run ([spec](../../docs/specs/native-worker.spec.md) 3.14) |
 | `loop.py` | the supervisor: attempt fencing, pause and resume, failover hooks |
 | `sessions/base.py` | the `Session` protocol and `ScriptedSession`, a deterministic fake |
 | `sessions/claude.py`, `codex.py`, `bridge.py`, `cursor.py`, `agy.py`, `muse.py`, `paired.py` | engine adapters, Credential Proxy wiring (`wiring.py`), recorded-transcript failure/usage parsers (`failures.py`, `usage.py`), and opt-in `dsh` executor |
@@ -104,4 +105,5 @@ ARGUS_DOCKER_TESTS=1 uv run pytest apps/worker/tests/test_runner.py   # real Doc
 
 `test_mode_b_e2e.py` runs each Mode B engine's real wiring through the in-process proxy and fake TLS
 upstreams; `test_agy_401_recovery.py` covers the Agy 401 path.
+`test_harness_routes.py` runs the Agy and Muse chain routes from the startup probe to the provider request.
 `test_real_api.py` drives the real API app over ASGI as the system under test.

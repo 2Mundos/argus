@@ -167,6 +167,20 @@ class Outcome:
     session_id: str | None = None
     usage: Usage | None = None
     reason: str | None = None
+    execution_reason: str | None = None  # why an execution route moves on
+
+
+def cli_missing(name: str, result: ExecResult) -> Outcome | None:
+    """The outcome of a turn whose CLI is not in the container (the shell and Docker
+    both exit 126 or 127 then, before the CLI printed any event), else None."""
+    if result.code not in (126, 127) or json_objects(result.stdout):
+        return None
+    return Outcome(
+        "fail",
+        f"`{name}` is not installed in the task container (exit {result.code})",
+        reason=UNSUPPORTED,
+        execution_reason="not_installed",
+    )
 
 
 GOOGLE_REFRESH_MAX_RETRIES = 3
@@ -807,7 +821,12 @@ class EngineSession:
         else:
             self._end_harness("failed")
             self._out.put_nowait(
-                Directive("fail", o.text, reason=o.reason or "worker_fail")
+                Directive(
+                    "fail",
+                    o.text,
+                    reason=o.reason or "worker_fail",
+                    execution_reason=o.execution_reason,
+                )
             )
 
     def _claims_noop(self, done: Completion) -> bool:

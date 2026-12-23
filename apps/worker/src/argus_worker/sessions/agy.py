@@ -13,7 +13,7 @@ from argus_core.quota import classify_quota
 from argus_worker.sessions import wiring
 from argus_worker.sessions.base import SessionContext
 from argus_worker.sessions.claude import tail
-from argus_worker.sessions.engine import Command, Outcome, Run
+from argus_worker.sessions.engine import Command, Outcome, Run, cli_missing
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.failures import (
     agy_auth_rejected,
@@ -83,6 +83,8 @@ class AgyEngine:
         return Command((*argv, "-p", run.prompt))
 
     def parse(self, result: ExecResult, now: datetime) -> Outcome:
+        if missing := cli_missing(self.name, result):
+            return missing
         usage = parse_usage("agy", result.stdout)
         events = json_objects(result.stdout)
         session_id = _conversation_id(events)
