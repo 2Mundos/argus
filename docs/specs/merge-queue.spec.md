@@ -49,7 +49,7 @@ Key `delivery.merge_queue`, scope `project`, admin only:
 ```json
 {
   "mode": "off",
-  "base": "master",
+  "base": "main",
   "checks": [
     { "name": "python", "command": "make queue-python", "timeout_s": 1200 },
     { "name": "frontend", "command": "make queue-frontend", "timeout_s": 900 }
@@ -62,7 +62,7 @@ Key `delivery.merge_queue`, scope `project`, admin only:
   time; queued entries are then closed as `cancelled`.
 - `checks`: 1 to 20, run in order in one container. Each has a unique name and a
   required timeout: a hang is a failure, never a wait. The first failure ends the run.
-- `resources`: required. The verifier may share a machine with Argus and its workers.
+- `resources`: required, with no default. The verifier may share a machine with Argus and its workers.
 - The setting lives in Argus, not in the repository, for the reason
   [review policy](review-policy.spec.md) 2 gives: a worker must not be able to edit
   the rules it is checked by.
@@ -76,14 +76,18 @@ Every open, non-draft PR against `base` can enter, **whether or not Argus create
 A project's PRs also come from people and from agents outside Argus, so a queue for
 Argus PRs alone could leave most of the load on the forge.
 
-- **Shadow:** a PR enters when the forge's checks for its head have started. There is
-  no approval requirement, so that the comparison covers every PR.
+- **Shadow:** a PR enters as soon as Argus sees its head, without waiting for the
+  forge. There is no approval requirement, so that the comparison covers every PR. A
+  PR whose forge checks never start is kept and counted as not compared (3.7).
 - **Land:** a PR enters when its exact head is approved: by independent review for a
   task's PR (`merge_gate_status`), or by a permitted person's approval on the forge
   for any other PR.
 
 Argus finds PRs by polling, with the project's forge integration and the read budgets
-of [task delivery](task-delivery.spec.md) 3.2. PRs from forks never enter.
+of [task delivery](task-delivery.spec.md) 3.2. PRs from forks never enter; they keep
+the forge's full CI and a person's merge, also in `land`. `merge_gate_status` is the
+merge-gate result of [pre-merge independent review](pre-merge-independent-review.spec.md);
+a "permitted person" is decided by open question 5.
 
 An entry is keyed by project, PR and head SHA. A new head cancels the older entry and
 starts again. Order is first in, first out; one entry per project is verified at a time.
@@ -117,7 +121,10 @@ A command such as `make` reads files the PR can change, as the forge's CI does. 
 that changes the check definitions can therefore weaken its own verification. The
 project lists those paths under the `human` tier of its review policy: typically the
 `Makefile`, the CI directory, `conftest.py` and the test configuration. `land` refuses to
-start while `review.policy` is not enforced.
+start while `review.policy` is not enforced, or while its `human` tier lacks the
+project's check-definition paths (the `Makefile`, the CI directory, the files the
+checks read). Argus cannot know every such path, so this guard is a floor, and an
+operator confirms the list when setting `land`.
 
 Dependency caches are mounted read-only
 ([dependency cache](dependency-cache.spec.md)), so one PR cannot poison another.
@@ -133,7 +140,9 @@ Dependency caches are mounted read-only
 | `infra_error` | no trustworthy result: image, checkout, disk, out of memory, lost container or restart | no |
 | `cancelled` | new head, closed PR or `mode` changed | no |
 
-`infra_error` is retried once and then shown to an operator. It is never reported as
+`infra_error` is retried once and then shown to an operator. A restart does not use
+the retry: an entry interrupted by one starts again without it, at most 3 times in a
+row before it is shown to an operator. It is never reported as
 `passed` or `failed`. A failed check is not retried: hiding a flaky test would make
 the verdict worthless.
 
@@ -175,8 +184,10 @@ and run times for both sides.
 **Leaving shadow** needs all of these:
 
 - at least 50 compared PRs, of which at least 10 failed on the forge: without real
-  failures, agreement proves little;
-- no `missed` entry without a fix that is itself proven in shadow;
+  failures, agreement proves little. A project with too few real failures stays in
+  shadow, or an operator seeds known-bad PRs on purpose;
+- no `missed` entry in the last 50 compared PRs, and each earlier one has a fix that
+  is itself proven in shadow;
 - fewer than 5% `infra_error` over the last 50 entries;
 - a person sets `mode` to `land`. Argus never promotes itself.
 
@@ -192,8 +203,10 @@ Not to be built before 3.7 is met.
   and its tree must be `tree_sha`. This keeps a linear history where the project squashes, and
   marks the PR as merged, which a direct push may not do.
 - The forge pins the head but not the base, so a person's push can land in between.
-  The read-back catches that: Argus stops the queue, verifies the new `base` and tells
-  an operator. Restricting pushes and merges on `base` keeps this rare.
+  The read-back only **detects** that, after the merge: Argus stops the queue, verifies
+  the new `base` and tells an operator. `land` therefore detects and halts; it does
+  not prevent, unless open question 2 is resolved. Restricting pushes and merges on
+  `base` keeps this rare.
 - Landing starts with the paths the review policy puts in the `skip` tier, then
   `standard`. The `human` tier always waits for a person.
 - On `failed`, `timed_out` or `conflict`, the PR leaves the queue. A task's PR goes to
@@ -202,7 +215,9 @@ Not to be built before 3.7 is met.
 - **Argus writes to the forge here for the first time.** Pre-merge 3.6 ("Argus never
   merges") and PR steward 2 change in the same PR.
 - **The landing credential is separate** from every project integration a worker can
-  receive. Apart from named people, only it may merge into `base` or post the queue's
+  receive. It is stored like other integration secrets, readable only by the queue
+  loop, never by a worker or the verifier, and rotated by an admin; its storage and
+  rotation are specified in the PR that builds 3.8. Apart from named people, only it may merge into `base` or post the queue's
   required status. If a worker token can post that status, a worker can approve itself.
 - **Forge CI** skips the replaced jobs only for PRs the queue will verify. A nightly
   full run on `base` stays on the forge, as an independent check of the queue.
@@ -218,7 +233,8 @@ Not to be built before 3.7 is met.
    Pushing the tested commit would guarantee it, but needs merge detection turned on
    and tested with squashed PRs.
 3. Can Gitea's branch protection restrict who posts a required status? If it cannot,
-   the merge restriction alone must carry the guarantee.
+   the merge restriction alone must carry the guarantee. This blocks `land`: it must be
+   answered before 3.8 is built.
 4. Can an existing CI job run in the runtime image unchanged? Some catalogue services are
    still gaps, and a job that starts its services through Docker cannot do so in the
    verifier.
