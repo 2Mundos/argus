@@ -44,6 +44,10 @@ _FULL_SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$", re.IGNORECASE)
 BOUND_EVENT = "task.pr_reconciled"
 NOOP_OUTCOME = "noop"
 NOOP_MAX_EVIDENCE = 20
+_NOOP_HOW = (
+    "Or, when the correct result is no change, complete with summary and data"
+    ' {"outcome": "noop", "reason": "...", "evidence": ["<command and what it showed>"]}'
+)
 PR_DELIVERABLES = frozenset(
     {Deliverable.PR_OPEN, Deliverable.PR_GREEN, Deliverable.PR_MERGED}
 )
@@ -203,12 +207,14 @@ async def check_complete(
             ],
         )
     advice = await _missing(conn, row, agent_id, result, have, level, search)
-    if advice and level in PR_DELIVERABLES and noop_claimed(result):
-        advice += (
-            f". {_noop_problem(result)}"
-            if row["allow_noop"]
-            else ". this task does not allow a no-op completion (allow_noop is off)"
-        )
+    if advice and level in PR_DELIVERABLES:
+        if row["allow_noop"]:
+            why = _noop_problem(result) if noop_claimed(result) else _NOOP_HOW
+            advice += f". {why}"
+        elif noop_claimed(result):
+            advice += (
+                ". this task does not allow a no-op completion (allow_noop is off)"
+            )
     if advice is None and level in FORGE_DELIVERABLES and (gate or not acceptance):
         advice = _forge_advice(level, gate, pre_merge_review=pre_merge_review)
         if advice is None:

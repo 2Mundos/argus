@@ -157,7 +157,8 @@ def _connect_secrets(connect_url: str | None) -> list[str]:
 
 
 def deliverable_missing_nudge(message: str) -> str:
-    """The NanoClaw channel's text for a COMPLETE refused with `deliverable_missing`."""
+    """What the session is told when Argus refuses a COMPLETE with `deliverable_missing`
+    or `noop_refused`."""
     return (
         f"[Argus] Your COMPLETE was rejected: {message}. Report the missing evidence, "
         "then complete again in this attempt. For an existing or merged PR, name its "
@@ -1903,7 +1904,10 @@ class Worker:
         attempt = d.attempt if d.attempt is not None else cur.number
         if d.kind == "complete":
             result = d.result or TaskResult(summary=d.text or "done")
-            await self._before_terminal(task, cur.container, "complete", result.summary)
+            # The whole reply: a PR may be named outside the object the summary is in.
+            await self._before_terminal(
+                task, cur.container, "complete", d.text or result.summary
+            )
             if (fn := getattr(self.hooks, "consume_executor_failure", None)) and (
                 failure := fn()
             ) is not None:
@@ -2100,10 +2104,11 @@ class Worker:
                 if err.status == 409:  # any other conflict: the claim is gone
                     raise ArgusError(409, "not_claimed", err.message) from err
                 if (
-                    err.code == "deliverable_missing"
+                    err.code in ("deliverable_missing", "noop_refused")
                     and cur.deliverable_nudges < MAX_DELIVERABLE_NUDGES
                 ):
-                    # The work is not delivered yet (no PR, no merge): tell the
+                    # The work is not delivered yet (no PR, no merge, or a no-op
+                    # refused over a branch, a PR or an unreadable forge): tell the
                     # session what is missing so it delivers and completes again in
                     # this attempt, as the NanoClaw channel does. PR URLs relayed so
                     # far are forgotten so the next mention is verified again.

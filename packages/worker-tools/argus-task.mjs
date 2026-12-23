@@ -3566,8 +3566,9 @@ Delivery path, no raw git push: commit, then \`argus-task deliver\`, then, when 
 with merge=yes), \`argus-task merge --pr N\` (exit 10: run it again); otherwise \`argus-task wait merge --pr N\`, which only observes
 and never merges.
 Nothing to change: when the task allows a no-op (allow_noop) and the correct result is no change, open no empty PR and push
-no branch; send COMPLETE with data {"outcome":"noop","reason":"...","evidence":["<command and what it showed>"]}. Both
-reason and evidence are required, and it is refused when a PR, pushed branch or WIP exists.
+no branch; end your final reply with one JSON object {"summary":"...","data":{"outcome":"noop","reason":"...",
+"evidence":["<command and what it showed>"]}}. Both reason and evidence are required, and it is refused when a PR, a pushed
+branch, or uncommitted or unpublished work exists.
 \`wait\` returns after at most the cap with exit 10: that is not a failure, run the same command again.
 There is no completion subcommand: your final reply is the completion, starting with COMPLETE:
 (plain text, then the JSON object when the task asks for one). There is no send_message or send_file tool. Do not run

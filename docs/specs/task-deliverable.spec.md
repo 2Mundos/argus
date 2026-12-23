@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-12-10
+updated: 2026-12-23
 ---
 
 # Task deliverable
@@ -251,14 +251,15 @@ decision for the orchestrator is opened even when `review` is `none`) with
 ### 3.4.1 Evidenced no-op
 
 A `pr_open`, `pr_green` or `pr_merged` task whose correct result is "nothing to
-change" (a routine audit that finds the repository clean) can complete without a PR
-only when it opts in: `allow_noop` (task field, default false; a routine template
+change" (a routine audit that finds the repository clean, or one whose only fixes need
+an owner decision) can complete without a PR only when it opts in: `allow_noop` (task field, default false; a routine template
 may set it, [routines](routines.spec.md) 3.1). Without it nothing changes.
 
 The completion carries `result.data = {"outcome": "noop", "reason": "...",
 "evidence": ["...", ...]}`: a non-empty `reason` and 1 to 20 non-empty `evidence`
 strings (the command and what it showed). A plain summary is not enough: an invalid
-marker is `422 deliverable_missing` naming what is missing. A no-op must not hide
+marker is `422 deliverable_missing` naming what is missing, and on an opted-in task
+the refusal of a completion with no marker states the form. A no-op must not hide
 work, so it is `422 noop_refused` when the task holds a PR (reported or found by the
 binding search), a reported branch artifact or recorded WIP, when the forge shows
 the task branch (`argus/task-<first 8 characters of the task id>`) at a head other
@@ -268,7 +269,19 @@ branch and the default branch before the write, only for such a completion.
 An accepted no-op skips the PR and forge checks above, ends the task `succeeded`
 (open checklist items still send it to review, as any completion) with
 `delivery_outcome: noop` on the task, and records `task.noop_completed` with the
-reason and evidence. It binds no PR, so delivery work and merge are never reached.
+reason and evidence. It binds no PR, so delivery work and merge are never reached, and
+independent review is skipped (`no_delivery`) even when its text cites another task's
+PR or commit. `data.findings` of a routine run is filed as for any succeeded run
+([routines](routines.spec.md) 3.3), with the same human approval.
+
+**Worker side.** The native prompt of an opted-in PR task states the exception and the
+exact JSON; a task that did not opt in is not told of it. Argus cannot see work that
+was never pushed or reported, so before sending a no-op the native worker checks the
+checkout with git inside the task container: uncommitted or untracked files
+(`.argus-delegate/` aside) or commits on no remote branch hold the no-op back, as does
+a check that cannot run. The session is told to deliver or discard the work, at most
+twice, and then the task fails. `noop_refused` is returned to the session in the same
+attempt like `deliverable_missing`, within the same bound.
 
 ## 3.5 Closure gate
 

@@ -526,3 +526,20 @@ def test_a_task_without_repository_write_is_told_how_to_hand_back_a_patch() -> N
     assert "There is no `send_file` or `send_message` tool" in read_only
     writable = build_prompt(task(required_capabilities=["repository:write"]))
     assert d.HANDOFF_LINE not in writable
+
+
+@pytest.mark.parametrize(
+    ("over", "noop", "routine"),
+    [
+        ({"deliverable": "pr_merged", "allow_noop": True}, True, False),
+        ({"deliverable": "pr_merged"}, False, False),
+        ({"deliverable": "response", "allow_noop": True}, False, False),
+        ({"deliverable": "response", "input": {"routine": {"id": "r"}}}, False, True),
+    ],
+)
+def test_structured_reports_are_explained_only_to_the_tasks_that_use_them(
+    over: dict[str, Any], noop: bool, routine: bool
+) -> None:
+    prompt = build_prompt(task(**over))
+    assert ("Exception (allow_noop" in prompt) is noop
+    assert ("`data.findings` is always present" in prompt) is routine

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-26
-updated: 2026-12-05
+updated: 2026-12-23
 ---
 
 # Routines
@@ -117,15 +117,17 @@ A run reports findings in its result data:
   project has a repository, so the UI offers the choice only where it can succeed.
 - At most `max_findings` per run (template field, default 10); the rest are counted
   in `routine.findings_truncated`.
-- **Worker contract.** The NanoClaw channel injects this contract into the guidance of
-  every task whose `input.routine` is set: the findings travel in the `data` object of
-  the `COMPLETE` JSON (`{"summary", "checklist", "data": {"findings": [...]}}`),
-  `data.findings` is always present (an empty list when nothing changed), and the
-  entry fields, `max_findings` and the dedup rule are stated. Findings only in the
-  summary or in an attached file are not filed. A `COMPLETE` body that starts with `{`
-  may be followed by a closing `</message>` tag; one that starts with `{` but is not
-  valid JSON is not sent: the worker gets a corrective message instead of the raw text
-  becoming the summary.
+- **Worker contract.** The native prompt states this contract for every task whose
+  `input.routine` is set: the findings travel in the `data` object of the one JSON
+  object that ends the final reply (`{"summary", "checklist", "data": {"findings":
+  [...]}}`), beside a no-op's marker when the run changed nothing
+  ([task deliverable](task-deliverable.spec.md) 3.4.1). `data.findings` is always
+  present (an empty list when there is nothing to report), and the entry fields,
+  `max_findings` and the dedup rule are stated. Findings only in the summary or in an
+  attached file are not filed. A reply whose JSON is broken reports no `data`
+  ([native worker](native-worker.spec.md) 3.10): its text is the summary, a PR
+  deliverable is refused with the expected form, and any other run records
+  `routine.findings_missing`.
 
 As shipped (migration `0063_routine_findings.sql` indexes the `(routine, key)`
 lookup on `tasks.input`):
