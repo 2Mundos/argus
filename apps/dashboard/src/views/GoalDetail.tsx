@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useEffect, useState } from "react";
+import { type KeyboardEvent, useState } from "react";
 import {
   api,
   type CriterionStatus,
@@ -123,15 +123,6 @@ export function GoalDetail({
   const [evTestedRevision, setEvTestedRevision] = useState("");
   const [evSummary, setEvSummary] = useState("");
   const [verdictRationale, setVerdictRationale] = useState("");
-
-  useEffect(() => {
-    const list = goal?.criteria ?? [];
-    if (list.length === 0) return;
-    if (!selectedCriterionId || !list.some((c) => c.id === selectedCriterionId)) {
-      const first = list[0];
-      if (first) setSelectedCriterionId(first.id);
-    }
-  }, [goal, selectedCriterionId]);
 
   async function runAction(label: string, fn: () => Promise<unknown>) {
     setActionError(null);

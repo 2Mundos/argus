@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectGoals } from "./ProjectGoals";
 import { projectRoute } from "./Projects";
@@ -207,6 +208,33 @@ describe("ProjectGoals", () => {
     expect(seg1.getAttribute("aria-pressed")).toBe("true");
     fireEvent.keyDown(seg1, { key: "ArrowRight" });
     await waitFor(() => expect(seg2.getAttribute("aria-pressed")).toBe("true"));
+  });
+
+  it("keeps a criterion chosen before the first effects ran", async () => {
+    // Without act, React paints first and runs effects later, as in a browser.
+    const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    const before = env.IS_REACT_ACT_ENVIRONMENT;
+    env.IS_REACT_ACT_ENVIRONMENT = false;
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    try {
+      const painted = new Promise<HTMLButtonElement>((resolve) => {
+        new MutationObserver((_, observer) => {
+          const segment = host.querySelector<HTMLButtonElement>(".goal-seg");
+          if (!segment) return;
+          observer.disconnect();
+          segment.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+          resolve(segment);
+        }).observe(host, { childList: true, subtree: true });
+      });
+      root.render(<ProjectGoals project="demo" goalId="goal-1" />);
+      const first = await painted;
+      await waitFor(() => expect(first.getAttribute("aria-pressed")).toBe("false"));
+    } finally {
+      root.unmount();
+      host.remove();
+      env.IS_REACT_ACT_ENVIRONMENT = before;
+    }
   });
 
   it("sends New goal to the specs browser", async () => {
