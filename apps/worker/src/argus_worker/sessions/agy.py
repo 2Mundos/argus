@@ -80,7 +80,9 @@ class AgyEngine:
             # `--resume` / `-r` aliases were added in agy 1.5.16; `--conversation`
             # works across both 1.5.12 and 1.6.1+.
             argv += ["--conversation", run.session_id]
-        return Command((*argv, "-p", run.prompt))
+        # No `-p`: agy then runs its print mode on stdin. Linux caps one argument at
+        # 128 KiB, and a task spec can be longer.
+        return Command(tuple(argv), stdin=run.prompt)
 
     def parse(self, result: ExecResult, now: datetime) -> Outcome:
         if missing := cli_missing(self.name, result):

@@ -779,7 +779,7 @@ test("read-only agent uses print only with a static-review prompt prefix", async
   const got = path.join(s.dir, "prompt.txt");
   s.fake(
     "agent",
-    `if [ "$1" = "--version" ]; then echo v; exit 0; fi\necho "$@" >${got}; echo '{"type":"result","result":"ok"}'`,
+    `if [ "$1" = "--version" ]; then echo v; exit 0; fi\n{ echo "$@"; cat; } >${got}; echo '{"type":"result","result":"ok"}'`,
   );
   await run(["agent", "--cwd", s.work, "--read-only"], {
     env: { ...s.env, HOME: s.home },
@@ -802,7 +802,7 @@ test("delegated agent prompt always carries the commit-attribution rule", async 
   const got = path.join(s.dir, "prompt.txt");
   s.fake(
     "agent",
-    `if [ "$1" = "--version" ]; then echo v; exit 0; fi\necho "$@" >${got}; echo '{"type":"result","result":"ok"}'`,
+    `if [ "$1" = "--version" ]; then echo v; exit 0; fi\n{ echo "$@"; cat; } >${got}; echo '{"type":"result","result":"ok"}'`,
   );
   const { code } = await run(["agent", "--cwd", s.work], {
     env: { ...s.env, HOME: s.home },
@@ -3284,7 +3284,7 @@ test("agy: authStatus, buildCommand, prepareExecutorEnv and --auth-probe for API
     apiEnv,
   );
   assert.equal(roCmd.bin, "agy");
-  assert.equal(roCmd.promptVia, "argv");
+  assert.equal(roCmd.promptVia, "stdin");
   assert.equal(roCmd.readOnlyEnforcement, "agy_plan_mode");
   assert.deepEqual(roCmd.args, [
     "--settings",
@@ -3297,7 +3297,6 @@ test("agy: authStatus, buildCommand, prepareExecutorEnv and --auth-probe for API
     "gemini-4-neon",
     "--effort",
     "high",
-    "-p",
   ]);
   const rwCmd = buildCommand(
     "agy",

@@ -416,6 +416,12 @@ Every existing engine has an explicit decision in the native worker:
 
 Resume behavior: `claude`, `codex`, and `agy` (and the bridge-derived `custom`/`local` harnesses) resume on their engine session id across turns, so a steer or lease swap continues the session. `muse` and `cursor` are non-resumable: every turn starts fresh.
 
+Prompt delivery: `claude`, `codex`, `cursor` and `agy` read the prompt on stdin, and `muse`
+reads it from a file. It is never a command argument, which Linux caps at 128 KiB while a
+task spec holds up to 200 000 characters. `agy` ignores stdin when `-p` is given, so it is
+started without it. `argus-delegate` does the same for these executors; `opencode` and
+`copilot` still get it as an argument.
+
 ## 3.5 Internal Orchestrator
 
 The internal orchestrator runs exclusively on the in-process

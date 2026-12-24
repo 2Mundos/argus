@@ -954,9 +954,8 @@ def cursor_b(h: Harness, leases, home, env) -> Prepared:
         "--workspace",
         str(work),
         "--trust",
-        PROMPT,
     ]
-    return Prepared(argv, env)
+    return Prepared(argv, env, PROMPT)
 
 
 def _agy_args(api_key: bool) -> list[str]:
@@ -968,14 +967,12 @@ def _agy_args(api_key: bool) -> list[str]:
         "stream-json",
         "--mode",
         "plan",
-        "-p",
-        PROMPT,
     ]
 
 
 def agy_api_key_b(h: Harness, leases, home, env) -> Prepared:
     env |= {"GEMINI_API_KEY": AGY_SENTINEL_API_KEY}
-    return Prepared(_agy_args(True), env)
+    return Prepared(_agy_args(True), env, PROMPT)
 
 
 def agy_oauth_b(h: Harness, leases, home, env) -> Prepared:
@@ -993,7 +990,7 @@ def agy_oauth_b(h: Harness, leases, home, env) -> Prepared:
         home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token",
         json.dumps(stub),
     )
-    return Prepared(_agy_args(False), env)
+    return Prepared(_agy_args(False), env, PROMPT)
 
 
 def muse_b(h: Harness, leases, home, env) -> Prepared:

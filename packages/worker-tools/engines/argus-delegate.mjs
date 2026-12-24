@@ -717,7 +717,7 @@ export function buildCommand(
           ...(readOnly ? [] : ["--force"]),
           ...(model ? ["--model", model] : []),
         ],
-        promptVia: "argv",
+        promptVia: "stdin",
         readOnlyEnforcement: readOnly ? "prompt_only" : "force_flag",
       };
     case "copilot":
@@ -757,9 +757,9 @@ export function buildCommand(
             : ["--dangerously-skip-permissions", "--disable-slash-commands"]),
           ...(model ? ["--model", model] : []),
           ...(effort ? ["--effort", effort] : []),
-          "-p",
         ],
-        promptVia: "argv",
+        // Without -p, agy runs its print mode on the prompt it reads from stdin.
+        promptVia: "stdin",
         readOnlyEnforcement: readOnly ? "agy_plan_mode" : "agy_skip_permissions",
       };
     }

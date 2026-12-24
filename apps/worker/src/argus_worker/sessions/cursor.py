@@ -49,7 +49,8 @@ class CursorEngine:
         ]
         if run.model:
             argv += ["--model", run.model]
-        return Command((*argv, run.prompt))
+        # On stdin: Linux caps one argument at 128 KiB, and a task spec can be longer.
+        return Command(tuple(argv), stdin=run.prompt)
 
     def parse(self, result: ExecResult, now: datetime) -> Outcome:
         usage = parse_usage("agent", result.stdout)
