@@ -79,6 +79,7 @@ KEEP_TABLES = (
     "decisions",
     "events",
     "goal_criteria",
+    "goal_cycle_dispatches",
     "goal_cycles",
     "goal_evidence",
     "goal_revisions",

@@ -573,6 +573,10 @@ class TaskCreate(BaseModel):
     # Cap on estimated spend (task cost spec 3.4). Omitted: the task default
     # `task_default_budget_usd`; an explicit null: no budget.
     budget_usd: float | None = Field(default=None, gt=0, le=BUDGET_MAX_USD)
+    # Optional goal link & target criteria (goals spec 3.4): links the created
+    # task atomically as `launched_by_goal` and populates `goal_task_criteria`.
+    goal_id: str | None = Field(default=None, min_length=1, max_length=100)
+    goal_criterion_ids: list[str] = Field(default_factory=list, max_length=100)
 
     @field_validator("input")
     @classmethod

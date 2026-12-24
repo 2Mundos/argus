@@ -1905,6 +1905,13 @@
       },
       "AgentGoalClaim": {
         "properties": {
+          "answered_decisions": {
+            "items": {
+              "$ref": "#/components/schemas/GoalAnsweredDecisionRef"
+            },
+            "title": "Answered Decisions",
+            "type": "array"
+          },
           "cycle_budget": {
             "title": "Cycle Budget",
             "type": "integer"
@@ -12950,6 +12957,63 @@
         "title": "GoalActivate",
         "type": "object"
       },
+      "GoalAnsweredDecisionRef": {
+        "properties": {
+          "answered_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answered At"
+          },
+          "answered_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answered By"
+          },
+          "choice": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Choice"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          },
+          "text": {
+            "default": "",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "question"
+        ],
+        "title": "GoalAnsweredDecisionRef",
+        "type": "object"
+      },
       "GoalBlockingInfo": {
         "properties": {
           "blocking_task_ids": {
@@ -13437,6 +13501,17 @@
               }
             ]
           },
+          "last_cycle_outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Cycle Outcome"
+          },
           "latest_change": {
             "anyOf": [
               {
@@ -13498,6 +13573,23 @@
               }
             ],
             "title": "Pause Reason"
+          },
+          "pending_assessment": {
+            "default": false,
+            "title": "Pending Assessment",
+            "type": "boolean"
+          },
+          "pending_retry_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Retry At"
           },
           "project": {
             "title": "Project",
@@ -14730,6 +14822,17 @@
               }
             ]
           },
+          "last_cycle_outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Cycle Outcome"
+          },
           "latest_change": {
             "anyOf": [
               {
@@ -14784,6 +14887,23 @@
               }
             ],
             "title": "Pause Reason"
+          },
+          "pending_assessment": {
+            "default": false,
+            "title": "Pending Assessment",
+            "type": "boolean"
+          },
+          "pending_retry_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Retry At"
           },
           "project": {
             "title": "Project",
@@ -30140,6 +30260,27 @@
               }
             ]
           },
+          "goal_criterion_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "title": "Goal Criterion Ids",
+            "type": "array"
+          },
+          "goal_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Goal Id"
+          },
           "harness_account": {
             "anyOf": [
               {
@@ -31354,6 +31495,27 @@
                 "type": "null"
               }
             ]
+          },
+          "goal_criterion_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "title": "Goal Criterion Ids",
+            "type": "array"
+          },
+          "goal_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Goal Id"
           },
           "harness_account": {
             "anyOf": [
@@ -39426,7 +39588,7 @@
     },
     "/api/agents/me/goals/claim": {
       "get": {
-        "description": "Long-poll via the in-process event bus for the next pending Automatic\ngoal assessment, reserving one cycle atomically.",
+        "description": "Long-poll via the in-process event bus for the next pending Automatic\ngoal assessment, reserving one cycle atomically. Open to built-in and\nregistered external orchestrator agents.",
         "operationId": "claim_goal_assessment_api_agents_me_goals_claim_get",
         "parameters": [
           {
@@ -42021,6 +42183,65 @@
         "summary": "Run Workspace Cleanup",
         "tags": [
           "fleet"
+        ]
+      }
+    },
+    "/api/goals": {
+      "get": {
+        "description": "List goals across all projects. Set `needs_attention=true` to return\nonly active Automatic goals that have a pending assessment or actionable\nunverified criteria with no work in flight.",
+        "operationId": "list_all_goals_api_goals_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "include_closed",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Closed",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "needs_attention",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Needs Attention",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoalList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List All Goals",
+        "tags": [
+          "goals"
         ]
       }
     },
@@ -45244,6 +45465,16 @@
             "schema": {
               "default": false,
               "title": "Include Closed",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "needs_attention",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Needs Attention",
               "type": "boolean"
             }
           }

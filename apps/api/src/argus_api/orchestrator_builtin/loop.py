@@ -188,7 +188,12 @@ class BuiltinLoop:
 
     async def _goal_turn(self, claim: dict[str, Any]) -> None:
         assert self.deps is not None
-        await goal_turn.run(self.deps, claim)
+        try:
+            await goal_turn.run(self.deps, claim)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.handle.log(f"error: goal turn crashed ({type(exc).__name__})")
 
     async def claim_once(self) -> dict[str, Any] | None:
         """One long poll, given up when the loop is asked to stop."""

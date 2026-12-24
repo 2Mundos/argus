@@ -18,7 +18,7 @@ from argus_api.tasks.continuation_ops import (
     observe,
     update_continuation,
 )
-from argus_api.tasks.create import check_create, create_task
+from argus_api.tasks.create import check_create, create_task, is_replay
 from argus_api.tasks.edit import (
     attempt_definitions,
     attempt_summaries,
@@ -166,6 +166,7 @@ __all__ = [
     "force_accept",
     "get_task",
     "hold_for_runtime",
+    "is_replay",
     "manages_accounts",
     "mark_paused_disk",
     "moot_decisions",

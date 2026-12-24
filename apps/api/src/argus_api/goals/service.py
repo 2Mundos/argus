@@ -152,10 +152,10 @@ async def _sync_cycle_version(
 ) -> None:
     """Keep the active cycle's own fenced version in sync after its own write so
     subsequent writes in the same turn succeed, while any external write still
-    stales the cycle."""
+    stales the cycle. The write also marks the cycle as spent."""
     if cycle is not None:
         await tx.conn.execute(
-            "UPDATE goal_cycles SET goal_version = ? WHERE id = ?",
+            "UPDATE goal_cycles SET goal_version = ?, had_model_spend = 1 WHERE id = ?",
             (new_version, cycle.cycle_id),
         )
 
@@ -1586,6 +1586,80 @@ async def _check_criteria_exist(
         )
 
 
+async def validate_task_goal_link(
+    conn: aiosqlite.Connection,
+    goal_id: str,
+    project: str | None,
+    criterion_ids: list[str],
+) -> list[str]:
+    """Validate optional `goal_id` + `goal_criterion_ids` on `create_task`."""
+    row = await _goal_row(conn, goal_id)
+    if row["state"] in (GoalState.COMPLETED, GoalState.CANCELLED):
+        raise ConflictError(
+            f"cannot link new tasks to a {row['state']} goal",
+            code="invalid_goal_transition",
+        )
+    if project is not None and project != row["project"]:
+        raise ValidationFailedError(
+            f"task project '{project}' does not match goal project '{row['project']}'",
+            code="task_wrong_project",
+        )
+    cids = list(dict.fromkeys(criterion_ids))
+    await _check_criteria_exist(conn, goal_id, cids)
+    return cids
+
+
+async def attach_created_task_to_goal(
+    tx: Tx,
+    goal_id: str,
+    task_id: str,
+    task_project: str,
+    criterion_ids: list[str],
+    actor: str,
+) -> None:
+    """Atomically link a newly created task to a goal as `launched_by_goal`."""
+    row = await _goal_row(tx.conn, goal_id)
+    if task_project != row["project"]:
+        raise ValidationFailedError(
+            f"task {task_id} belongs to project '{task_project}',"
+            f" not '{row['project']}'",
+            code="task_wrong_project",
+        )
+    now = ts(tx.now)
+    await tx.conn.execute(
+        "INSERT OR IGNORE INTO goal_task_links"
+        " (goal_id, task_id, provenance, linked_by, created_at)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (goal_id, task_id, GoalLinkProvenance.LAUNCHED_BY_GOAL, actor, now),
+    )
+    for cid in criterion_ids:
+        await tx.conn.execute(
+            "INSERT OR IGNORE INTO goal_task_criteria (goal_id, task_id, criterion_id)"
+            " VALUES (?, ?, ?)",
+            (goal_id, task_id, cid),
+        )
+    new_version = int(row["version"]) + 1
+    await tx.conn.execute(
+        "UPDATE goals SET version = ?, latest_change = ?, updated_at = ? WHERE id = ?",
+        (new_version, f"Created & linked task {task_id[:8]}", now, goal_id),
+    )
+    if row["state"] == GoalState.ACTIVE and row["mode"] == GoalMode.AUTOMATIC:
+        await cycles.clear_pending_if_handled(tx, goal_id, actor)
+    await record(
+        tx,
+        actor,
+        "goal",
+        goal_id,
+        "goal.task_linked",
+        {
+            "task_id": task_id,
+            "provenance": GoalLinkProvenance.LAUNCHED_BY_GOAL,
+            "criterion_ids": criterion_ids,
+            "revision": row["revision"],
+        },
+    )
+
+
 async def link_task(
     tx: Tx,
     goal_id: str,
@@ -1637,6 +1711,12 @@ async def link_task(
         (new_version, f"Linked task {body.task_id[:8]}", now, goal_id),
     )
     await _sync_cycle_version(tx, cycle, new_version)
+    if (
+        cycle is None
+        and row["state"] == GoalState.ACTIVE
+        and row["mode"] == GoalMode.AUTOMATIC
+    ):
+        await cycles.clear_pending_if_handled(tx, goal_id, caller.actor)
     await record(
         tx,
         caller.actor,
@@ -2104,6 +2184,12 @@ async def escalate_goal(
         (new_version, "Escalated to Inbox for human decision", now, goal_id),
     )
     await _sync_cycle_version(tx, cycle, new_version)
+    if (
+        cycle is None
+        and row["state"] == GoalState.ACTIVE
+        and row["mode"] == GoalMode.AUTOMATIC
+    ):
+        await cycles.clear_pending_if_handled(tx, goal_id, caller.actor)
     await record(
         tx,
         caller.actor,
@@ -2167,26 +2253,63 @@ async def on_decision_answered(
 
 async def list_goals(
     conn: aiosqlite.Connection,
-    project: str,
+    project: str | None,
     caller: Identity,
     *,
     include_closed: bool = False,
+    needs_attention: bool = False,
+    now: datetime,
 ) -> list[GoalSummary]:
     require_goal_reader(caller)
-    await _ensure_project(conn, project)
-    where = ["project = ?"]
-    params: list[Any] = [project]
-    if not include_closed:
+    where: list[str] = []
+    params: list[Any] = []
+    if project is not None:
+        await _ensure_project(conn, project)
+        where.append("project = ?")
+        params.append(project)
+    if needs_attention:
+        where.append("state = 'active'")
+        where.append("mode = 'automatic'")
+        # Someone is on it, a human owes an answer, or a retry is not due yet.
+        where.append(
+            "NOT EXISTS (SELECT 1 FROM goal_cycles c WHERE c.goal_id = goals.id"
+            " AND c.state IN ('reserved', 'running') AND c.reserved_at > ?)"
+        )
+        params.append(ts(now - fencing.GOAL_CYCLE_TIMEOUT))
+        where.append(
+            "NOT EXISTS (SELECT 1 FROM decisions d WHERE d.subject_type = 'goal'"
+            " AND d.subject_id = goals.id AND d.state = 'open')"
+        )
+        where.append(
+            "NOT EXISTS (SELECT 1 FROM goal_pending_assessments p"
+            " WHERE p.goal_id = goals.id AND p.not_before > ?)"
+        )
+        params.append(ts(now))
+    elif not include_closed:
         where.append("state NOT IN ('completed', 'cancelled')")
+    where_clause = f"WHERE {' AND '.join(where)}" if where else ""
     sql = (
-        f"SELECT * FROM goals WHERE {' AND '.join(where)}"  # noqa: S608
+        f"SELECT * FROM goals {where_clause}"  # noqa: S608
         " ORDER BY CASE state"
         "  WHEN 'active' THEN 0 WHEN 'paused' THEN 1 WHEN 'draft' THEN 2"
         "  WHEN 'completed' THEN 3 ELSE 4 END, updated_at DESC, id DESC"
     )
     async with conn.execute(sql, params) as cur:
         rows = list(await cur.fetchall())
-    return [await _build_summary(conn, r) for r in rows]
+    items = [await _build_summary(conn, r) for r in rows]
+    if needs_attention:
+        items = [
+            g
+            for g in items
+            if g.pending_assessment
+            or (
+                g.idle_reason is None
+                and (
+                    g.open_count > 0 or g.needs_review_count > 0 or g.total_criteria > 0
+                )
+            )
+        ]
+    return items
 
 
 async def get_goal_detail(conn: aiosqlite.Connection, goal_id: str) -> GoalDetail:
@@ -2450,6 +2573,29 @@ async def _assemble_core(
             elif verified_count == len(criteria) and criteria:
                 next_action = "All criteria verified — ready to complete"
 
+    async with conn.execute(
+        "SELECT not_before FROM goal_pending_assessments WHERE goal_id = ?",
+        (goal_id,),
+    ) as cur:
+        pending_row = await cur.fetchone()
+    pending_assessment = pending_row is not None
+    pending_retry_at = (
+        datetime.fromisoformat(pending_row["not_before"])
+        if pending_row is not None and pending_row["not_before"]
+        else None
+    )
+    async with conn.execute(
+        "SELECT outcome, state FROM goal_cycles WHERE goal_id = ?"
+        " ORDER BY reserved_at DESC, id DESC LIMIT 1",
+        (goal_id,),
+    ) as cur:
+        last_cycle_row = await cur.fetchone()
+    last_cycle_outcome = (
+        (last_cycle_row["outcome"] or last_cycle_row["state"])
+        if last_cycle_row is not None
+        else None
+    )
+
     summary_source = GoalSource.model_validate_json(row["source_json"])
     summary = GoalSummary(
         id=goal_id,
@@ -2467,6 +2613,9 @@ async def _assemble_core(
         total_criteria=len(criteria),
         cycles_used=int(row["cycles_used"]),
         cycle_budget=int(row["cycle_budget"]),
+        pending_assessment=pending_assessment,
+        pending_retry_at=pending_retry_at,
+        last_cycle_outcome=last_cycle_outcome,
         pause_reason=row["pause_reason"],
         next_action=next_action,
         latest_change=row["latest_change"],

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-04
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 
 # Built-in Orchestrator Runtime
@@ -423,12 +423,16 @@ requires it.
   `GET /agents/me/goals/claim`, runs the turn with `X-Argus-Goal-Cycle` on every
   tool call (excluding `create_task_draft`, `publish_task_drafts`, `run_routine`
   and `force_accept_task`, which the server also refuses with `403
-  goal_turn_restricted`), reports step usage to
+  goal_turn_restricted`), shares quota failover, `auth_rejected` handling, and
+  credential redaction with chat turns, reports step usage to
   `POST /agents/me/goals/{id}/usage` against the shared daily budget, and
-  finishes via `POST /agents/me/goals/{id}/cycles/{cycle_id}/finish`. The compact
-  goal tools (`list_goals`, `get_goal`, `manage_goal`, `review_goal_criterion`)
-  are included in the core tool profile. Both headers are transport metadata
-  from the runtime, never tool arguments the model can set.
+  finishes via `POST /agents/me/goals/{id}/cycles/{cycle_id}/finish` (with
+  retries). The compact goal tools (`list_goals`, `get_goal`, `manage_goal`,
+  `review_goal_criterion`) are included in the core tool profile, and goal turns
+  on `<65k` models also include the artifact, delivery, and task-recovery tools
+  (`list_artifacts`, `read_artifact`, `get_task_delivery`, `retry_task`,
+  `unblock_task`) needed to inspect proof and advance criteria. Both headers are
+  transport metadata from the runtime, never tool arguments the model can set.
 
 ## 3.7 The turn
 

@@ -5,7 +5,7 @@ recovery (docs/specs/goals.spec.md 3.4, 5)."""
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,23 +16,28 @@ from argus_core.goals import (
     AgentGoalClaim,
     AgentGoalCycleFinish,
     CriterionStatus,
+    GoalAnsweredDecisionRef,
     GoalCycleState,
     GoalMode,
     GoalState,
 )
-from argus_core.tasks import TaskState
+from argus_core.tasks import TERMINAL, TaskState
 
 from argus_api.accounts.pricing import load as load_prices
 from argus_api.db import Tx, ts
 from argus_api.decisions import store as decisions
 from argus_api.disk_guard import DiskGuard
-from argus_api.errors import ConflictError, NotFoundError
+from argus_api.errors import ConflictError, ForbiddenError, NotFoundError
 from argus_api.events import record
 from argus_api.goals.fencing import GOAL_CYCLE_TIMEOUT
+from argus_api.orchestrator import SYSTEM_MARKER, agent_system_pool
 from argus_api.settings import service as settings_service
 
 MAX_TURNS_KEY = "orchestrator.max_concurrent_turns"
 REPEATED_FAILURE_THRESHOLD = 2
+PRE_SPEND_BACKOFF_S = (30, 120, 300)
+MAX_PRE_SPEND_RETRIES = len(PRE_SPEND_BACKOFF_S)
+_TERMINAL_STATE_VALUES = tuple(s.value for s in TERMINAL)
 
 
 async def queue_assessment(
@@ -41,10 +46,13 @@ async def queue_assessment(
     reason: str,
     *,
     actor: str = "system",
+    not_before: datetime | None = None,
+    retry_count: int = 0,
 ) -> bool:
     """Persist a pending assessment for an active Automatic goal and emit an
-    event so the in-process event bus wakes the claim loop. Combines pending
-    reasons into one row."""
+    event so the in-process event bus wakes claimers and `wait_for_events`.
+    Combines pending reasons into one row. Fresh events clear any retry backoff,
+    and a retry (`not_before`) never delays an event that is already due."""
     async with tx.conn.execute(
         "SELECT state, mode, revision FROM goals WHERE id = ?", (goal_id,)
     ) as cur:
@@ -56,8 +64,10 @@ async def queue_assessment(
     ):
         return False
     now = ts(tx.now)
+    nb_str = ts(not_before) if not_before is not None else None
     async with tx.conn.execute(
-        "SELECT reasons_json FROM goal_pending_assessments WHERE goal_id = ?",
+        "SELECT reasons_json, not_before FROM goal_pending_assessments"
+        " WHERE goal_id = ?",
         (goal_id,),
     ) as cur:
         existing = await cur.fetchone()
@@ -65,17 +75,21 @@ async def queue_assessment(
         reasons: list[str] = json.loads(existing["reasons_json"])
         if reason not in reasons:
             reasons.append(reason)
+        if existing["not_before"] is None:
+            nb_str = None
         await tx.conn.execute(
-            "UPDATE goal_pending_assessments SET reasons_json = ?, updated_at = ?"
+            "UPDATE goal_pending_assessments"
+            " SET reasons_json = ?, updated_at = ?, not_before = ?, retry_count = ?"
             " WHERE goal_id = ?",
-            (json.dumps(reasons), now, goal_id),
+            (json.dumps(reasons), now, nb_str, retry_count, goal_id),
         )
     else:
         reasons = [reason]
         await tx.conn.execute(
-            "INSERT INTO goal_pending_assessments (goal_id, reasons_json, queued_at, updated_at)"
-            " VALUES (?, ?, ?, ?)",
-            (goal_id, json.dumps(reasons), now, now),
+            "INSERT INTO goal_pending_assessments"
+            " (goal_id, reasons_json, queued_at, updated_at, not_before, retry_count)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (goal_id, json.dumps(reasons), now, now, nb_str, retry_count),
         )
     await record(
         tx,
@@ -83,7 +97,12 @@ async def queue_assessment(
         "goal",
         goal_id,
         "goal.assessment_queued",
-        {"reason": reason, "reasons": reasons, "revision": row["revision"]},
+        {
+            "reason": reason,
+            "reasons": reasons,
+            "revision": row["revision"],
+            "not_before": nb_str,
+        },
     )
     return True
 
@@ -94,13 +113,54 @@ async def clear_pending(tx: Tx, goal_id: str) -> None:
     )
 
 
+async def clear_pending_if_handled(tx: Tx, goal_id: str, actor: str) -> None:
+    """Clear a pending assessment when an orchestrator advances an active
+    Automatic goal outside a live cycle. It stays when anyone else acted, or when
+    no linked work or open decision is left to wake the goal again."""
+    if not actor.startswith("agent:"):
+        return
+    if not any(await _has_work_or_blocker_to_wait_for(tx.conn, goal_id)):
+        return
+    live = ts(tx.now - GOAL_CYCLE_TIMEOUT)
+    async with tx.conn.execute(
+        "SELECT 1 FROM goal_cycles WHERE goal_id = ?"
+        " AND state IN ('reserved', 'running') AND reserved_at > ? LIMIT 1",
+        (goal_id, live),
+    ) as cur:
+        if await cur.fetchone() is not None:
+            return
+    await clear_pending(tx, goal_id)
+
+
 async def live_goal_cycle_count(conn: aiosqlite.Connection, now: datetime) -> int:
-    """Number of currently live goal cycles (shares `orchestrator.max_concurrent_turns`)."""
+    """Live goal cycles of the built-in orchestrator, which share
+    `orchestrator.max_concurrent_turns` with its chat turns."""
     live = ts(now - GOAL_CYCLE_TIMEOUT)
     async with conn.execute(
-        "SELECT count(*) FROM goal_cycles"
-        " WHERE state IN ('reserved', 'running') AND reserved_at > ?",
-        (live,),
+        "SELECT count(*) FROM goal_cycles c"
+        " JOIN agents a ON a.id = c.agent_id"
+        " JOIN instances i ON i.id = a.instance_id"
+        " JOIN pools p ON p.name = i.pool AND p.system = ?"
+        " WHERE c.state IN ('reserved', 'running') AND c.reserved_at > ?",
+        (SYSTEM_MARKER, live),
+    ) as cur:
+        row = await cur.fetchone()
+    return int(row[0]) if row else 0
+
+
+async def _turns_in_flight(
+    conn: aiosqlite.Connection, now: datetime, agent_id: str
+) -> int:
+    """What counts against `agent_id`'s concurrency cap: chat turns and goal
+    cycles for the built-in orchestrator, its own cycles for an external one."""
+    if await agent_system_pool(conn, agent_id) == SYSTEM_MARKER:
+        return await _live_chat_turn_count(conn, now) + await live_goal_cycle_count(
+            conn, now
+        )
+    async with conn.execute(
+        "SELECT count(*) FROM goal_cycles WHERE agent_id = ?"
+        " AND state IN ('reserved', 'running') AND reserved_at > ?",
+        (agent_id, ts(now - GOAL_CYCLE_TIMEOUT)),
     ) as cur:
         row = await cur.fetchone()
     return int(row[0]) if row else 0
@@ -131,46 +191,53 @@ async def _max_concurrent_turns(conn: aiosqlite.Connection, path: Path) -> int:
 
 
 async def _next_claimable_goal(
-    conn: aiosqlite.Connection, now: datetime, path: Path
+    conn: aiosqlite.Connection, now: datetime, path: Path, agent_id: str
 ) -> aiosqlite.Row | None:
     """Oldest pending assessment on an active Automatic goal that has no live
-    cycle and no open human goal decision, respecting the shared concurrency cap."""
+    cycle and no open human goal decision, respecting the agent's concurrency cap."""
     limit = await _max_concurrent_turns(conn, path)
-    in_flight = await _live_chat_turn_count(conn, now) + await live_goal_cycle_count(
-        conn, now
-    )
-    if in_flight >= limit:
+    if await _turns_in_flight(conn, now, agent_id) >= limit:
         return None
     live = ts(now - GOAL_CYCLE_TIMEOUT)
+    now_str = ts(now)
     async with conn.execute(
         "SELECT p.goal_id, p.reasons_json, g.version, g.revision,"
         " g.cycles_used, g.cycle_budget, g.title"
         " FROM goal_pending_assessments p"
         " JOIN goals g ON g.id = p.goal_id"
         " WHERE g.state = 'active' AND g.mode = 'automatic'"
+        " AND (p.not_before IS NULL OR p.not_before <= ?)"
         " AND NOT EXISTS (SELECT 1 FROM goal_cycles c WHERE c.goal_id = g.id"
         "   AND c.state IN ('reserved', 'running') AND c.reserved_at > ?)"
         " AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.subject_type = 'goal'"
         "   AND d.subject_id = g.id AND d.state = 'open')"
         " ORDER BY p.queued_at, p.goal_id LIMIT 1",
-        (live,),
+        (now_str, live),
     ) as cur:
         return await cur.fetchone()
 
 
 async def has_claimable_goal(
-    conn: aiosqlite.Connection, now: datetime, path: Path
+    conn: aiosqlite.Connection, now: datetime, path: Path, agent_id: str
 ) -> bool:
-    """Read-only pre-check so idle polls do not take the writer lock."""
+    """Read-only pre-check so idle polls do not take the writer lock. A stale
+    cycle counts: the claim is what expires it."""
     from argus_api.conversations.service import daily_cap_reached
 
+    async with conn.execute(
+        "SELECT 1 FROM goal_cycles"
+        " WHERE state IN ('reserved', 'running') AND reserved_at <= ? LIMIT 1",
+        (ts(now - GOAL_CYCLE_TIMEOUT),),
+    ) as cur:
+        if await cur.fetchone() is not None:
+            return True
     if await daily_cap_reached(conn, now, path):
         return False
-    return await _next_claimable_goal(conn, now, path) is not None
+    return await _next_claimable_goal(conn, now, path, agent_id) is not None
 
 
 async def expire_stale_cycles(tx: Tx) -> None:
-    """Release reserved cycles that never spent model tokens and abort timed-out
+    """Release and requeue cycles that never spent model tokens and abort timed-out
     running cycles (goals spec 3.4 #4)."""
     cutoff = ts(tx.now - GOAL_CYCLE_TIMEOUT)
     async with tx.conn.execute(
@@ -206,7 +273,7 @@ async def recover_interrupted_cycles(tx: Tx) -> None:
             goal_version=row["goal_version"],
             had_model_spend=bool(row["had_model_spend"]),
             reason="Interrupted by Argus restart after model spend",
-            requeue_if_released=True,
+            retry_backoff=False,
         )
 
 
@@ -218,7 +285,7 @@ async def _settle_interrupted_cycle(
     goal_version: int,
     had_model_spend: bool,
     reason: str,
-    requeue_if_released: bool = False,
+    retry_backoff: bool = True,
 ) -> None:
     now = ts(tx.now)
     if not had_model_spend:
@@ -240,7 +307,15 @@ async def _settle_interrupted_cycle(
             "goal.cycle_released",
             {"cycle_id": cycle_id, "reason": "interrupted_before_model_step"},
         )
-        if requeue_if_released:
+        if retry_backoff:
+            await _retry_released_cycle(
+                tx,
+                cycle_id=cycle_id,
+                goal_id=goal_id,
+                goal_version=goal_version,
+                summary="goal cycle timed out",
+            )
+        else:
             await queue_assessment(tx, goal_id, "recovered_after_restart")
         return
     await tx.conn.execute(
@@ -250,6 +325,36 @@ async def _settle_interrupted_cycle(
     )
     await _pause_goal_internal(
         tx, goal_id, reason=reason, actor="system", expected_version=goal_version
+    )
+
+
+async def _retry_released_cycle(
+    tx: Tx, *, cycle_id: str, goal_id: str, goal_version: int, summary: str
+) -> None:
+    """Requeue a released cycle's goal with backoff, or pause it past the cap."""
+    consecutive = await _consecutive_released_cycles(tx.conn, goal_id, goal_version)
+    if consecutive > MAX_PRE_SPEND_RETRIES:
+        reason = (
+            f"Paused after {consecutive} failed cycle starts"
+            f" ({summary or 'orchestrator unavailable'})"
+        )
+        await _pause_goal_internal(
+            tx,
+            goal_id,
+            reason=reason[:500],
+            actor="system",
+            expected_version=goal_version,
+        )
+        return
+    # 0 when another write moved the cycle's goal on: retry at the first step.
+    step = min(max(consecutive, 1), len(PRE_SPEND_BACKOFF_S)) - 1
+    await queue_assessment(
+        tx,
+        goal_id,
+        f"retry_after_abort:{cycle_id[:8]}",
+        actor="system",
+        not_before=tx.now + timedelta(seconds=PRE_SPEND_BACKOFF_S[step]),
+        retry_count=consecutive,
     )
 
 
@@ -305,7 +410,7 @@ async def claim_next_goal(
         # Never burn a cycle when the daily budget is already exhausted.
         return None
     while True:
-        candidate = await _next_claimable_goal(tx.conn, tx.now, path)
+        candidate = await _next_claimable_goal(tx.conn, tx.now, path, agent_id)
         if candidate is None:
             return None
         goal_id = candidate["goal_id"]
@@ -355,14 +460,90 @@ async def claim_next_goal(
             },
         )
         detail = await goals_service.get_goal_detail(tx.conn, goal_id)
+        answered = await _recent_answered_decisions(tx.conn, goal_id)
         return AgentGoalClaim(
             cycle_id=cycle_id,
             goal=detail,
             goal_version=candidate["version"],
             pending_reasons=reasons,
+            answered_decisions=answered,
             cycle_number=cycle_number,
             cycle_budget=candidate["cycle_budget"],
         )
+
+
+async def _recent_answered_decisions(
+    conn: aiosqlite.Connection, goal_id: str, *, limit: int = 5
+) -> list[GoalAnsweredDecisionRef]:
+    async with conn.execute(
+        "SELECT id, question, answer_choice, answer_text, decided_by, decided_at"
+        " FROM decisions"
+        " WHERE subject_type = 'goal' AND subject_id = ? AND state = 'answered'"
+        " ORDER BY decided_at DESC, id DESC LIMIT ?",
+        (goal_id, limit),
+    ) as cur:
+        rows = list(await cur.fetchall())
+    return [
+        GoalAnsweredDecisionRef(
+            id=r["id"],
+            question=r["question"],
+            choice=r["answer_choice"],
+            text=str(r["answer_text"] or ""),
+            answered_by=r["decided_by"],
+            answered_at=datetime.fromisoformat(r["decided_at"])
+            if r["decided_at"]
+            else None,
+        )
+        for r in rows
+    ]
+
+
+async def _consecutive_released_cycles(
+    conn: aiosqlite.Connection, goal_id: str, goal_version: int
+) -> int:
+    async with conn.execute(
+        "SELECT state FROM goal_cycles"
+        " WHERE goal_id = ? AND goal_version = ?"
+        " ORDER BY reserved_at DESC, id DESC LIMIT ?",
+        (goal_id, goal_version, MAX_PRE_SPEND_RETRIES + 2),
+    ) as cur:
+        rows = list(await cur.fetchall())
+    count = 0
+    for r in rows:
+        if r["state"] == GoalCycleState.RELEASED:
+            count += 1
+        else:
+            break
+    return count
+
+
+async def _has_work_or_blocker_to_wait_for(
+    conn: aiosqlite.Connection, goal_id: str
+) -> tuple[bool, bool]:
+    """Return `(has_non_terminal_tasks, has_open_goal_decision)`."""
+    marks = ",".join("?" * len(_TERMINAL_STATE_VALUES))
+    async with conn.execute(
+        f"SELECT 1 FROM goal_task_links l JOIN tasks t ON t.id = l.task_id"  # noqa: S608
+        f" WHERE l.goal_id = ? AND t.state NOT IN ({marks}) LIMIT 1",
+        (goal_id, *_TERMINAL_STATE_VALUES),
+    ) as cur:
+        has_work = await cur.fetchone() is not None
+    has_decision = bool(await decisions.open_ids(conn, "goal", goal_id))
+    return has_work, has_decision
+
+
+async def _answered_linked_task_decision(
+    conn: aiosqlite.Connection, goal_id: str, actor: str, since: str
+) -> bool:
+    """Whether `actor` answered a decision of one of the goal's tasks since then:
+    progress, whatever tool or transport it used (goals spec 3.4 #4)."""
+    async with conn.execute(
+        "SELECT 1 FROM decisions d JOIN goal_task_links l ON l.task_id = d.subject_id"
+        " WHERE d.subject_type = 'task' AND l.goal_id = ? AND d.state = 'answered'"
+        " AND d.decided_by = ? AND d.decided_at >= ? LIMIT 1",
+        (goal_id, actor, since),
+    ) as cur:
+        return await cur.fetchone() is not None
 
 
 async def record_goal_step_usage(
@@ -442,6 +623,11 @@ async def finish_goal_cycle(
         cycle = await cur.fetchone()
     if cycle is None:
         raise NotFoundError(f"goal cycle not found: {cycle_id}")
+    if cycle["agent_id"] != agent_id:
+        raise ForbiddenError(
+            f"goal cycle {cycle_id} was reserved by another agent",
+            code="not_cycle_owner",
+        )
     if cycle["state"] not in (GoalCycleState.RESERVED, GoalCycleState.RUNNING):
         raise ConflictError(
             f"goal cycle {cycle_id} is already {cycle['state']}",
@@ -484,11 +670,46 @@ async def finish_goal_cycle(
                 actor=actor,
                 expected_version=cycle["goal_version"],
             )
+            return
+        await _retry_released_cycle(
+            tx,
+            cycle_id=cycle_id,
+            goal_id=goal_id,
+            goal_version=int(cycle["goal_version"]),
+            summary=body.summary,
+        )
         return
+
+    async with tx.conn.execute(
+        "SELECT state, version, revision, cycles_used, cycle_budget FROM goals WHERE id = ?",
+        (goal_id,),
+    ) as cur:
+        goal = await cur.fetchone()
+    same_version = goal is not None and goal["version"] == cycle["goal_version"]
+
+    effective_outcome = body.outcome
+    should_pause_no_progress = False
+    if (
+        same_version
+        and goal["state"] == GoalState.ACTIVE
+        and body.no_progress
+        and body.outcome not in ("paused", "aborted")
+    ):
+        has_work, has_decision = await _has_work_or_blocker_to_wait_for(
+            tx.conn, goal_id
+        )
+        if has_decision:
+            effective_outcome = "blocked"
+        elif has_work:
+            effective_outcome = "waiting"
+        else:
+            should_pause_no_progress = not await _answered_linked_task_decision(
+                tx.conn, goal_id, f"agent:{agent_id}", cycle["reserved_at"]
+            )
 
     final_state = (
         GoalCycleState.ABORTED
-        if body.outcome == "aborted"
+        if effective_outcome == "aborted"
         else GoalCycleState.COMPLETED
     )
     await tx.conn.execute(
@@ -498,7 +719,7 @@ async def finish_goal_cycle(
         (
             final_state,
             int(had_spend),
-            body.outcome,
+            effective_outcome,
             body.summary or None,
             body.failure_criterion_id,
             body.failure_class,
@@ -506,13 +727,6 @@ async def finish_goal_cycle(
             cycle_id,
         ),
     )
-
-    async with tx.conn.execute(
-        "SELECT state, version, revision, cycles_used, cycle_budget FROM goals WHERE id = ?",
-        (goal_id,),
-    ) as cur:
-        goal = await cur.fetchone()
-    same_version = goal is not None and goal["version"] == cycle["goal_version"]
 
     if same_version and goal["state"] == GoalState.ACTIVE:
         if body.summary:
@@ -537,7 +751,7 @@ async def finish_goal_cycle(
                 actor=actor,
             )
 
-        if body.outcome == "aborted":
+        if effective_outcome == "aborted":
             await _pause_goal_internal(
                 tx,
                 goal_id,
@@ -547,7 +761,7 @@ async def finish_goal_cycle(
                 actor=actor,
                 expected_version=cycle["goal_version"],
             )
-        elif body.outcome == "paused" or body.no_progress:
+        elif effective_outcome == "paused" or should_pause_no_progress:
             await _pause_goal_internal(
                 tx,
                 goal_id,
@@ -566,7 +780,7 @@ async def finish_goal_cycle(
         {
             "cycle_id": cycle_id,
             "cycle_number": cycle["cycle_number"],
-            "outcome": body.outcome,
+            "outcome": effective_outcome,
             "summary": body.summary[:300] if body.summary else None,
             "dispatched_task_id": cycle["dispatched_task_id"],
             "revision": cycle["goal_revision"],
@@ -723,9 +937,22 @@ async def on_linked_task_transition(
                 failure_class=str(error_class),
             )
         if link["state"] == GoalState.ACTIVE and link["mode"] == GoalMode.AUTOMATIC:
-            await queue_assessment(
-                tx, goal_id, f"task:{task_id}:{new_state.value}", actor="system"
-            )
+            should_queue = True
+            if new_state is TaskState.BLOCKED:
+                # Avoid racing the inbox/Updates loop on orchestrator-audience
+                # task decisions; the goal wakes once the task transitions.
+                async with tx.conn.execute(
+                    "SELECT 1 FROM decisions WHERE subject_type = 'task'"
+                    " AND subject_id = ? AND state = 'open'"
+                    " AND audience IN ('orchestrator', 'any') LIMIT 1",
+                    (task_id,),
+                ) as cur:
+                    if await cur.fetchone() is not None:
+                        should_queue = False
+            if should_queue:
+                await queue_assessment(
+                    tx, goal_id, f"task:{task_id}:{new_state.value}", actor="system"
+                )
 
 
 async def _check_repeated_task_failure(

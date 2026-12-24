@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-21
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 
 # Goals
@@ -192,49 +192,92 @@ returns it to `draft`; reopening a previously active cancelled goal or a
 completed goal returns it to `paused`.
 
 **Track only** lets admins and external orchestrators link work, assess
-evidence and close the goal without spending model turns. **Automatic**
-explicitly delegates continuation to the
-[internal orchestrator](internal-orchestrator.spec.md). Show and confirm the
-required finite cycle budget before activation (default `6`, bounds `1`–`50`).
-Admins can switch modes or extend the budget while paused (or extend when
-exhausted). Existing goals keep their history when automation is disabled.
+evidence and close the goal manually without queuing automatic assessments.
+**Automatic** explicitly delegates autonomous continuation to orchestrators—both
+the [internal orchestrator](internal-orchestrator.spec.md) and any external
+`orchestrator`-scoped agent. Show and confirm the required finite cycle budget
+before activation (default `6`, bounds `1`–`50`). Admins can switch modes or
+extend the budget while paused (or extend when exhausted). Existing goals keep
+their history when automation is disabled.
 
-1. On activation, resume, or a relevant change to linked work, evidence or a
-   resolved Inbox decision on the goal, persist a pending assessment and notify
-   the in-process event bus. Combine pending changes into one assessment. Wait
-   for a change when linked work is underway. Never poll a model for progress.
-2. **Goal-turn transport and enforcement:** the built-in orchestrator claims
-   pending goal assessments through a dedicated agent claim route (using only
-   public REST/MCP contracts, never direct DB or service calls) and executes
-   each turn with a server-issued cycle context header (`X-Argus-Goal-Cycle`,
-   analogous to `X-Argus-Chat-Turn`). Per-step model spend counts against
+1. On activation, resume, or a relevant change to linked work (terminal
+   `succeeded`/`failed`/`cancelled`, or `blocked` when no `orchestrator`- or
+   `any`-audience task decision is already open for the inbox loop), evidence,
+   or a resolved Inbox decision on the goal, persist a pending assessment and
+   emit `goal.assessment_queued` on the in-process event bus. Combine pending
+   changes into one assessment. Wait for a change when linked work is underway.
+   Never poll a model for progress. Tasks entering `in_review` or `blocked` on
+   an orchestrator decision remain in the normal inbox flow; once resolved and
+   the task transitions, the goal wakes cleanly without racing `Updates`.
+2. **Goal-turn transport and enforcement:** any registered `orchestrator`-role
+   agent (built-in or external) may claim pending `Automatic` goal assessments
+   through `GET /api/agents/me/goals/claim` and finish them via
+   `POST /api/agents/me/goals/{id}/cycles/{cycle_id}/finish`, executing each
+   turn with the server-issued cycle context header (`X-Argus-Goal-Cycle`,
+   analogous to `X-Argus-Chat-Turn`). Only the agent that reserved a cycle may
+   use or finish it (`403`). External orchestrators connected via MCP
+   may also discover active `Automatic` goals needing attention via
+   `GET /api/goals?needs_attention=true` (`list_goals(needs_attention=True)`,
+   which leaves out goals with a live cycle, an open goal decision or a retry
+   that is not due yet),
+   wake on `goal.assessment_queued` through `wait_for_events(inbox=true)`, and
+   advance the goal directly. Their action outside a live cycle clears the
+   pending assessment only when linked work in flight or an open goal decision
+   is left to wake the goal; an admin's action never clears it. Built-in per-step model spend
+   (`POST /api/agents/me/goals/{id}/usage`) counts against
    `orchestrator.daily_budget_usd`, attributes to the Orchestrator row in Cost,
-   and shares `orchestrator.max_concurrent_turns`.
+   and built-in cycles share `orchestrator.max_concurrent_turns` with its chat
+   turns. Each external agent may hold that many cycles of its own, which never
+   take a chat slot.
 3. Reserve one cycle before starting a goal turn. Assess the evidence, record
-   verdicts and choose one next action: complete the goal, wait for existing
-   work, open a `human` goal decision in Inbox, or dispatch at most one
-   ordinary task for a specific gap. Reuse matching work. Check for completion
-   before spending another cycle. During a goal turn, the API enforces the
-   single-dispatch cap server-side across every work-creating or work-releasing
-   path: `create_task` is capped at 1 per cycle and deduplicated by
-   `(goal_id, cycle_id)`; `retry_task` and `unblock_task` count toward that
-   same cap and are restricted to tasks already linked to the goal;
-   `create_task_draft`, `publish_task_drafts`, `run_routine` and
+   verdicts and choose the next actions: complete the goal, wait for existing
+   work, answer blocking task decisions, open a `human` goal decision in Inbox,
+   or dispatch up to `5` independent ordinary tasks (`MAX_DISPATCHES_PER_CYCLE`)
+   for distinct open gaps. Reuse matching work and link created tasks directly
+   to target `criterion_ids` (`goal_id` / `goal_criterion_ids` on `create_task`,
+   or on a task draft, which links when it is published; an `Idempotency-Key`
+   replay changes nothing on the goal)
+   so deviation review and repeated-failure tracking apply from creation. Check
+   for completion before spending another cycle. During a goal turn, the API
+   enforces the per-cycle dispatch cap (`5`) server-side across every
+   work-creating or work-releasing path: `create_task` is deduplicated by
+   `(goal_id, cycle_id, digest)` across retries; `retry_task` and `unblock_task`
+   count toward that same cap and are restricted to tasks already linked to the
+   goal; `create_task_draft`, `publish_task_drafts`, `run_routine` and
    `force_accept_task` are refused with `403 goal_turn_restricted`.
-4. **Budget, failure and interruption limits:** pause with a visible reason if
-   the next turn would exceed the cycle budget, the orchestrator is
-   unavailable, or a turn finds no new evidence, actionable gap or event to
-   wait for. If a reserved cycle aborts before any model step (for example
-   daily budget already exhausted, no account available, or process restart
-   before execution), release the reservation instead of burning a cycle; if it
-   aborts after model spend, keep the cycle consumed and pause with the
-   interruption reason. A repeated unchanged failure—2 consecutive attempts or
-   cycles failing on the same criterion with the same failure class and no new
-   evidence or scope revision—opens a `human` decision and pauses automatic
-   dispatch until resolved. Answering an open goal decision wakes the active
-   goal through the pending-assessment queue. The cycle limit bounds
-   assessments and dispatches, not total worker spend; existing spend limits,
-   retries and approval policies apply.
+4. **Budget, waiting, failure and interruption limits:**
+   - **Waiting is not no-progress:** a cycle that leaves the goal with
+     non-terminal linked tasks (`idle_reason: "waiting"`), an open blocking
+     decision (`idle_reason: "blocked"`), or that answered a linked task
+     decision (`answer_decision` / `answer_decisions`) must never auto-pause as
+     `no_progress`. Pause for `no_progress` only when no linked work is
+     in-flight, no blocking decision is open, and the cycle took no actionable
+     step.
+   - **Budget & interruption:** pause with a visible reason if the next turn
+     would exceed the cycle budget, the daily orchestrator budget is reached
+     mid-turn, or a permanent configuration error prevents execution. If a
+     reserved cycle aborts before any model step due to a transient error,
+     quota limit, timeout or process restart, release the reservation instead of
+     burning a cycle **and requeue** the pending assessment with bounded
+     backoff (30 s, 2 min, 5 min); after 3 consecutive pre-spend aborts, pause
+     the goal with the failure reason instead of looping forever. The backoff
+     never delays an event that arrived during the cycle. Any write made under
+     the cycle header (a dispatch, evidence, a verdict, a link, an escalation)
+     counts as model spend, so a cycle that did work is never refunded. If it aborts
+     after model spend, keep the cycle consumed and pause with the interruption
+     reason. An explicit `paused` or `aborted` outcome is kept even when work is
+     in flight. A built-in turn that escalated before reaching the daily budget
+     finishes as `blocked`, because pausing would cancel its question. Built-in
+     goal turns share the same quota failover, `auth_rejected`
+     handling, and credential redaction as chat turns.
+   - **Repeated failure:** 2 consecutive attempts or cycles failing on the same
+     criterion with the same failure class and no new evidence or scope
+     revision opens a `human` decision and pauses automatic dispatch until
+     resolved. Answering an open goal decision records the answer in goal
+     history, delivers it to the next goal turn prompt, and wakes the active
+     goal through the pending-assessment queue. The cycle limit bounds
+     assessments and dispatches, not total worker spend; existing spend limits,
+     retries and approval policies apply.
 
 **Pause** stops new automatic decisions and dispatches. Already created tasks
 follow their own lifecycle and remain linked with their controls. **Resume**
@@ -268,8 +311,6 @@ evidence. A paused or cancelled goal never wakes itself.
 - Should a later merged commit touching the cited spec or code path
   automatically mark previously verified criteria as needing re-verification
   (based on `tested_revision`), or remain an explicit manager revocation?
-- Should external orchestrators later be able to claim pending goal cycles
-  through the same agent claim route as the built-in orchestrator?
 
 # 5. Constraints
 
@@ -290,9 +331,10 @@ evidence. A paused or cancelled goal never wakes itself.
   across all active worker engines (Claude, Codex, Cursor, Antigravity/`agy`,
   Muse, custom, local and opt-in `dsh`; Copilot is retired and never leased,
   [engines](engines.spec.md)). **Automatic** continuation runs on the built-in
-  orchestrator and requires a built-in-capable account (`anthropic` API key,
+  orchestrator (which requires a built-in-capable account: `anthropic` API key,
   `openai` API key, `custom` or `local`,
-  [built-in orchestrator](builtin-orchestrator.spec.md) §3.4).
+  [built-in orchestrator](builtin-orchestrator.spec.md) §3.4) or on any
+  external `orchestrator`-scoped agent connected over REST/MCP.
 
 # 6. Implementation Consequences
 
@@ -319,11 +361,15 @@ evidence. A paused or cancelled goal never wakes itself.
    External orchestrators use the same tracking operations without a hosted
    chat.
 3. **Bounded automatic continuation.** Add durable cycle reservations, wake
-   handling, the goal-assessment claim route, `X-Argus-Goal-Cycle` fencing and
-   server-side enforcement of the single-dispatch cap across all work-creating
-   and work-releasing routes. Update
-   [built-in orchestrator](builtin-orchestrator.spec.md) for goal turns and
-   expose **Automatic** only once enforcement is active.
+   handling, the goal-assessment claim route (open to built-in and registered
+   external orchestrator agents), cross-project discovery (`GET /api/goals`),
+   `wait_for_events(inbox=true)` waking on `goal.assessment_queued`,
+   `X-Argus-Goal-Cycle` fencing, per-cycle bounded multi-dispatch (cap `5`)
+   with atomic `goal_criterion_ids` linking, pre-spend abort requeue with
+   backoff, and shared failover/auth/redaction in `goal_turn.py`. Update
+   [built-in orchestrator](builtin-orchestrator.spec.md) (§3.6),
+   [MCP operations](mcp-operations.spec.md) (§3.3), and the
+   `argus-orchestrator` skill.
 
 ## Verification boundary
 
@@ -331,5 +377,5 @@ evidence. A paused or cancelled goal never wakes itself.
   - `uv run pytest apps/api/tests/test_goals.py apps/api/tests/test_goals_automatic.py apps/api/tests/test_builtin_orchestrator.py apps/api/tests/test_task_graph.py`
   - `pnpm --filter @argus/dashboard typecheck` and `pnpm --filter @argus/dashboard test`
   - `make check`, `make tool-tokens`, `python3 scripts/check_specs.py`, `python3 scripts/validate_docs.py`, `make language-lint`
-- Verified: unit and integration tests covering `global` refusal, worker/orchestrator/admin §3.5 scope checks on REST and MCP, bounded forge file-and-ref reading (`PrChecker.read_markdown_file`) with path validation and 256 KiB cap, deterministic Markdown extraction and inspection-task fallback, compare-with-latest diff, scope revisions and verification carry-forward, typed evidence and verdict gates (including bare `response`-deliverable refusal, task `succeeded` gate, and `human_only` admin gate), completion and reopen, Inbox `goal:<project>` decisions, task-graph `goal_id` anchor, task detail back-links, automatic cycle coalescing, `X-Argus-Goal-Cycle` fencing, single-dispatch cap and deduplication, `403 goal_turn_restricted` routes, restart recovery before vs after spend, cycle budget exhaustion, repeated unchanged failure escalation, and dashboard Goals list, detail, coverage strip, graph focus, and routing.
+- Verified: unit and integration tests covering `global` refusal, worker/orchestrator/admin §3.5 scope checks on REST and MCP, bounded forge file-and-ref reading (`PrChecker.read_markdown_file`) with path validation and 256 KiB cap, deterministic Markdown extraction and inspection-task fallback, compare-with-latest diff, scope revisions and verification carry-forward, typed evidence and verdict gates (including bare `response`-deliverable refusal, task `succeeded` gate, and `human_only` admin gate), completion and reopen, Inbox `goal:<project>` decisions, task-graph `goal_id` anchor, task detail back-links, automatic cycle coalescing, `X-Argus-Goal-Cycle` fencing, multi-dispatch cap (5/cycle) and digest deduplication, atomic `goal_id`/`goal_criterion_ids` task linking, `403 goal_turn_restricted` routes, restart recovery before vs after spend, pre-spend abort requeue with backoff and retry cap, waiting vs `no_progress` guard, `answer_decision` progress tracking, `goal_turn.py` end-to-end built-in loop (activation → dispatch → completion, quota failover, answered-decision context, `<65k` core profile tools), external orchestrator cross-project `list_goals(needs_attention=True)` + `wait_for_events(inbox=True)` flow, cycle budget exhaustion, repeated unchanged failure escalation, and dashboard Goals list, detail, coverage strip, graph focus, and routing.
 - Not verified: live production forge repositories or live cloud model calls during automatic goal cycles.

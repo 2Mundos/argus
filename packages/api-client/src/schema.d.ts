@@ -930,7 +930,8 @@ export interface paths {
         /**
          * Claim Goal Assessment
          * @description Long-poll via the in-process event bus for the next pending Automatic
-         *     goal assessment, reserving one cycle atomically.
+         *     goal assessment, reserving one cycle atomically. Open to built-in and
+         *     registered external orchestrator agents.
          */
         get: operations["claim_goal_assessment_api_agents_me_goals_claim_get"];
         put?: never;
@@ -1829,6 +1830,28 @@ export interface paths {
          *     valid archive root.
          */
         post: operations["run_workspace_cleanup_api_fleet_workspace_cleanup_run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List All Goals
+         * @description List goals across all projects. Set `needs_attention=true` to return
+         *     only active Automatic goals that have a pending assessment or actionable
+         *     unverified criteria with no work in flight.
+         */
+        get: operations["list_all_goals_api_goals_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -5407,6 +5430,8 @@ export interface components {
         };
         /** AgentGoalClaim */
         AgentGoalClaim: {
+            /** Answered Decisions */
+            answered_decisions?: components["schemas"]["GoalAnsweredDecisionRef"][];
             /** Cycle Budget */
             cycle_budget: number;
             /** Cycle Id */
@@ -9579,6 +9604,24 @@ export interface components {
             expected_version: number;
             mode?: components["schemas"]["GoalMode"] | null;
         };
+        /** GoalAnsweredDecisionRef */
+        GoalAnsweredDecisionRef: {
+            /** Answered At */
+            answered_at?: string | null;
+            /** Answered By */
+            answered_by?: string | null;
+            /** Choice */
+            choice?: string | null;
+            /** Id */
+            id: string;
+            /** Question */
+            question: string;
+            /**
+             * Text
+             * @default
+             */
+            text?: string;
+        };
         /** GoalBlockingInfo */
         GoalBlockingInfo: {
             /** Blocking Task Ids */
@@ -9726,6 +9769,8 @@ export interface components {
             /** Id */
             id: string;
             idle_reason?: components["schemas"]["IdleReason"] | null;
+            /** Last Cycle Outcome */
+            last_cycle_outcome?: string | null;
             /** Latest Change */
             latest_change?: string | null;
             mode: components["schemas"]["GoalMode"];
@@ -9741,6 +9786,13 @@ export interface components {
             origin_conversation_id?: string | null;
             /** Pause Reason */
             pause_reason?: string | null;
+            /**
+             * Pending Assessment
+             * @default false
+             */
+            pending_assessment?: boolean;
+            /** Pending Retry At */
+            pending_retry_at?: string | null;
             /** Project */
             project: string;
             /** Revision */
@@ -10087,6 +10139,8 @@ export interface components {
             /** Id */
             id: string;
             idle_reason?: components["schemas"]["IdleReason"] | null;
+            /** Last Cycle Outcome */
+            last_cycle_outcome?: string | null;
             /** Latest Change */
             latest_change?: string | null;
             mode: components["schemas"]["GoalMode"];
@@ -10100,6 +10154,13 @@ export interface components {
             origin_conversation_id?: string | null;
             /** Pause Reason */
             pause_reason?: string | null;
+            /**
+             * Pending Assessment
+             * @default false
+             */
+            pending_assessment?: boolean;
+            /** Pending Retry At */
+            pending_retry_at?: string | null;
             /** Project */
             project: string;
             /** Revision */
@@ -15407,6 +15468,10 @@ export interface components {
             difficulty?: components["schemas"]["Difficulty"] | null;
             difficulty_source?: components["schemas"]["DifficultySource"] | null;
             executor_model?: components["schemas"]["ExecutorModel"] | null;
+            /** Goal Criterion Ids */
+            goal_criterion_ids?: string[];
+            /** Goal Id */
+            goal_id?: string | null;
             /** Harness Account */
             harness_account?: string | null;
             harness_model?: components["schemas"]["HarnessModel"] | null;
@@ -15773,6 +15838,10 @@ export interface components {
             difficulty?: components["schemas"]["Difficulty"] | null;
             difficulty_source?: components["schemas"]["DifficultySource"] | null;
             executor_model?: components["schemas"]["ExecutorModel"] | null;
+            /** Goal Criterion Ids */
+            goal_criterion_ids?: string[];
+            /** Goal Id */
+            goal_id?: string | null;
             /** Harness Account */
             harness_account?: string | null;
             harness_model?: components["schemas"]["HarnessModel"] | null;
@@ -20678,6 +20747,38 @@ export interface operations {
             };
         };
     };
+    list_all_goals_api_goals_get: {
+        parameters: {
+            query?: {
+                include_closed?: boolean;
+                needs_attention?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_goal_api_goals__goal_id__get: {
         parameters: {
             query?: never;
@@ -22539,6 +22640,7 @@ export interface operations {
         parameters: {
             query?: {
                 include_closed?: boolean;
+                needs_attention?: boolean;
             };
             header?: never;
             path: {

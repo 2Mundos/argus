@@ -100,6 +100,16 @@ export function GoalDetail({
         : Promise.resolve(null),
     [goalId, showHistory],
   );
+  const { data: settingsPage } = useLiveData(
+    (signal) =>
+      goal?.mode === "automatic" && goal.state === "active"
+        ? call(api.GET("/api/settings", { signal })).catch(() => null)
+        : Promise.resolve(null),
+    [goal?.mode, goal?.state],
+  );
+  const builtinOrchestratorDisabled =
+    settingsPage?.settings?.some((s) => s.key === "orchestrator.enabled" && s.value === false) ??
+    false;
 
   const [selectedCriterionId, setSelectedCriterionId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -243,6 +253,14 @@ export function GoalDetail({
             <span className="muted small">
               Cycles: {goal.cycles_used} / {goal.cycle_budget}
             </span>
+            {goal.last_cycle_outcome && (
+              <span className="muted small">Last cycle: {goal.last_cycle_outcome}</span>
+            )}
+            {goal.pending_assessment && (
+              <span className="badge" title="Pending orchestrator assessment">
+                {goal.pending_retry_at ? "Retry queued" : "Assessment queued"}
+              </span>
+            )}
             {goal.criteria_confirmed && (
               <span className="badge" title="Admin-confirmed criteria">
                 Criteria confirmed
@@ -411,6 +429,24 @@ export function GoalDetail({
           )}
         </div>
       )}
+
+      {goal.state === "active" && goal.mode === "automatic" && goal.pending_retry_at && (
+        <p className="notice small" role="status">
+          Previous cycle aborted before model spend; next retry scheduled at{" "}
+          <DateChip at={goal.pending_retry_at} />.
+        </p>
+      )}
+
+      {goal.state === "active" &&
+        goal.mode === "automatic" &&
+        goal.pending_assessment &&
+        builtinOrchestratorDisabled && (
+          <p className="notice small" role="status">
+            The built-in orchestrator is disabled in <a href="#settings">Settings</a>. This
+            Automatic goal is queued for an external MCP orchestrator (or enable the built-in
+            orchestrator to run cycles automatically).
+          </p>
+        )}
 
       {goal.state === "paused" && goal.pause_reason && (
         <p className="notice small" role="status">

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-18
-updated: 2026-12-08
+updated: 2026-12-24
 ---
 
 # MCP operations
@@ -658,13 +658,15 @@ both.
   `GET /api/events` keeps its newest-first list. REST defaults `wait_s` to 0 (a
   plain read); MCP to 20.
 - **Inbox wait:** `inbox=true` on the same wait keeps only the events that add a
-  row to `get_inbox` (3.2): `decision.opened`, `task.dependency_failed`,
-  `task.quiet`, and a task transition whose `data.to` is `blocked`, `in_review`
-  or `awaiting_approval`. It combines with the subject filters. An
-  orchestrator's idle loop is `get_inbox` → work it →
-  `wait_for_events(inbox=true)` → repeat, woken only when something new waits on
-  it. Events that leave the inbox (answers, cancellations, a quiet claim that
-  signals again) are not included; re-read `get_inbox` after waking.
+  row to `get_inbox` (3.2) or wake an active Automatic [goal](goals.spec.md):
+  `decision.opened`, `task.dependency_failed`, `task.quiet`, `task.paused`,
+  `goal.assessment_queued`, and a task transition whose `data.to` is `blocked`,
+  `in_review` or `awaiting_approval`. It combines with the subject filters. An
+  orchestrator's idle loop is `get_inbox` + `list_goals(needs_attention=True)` →
+  work them → `wait_for_events(inbox=true)` → repeat, woken only when something
+  new waits on it. Events that leave the inbox (answers, cancellations, a quiet
+  claim that signals again) are not included; re-read `get_inbox` and
+  `list_goals(needs_attention=True)` after waking.
 - **Cursor on timeout:** when nothing matches, `next_cursor` moves to the newest
   event the wait checked, not back to `after`, so a filtered wait that idles
   does not rescan the same events on every call. Nothing is skipped: every

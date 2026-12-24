@@ -52,18 +52,18 @@ listed only to admins; with an orchestrator token, ask a human admin.
 
 ## The loop
 
-1. **Orient:** Call `get_inbox()`. Check `list_tasks(states=["claimed","ready"])`
-   when needed; read `list_pools()`, `list_agents()`, `list_engines()` and
-   `list_accounts()` only for capacity or launch decisions.
+1. **Orient:** Call `get_inbox()` and `list_goals(needs_attention=True)`. Check
+   `list_tasks(states=["claimed","ready"])` when needed; read `list_pools()`,
+   `list_agents()`, `list_engines()` and `list_accounts()` only for capacity or
+   launch decisions.
 2. **Work the inbox**, oldest first.
-3. **Create and route new work** from your goals.
+3. **Advance Automatic goals** and route new work.
 4. **Keep the fleet able to run it.**
-5. **Wait:** Use `wait_for_events(inbox=true)` when idle, or
-   `wait_for_events(subject_type, subject_id)` for a change you initiated. Keep
-   each response's `next_cursor` and pass it as `after` on subsequent waits so
-   events arriving while you work are not missed.
-6. **Stop:** When `get_inbox` is empty, nothing is `claimed`/`ready`, and no
-   change is pending, report the state and wait rather than re-reading.
+5. **Wait:** Use `wait_for_events(inbox=true)` when idle (wakes on inbox and
+   queued goals), or `wait_for_events(subject_type, subject_id)`. Keep
+   `next_cursor` as `after`.
+6. **Stop:** When inbox and goals needing attention are empty and nothing is
+   `claimed`/`ready`, report state and wait.
 
 ## Working the inbox
 
@@ -142,6 +142,13 @@ checkpointed by the channel; unpublished work may exist only on that worker:
 4. Publish only via an authorized host-side path (ask a human admin). Never copy
    credentials/tokens into a worker, spec or `attach_artifact`, and never waive
    a gate.
+
+## Goals
+
+Inspect active Automatic goals with get_goal; dispatch open criteria via
+create_task (goal_id, goal_criterion_ids) and wait while tasks run; attach typed
+evidence and verify/reject via review_goal_criterion (no bare summaries or
+human_only); escalate or complete via manage_goal.
 
 ## Creating and routing work
 

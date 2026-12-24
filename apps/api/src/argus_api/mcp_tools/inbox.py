@@ -179,7 +179,8 @@ async def wait_for_events(
     Without `after`, waits from now. Pass back `next_cursor`; `timed_out` means
     nothing happened. Filter by subject, e.g. ("instance", id) or ("task", id).
     inbox=true wakes only on what adds a get_inbox row (a decision opened, a task
-    blocked/in review/awaiting approval, a dependency failed); then get_inbox."""
+    blocked/in review/awaiting approval, a dependency failed) or a queued
+    Automatic goal; then get_inbox and list_goals."""
     return await _call(
         ctx,
         "GET",

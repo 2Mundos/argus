@@ -126,6 +126,19 @@ async def create_task(
     return task
 
 
+async def is_replay(
+    conn: aiosqlite.Connection, actor: str, idempotency_key: str | None
+) -> bool:
+    """Whether `create_task` with this key returns a task it already created."""
+    if idempotency_key is None:
+        return False
+    async with conn.execute(
+        "SELECT 1 FROM task_creation_keys WHERE actor = ? AND idempotency_key = ?",
+        (actor, idempotency_key),
+    ) as cur:
+        return await cur.fetchone() is not None
+
+
 async def _create_task(
     tx: Tx,
     body: TaskCreate,

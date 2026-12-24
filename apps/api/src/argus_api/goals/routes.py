@@ -43,6 +43,7 @@ from fastapi import APIRouter, Header, Path, Query, Request, status
 
 from argus_api.deps import AgentDep, CallerDep, DbDep, SettingsDep
 from argus_api.errors import ForbiddenError
+from argus_api.events import OverflowedError
 from argus_api.goals import cycles, service
 from argus_api.orchestrator import agent_system_pool
 
@@ -103,18 +104,46 @@ async def create_goal_inspection_task(
         return await service.create_inspection_task(tx, slug, body, caller)
 
 
+@router.get("/goals")
+async def list_all_goals(
+    db: DbDep,
+    caller: CallerDep,
+    include_closed: bool = False,
+    needs_attention: bool = False,
+) -> GoalList:
+    """List goals across all projects. Set `needs_attention=true` to return
+    only active Automatic goals that have a pending assessment or actionable
+    unverified criteria with no work in flight."""
+    async with db.read() as conn:
+        items = await service.list_goals(
+            conn,
+            None,
+            caller,
+            include_closed=include_closed,
+            needs_attention=needs_attention,
+            now=db.now(),
+        )
+    return GoalList(items=items)
+
+
 @router.get("/projects/{slug}/goals")
 async def list_project_goals(
     slug: Slug,
     db: DbDep,
     caller: CallerDep,
     include_closed: bool = False,
+    needs_attention: bool = False,
 ) -> GoalList:
     """List a project's goals; completed and cancelled goals stay hidden unless
     `include_closed=true`."""
     async with db.read() as conn:
         items = await service.list_goals(
-            conn, slug, caller, include_closed=include_closed
+            conn,
+            slug,
+            caller,
+            include_closed=include_closed,
+            needs_attention=needs_attention,
+            now=db.now(),
         )
     return GoalList(items=items)
 
@@ -362,14 +391,27 @@ async def escalate_goal(
         )
 
 
-# -- Internal orchestrator goal-assessment channel (goals spec 3.4 #2) ----------
+# -- Orchestrator goal-assessment channel (goals spec 3.4 #2) -------------------
+
+
+async def _require_orchestrator_agent(db, agent_id: str) -> None:
+    async with (
+        db.read() as conn,
+        conn.execute("SELECT role FROM agents WHERE id = ?", (agent_id,)) as cur,
+    ):
+        row = await cur.fetchone()
+    if row is None or row["role"] != "orchestrator":
+        raise ForbiddenError(
+            "goal assessment channel requires an orchestrator agent",
+            code="not_orchestrator_agent",
+        )
 
 
 async def _require_internal_orchestrator(db, agent_id: str) -> None:
     async with db.read() as conn:
         if await agent_system_pool(conn, agent_id) != "orchestrator":
             raise ForbiddenError(
-                "goal assessment channel is only for the internal orchestrator",
+                "goal usage reporting is only for the internal orchestrator",
                 code="not_internal_orchestrator",
             )
 
@@ -383,8 +425,9 @@ async def claim_goal_assessment(
     wait_s: Annotated[float, Query(ge=0, le=30)] = 0,
 ) -> AgentGoalClaim | None:
     """Long-poll via the in-process event bus for the next pending Automatic
-    goal assessment, reserving one cycle atomically."""
-    await _require_internal_orchestrator(db, agent_id)
+    goal assessment, reserving one cycle atomically. Open to built-in and
+    registered external orchestrator agents."""
+    await _require_orchestrator_agent(db, agent_id)
     disk_guard = request.app.state.disk_guard
     loop = asyncio.get_running_loop()
     deadline = loop.time() + wait_s
@@ -394,7 +437,7 @@ async def claim_goal_assessment(
             disk_guard.require_admission()
             async with db.read() as conn:
                 ready = await cycles.has_claimable_goal(
-                    conn, db.now(), settings.model_policy_path
+                    conn, db.now(), settings.model_policy_path, agent_id
                 )
             if ready:
                 async with db.write() as tx:
@@ -422,7 +465,7 @@ async def claim_goal_assessment(
                             )
                         )
                     )
-            except TimeoutError:
+            except (TimeoutError, OverflowedError):
                 pass
 
 
@@ -461,6 +504,6 @@ async def finish_goal_cycle(
     agent_id: AgentDep,
 ) -> None:
     """Finish, release, or abort a reserved goal cycle."""
-    await _require_internal_orchestrator(db, agent_id)
+    await _require_orchestrator_agent(db, agent_id)
     async with db.write() as tx:
         await cycles.finish_goal_cycle(tx, goal_id, cycle_id, body, agent_id)

@@ -408,20 +408,18 @@ async def create_task(
     harness_account: str | None = None,
     deliverable: Deliverable | None = None,
     budget_usd: float | None = None,
+    goal_id: str | None = None,
+    goal_criterion_ids: list[str] | None = None,
     idempotency_key: str | None = None,
 ) -> dict:
-    """Create a task. Workers may only create subtasks of a task they hold (pass
-    `parent_id`; project is inherited). Orchestrators must name a real project (not
-    `global`). Workers get a read-only repo checkout automatically when configured;
-    add `repository:write` to `required_capabilities` only when the task may push or
-    open/update PRs (required for `branch` and `pr_*` deliverables). Omitted
-    deliverable, priority, difficulty, required_capabilities and budget_usd inherit
-    project then global defaults. Leave `difficulty` omitted to infer conservatively
-    (`complexity` is a deprecated alias); set `difficulty_source="inferred"` for a
-    suggestion. Leave `account_providers`, `harness_model`, `executor_model` and
-    `harness_account` omitted to follow the model policy (pinning disables fallback;
-    local/custom `harness_account` pins take no `harness_model`). Pass
-    `idempotency_key` so retries return the original task."""
+    """Create a task. Workers only create subtasks of a task they hold (parent_id;
+    project inherited). Orchestrators name a real project (not global). Configured
+    repos mount read-only; add repository:write only to push or open PRs (required
+    for branch and pr_* deliverables). Omitted deliverable, priority, difficulty,
+    required_capabilities and budget_usd inherit defaults; omit difficulty to infer
+    (complexity is deprecated; difficulty_source=inferred suggests). Omit provider
+    and model pins to follow policy (pinning disables fallback; local/custom
+    harness_account takes no harness_model). Pass idempotency_key for safe retries."""
     body: dict[str, Any] = {
         "title": title,
         "project": project,
@@ -452,6 +450,10 @@ async def create_task(
         body["deliverable"] = deliverable.value
     if budget_usd is not None:
         body["budget_usd"] = budget_usd
+    if goal_id is not None:
+        body["goal_id"] = goal_id
+    if goal_criterion_ids is not None:
+        body["goal_criterion_ids"] = goal_criterion_ids
     headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
     return await _call(ctx, "POST", "/tasks", json=body, headers=headers)
 
