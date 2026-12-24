@@ -10220,7 +10220,7 @@ export interface components {
              * State
              * @enum {string}
              */
-            state: "running" | "exited";
+            state: "starting" | "running" | "exited";
         };
         /**
          * HostSupervisorSyncRequest

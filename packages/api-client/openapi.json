@@ -15357,6 +15357,7 @@
           },
           "state": {
             "enum": [
+              "starting",
               "running",
               "exited"
             ],

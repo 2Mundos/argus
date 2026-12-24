@@ -199,8 +199,10 @@ async def _decide(
 
     # Existing reservations hold their slots; only the oldest `cap` of them
     # (across all pools) may retry their start, so a stuck one never starves.
+    # Host workers are started by their supervisor and use none of this budget.
     async with tx.conn.execute(
         "SELECT id FROM instances WHERE state = 'reserved'"
+        " AND pool NOT IN (SELECT name FROM pools WHERE runtime = 'worker')"
         " ORDER BY created_at, id LIMIT ?",
         (settings.max_starts_in_flight,),
     ) as cur:
@@ -357,6 +359,7 @@ async def _scale(tx: Tx, pool: Pool, settings: FleetSettings) -> list[_Start | _
         # Reservations anywhere (this pass included) are starts in flight.
         async with tx.conn.execute(
             "SELECT count(*) AS n FROM instances WHERE state = 'reserved'"
+            " AND pool NOT IN (SELECT name FROM pools WHERE runtime = 'worker')"
         ) as cur:
             row = await cur.fetchone()
         in_flight = row["n"] if row else 0

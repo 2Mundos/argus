@@ -281,7 +281,8 @@ class HostChildReport(BaseModel):
 
     instance_id: str = Field(min_length=1, max_length=128)
     slot: str = Field(min_length=1, max_length=64)
-    state: Literal["running", "exited"]
+    # `starting`: accepted, but held back because its slot keeps crashing.
+    state: Literal["starting", "running", "exited"]
     pid: int | None = Field(default=None, ge=1)
     exit_reason: str | None = Field(default=None, max_length=500)
     # Bounded redacted tail sent only when the child's log changed since last sync.

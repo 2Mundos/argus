@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-24
 ---
 
 # Host Worker Supervisor and Multi-Worker Scaling
@@ -81,14 +81,17 @@ poll tick (default `2 s`), immediately on child exit, and immediately on `SIGUSR
 (sent by `argus worker scale`).
 
 1. **Observe:** The supervisor reports `{node_id, pid, version, children}` where each
-   child carries `{instance_id, slot, state: "running" | "exited", pid?, exit_reason?,
-   log_tail?}`. `log_tail` is sent only when the child's log file changed since the
+   child carries `{instance_id, slot, state: "starting" | "running" | "exited", pid?,
+   exit_reason?, log_tail?}`. `log_tail` is sent only when the child's log file changed since the
    previous sync, bounded to the last 100 lines / 16 KiB and scrubbed of proxy secrets.
 2. **Decide (one `Database.write()` transaction using `tx.now`):**
    - Refuse with `409` if the pool is not `RuntimeKind.WORKER`.
    - Upsert `host_supervisors` with `last_heartbeat_at = tx.now`.
    - Promote reported `"running"` `reserved` instances to `"running"`
      (`running_at = tx.now`, `agent_image = pool.worker.agent_image`).
+   - Leave a reported `"starting"` instance `reserved`: the supervisor holds its start
+     back (3.5), so it is neither lost nor replaced. Reserved instances of `worker` pools
+     do not use the reconciler's budget of Docker starts in flight.
    - Confirm reported `"exited"` instances—and any non-terminated instance of the pool
      missing from `children`—via `finish_termination` (ending agents, revoking tokens,
      releasing held tasks if still claimed, marking `terminated`, recording
@@ -122,7 +125,7 @@ poll tick (default `2 s`), immediately on child exit, and immediately on `SIGUSR
    - For `StopCommand(mode="drain")`, the supervisor sends `SIGUSR1` once so the child
      finishes any active task, calls `/api/agents/leave`, and exits cleanly.
    - For `StopCommand(mode="terminate")`, the supervisor sends `SIGTERM` and escalates
-     to `SIGKILL` after `stop_grace_s`.
+     to `SIGKILL` after `stop_grace_s`, per child and without blocking the next sync.
    - On supervisor `SIGTERM`/`SIGINT`, it forwards `SIGTERM` to all live children,
      waits up to `stop_grace_s`, and sends one final `sync` reporting them `"exited"`.
 
@@ -176,6 +179,24 @@ poll tick (default `2 s`), immediately on child exit, and immediately on `SIGUSR
 - `argus up` / `update` / `restore` / `down` / `worker remove [--purge]`: cleanly stop
   and restart the supervisor across upgrades and remove all supervisor/worker state on
   `--purge`.
+
+## 3.5 Crash-loop Backoff and Orphaned Workers
+
+- **Backoff.** A child that fails on its own (non-zero exit) within 60 s of its start, or
+  that cannot be spawned, counts as a crash of its slot. The slot's next start waits 5 s,
+  doubling with each crash in a row up to 300 s. The supervisor holds the start command
+  and reports the instance as `"starting"`; other slots are not affected. A child that
+  exits cleanly or stays up longer clears the count, and so does restarting the
+  supervisor. A stop command for a held start ends it without spawning. The cap stays
+  under the one-hour life of the bootstrap token in the held command.
+- **Orphans.** A supervisor that is killed (the launcher does so 5 s after `SIGTERM`)
+  leaves its children running. On startup, before the first sync can hand their slots and
+  workspaces to new workers, the supervisor reads the pids in `state.json` and stops the
+  ones that are still its workers: `SIGTERM`, then `SIGKILL` after `stop_grace_s`. A pid
+  counts only when `/proc` shows an `argus-worker` command started with the same
+  `ARGUS_URL`, node, slot and worker name, and it is signalled through a pidfd, so a
+  reused pid is never touched. If the recorded supervisor is still running, nothing is
+  reaped. Without `/proc` (not Linux) the workers cannot be verified and are left alone.
 
 # 4. Open Questions
 
