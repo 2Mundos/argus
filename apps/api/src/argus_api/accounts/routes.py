@@ -366,6 +366,73 @@ async def cancel_claude_login(
     )
 
 
+class GoogleLoginStart(BaseModel):
+    name: str | None = Field(default=None, max_length=100)
+    renew_account_id: str | None = Field(default=None, max_length=64)
+
+
+class GoogleLoginCode(BaseModel):
+    """The authorization code (or callback URL) the sign-in page ends on.
+    Sensitive: never echoed or logged."""
+
+    code: str
+
+
+class GoogleLogin(BaseModel):
+    """A dedicated Google login in progress. The link is shown only while
+    `pending`, only to the token that started it."""
+
+    login_id: str
+    state: str
+    phase: str | None
+    url: str | None
+    expires_in_s: int
+    account_id: str | None
+    error: str | None
+
+
+@router.post("/google-login", status_code=status.HTTP_201_CREATED)
+async def start_google_login(
+    body: GoogleLoginStart, request: Request, caller: AdminDep
+) -> GoogleLogin:
+    """Start the official client's `agy login` for a new `google` account, or
+    to renew `renew_account_id` (google accounts spec 3)."""
+    manager = request.app.state.google_login
+    return GoogleLogin(
+        **await manager.start(
+            caller.token_id, caller.actor, body.name, body.renew_account_id
+        )
+    )
+
+
+@router.get("/google-login/{login_id}")
+async def get_google_login(
+    login_id: str, request: Request, caller: AdminDep
+) -> GoogleLogin:
+    return GoogleLogin(**request.app.state.google_login.get(login_id, caller.token_id))
+
+
+@router.post("/google-login/{login_id}/code")
+async def send_google_login_code(
+    login_id: str, body: GoogleLoginCode, request: Request, caller: AdminDep
+) -> GoogleLogin:
+    """Hand the sign-in page's code to the waiting client, once."""
+    return GoogleLogin(
+        **await request.app.state.google_login.submit_code(
+            login_id, caller.token_id, body.code
+        )
+    )
+
+
+@router.delete("/google-login/{login_id}")
+async def cancel_google_login(
+    login_id: str, request: Request, caller: AdminDep
+) -> GoogleLogin:
+    return GoogleLogin(
+        **await request.app.state.google_login.cancel(login_id, caller.token_id)
+    )
+
+
 @router.get("/{account_id}")
 async def get_account(
     account_id: str, request: Request, db: DbDep, _: ManagerDep

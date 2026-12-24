@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-19
-updated: 2026-12-20
+updated: 2026-12-24
 ---
 
 # Google (Antigravity) accounts: import, harness and executor lease, delegated CLI
@@ -23,11 +23,33 @@ Antigravity CLI (`argus-delegate agy`):
 
 - **Import**: the operator stores either `{"api_key": …}` (`kind: "api_key"`)
   or an imported `agy` OAuth login document (`kind: "subscription"`): either the
-  native `antigravity-oauth-token` shape
+  native `antigravity-oauth-token` / `antigravity-oauth-token-unified` shape
   `{"token": {"access_token", "refresh_token", "expiry", …}, "auth_method": "consumer"}`
-  or the flat shape `{"access_token", "refresh_token", "expiry"}`. Settings files
+  or the flat shape `{"access_token", "refresh_token", "expiry"}`. Extra CLI
+  metadata (`unified`, `id_token_email`, …) is tolerated. Settings files
   (`settings.json`, `config.json`) without a credential are rejected; errors name
   fields and rules only, never values.
+- **Sign-in**: instead of importing a file, the operator signs in from the
+  dashboard. `POST /api/accounts/google-login` (`{name?, renew_account_id?}`) runs
+  `agy login --no-browser` on a pty in a private `0700` temp `HOME`. The
+  environment is an allowlist (`HOME`, `XDG_*`, `PATH`, `TERM`, `LANG`,
+  `NO_BROWSER`, stub `BROWSER`/`xdg-open`); no host keyring, API key or Argus
+  secret is inherited. The client writes `antigravity-oauth-token-unified` or
+  the older `antigravity-oauth-token`. `GET` polls, `POST .../code` hands over
+  the authorization code or callback URL once, `DELETE` cancels. The link (only
+  `https://accounts.google.com`) is shown only while pending and only to the
+  starting token; client output is never logged or returned. On success the
+  token file is validated and stored as a new `google` account, or replaces the
+  credential of `renew_account_id` (settings kept, login block cleared, like a
+  credential replacement). Reason codes are fixed (`login_rejected`,
+  `token_not_found`, `token_format`, `expired`, `no_token`, `client_exited`,
+  `no_url`, `url_not_allowed`, `output_too_large`, `start_timeout`). The same
+  login manager pattern as Claude (`login_base.py`). The client is
+  `ARGUS_AGY_BIN`, else the pinned download ([login clients](login-clients.spec.md)).
+  The Add account **Google** tile offers a Gemini API key or Sign in with
+  Google. The Accounts view offers "Sign in again" on every Google
+  **subscription** account and opens that dialog by itself, once per account,
+  when that account's credential is rejected (the lease block).
 - **Lease**: the `engine` lease role may select a `google` account (harness), and
   the `executor` lease role may select one next to the engine's account.
 - **Delivery**: the NanoClaw channel (trusted host) writes the credential into
@@ -52,8 +74,6 @@ Antigravity CLI (`argus-delegate agy`):
   store) before leasing and via its periodic background pass when the Credential
   Proxy is enabled, never in workers. The channel still rejects expired or
   near-expired tokens at apply time (five-minute margin, matching Cursor).
-- A dedicated interactive OAuth login wizard driven by Argus (the Codex and
-  Claude pattern). v1 is import only.
 - Reading Google/Antigravity quota from an undocumented endpoint: quota stays
   `unknown` with `no_provider_source`, never `0`.
 - Running a paid Google/Antigravity model call in CI; fleet acceptance is a
@@ -77,12 +97,12 @@ Antigravity CLI (`argus-delegate agy`):
     SOPS and never enters worker containers.
   Kind is derived from the credential on create and credential update. Responses
   and events never echo any token or key.
-- **Dashboard onboarding**: the Add account wizard's **Google AI Studio** tile
-  opens a dedicated dialog (name and Gemini API key) that posts
-  `provider: "google"`, `kind: "api_key"`, `credential: {"api_key": …}`. It never
-  opens the custom-provider form. The **Custom provider** form keeps a "Google
-  (OpenAI-compatible)" preset (`provider: "custom"`, label `google`) for the
-  OpenAI-compatible endpoint only; such an account is never leased to `agy`.
+- **Dashboard onboarding**: the Add account wizard's **Google** tile opens a
+  dedicated dialog with two paths: a Gemini API key (`provider: "google"`,
+  `kind: "api_key"`, `credential: {"api_key": …}`) or Sign in with Google. It
+  never opens the custom-provider form. The **Custom provider** form keeps a
+  "Google (OpenAI-compatible)" preset (`provider: "custom"`, label `google`) for
+  the OpenAI-compatible endpoint only; such an account is never leased to `agy`.
 - **Remediation of Google AI Studio keys saved as `custom`** (before this
   change the tile created `provider: "custom"`, label `google`). Nothing is
   migrated automatically: Argus never reads a stored key back or rewrites a
@@ -91,8 +111,8 @@ Antigravity CLI (`argus-delegate agy`):
      `config.label == "google"` or a `config.base_url` on
      `generativelanguage.googleapis.com`.
   2. For each one the operator wants for Antigravity, add a new account with the
-     Google AI Studio tile (or `POST /api/accounts` with `provider: "google"`),
-     entering the Gemini key again. Check it under Engines (Antigravity
+     Google tile (or `POST /api/accounts` with `provider: "google"`), entering
+     the Gemini key again or signing in. Check it under Engines (Antigravity
      `accounts.available`).
   3. Keep the old custom account if its OpenAI-compatible use (harness, custom
      executor) is still wanted; otherwise disable and then delete it. Skipping
@@ -353,8 +373,6 @@ Antigravity CLI (`argus-delegate agy`):
 
 # 4. Open Questions
 
-- Whether a dedicated Argus-driven Google OAuth login wizard (like Codex/Claude)
-  is worth adding once OAuth subscription runs are observed in production.
 - Whether enterprise Google Cloud / Vertex endpoints
   (`businessaicode.googleapis.com`, regional Vertex hosts) should be added
   alongside consumer Cloud Code and Gemini API endpoints.
@@ -374,12 +392,14 @@ Antigravity CLI (`argus-delegate agy`):
   `tasks.py` (`EXECUTOR_PROVIDERS`, `ExecutorModel`); `difficulty.py`;
   `model_trace.py`; `quota.py`; `execution_chains.py` (`agy`/`google` selector
   and effort levels).
-- `apps/api`: `google` validation on create/replace; `accounts/google_refresh.py`
-  pre-lease and periodic Credential Proxy OAuth refresh (`refresh_pass`, `run`);
-  `config.py` (`ARGUS_GOOGLE_REFRESH_INTERVAL_S`); `main.py` (`google_refresh`
-  supervised loop); auth-rejection reason in `accounts/service.py`;
-  `antigravity` entry in `engines/catalog.py` and `engines/image_tools.py`;
-  regenerated OpenAPI client (`make openapi`).
+- `apps/api`: `google` validation on create/replace; `accounts/google_login.py`
+  dedicated `agy login`; `accounts/google_refresh.py` pre-lease and periodic
+  Credential Proxy OAuth refresh (`refresh_pass`, `run`); `config.py`
+  (`ARGUS_GOOGLE_REFRESH_INTERVAL_S`, `ARGUS_AGY_BIN`); `main.py`
+  (`google_login` manager and `google_refresh` supervised loop);
+  auth-rejection reason in `accounts/service.py`; `antigravity` entry in
+  `engines/catalog.py` and `engines/image_tools.py`; regenerated OpenAPI
+  client (`make openapi`).
 - `integrations/nanoclaw`: `argus-accounts.ts` (API key + OAuth mappings, `engine: "agy"`),
   `argus-agy-stub.ts` (sentinel env / OAuth stub mount), `install.sh` (`onecli.ts`
   hook and `CODEX_ENV_ALLOWLIST`), `argus.ts` (`PIN_PROVIDERS`, `renderTask`),
@@ -395,7 +415,7 @@ Antigravity CLI (`argus-delegate agy`):
 - Dashboard: `accountProviders.ts` (`GOOGLE_PROVIDER`, `googleCredentialNotice`),
   `providerIcons.tsx` (`google` mark, `agy`/`antigravity`/`google`/`gemini`
   mapping), `AccountDialogs.tsx` (add and replace dialogs), `AccountPin.tsx`,
-  `GoogleAccount.tsx`.
+  `GoogleAccount.tsx`, `GoogleSignIn.tsx`.
 - **Acceptance (automated)**: `make check`; channel/stub/delegate/parser/installer
   unit tests with fake credentials, the recorded `agy 1.5.12` stream fixture,
   and the `agy 1.6.1` transcript recordings (`transcripts/agy/{success-stream,failure-auth}`;
@@ -407,9 +427,9 @@ Antigravity CLI (`argus-delegate agy`):
 ## Verification boundary
 
 - Commands:
-  - `uv run pytest -q -p no:cacheprovider packages/core/tests/test_google_auth.py apps/api/tests/test_google_accounts.py apps/api/tests/test_google_refresh_loop.py`
+  - `uv run pytest -q -p no:cacheprovider packages/core/tests/test_google_auth.py apps/api/tests/test_google_accounts.py apps/api/tests/test_google_login.py apps/api/tests/test_google_refresh_loop.py`
   - `node --test packages/worker-tools/engines/argus-delegate.test.mjs packages/worker-tools/engines/usage.test.mjs packages/worker-tools/engines/livelog.test.mjs`
-  - `pnpm --filter @argus/dashboard exec vitest run src/views/AccountsGoogle.test.tsx src/views/Accounts.test.tsx`
+  - `pnpm --filter @argus/dashboard exec vitest run src/views/AccountsGoogle.test.tsx src/views/Accounts.test.tsx src/views/GoogleSignIn.test.tsx`
   - `make check`
 - Verified: unit, fake-API, fake-ACP, and offline real-binary proxy/ACP probe level
   against `agy 1.5.12` (verified `x-goog-api-key` on `generativelanguage.googleapis.com`,

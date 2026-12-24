@@ -95,7 +95,7 @@ export function museCredentialNotice(): string {
 export function googleCredentialNotice(): string {
   return (
     'A Google (Antigravity) account accepts either a Gemini API key ({"api_key": "…"}) ' +
-    "or an imported agy OAuth login file (antigravity-oauth-token JSON with access_token). " +
+    "or an imported agy OAuth login file (antigravity-oauth-token or antigravity-oauth-token-unified JSON with access_token). " +
     "The account kind (api_key or subscription) is derived from the credential. " +
     "It runs as a harness and as an executor (agy), and is write-only."
   );

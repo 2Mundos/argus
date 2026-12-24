@@ -166,6 +166,65 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/accounts/google-login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Google Login
+         * @description Start the official client's `agy login` for a new `google` account, or
+         *     to renew `renew_account_id` (google accounts spec 3).
+         */
+        post: operations["start_google_login_api_accounts_google_login_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/accounts/google-login/{login_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Google Login */
+        get: operations["get_google_login_api_accounts_google_login__login_id__get"];
+        put?: never;
+        post?: never;
+        /** Cancel Google Login */
+        delete: operations["cancel_google_login_api_accounts_google_login__login_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/accounts/google-login/{login_id}/code": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send Google Login Code
+         * @description Hand the sign-in page's code to the waiting client, once.
+         */
+        post: operations["send_google_login_code_api_accounts_google_login__login_id__code_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/accounts/lease": {
         parameters: {
             query?: never;
@@ -10094,6 +10153,43 @@ export interface components {
             tested_revision?: string | null;
             verdict: components["schemas"]["VerdictKind"];
         };
+        /**
+         * GoogleLogin
+         * @description A dedicated Google login in progress. The link is shown only while
+         *     `pending`, only to the token that started it.
+         */
+        GoogleLogin: {
+            /** Account Id */
+            account_id: string | null;
+            /** Error */
+            error: string | null;
+            /** Expires In S */
+            expires_in_s: number;
+            /** Login Id */
+            login_id: string;
+            /** Phase */
+            phase: string | null;
+            /** State */
+            state: string;
+            /** Url */
+            url: string | null;
+        };
+        /**
+         * GoogleLoginCode
+         * @description The authorization code (or callback URL) the sign-in page ends on.
+         *     Sensitive: never echoed or logged.
+         */
+        GoogleLoginCode: {
+            /** Code */
+            code: string;
+        };
+        /** GoogleLoginStart */
+        GoogleLoginStart: {
+            /** Name */
+            name?: string | null;
+            /** Renew Account Id */
+            renew_account_id?: string | null;
+        };
         /** GraphEdge */
         GraphEdge: {
             /** From */
@@ -17794,6 +17890,136 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CostReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_google_login_api_accounts_google_login_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoogleLoginStart"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoogleLogin"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_google_login_api_accounts_google_login__login_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                login_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoogleLogin"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_google_login_api_accounts_google_login__login_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                login_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoogleLogin"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    send_google_login_code_api_accounts_google_login__login_id__code_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                login_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoogleLoginCode"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoogleLogin"];
                 };
             };
             /** @description Validation Error */

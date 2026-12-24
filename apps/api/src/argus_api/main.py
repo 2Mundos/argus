@@ -24,6 +24,7 @@ from argus_api.accounts import local_health, pricing, quota_probe
 from argus_api.accounts import service as accounts
 from argus_api.accounts.claude_login import ClaudeLoginManager
 from argus_api.accounts.codex_login import CodexLoginManager
+from argus_api.accounts.google_login import GoogleLoginManager
 from argus_api.accounts.google_refresh import GoogleTokenRefresher
 from argus_api.accounts.local_health import LocalHealth
 from argus_api.accounts.quota_probe import QuotaProber
@@ -169,6 +170,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         )
         app.state.codex_login = CodexLoginManager(db, secrets, settings)
         app.state.claude_login = ClaudeLoginManager(db, secrets, settings)
+        app.state.google_login = GoogleLoginManager(db, secrets, settings)
         app.state.google_refresher = GoogleTokenRefresher(settings=settings)
         # The built-in orchestrator's loops run here (builtin-orchestrator 3.2).
         app.state.builtin_ready = asyncio.Event()  # set once MCP serves
@@ -460,6 +462,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         finally:
             await app.state.codex_login.shutdown()
             await app.state.claude_login.shutdown()
+            await app.state.google_login.shutdown()
             if app.state.workspace_cleanup.current:
                 loops.append(app.state.workspace_cleanup.current)
             if app.state.storage_usage.current:

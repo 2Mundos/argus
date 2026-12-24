@@ -1,22 +1,22 @@
 ---
 status: implemented
 created: 2026-11-03
-updated: 2026-12-20
+updated: 2026-12-24
 ---
 
 # Login clients
 
 # 1. Purpose and Scope
 
-The dedicated Claude and Codex logins ([claude accounts](claude-accounts.spec.md),
-[codex accounts](codex-accounts.spec.md)), the Codex quota probe
-([account usage](account-usage.spec.md)) and Google Antigravity OAuth token
-refresh ([google accounts](google-accounts.spec.md)) run the pinned official
-client. A container install (the [launcher](launcher.spec.md), `docker run`,
-Compose) had none of those clients, and `ARGUS_*_LOGIN_IMAGE` cannot work from
-inside a container (no `docker` CLI, and the session directory is a path the
-host daemon cannot mount). "Sign in with Claude" and containerized Google OAuth
-refresh therefore failed on every packaged install.
+The dedicated Claude, Codex and Google logins ([claude accounts](claude-accounts.spec.md),
+[codex accounts](codex-accounts.spec.md), [google accounts](google-accounts.spec.md)),
+the Codex quota probe ([account usage](account-usage.spec.md)) and Google
+Antigravity OAuth token refresh run the pinned official client. A container
+install (the [launcher](launcher.spec.md), `docker run`, Compose) had none of
+those clients, and `ARGUS_*_LOGIN_IMAGE` cannot work from inside a container
+(no `docker` CLI, and the session directory is a path the host daemon cannot
+mount). "Sign in with Claude" and containerized Google OAuth refresh therefore
+failed on every packaged install.
 
 Argus now downloads the pinned client the first time it is needed and keeps it
 in the data volume. The image stays the same size; installs that set a client
@@ -34,7 +34,7 @@ explicitly behave as before.
   pre-lease Google OAuth token refresh download their pinned client once on
   first use unless `ARGUS_CLIENT_DOWNLOADS=0`.
 - No macOS or Windows binaries: host-run installs there set `ARGUS_CLAUDE_BIN`
-  / `ARGUS_CODEX_BIN` as before.
+  / `ARGUS_CODEX_BIN` / `ARGUS_AGY_BIN` as before.
 
 # 3. Decisions Made
 
@@ -66,8 +66,8 @@ is a code change with new checksums.
 
 ## 3.3 Download and install
 
-On the first `POST /api/accounts/{claude,codex}-login` that needs it, before the
-session starts:
+On the first `POST /api/accounts/{claude,codex,google}-login` that needs it,
+before the session starts:
 
 - one download per client at a time (a lock per client; a second request waits
   for the first and then uses its result);
@@ -95,7 +95,8 @@ While a start is in flight the login dialog says the client may be downloading
 on first use. When the API answers `*_login_unavailable`, the dialog shows its
 message and points to the other paths: for Claude, run `claude setup-token` on
 your own computer and paste the token under "Use a token or API key"; for
-Codex, import `~/.codex/auth.json`.
+Codex, import `~/.codex/auth.json`; for Google, run `agy login` on your own
+computer and import the token file under "Replace credential".
 
 # 4. Open Questions
 
@@ -111,12 +112,12 @@ Codex, import `~/.codex/auth.json`.
 # 6. Implementation Consequences
 
 - `apps/api/src/argus_api/accounts/clients.py`; `Settings.client_downloads`.
-- `claude_login.py` / `codex_login.py`: resolve the client per 3.1 before the
-  session starts; `quota_probe.py`: 3.4.
-- Dashboard: the Claude and Codex login dialogs (3.5).
-- [Claude accounts](claude-accounts.spec.md), [codex accounts](codex-accounts.spec.md)
-  and [account usage](account-usage.spec.md) name the downloaded client next to
-  the two settings.
+- `claude_login.py` / `codex_login.py` / `google_login.py`: resolve the client
+  per 3.1 before the session starts; `quota_probe.py`: 3.4.
+- Dashboard: the Claude, Codex and Google login dialogs (3.5).
+- [Claude accounts](claude-accounts.spec.md), [codex accounts](codex-accounts.spec.md),
+  [google accounts](google-accounts.spec.md) and [account usage](account-usage.spec.md)
+  name the downloaded client next to the two settings.
 
 ## Verification boundary
 
