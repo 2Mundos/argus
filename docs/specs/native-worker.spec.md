@@ -131,6 +131,8 @@ directly with `apps/api`:
     so the session can `docker exec` into it and SIGTERM stops it at once.
   - `loop.py` — one-task-at-a-time loop, attempt/reply fencing, `keep_alive`,
     in-place pause/resume for `ask` and `awaiting_quota`, mid-task failover.
+  - `attempt_dirs.py` — what an attempt leaves on the host: scratch and cache
+    directories, launch records, quarantine and cleanup.
   - `sessions/` — direct engine session adapters (`claude.py`, `codex.py`,
     `paired.py`, `bridge.py`, `cursor.py`, `agy.py`, `muse.py`).
   - `workspace/` — `checkout.py`, `checkpoint.py`, `recovery.py`, `inputs.py`,

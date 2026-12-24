@@ -17,7 +17,8 @@ from uuid import uuid4
 import pytest
 from argus_core.runtime import EcosystemRef, SelectedImage, Selection
 from argus_core.tasks import TaskResult
-from argus_worker.loop import ScrubState, ScrubUnsettled, Worker
+from argus_worker.attempt_dirs import ScrubState, ScrubUnsettled
+from argus_worker.loop import Worker
 from argus_worker.proxy_ca import ProxyCa
 from argus_worker.runner import INSTANCE_LABEL, ContainerSpec, DockerError, Mount
 from argus_worker.runtime import RuntimeOutcome
@@ -436,7 +437,7 @@ async def test_dependency_cache_mounts_a_private_copy_and_harvests_after(
             shutil.copy(wheel, session.env["ARGUS_DEP_WHEELHOUSE"])
 
     worker, docker, _ = make_worker(fake_with_task(), [session])
-    worker.hooks, worker.dep_cache = Hooks(), cache
+    worker.hooks, worker.dirs.dep_cache = Hooks(), cache
     await worker.run()
 
     scratch = Path(session.env["ARGUS_DEP_WHEELHOUSE"]).parent
@@ -545,8 +546,8 @@ def _eco_worker(
     resolver = StubResolver(ecosystems)
     worker.hooks = Hooks()
     worker.project_runtime = resolver  # type: ignore[assignment] -- stub resolver stands in for the API resolver
-    worker.dep_cache = cache
-    worker.dep_prep = DepPrep(cache, docker, "inst-1")
+    worker.dirs.dep_cache = cache
+    worker.dirs.dep_prep = DepPrep(cache, docker, "inst-1")
     return worker, factory, resolver
 
 
@@ -574,8 +575,8 @@ async def test_missing_dep_cache_ancestor_holds_required_prep(tmp_path: Path) ->
         tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session
     )
     store = tmp_path / "missing-ancestor" / "store"
-    worker.dep_cache = DepCache(store)
-    worker.dep_prep = DepPrep(worker.dep_cache, docker, "inst-1")
+    worker.dirs.dep_cache = DepCache(store)
+    worker.dirs.dep_prep = DepPrep(worker.dirs.dep_cache, docker, "inst-1")
     await worker.run()
     assert factory.created == 0
     assert len(resolver.holds) == 1
@@ -594,8 +595,8 @@ async def test_missing_dep_cache_ancestor_leaves_optional_prep_cold(
         session,
     )
     store = tmp_path / "missing-ancestor" / "store"
-    worker.dep_cache = DepCache(store)
-    worker.dep_prep = DepPrep(worker.dep_cache, docker, "inst-1")
+    worker.dirs.dep_cache = DepCache(store)
+    worker.dirs.dep_prep = DepPrep(worker.dirs.dep_cache, docker, "inst-1")
     await worker.run()
     assert factory.created == 1
     assert resolver.holds == []
@@ -610,7 +611,7 @@ async def test_untrusted_scratch_holds_required_prep(tmp_path: Path) -> None:
     )
     victim = tmp_path / "victim"
     victim.mkdir()
-    inst = worker.dep_cache.root / "scratch" / "inst-1"
+    inst = worker.dirs.dep_cache.root / "scratch" / "inst-1"
     inst.parent.mkdir(parents=True, mode=0o700)
     if inst.exists():
         shutil.rmtree(inst)
@@ -631,7 +632,7 @@ async def test_untrusted_scratch_leaves_optional_prep_cold(tmp_path: Path) -> No
     )
     victim = tmp_path / "victim"
     victim.mkdir()
-    inst = worker.dep_cache.root / "scratch" / "inst-1"
+    inst = worker.dirs.dep_cache.root / "scratch" / "inst-1"
     inst.parent.mkdir(parents=True, mode=0o700)
     if inst.exists():
         shutil.rmtree(inst)
@@ -699,13 +700,13 @@ async def test_attempt_cleanup_survives_adversarial_entries_after_teardown(
     worker, _factory, _resolver = _eco_worker(
         tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
     )
-    real = worker.dep_cache.discard_attempt
+    real = worker.dirs.dep_cache.discard_attempt
 
     def spy(path: Path) -> frozenset[tuple[int, int]]:
         seen_at_cleanup.append(fake.seen())
         return real(path)
 
-    worker.dep_cache.discard_attempt = spy  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
+    worker.dirs.dep_cache.discard_attempt = spy  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
     await worker.run()
     attempt = _session_attempt(session)
     assert not attempt.exists()
@@ -751,21 +752,21 @@ async def test_cleanup_failure_never_skips_teardown_or_lease_release(
         tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
     )
     finished_deps: list[bool] = []
-    real_finish = worker._finish_deps
+    real_finish = worker.dirs._finish_deps
 
     async def finish_deps(*args: Any) -> None:
         finished_deps.append(True)
         await real_finish(*args)
 
-    worker._finish_deps = finish_deps  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
+    worker.dirs._finish_deps = finish_deps  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
 
     def boom(path: Path) -> frozenset[tuple[int, int]]:
         raise RuntimeError("cleanup exploded")
 
     if failure == "discard":
-        worker.dep_cache.discard_attempt = boom  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
+        worker.dirs.dep_cache.discard_attempt = boom  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
     else:
-        worker.dep_cache.discard_attempt = lambda path: frozenset({(4242, 4242)})  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
+        worker.dirs.dep_cache.discard_attempt = lambda path: frozenset({(4242, 4242)})  # type: ignore[method-assign] -- stub swapped in for the lifecycle test
 
         async def refuse(*args: str, **kw: object) -> tuple[int, str, str]:
             if args[0] == "create" and "--entrypoint" in args:
@@ -925,13 +926,13 @@ async def test_dead_container_cross_uid_debris_is_reowned_then_removed(
             assert not attempt.exists()
         else:  # the debris is parked in quarantine, scratch is clean again
             assert not attempt.exists()
-            cache = worker.dep_cache
+            cache = worker.dirs.dep_cache
             (entry,) = cache.quarantine_entries("inst-1", docker.last_id)
             assert entry.is_dir()
             cache.discard_dir(cache.root / "scratch" / "inst-1")  # no longer poisoned
     finally:
         # leave nothing behind for the test runner, whatever happened above
-        cache = worker.dep_cache
+        cache = worker.dirs.dep_cache
         for entry in sorted((cache.root / "quarantine").glob("*/*/*")):
             subprocess.run(
                 [
@@ -1111,7 +1112,7 @@ async def test_unconfirmed_stop_quarantines_untouched_and_never_destroys(
         tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
     )
     await worker.run()
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     attempt = _session_attempt(session)
     assert session.stopped == 1
     assert "POST /accounts/release" in fake.seen()
@@ -1125,7 +1126,7 @@ async def test_unconfirmed_stop_quarantines_untouched_and_never_destroys(
     cache.discard_dir(cache.root / "scratch" / "inst-1")  # scratch not poisoned
     # the container finally dies: the next sweep may delete the quarantine
     docker.alive = False
-    await worker._sweep_quarantine()
+    await worker.dirs._sweep_quarantine()
     assert cache.quarantine_keys("inst-1") == []
 
 
@@ -1358,7 +1359,7 @@ def _launch_worker(
     worker, _f, _r = _eco_worker(
         tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
     )
-    docker.on_run = _sentinel_on_run(worker.dep_cache.root)  # type: ignore[union-attr] -- cache is set by _eco_worker
+    docker.on_run = _sentinel_on_run(worker.dirs.dep_cache.root)  # type: ignore[union-attr] -- cache is set by _eco_worker
     return worker
 
 
@@ -1377,7 +1378,7 @@ async def test_a_launch_that_returned_no_id_keeps_the_attempt_until_the_containe
     docker.launch_mode = "hang" if mode == "cancel" else "cli_error"
     session = ScriptedSession([done()])
     worker = _launch_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     sibling_launch = cache.root / "launches" / "inst-1"
     running = asyncio.ensure_future(worker.run())
@@ -1400,8 +1401,8 @@ async def test_a_launch_that_returned_no_id_keeps_the_attempt_until_the_containe
     docker.by_id[foreign] = (docker.launches[token], "someone-else")
     docker.running_ids.add(foreign)
     for w in (worker, _restart(tmp_path, docker, cache.root)):  # absence proves nothing
-        assert not await w._scratch_is_idle()
-        await w._sweep_quarantine()
+        assert not await w.dirs._scratch_is_idle()
+        await w.dirs._sweep_quarantine()
         assert _planted(cache)
     assert cache.launch_tokens("inst-1") == [token]
     assert _destructive_targets(docker, mark) == set()
@@ -1409,7 +1410,7 @@ async def test_a_launch_that_returned_no_id_keeps_the_attempt_until_the_containe
     late = docker.land(token)  # the daemon finally starts it
     restarted = _restart(tmp_path, docker, cache.root)
     docker.running_ids.discard(foreign)  # (the foreign one is not ours to wait for)
-    await restarted._sweep_quarantine()
+    await restarted.dirs._sweep_quarantine()
     assert _destructive_targets(docker, mark) == {late}  # by id, only the late one
     assert foreign in docker.by_id and docker.by_id[foreign][1] == "someone-else"
     assert cache.launch_tokens("inst-1") == []
@@ -1427,7 +1428,7 @@ async def test_a_launch_seen_during_cleanup_is_stopped_by_id_and_cleaned(
     docker.land_on_cancel = True
     session = ScriptedSession([done()])
     worker = _launch_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     running = asyncio.ensure_future(worker.run())
     await docker.run_started.wait()
@@ -1450,13 +1451,13 @@ async def test_a_daemon_error_response_settles_the_launch(tmp_path: Path) -> Non
     docker.launch_mode = "daemon_error"
     session = ScriptedSession([done()])
     worker = _launch_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     await worker.run()
     assert docker.run_calls == 1
     assert cache.launch_tokens("inst-1") == []
     assert not _planted(cache)
-    assert await worker._scratch_is_idle()
+    assert await worker.dirs._scratch_is_idle()
 
 
 async def test_a_launch_that_cannot_be_recorded_is_never_started(
@@ -1469,7 +1470,7 @@ async def test_a_launch_that_cannot_be_recorded_is_never_started(
     docker.launch_mode = "cli_error"
     session = ScriptedSession([done()])
     worker = _launch_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
 
     real_begin = cache.launch_begin
@@ -1483,7 +1484,7 @@ async def test_a_launch_that_cannot_be_recorded_is_never_started(
     await worker.run()
     assert docker.run_calls == 0 and not docker.launches
     assert cache.launch_tokens("inst-1") == []
-    assert not _planted(cache) and await worker._scratch_is_idle()
+    assert not _planted(cache) and await worker.dirs._scratch_is_idle()
     assert "POST /tasks/{id}/fail" in fake.seen()  # the task failed, loudly
 
 
@@ -1494,14 +1495,14 @@ async def test_a_successful_launch_drops_its_record_and_runs_normally(
     docker = LaunchDocker()
     session = ScriptedSession([done()])
     worker = _launch_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     await worker.run()
     (run,) = _session_creates(docker)
     assert any(a.startswith(LaunchDocker.LABEL) for a in run)  # found without its id
     assert session.stopped == 1
     assert cache.launch_tokens("inst-1") == []
-    assert await worker._scratch_is_idle()
+    assert await worker.dirs._scratch_is_idle()
 
 
 def _fail_nth_fsync_under(
@@ -1544,7 +1545,7 @@ async def test_a_launch_record_not_durable_at_any_level_blocks_the_session(
     docker.launch_mode = "cli_error"
     session = ScriptedSession([done()])
     worker = _launch_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     session_launch = {"now": False}
     real_begin = cache.launch_begin
@@ -1562,7 +1563,7 @@ async def test_a_launch_record_not_durable_at_any_level_blocks_the_session(
     assert docker.run_calls == 0 and not docker.launches
     assert cache.launch_tokens("inst-1") == []
     assert "POST /tasks/{id}/fail" in fake.seen()
-    assert not _planted(cache) and await worker._scratch_is_idle()
+    assert not _planted(cache) and await worker.dirs._scratch_is_idle()
 
 
 async def test_a_crash_image_after_the_launch_record_holds_the_whole_chain(
@@ -1577,7 +1578,7 @@ async def test_a_crash_image_after_the_launch_record_holds_the_whole_chain(
     docker.launch_mode = "cli_error"
     session = ScriptedSession([done()])
     worker = _launch_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     real = os.fsync
     synced: list[str] = []
@@ -1615,9 +1616,11 @@ async def test_a_crash_image_after_the_launch_record_holds_the_whole_chain(
     assert isinstance(image, Path)
     restarted = _restart(tmp_path, docker, image)
     assert (image / "launches" / "inst-1" / token).is_dir()
-    assert not await restarted._scratch_is_idle()  # unresolved: blocked after restart
+    assert (
+        not await restarted.dirs._scratch_is_idle()
+    )  # unresolved: blocked after restart
     late = docker.land(token)  # it shows up: stopped by id, the record is dropped
-    assert await restarted._scratch_is_idle()
+    assert await restarted.dirs._scratch_is_idle()
     assert late not in docker.running_ids
     assert not (image / "launches" / "inst-1" / token).exists()
 
@@ -1639,7 +1642,7 @@ def _mount_worker(
 
 def _canary(worker: Worker) -> Path:
     """A file in the private store that no task, and no mount, may ever reach."""
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     cache.use_store()
     canary = cache.root / "canary"
@@ -1660,7 +1663,7 @@ async def test_a_workspace_source_that_is_a_symlink_starts_nothing(
     ws.mkdir()
     worker, _session = _mount_worker(tmp_path, docker, ws, fake)
     canary = _canary(worker)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     aim = cache.root if target == "store" else tmp_path / "elsewhere"
     aim.mkdir(exist_ok=True)
@@ -1679,7 +1682,7 @@ async def test_an_aliased_workspaces_root_that_resolves_into_the_store_is_refuse
     docker = LaunchDocker()
     ws = tmp_path / "ws-alias"
     worker, _session = _mount_worker(tmp_path, docker, ws, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     canary = _canary(worker)
     ws.symlink_to(cache.root, target_is_directory=True)  # the root is an alias of it
@@ -1724,7 +1727,7 @@ async def test_a_bind_source_another_user_could_retarget_creates_nothing(
     shared.chmod(0o777)
     if which == "ca":
         worker.ca = ProxyCa(shared / "ca")
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     await worker.run()
     assert _session_creates(docker) == [] and not session.started
@@ -1771,7 +1774,7 @@ async def test_a_task_with_the_worker_uid_cannot_retarget_the_ca_source(
         return True
 
     monkeypatch.setattr(ca, "refresh", in_place)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     cache.use_store()
     loot = cache.root / "loot"
@@ -1816,7 +1819,7 @@ async def test_a_source_retargeted_after_validation_never_runs_the_image(
     ws = tmp_path / "ws"
     (ws / "inst-1").mkdir(parents=True)
     worker, session = _mount_worker(tmp_path, docker, ws, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     canary = _canary(worker)
 
@@ -1873,7 +1876,7 @@ async def test_cancelled_between_create_and_start_removes_the_container_by_id(
     ws = tmp_path / "ws"
     (ws / "inst-1").mkdir(parents=True)
     worker, _session = _mount_worker(tmp_path, docker, ws, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     task = asyncio.ensure_future(worker.run())
     await docker.hung.wait()  # the hung docker call is in flight
@@ -1892,9 +1895,9 @@ async def test_repeated_cancel_during_start_never_cleans_unconfirmed_mount(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("argus_worker.loop._DISCARD_TIMEOUT_S", 0.05)
-    monkeypatch.setattr("argus_worker.loop._LAUNCH_STOP_TIMEOUT_S", 0.05)
-    monkeypatch.setattr("argus_worker.loop._LAUNCH_REAP_TIMEOUT_S", 0.3)
+    monkeypatch.setattr("argus_worker.attempt_dirs._DISCARD_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.attempt_dirs._LAUNCH_STOP_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.attempt_dirs._LAUNCH_REAP_TIMEOUT_S", 0.3)
     fake = fake_with_task()
     docker = LaunchDocker()
     docker.hang_start = True
@@ -1902,7 +1905,7 @@ async def test_repeated_cancel_during_start_never_cleans_unconfirmed_mount(
     ws = tmp_path / "ws"
     (ws / "inst-1").mkdir(parents=True)
     worker, _session = _mount_worker(tmp_path, docker, ws, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     docker.on_run = _sentinel_on_run(cache.root)
     task = asyncio.create_task(worker.run())
@@ -1917,9 +1920,9 @@ async def test_repeated_cancel_during_start_never_cleans_unconfirmed_mount(
     assert "leftover" in cache.quarantine_keys("inst-1")
     assert list(cache.root.rglob("sentinel"))
     restarted = _restart(tmp_path, docker, cache.root)
-    await restarted._sweep_quarantine()
+    await restarted.dirs._sweep_quarantine()
     assert list(cache.root.rglob("sentinel"))
-    assert not await restarted._launches_resolved()
+    assert not await restarted.dirs._launches_resolved()
 
 
 async def test_a_start_that_times_out_is_removed_by_id_and_fails_the_task(
@@ -1950,13 +1953,13 @@ async def test_an_unconfirmed_removal_keeps_the_record_and_the_attempt_untouched
     fake = fake_with_task()
     docker = LaunchDocker()
     docker.hang_verbs = {"rm"}
-    monkeypatch.setattr("argus_worker.loop._DISCARD_TIMEOUT_S", 0.05)
-    monkeypatch.setattr("argus_worker.loop._LAUNCH_STOP_TIMEOUT_S", 0.05)
-    monkeypatch.setattr("argus_worker.loop._LAUNCH_REAP_TIMEOUT_S", 0.5)
+    monkeypatch.setattr("argus_worker.attempt_dirs._DISCARD_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.attempt_dirs._LAUNCH_STOP_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.attempt_dirs._LAUNCH_REAP_TIMEOUT_S", 0.5)
     ws = tmp_path / "ws"
     (ws / "inst-1").mkdir(parents=True)
     worker, session = _mount_worker(tmp_path, docker, ws, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     docker.on_run = _sentinel_on_run(cache.root)
     other = ws / "other"
@@ -1974,13 +1977,13 @@ async def test_an_unconfirmed_removal_keeps_the_record_and_the_attempt_untouched
         _session_started(docker) == [] and docker.inflight == 0 and not session.started
     )
     assert len(cache.launch_tokens("inst-1")) == 1
-    assert _planted(cache) and not await worker._scratch_is_idle()
+    assert _planted(cache) and not await worker.dirs._scratch_is_idle()
     restarted = _restart(tmp_path, docker, cache.root)
-    assert not await restarted._scratch_is_idle()
+    assert not await restarted.dirs._scratch_is_idle()
     assert _planted(cache)
     docker.hang_verbs = set()  # the daemon recovers
-    assert await restarted._scratch_is_idle()
-    await restarted._sweep_quarantine()
+    assert await restarted.dirs._scratch_is_idle()
+    await restarted.dirs._sweep_quarantine()
     assert cid not in docker.by_id and cache.launch_tokens("inst-1") == []
     assert not _planted(cache) and _session_started(docker) == []
 
@@ -2002,11 +2005,11 @@ async def test_a_hung_docker_stop_during_launch_recovery_is_bounded_and_safe(
     docker.hang_verbs = {verb}
     session = ScriptedSession([done()])
     worker = _launch_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     worker.settings = replace(worker.settings, stop_grace_s=0)
-    monkeypatch.setattr("argus_worker.loop._LAUNCH_STOP_TIMEOUT_S", 0.05)
-    monkeypatch.setattr("argus_worker.loop._LAUNCH_REAP_TIMEOUT_S", 0.5)
+    monkeypatch.setattr("argus_worker.attempt_dirs._LAUNCH_STOP_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.attempt_dirs._LAUNCH_REAP_TIMEOUT_S", 0.5)
     plant = docker.on_run
     landed: list[str] = []
 
@@ -2031,13 +2034,15 @@ async def test_a_hung_docker_stop_during_launch_recovery_is_bounded_and_safe(
         assert stopped  # the kill went through, but nothing proves it removed
         # unconfirmed: the record stays, the mounted attempt is parked untouched
         assert len(cache.launch_tokens("inst-1")) == 1
-        assert _planted(cache) and not await worker._scratch_is_idle()
+        assert _planted(cache) and not await worker.dirs._scratch_is_idle()
         restarted = _restart(tmp_path, docker, cache.root)
-        assert not await restarted._scratch_is_idle()  # still blocked after restart
+        assert (
+            not await restarted.dirs._scratch_is_idle()
+        )  # still blocked after restart
         assert _planted(cache) and docker.inflight == 0
         docker.hang_verbs = set()  # the daemon recovers
-        assert await restarted._scratch_is_idle()
-        await restarted._sweep_quarantine()
+        assert await restarted.dirs._scratch_is_idle()
+        await restarted.dirs._sweep_quarantine()
         assert cache.launch_tokens("inst-1") == []
         assert not _planted(cache)
         assert late not in docker.running_ids
@@ -2045,7 +2050,7 @@ async def test_a_hung_docker_stop_during_launch_recovery_is_bounded_and_safe(
         # `rm -f` itself kills and removes: gone, proved by id, whatever hung before
         assert stopped and late not in docker.by_id
         assert cache.launch_tokens("inst-1") == []
-        assert not _planted(cache) and await worker._scratch_is_idle()
+        assert not _planted(cache) and await worker.dirs._scratch_is_idle()
     assert bystander in docker.running_ids and bystander in docker.by_id
 
 
@@ -2099,7 +2104,7 @@ async def test_a_prep_create_that_lands_late_is_never_cleaned_under(
     docker.prep_create_mode = mode
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_CREATE_TIMEOUT_S", 0.05)
     worker, resolver, factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     bystander = "b" * 64  # another attempt's container of this instance
     docker.by_id[bystander] = ("argus-inst-1-other-9", "inst-1")
@@ -2113,10 +2118,10 @@ async def test_a_prep_create_that_lands_late_is_never_cleaned_under(
     (token,) = cache.launch_tokens("inst-1")
     restarted = _restart(tmp_path, docker, cache.root)
     mark = len(docker.calls)
-    assert not await restarted._scratch_is_idle()  # absence proves nothing
+    assert not await restarted.dirs._scratch_is_idle()  # absence proves nothing
     assert _prep_run_dirs(cache) == [run_dir]
     late = docker.land_prep(token)  # it shows up, running, mounting run_dir
-    assert await restarted._scratch_is_idle()  # found by label, removed by id
+    assert await restarted.dirs._scratch_is_idle()  # found by label, removed by id
     removed = {c[-1] for c in docker.calls[mark:] if c[0] in ("kill", "rm")}
     assert removed == {late}
     assert bystander in docker.running_ids and bystander in docker.by_id
@@ -2134,11 +2139,11 @@ async def test_a_cancelled_prep_whose_container_cannot_be_removed_keeps_its_dire
     docker.hang_prep_start = True
     docker.hang_prep_verbs = {"rm"}
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 0.05)
-    monkeypatch.setattr("argus_worker.loop._DISCARD_TIMEOUT_S", 0.05)
-    monkeypatch.setattr("argus_worker.loop._LAUNCH_STOP_TIMEOUT_S", 0.05)
-    monkeypatch.setattr("argus_worker.loop._LAUNCH_REAP_TIMEOUT_S", 0.5)
+    monkeypatch.setattr("argus_worker.attempt_dirs._DISCARD_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.attempt_dirs._LAUNCH_STOP_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.attempt_dirs._LAUNCH_REAP_TIMEOUT_S", 0.5)
     worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     task = asyncio.ensure_future(worker.run())
     await docker.hung.wait()  # the prep container is running (its start is attached)
@@ -2149,10 +2154,10 @@ async def test_a_cancelled_prep_whose_container_cannot_be_removed_keeps_its_dire
     (run_dir,) = _prep_run_dirs(cache)
     assert (run_dir / "input").is_dir() and len(cache.launch_tokens("inst-1")) == 1
     restarted = _restart(tmp_path, docker, cache.root)
-    assert not await restarted._scratch_is_idle()  # still hung: still blocked
+    assert not await restarted.dirs._scratch_is_idle()  # still hung: still blocked
     assert _prep_run_dirs(cache) == [run_dir]
     docker.hang_prep_verbs = set()  # the daemon recovers
-    assert await restarted._scratch_is_idle()
+    assert await restarted.dirs._scratch_is_idle()
     assert cache.launch_tokens("inst-1") == []
     assert not any(i in docker.by_id for i in docker.prep_pending)
 
@@ -2168,7 +2173,7 @@ async def test_prep_seed_whose_removal_is_unconfirmed_never_probes_or_publishes(
     docker.hang_prep_verbs = {"rm"}
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 0.05)
     worker, resolver, factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     await worker.run()
     assert factory.created == 0 and len(resolver.holds) == 1
@@ -2180,10 +2185,10 @@ async def test_prep_seed_whose_removal_is_unconfirmed_never_probes_or_publishes(
     (token,) = cache.launch_tokens("inst-1")
     assert docker.inflight == 0
     restarted = _restart(tmp_path, docker, cache.root)
-    restarted.dep_prep = DepPrep(cache, docker, "inst-1")
-    assert not await restarted._scratch_is_idle()
+    restarted.dirs.dep_prep = DepPrep(cache, docker, "inst-1")
+    assert not await restarted.dirs._scratch_is_idle()
     docker.hang_prep_verbs = set()
-    assert await restarted._scratch_is_idle()
+    assert await restarted.dirs._scratch_is_idle()
     assert cache.launch_tokens("inst-1") == []
     assert token not in docker.prep_pending
 
@@ -2196,7 +2201,7 @@ async def test_successful_prep_runs_seed_then_probe_before_session(
     fake = fake_with_task()
     docker = LaunchDocker()
     worker, resolver, factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     await worker.run()
     assert factory.created == 1 and resolver.holds == []
@@ -2216,7 +2221,7 @@ async def test_a_prep_that_times_out_is_removed_by_id_and_then_cleaned(
     docker.hang_prep_start = True
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_TIMEOUT_S", 0.05)
     worker, resolver, _factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     bystander = "b" * 64
     docker.by_id[bystander] = ("argus-inst-1-other-9", "inst-1")
@@ -2237,20 +2242,20 @@ async def test_unknown_launch_handed_to_recovery_even_if_cleanup_runs_first(
     fake = fake_with_task()
     docker = LaunchDocker()
     worker = _launch_worker(tmp_path, docker, ScriptedSession([done()]), fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     token = "b" * 32
     name = "argus-inst-1-late"
     cache.launch_begin("inst-1", token)
-    worker._attempt_launch[name] = token
-    worker._active_launches.add(token)
+    worker.dirs._launch_of[name] = token
+    worker.dirs._active_launches.add(token)
 
     # Model the delayed shielded cleanup: attempt teardown runs before it starts.
-    await worker._finish_attempt_dirs(name, None, [], None)
-    await worker._launch_unknown(name, asyncio.CancelledError())
-    assert token not in worker._active_launches
+    await worker.dirs.finish(name, None, [], None)
+    await worker.dirs.launch_unknown(name, asyncio.CancelledError())
+    assert token not in worker.dirs._active_launches
     assert token in cache.launch_tokens("inst-1")
-    assert not await worker._launches_resolved()
+    assert not await worker.dirs._launches_resolved()
 
 
 async def test_session_launch_begin_cancelled_with_protect_false_raises(
@@ -2263,7 +2268,7 @@ async def test_session_launch_begin_cancelled_with_protect_false_raises(
     docker = LaunchDocker()
     session = ScriptedSession([done()])
     worker = _launch_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     real_to_thread = asyncio.to_thread
     submit_block = asyncio.Event()
@@ -2295,7 +2300,7 @@ async def test_session_launch_begin_cancelled_with_protect_false_raises(
         command=("sleep", "infinity"),
         tmpfs=(),
     )
-    task = asyncio.ensure_future(worker._launch_begin(spec, protect=False))
+    task = asyncio.ensure_future(worker.dirs.launch_begin(spec, protect=False))
     await asyncio.sleep(0)
     task.cancel()
     submit_block.set()
@@ -2313,8 +2318,8 @@ async def test_cancelled_during_prep_launch_begin_settles_late_record_without_cr
     fake = fake_with_task()
     docker = LaunchDocker()
     worker, _resolver, factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
-    assert cache is not None and worker.dep_prep is not None
+    cache = worker.dirs.dep_cache
+    assert cache is not None and worker.dirs.dep_prep is not None
     real_begin = cache.launch_begin
     loop = asyncio.get_running_loop()
     begin_seen = asyncio.Event()
@@ -2340,11 +2345,11 @@ async def test_cancelled_during_prep_launch_begin_settles_late_record_without_cr
     assert not any(c[0] == "create" for c in docker.calls)
     assert factory.created == 0 and docker.inflight == 0
     assert cache.launch_tokens("inst-1") == []
-    assert worker.dep_prep.active_launches == set()
-    assert await worker._scratch_is_idle()
+    assert worker.dirs.dep_prep.active_launches == set()
+    assert await worker.dirs._scratch_is_idle()
     assert fake.seen()[-1] == LEAVE  # no container could mount attempt paths
     restarted = _restart(tmp_path, docker, cache.root)
-    assert await restarted._scratch_is_idle()
+    assert await restarted.dirs._scratch_is_idle()
 
 
 async def test_cancelled_during_prep_label_lookup_keeps_work_and_launch_record(
@@ -2360,7 +2365,7 @@ async def test_cancelled_during_prep_label_lookup_keeps_work_and_launch_record(
     docker.hang_prep_label_lookup = True
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_CREATE_TIMEOUT_S", 0.05)
     worker, _resolver, factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     task = asyncio.ensure_future(worker.run())
     await docker.prep_label_lookup.wait()
@@ -2374,12 +2379,12 @@ async def test_cancelled_during_prep_label_lookup_keeps_work_and_launch_record(
     assert sentinel.is_file()
     assert len(cache.launch_tokens("inst-1")) >= 1
     restarted = _restart(tmp_path, docker, cache.root)
-    assert not await restarted._scratch_is_idle()
+    assert not await restarted.dirs._scratch_is_idle()
     assert _prep_run_dirs(cache) == [run_dir]
     (token,) = cache.launch_tokens("inst-1")
     docker.hang_prep_label_lookup = False  # recovery must not block on lookup again
     late = docker.land_prep(token)
-    assert await restarted._scratch_is_idle()
+    assert await restarted.dirs._scratch_is_idle()
     assert late not in docker.by_id and cache.launch_tokens("inst-1") == []
     assert sentinel.is_file()
 
@@ -2395,19 +2400,19 @@ async def test_cancelled_during_prep_removal_discards_active_launch_for_same_wor
     docker.hang_prep_verbs = {"rm"}
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 30)
     worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
-    assert cache is not None and worker.dep_prep is not None
+    cache = worker.dirs.dep_cache
+    assert cache is not None and worker.dirs.dep_prep is not None
     task = asyncio.ensure_future(worker.run())
     await docker.hung.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     (token,) = cache.launch_tokens("inst-1")
-    assert token not in worker.dep_prep.active_launches
+    assert token not in worker.dirs.dep_prep.active_launches
     assert _prep_run_dirs(cache)
-    assert not await worker._scratch_is_idle()
+    assert not await worker.dirs._scratch_is_idle()
     docker.hang_prep_verbs = set()
-    assert await worker._scratch_is_idle()
+    assert await worker.dirs._scratch_is_idle()
     assert cache.launch_tokens("inst-1") == []
 
 
@@ -2417,8 +2422,8 @@ async def test_cancelled_during_prep_drop_launch_discards_active_for_recovery(
     fake = fake_with_task()
     docker = LaunchDocker()
     worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
-    assert cache is not None and worker.dep_prep is not None
+    cache = worker.dirs.dep_cache
+    assert cache is not None and worker.dirs.dep_prep is not None
     drop_seen = asyncio.Event()
     drop_block = asyncio.Event()
     real_to_thread = asyncio.to_thread
@@ -2436,12 +2441,12 @@ async def test_cancelled_during_prep_drop_launch_discards_active_for_recovery(
     with pytest.raises(asyncio.CancelledError):
         await task
     (token,) = cache.launch_tokens("inst-1")
-    assert token not in worker.dep_prep.active_launches
-    assert not await worker._scratch_is_idle()
+    assert token not in worker.dirs.dep_prep.active_launches
+    assert not await worker.dirs._scratch_is_idle()
     drop_block.set()
     cache.launch_end("inst-1", token)
     restarted = _restart(tmp_path, docker, cache.root)
-    assert await restarted._scratch_is_idle()
+    assert await restarted.dirs._scratch_is_idle()
 
 
 async def test_cancelled_prep_start_in_flight_hands_off_without_false_idle(
@@ -2453,16 +2458,16 @@ async def test_cancelled_prep_start_in_flight_hands_off_without_false_idle(
     docker.hang_prep_verbs = {"rm"}
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 0.05)
     worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
-    assert cache is not None and worker.dep_prep is not None
+    cache = worker.dirs.dep_cache
+    assert cache is not None and worker.dirs.dep_prep is not None
     task = asyncio.ensure_future(worker.run())
     await docker.hung.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert worker.dep_prep.active_launches == set()
+    assert worker.dirs.dep_prep.active_launches == set()
     if cache.launch_tokens("inst-1"):
-        assert not await worker._scratch_is_idle()
+        assert not await worker.dirs._scratch_is_idle()
         (run_dir,) = _prep_run_dirs(cache)
         assert (run_dir / "input").is_dir()
 
@@ -2475,7 +2480,7 @@ async def test_prep_recovery_ignores_nonzero_ps_listing_even_with_one_id(
     docker.prep_create_mode = "transport"
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_CREATE_TIMEOUT_S", 0.05)
     worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     await worker.run()
     (token,) = cache.launch_tokens("inst-1")
@@ -2485,10 +2490,10 @@ async def test_prep_recovery_ignores_nonzero_ps_listing_even_with_one_id(
     docker.launch_by_id[decoy] = token
     docker.prep_ps_exit_code = 1
     restarted = _restart(tmp_path, docker, cache.root)
-    assert not await restarted._scratch_is_idle()
+    assert not await restarted.dirs._scratch_is_idle()
     assert decoy in docker.by_id
     docker.prep_ps_exit_code = None
-    assert await restarted._scratch_is_idle()
+    assert await restarted.dirs._scratch_is_idle()
     assert decoy not in docker.by_id
 
 
@@ -2503,7 +2508,7 @@ async def test_cancelled_during_prep_removal_keeps_work_until_confirmed_gone(
     docker.hang_prep_verbs = {"rm"}
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 30)
     worker, _resolver, factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     task = asyncio.ensure_future(worker.run())
     await docker.hung.wait()
@@ -2516,9 +2521,9 @@ async def test_cancelled_during_prep_removal_keeps_work_until_confirmed_gone(
     assert sentinel.is_file()
     (_token,) = cache.launch_tokens("inst-1")
     restarted = _restart(tmp_path, docker, cache.root)
-    assert not await restarted._scratch_is_idle()
+    assert not await restarted.dirs._scratch_is_idle()
     docker.hang_prep_verbs = set()
-    assert await restarted._scratch_is_idle()
+    assert await restarted.dirs._scratch_is_idle()
     assert cache.launch_tokens("inst-1") == []
     assert sentinel.is_file()  # abandoned per-run dir stays for the operator
 
@@ -2533,7 +2538,7 @@ async def test_prep_recovery_leaves_foreign_container_with_same_launch_token(
     docker.prep_create_mode = "transport"
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_CREATE_TIMEOUT_S", 0.05)
     worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     await worker.run()
     (token,) = cache.launch_tokens("inst-1")
@@ -2544,7 +2549,7 @@ async def test_prep_recovery_leaves_foreign_container_with_same_launch_token(
     docker.running_ids.add(foreign)
     ours = docker.land_prep(token)
     restarted = _restart(tmp_path, docker, cache.root)
-    assert await restarted._scratch_is_idle()
+    assert await restarted.dirs._scratch_is_idle()
     assert foreign in docker.by_id and foreign in docker.running_ids
     assert ours not in docker.by_id
     assert cache.launch_tokens("inst-1") == []
@@ -2558,7 +2563,7 @@ async def test_prep_ambiguous_launch_matches_block_recovery_without_touching_any
     docker.prep_create_mode = "transport"
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_CREATE_TIMEOUT_S", 0.05)
     worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     await worker.run()
     (token,) = cache.launch_tokens("inst-1")
@@ -2569,7 +2574,7 @@ async def test_prep_ambiguous_launch_matches_block_recovery_without_touching_any
         docker.launch_by_id[cid] = token
         docker.running_ids.add(cid)
     restarted = _restart(tmp_path, docker, cache.root)
-    assert not await restarted._scratch_is_idle()
+    assert not await restarted.dirs._scratch_is_idle()
     assert one in docker.by_id and two in docker.by_id
     assert cache.launch_tokens("inst-1") == [token]
     assert not {c[-1] for c in docker.calls if c[0] in ("kill", "rm")} & {one, two}
@@ -2585,7 +2590,7 @@ async def test_prep_recovery_acts_only_on_proved_id_not_a_namesake(
     docker.prep_create_mode = "transport"
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_CREATE_TIMEOUT_S", 0.05)
     worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     await worker.run()
     (token,) = cache.launch_tokens("inst-1")
@@ -2597,7 +2602,7 @@ async def test_prep_recovery_acts_only_on_proved_id_not_a_namesake(
     ours = docker.land_prep(token)
     restarted = _restart(tmp_path, docker, cache.root)
     mark = len(docker.calls)
-    assert await restarted._scratch_is_idle()
+    assert await restarted.dirs._scratch_is_idle()
     touched = {c[-1] for c in docker.calls[mark:] if c[0] in ("kill", "rm")}
     assert touched <= {ours}
     assert decoy in docker.by_id and ours not in docker.by_id
@@ -2617,7 +2622,7 @@ async def test_a_prep_that_the_daemon_refuses_settles_and_cleans(
 
     docker.run = refuse  # type: ignore[method-assign] -- a daemon that refuses the create
     worker, resolver, _factory = _prep_worker(tmp_path, docker, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     assert cache is not None
     await worker.run()
     assert len(resolver.holds) == 1
@@ -2654,9 +2659,9 @@ async def test_reown_helper_is_bounded_and_confirmed_removed(
     worker = _scrub_worker(tmp_path, docker)
     _unrelated_helper(docker)
     monkeypatch.setattr(
-        "argus_worker.loop._REOWN_TIMEOUT_S", 0.01 if how == "timeout" else 60
+        "argus_worker.attempt_dirs._REOWN_TIMEOUT_S", 0.01 if how == "timeout" else 60
     )
-    task = asyncio.ensure_future(worker._reown_attempt("/src", 1001, 1001))
+    task = asyncio.ensure_future(worker.dirs._reown_attempt("/src", 1001, 1001))
     if how == "cancel":
         await docker.helper_started.wait()
         task.cancel()
@@ -2678,7 +2683,7 @@ async def test_cancel_while_creating_waits_for_the_creation_and_removes_it(
     docker.create_gate = asyncio.Event()
     worker = _scrub_worker(tmp_path, docker)
     _unrelated_helper(docker)
-    task = asyncio.ensure_future(worker._reown_attempt("/src", 1001, 1001))
+    task = asyncio.ensure_future(worker.dirs._reown_attempt("/src", 1001, 1001))
     await docker.create_started.wait()
     task.cancel()
     docker.create_gate.set()  # the daemon creates the container after the cancel
@@ -2695,10 +2700,10 @@ async def test_create_that_outlives_its_timeouts_is_still_removed(
     docker.hang_create = True
     worker = _scrub_worker(tmp_path, docker)
     _unrelated_helper(docker)
-    monkeypatch.setattr("argus_worker.loop._REOWN_CREATE_TIMEOUT_S", 0.01)
-    monkeypatch.setattr("argus_worker.loop._REOWN_SETTLE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("argus_worker.attempt_dirs._REOWN_CREATE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("argus_worker.attempt_dirs._REOWN_SETTLE_TIMEOUT_S", 0.01)
     with pytest.raises(TimeoutError):
-        await worker._reown_attempt("/src", 1001, 1001)
+        await worker.dirs._reown_attempt("/src", 1001, 1001)
     assert docker.late_creates == 1  # the abandoned create landed anyway
     assert not _helper_starts(docker.calls)
     _assert_only_ours_removed(docker)
@@ -2714,13 +2719,13 @@ async def test_hung_helper_quarantines_and_still_releases_everything(
     worker, _factory, _resolver = _eco_worker(
         tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake
     )
-    monkeypatch.setattr("argus_worker.loop._REOWN_TIMEOUT_S", 0.01)
-    worker.dep_cache.discard_attempt = lambda path: frozenset({(4242, 4242)})  # type: ignore[method-assign] -- pretend foreign debris
+    monkeypatch.setattr("argus_worker.attempt_dirs._REOWN_TIMEOUT_S", 0.01)
+    worker.dirs.dep_cache.discard_attempt = lambda path: frozenset({(4242, 4242)})  # type: ignore[method-assign] -- pretend foreign debris
     await worker.run()
     assert session.stopped == 1
     assert "POST /accounts/release" in fake.seen()
     assert fake.seen()[-1] == LEAVE
-    assert worker.dep_cache.quarantine_keys("inst-1")  # parked, not lost
+    assert worker.dirs.dep_cache.quarantine_keys("inst-1")  # parked, not lost
 
 
 async def test_undeletable_scratch_leftover_is_parked_not_fatal(tmp_path: Path) -> None:
@@ -2729,7 +2734,7 @@ async def test_undeletable_scratch_leftover_is_parked_not_fatal(tmp_path: Path) 
     worker, _factory, _resolver = _eco_worker(
         tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session
     )
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     cache.use_store()
     leftover = cache.root / "scratch" / "inst-1" / "old-attempt"
     cache._mkdir_private(leftover)
@@ -2737,7 +2742,7 @@ async def test_undeletable_scratch_leftover_is_parked_not_fatal(tmp_path: Path) 
     (leftover / "locked" / "f").write_text("x")
     (leftover / "locked").chmod(0)  # the host cannot delete this tree with rmtree
     task = SimpleNamespace(project="demo", prompt_trust="orchestrator")
-    deps = await worker._prepare_deps(
+    deps = await worker.dirs.prepare_deps(
         task, "argus-inst-1-t-1", str(tmp_path / "workspace")
     )  # type: ignore[arg-type] -- minimal task stand-in
     assert deps is not None  # the cache still works for the new task
@@ -2812,7 +2817,9 @@ async def test_own_container_is_removed_by_recorded_id_not_name(
     assert ("rm", "-f", docker.last_id) in docker.calls
     targets = _destructive_targets(docker)
     assert targets == {docker.last_id}  # only the recorded id, never a name
-    assert worker.dep_cache.quarantine_keys("inst-1") == []  # confirmed, so deleted
+    assert (
+        worker.dirs.dep_cache.quarantine_keys("inst-1") == []
+    )  # confirmed, so deleted
     assert not _session_attempt(session).exists()
 
 
@@ -2824,19 +2831,19 @@ async def test_synthetic_leftover_key_never_asks_docker_about_a_namesake(
     worker, _factory, _resolver = _eco_worker(
         tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session
     )
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     cache.use_store()
     parked = cache.root / "scratch" / "inst-1" / "old-attempt"
     cache._mkdir_private(parked)
     (parked / "f").write_text("x")
     cache.quarantine_attempt(parked, "leftover")
-    await worker._sweep_quarantine()
+    await worker.dirs._sweep_quarantine()
     assert cache.quarantine_keys("inst-1") == []  # swept without any container proof
     assert not any(c[0] in ("inspect", "kill", "rm") for c in docker.calls)
     # a key that is not an exact container id is only swept when nothing of this
     # instance is alive, and its text never reaches docker as a container reference
     cache.quarantine_attempt(_mk_attempt(cache, "other"), "postgres")
-    await worker._sweep_quarantine()
+    await worker.dirs._sweep_quarantine()
     assert cache.quarantine_keys("inst-1") == []
     assert not any(c[0] in ("inspect", "kill", "rm") for c in docker.calls)
     assert not any("postgres" in a for c in docker.calls for a in c)
@@ -2874,17 +2881,17 @@ async def test_failed_quarantine_of_a_live_container_stays_untouched_until_it_st
     def refuse(path: Path, key: str) -> Path | None:
         raise OSError("quarantine unavailable")
 
-    worker.dep_cache.quarantine_attempt = refuse  # type: ignore[method-assign] -- force the failure path
+    worker.dirs.dep_cache.quarantine_attempt = refuse  # type: ignore[method-assign] -- force the failure path
     await worker.run()
     assert sentinel[0].read_text() == "live"  # unconfirmed and not moved: still there
     after_run = len(docker.calls)
     task = SimpleNamespace(project="demo", prompt_trust="orchestrator")
     ws = str(tmp_path / "workspace")
-    scratch_inst = worker.dep_cache.root / "scratch" / "inst-1"
+    scratch_inst = worker.dirs.dep_cache.root / "scratch" / "inst-1"
 
     async def next_attempt(w: Worker) -> None:
-        assert await w._prepare_deps(task, "argus-inst-1-next-1", ws) is None  # type: ignore[arg-type] -- minimal task stand-in
-        assert await w._prepare_ecosystems(  # type: ignore[arg-type] -- minimal task stand-in
+        assert await w.dirs.prepare_deps(task, "argus-inst-1-next-1", ws) is None  # type: ignore[arg-type] -- minimal task stand-in
+        assert await w.dirs.prepare_ecosystems(  # type: ignore[arg-type] -- minimal task stand-in
             task, "argus-inst-1-next-1", ws, resolver.selection
         ) == ([], PrepFailure(resolver.selection.ecosystems[0], ANY_REASON))
         assert sentinel[0].read_text() == "live"
@@ -2899,26 +2906,28 @@ async def test_failed_quarantine_of_a_live_container_stays_untouched_until_it_st
         tmp_path / "restart", docker, [EcosystemRef(id="uv", lockfile="uv.lock")],
         ScriptedSession([]),
     )  # fmt: skip
-    restarted.dep_cache = DepCache(worker.dep_cache.root)  # same store, new process
-    restarted.dep_prep = DepPrep(restarted.dep_cache, docker, "inst-1")
+    restarted.dirs.dep_cache = DepCache(
+        worker.dirs.dep_cache.root
+    )  # same store, new process
+    restarted.dirs.dep_prep = DepPrep(restarted.dirs.dep_cache, docker, "inst-1")
     await next_attempt(restarted)
     docker.ps_fails = True  # docker cannot say: still fail-closed
     await next_attempt(restarted)
     docker.ps_fails = False
     # a synthetic leftover entry is not swept while anything may be alive either
-    leftover = _mk_attempt(restarted.dep_cache, "old")
-    restarted.dep_cache.quarantine_attempt(leftover, "leftover")
-    await restarted._sweep_quarantine()
-    assert restarted.dep_cache.quarantine_keys("inst-1") == ["leftover"]
+    leftover = _mk_attempt(restarted.dirs.dep_cache, "old")
+    restarted.dirs.dep_cache.quarantine_attempt(leftover, "leftover")
+    await restarted.dirs._sweep_quarantine()
+    assert restarted.dirs.dep_cache.quarantine_keys("inst-1") == ["leftover"]
     assert sentinel[0].read_text() == "live"
     assert [c for c in docker.calls[after_run:] if c[0] in ("kill", "rm", "stop")] == []
     # confirmed stopped: the next attempt clears the old scratch and gets a cache
     docker.alive = False
-    deps = await restarted._prepare_deps(task, "argus-inst-1-next-1", ws)  # type: ignore[arg-type] -- minimal task stand-in
+    deps = await restarted.dirs.prepare_deps(task, "argus-inst-1-next-1", ws)  # type: ignore[arg-type] -- minimal task stand-in
     assert deps is not None
     assert not sentinel[0].exists() and scratch_inst.is_dir()
-    await restarted._sweep_quarantine()
-    assert restarted.dep_cache.quarantine_keys("inst-1") == []
+    await restarted.dirs._sweep_quarantine()
+    assert restarted.dirs.dep_cache.quarantine_keys("inst-1") == []
     assert resolver2.holds == []
 
 
@@ -3021,7 +3030,7 @@ async def test_quarantine_keeps_the_exact_id_and_a_restart_recovers_by_it(
     )
     await worker.run()
     original_id = docker.last_id
-    assert worker.dep_cache.quarantine_keys("inst-1") == [original_id]  # exact id
+    assert worker.dirs.dep_cache.quarantine_keys("inst-1") == [original_id]  # exact id
     # later: a newer attempt reuses the name with this instance's label
     newer = "9" * 64
     docker.by_id[newer] = (docker.task_name, "inst-1")
@@ -3038,12 +3047,12 @@ async def test_quarantine_keeps_the_exact_id_and_a_restart_recovers_by_it(
         tmp_path / "restart", docker, [EcosystemRef(id="uv", lockfile="uv.lock")],
         ScriptedSession([]),
     )  # fmt: skip
-    restarted.dep_cache = DepCache(worker.dep_cache.root)
-    await restarted._sweep_quarantine()
+    restarted.dirs.dep_cache = DepCache(worker.dirs.dep_cache.root)
+    await restarted.dirs._sweep_quarantine()
     if original == "alive":  # killed by its id this round; confirmed the next
-        assert restarted.dep_cache.quarantine_keys("inst-1") == [original_id]
-        await restarted._sweep_quarantine()
-    assert restarted.dep_cache.quarantine_keys("inst-1") == []  # recovered
+        assert restarted.dirs.dep_cache.quarantine_keys("inst-1") == [original_id]
+        await restarted.dirs._sweep_quarantine()
+    assert restarted.dirs.dep_cache.quarantine_keys("inst-1") == []  # recovered
     assert newer in docker.by_id and newer in docker.running_ids
     expected = {original_id} if original == "alive" else set()
     assert _destructive_targets(docker, mark) == expected
@@ -3059,7 +3068,7 @@ def _fenced_worker(
         tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], session, fake,
         {"ARGUS_WORKER_SCRATCH_DIR": "off"},  # one attempt directory: the prepared one
     )  # fmt: skip
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     real = cache.discard_attempt
     foreign = {"on": True}
     asked: list[Path] = []
@@ -3079,7 +3088,7 @@ def _restart(tmp_path: Path, docker: StateDocker, store: Path) -> Worker:
         home, docker, [EcosystemRef(id="uv", lockfile="uv.lock")],
         ScriptedSession([]),
     )  # fmt: skip
-    worker.dep_cache = DepCache(store)
+    worker.dirs.dep_cache = DepCache(store)
     return worker
 
 
@@ -3102,15 +3111,15 @@ async def test_unsettled_helper_create_fences_the_attempt_across_restart(
     else:
         docker.create_mode = mode
     session = ScriptedSession([])
-    monkeypatch.setattr("argus_worker.loop._REOWN_CREATE_TIMEOUT_S", 0.01)
-    monkeypatch.setattr("argus_worker.loop._REOWN_SETTLE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("argus_worker.attempt_dirs._REOWN_CREATE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("argus_worker.attempt_dirs._REOWN_SETTLE_TIMEOUT_S", 0.01)
 
     def plant() -> None:
         (_session_attempt(session) / "cache" / "sentinel").write_text("keep")
 
     session.steps = [Call(plant), done()]
     worker, foreign, asked = _fenced_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     await worker.run()
     assert session.stopped == 1
     assert "POST /accounts/release" in fake.seen()
@@ -3125,9 +3134,9 @@ async def test_unsettled_helper_create_fences_the_attempt_across_restart(
     mark, seen_asked = len(docker.calls), len(asked)
 
     restarted = _restart(tmp_path, docker, cache.root)
-    restarted.dep_cache.discard_attempt = cache.discard_attempt  # type: ignore[method-assign] -- same spy
+    restarted.dirs.dep_cache.discard_attempt = cache.discard_attempt  # type: ignore[method-assign] -- same spy
     for w in (worker, restarted):  # the same worker, then a restarted one
-        await w._sweep_quarantine()
+        await w.dirs._sweep_quarantine()
         assert (entry / "cache" / "sentinel").read_text() == "keep"
         assert cache.fence_token(entry) == token  # absence is no proof
         assert len(asked) == seen_asked  # not even a removal attempt
@@ -3137,11 +3146,13 @@ async def test_unsettled_helper_create_fences_the_attempt_across_restart(
         return
     late = docker.land_late(token)  # the daemon completes the create much later
     foreign["on"] = False
-    await restarted._sweep_quarantine()
+    await restarted.dirs._sweep_quarantine()
     assert _destructive_targets(docker, mark) == {late}  # removed by id only
     assert not _helper_starts(docker.calls)  # never started
     assert docker.scrubs == {}
-    assert restarted.dep_cache.quarantine_keys("inst-1") == []  # lifted and cleaned
+    assert (
+        restarted.dirs.dep_cache.quarantine_keys("inst-1") == []
+    )  # lifted and cleaned
 
 
 async def test_a_positive_daemon_rejection_settles_the_helper_create(
@@ -3159,7 +3170,7 @@ async def test_a_positive_daemon_rejection_settles_the_helper_create(
 
     session.steps = [Call(plant), done()]
     worker, _foreign, _asked = _fenced_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     await worker.run()
     assert session.stopped == 1 and fake.seen()[-1] == LEAVE
     assert not docker.pending_tokens and not _helper_starts(docker.calls)
@@ -3176,12 +3187,13 @@ async def test_unsettled_create_is_reported_unless_the_container_was_seen(
     docker.register_on_cancel = observed
     worker = _scrub_worker(tmp_path, docker)
     monkeypatch.setattr(
-        "argus_worker.loop._REOWN_CREATE_TIMEOUT_S", 0.01 if how == "timeout" else 60
+        "argus_worker.attempt_dirs._REOWN_CREATE_TIMEOUT_S",
+        0.01 if how == "timeout" else 60,
     )
-    monkeypatch.setattr("argus_worker.loop._REOWN_SETTLE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("argus_worker.attempt_dirs._REOWN_SETTLE_TIMEOUT_S", 0.01)
     state = ScrubState()
     task = asyncio.ensure_future(
-        worker._reown_attempt("/src", 1001, 1001, "a" * 32, state)
+        worker.dirs._reown_attempt("/src", 1001, 1001, "a" * 32, state)
     )
     if how == "cancel":
         await docker.create_started.wait()
@@ -3211,15 +3223,15 @@ async def test_a_helper_that_cannot_be_removed_keeps_the_fence_until_it_is_gone(
     docker.rm_mode = rm_mode
     docker.hang_helper = True  # the helper outlives its CLI, still mounting the tree
     session = ScriptedSession([])
-    monkeypatch.setattr("argus_worker.loop._REOWN_TIMEOUT_S", 0.01)
-    monkeypatch.setattr("argus_worker.loop._REOWN_REMOVE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("argus_worker.attempt_dirs._REOWN_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("argus_worker.attempt_dirs._REOWN_REMOVE_TIMEOUT_S", 0.01)
 
     def plant() -> None:
         (_session_attempt(session) / "cache" / "sentinel").write_text("keep")
 
     session.steps = [Call(plant), done()]
     worker, foreign, asked = _fenced_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     await worker.run()
     assert session.stopped == 1
     assert "POST /accounts/release" in fake.seen()
@@ -3233,17 +3245,17 @@ async def test_a_helper_that_cannot_be_removed_keeps_the_fence_until_it_is_gone(
     mark = len(docker.calls)
 
     restarted = _restart(tmp_path, docker, cache.root)
-    await restarted._sweep_quarantine()  # daemon still failing: still fenced
+    await restarted.dirs._sweep_quarantine()  # daemon still failing: still fenced
     assert (entry / "cache" / "sentinel").read_text() == "keep"
     assert cache.fence_token(entry) is not None
     assert not _helper_starts(docker.calls[mark:])
 
     docker.rm_mode = "ok"  # the daemon recovers
     foreign["on"] = False
-    await restarted._sweep_quarantine()
+    await restarted.dirs._sweep_quarantine()
     assert docker.scrubs == {}
     assert late in {i for c in docker.calls[mark:] if c[0] == "rm" for i in c[2:]}
-    assert restarted.dep_cache.quarantine_keys("inst-1") == []  # real recovery
+    assert restarted.dirs.dep_cache.quarantine_keys("inst-1") == []  # real recovery
 
 
 async def test_a_cancelled_removal_keeps_the_fence(
@@ -3253,17 +3265,17 @@ async def test_a_cancelled_removal_keeps_the_fence(
     docker = StateDocker()
     docker.rm_mode = "hang"
     docker.hang_helper = True
-    monkeypatch.setattr("argus_worker.loop._REOWN_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("argus_worker.attempt_dirs._REOWN_TIMEOUT_S", 0.01)
     session = ScriptedSession([])
     worker, _foreign, asked = _fenced_worker(
         tmp_path, docker, session, fake_with_task()
     )
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     cache.use_store()
     attempt = cache.root / "scratch" / "inst-1" / "c-1-preps" / "uv-abc"
     cache._mkdir_private(attempt)
     (attempt / "sentinel").write_text("keep")
-    task = asyncio.ensure_future(worker._discard_attempt(cache, attempt, "k" * 8))
+    task = asyncio.ensure_future(worker.dirs._discard_attempt(cache, attempt, "k" * 8))
     await docker.rm_started.wait()  # the removal is in flight
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -3292,7 +3304,7 @@ async def test_a_fence_whose_ancestors_are_not_durable_never_creates_the_helper(
 
     session.steps = [Call(plant), done()]
     worker, _foreign, asked = _fenced_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     holder["root"] = cache.root
     await worker.run()
     assert session.stopped == 1 and "POST /accounts/release" in fake.seen()
@@ -3337,7 +3349,7 @@ async def test_a_fence_that_cannot_be_persisted_prevents_the_helper_and_recovers
 
     session.steps = [Call(plant), done()]
     worker, foreign, _asked = _fenced_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     await worker.run()
     monkeypatch.setattr(os, "rename", real_rename)
     monkeypatch.setattr(os, "fsync", real_fsync)
@@ -3351,7 +3363,7 @@ async def test_a_fence_that_cannot_be_persisted_prevents_the_helper_and_recovers
     assert not any(".f-" in str(p) for p in cache.root.rglob("*"))
     foreign["on"] = False
     restarted = _restart(tmp_path, docker, cache.root)
-    await restarted._sweep_quarantine()  # real recovery: stopped owner, no fence
+    await restarted.dirs._sweep_quarantine()  # real recovery: stopped owner, no fence
     assert not any(p.is_file() for p in cache.root.rglob("sentinel"))
     assert (sibling / "keep").read_text() == "keep"
 
@@ -3377,7 +3389,7 @@ async def test_a_fence_that_cannot_be_lifted_stays_fenced_across_restart(
 
     session.steps = [Call(plant), done()]
     worker, _foreign, _asked = _fenced_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     await worker.run()
     monkeypatch.setattr(os, "rename", real_rename)
     assert session.stopped == 1 and "POST /accounts/release" in fake.seen()
@@ -3387,7 +3399,7 @@ async def test_a_fence_that_cannot_be_lifted_stays_fenced_across_restart(
     assert (entry / "cache" / "sentinel").read_text() == "keep"
     restarted = _restart(tmp_path, docker, cache.root)
     mark = len(docker.calls)
-    await restarted._sweep_quarantine()
+    await restarted.dirs._sweep_quarantine()
     assert (entry / "cache" / "sentinel").read_text() == "keep"  # still protected
     assert _destructive_targets(docker, mark) == set()
 
@@ -3418,7 +3430,7 @@ async def test_crash_mid_helper_is_recovered_from_the_on_disk_image(
 
     session.steps = [Call(plant), done()]
     worker, foreign, _asked = _fenced_worker(tmp_path, docker, session, fake)
-    cache = worker.dep_cache
+    cache = worker.dirs.dep_cache
     docker.on_start = freeze
     await worker.run()
     assert image["scrubs"] and set(image["scrubs"].values()) == {image["token"]}
@@ -3428,11 +3440,11 @@ async def test_crash_mid_helper_is_recovered_from_the_on_disk_image(
     survivor.running_scrubs = set(image["scrubs"])
     foreign["on"] = False
     restarted = _restart(tmp_path, survivor, image["store"])
-    await restarted._sweep_quarantine()
+    await restarted.dirs._sweep_quarantine()
     assert survivor.scrubs == {}  # the running helper was removed by id
     assert not _helper_starts(survivor.calls)
     assert {c[-1] for c in survivor.calls if c[0] == "rm"} == set(image["scrubs"])
-    assert restarted.dep_cache.quarantine_keys("inst-1") == []  # cleaned for real
+    assert restarted.dirs.dep_cache.quarantine_keys("inst-1") == []  # cleaned for real
 
 
 async def test_optional_prep_failure_runs_cold(tmp_path: Path) -> None:
@@ -3489,7 +3501,7 @@ async def test_successful_prep_env_and_mount_reach_the_session(
 def test_only_a_made_container_or_a_daemon_rejection_settles_a_create(
     result: tuple[int, str, str], settled: bool
 ) -> None:
-    from argus_worker.loop import _create_settled
+    from argus_worker.attempt_dirs import _create_settled
 
     assert _create_settled(result) is settled
 
@@ -3515,4 +3527,4 @@ async def test_settling_a_creation_that_finished_checks_what_it_said(
         create.set_exception(outcome)
     else:
         create.set_result(outcome)  # type: ignore[arg-type] -- a (code, out, err) tuple
-    assert await worker._settle(create) is settled
+    assert await worker.dirs._settle(create) is settled

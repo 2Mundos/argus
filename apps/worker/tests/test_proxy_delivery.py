@@ -308,7 +308,7 @@ async def test_startup_writes_no_ca_through_a_task_writable_directory(
         fake, [session], ca=ProxyCa(directory), ARGUS_WORKSPACES_ROOT=str(ws)
     )
     if cached:
-        worker.dep_cache = DepCache(tmp_path / "store")
+        worker.dirs.dep_cache = DepCache(tmp_path / "store")
     before = _snapshot(tmp_path)
     with pytest.raises(ProxyUnavailable, match="ARGUS_PROXY_CA_DIR"):
         await worker.run()
@@ -338,14 +338,14 @@ async def test_startup_writes_a_ca_beside_the_workspaces_and_runs(
         fake, [session], ca=ProxyCa(directory), ARGUS_WORKSPACES_ROOT=str(ws)
     )
     if cached:
-        worker.dep_cache = DepCache(tmp_path / "store")
+        worker.dirs.dep_cache = DepCache(tmp_path / "store")
     await worker.run()
     pem = directory / "proxy-ca.pem"
     assert pem.read_text() == CA_PEM and pem.stat().st_mode & 0o777 == 0o644
     assert directory.stat().st_mode & 0o777 == 0o755
     assert [p.name for p in directory.iterdir()] == ["proxy-ca.pem"]
     assert any(a.startswith(f"{pem}:") for a in docker.run_args())
-    assert session.stopped == 1 and (worker.dep_cache is not None) == cached
+    assert session.stopped == 1 and (worker.dirs.dep_cache is not None) == cached
 
 
 async def test_a_ca_directory_replaced_while_it_is_written_redirects_nothing(

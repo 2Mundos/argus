@@ -65,14 +65,16 @@ def _worker(
     fake = fake or FakeArgus()
     fake.on(CLAIM, task_json())
     worker, docker, _ = make_worker(fake, [session], docker or DfDocker(), **env)
-    worker.dep_cache = DepCache(tmp_path / "store", blobs=False)
+    worker.dirs.dep_cache = DepCache(tmp_path / "store", blobs=False)
     return worker, docker, fake
 
 
 def _scratch(worker: Worker) -> Path:
-    assert worker.dep_cache is not None
+    assert worker.dirs.dep_cache is not None
     instance = worker.settings.instance_id
-    return worker.dep_cache.root / "scratch" / instance / f"argus-{instance}-t1-1-tmp"
+    return (
+        worker.dirs.dep_cache.root / "scratch" / instance / f"argus-{instance}-t1-1-tmp"
+    )
 
 
 async def test_tmpdir_and_caches_live_in_a_private_disk_scratch(tmp_path: Path) -> None:
@@ -107,7 +109,7 @@ async def test_tmpdir_and_caches_live_in_a_private_disk_scratch(tmp_path: Path) 
 async def test_an_unusable_store_keeps_the_session_on_the_tmpfs(tmp_path: Path) -> None:
     session = ScriptedSession([DONE])
     worker, docker, fake = _worker(tmp_path, session)
-    worker.dep_cache = DepCache(tmp_path / "missing" / "store", blobs=False)
+    worker.dirs.dep_cache = DepCache(tmp_path / "missing" / "store", blobs=False)
     await worker.run()
     assert COMPLETE in fake.seen()
     assert SCRATCH not in " ".join(docker.run_args())
@@ -122,7 +124,7 @@ async def test_scratch_is_cleaned_only_once_the_container_is_confirmed_stopped(
     docker.kill_works = False
     session = ScriptedSession([])
     worker, _, _ = _worker(tmp_path, session, docker)
-    scratch, cache = _scratch(worker), worker.dep_cache
+    scratch, cache = _scratch(worker), worker.dirs.dep_cache
     assert cache is not None
 
     def live() -> None:
@@ -134,10 +136,10 @@ async def test_scratch_is_cleaned_only_once_the_container_is_confirmed_stopped(
 
     (key,) = cache.quarantine_keys("inst-1")
     (entry,) = cache.quarantine_entries("inst-1", key)
-    await worker._sweep_quarantine()
+    await worker.dirs._sweep_quarantine()
     assert (entry / "tmp" / "open-file").read_text() == "in use"
     docker.alive = False
-    await worker._sweep_quarantine()
+    await worker.dirs._sweep_quarantine()
     assert not entry.exists()
 
 
