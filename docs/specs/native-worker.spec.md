@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-08
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -233,6 +233,14 @@ directly with `apps/api`:
     group, transport helpers included, and reaps it before the worker goes on.
     Interrupting a first checkout can leave an unborn workspace with files, which
     the next attempt refuses as above.
+- **Quota on an execution chain.** The worker reports the hit with `stopped: false`
+  while the session is up. A `paused` answer keeps the container and the claim's
+  leases, and the session continues on them after the resume steer
+  ([session continuity](session-continuity.spec.md) 3.2). `stop_required` means the
+  route advances: the worker stops the session, then reports again with
+  `stopped: true`. If that second report is answered with a pause, no session is left
+  to resume and the attempt fails as `session_lost`. An expired login never pauses, so
+  its session is stopped at once.
 - **Repository settings and the command guard** (decided Dec 10, 2026 by the
   owner). Running in the checkout means Claude Code loads the repository's
   `.claude/settings.json`, `settings.local.json`, `CLAUDE.md` and its imports. They

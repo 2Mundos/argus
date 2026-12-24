@@ -1,11 +1,13 @@
 """Paired execution, dynamic engine selection, Copilot refusal, dsh gating, and Worker loop tests."""
 
+import asyncio
 import json
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pytest
 from argus_core.accounts import AccountKind, AccountLease, LeaseRole, ProxyDelivery
 from argus_core.custom_accounts import LeaseSettings
 from argus_core.execution_chains import (
@@ -19,7 +21,7 @@ from argus_core.tasks import ClaimedTask
 from argus_worker.config import WorkerSettings
 from argus_worker.loop import Worker
 from argus_worker.runner import ContainerRunner, check_env
-from argus_worker.sessions.base import SessionContext
+from argus_worker.sessions.base import Directive, ScriptedSession, SessionContext
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.paired import (
     EXECUTOR_ENV_FILE,
@@ -33,6 +35,10 @@ from worker_support import (
     FakeArgus,
     ScriptedAppServer,
     StubDocker,
+    err,
+    lease_json,
+    make_worker,
+    steer_once,
     task_json,
 )
 
@@ -550,3 +556,79 @@ async def test_worker_loop_drives_native_codex_with_bwrap_and_no_secret_leak() -
         fake.bodies("POST /tasks/{id}/complete")[0]["result"]["summary"]
         == "codex e2e ok"
     )
+
+
+EXECUTION = "POST /tasks/{id}/execution"
+PAUSED = {"paused": True, "pause_reason": "quota"}
+
+
+def _chain_quota(*replies: Any) -> tuple[FakeArgus, ScriptedSession, Worker, list[str]]:
+    """A chain task whose session hits its quota; `replies` answer its route reports.
+    `events` holds the reports, completion, failure and container removal in order."""
+    sel = _selection("claude", "anthropic", "claude-opus-5-6")
+    fake = FakeArgus()
+    fake.on(
+        "POST /tasks/claim",
+        task_json(
+            execution=sel.model_dump(mode="json"), engine_lease=lease_json("engine")
+        ),
+    )
+    fake.on(EXECUTION, *replies)
+    session = ScriptedSession(
+        [Directive("quota", "limit"), Directive("complete", "after quota")]
+    )
+    events: list[str] = []
+
+    class Docker(StubDocker):
+        async def run(self, *args: str, stdin: str | None = None):
+            if args[0] == "rm":
+                events.append("removed")
+            return await super().run(*args, stdin=stdin)
+
+    worker, _, _ = make_worker(fake, [session], Docker())
+    fake.hooks[EXECUTION] = lambda: events.append(
+        f"stopped={fake.bodies(EXECUTION)[-1]['stopped']}"
+    )
+    fake.hooks["POST /tasks/{id}/complete"] = lambda: events.append("complete")
+    fake.hooks["POST /tasks/{id}/fail"] = lambda: events.append("fail")
+    return fake, session, worker, events
+
+
+async def test_chain_quota_pause_keeps_the_container_and_resumes_in_place() -> None:
+    fake, session, worker, events = _chain_quota(PAUSED)
+    fake.on("POST /agents/me/heartbeat", steer_once("t1", 1, "quota is back"))
+    log_report = fake.hooks[EXECUTION]
+    beats: list[asyncio.Future[None]] = []
+
+    def paused() -> None:
+        log_report()
+        beats.append(asyncio.ensure_future(worker.beat()))
+
+    fake.hooks[EXECUTION] = paused
+
+    await worker.run()
+
+    assert events == ["stopped=False", "complete", "removed"]
+    assert session.injected == ["quota is back"]
+    # the claim's own lease was kept through the pause, not leased again
+    assert [x.proxy.token for x in session.leases if x.proxy] == ["pt-engine"]
+    assert "POST /accounts/lease" not in fake.seen()
+
+
+@pytest.mark.parametrize(
+    ("second", "tail"),
+    [({}, []), (PAUSED, ["fail"])],
+    ids=["advances", "pauses-only-after-the-stop"],
+)
+async def test_chain_quota_that_must_advance_stops_the_session_first(
+    second: dict[str, Any], tail: list[str]
+) -> None:
+    fake, session, worker, events = _chain_quota(err(422, "stop_required"), second)
+
+    await worker.run()
+
+    assert events[:3] == ["stopped=False", "removed", "stopped=True"]
+    assert [e for e in events[3:] if e != "removed"] == tail
+    assert session.leases == []
+    if tail:
+        assert fake.bodies("POST /tasks/{id}/fail")[0]["reason"] == "session_lost"
