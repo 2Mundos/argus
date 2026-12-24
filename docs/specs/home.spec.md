@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-11-07
+updated: 2026-12-24
 ---
 
 # Home
@@ -35,12 +35,13 @@ status and detail, plus version and uptime.
 Home splits that into two panels on the same page. It does not repeat the
 Tasks list; that list lives on the Tasks tab.
 
-1. **Overview** — five larger summary cards (Tasks, Agents, Pools, Inbox and
-   Accounts), each listing every state in that group (zeros included) plus the
-   total and linking to its existing tab (no chart). The card header is an icon,
-   the label, and the total at the end of that row. The Accounts card says
-   quota is not measured by Argus. A **Needs attention** card appears
-   only when an item exists or a source could not be read (a fully loaded empty
+1. **Overview** — five summary cards (Tasks across the full width, then Agents,
+   Pools, Inbox and Accounts), each listing every state in that group (zeros
+   included) plus the total and linking to its existing tab (no chart). The card
+   header is an icon, the label, and the total at the end of that row. The Accounts
+   card says quota is not measured by Argus. A **Needs attention** card appears
+   above them, outlined by its most severe item
+   ([visual design](dashboard-visual.spec.md)), only when an item exists or a source could not be read (a fully loaded empty
    fleet does not claim an all-clear sentence). The card starts collapsed and
    shows a count per severity (critical, attention, info). A button expands the
    item list. **Recent activity** is a table of

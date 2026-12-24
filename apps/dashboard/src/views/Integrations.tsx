@@ -328,7 +328,7 @@ function IntegrationRow({ item, onChanged }: { item: Integration; onChanged: () 
       </td>
       <td>{connection.access === "read_only" ? "Read only" : "Read and write"}</td>
       <td>
-        <span className={`badge ${active ? "state-ready" : "state-cancelled"}`}>
+        <span className={`badge ${active ? "state-succeeded" : "state-cancelled"}`}>
           {connection.state}
         </span>
         <div>{connection.has_secret ? "Secret present" : "Secret absent"}</div>

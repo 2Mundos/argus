@@ -364,6 +364,9 @@ export function Tasks({
   );
 }
 
+/** States the card already shows, by its corner mark or by its column title. */
+const NAMED_STATES = new Set<TaskState>([...MARK_STATES, "ready", "in_review"]);
+
 const TaskCard = memo(
   function TaskCard({
     task,
@@ -385,10 +388,10 @@ const TaskCard = memo(
         />
         <span className="meta">
           <ProjectChip project={task.project} />
-          {!MARK_STATES.has(task.state) && <TaskStateBadge state={task.state} />}
-          {task.kind !== "generic" && <span className="badge">{task.kind}</span>}
+          {!NAMED_STATES.has(task.state) && <TaskStateBadge state={task.state} />}
+          {task.kind !== "generic" && <span className="badge badge-plain">{task.kind}</span>}
           {task.priority !== 0 && (
-            <span className="badge" title={`priority ${task.priority}`}>
+            <span className="badge badge-plain" title={`priority ${task.priority}`}>
               p{task.priority}
             </span>
           )}

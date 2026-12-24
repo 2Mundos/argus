@@ -152,7 +152,7 @@ export function ProgressPie({ percent }: { percent: number }) {
 
 /**
  * Card corner mark: progress pie fused with claimed / succeeded / cancelled so the
- * meta row does not repeat those chips. Other states keep a plain pie.
+ * meta row does not repeat those chips. Other states show a plain pie once there is progress.
  */
 export function TaskCardMark({
   state,
@@ -233,7 +233,7 @@ export function TaskCardMark({
       </span>
     );
   }
-  return <ProgressPie percent={value} />;
+  return value > 0 ? <ProgressPie percent={value} /> : null;
 }
 
 /** The quiet-agent warning for a claimed task, or nothing. */

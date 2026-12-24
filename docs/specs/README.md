@@ -34,6 +34,7 @@ Every spec in this directory with its status, kept in sync by
 | [Dashboard navigation](dashboard-navigation.spec.md) | `implemented` |
 | [Dashboard live data performance](dashboard-performance.spec.md) | `implemented` |
 | [Dashboard PWA](dashboard-pwa.spec.md) | `implemented` |
+| [Dashboard visual design](dashboard-visual.spec.md) | `implemented` |
 | [Dashboard working indicator](dashboard-working.spec.md) | `implemented` |
 | [Dependency download cache for native workers](dependency-cache.spec.md) | `partial` |
 | [Disk pressure: bounded safe reclamation on native workers](disk-pressure.spec.md) | `partial` |
