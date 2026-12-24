@@ -334,7 +334,8 @@ runs it.
   desktop ([desktop tray](tray.spec.md)).
 - The launcher never prints secrets except the admin token on `up` and `token`.
   It never passes the age key or token on a command line or in
-  `docker inspect`-visible environment.
+  `docker inspect`-visible environment: any local user can read a command line, so `curl`
+  gets the token's header on standard input.
 - Every step that removes or replaces something (container, database file,
   launcher) runs after the checks that could refuse it, under the lock (3.7).
 - It changes nothing in the running process or schema; Argus behaves the same

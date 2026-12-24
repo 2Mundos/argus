@@ -393,10 +393,21 @@ else:
 '''
 
 FAKE_CURL = r"""
-import json, os, sys
+import json, os, re, sys
 with open(os.environ["FAKE_STATE"]) as f:
     s = json.load(f)
 url = sys.argv[-1]
+if any("bearer" in a.lower() for a in sys.argv):
+    sys.exit("fake curl: a token on the command line, where every local user can read it")
+bearer = ""
+if "--config" in sys.argv and sys.argv[sys.argv.index("--config") + 1] == "-":
+    # curl's quoting: inside quotes a backslash escapes the next character
+    line = sys.stdin.read().strip().removeprefix('header = "').removesuffix('"')
+    bearer = re.sub(r"\\(.)", r"\1", line).removeprefix("Authorization: Bearer ")
+if "/api/pools" in url and (not bearer or (s["token"] and bearer != s["token"])):
+    if "-w" in sys.argv:
+        print("\n401", end="")
+    sys.exit(22 if "-f" in sys.argv else 0)
 def save():
     with open(os.environ["FAKE_STATE"], "w") as f:
         json.dump(s, f)
@@ -429,8 +440,7 @@ if "/releases/download/" in url:
     sys.exit(0)
 if url.endswith("/api/agents"):
     # The gateway's agents endpoint: open to a bearer token once a user exists.
-    has_token = any(a.startswith("Authorization: Bearer ") for a in sys.argv)
-    print("200" if s["gateway"] == "open" or (s["gateway"] == "seeded" and has_token) else "401", end="")
+    print("200" if s["gateway"] == "open" or (s["gateway"] == "seeded" and bearer) else "401", end="")
     sys.exit(0)
 def pool_view(name, body):
     return dict(body, name=name, status=s.get("pool_status", {}).get(name, "ok"))
@@ -1759,6 +1769,18 @@ def test_only_a_release_without_supervisor_tokens_gets_the_admin_token(
         else:
             assert "supervisor token (HTTP 500)" in r.stderr
             assert not written.exists()
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_an_admin_token_with_quotes_reaches_the_api(env: Env) -> None:
+    env.install("v0.8.0")
+    env.state["token"] = 'pre"set\\ $HOME `id`'
+    _install_fake_argus_worker(env)
+    try:
+        env.run("worker", "setup", "--native", "-y")
+        env.run("worker", "scale", "2")
+        assert env.state["pools"]["native"]["desired_replicas"] == 2
     finally:
         _stop_fake_worker(env)
 
