@@ -1,5 +1,5 @@
 ---
-status: draft
+status: partial
 created: 2026-12-24
 updated: 2026-12-24
 ---
@@ -95,15 +95,13 @@ account leases stay; task timers stop; the answer arrives as a steer and starts 
 | Answer from `/ask` | The worker |
 | --- | --- |
 | `already_paused` | Waits, as today. |
-| `already_answered` | Gives the agent the earlier answer and continues the attempt. |
+| `already_answered` | Gives the agent the earlier answer and continues the attempt (built). |
 | `validation_failed` | Returns the message to the agent once, as today. |
 | `stale_attempt`, `not_assignee`, `not_claimed` | Leaves the attempt, as today. |
 
-`already_answered` is a defect today. The worker treats every other 409 as a lost claim, so it
-drops a task that it still holds and the answer never reaches the agent. Reproduced on
-2026-12-24 against the worker loop: after the 409 it released the account and claimed again.
-It has no effect yet, because nothing asks. It must be fixed in the same change that turns
-questions on.
+`already_answered` opens no decision and leaves the claim alone, so it must not be read as a
+lost claim, as other conflicts are. A repeat after the answer gets it again, within the limit
+in 3.5.
 
 ## 3.5 A limit per attempt
 
@@ -144,10 +142,8 @@ None. The owner decided 3.6 and 3.7 on 2026-12-24.
 
 # 6. Implementation Consequences
 
-- `sessions/engine.py`: read the envelope, send the guidance turn, emit
-  a redacted
-  `Directive("ask", ...)`, and add the rules to `build_prompt`; count questions per attempt.
-- `loop.py`: handle `already_answered` as in 3.4.
+- `sessions/engine.py`: read the envelope, send the guidance turn, emit a redacted
+  `Directive("ask", ...)`, add the rules to `build_prompt`, and count questions per attempt.
 - The release in 3.6: the server already turns any requeue of a claim paused on a
   question into `blocked` with the decision still open. What is missing is a truthful reason:
   a worker can only report `session_lost` today. The new reason must not use up one of the
@@ -160,14 +156,18 @@ None. The owner decided 3.6 and 3.7 on 2026-12-24.
 
 Tests, each at the lowest layer that fails today: envelope parsing (question, question with
 checklist, missing text, quoted JSON), one engine session from question to resumed turn, one
-fresh-session engine, `already_answered` in the loop, the limit, a steer that arrives
-before the question is sent, and the release after the hold with its attempt count.
+fresh-session engine, the limit, a steer that arrives before the question is sent, and the
+release after the hold with its attempt count.
 
-Order of work: the `already_answered` fix with its test, then the envelope and the prompt,
-then the release after a hold.
+## Open items
+
+- The question envelope, the prompt rules, redaction and the limit per attempt (3.1, 3.2, 3.5).
+  Until they are built no native engine asks.
+- The release after 30 minutes and its reason in the API (3.6). It should be ready before a
+  release that includes the item above, because until then an unanswered question holds its
+  worker without a limit.
 
 ## Verification boundary
 
-Nothing here is built. Checked on 2026-12-24 by reading the code and with one throwaway test:
-no engine emits `ask`, the pause and the answer steer work in the server and loop tests, and
-`already_answered` makes the worker drop its task (3.4).
+Built: the `already_answered` row of 3.4, covered by `test_loop.py`. The pause and the answer
+steer are covered by the session continuity and loop tests. No engine emits `ask` yet.

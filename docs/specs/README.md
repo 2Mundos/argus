@@ -118,7 +118,7 @@ Every spec in this directory with its status, kept in sync by
 | [Desktop Tray](tray.spec.md) | `implemented` |
 | [Worker launch and node capabilities](worker-launch.spec.md) | `implemented` |
 | [Worker Lifecycle and Task Coordination Spec](worker-lifecycle.spec.md) | `implemented` |
-| [Questions from a native worker](worker-questions.spec.md) | `draft` |
+| [Questions from a native worker](worker-questions.spec.md) | `partial` |
 | [Worker Read Scope](worker-read-scope.spec.md) | `implemented` |
 | [Workspace cleanup: terminated worker instance directories](workspace-cleanup.spec.md) | `implemented` |
 | [Worktree dev isolation](worktree-dev-isolation.spec.md) | `implemented` |

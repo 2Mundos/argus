@@ -187,7 +187,7 @@ why you are here.
   workspace, computed in the container and shown in a Changes panel beside Live
 - [Task cost and budget](specs/task-cost.spec.md) — estimated spend per task and
   attempt, live; an optional `budget_usd` steers the attempt to wrap up and blocks new attempts
-- [Questions from a native worker](specs/worker-questions.spec.md) — draft: how an agent
+- [Questions from a native worker](specs/worker-questions.spec.md) — partly built: how an agent
   asks for a decision or for help, and waits for the answer in the same session.
 - [Task steering](specs/task-steering.spec.md) — a manager sends a message to the
   attempt in flight; delivered on heartbeat, injected into the NanoClaw session as a
