@@ -74,6 +74,10 @@ PNG_MAGIC = bytes.fromhex("89504e470d0a1a0a")
 IN_CONTAINER_TIMEOUT = 90
 DEFAULT_TIMEOUT = 150
 MAX_TIMEOUT = 600
+INNER_COMMAND = (
+    "mkdir -p /tmp/home /tmp/config /out/downloads; "
+    f"exec timeout -k 5 {IN_CONTAINER_TIMEOUT} node /probe/smoke.mjs /out"
+)
 SERVED_DOWNLOAD = b"ARGUS_DOWNLOAD_SMOKE\n" * 50  # the bytes smoke.mjs serves
 SERVED_SHA256 = hashlib.sha256(SERVED_DOWNLOAD).hexdigest()
 RECEIPT_TAIL = 65536
@@ -95,6 +99,7 @@ REQUIRED_ARGV = (
     "--ulimit=core=0",
     "--shm-size=1024m",
     "--tmpfs=/tmp:rw,exec,nosuid,size=512m",
+    INNER_COMMAND,
 )
 FORBIDDEN_ARGV = (
     "--privileged",
@@ -111,6 +116,8 @@ FORBIDDEN_ARGV = (
     "SYS_ADMIN",
     "--no-sandbox",
     "--disable-setuid-sandbox",
+    "--disable-namespace-sandbox",
+    "--disable-seccomp-filter-sandbox",
     "/var/run/docker.sock",
 )
 
@@ -258,10 +265,6 @@ def docker_argv(
         raise HelperError(
             "paths used in mounts must not contain ':' ',' or control characters"
         )
-    inner = (
-        "mkdir -p /tmp/home /tmp/config /out/downloads; "
-        f"exec timeout -k 5 {IN_CONTAINER_TIMEOUT} node /probe/smoke.mjs /out"
-    )
     return [
         "docker", "run", "--rm", f"--name={name}", "--label=argus.browser-helper-smoke=1",
         "--pull=never",
@@ -275,7 +278,7 @@ def docker_argv(
         "-e", "HOME=/tmp/home", "-e", "XDG_CONFIG_HOME=/tmp/config",
         "-v", f"{mounts['smoke']}:/probe/smoke.mjs:ro",
         "-v", f"{out_dir}:/out:rw",
-        "--entrypoint=/bin/sh", image, "-c", inner,
+        "--entrypoint=/bin/sh", image, "-c", INNER_COMMAND,
     ]  # fmt: skip
 
 
@@ -348,6 +351,16 @@ def _docker(*args: str, timeout: float = 30) -> subprocess.CompletedProcess[str]
     )
 
 
+def _cleanup(*args: str) -> str | None:
+    """A cleanup command whose failure must not skip the next step or the receipt."""
+    try:
+        _docker(*args)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"WARNING: cleanup `docker {args[0]}` failed: {e}", file=sys.stderr)
+        return f"docker {args[0]}: {e}"[:1000]
+    return None
+
+
 def _tail(text: str | bytes | None) -> str:
     if isinstance(text, bytes):
         text = text.decode(errors="replace")
@@ -412,8 +425,9 @@ def run_smoke(image: str, out: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
         raise
     finally:
         # Only the uniquely named container this call started.
+        errors = []
         if proc.poll() is None:
-            _docker("kill", name)
+            errors.append(_cleanup("kill", name))
             proc.kill()
         try:
             stdout, stderr = proc.communicate()
@@ -423,7 +437,8 @@ def run_smoke(image: str, out: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
             receipt.update(
                 returncode=proc.returncode, stdout=_tail(stdout), stderr=_tail(stderr)
             )
-        _docker("rm", "-f", name)
+        errors.append(_cleanup("rm", "-f", name))
+        receipt["cleanup_errors"] = [e for e in errors if e]
         (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=2))
 
 

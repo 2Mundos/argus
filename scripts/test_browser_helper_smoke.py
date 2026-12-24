@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -130,6 +131,8 @@ def test_docker_argv_is_hardened(tmp_path):
         "--ipc=host",
         "--device=/dev/fuse",
         "--no-sandbox",
+        "--disable-namespace-sandbox",
+        "--disable-seccomp-filter-sandbox",
         "/var/run/docker.sock:/s",
     ],
 )
@@ -144,6 +147,29 @@ def test_assert_hardened_rejects_missing_protection(tmp_path, flag):
     argv = bh.docker_argv(IMAGE, tmp_path, "argus-browser-smoke-" + "0" * 16)
     with pytest.raises(bh.HelperError, match="missing"):
         bh.assert_hardened([a for a in argv if a != flag])
+
+
+def test_assert_hardened_requires_the_inner_timeout(tmp_path):
+    argv = bh.docker_argv(IMAGE, tmp_path, "argus-browser-smoke-" + "0" * 16)
+    unbounded = argv[-1].replace("timeout -k 5 90 ", "")
+    assert unbounded != argv[-1]
+    with pytest.raises(bh.HelperError, match="missing"):
+        bh.assert_hardened([*argv[:-1], unbounded])
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_smoke_fails_closed_on_an_uncaught_error(tmp_path):
+    # No `chromium` on PATH: the spawn error arrives as an event, outside any try block.
+    proc = subprocess.run(
+        [str(shutil.which("node")), str(bh.SMOKE), str(tmp_path)],
+        env={"PATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 3 and "ENOENT" in proc.stderr, proc.stderr
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["all_pass"] is False and "ENOENT" in result["error"]
 
 
 def test_smoke_script_never_disables_the_sandbox():
@@ -400,6 +426,25 @@ def test_receipt_is_written_on_failure(tmp_path, monkeypatch):
     assert receipt["status"] == "fail" and receipt["returncode"] == 3
     assert receipt["image_resolved_id"] == IMAGE and receipt["timed_out"] is False
     assert "--cap-drop=ALL" in receipt["argv"] and "exited 3" in receipt["error"]
+
+
+def test_stuck_kill_still_removes_and_writes_the_receipt(tmp_path, monkeypatch):
+    proc = _FakeProc(hang=True)
+    calls = _patch_docker(monkeypatch, proc)
+    working = bh._docker
+
+    def stuck_kill(*args, timeout=30):
+        if args[0] == "kill":
+            raise subprocess.TimeoutExpired("docker kill", timeout)
+        return working(*args, timeout=timeout)
+
+    monkeypatch.setattr(bh, "_docker", stuck_kill)
+    out = tmp_path / "out"
+    with pytest.raises(bh.HelperError, match="exceeded"):
+        bh.run_smoke(IMAGE, str(out), timeout=0.01)
+    assert proc.killed and [c[0] for c in calls].count("rm") == 1
+    receipt = json.loads((out / "receipt.json").read_text())
+    assert receipt["timed_out"] is True and "kill" in receipt["cleanup_errors"][0]
 
 
 def test_receipt_records_timeout(tmp_path, monkeypatch):

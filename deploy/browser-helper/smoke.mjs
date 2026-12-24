@@ -1,7 +1,8 @@
 // Sandbox-ON Chromium smoke over raw CDP (Node 22 builtin fetch/WebSocket); no Playwright.
 // Runs INSIDE the hardened container started by scripts/browser_helper_smoke.py.
 // Args: OUTDIR (fresh, writable). Never passes --no-sandbox or any other sandbox-disabling flag.
-// Fail closed: any exception or the global deadline writes result.json with all_pass=false, exit 3.
+// Fail closed: any exception, caught or not, or the global deadline writes result.json with
+// all_pass=false, exit 3.
 
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -64,6 +65,13 @@ function finish(code) {
   } catch {}
   process.exit(code);
 }
+// Errors emitted as events (a failed spawn, a throw in a callback) never reach the try below.
+process.on("uncaughtException", (e) => {
+  result.error = String(e?.stack || e);
+  result.all_pass = false;
+  console.error(result.error);
+  finish(3);
+});
 setTimeout(() => {
   result.error = `deadline ${DEADLINE_MS}ms exceeded`;
   finish(3);

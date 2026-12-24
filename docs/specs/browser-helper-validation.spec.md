@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-09
-updated: 2026-11-09
+updated: 2026-12-24
 ---
 
 # Browser-helper validation assets (isolated Chromium)
@@ -62,11 +62,12 @@ Related: [codex-sandbox-profile](codex-sandbox-profile.spec.md),
    present exactly once and `true`, a PNG whose hash matches, and a download whose
    hash equals the known served constant (not the hash the smoke reports).
    `receipt.json` in the output directory records the docker argv, requested and
-   resolved image ID, return code, bounded stdout/stderr, timeout outcome and
-   status, also on failure. Receipts hold machine-local IDs, so keep them in
+   resolved image ID, return code, bounded stdout/stderr, timeout outcome,
+   cleanup errors and status, also on failure. Receipts hold machine-local IDs, so keep them in
    scratch, never in git.
-4. **Fail closed.** `smoke.mjs` writes `all_pass=false` and exits 3 on any exception
-   or after an 80 s deadline. Assertions: DOM and JS result, PNG screenshot and hash,
+4. **Fail closed.** `smoke.mjs` writes `all_pass=false` and exits 3 on any exception,
+   including one raised outside its main flow (such as a failed browser spawn), or
+   after an 80 s deadline. Assertions: DOM and JS result, PNG screenshot and hash,
    download hash, `chrome://sandbox` "adequately sandboxed" with the Namespace layer,
    and for every Chromium process its full argv (no bypass flag), all four
    Uid/Gid fields 1000,
@@ -78,7 +79,8 @@ Related: [codex-sandbox-profile](codex-sandbox-profile.spec.md),
    (`all_live_procs_inspected`); only a process that has exited is skipped.
 5. **Lifecycle.** The container has a unique name and a label. On timeout, error or
    interrupt only that container is killed and `docker rm -f`ed; nothing is matched
-   by name pattern.
+   by name pattern. A failed or hung cleanup command is reported and does not skip
+   the next one or the receipt.
 
 # 4. Open Questions
 
@@ -104,6 +106,9 @@ Related: [codex-sandbox-profile](codex-sandbox-profile.spec.md),
 - `deploy/browser-helper/`, `scripts/browser_helper_smoke.py`,
   `scripts/test_browser_helper_smoke.py`, `scripts/check_changed.py` (maps the assets
   to the test), `biome.json`.
+- The CI `worker-agent` job (`deploy/worker-agent/engines/probe-argus-delivery.sh`)
+  runs `smoke.mjs` in the same container shape and takes its exit status; it does
+  not apply `run`'s host-side artefact verification.
 
 ```bash
 python3 scripts/browser_helper_smoke.py check
@@ -116,8 +121,9 @@ python3 scripts/browser_helper_smoke.py run --image <sha256:id> --out /abs/fresh
   `python3 scripts/browser_helper_smoke.py run …` (needs Docker).
 - Verified: derivation, one-rule check, hardening flags (including tmpfs, shm and
   core limits), image, timeout and output-directory rules, output rejection and
-  timeout cleanup at unit level; real runs on Docker 29.5.2 with Chromium 156
-  passing all 18 assertions with the candidate and failing closed with the
-  baseline. `smoke.mjs` itself is exercised only by those real runs, not by unit
-  tests. The source evidence's earlier 17/17 replay is historical, not proof.
+  timeout cleanup at unit level; on 2026-11-09, real runs on Docker 29.5.2 with
+  Chromium 156 passing the then 18 assertions with the candidate and failing closed
+  with the baseline. Unit tests run `smoke.mjs` only up to a failed browser spawn
+  (skipped without Node); its 19 assertions are exercised by the CI job above. The
+  source evidence's earlier 17/17 replay is historical, not proof.
 - Not verified: everything listed under Open items.
