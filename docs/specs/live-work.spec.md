@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-19
-updated: 2026-12-09
+updated: 2026-12-24
 ---
 
 # Live work
@@ -157,6 +157,20 @@ The sources are:
   extra fetch.
 - Clicking the card's main row opens the worker panel (3.2); the collapsed rail
   shows state icons for the same active workers.
+
+## 3.7 Goal tray
+
+- The rail ends with a tray of the [goals](goals.spec.md) under way (`active` or
+  `paused`) in every project, read from `GET /api/goals`. It reloads on goal and
+  decision events and on linked task transitions.
+- Each row shows the title, project, criteria by status, verified count and one
+  status label, and opens the goal's detail page. A goal that needs a person
+  (blocked, paused, out of cycles, evidence to review) comes first and also
+  shows its next action; then goals ready to complete, then those moving on
+  their own, then idle ones.
+- The tray takes at most half the rail and scrolls. The collapsed rail shows the
+  verified count in the status color. Without a goal under way there is no tray;
+  drafts and closed goals appear only in the project's Goals tab.
 
 # 4. Open Questions
 

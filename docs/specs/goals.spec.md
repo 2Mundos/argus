@@ -27,9 +27,11 @@ next. A worker can finish its assignment while the goal remains open.
 - No requirement that projects use Argus's spec template. No automatic edits
   to a project's specs, status fields or acceptance criteria.
 - No completion estimates based on task counts, time spent or model confidence.
-- No separate whole-report approval state or cross-project blocked-goals list:
-  per-criterion human-only sign-off covers final human approval, and `human`
-  goal decisions surface in Inbox across projects.
+- No separate whole-report approval state or cross-project goals page:
+  per-criterion human-only sign-off covers final human approval, `human` goal
+  decisions surface in Inbox, and the shell's
+  [goal tray](live-work.spec.md#37-goal-tray) shows goals under way across
+  projects.
 - No deletion of goals or history; completed and cancelled goals stay viewable
   and can be filtered out of the default active list.
 
@@ -88,7 +90,8 @@ revision rules apply to edits on text goals.
 
 At `#projects/<slug>/goals` list goals with state, verified count, latest
 change and next action, filtering Completed and Cancelled goals behind a
-toggle. Open `#projects/<slug>/goals/<id>` for a shareable detail view. The
+toggle. The tray, list and detail view share one status label per goal. Open
+`#projects/<slug>/goals/<id>` for a shareable detail view. The
 first screen answers the operator's next question even when there are no
 running tasks. Example using [task archive](task-archive.spec.md) as a
 hypothetical work in progress:
@@ -109,6 +112,15 @@ History   #82 merged → board count still needs a before/after check
           #81 accepted → API report verified against §3
 ```
 
+- **Next** is the last cycle's summary only while the goal is active, unblocked
+  and has unverified criteria. Otherwise it is the pause reason, the open
+  decision or blocked task, or that the goal is ready to complete.
+- The first criterion needing review opens by default, then the first open one.
+  **Verify** cites the newest evidence that can verify it and names that evidence
+  first; without any, it is disabled.
+- **Execution** holds the mode, which is locked while the goal is active, and the
+  cycle limit. **Resume** on a goal out of cycles asks for a higher limit first.
+  **Cancel goal** asks for confirmation and an optional reason.
 - One segment per criterion in source order. Select a segment or row to see
   the source excerpt, expected proof, linked tasks, evidence and verdict.
   Use text labels and keyboard controls. Stack rows on small screens.

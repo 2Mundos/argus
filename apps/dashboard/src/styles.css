@@ -5997,6 +5997,167 @@ label.header-toggle {
 }
 
 /* Goals */
+@media (max-width: 1100px) {
+  /* The stacked page scrolls as a whole, so the tray shows every goal. */
+  .workers-rail .goal-tray {
+    max-height: none;
+  }
+}
+.goal-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 50%;
+  margin-top: auto;
+  padding: 0.6rem 0.15rem 0;
+  border-top: 1px solid var(--border);
+}
+.goal-tray p {
+  margin: 0;
+}
+.goal-tray-head,
+.goal-tray-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.goal-tray ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-height: 0;
+  overflow-y: auto;
+}
+.goal-tray-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.45rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: inherit;
+  text-decoration: none;
+}
+.goal-tray-row:hover {
+  border-color: var(--accent);
+}
+.goal-tray-title,
+.goal-tray-project {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.goal-tray-title {
+  font-weight: 600;
+  font-size: 12.5px;
+}
+.goal-tray-next {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.workers-rail.collapsed .goal-tray {
+  width: 100%;
+  padding-inline: 0;
+}
+.goal-tray-icon {
+  display: block;
+  padding: 0.15rem 0;
+  font-size: 10.5px;
+  text-align: center;
+  text-decoration: none;
+}
+.goal-tray-icon:hover {
+  text-decoration: underline;
+}
+.goal-status {
+  flex: 0 0 auto;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.goal-tone-attention,
+.goal-crit-needs_review {
+  color: var(--warn);
+}
+.goal-tone-working {
+  color: var(--accent);
+}
+.goal-tone-ready,
+.goal-crit-verified {
+  color: var(--ok);
+}
+.goal-tone-idle,
+.goal-crit-open {
+  color: var(--muted);
+}
+.goal-meter {
+  display: flex;
+  gap: 2px;
+  height: 5px;
+}
+.goal-meter > span {
+  flex: 1 1 0;
+  border-radius: 3px;
+}
+.goal-meter > .goal-seg-open {
+  background: var(--border);
+}
+.goal-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 2rem;
+  margin: 0;
+}
+.goal-facts dt {
+  font-size: 12px;
+  color: var(--muted);
+}
+.goal-facts dd {
+  margin: 0.1rem 0 0;
+}
+.goal-fact-next {
+  flex: 1 1 100%;
+}
+.goal-fact-next dd {
+  font-size: 1rem;
+  font-weight: 600;
+}
+.goal-detail h3,
+.goal-detail h4,
+.goal-detail h5,
+.goal-detail p,
+.goal-row p {
+  margin: 0;
+}
+.goal-detail h3 {
+  margin: 0.25rem 0 0.4rem;
+  font-size: 1.15rem;
+}
+.goal-criterion-pane,
+.goal-criteria-list,
+.goal-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.goal-section details[open] > summary {
+  margin-bottom: 0.65rem;
+}
+.goal-form-row > label {
+  flex: 0 1 auto;
+  min-width: 10rem;
+}
 .project-goals,
 .goal-detail {
   display: flex;
@@ -6028,11 +6189,24 @@ label.header-toggle {
   gap: 0.5rem;
 }
 .goal-row {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
-  text-decoration: none;
+  gap: 0.5rem;
+}
+.goal-row-title {
+  font-weight: 600;
   color: inherit;
+  text-decoration: none;
+}
+/* The whole card opens the goal; the spec link inside it stays separate. */
+.goal-row-title::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.goal-row-meta a {
+  position: relative;
 }
 .goal-row:hover {
   border-color: var(--accent);
@@ -6070,8 +6244,8 @@ label.header-toggle {
   border-color: var(--ok, #2e8540);
 }
 .goal-seg-needs_review {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--warn);
+  border-color: var(--warn);
 }
 .goal-seg-open {
   background: var(--surface-2);
@@ -6107,7 +6281,7 @@ label.header-toggle {
   background: var(--surface-2);
 }
 .goal-banner-blocked {
-  border-color: var(--danger, #c62828);
+  border-color: var(--warn);
 }
 .goal-fieldset {
   border: 1px solid var(--border);

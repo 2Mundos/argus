@@ -6,15 +6,19 @@ import {
   type EvidenceKind,
   type GoalCriterion,
   type GoalDetail as GoalDetailModel,
-  type GoalMode,
   type GoalSpecCompareResponse,
   type TaskState,
   type VerdictKind,
 } from "../api";
 import { DateChip } from "../DateChip";
+import { actor } from "../format";
+import { GoalStatusLabel } from "../GoalStatus";
+import { budgetExhausted } from "../goals";
 import { useLiveData } from "../live";
 import { Markdown } from "../Markdown";
 import { TaskStateBadge } from "../TaskStateBadge";
+import { GoalExecution, GoalExtendForm } from "./GoalExecution";
+import { GoalHistory } from "./GoalHistory";
 import { projectHash } from "./Projects";
 
 const STATUS_LABELS: Record<CriterionStatus, string> = {
@@ -22,6 +26,22 @@ const STATUS_LABELS: Record<CriterionStatus, string> = {
   needs_review: "Needs review",
   open: "Open",
 };
+
+const EVIDENCE_LABELS: Record<EvidenceKind, string> = {
+  external_check: "External check",
+  task_artifact: "Task artifact",
+  task_delivery: "Task delivery",
+  independent_review: "Independent review",
+  human_observation: "Human observation",
+};
+
+const VERDICT_LABELS: Record<VerdictKind, string> = {
+  verify: "Verified",
+  reject: "Rejected",
+  revoke: "Revoked",
+};
+
+type Panel = "pause" | "escalate" | "cancel" | "extend" | "reopen";
 
 function CriterionCoverageStrip({
   criteria,
@@ -118,10 +138,9 @@ export function GoalDetail({
 
   const [compare, setCompare] = useState<GoalSpecCompareResponse | null>(null);
   const [pauseReason, setPauseReason] = useState("");
-  const [showPause, setShowPause] = useState(false);
-  const [showEscalate, setShowEscalate] = useState(false);
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const [cancelReason, setCancelReason] = useState("");
   const [escalateQuestion, setEscalateQuestion] = useState("");
-  const [showReopen, setShowReopen] = useState(false);
   const [reopenReason, setReopenReason] = useState("");
   const [reopenCriteria, setReopenCriteria] = useState<string[]>([]);
   const [linkTaskId, setLinkTaskId] = useState("");
@@ -134,7 +153,10 @@ export function GoalDetail({
   const [evSummary, setEvSummary] = useState("");
   const [verdictRationale, setVerdictRationale] = useState("");
 
-  async function runAction(label: string, fn: () => Promise<unknown>) {
+  const togglePanel = (next: Panel) => setPanel((open) => (open === next ? null : next));
+
+  /** Resolves true on success, so forms keep what was typed when the API refuses. */
+  async function runAction(label: string, fn: () => Promise<unknown>): Promise<boolean> {
     setActionError(null);
     setNotice(null);
     setBusy(true);
@@ -143,8 +165,11 @@ export function GoalDetail({
       setNotice(label);
       reload();
       if (showHistory) reloadHistory();
+      setPanel(null);
+      return true;
     } catch (err) {
       setActionError((err as Error).message);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -169,13 +194,27 @@ export function GoalDetail({
   const excludedSections = goal.source.excluded_sections ?? [];
 
   const selectedCriterion =
-    criteria.find((c) => c.id === selectedCriterionId) ?? criteria[0] ?? null;
+    criteria.find((c) => c.id === selectedCriterionId) ??
+    criteria.find((c) => c.status === "needs_review") ??
+    criteria.find((c) => c.status === "open") ??
+    criteria[0] ??
+    null;
   const criterionEvidence = selectedCriterion
     ? evidence.filter((e) => e.criterion_ids.includes(selectedCriterion.id))
     : [];
   const criterionVerdicts = selectedCriterion
     ? verdicts.filter((v) => v.criterion_id === selectedCriterion.id)
     : [];
+
+  const taskById = new Map(linkedTasks.map((t) => [t.task_id, t]));
+  // Newest first. A linked task's evidence counts only once the task has succeeded.
+  const citedEvidence = criterionEvidence.find((e) => {
+    const state = e.task_id ? taskById.get(e.task_id)?.task_state : null;
+    return !state || state === "succeeded";
+  });
+  const criterionTasks = (selectedCriterion?.linked_task_ids ?? []).flatMap(
+    (id) => taskById.get(id) ?? [],
+  );
 
   const nonTerminalLaunched = linkedTasks.filter(
     (t) =>
@@ -189,46 +228,59 @@ export function GoalDetail({
     nonTerminalLaunched.length === 0;
 
   async function submitEvidence(g: GoalDetailModel, criterionId: string) {
-    await runAction("Evidence attached.", () =>
+    const taskEvidence = evKind === "task_artifact" || evKind === "task_delivery";
+    const saved = await runAction("Evidence attached.", () =>
       call(
         api.POST("/api/goals/{goal_id}/evidence", {
           params: { path: { goal_id: g.id } },
           body: {
             kind: evKind,
             criterion_ids: [criterionId],
-            task_id: evTaskId.trim() || null,
-            artifact_id: evArtifactId.trim() || null,
-            reference: evReference.trim() || null,
-            tested_revision: evTestedRevision.trim() || null,
+            task_id: (taskEvidence && evTaskId) || null,
+            artifact_id: (evKind === "task_artifact" && evArtifactId.trim()) || null,
+            reference: (!taskEvidence && evReference.trim()) || null,
+            tested_revision: (!taskEvidence && evTestedRevision.trim()) || null,
             summary: evSummary.trim(),
           },
         }),
       ),
     );
+    if (!saved) return;
     setEvSummary("");
     setEvReference("");
     setEvArtifactId("");
   }
 
   async function recordVerdict(g: GoalDetailModel, criterionId: string, verdict: VerdictKind) {
-    const latestEv = evidence.filter((e) => e.criterion_ids.includes(criterionId)).at(-1);
-    await runAction(`Recorded verdict: ${verdict}.`, () =>
+    const saved = await runAction(`${VERDICT_LABELS[verdict]}.`, () =>
       call(
         api.POST("/api/goals/{goal_id}/criteria/{criterion_id}/verdict", {
           params: { path: { goal_id: g.id, criterion_id: criterionId } },
           body: {
             verdict,
             rationale: verdictRationale.trim() || `Marked ${verdict} from dashboard`,
-            evidence_id: verdict === "verify" ? (latestEv?.id ?? null) : null,
+            evidence_id: verdict === "verify" ? (citedEvidence?.id ?? null) : null,
           },
         }),
       ),
     );
-    setVerdictRationale("");
+    if (saved) setVerdictRationale("");
   }
 
-  const blockingDecisionId = goal.blocking?.decision_ids?.[0];
-  const blockingTaskId = goal.blocking?.blocking_task_ids?.[0];
+  const closed = goal.state === "completed" || goal.state === "cancelled";
+  const openDecisions = goal.open_decisions ?? [];
+  const blockingTaskIds = goal.blocking?.blocking_task_ids ?? [];
+  const outOfCycles = goal.state === "paused" && budgetExhausted(goal);
+
+  const resume = (cycleBudget?: number) =>
+    runAction("Goal resumed.", () =>
+      call(
+        api.POST("/api/goals/{goal_id}/resume", {
+          params: { path: { goal_id: goal.id } },
+          body: { cycle_budget: cycleBudget, expected_version: goal.version },
+        }),
+      ),
+    );
 
   return (
     <div className="goal-detail">
@@ -245,22 +297,8 @@ export function GoalDetail({
           </p>
           <h3>{goal.title}</h3>
           <div className="goal-badges">
-            <span className={`badge goal-state-${goal.state}`}>{goal.state}</span>
+            <GoalStatusLabel goal={goal} />
             <span className="badge">{goal.mode === "track_only" ? "track only" : "automatic"}</span>
-            <span className="muted small">
-              {goal.verified_count} of {goal.total_criteria} verified
-            </span>
-            <span className="muted small">
-              Cycles: {goal.cycles_used} / {goal.cycle_budget}
-            </span>
-            {goal.last_cycle_outcome && (
-              <span className="muted small">Last cycle: {goal.last_cycle_outcome}</span>
-            )}
-            {goal.pending_assessment && (
-              <span className="badge" title="Pending orchestrator assessment">
-                {goal.pending_retry_at ? "Retry queued" : "Assessment queued"}
-              </span>
-            )}
             {goal.criteria_confirmed && (
               <span className="badge" title="Admin-confirmed criteria">
                 Criteria confirmed
@@ -310,11 +348,11 @@ export function GoalDetail({
           )}
           {goal.state === "active" && (
             <>
-              <button type="button" disabled={busy} onClick={() => setShowPause((v) => !v)}>
+              <button type="button" disabled={busy} onClick={() => togglePanel("pause")}>
                 Pause
               </button>
-              <button type="button" disabled={busy} onClick={() => setShowEscalate((v) => !v)}>
-                Escalate
+              <button type="button" disabled={busy} onClick={() => togglePanel("escalate")}>
+                Ask in Inbox
               </button>
             </>
           )}
@@ -323,16 +361,7 @@ export function GoalDetail({
               type="button"
               className="primary"
               disabled={busy}
-              onClick={() =>
-                runAction("Goal resumed.", () =>
-                  call(
-                    api.POST("/api/goals/{goal_id}/resume", {
-                      params: { path: { goal_id: goal.id } },
-                      body: { expected_version: goal.version },
-                    }),
-                  ),
-                )
-              }
+              onClick={() => (outOfCycles ? togglePanel("extend") : resume())}
             >
               Resume
             </button>
@@ -356,55 +385,45 @@ export function GoalDetail({
               Complete goal
             </button>
           )}
-          {(goal.state === "draft" || goal.state === "active" || goal.state === "paused") && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                runAction("Goal cancelled.", () =>
-                  call(
-                    api.POST("/api/goals/{goal_id}/cancel", {
-                      params: { path: { goal_id: goal.id } },
-                      body: {
-                        reason: "Cancelled from dashboard",
-                        expected_version: goal.version,
-                      },
-                    }),
-                  ),
-                )
-              }
-            >
-              Cancel
+          {!closed && (
+            <button type="button" disabled={busy} onClick={() => togglePanel("cancel")}>
+              Cancel goal
             </button>
           )}
-          {(goal.state === "completed" || goal.state === "cancelled") && (
-            <button type="button" disabled={busy} onClick={() => setShowReopen((v) => !v)}>
+          {closed && (
+            <button type="button" disabled={busy} onClick={() => togglePanel("reopen")}>
               Reopen
             </button>
           )}
-          {(goal.state === "draft" || goal.state === "active" || goal.state === "paused") && (
-            <select
-              aria-label="Execution mode"
-              value={goal.mode}
-              disabled={busy}
-              onChange={(e) => {
-                const nextMode = e.target.value as GoalMode;
-                runAction(`Mode switched to ${nextMode}.`, () =>
-                  call(
-                    api.PATCH("/api/goals/{goal_id}/mode", {
-                      params: { path: { goal_id: goal.id } },
-                      body: { mode: nextMode, expected_version: goal.version },
-                    }),
-                  ),
-                );
-              }}
-            >
-              <option value="track_only">Track only</option>
-              <option value="automatic">Automatic</option>
-            </select>
-          )}
         </div>
       </header>
+
+      <dl className="goal-facts">
+        <div className="goal-fact-next">
+          <dt>Next</dt>
+          <dd>{goal.next_action ?? (closed ? "Nothing — this goal is closed" : "—")}</dd>
+        </div>
+        <div>
+          <dt>Verified</dt>
+          <dd>
+            {goal.verified_count} of {goal.total_criteria}
+          </dd>
+        </div>
+        {goal.mode === "automatic" && (
+          <div>
+            <dt>Cycles used</dt>
+            <dd>
+              {goal.cycles_used} of {goal.cycle_budget}
+            </dd>
+          </div>
+        )}
+        <div>
+          <dt>Latest change</dt>
+          <dd>
+            {goal.latest_change} <DateChip at={goal.updated_at} />
+          </dd>
+        </div>
+      </dl>
 
       {notice && (
         <p className="notice" role="status">
@@ -417,16 +436,22 @@ export function GoalDetail({
         </p>
       )}
 
-      {goal.idle_reason && goal.blocking && (
-        <div className={`goal-banner goal-banner-${goal.idle_reason}`} role="status">
-          <strong>{goal.idle_reason === "blocked" ? "Blocked:" : "Waiting:"}</strong>{" "}
-          {goal.blocking.reason} {blockingDecisionId && <a href="#inbox">Answer in Inbox</a>}
-          {blockingTaskId && (
-            <>
-              {" "}
-              <a href={`#tasks/${blockingTaskId}`}>Open task {blockingTaskId.slice(0, 8)}</a>
-            </>
-          )}
+      {(openDecisions.length > 0 || blockingTaskIds.length > 0) && (
+        <div className="goal-banner goal-banner-blocked" role="status">
+          <strong>Blocked</strong>
+          <ul className="goal-ev-list">
+            {openDecisions.map((d) => (
+              <li key={d.id}>
+                {d.question} <a href="#inbox">Answer in Inbox</a>
+              </li>
+            ))}
+            {blockingTaskIds.map((id) => (
+              <li key={id}>
+                Task needs attention:{" "}
+                <a href={`#tasks/${id}`}>{taskById.get(id)?.task_title ?? id.slice(0, 8)}</a>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 
@@ -448,13 +473,7 @@ export function GoalDetail({
           </p>
         )}
 
-      {goal.state === "paused" && goal.pause_reason && (
-        <p className="notice small" role="status">
-          Paused: {goal.pause_reason}
-        </p>
-      )}
-
-      {showPause && (
+      {panel === "pause" && (
         <div className="card goal-inline-form">
           <label>
             Pause reason (optional)
@@ -468,8 +487,7 @@ export function GoalDetail({
             type="button"
             className="primary"
             disabled={busy}
-            onClick={() => {
-              setShowPause(false);
+            onClick={() =>
               runAction("Goal paused.", () =>
                 call(
                   api.POST("/api/goals/{goal_id}/pause", {
@@ -480,15 +498,56 @@ export function GoalDetail({
                     },
                   }),
                 ),
-              );
-            }}
+              ).then((ok) => ok && setPauseReason(""))
+            }
           >
             Confirm pause
           </button>
         </div>
       )}
 
-      {showEscalate && (
+      {panel === "extend" && outOfCycles && (
+        <GoalExtendForm goal={goal} busy={busy} onResume={resume} />
+      )}
+
+      {panel === "cancel" && !closed && (
+        <div className="card goal-inline-form">
+          <p className="small">
+            Cancelling stops new work and closes open questions. Linked tasks keep running, and you
+            can reopen the goal later.
+          </p>
+          <label>
+            Reason (optional)
+            <input
+              type="text"
+              value={cancelReason}
+              onChange={(e) => setCancelReason(e.target.value)}
+            />
+          </label>
+          <button
+            type="button"
+            className="danger"
+            disabled={busy}
+            onClick={() =>
+              runAction("Goal cancelled.", () =>
+                call(
+                  api.POST("/api/goals/{goal_id}/cancel", {
+                    params: { path: { goal_id: goal.id } },
+                    body: {
+                      reason: cancelReason.trim() || null,
+                      expected_version: goal.version,
+                    },
+                  }),
+                ),
+              ).then((ok) => ok && setCancelReason(""))
+            }
+          >
+            Confirm cancel
+          </button>
+        </div>
+      )}
+
+      {panel === "escalate" && (
         <div className="card goal-inline-form">
           <label>
             Question for human operator (sent to Inbox)
@@ -502,8 +561,7 @@ export function GoalDetail({
             type="button"
             className="primary"
             disabled={busy || !escalateQuestion.trim()}
-            onClick={() => {
-              setShowEscalate(false);
+            onClick={() =>
               runAction("Escalated to Inbox.", () =>
                 call(
                   api.POST("/api/goals/{goal_id}/escalate", {
@@ -511,16 +569,15 @@ export function GoalDetail({
                     body: { question: escalateQuestion.trim() },
                   }),
                 ),
-              );
-              setEscalateQuestion("");
-            }}
+              ).then((ok) => ok && setEscalateQuestion(""))
+            }
           >
             Send to Inbox
           </button>
         </div>
       )}
 
-      {showReopen && (
+      {panel === "reopen" && (
         <div className="card goal-inline-form">
           <label>
             Reason for reopening
@@ -558,8 +615,7 @@ export function GoalDetail({
               !reopenReason.trim() ||
               (goal.state === "completed" && reopenCriteria.length === 0)
             }
-            onClick={() => {
-              setShowReopen(false);
+            onClick={() =>
               runAction("Goal reopened.", () =>
                 call(
                   api.POST("/api/goals/{goal_id}/reopen", {
@@ -571,10 +627,12 @@ export function GoalDetail({
                     },
                   }),
                 ),
-              );
-              setReopenReason("");
-              setReopenCriteria([]);
-            }}
+              ).then((ok) => {
+                if (!ok) return;
+                setReopenReason("");
+                setReopenCriteria([]);
+              })
+            }
           >
             Confirm reopen
           </button>
@@ -598,7 +656,9 @@ export function GoalDetail({
                   className={`goal-crit-row${selectedCriterion?.id === c.id ? " is-selected" : ""}`}
                   onClick={() => setSelectedCriterionId(c.id)}
                 >
-                  <span className={`badge goal-crit-${c.status}`}>{STATUS_LABELS[c.status]}</span>
+                  <span className={`goal-status goal-crit-${c.status}`}>
+                    {STATUS_LABELS[c.status]}
+                  </span>
                   <span className="goal-crit-title">{c.outcome}</span>
                   {c.human_only && <span className="muted small">human only</span>}
                 </button>
@@ -611,7 +671,7 @@ export function GoalDetail({
           <section className="card goal-criterion-pane" aria-label="Selected criterion details">
             <header className="goal-criterion-head">
               <h4>{selectedCriterion.outcome}</h4>
-              <span className={`badge goal-crit-${selectedCriterion.status}`}>
+              <span className={`goal-status goal-crit-${selectedCriterion.status}`}>
                 {STATUS_LABELS[selectedCriterion.status]}
               </span>
             </header>
@@ -632,14 +692,28 @@ export function GoalDetail({
               </p>
             )}
 
+            {criterionTasks.length > 0 && (
+              <>
+                <h5>Work ({criterionTasks.length})</h5>
+                <ul className="goal-task-ul">
+                  {criterionTasks.map((t) => (
+                    <li key={t.task_id} className="goal-task-row small">
+                      <a href={`#tasks/${t.task_id}`}>{t.task_title ?? t.task_id.slice(0, 8)}</a>
+                      {t.task_state && <TaskStateBadge state={t.task_state as TaskState} />}
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+
             <h5>Evidence ({criterionEvidence.length})</h5>
             {criterionEvidence.length === 0 ? (
-              <p className="muted small">No typed evidence attached yet.</p>
+              <p className="muted small">No evidence attached yet.</p>
             ) : (
               <ul className="goal-ev-list">
                 {criterionEvidence.map((ev) => (
                   <li key={ev.id} className="small">
-                    <span className="badge">{ev.kind}</span> {ev.summary}{" "}
+                    <span className="badge">{EVIDENCE_LABELS[ev.kind]}</span> {ev.summary}{" "}
                     {ev.task_id && (
                       <a href={`#tasks/${ev.task_id}`}>task {ev.task_id.slice(0, 8)}</a>
                     )}{" "}
@@ -652,9 +726,9 @@ export function GoalDetail({
               </ul>
             )}
 
-            {goal.state !== "completed" && goal.state !== "cancelled" && (
+            {!closed && (
               <details className="goal-disclosure">
-                <summary>Attach typed evidence</summary>
+                <summary>Attach evidence</summary>
                 <div className="goal-inline-form">
                   <label>
                     Kind
@@ -672,12 +746,15 @@ export function GoalDetail({
                   {(evKind === "task_artifact" || evKind === "task_delivery") && (
                     <div className="goal-form-row">
                       <label>
-                        Task ID
-                        <input
-                          type="text"
-                          value={evTaskId}
-                          onChange={(e) => setEvTaskId(e.target.value)}
-                        />
+                        Linked task
+                        <select value={evTaskId} onChange={(e) => setEvTaskId(e.target.value)}>
+                          <option value="">Choose a task…</option>
+                          {linkedTasks.map((t) => (
+                            <option key={t.task_id} value={t.task_id}>
+                              {t.task_title ?? t.task_id.slice(0, 8)}
+                            </option>
+                          ))}
+                        </select>
                       </label>
                       {evKind === "task_artifact" && (
                         <label>
@@ -722,7 +799,11 @@ export function GoalDetail({
                   </label>
                   <button
                     type="button"
-                    disabled={busy || !evSummary.trim()}
+                    disabled={
+                      busy ||
+                      !evSummary.trim() ||
+                      ((evKind === "task_artifact" || evKind === "task_delivery") && !evTaskId)
+                    }
                     onClick={() => submitEvidence(goal, selectedCriterion.id)}
                   >
                     Submit evidence
@@ -736,19 +817,27 @@ export function GoalDetail({
               <ul className="goal-ev-list">
                 {criterionVerdicts.map((v) => (
                   <li key={v.id} className="small">
-                    <span className="badge">{v.verdict}</span> {v.rationale}{" "}
+                    <span className="badge">{VERDICT_LABELS[v.verdict]}</span> {v.rationale}{" "}
                     <span className="muted">
-                      · {v.reviewer} · <DateChip at={v.created_at} />
+                      · {actor(v.reviewer)} · <DateChip at={v.created_at} />
                     </span>
                   </li>
                 ))}
               </ul>
             )}
 
-            {goal.state !== "completed" && goal.state !== "cancelled" && (
+            {!closed && (
               <div className="goal-verdict-box">
+                <p className="muted small">
+                  {citedEvidence
+                    ? `Verifying cites the newest usable evidence: ${citedEvidence.summary}`
+                    : criterionEvidence.length > 0
+                      ? "The evidence can verify this once its task has succeeded."
+                      : "Attach evidence before verifying."}
+                </p>
                 <input
                   type="text"
+                  aria-label="Verdict rationale"
                   value={verdictRationale}
                   onChange={(e) => setVerdictRationale(e.target.value)}
                   placeholder="Verdict rationale…"
@@ -757,19 +846,21 @@ export function GoalDetail({
                   <button
                     type="button"
                     className="primary compact"
-                    disabled={busy}
+                    disabled={busy || !citedEvidence}
                     onClick={() => recordVerdict(goal, selectedCriterion.id, "verify")}
                   >
                     Verify
                   </button>
-                  <button
-                    type="button"
-                    className="compact"
-                    disabled={busy}
-                    onClick={() => recordVerdict(goal, selectedCriterion.id, "reject")}
-                  >
-                    Reject
-                  </button>
+                  {selectedCriterion.status === "needs_review" && (
+                    <button
+                      type="button"
+                      className="compact"
+                      disabled={busy}
+                      onClick={() => recordVerdict(goal, selectedCriterion.id, "reject")}
+                    >
+                      Reject
+                    </button>
+                  )}
                   {selectedCriterion.status === "verified" && (
                     <button
                       type="button"
@@ -789,7 +880,95 @@ export function GoalDetail({
 
       <section className="card goal-section">
         <header className="goal-section-head">
-          <h4>Source ({goal.source.kind})</h4>
+          <h4>Linked tasks ({linkedTasks.length})</h4>
+          <a href={`${projectHash(project, "graph")}?goal_id=${encodeURIComponent(goal.id)}`}>
+            Open in Graph
+          </a>
+        </header>
+        {linkedTasks.length === 0 ? (
+          <p className="muted small">No linked tasks yet.</p>
+        ) : (
+          <ul className="goal-task-ul">
+            {linkedTasks.map((t) => (
+              <li key={t.task_id} className="goal-task-row">
+                <a href={`#tasks/${t.task_id}`}>{t.task_title ?? t.task_id.slice(0, 8)}</a>
+                {t.task_state && <TaskStateBadge state={t.task_state as TaskState} />}
+                <span className="muted small">
+                  {t.provenance === "launched_by_goal" ? "created for this goal" : "linked"}
+                </span>
+                {!closed && (
+                  <button
+                    type="button"
+                    className="link small"
+                    disabled={busy}
+                    onClick={() =>
+                      runAction("Task unlinked.", () =>
+                        call(
+                          api.DELETE("/api/goals/{goal_id}/tasks/{task_id}", {
+                            params: { path: { goal_id: goal.id, task_id: t.task_id } },
+                          }),
+                        ),
+                      )
+                    }
+                  >
+                    Unlink
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        {!closed && (
+          <div className="goal-form-row">
+            <input
+              type="text"
+              value={linkTaskId}
+              onChange={(e) => setLinkTaskId(e.target.value)}
+              placeholder="Existing task ID to link…"
+            />
+            <button
+              type="button"
+              className="compact"
+              disabled={busy || !linkTaskId.trim()}
+              onClick={() => {
+                const id = linkTaskId.trim();
+                runAction("Task linked.", () =>
+                  call(
+                    api.POST("/api/goals/{goal_id}/tasks", {
+                      params: { path: { goal_id: goal.id } },
+                      body: { task_id: id, criterion_ids: [] },
+                    }),
+                  ),
+                ).then((ok) => ok && setLinkTaskId(""));
+              }}
+            >
+              Link task
+            </button>
+          </div>
+        )}
+      </section>
+
+      {!closed && (
+        <GoalExecution
+          key={`${goal.mode}-${goal.cycle_budget}`}
+          goal={goal}
+          busy={busy}
+          onSave={(change) =>
+            runAction("Execution updated.", () =>
+              call(
+                api.PATCH("/api/goals/{goal_id}/mode", {
+                  params: { path: { goal_id: goal.id } },
+                  body: { ...change, expected_version: goal.version },
+                }),
+              ),
+            )
+          }
+        />
+      )}
+
+      <section className="card goal-section">
+        <header className="goal-section-head">
+          <h4>Source</h4>
           {goal.source.kind === "spec" && (
             <button
               type="button"
@@ -871,75 +1050,6 @@ export function GoalDetail({
         )}
       </section>
 
-      <section className="card goal-section">
-        <header className="goal-section-head">
-          <h4>Linked tasks ({linkedTasks.length})</h4>
-          <a href={`${projectHash(project, "graph")}?goal_id=${encodeURIComponent(goal.id)}`}>
-            Open in Graph
-          </a>
-        </header>
-        {linkedTasks.length === 0 ? (
-          <p className="muted small">No linked tasks yet.</p>
-        ) : (
-          <ul className="goal-task-ul">
-            {linkedTasks.map((t) => (
-              <li key={t.task_id} className="goal-task-row">
-                <a href={`#tasks/${t.task_id}`}>{t.task_title ?? t.task_id.slice(0, 8)}</a>
-                {t.task_state && <TaskStateBadge state={t.task_state as TaskState} />}
-                <span className="muted small">{t.provenance.replace("_", " ")}</span>
-                {goal.state !== "completed" && goal.state !== "cancelled" && (
-                  <button
-                    type="button"
-                    className="link small"
-                    disabled={busy}
-                    onClick={() =>
-                      runAction("Task unlinked.", () =>
-                        call(
-                          api.DELETE("/api/goals/{goal_id}/tasks/{task_id}", {
-                            params: { path: { goal_id: goal.id, task_id: t.task_id } },
-                          }),
-                        ),
-                      )
-                    }
-                  >
-                    Unlink
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-        {goal.state !== "completed" && goal.state !== "cancelled" && (
-          <div className="goal-form-row">
-            <input
-              type="text"
-              value={linkTaskId}
-              onChange={(e) => setLinkTaskId(e.target.value)}
-              placeholder="Existing task ID to link…"
-            />
-            <button
-              type="button"
-              className="compact"
-              disabled={busy || !linkTaskId.trim()}
-              onClick={() => {
-                const id = linkTaskId.trim();
-                setLinkTaskId("");
-                runAction("Task linked.", () =>
-                  call(
-                    api.POST("/api/goals/{goal_id}/tasks", {
-                      params: { path: { goal_id: goal.id } },
-                      body: { task_id: id, criterion_ids: [] },
-                    }),
-                  ),
-                );
-              }}
-            >
-              Link task
-            </button>
-          </div>
-        )}
-      </section>
-
       {goal.final_report && (
         <section className="card goal-section">
           <h4>Final report</h4>
@@ -957,15 +1067,9 @@ export function GoalDetail({
           open={showHistory}
           onToggle={(e) => setShowHistory((e.target as HTMLDetailsElement).open)}
         >
-          <summary>History &amp; audit trail</summary>
+          <summary>History</summary>
           {historyPage ? (
-            <ul className="goal-ev-list">
-              {historyPage.items.map((h) => (
-                <li key={h.id} className="small">
-                  <code>{h.kind}</code> · {h.actor} · <DateChip at={h.at} />
-                </li>
-              ))}
-            </ul>
+            <GoalHistory items={historyPage.items} criteria={criteria} />
           ) : (
             <p className="muted small">Loading history…</p>
           )}

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Agent } from "./api";
+import type { Agent, GoalSummary } from "./api";
 import styles from "./styles.css?raw";
 import { WorkerPanelProvider } from "./WorkerPanel";
 import { WorkersSidebar } from "./WorkersSidebar";
@@ -9,6 +9,7 @@ import { WorkersSidebar } from "./WorkersSidebar";
 const calls = vi.hoisted(() => ({
   paths: [] as string[],
   agents: undefined as Agent[] | undefined,
+  goals: [] as GoalSummary[],
 }));
 const openWorker = vi.hoisted(() => vi.fn());
 
@@ -17,6 +18,7 @@ vi.mock("./api", () => ({
   call: async (path: string) => {
     calls.paths.push(path);
     if (path === "/api/agents") return calls.agents ?? [liveWorker];
+    if (path === "/api/goals") return { items: calls.goals };
     throw new Error(`unexpected ${path}`);
   },
 }));
@@ -70,6 +72,7 @@ afterEach(() => {
   cleanup();
   calls.paths = [];
   calls.agents = undefined;
+  calls.goals = [];
   openWorker.mockClear();
   localStorage.clear();
   window.location.hash = "";
@@ -81,7 +84,9 @@ describe("WorkersSidebar", () => {
     expect(await screen.findByRole("complementary", { name: "Active workers" })).toBeTruthy();
     expect(screen.getByText("Workers")).toBeTruthy();
     expect(
-      screen.getByRole("button", { name: /Open worker native-worker-abc12345 \(running\)/i }),
+      await screen.findByRole("button", {
+        name: /Open worker native-worker-abc12345 \(running\)/i,
+      }),
     ).toBeTruthy();
     expect(screen.queryByText("Live log")).toBeNull();
     expect(document.querySelector(".rail-log")).toBeNull();
@@ -231,6 +236,63 @@ describe("WorkersSidebar quiet and paused workers", () => {
     renderRail();
     await screen.findByRole("button", { name: /Open worker native-worker-abc12345/i });
     expect(document.querySelector(".worker-chip-meta")).toBeNull();
+  });
+});
+
+describe("goal tray", () => {
+  const goal = (id: string, over: Partial<GoalSummary>): GoalSummary => ({
+    id,
+    project: "radar-web",
+    title: id,
+    state: "active",
+    mode: "automatic",
+    version: 1,
+    revision: 1,
+    criteria_confirmed: true,
+    verified_count: 1,
+    needs_review_count: 0,
+    open_count: 2,
+    total_criteria: 3,
+    cycles_used: 1,
+    cycle_budget: 6,
+    pending_assessment: false,
+    created_at: "2026-10-29T12:00:00Z",
+    updated_at: "2026-10-29T12:00:00Z",
+    ...over,
+  });
+
+  it("lists goals under way under the workers, those that need a person first", async () => {
+    calls.goals = [
+      goal("waiting", { idle_reason: "waiting" }),
+      goal("assessing", { last_cycle_outcome: "running" }),
+      goal("proved", { verified_count: 3, open_count: 0 }),
+      goal("blocked", { idle_reason: "blocked", next_action: "Answer in Inbox" }),
+      goal("exhausted", { state: "paused", cycles_used: 6 }),
+      goal("draft", { state: "draft" }),
+    ];
+    renderRail();
+    const tray = await screen.findByRole("region", { name: "Goals" });
+    const rows = [...tray.querySelectorAll("a")];
+    expect(rows.map((row) => [row.title, row.querySelector(".goal-status")?.textContent])).toEqual([
+      ["blocked", "Blocked"],
+      ["exhausted", "Out of cycles"],
+      ["proved", "Ready to complete"],
+      ["waiting", "Waiting on tasks"],
+      ["assessing", "Assessing"],
+    ]);
+    expect(rows[0]?.getAttribute("href")).toBe("#projects/radar-web/goals/blocked");
+    expect(rows[0]?.textContent).toContain("Answer in Inbox");
+    expect(tray.textContent).toContain("5 under way · 2 need you");
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse workers" }));
+    expect(screen.getByRole("link", { name: "blocked: Blocked, 1/3 verified" })).toBeTruthy();
+  });
+
+  it("stays out of the rail when no goal is under way", async () => {
+    calls.goals = [goal("draft", { state: "draft" })];
+    renderRail();
+    await screen.findByRole("button", { name: /Open worker/i });
+    expect(screen.queryByRole("region", { name: "Goals" })).toBeNull();
   });
 });
 

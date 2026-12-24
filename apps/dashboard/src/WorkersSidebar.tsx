@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { Agent } from "./api";
+import { GoalTray } from "./GoalTray";
 import { useNow } from "./views/Activity";
 import { WorkerChip } from "./WorkerChip";
 import { useWorkerPanel } from "./WorkerPanel";
@@ -42,7 +43,7 @@ function RailChevron({ collapsed }: { collapsed: boolean }) {
   );
 }
 
-/** Full-height rail of active workers; selection drives the main worker panel. */
+/** Full-height rail: active workers, whose selection drives the main panel, then goals. */
 export function WorkersSidebar({ selectedId }: { selectedId: string | null }) {
   const now = useNow(5000);
   const [collapsed, setCollapsed] = useState(storedCollapsed);
@@ -115,6 +116,7 @@ export function WorkersSidebar({ selectedId }: { selectedId: string | null }) {
           </ul>
         )}
       </div>
+      <GoalTray collapsed={collapsed} />
     </aside>
   );
 }

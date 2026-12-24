@@ -2058,6 +2058,7 @@ async def record_verdict(
 
     now = ts(tx.now)
     verdict_id = str(uuid4())
+    outcome = crit["outcome"][:200]
     tested_rev = (
         body.tested_revision.strip()
         if body.tested_revision
@@ -2099,7 +2100,7 @@ async def record_verdict(
             ),
         )
         ev_kind = "goal.criterion_verified"
-        change = f"Verified {criterion_id}"
+        change = f"Verified: {outcome}"
     elif body.verdict is VerdictKind.REJECT:
         await tx.conn.execute(
             "UPDATE goal_criteria SET status = ?, verified_revision = NULL,"
@@ -2109,7 +2110,7 @@ async def record_verdict(
             (CriterionStatus.OPEN, body.rationale, goal_id, criterion_id),
         )
         ev_kind = "goal.criterion_rejected"
-        change = f"Rejected evidence for {criterion_id}"
+        change = f"Rejected evidence for: {outcome}"
     else:
         await tx.conn.execute(
             "UPDATE goal_criteria SET status = ?, verified_revision = NULL,"
@@ -2119,7 +2120,7 @@ async def record_verdict(
             (CriterionStatus.OPEN, body.rationale, goal_id, criterion_id),
         )
         ev_kind = "goal.criterion_revoked"
-        change = f"Revoked verification of {criterion_id}"
+        change = f"Revoked verification of: {outcome}"
 
     new_version = int(row["version"]) + 1
     await tx.conn.execute(
@@ -2551,7 +2552,15 @@ async def _assemble_core(
         ):
             idle_reason = IdleReason.WAITING
 
-    next_action = row["next_action"]
+    # The last cycle's summary stands only until something newer outranks it:
+    # a pause, a blocker, or the last criterion being verified (goals spec 3.2).
+    next_action = (
+        row["next_action"]
+        if state is GoalState.ACTIVE
+        and blocking is None
+        and verified_count < len(criteria)
+        else None
+    )
     if not next_action:
         if state is GoalState.DRAFT:
             next_action = "Confirm scope and criteria, then activate"
@@ -2560,6 +2569,8 @@ async def _assemble_core(
         elif state is GoalState.ACTIVE:
             if open_decisions:
                 next_action = "Answer open goal decision in Inbox"
+            elif blocking is not None:
+                next_action = blocking.reason
             elif needs_review_count > 0:
                 first_nr = next(
                     c for c in criteria if c.status is CriterionStatus.NEEDS_REVIEW
