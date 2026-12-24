@@ -82,7 +82,7 @@ offer questions, and an unclear point becomes a finding.
 
 ## 3.3 Waiting and the answer
 
-This is unchanged from session continuity 3.2. The claim, the container, the session and the
+This is unchanged from session continuity 3.2, up to the limit in 3.6. The claim, the container, the session and the
 account leases stay; task timers stop; the answer arrives as a steer and starts the next turn.
 
 - Claude, Codex and Agy resume their session. Muse starts fresh and gets the task, its last
@@ -112,27 +112,25 @@ is told to decide on its own, or to finish and report the affected acceptance it
 `pending`. If its next reply is a question again, the attempt fails as `worker_fail`. The
 limit stops a loop of questions; it is a constant, not a setting.
 
+## 3.6 An unanswered question gives the worker back
+
+After 30 minutes without an answer the worker saves a checkpoint and gives the claim up. The
+task moves to `blocked` on the same open decision, and a later answer returns it to `ready`.
+The release does not use up one of the task's attempts. The next session starts from the
+checkpoint and finds the answer under **Clarifications**; it has to read its way back in,
+which is the price of not holding a worker, its container and its account lease overnight.
+The 30 minutes are a constant, not a setting.
+
+## 3.7 Who answers, and where it applies
+
+- The orchestrator or a person may answer (`audience: any`, the server's default). The agent
+  does not choose the audience. Assistance goes to the orchestrator's audience, as today.
+- Questions are on for every project, with no setting. The rules in 3.2 and the limit in 3.5
+  are the brakes.
+
 # 4. Open Questions
 
-These are the owner's to decide. The draft assumes the first option of each.
-
-1. **How long may an unanswered question hold a worker?** A paused claim has no time limit, so
-   a question asked at night keeps a worker, its container and its account lease until someone
-   answers.
-   - *Release after 30 minutes (assumed).* The work is checkpointed, and the task moves to
-     `blocked` on the same open decision, which already happens when a session dies. A later
-     answer returns it to `ready`. The cost is a new session that must read its way back in.
-   - *Hold until answered.* This is what the server does today. The session keeps its context,
-     and enough open questions can stop a pool.
-2. **Who may answer a decision question?**
-   - *The orchestrator or a person (assumed)*, the current default (`audience: any`). Most
-     questions are answered without waiting for you.
-   - *Only a person.* Safer for scope and cost, and slower. The agent could also be allowed to
-     choose the audience, but then it decides when to bypass the orchestrator.
-3. **Is it on for every project from the start?**
-   - *Yes (assumed).* The rules in 3.2 and the limit in 3.5 are the only brakes.
-   - *Behind a project setting, off by default.* Safer for unattended projects, at the cost of
-     one more setting.
+None. The owner decided 3.6 and 3.7 on 2026-12-24.
 
 # 5. Constraints
 
@@ -142,7 +140,7 @@ These are the owner's to decide. The draft assumes the first option of each.
   stores both as sent, so the worker redacts credential-shaped text before it sends the
   question, with the redaction it already applies to the live log.
 - The prompt text counts against every first turn, so it stays under about 150 words.
-- The rules in 3.1 to 3.5 are the same for every engine. No adapter has its own form.
+- The rules in 3.1 to 3.7 are the same for every engine. No adapter has its own form.
 
 # 6. Implementation Consequences
 
@@ -150,8 +148,7 @@ These are the owner's to decide. The draft assumes the first option of each.
   a redacted
   `Directive("ask", ...)`, and add the rules to `build_prompt`; count questions per attempt.
 - `loop.py`: handle `already_answered` as in 3.4.
-- Open question 1, if the first option stands: the worker saves a checkpoint and gives the
-  claim up after the hold. The server already turns any requeue of a claim paused on a
+- The release in 3.6: the server already turns any requeue of a claim paused on a
   question into `blocked` with the decision still open. What is missing is a truthful reason:
   a worker can only report `session_lost` today. The new reason must not use up one of the
   task's attempts. This is the only part that changes the API.
@@ -163,8 +160,8 @@ These are the owner's to decide. The draft assumes the first option of each.
 
 Tests, each at the lowest layer that fails today: envelope parsing (question, question with
 checklist, missing text, quoted JSON), one engine session from question to resumed turn, one
-fresh-session engine, `already_answered` in the loop, the limit, and a steer that arrives
-before the question is sent.
+fresh-session engine, `already_answered` in the loop, the limit, a steer that arrives
+before the question is sent, and the release after the hold with its attempt count.
 
 Order of work: the `already_answered` fix with its test, then the envelope and the prompt,
 then the release after a hold.
