@@ -3,6 +3,7 @@ reply (checklist and `data`), and a one-time guidance for a COMPLETE that omits 
 acceptance is on (mirrors the NanoClaw `missingChecklistNudge`)."""
 
 import json
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -73,7 +74,7 @@ class _Engine:
     name = "claude"
     resumable = True
 
-    def __init__(self, replies: list[str | None]) -> None:
+    def __init__(self, replies: Sequence[str | Outcome | None]) -> None:
         self.replies = list(replies)
         self.prompts: list[str] = []
 
@@ -91,6 +92,8 @@ class _Engine:
         reply = self.replies.pop(0)
         if reply is None:
             raise RuntimeError("the engine never answered")
+        if isinstance(reply, Outcome):
+            return reply
         return Outcome("complete", reply, session_id="s-1")
 
     async def close(self) -> None:
@@ -122,7 +125,10 @@ def _lease() -> AccountLease:
 
 
 async def _drive(
-    task: ClaimedTask, replies: list[str | None], *, resumable: bool = True
+    task: ClaimedTask,
+    replies: Sequence[str | Outcome | None],
+    *,
+    resumable: bool = True,
 ):
     engine = _Engine(replies)
     engine.resumable = resumable

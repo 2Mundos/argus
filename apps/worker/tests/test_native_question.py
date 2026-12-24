@@ -5,9 +5,16 @@ import json
 from typing import Any
 
 import pytest
+from argus_core.quota import QuotaHit
 from argus_core.tasks import ClaimedTask
-from argus_worker.sessions.engine import MAX_QUESTIONS, build_prompt, parse_question
-from test_native_checklist_completion import _done, _drive, _payload, _task
+from argus_worker.sessions.base import Receipt
+from argus_worker.sessions.engine import (
+    MAX_QUESTIONS,
+    Outcome,
+    build_prompt,
+    parse_question,
+)
+from test_native_checklist_completion import _done, _drive, _lease, _payload, _task
 from worker_support import task_json
 
 ASKED = {"text": "Keep the old endpoint?", "options": ["keep it", "remove it"]}
@@ -106,11 +113,39 @@ async def test_a_waiting_steer_goes_before_the_question() -> None:
     engine, session, d = await _drive(task, [_ask(), _ask(), "done"])
     assert d is not None and d.kind == "ask"
     # Two messages: the first starts a turn, the second waits for it to end.
-    await session.inject("first")
-    await session.inject("remove it")
+    read: list[str] = []
+    first, second, cancelled = (
+        Receipt(lambda name=name: read.append(name))
+        for name in ("first", "second", "cancelled")
+    )
+    await session.inject("first", first)
+    await session.inject("remove it", second)
+    await session.inject("a typo", cancelled)
+    assert read == ["first"]
+    cancelled.cancelled = True
     d = await session.next_directive()
     assert d is not None and d.kind == "complete"
     assert engine.prompts[1:] == ["first", "remove it"]
+    assert read == ["first", "second"]
+
+
+@pytest.mark.parametrize("resumable", [True, False])
+async def test_a_steer_whose_turn_hit_the_quota_reaches_a_fresh_session(
+    resumable: bool,
+) -> None:
+    hit = QuotaHit(until=None, reason="limit reached", code="quota_exhausted")
+    engine, session, _ = await _drive(
+        _task(enabled=False),
+        [_ask(), Outcome("quota", quota=hit), "done"],
+        resumable=resumable,
+    )
+    await session.inject("use the new port", Receipt(lambda: None))
+    d = await session.next_directive()
+    assert d is not None and d.kind == "quota"
+    await session.apply_lease(_lease())
+    await session.next_directive()
+    # A resumed session already holds the message; a fresh one never saw it.
+    assert ("use the new port" in engine.prompts[2]) is not resumable
 
 
 def test_the_prompt_offers_questions_except_to_a_review() -> None:

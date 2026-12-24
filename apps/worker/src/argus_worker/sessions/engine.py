@@ -33,7 +33,7 @@ from pydantic import ValidationError
 from argus_worker.api_client import ArgusError, Role
 from argus_worker.delivery import allows_noop, delivery_contract_lines
 from argus_worker.runner import DockerError
-from argus_worker.sessions.base import Directive, Reporter, SessionContext
+from argus_worker.sessions.base import Directive, Receipt, Reporter, SessionContext
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.failures import STRUCTURED_AGY_AUTH_REASON, json_objects
 from argus_worker.sessions.livelog import FORMATTERS, LiveLines, env_secrets
@@ -557,7 +557,8 @@ class EngineSession:
         self.usage_records: list[dict[str, Any]] = []
         self._turn_account: str | None = None
         self._out: asyncio.Queue[Directive | None] = asyncio.Queue()
-        self._pending: list[str] = []
+        self._pending: list[tuple[str, Receipt | None]] = []
+        self._unfinished: list[str] = []  # steers of turns that did not complete
         self._turn: asyncio.Task[None] | None = None
         self._awaiting_lease = False
         self._last_text = ""
@@ -743,10 +744,15 @@ class EngineSession:
     @property
     def steer_pending(self) -> bool:
         """A message waits for the running turn to end before the agent can read it."""
-        return bool(self._pending)
+        return bool(self._waiting())
 
-    async def inject(self, message: str) -> None:
-        self._pending.append(message)
+    def _waiting(self) -> list[tuple[str, Receipt | None]]:
+        """The messages no turn has taken, without the steers cancelled meanwhile."""
+        self._pending = [p for p in self._pending if p[1] is None or not p[1].cancelled]
+        return self._pending
+
+    async def inject(self, message: str, receipt: Receipt | None = None) -> None:
+        self._pending.append((message, receipt))
         if self._awaiting_lease or (self._turn is not None and not self._turn.done()):
             return  # the next turn takes it: after the lease swap, or the running turn
         self._launch(self._take_pending())
@@ -761,8 +767,8 @@ class EngineSession:
             self._out.put_nowait(self._refusal(err))
             return
         self._awaiting_lease = False
-        if not self._pending:
-            self._pending.append("Continue the task.")
+        if not self._waiting():
+            self._pending.append(("Continue the task.", None))
         self._launch(self._take_pending())
 
     async def flush(self) -> None:
@@ -823,15 +829,20 @@ class EngineSession:
         return build_prompt(self.task, self.engine.name if self.engine else None)
 
     def _take_pending(self) -> str:
-        text = "\n\n".join(self._pending)
-        self._pending.clear()
+        taken, self._pending = self._waiting(), []
+        text = "\n\n".join(message for message, _ in taken)
+        unfinished = list(self._unfinished)
+        for message, receipt in taken:
+            if receipt is not None:
+                self._unfinished.append(message)
+                receipt.read()
         if self.engine is not None and self.engine.resumable and self.session_id:
             return text
         # No session to resume: the fresh run gets the task and the earlier output.
         parts = [self._task_prompt(), FRESH_SESSION_NOTE]
         if self._last_text:
             parts.append(f"Earlier output:\n{self._last_text}")
-        return "\n\n".join([*parts, text])
+        return "\n\n".join([*parts, *unfinished, text])
 
     def _launch(self, prompt: str) -> None:
         self._last_prompt = prompt
@@ -904,7 +915,8 @@ class EngineSession:
                 )
         if o.kind == "complete":  # any other text is the provider's notice, not work
             self._last_text = o.text or self._last_text
-        if o.kind == "complete" and self._pending:
+            self._unfinished.clear()
+        if o.kind == "complete" and self._waiting():
             self._launch(self._take_pending())  # a steer landed mid-turn: keep going
             return
         if o.kind == "quota" and o.quota is not None:
@@ -931,16 +943,17 @@ class EngineSession:
             done = parse_completion(o.text)
             if not done.checklist and (open_ids := self._unguided_open_ids()):
                 self._checklist_guided = True
-                self._pending.append(
-                    missing_checklist_guidance(open_ids, has_data=done.data is not None)
+                guidance = missing_checklist_guidance(
+                    open_ids, has_data=done.data is not None
                 )
+                self._pending.append((guidance, None))
                 self._launch(self._take_pending())
                 return
             why = await self._undelivered_work() if self._claims_noop(done) else None
             if why and self._noop_guided < MAX_NOOP_GUIDANCE:
                 self._noop_guided += 1
-                self._pending.append(undelivered_work_guidance(why))
-            if self._pending:  # also a steer that landed during the check
+                self._pending.append((undelivered_work_guidance(why), None))
+            if self._waiting():  # also a steer that landed during the check
                 self._launch(self._take_pending())
                 return
             if why:
@@ -1008,7 +1021,7 @@ class EngineSession:
                 )
             )
             return True
-        self._pending.append(guidance)
+        self._pending.append((guidance, None))
         self._launch(self._take_pending())
         return True
 

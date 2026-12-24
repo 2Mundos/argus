@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-23
-updated: 2026-11-30
+updated: 2026-12-24
 ---
 
 # Task steering
@@ -47,8 +47,8 @@ edit](task-edit.spec.md).
   other field, and does not survive the attempt (3.4). Lasting changes go through
   [task edit](task-edit.spec.md) or a decision answer.
 - **No steering by workers.** Only managers (orchestrator or admin scope) send steers.
-- Workers other than the NanoClaw channel are not changed; they may ignore steers
-  (3.5 makes that visible).
+- Workers other than the NanoClaw channel (3.6) and the native worker (3.10) may ignore
+  steers (3.5 makes that visible).
 
 # 3. Decisions Made
 
@@ -71,8 +71,9 @@ edit](task-edit.spec.md).
 
 - Manager token. Only a `pending` steer can be cancelled (`409 not_pending`
   otherwise); it becomes `cancelled` and is never delivered. Answer `204`.
-- This covers a typo or a change of mind before the next heartbeat; once delivered,
-  a steer cannot be taken back (send another one).
+- This covers a typo or a change of mind until the steer is delivered: before the next
+  heartbeat for a NanoClaw agent, until a turn takes it for a native worker (3.10).
+  Once delivered, a steer cannot be taken back (send another one).
 
 ## 3.3 Storage and states
 
@@ -122,7 +123,8 @@ edit](task-edit.spec.md).
 - `HeartbeatResponse` gains `steers: [{id, task_id, attempt, message, actor,
   created_at}]`: the `pending` steers for the leases **renewed in this heartbeat**,
   oldest first. A rejected lease gets none.
-- `HeartbeatRequest` gains `steer_acks: [str]`: ids the worker has injected. In the
+- `HeartbeatRequest` gains `steer_acks: [str]`: ids the worker has injected (NanoClaw) or
+  the agent has been given (native worker, 3.10). In the
   heartbeat transaction, each id that is `pending`, belongs to this agent and to a
   lease it holds becomes `delivered` with `delivered_at = tx.now` and records
   `task.steer_delivered`. Unknown, foreign or already-closed ids are ignored, so a
@@ -239,6 +241,23 @@ edit](task-edit.spec.md).
 - The composer is disabled with the reason when the assignee lacks `steer` (3.5),
   and shows the server's refusal otherwise (`too_many_pending`, `rate_limited`).
 - The message is rendered as text, never as HTML.
+
+## 3.10 The native worker
+
+A native agent takes input only between turns, so a steer that arrives mid-turn waits in the
+session.
+
+- **Acknowledge on read.** A steer is acknowledged when the turn that carries it starts, not
+  when it is queued. Until then it stays `pending`: it counts against the limit of 3.1, and it
+  becomes `unknown` if the attempt ends first.
+- **Before a report.** Waiting acknowledgements go out before any report, since none counts
+  after the attempt ends. One that fails to send is kept for the next heartbeat.
+- **No repeats.** A heartbeat repeats every pending steer; the worker ignores the ids it holds.
+- **Cancelled while waiting.** A steer the heartbeat stops listing before a turn took it was
+  cancelled, and the session drops it. If a turn takes it before the worker's next heartbeat,
+  the agent reads it although it shows as `cancelled`.
+- **Unfinished turn.** When the turn that carried a steer ends without completing (quota) and
+  the next one cannot resume that session, the fresh session gets the steer again.
 
 # 4. Open Questions
 
