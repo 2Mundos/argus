@@ -527,6 +527,23 @@ def required_capabilities(alternative: Alternative) -> set[str]:
     }
 
 
+# Harnesses whose own sandbox gives a shell command no network, or runs none: an executor
+# started from one cannot reach its model (docs/specs/native-worker.spec.md 3.15).
+NO_DELEGATION_HARNESSES = frozenset({"codex", "muse"})
+NO_DELEGATION_SKIP_REASON = (
+    "harness_cannot_delegate: Codex and Muse run commands in a sandbox where an executor "
+    "cannot reach its model"
+)
+
+
+def harness_cannot_delegate(alternative: Alternative) -> bool:
+    """A pair no worker can run, although it may declare each side."""
+    return (
+        isinstance(alternative, PairedAlternative)
+        and alternative.harness.adapter in NO_DELEGATION_HARNESSES
+    )
+
+
 COPILOT_ROUTE_SKIP_REASON = (
     "copilot_retired: Copilot has no native engine (retired with NanoClaw)"
 )

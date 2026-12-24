@@ -23,6 +23,7 @@ from argus_core.accounts import (
     proxy_lease_has_raw_credential,
 )
 from argus_core.continuation import ChecklistReport, ItemStatus
+from argus_core.execution_chains import NO_DELEGATION_HARNESSES
 from argus_core.quota import QuotaHit
 from argus_core.tasks import ClaimedTask, TaskResult
 from pydantic import ValidationError
@@ -371,15 +372,10 @@ def undelivered_work_guidance(why: str) -> str:
     )
 
 
-# Harnesses whose own sandbox gives a shell command no network (native-worker 3.15): an
-# executor started from one cannot reach its model.
-_NO_DELEGATION = frozenset({"codex", "muse"})
-
-
 def delegation_lines(task: ClaimedTask, harness: str | None) -> list[str]:
     """What a harness is told when the task names an executor: a paired chain entry or an
     executor pin. An executor account that merely came with the lease changes nothing."""
-    if harness in _NO_DELEGATION:
+    if harness in NO_DELEGATION_HARNESSES:
         return []
     if task.execution is not None:
         paired = task.execution.executor

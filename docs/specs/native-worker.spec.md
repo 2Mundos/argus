@@ -1039,7 +1039,7 @@ pool `capabilities` are not read by a native worker.
     for one `ls`, and passes only when the command's output comes back. An executable that
     starts is not enough: a harness that cannot run `git` or `argus-task` fails every task
     it is given.
-  - Claude on a local or custom endpoint: `claude_endpoint_probe.py` starts `claude -p`
+  - Claude on a local or custom endpoint: `shell_probe.py` starts `claude -p`
     with the session's own arguments (`sessions/claude.py` `base_argv`) against a loopback
     model that asks for one `ls`, and passes only when the command's output comes back.
     `local` answers the Messages API directly. `custom` answers chat completions behind
@@ -1053,8 +1053,7 @@ pool `capabilities` are not read by a native worker.
 - **Not proven by a capability:** an account, its login, the model or quota, or that a
   local endpoint's address (the `host.docker.internal` forwarder included) is reachable.
   The server decides the account side per lease, and a disabled account stays unleased
-  (`engine_account_unavailable`). No `worker:executor:*` id is declared, so paired
-  entries are skipped as `worker_capability_missing` (3.15, Open items).
+  (`engine_account_unavailable`). Executors have their own ids (3.15).
 - **A CLI that disappears after the probe** ends the turn as `not_installed` (exit 126 or
   127 with no engine event); the chain cursor moves to the next entry and the task blocks
   for a person, as for any other non-quota route failure.
@@ -1112,13 +1111,32 @@ A task has a named executor when its chain entry is `paired` or it carries an
 executor (`claude`, `codex`, `agent`, `agy`, `muse`, `opencode`, `dsh`), as a chain entry
 and as a pin, with a stand-in CLI. It does not show that a real CLI works in the image.
 
+**Declared executors** (`harness_probe.py`, run with the harness probes of 3.14, three
+containers at a time, under the same profile and failing closed the same way, with
+`executor declared` or `executor not declared` in the log):
+
+- `claude:anthropic`, `codex:openai`, `opencode:custom`, `opencode:local`:
+  `shell_probe.py` runs `argus-delegate <executor>` on a lease wired as a task's, whose
+  endpoint is a loopback model that asks for one `ls`. It passes only when the command's
+  output comes back, so it covers the delegate, the CLI and the CLI's own sandbox.
+- `muse:muse`: the harness probe of 3.14, plus an `argus-delegate` that starts. Not
+  declared today, for the reason given there.
+- `agent:cursor`, `agy:google`: the CLI and `argus-delegate` start. Neither has a sandbox of
+  its own or accepts another endpoint.
+
+**Pairs.** A capability covers one side. The server therefore skips a paired entry with a
+Codex or Muse harness as `harness_cannot_delegate`, whatever the worker declares
+(`execution_chains.harness_cannot_delegate`), and review routing leaves it out. The entry can
+still be saved.
+
+After a release, the first start log is the proof for the real image. Every declared pair is
+claimed from then on, so check the paired entries in `execution.chains` before upgrading.
+
 ## Open items
 
-- **Paired chain entries.** Declare `worker:executor:<adapter>:<provider>` once the
-  executor passes an offline probe through `argus-delegate` in the agent image, as 3.14
-  does for harnesses. Until then native workers skip every paired entry. An entry whose
-  harness is Codex or Muse must stay skipped after that, because the two capabilities
-  alone do not say that the pair works.
+- **`dsh` as a paired executor** is not declared: its CLI is opt-in in the image and has no
+  probe yet. Its paired entries stay skipped as `worker_capability_missing`; an executor pin
+  works.
 
 ## Verification boundary
 

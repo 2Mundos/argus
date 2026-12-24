@@ -1,4 +1,5 @@
-"""Agy, Muse and Claude-endpoint single-harness routes end to end, offline (native-worker spec 3.14).
+"""Agy, Muse and Claude-endpoint routes, and a paired one, end to end, offline (native-worker
+spec 3.14 and 3.15).
 
 `cli.serve` runs whole: the startup probe, registration with the real in-process API,
 the execution-chain claim, the session and its CONNECT traffic through the real
@@ -34,6 +35,7 @@ from test_mode_a_e2e import _install_container_rootfs, _LocalExecDocker
 from test_mode_b_e2e import harness_module  # noqa: F401  (a fixture)
 from worker_support import StubDocker, free_port, make_settings
 
+ENGINES = Path(__file__).resolve().parents[3] / "packages/worker-tools/engines"
 ADMIN_TOKEN = "harness-routes-admin-" + "h" * 32
 SECRETS = {
     "google": "ya29.offline-fixture-google-access",
@@ -138,7 +140,11 @@ finish("answer from muse")
 # On an endpoint of its own (a probe, or behind the bridge) it makes the calls the real
 # CLI makes: one turn, the tool the model asked for, and the tool's output back.
 CLAUDE_SHIM = """
-import json, os, subprocess, urllib.request
+import json, os, subprocess, sys, urllib.request
+
+if sys.argv[1:] == ["--version"]:
+    print("2.1.341 (Claude Code)")
+    sys.exit(0)
 
 def turn(messages):
     doc = {"model": "m", "stream": True, "messages": messages, "max_tokens": 9,
@@ -230,6 +236,8 @@ class Rig:
         has_node: bool = True,
         vanishes: bool = False,
         disabled: bool = False,
+        paired: bool = False,
+        delegate: bool = True,
     ) -> Ran:
         tmp, env = self.tmp_path, self.monkeypatch
         env.setenv("ARGUS_DATA_DIR", str(tmp / "data"))
@@ -249,6 +257,10 @@ class Rig:
         if installed:
             muse = f"SHELL_WORKS = {shell_works}\n{MUSE_SHIM}"
             bodies |= {"agy": AGY_SHIM, "muse": muse}
+        if delegate:
+            command = f'exec node {ENGINES / "argus-delegate.mjs"} "$@"'
+            (shims / "argus-delegate").write_text(f"#!/bin/sh\n{command}\n")
+            (shims / "argus-delegate").chmod(0o755)
 
         async with app.router.lifespan_context(app):
             store = MemorySecretStore()
@@ -304,6 +316,12 @@ class Rig:
                     ("anthropic", "claude", "claude-test"),
                 )
             ]
+            if paired:  # Claude is the harness, `provider` the executor
+                chain[0] |= {
+                    "mode": "paired",
+                    "harness": chain[1]["harness"],
+                    "executor": chain[0]["harness"],
+                }
             await admin._call(
                 "PUT",
                 "/settings/execution.chains",
@@ -402,8 +420,6 @@ async def test_a_proven_harness_is_registered_and_serves_its_route(
     answer = f"answer from {'claude' if ADAPTERS[provider] == 'claude' else provider}"
 
     assert set(CAPS.values()) | set(EXECUTION_CAPABILITIES) <= ran.capabilities
-    # Harness routes only: no paired executor is claimed from this proof.
-    assert not any(c.startswith("worker:executor:") for c in ran.capabilities)
     assert ran.task["state"] == "succeeded"
     assert ran.task["attempt"] == 1
     assert ran.task["result"]["summary"].strip() == answer
@@ -461,6 +477,22 @@ async def test_an_unproven_harness_is_not_registered_and_its_route_is_skipped(
     assert ran.hits == []
 
 
+@pytest.mark.parametrize("delegate", [True, False])
+async def test_a_paired_route_is_claimed_only_when_its_executor_is_proven(
+    rig: Rig, caplog: pytest.LogCaptureFixture, delegate: bool
+) -> None:
+    ran = await rig.run("google", paired=True, delegate=delegate)
+
+    executor = "worker:executor:agy:google"
+    assert (executor in ran.capabilities) is delegate
+    assert ("worker:executor:claude:anthropic" in ran.capabilities) is delegate
+    # Not in this image, whatever the delegate says.
+    assert "executor not declared: worker:executor:codex:openai" in caplog.text
+    assert ran.selected == ["google-route" if delegate else "anthropic-route"]
+    assert ran.skips == ([] if delegate else ["worker_capability_missing"])
+    assert ran.task["state"] == "succeeded"
+
+
 def test_a_missing_bridge_file_leaves_out_only_the_custom_endpoint(
     tmp_path: Path,
 ) -> None:
@@ -485,6 +517,7 @@ async def test_a_probe_without_an_answer_declares_nothing(
 
     probe = harness_probe.HarnessProbe("agy", "google", ("agy", "--version"), 0.01)
     monkeypatch.setattr(harness_probe, "harness_probes", lambda _: (probe,))
+    monkeypatch.setattr(harness_probe, "executor_probes", lambda: ())
     settings = make_settings()
     runner = ContainerRunner(Docker(), settings.instance_id)
     assert await harness_probe.probed_harnesses(settings, runner, ["google"]) == ()

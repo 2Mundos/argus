@@ -14,6 +14,7 @@ import aiosqlite
 from argus_core.accounts import NEVER_LEASED_PROVIDERS, AccountLease, LeaseRole
 from argus_core.execution_chains import (
     COPILOT_ROUTE_SKIP_REASON,
+    NO_DELEGATION_SKIP_REASON,
     Alternative,
     ExecutionChains,
     ExecutionReport,
@@ -24,6 +25,7 @@ from argus_core.execution_chains import (
     Selector,
     alternative_uses_copilot,
     copilot_warnings,
+    harness_cannot_delegate,
     normalize_legacy_chain_data,
     required_capabilities,
     resolve_chains,
@@ -544,6 +546,8 @@ async def reserve(
             async with tx.savepoint():
                 if alternative_uses_copilot(alternative):
                     raise Unavailable(COPILOT_ROUTE_SKIP_REASON)
+                if harness_cannot_delegate(alternative):
+                    raise Unavailable(NO_DELEGATION_SKIP_REASON)
                 if _uses_dsh(alternative) and not is_dsh_enabled(dsh_enabled):
                     raise Unavailable("dsh_disabled")
                 if not required_capabilities(alternative) <= set(capabilities):
@@ -1238,7 +1242,7 @@ async def alternative_eligible(
     exclude_engine: Collection[str] = (),
     exclude_executor: Collection[str] = (),
 ) -> bool:
-    if alternative_uses_copilot(alternative):
+    if alternative_uses_copilot(alternative) or harness_cannot_delegate(alternative):
         return False
     if _uses_dsh(alternative) and not is_dsh_enabled(dsh_enabled):
         return False

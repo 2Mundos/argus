@@ -1,11 +1,11 @@
-"""Can this container's Claude Code work against an endpoint that is not Anthropic's?
+"""Can a coding CLI in this container run a shell command for a model?
 
-Sent by `harness_probe.py` as `python3 -c`, with one JSON argument: the session's own
-argv, environment and, for a custom endpoint, the bridge it starts. Offline and without
-a credential: a loopback model asks the real CLI to list a directory that holds one
-marker file. Exit 0 only when the marker comes back as the tool's output. A local
-endpoint is asked over the Messages API, a custom one over chat completions behind the
-bridge. Standard library only: it runs in the agent image.
+Sent by `harness_probe.py` as `python3 -c`, with one JSON argument: the command (a session's
+own argv, or `argus-delegate <executor>`), its environment and files and, for a custom
+endpoint, the bridge it starts. Offline and without a credential: a loopback model asks the
+real CLI to list a directory that holds one marker file. Exit 0 only when the marker comes
+back as the tool's output. The model answers the Messages API, chat completions and the
+Responses API. Standard library only: it runs in the agent image.
 """
 
 import json
@@ -20,23 +20,37 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-MARKER = "argus-claude-endpoint-probe"
+MARKER = "argus-shell-probe"
 TIMEOUT_S = 50
 MODEL_URL, BRIDGE_URL, WORKDIR = "@MODEL_URL@", "@BRIDGE_URL@", "@WORKDIR@"
-CALL = {"command": "ls", "description": "List"}
+# The shell tool each CLI offers its model, and how that tool is asked for `ls`.
+CALLS: dict[str, dict[str, Any]] = {
+    "Bash": {"command": "ls", "description": "List"},
+    "bash": {"command": "ls", "description": "List"},
+    "exec_command": {"cmd": "ls"},
+    "shell_command": {"command": "ls"},
+    "shell": {"command": ["ls"]},
+}
+
+
+def shell_tool(body: dict[str, Any]) -> str | None:
+    """The shell tool this request offers; None for a side request (a title, a summary)."""
+    tools = [t.get("function") or t for t in body.get("tools") or []]
+    offered = {t.get("name") for t in tools}
+    return next((name for name in CALLS if name in offered), None)
 
 
 def _sse(events: list[dict[str, Any]]) -> str:
     return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
 
 
-def messages_reply(ask: bool) -> str:
+def messages_reply(tool: str | None) -> str:
     """The Messages API stream of one Bash call, or of a closing text."""
     block: dict[str, Any] = {"type": "text", "text": ""}
     delta = {"type": "text_delta", "text": "OK"}
-    if ask:
-        block = {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}
-        delta = {"type": "input_json_delta", "partial_json": json.dumps(CALL)}
+    if tool:
+        block = {"type": "tool_use", "id": "toolu_1", "name": tool, "input": {}}
+        delta = {"type": "input_json_delta", "partial_json": json.dumps(CALLS[tool])}
     usage = {"input_tokens": 1, "output_tokens": 1}
     message = {
         "id": "msg_1",
@@ -48,7 +62,7 @@ def messages_reply(ask: bool) -> str:
         "stop_sequence": None,
         "usage": usage,
     }
-    stop = {"stop_reason": "tool_use" if ask else "end_turn", "stop_sequence": None}
+    stop = {"stop_reason": "tool_use" if tool else "end_turn", "stop_sequence": None}
     return _sse(
         [
             {"type": "message_start", "message": message},
@@ -61,14 +75,14 @@ def messages_reply(ask: bool) -> str:
     )
 
 
-def chat_reply(ask: bool) -> str:
+def chat_reply(tool: str | None) -> str:
     """The same turn as a chat-completions stream."""
     delta: dict[str, Any] = {"role": "assistant", "content": "OK"}
-    if ask:
-        call = {"name": "Bash", "arguments": json.dumps(CALL)}
+    if tool:
+        call = {"name": tool, "arguments": json.dumps(CALLS[tool])}
         entry = {"index": 0, "id": "call_1", "type": "function", "function": call}
         delta = {"role": "assistant", "content": None, "tool_calls": [entry]}
-    stop = "tool_calls" if ask else "stop"
+    stop = "tool_calls" if tool else "stop"
     chunks = [
         {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
         {"choices": [{"index": 0, "delta": {}, "finish_reason": stop}]},
@@ -76,9 +90,38 @@ def chat_reply(ask: bool) -> str:
     return "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
 
 
+def responses_reply(tool: str | None) -> str:
+    """The same turn as a Responses API stream."""
+    item: dict[str, Any] = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+    }
+    if tool:
+        item = {"type": "function_call", "id": "fc_1", "call_id": "call_1"}
+        item |= {"name": tool, "arguments": json.dumps(CALLS[tool])}
+    usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+    done = {"id": "resp_1", "status": "completed", "output": [item], "usage": usage}
+    return _sse(
+        [
+            {"type": "response.created", "response": {"id": "resp_1"}},
+            {"type": "response.output_item.done", "output_index": 0, "item": item},
+            {"type": "response.completed", "response": done},
+        ]
+    )
+
+
+REPLIES = {"/chat/completions": chat_reply, "/responses": responses_reply}
+
+
 def tool_outputs(body: dict[str, Any]) -> list[str]:
-    """What the CLI sent back for its tool calls, in either protocol."""
-    found = []
+    """What the CLI sent back for its tool calls, in any of the protocols."""
+    found = [
+        json.dumps(item.get("output"))
+        for item in body.get("input") or []
+        if isinstance(item, dict) and item.get("type") == "function_call_output"
+    ]
     for message in body.get("messages") or []:
         content = message.get("content")
         if message.get("role") == "tool":
@@ -118,10 +161,10 @@ class FakeModel(BaseHTTPRequestHandler):
             return
         outputs = tool_outputs(body)
         self.outputs.extend(outputs)
-        # A side request (a title, a summary) offers no tools and gets plain text.
-        ask = bool(body.get("tools")) and not outputs
-        reply = chat_reply if path.endswith("/chat/completions") else messages_reply
-        self._reply("text/event-stream", reply(ask))
+        reply = next(
+            (r for p, r in REPLIES.items() if path.endswith(p)), messages_reply
+        )
+        self._reply("text/event-stream", reply(None if outputs else shell_tool(body)))
 
 
 def _fill(value: Any, names: dict[str, str]) -> Any:
@@ -150,6 +193,11 @@ def _run(spec: dict[str, Any], base: str, work: Path) -> str:
         if started.returncode != 0 or not port.isdigit():
             return f"the bridge did not start: {started.stderr[-300:]}"
         names[BRIDGE_URL] = f"http://127.0.0.1:{port}"
+    for name, text in _fill(spec["files"], names).items():
+        file = work / name  # an absolute name stays as it is
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+        file.chmod(0o600)
     env = {**os.environ, **_fill(spec["env"], names)}
     Path(env["TMPDIR"]).mkdir(parents=True, exist_ok=True)
     listed = work / "listed"
@@ -173,20 +221,22 @@ def main(argv: list[str]) -> int:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     home = Path(os.environ["HOME"])
     home.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix="claude-probe-", dir=home))
+    work = Path(tempfile.mkdtemp(prefix="shell-probe-", dir=home))
+    spec = json.loads(argv[0])
+    cli = " ".join(spec["argv"][:2])
     try:
-        said = _run(json.loads(argv[0]), f"http://127.0.0.1:{server.server_port}", work)
+        said = _run(spec, f"http://127.0.0.1:{server.server_port}", work)
     except (OSError, subprocess.TimeoutExpired) as err:
-        print(f"claude did not run: {type(err).__name__}", file=sys.stderr)
+        print(f"{cli} did not run: {type(err).__name__}", file=sys.stderr)
         return 1
     finally:
         with suppress(OSError, ValueError):  # no bridge, or it is already gone
             os.kill(int((work / "bridge.pid").read_text()), signal.SIGTERM)
     if any(MARKER in out for out in FakeModel.outputs):
-        print("claude ran a shell command")
+        print(f"{cli} ran a shell command")
         return 0
     said = " ".join(FakeModel.outputs) or said
-    print(f"claude cannot run a shell command: {said[:300]}", file=sys.stderr)
+    print(f"{cli} cannot run a shell command: {said[:300]}", file=sys.stderr)
     return 1
 
 

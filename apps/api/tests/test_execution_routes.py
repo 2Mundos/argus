@@ -623,6 +623,22 @@ async def test_capability_and_provider_restrictions_never_use_hidden_legacy(db, 
     assert claimed.id == task.id
 
 
+@pytest.mark.parametrize(
+    ("adapter", "provider"), [("codex", "openai"), ("muse", "muse")]
+)
+async def test_a_harness_without_network_is_never_paired(db, fleet, adapter, provider):
+    """The worker declares both sides, but not that the pair works."""
+    model = {"source": "explicit", "id": "m"}
+    pair = paired() | {"harness": selector(None, provider, adapter, model)}
+    await policy(db, [pair, direct()])
+    task = await make_task(db)
+    claimed, _ = await claim(db, fleet)
+    assert claimed.id == task.id
+    _, route = await state(db, task.id)
+    assert route.selection.alternative.id == "direct"
+    assert route.skips[0]["reason"].startswith("harness_cannot_delegate")
+
+
 async def test_reference_validation_and_role_change(db, fleet):
     for key in (routes.KEY,):
         with pytest.raises(ValidationFailedError):
