@@ -191,6 +191,18 @@ def test_only_a_named_executor_changes_the_prompt() -> None:
         assert "argus-delegate" not in build_prompt(task)
 
 
+@pytest.mark.parametrize(
+    ("harness", "told"),
+    [("claude", True), ("agy", True), ("codex", False), ("muse", False)],
+)
+def test_a_harness_whose_commands_have_no_network_is_not_told_to_delegate(
+    harness: str, told: bool
+) -> None:
+    pin = {"executor": "agent", "model": MODEL}
+    task = ClaimedTask.model_validate(task_json(executor_model=pin))
+    assert ("argus-delegate" in build_prompt(task, harness)) is told
+
+
 def test_copilot_is_not_in_runtime_providers() -> None:
     assert "copilot" not in RUNTIME_PROVIDERS
 
@@ -398,7 +410,8 @@ async def test_factory_resolves_engine_from_ctx_leases_and_switches_on_failover(
 
     ex = FakeExec(muse_or_claude_handler)
     # task has NO execution selection and NO engine_lease (just like loop.py passes it).
-    task = ClaimedTask.model_validate(task_json())
+    pin = {"executor": "agent", "model": MODEL}
+    task = ClaimedTask.model_validate(task_json(executor_model=pin))
     session = NativeSessionFactory().create(task)
     session.attach(
         SessionContext(
@@ -427,7 +440,11 @@ async def test_factory_resolves_engine_from_ctx_leases_and_switches_on_failover(
     # Muse knows nothing of Claude's session: it needs the task, not Claude's notice.
     (prompt,) = [c[2] for c in ex.calls if "muse exec" in c[0][-1]]
     assert prompt is not None
-    assert prompt.startswith(build_prompt(task))
+    assert prompt.startswith(build_prompt(task, "muse"))
+    # Only a harness that can reach a model from its shell is told to delegate.
+    (first,) = [c[2] for c in ex.calls if c[0][0] == "claude"]
+    assert first is not None and "argus-delegate" in first
+    assert "argus-delegate" not in prompt
     assert prompt.endswith("Continue the task.")
     assert "session limit" not in prompt
 

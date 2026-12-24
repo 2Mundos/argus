@@ -1102,6 +1102,11 @@ A task has a named executor when its chain entry is `paired` or it carries an
 - **Prompt.** Only a task with a named executor is told to delegate, with the exact
   command, and not to do the work itself when the delegate reports `blocked`. An executor
   account that merely came with the lease leaves the prompt unchanged.
+- **Not from a Codex or Muse harness.** Each runs shell commands in its own sandbox. Codex's
+  has no network by design ([Codex sandbox profile](codex-sandbox-profile.spec.md)), so an
+  executor started there cannot reach its model (measured on 2026-12-24 with
+  `codex sandbox`: `Couldn't connect to server`), and Muse cannot run a command at all (3.14).
+  Neither is told to delegate: it does the work itself and an executor pin has no effect.
 
 `test_paired.py` runs the real `argus-delegate` against the worker's own wiring for each
 executor (`claude`, `codex`, `agent`, `agy`, `muse`, `opencode`, `dsh`), as a chain entry
@@ -1111,7 +1116,9 @@ and as a pin, with a stand-in CLI. It does not show that a real CLI works in the
 
 - **Paired chain entries.** Declare `worker:executor:<adapter>:<provider>` once the
   executor passes an offline probe through `argus-delegate` in the agent image, as 3.14
-  does for harnesses. Until then native workers skip every paired entry.
+  does for harnesses. Until then native workers skip every paired entry. An entry whose
+  harness is Codex or Muse must stay skipped after that, because the two capabilities
+  alone do not say that the pair works.
 
 ## Verification boundary
 
