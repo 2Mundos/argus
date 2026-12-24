@@ -287,6 +287,41 @@ async def test_relay_posts_the_waiting_milestone_once_with_the_attempt(
     ]
 
 
+async def test_the_relay_keeps_the_steer_marker_fresh_until_the_steer_is_taken(
+    tmp_path: Path,
+) -> None:
+    """`argus-task wait` ignores a marker older than its start, so one write at arrival
+    would miss a wait that starts later in the same turn."""
+    root, signals = group(tmp_path)
+    pending, clock = True, NOW
+
+    async def post(_: dict[str, Any]) -> None:
+        raise AssertionError("nothing to post")
+
+    relay = TaskSignalsRelay(
+        root,
+        TASK,
+        3,
+        NOW,
+        post,
+        now=lambda: clock,
+        steer_pending=lambda: pending,
+    )
+
+    def marked_at() -> str:
+        return json.loads((signals / "interrupt").read_text())["at"]
+
+    await relay.poll()
+    assert marked_at() == "2026-11-02T10:00:00.000Z"
+    clock += 5_000
+    await relay.poll()
+    assert marked_at() == "2026-11-02T10:00:05.000Z"
+    pending = False
+    clock += 5_000
+    await relay.poll()
+    assert marked_at() == "2026-11-02T10:00:05.000Z"
+
+
 async def test_reads_waiting_from_git_bridge_fallback_and_rejects_symlink(
     tmp_path: Path,
 ) -> None:

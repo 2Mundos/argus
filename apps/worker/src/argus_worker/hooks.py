@@ -954,6 +954,7 @@ class NativeAttemptHooks:
                     data=dict(body["data"]),
                 ),
                 now=self.clock,
+                steer_pending=lambda: getattr(self._session, "steer_pending", False),
             ),
         ]
         if git_bridge is not None:

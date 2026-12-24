@@ -313,11 +313,13 @@ async def test_a_steer_that_lands_during_the_workspace_check_is_not_lost() -> No
         task_json(deliverable="pr_merged", allow_noop=True)
     )
     session = EngineSession(engine, task, model="m")
+    pending: list[bool] = []
 
     class SteeredExec(_Exec):
         async def run(self, argv: Any, **kw: Any) -> ExecResult:
             if "status" in argv and len(engine.prompts) == 1:
                 await session.inject("look at the Node lockfile too")
+                pending.append(session.steer_pending)
             return ExecResult(0, "0" if "rev-list" in argv else "", "")
 
     session.attach(
@@ -332,3 +334,4 @@ async def test_a_steer_that_lands_during_the_workspace_check_is_not_lost() -> No
     await session.start(task, {})
     _complete(await session.next_directive())
     assert engine.prompts[1:] == ["look at the Node lockfile too"]
+    assert [*pending, session.steer_pending] == [True, False]

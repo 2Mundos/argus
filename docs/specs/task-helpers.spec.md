@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-02
-updated: 2026-12-21
+updated: 2026-12-24
 ---
 
 # Task helpers (`argus-task`)
@@ -143,7 +143,7 @@ argus-task wait merge --pr N
   (90 when unset, never above 540) and is clamped to it (3.8). Exit 10 carries a
   one-line status (`"3 of 5 checks running"`) so a re-call costs one short turn.
 - Between forge checks it reads the interrupt marker (3.4) once a second, a local file
-  read, so a steer ends the wait within a second.
+  read, so a steer ends the wait within a second of the marker.
 - One deadline, `start + --max`, bounds the whole wait. Every forge request in a check
   (the PR head lookup and each page of comments, reviews, statuses and check runs)
   re-reads the clock before it starts, is refused once the deadline has passed, and is
@@ -160,11 +160,13 @@ the helper talk through two files in `<task workspace>/.git/argus/` instead. Ins
 nothing can be committed, so no exclude rule is needed; the helper finds the directory
 with `git rev-parse --absolute-git-dir`, and outside a repository it runs without it.
 
-- **`interrupt`** (host → helper). When the channel injects a steer into the session for
-  the claimed attempt, it writes `{reason: "steer", at}`, never the steer text. A steer is
-  read by the agent only after its current tool call returns, so `wait` exits 11 when the
-  marker's `at` is later than the moment that wait started. The marker is never deleted:
-  a later steer overwrites it, and an older one does not interrupt a new wait.
+- **`interrupt`** (host → helper). A native session hands a steer to the agent only when
+  the running turn ends. While the session holds an undelivered one, the task-signals relay
+  writes `{reason: "steer", at}` on every poll (2 s), never the steer text. `wait` and
+  `merge` exit 11 when the marker's `at` is later than the moment that call started, and
+  their `next` tells the agent to end its turn. The repeated write also ends a wait that
+  starts after the steer arrived. The marker is never deleted: once the steer is taken it
+  is no longer refreshed, and an older one does not interrupt a new wait.
 - **`waiting.json`** (helper → host). One record, pending or terminal.
   - *Pending.* `wait` writes `{on: "ci"|"review", ref, since}` when it starts, adding `sha`
     (the watched commit, 7-64 hex) once a `ci` wait has one. On exit 10 (the cap) it stays

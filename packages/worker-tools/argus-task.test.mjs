@@ -627,6 +627,7 @@ describe("wait ci", () => {
     });
     assert.equal(r.code, EXIT.interrupted);
     assert.equal(r.out.interrupted, "steer");
+    assert.match(r.out.next, /end your turn/); // the message arrives with the next turn
     assert.equal(r.elapsed, 5);
     assert.equal(existsSync(join(signals(cwd), "waiting.json")), false);
     assert.equal(existsSync(marker), true); // the host owns the marker

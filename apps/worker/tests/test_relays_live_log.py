@@ -18,7 +18,7 @@ from argus_worker.relays.live_log import (
 from argus_worker.sessions.livelog import LiveLines
 from worker_support import task_json
 
-TASK = "task-1"
+TASK = "0b9e2d1c-5a4f-4e3b-9c8d-7f6e5d4c3b2a"
 ATTEMPT = 2
 
 
@@ -197,6 +197,7 @@ class LogClient(ArgusClient):
 class Session:
     def __init__(self) -> None:
         self.live = LiveLines()
+        self.steer_pending = False
 
 
 async def test_both_sources_are_drained_before_the_terminal_report(
@@ -206,8 +207,11 @@ async def test_both_sources_are_drained_before_the_terminal_report(
     hooks = NativeAttemptHooks(client, group_dir=str(tmp_path), relay_interval_s=3600)
     task = ClaimedTask.model_validate(task_json(TASK, attempt=ATTEMPT))
     session = Session()
+    session.steer_pending = True
     hooks.bind_session(session)
     (tmp_path / TASK_LOG_RELAY_FILE).write_text("")
+    git_dir = tmp_path / "task-workspaces" / TASK / ".git"
+    git_dir.mkdir(parents=True)
     await hooks.on_started(task, "c1", {})
     session.live.begin("claude", {})
     session.live.feed(json.dumps({"type": "result", "is_error": False}))
@@ -218,4 +222,6 @@ async def test_both_sources_are_drained_before_the_terminal_report(
     got = {(src, tuple(lines)) for _, _, src, lines in client.posted}
     assert ("worker", ("claude finished",)) in got
     assert ("delegate", ("delegate done",)) in got
+    # The session's undelivered steer reached the marker `argus-task wait` reads.
+    assert (git_dir / "argus" / "interrupt").exists()
     await hooks.after_attempt(task, completed=True)
