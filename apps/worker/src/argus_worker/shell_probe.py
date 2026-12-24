@@ -228,7 +228,7 @@ def main(argv: list[str]) -> int:
         said = _run(spec, f"http://127.0.0.1:{server.server_port}", work)
     except (OSError, subprocess.TimeoutExpired) as err:
         print(f"{cli} did not run: {type(err).__name__}", file=sys.stderr)
-        return 1
+        return 75  # no answer about the image: never remembered
     finally:
         with suppress(OSError, ValueError):  # no bridge, or it is already gone
             os.kill(int((work / "bridge.pid").read_text()), signal.SIGTERM)

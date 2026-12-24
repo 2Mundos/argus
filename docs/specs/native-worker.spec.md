@@ -1,5 +1,5 @@
 ---
-status: partial
+status: implemented
 created: 2026-12-08
 updated: 2026-12-24
 ---
@@ -1010,10 +1010,12 @@ Reproduced on v0.42.0 inside a native task container:
   `ARGUS_TASK_ATTACH_ROOTS`, `attach --diff` stores `git diff --binary <ref>` with a receipt
   ([task helpers 3.10](task-helpers.spec.md)), and the prompt of a task without
   `repository:write` explains it. A worker reply is its completion; there is no `send_file` tool.
-- **Open.** The Codex `read-only` sandbox has no writable root, so a Codex response task cannot
-  write the attach spool or a uv cache. The narrowest option (not built, it changes the sandbox
-  and needs its own decision): `workspace-write` with `writable_roots` limited to the attach
-  spool and a task-scoped uv cache directory.
+- **Codex response tasks stay `read-only` (accepted limitation).** That sandbox has no writable
+  root, so such a task cannot write the attach spool or a uv cache: it answers in its reply,
+  and a chain entry for another harness serves work that needs either. Codex ignores
+  `writable_roots` in `read-only` mode, and `workspace-write` with roots for the spool and the
+  cache makes the whole checkout writable too (both measured on 2026-12-24 with `codex sandbox`
+  0.162.1), which gives up the guarantee a task without `repository:write` is there for.
 
 ## 3.14 Declared harness capabilities (2026-12-23)
 
@@ -1051,8 +1053,21 @@ pool `capabilities` are not read by a native worker.
     has no bridge file leaves out `custom` only.
 - **Fail closed.** No executable, no local image, no Docker, a refused launch or a timeout
   leaves the capability out with one `harness not declared: <id>: <reason>` warning. The
-  worker still registers and serves Claude and Codex. The probe runs once per worker
-  start, so a new image or profile needs a restart.
+  worker still registers and serves Claude and Codex. The probes run at worker start, so a
+  new image or profile needs a restart.
+- **Remembered answers** (`probe_cache.py`). The workers of one host share
+  `harness-probes.json` (mode 600) in `ARGUS_PROXY_CA_DIR`, so a restart or another slot does
+  not repeat the probes, and workers that start together take turns on a lock: the first one
+  probes. An answer belongs to the image id, the content of the seccomp profile, the AppArmor
+  profile's name, the container limits, the probe's whole command (its script, the CLI's
+  arguments, the bridge source from the engines directory), the worker version and the host's
+  boot. A change in any of them probes again.
+  - A pass holds until then. A failure is kept for one hour, so a repaired host recovers on a
+    later restart. A timeout or a container that Docker did not start is not kept at all.
+  - An unreadable file, an unusable lock or an image id Docker does not give means probing as
+    if there were no file.
+  - An AppArmor profile reloaded under the same name without a reboot is not noticed: delete
+    the file, then restart the workers.
 - **Not proven by a capability:** an account, its login, the model or quota, or that a
   local endpoint's address (the `host.docker.internal` forwarder included) is reachable.
   The server decides the account side per lease, and a disabled account stays unleased
@@ -1066,9 +1081,10 @@ native task container: every shell command fails before it starts. With the
 default sandbox network mode Muse cannot create `/var/tmp/mc-net-*` on the read-only root;
 with `--sandbox-network restricted` or `enabled`, its Bubblewrap gets `Can't mount proc on
 /newroot/proc: Permission denied` from the container profile. File reads and writes and
-the proxied model call work. The choices are the owner's and none is made here: they are in
-[Muse accounts](muse-accounts.spec.md) Open items. When one makes the command run, the
-probe passes and the capability appears with no further change.
+the proxied model call work. It stays that way: both ways around it loosen a sandbox. A Muse
+release or a container change that makes the command run passes the probe, and the capability
+appears with no further change. The decision is in
+[Muse accounts](muse-accounts.spec.md) §3 "Native harness".
 
 **After a release** (owner steps; they use live accounts):
 
@@ -1122,8 +1138,10 @@ containers at a time, under the same profile and failing closed the same way, wi
   `shell_probe.py` runs `argus-delegate <executor>` on a lease wired as a task's, whose
   endpoint is a loopback model that asks for one `ls`. It passes only when the command's
   output comes back, so it covers the delegate, the CLI and the CLI's own sandbox.
-- `muse:muse`: the harness probe of 3.14, plus an `argus-delegate` that starts. Not
-  declared today, for the reason given there.
+- `dsh:custom`, `dsh:local`: the same shell probe, only on a worker with
+  `ARGUS_DSH_ENABLED=true`. The default image has no `dsh`; build it with the same flag.
+- `muse:muse`: an `argus-delegate` that starts, once the harness probe of 3.14 passed; Muse
+  itself is not run a second time. Not declared today, for the reason given there.
 - `agent:cursor`, `agy:google`: the CLI and `argus-delegate` start. Neither has a sandbox of
   its own or accepts another endpoint.
 
@@ -1134,12 +1152,6 @@ still be saved.
 
 After a release, the first start log is the proof for the real image. Every declared pair is
 claimed from then on, so check the paired entries in `execution.chains` before upgrading.
-
-## Open items
-
-- **`dsh` as a paired executor** is not declared: its CLI is opt-in in the image and has no
-  probe yet. Its paired entries stay skipped as `worker_capability_missing`; an executor pin
-  works.
 
 ## Verification boundary
 
@@ -1181,6 +1193,9 @@ claimed from then on, so check the paired entries in `execution.chains` before u
     wiring) completed a turn through the proxy and ran a shell command; `muse` 1.4.25
     completed a turn with login wiring, and its probe failed as described and passed
     with Muse's sandbox off (a control run only).
+  - The `dsh` executor probe (3.15): by hand on 2026-12-24, without a network, the real
+    `dsh` 0.2.2-alpha.3 behind the real `argus-delegate` passed it on both providers, and a
+    `dsh` that only exits 0 failed it. Not run inside an agent image built with `dsh`.
   - Repository settings (3.1): all eight cases of `claude_project_settings.py`
     pass offline with Claude Code 2.1.341 inside `argus-worker-agent`.
   - Live deployment smoke: upgraded the live single-node install to `v0.40.0`

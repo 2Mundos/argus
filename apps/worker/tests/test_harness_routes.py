@@ -13,6 +13,7 @@ import os
 import shutil
 import signal
 import sys
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -25,7 +26,7 @@ import pytest
 from argus_api.main import app
 from argus_api.secrets import MemorySecretStore
 from argus_core.tasks import ClaimedTask
-from argus_worker import cli, harness_probe
+from argus_worker import cli, harness_probe, probe_cache
 from argus_worker.api_client import ArgusClient
 from argus_worker.config import EXECUTION_CAPABILITIES
 from argus_worker.runner import ContainerRunner
@@ -500,6 +501,12 @@ def test_a_missing_bridge_file_leaves_out_only_the_custom_endpoint(
     assert probed == set(CAPS.values()) - {CAPS["custom"]}
 
 
+def test_dsh_is_probed_only_where_it_is_enabled() -> None:
+    off = {p.capability for p in harness_probe.executor_probes()}
+    on = {p.capability for p in harness_probe.executor_probes(dsh_enabled=True)}
+    assert on - off == {"worker:executor:dsh:custom", "worker:executor:dsh:local"}
+
+
 @pytest.mark.parametrize("failure", ["hangs", "no docker", "no image"])
 async def test_a_probe_without_an_answer_declares_nothing(
     monkeypatch: pytest.MonkeyPatch, failure: str
@@ -517,13 +524,135 @@ async def test_a_probe_without_an_answer_declares_nothing(
 
     probe = harness_probe.HarnessProbe("agy", "google", ("agy", "--version"), 0.01)
     monkeypatch.setattr(harness_probe, "harness_probes", lambda _: (probe,))
-    monkeypatch.setattr(harness_probe, "executor_probes", lambda: ())
+    monkeypatch.setattr(harness_probe, "executor_probes", lambda **_: ())
     settings = make_settings()
     runner = ContainerRunner(Docker(), settings.instance_id)
     assert await harness_probe.probed_harnesses(settings, runner, ["google"]) == ()
     if failure == "hangs":  # the abandoned container is removed, by its own name
-        name = calls[0][calls[0].index("--name") + 1]
-        assert calls[1:] == [("rm", "-f", name)]
+        _inspect, started, *rest = calls
+        assert rest == [("rm", "-f", started[started.index("--name") + 1])]
+
+
+async def test_a_probe_answer_is_reused_until_what_it_depends_on_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class Docker(StubDocker):
+        image = "sha256:one"
+        runs: list[str] = []  # noqa: RUF012 - one instance per test
+        answers = {"agy": (0, "1.0", ""), "muse": (1, "", "denied")}  # noqa: RUF012 - one instance per test
+
+        async def run(self, *args: str, stdin: str | None = None):
+            if args[:2] == ("image", "inspect"):
+                return 0, self.image + "\n", ""
+            cli = next(c for c in ("argus-delegate", "agy", "muse") if c in args)
+            self.runs.append(cli)
+            return self.answers.get(cli, (0, "{}", ""))
+
+    def probes(_: Path) -> tuple[harness_probe.HarnessProbe, ...]:
+        return tuple(
+            harness_probe.HarnessProbe(cli, provider, (cli, version), 5)
+            for cli, provider in (("agy", "google"), ("muse", "muse"))
+        )
+
+    version = "--version"
+    delegated = harness_probe.executor_probes()[-1]
+    assert delegated.capability == "worker:executor:muse:muse"
+    monkeypatch.setattr(harness_probe, "harness_probes", probes)
+    monkeypatch.setattr(harness_probe, "executor_probes", lambda **_: (delegated,))
+    seccomp = tmp_path / "seccomp.json"
+    seccomp.write_text("{}")
+    docker = Docker()
+
+    async def start(slot: str = "inst-1") -> tuple[set[str], list[str]]:
+        settings = make_settings(
+            ARGUS_WORKER_INSTANCE=slot,
+            ARGUS_PROXY_CA_DIR=str(tmp_path / "state"),
+            ARGUS_WORKER_SECCOMP=str(seccomp),
+        )
+        docker.runs.clear()
+        runner = ContainerRunner(docker, slot)
+        got = await harness_probe.probed_harnesses(settings, runner, ["google", "muse"])
+        return set(got), sorted(docker.runs)
+
+    agy, muse = "worker:harness:agy:google", "worker:harness:muse:muse"
+    # The Muse executor stands or falls with the harness: Muse runs once, not twice.
+    assert await start() == ({agy}, ["agy", "muse"])
+    assert await start() == ({agy}, [])
+    assert await start("inst-2") == ({agy}, [])  # another worker of this host
+
+    docker.answers["muse"] = (0, "ran", "")
+    now = time.time()
+    monkeypatch.setattr(probe_cache.time, "time", lambda: now + 3601)
+    every = {agy, muse, delegated.capability}
+    assert await start() == (every, ["argus-delegate", "muse"])  # a failure expires
+    assert await start() == (every, [])
+
+    seccomp.write_text('{"changed": true}')
+    assert (await start())[1] == ["agy", "argus-delegate", "muse"]
+    docker.image = "sha256:two"
+    assert (await start())[1] == ["agy", "argus-delegate", "muse"]
+    version = "--help"  # what runs in the container: scripts, arguments, bridge
+    assert (await start())[1] == ["agy", "muse"]
+
+    docker.image = "sha256:three"
+    docker.answers["agy"] = (125, "", "no space left")  # Docker's failure, not Agy's
+    assert (await start())[0] == {muse, delegated.capability}
+    docker.answers["agy"] = (0, "1.0", "")
+    assert await start() == (every, ["agy"])
+
+    (tmp_path / "state" / "harness-probes.json").write_text("[broken")
+    assert await start() == (every, ["agy", "argus-delegate", "muse"])
+
+    lock = tmp_path / "state" / "harness-probes.lock"
+    lock.unlink()
+    lock.mkdir()  # cannot be opened: the worker still starts, and probes
+    assert await start() == (every, ["agy", "argus-delegate", "muse"])
+
+
+async def test_workers_that_start_together_probe_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    first_runs, release = asyncio.Event(), asyncio.Event()
+    second_waits = asyncio.Event()
+    runs = 0
+
+    class Docker(StubDocker):
+        async def run(self, *args: str, stdin: str | None = None):
+            nonlocal runs
+            if args[:2] == ("image", "inspect"):
+                return 0, "sha256:one", ""
+            runs += 1
+            first_runs.set()
+            await release.wait()
+            return 0, "1.0", ""
+
+    async def waiting(_: float) -> None:
+        second_waits.set()
+        await release.wait()
+        await real_sleep(0)
+
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(probe_cache.asyncio, "sleep", waiting)
+    probe = harness_probe.HarnessProbe("agy", "google", ("agy", "--version"), 5)
+    monkeypatch.setattr(harness_probe, "harness_probes", lambda _: (probe,))
+    monkeypatch.setattr(harness_probe, "executor_probes", lambda **_: ())
+
+    def start(slot: str) -> asyncio.Task[tuple[str, ...]]:
+        settings = make_settings(
+            ARGUS_WORKER_INSTANCE=slot, ARGUS_PROXY_CA_DIR=str(tmp_path)
+        )
+        runner = ContainerRunner(Docker(), slot)
+        return asyncio.create_task(
+            harness_probe.probed_harnesses(settings, runner, ["google"])
+        )
+
+    first = start("inst-1")
+    await first_runs.wait()
+    second = start("inst-2")
+    await second_waits.wait()
+    release.set()
+    assert await first == await second == (probe.capability,)
+    assert runs == 1
 
 
 @pytest.mark.parametrize("provider", ["google", "muse"])

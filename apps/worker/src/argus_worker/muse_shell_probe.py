@@ -103,7 +103,7 @@ def main(argv: list[str]) -> int:
         )
     except (OSError, subprocess.TimeoutExpired) as err:
         print(f"muse did not run: {type(err).__name__}", file=sys.stderr)
-        return 1
+        return 75  # no answer about the image: never remembered
     if any(MARKER in out for out in FakeMeta.outputs):
         print("muse ran a shell command")
         return 0
