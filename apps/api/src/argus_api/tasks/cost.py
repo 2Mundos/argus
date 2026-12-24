@@ -255,7 +255,7 @@ async def after_usage(tx: Tx, task_id: str | None) -> None:
     message = (
         f"The task's budget of ${budget:.2f} is spent (estimate"
         f" ${s.known or 0.0:.2f}). Stop starting new work: commit and push"
-        " what you have, then finish with ASK: describing what is left."
+        " what you have, then ask a question that says what is left."
     )
     try:
         async with tx.savepoint():

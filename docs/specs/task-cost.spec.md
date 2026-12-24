@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-29
-updated: 2026-11-14
+updated: 2026-12-24
 ---
 
 # Task cost and budget
@@ -105,7 +105,7 @@ This spec adds two things:
   `system:budget`, and sets `budget_steered_attempt`. Text:
 
   > The task's budget of $X is spent (estimate $Y). Stop starting new work: commit
-  > and push what you have, then finish with ASK: describing what is left.
+  > and push what you have, then ask a question that says what is left.
 
 - Only once per attempt. When the assignee does not report the `steer` feature, no
   steer is created, and the attempt runs to its own end.
@@ -127,7 +127,7 @@ This spec adds two things:
   (`409 budget_exhausted`) while the budget is still exhausted, and the dashboard
   hides it for this reason.
 - A `COMPLETE:` is never refused for budget: finished work over budget still lands
-  in review or succeeds. An `ASK:` blocks as usual.
+  in review or succeeds. A question waits as usual.
 - A partial task (unpriced or unreported runs) is judged on its known figure only.
   The block reason says "partial" so the manager knows it may be higher.
 

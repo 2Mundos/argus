@@ -918,10 +918,12 @@ orchestrator or admin tokens. Workers never answer decisions.
 
 Uses:
 
-- **Questions from a worker** (`POST /tasks/{id}/ask`, lease required): the
+- **Questions from a worker** (`POST /tasks/{id}/ask`, lease required): a worker that takes
+  steers keeps its claim, paused until the answer arrives as a steer ([session
+  continuity](session-continuity.spec.md) 3.2). For any other worker the
   task goes `blocked` (lease released) until answered. The answer is appended to
   the task spec under a **Clarifications** heading (audit history; the effective
-  decision lives in the [continuation contract](task-continuation.spec.md)) and the task returns to
+  decision lives in the [continuation contract](task-continuation.spec.md)). A blocked task then returns to
   `ready`; the next claim sees it. Workers stay pull-only.
 - **Start gate**: a `requires_approval` task opens an `approval` decision
   (audience `human`, options `approve`/`reject`); reject cancels the task.
