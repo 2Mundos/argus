@@ -22,7 +22,14 @@ from argus_worker.runner import DockerProcess
 from argus_worker.sessions import wiring
 from argus_worker.sessions.base import SessionContext
 from argus_worker.sessions.claude import tail
-from argus_worker.sessions.engine import ENVIRONMENT, Command, EngineError, Outcome, Run
+from argus_worker.sessions.engine import (
+    ENVIRONMENT,
+    Command,
+    EngineError,
+    Outcome,
+    Run,
+    cli_missing,
+)
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.failures import (
     codex_quota,
@@ -364,6 +371,8 @@ class CodexEngine:
         )
 
     def parse(self, result: ExecResult, now: datetime) -> Outcome:
+        if missing := cli_missing(self.name, result):
+            return missing
         events = json_objects(result.stdout)
         o = derive_codex(events)
         usage = parse_usage("codex", result.stdout)
