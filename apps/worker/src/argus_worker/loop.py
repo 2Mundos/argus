@@ -2129,6 +2129,14 @@ class Worker:
                     err.status == 409 and err.code == "already_paused"
                 ):
                     raise
+                if err.code == "already_answered":
+                    # Nothing was opened and the claim stands: the agent gets the
+                    # earlier answer, which the message carries, and goes on.
+                    await cur.session.inject(
+                        f"[Argus] Your question was not sent: {err.message}\n"
+                        "Continue from where you stopped."
+                    )
+                    raise Nudged from err
                 if err.status == 409:  # any other conflict: the claim is gone
                     raise ArgusError(409, "not_claimed", err.message) from err
                 if (

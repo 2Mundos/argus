@@ -159,6 +159,25 @@ async def test_repeated_ask_with_already_paused_stays_in_the_attempt() -> None:
     assert session.injected == ["the answer"]
 
 
+async def test_a_question_already_answered_returns_the_answer_and_keeps_the_task() -> (
+    None
+):
+    fake = fake_with_task()
+    answered = "already answered (2026-12-01): use sqlite"
+    refusal = err(409, "already_answered", answered)
+    fake.on(ASK, refusal, refusal)
+    asks = [Directive("ask", "which db?"), Directive("ask", "which db?")]
+    session = ScriptedSession([*asks, done("finished")])
+    worker, _, _ = make_worker(fake, [session])
+
+    await worker.run()
+
+    assert len(session.injected) == 2  # each repeat gets the answer
+    assert all(answered in text for text in session.injected)
+    assert fake.bodies(COMPLETE)[0]["result"]["summary"] == "finished"
+    assert FAIL not in fake.seen()
+
+
 async def test_quota_pause_resumes_in_place_on_a_fresh_proxy_lease() -> None:
     fake = fake_with_task(engine_lease=lease_json("engine"))
     session = ScriptedSession([Directive("quota", "rate limited"), done("after quota")])
@@ -2297,6 +2316,7 @@ async def test_cancelled_during_prep_launch_begin_settles_late_record_without_cr
     cache = worker.dep_cache
     assert cache is not None and worker.dep_prep is not None
     real_begin = cache.launch_begin
+    loop = asyncio.get_running_loop()
     begin_seen = asyncio.Event()
     begin_gate = threading.Event()
     gated_calls = 0
@@ -2306,7 +2326,7 @@ async def test_cancelled_during_prep_launch_begin_settles_late_record_without_cr
         gated_calls += 1
         if gated_calls > 1:
             return real_begin(instance, token)
-        begin_seen.set()
+        loop.call_soon_threadsafe(begin_seen.set)  # called in a thread
         begin_gate.wait()
         real_begin(instance, token)
 
