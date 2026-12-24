@@ -102,6 +102,15 @@ class SessionContext:
     git_bridge_dir: str | None = None
 
 
+@dataclass
+class Receipt:
+    """Follows one operator steer into a session. The session calls `read` when a turn
+    takes the text; the loop sets `cancelled` when the steer is withdrawn first."""
+
+    read: Callable[[], None]
+    cancelled: bool = False
+
+
 class Session(Protocol):
     def attach(self, ctx: SessionContext) -> None:
         """Called once, before `start`, with the attempt's container context."""
@@ -113,8 +122,8 @@ class Session(Protocol):
         """The next report, or None when the engine ended without one."""
         ...
 
-    async def inject(self, message: str) -> None:
-        """Deliver an operator steer or an answer into the running session."""
+    async def inject(self, message: str, receipt: Receipt | None = None) -> None:
+        """Give the session a message, which may wait for the running turn to end."""
         ...
 
     async def apply_lease(self, lease: AccountLease) -> None:
@@ -165,8 +174,10 @@ class ScriptedSession:
                 return step
         return None
 
-    async def inject(self, message: str) -> None:
+    async def inject(self, message: str, receipt: Receipt | None = None) -> None:
         self.injected.append(message)
+        if receipt is not None:
+            receipt.read()
 
     async def apply_lease(self, lease: AccountLease) -> None:
         self.leases.append(lease)

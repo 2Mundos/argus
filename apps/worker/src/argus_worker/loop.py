@@ -12,6 +12,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
@@ -54,6 +55,7 @@ from argus_worker.runner import (
 from argus_worker.runtime import ProjectRuntimeResolver
 from argus_worker.sessions.base import (
     Directive,
+    Receipt,
     Session,
     SessionContext,
     SessionFactory,
@@ -237,7 +239,8 @@ class Attempt:
     container_id: str | None = (
         None  # exact id from `docker run -d`; None = not launched
     )
-    steers: asyncio.Queue[Steer] = field(default_factory=asyncio.Queue)
+    steers: asyncio.Queue[tuple[Steer, Receipt]] = field(default_factory=asyncio.Queue)
+    receipts: dict[str, Receipt] = field(default_factory=dict)  # by steer id
     lost: asyncio.Event = field(default_factory=asyncio.Event)
     resumed: asyncio.Event = field(default_factory=asyncio.Event)
     exited: asyncio.Future[Any] | None = None
@@ -285,6 +288,7 @@ class Worker:
         self.left = False
         self.tasks_run = 0
         self._acks: list[str] = []
+        self._beat_lock = asyncio.Lock()  # an older reply never undoes a newer one
         self._heartbeat_task: asyncio.Task[None] | None = None
         self.heartbeat_interval_s = 30
         self.scratch_check_s = 30.0
@@ -372,6 +376,10 @@ class Worker:
         )
 
     async def beat(self) -> None:
+        async with self._beat_lock:
+            await self._beat()
+
+    async def _beat(self) -> None:
         if self.left:
             return
         cur = self.current
@@ -381,7 +389,7 @@ class Worker:
         acks, self._acks = self._acks, []
         try:
             res = await self.client.heartbeat(leases, self.runtime(), acks)
-        except ArgusError:
+        except BaseException:  # a cancel too: nothing else sends them again
             self._acks = acks + self._acks
             raise
         self.heartbeat_interval_s = res.heartbeat_interval_s
@@ -398,15 +406,33 @@ class Worker:
                 claim.lost.set()
         if cur is None:
             return  # a steer stays pending until a session can take it
-        for steer in res.steers:
-            if steer.task_id == cur.task.id and steer.attempt == cur.number:
-                cur.steers.put_nowait(steer)
+        if not cur.lost.is_set():
+            self._sync_steers(cur, res.steers)
         if (
             not cur.lost.is_set()
             and not self.stop.is_set()
             and (on_hb := getattr(self.hooks, "on_heartbeat", None)) is not None
         ):
             await on_hb(cur.task)
+
+    def _ack(self, steer_id: str) -> None:
+        self._acks.append(steer_id)
+
+    def _sync_steers(self, cur: Attempt, steers: list[Steer]) -> None:
+        """Queue the steers not seen yet. Argus lists a steer until it is acked, so one
+        that is gone unread was cancelled."""
+        mine = {
+            s.id: s
+            for s in steers
+            if s.task_id == cur.task.id and s.attempt == cur.number
+        }
+        for gone in cur.receipts.keys() - mine.keys():
+            cur.receipts.pop(gone).cancelled = True
+        for steer_id, steer in mine.items():
+            if steer_id not in cur.receipts:
+                receipt = Receipt(partial(self._ack, steer_id))
+                cur.receipts[steer_id] = receipt
+                cur.steers.put_nowait((steer, receipt))
 
     async def _heartbeat_loop(self) -> None:
         while not self.stop.is_set():
@@ -1090,12 +1116,13 @@ class Worker:
         return "exited", cur.exited.result()
 
     async def _pump(self, cur: Attempt) -> None:
-        """Inject each steer into the session and ack it on the next heartbeat. A
+        """Inject each steer into the session, which acks it once a turn takes it. A
         steer after a pause is the resume signal."""
         while True:
-            steer = await cur.steers.get()
-            await cur.session.inject(steer.message)
-            self._acks.append(steer.id)
+            steer, receipt = await cur.steers.get()
+            if receipt.cancelled:
+                continue
+            await cur.session.inject(steer.message, receipt)
             cur.resumed.set()
 
     async def _wait_resumed(self, cur: Attempt) -> bool:
@@ -1395,6 +1422,11 @@ class Worker:
         """One report with the NanoClaw delivery rules. A transient failure is
         retried; a rejected report nudges the session once and asks it again; a
         permanent rejection fails the task with `channel_error`."""
+        if self._acks:  # the report may end the attempt, and no ack counts after that
+            try:
+                await self.beat()
+            except Exception as err:  # the report matters more
+                log.warning("steer acks not sent: %s", err)
         async with log_span(log, "report", kind=d.kind) as span:
             try:
                 return await self._send_retrying(cur, d, make)

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
+import httpx2 as httpx
 import pytest
 from argus_core.runtime import EcosystemRef, SelectedImage, Selection
 from argus_core.tasks import TaskResult
@@ -22,7 +23,13 @@ from argus_worker.loop import Worker
 from argus_worker.proxy_ca import ProxyCa
 from argus_worker.runner import INSTANCE_LABEL, ContainerSpec, DockerError, Mount
 from argus_worker.runtime import RuntimeOutcome
-from argus_worker.sessions.base import Call, Directive, ScriptedSession, Wait
+from argus_worker.sessions.base import (
+    Call,
+    Directive,
+    Receipt,
+    ScriptedSession,
+    Wait,
+)
 from argus_worker.sessions.wiring import base_env
 from argus_worker.workspace.depcache import DepCache, DepScope
 from argus_worker.workspace.depprep import DepPrep, PrepFailure
@@ -33,6 +40,7 @@ from worker_support import (
     ScriptedFactory,
     StubDocker,
     err,
+    heartbeat_reply,
     lease_json,
     make_worker,
     steer_once,
@@ -141,6 +149,58 @@ async def test_ask_pauses_in_place_and_delivers_the_answer_after_resume() -> Non
     assert fake.bodies(ASK)[0]["question"] == "which db?"
     # the steer is acked on the following heartbeat
     assert any(b["steer_acks"] == ["s1"] for b in fake.bodies(HEARTBEAT))
+
+
+async def test_a_steer_is_acked_once_read_and_withdrawn_when_cancelled() -> None:
+    fake = fake_with_task()
+    receipts: dict[str, Receipt] = {}
+    both = asyncio.Event()
+
+    class Busy(ScriptedSession):
+        async def inject(self, message: str, receipt: Receipt | None = None) -> None:
+            assert receipt is not None and message not in receipts
+            receipts[message] = receipt
+            if len(receipts) == 2:
+                both.set()
+
+    pending = ["keep", "typo"]
+    away = False
+    acked: list[str] = []
+
+    def reply(body: dict[str, Any]) -> dict[str, Any]:
+        if away:
+            raise httpx.ConnectError("no route")
+        acked.extend(body["steer_acks"])
+        return heartbeat_reply(
+            steers=[
+                {"id": m, "task_id": "t1", "attempt": 1, "message": m} for m in pending
+            ]
+        )
+
+    fake.on(HEARTBEAT, reply)
+
+    async def mid_turn() -> None:
+        nonlocal away
+        await worker.beat()
+        await both.wait()
+        await worker.beat()  # both are sent again while they wait
+        assert acked == []
+        pending.remove("typo")
+        await worker.beat()
+        assert (receipts["keep"].cancelled, receipts["typo"].cancelled) == (False, True)
+        receipts["keep"].read()
+        away = True
+        with pytest.raises(httpx.ConnectError):
+            await worker.beat()
+        away = False
+
+    acked_at_end: list[str] = []
+    fake.hooks[COMPLETE] = lambda: acked_at_end.extend(acked)
+    worker, _, _ = make_worker(fake, [Busy([Call(mid_turn), done()])])
+    await worker.run()
+
+    # Read in the last turn: the ack goes out before the report that ends the attempt.
+    assert acked_at_end == ["keep"]
 
 
 async def test_repeated_ask_with_already_paused_stays_in_the_attempt() -> None:
