@@ -22,6 +22,7 @@ from argus_worker.config import WorkerSettings
 from argus_worker.loop import Worker
 from argus_worker.runner import ContainerRunner, check_env
 from argus_worker.sessions.base import Directive, ScriptedSession, SessionContext
+from argus_worker.sessions.engine import build_prompt
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.paired import (
     EXECUTOR_ENV_FILE,
@@ -403,6 +404,12 @@ async def test_factory_resolves_engine_from_ctx_leases_and_switches_on_failover(
     d2 = await session.next_directive()
     assert d2 is not None and d2.kind == "complete"
     assert d2.text == "muse took over"
+    # Muse knows nothing of Claude's session: it needs the task, not Claude's notice.
+    (prompt,) = [c[2] for c in ex.calls if "muse exec" in c[0][-1]]
+    assert prompt is not None
+    assert prompt.startswith(build_prompt(task))
+    assert prompt.endswith("Continue the task.")
+    assert "session limit" not in prompt
 
 
 class _ScriptedExecDocker(StubDocker):
