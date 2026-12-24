@@ -305,6 +305,7 @@ task. No model session starts and no attempt is spent.
 | The task's project has no repository URL in the pool map but the task needs write or a configured project checkout | `env_repository_unconfigured` |
 | The project's forge credential is leased for the attempt, and the lease is for this repository (3.3.1) | `env_repository_unavailable` |
 | The repository answers a read through the credential proxy (3.3.1) | `env_repository_unreachable` |
+| For a task with `repository:write`, the forge does not refuse a push (3.3.1) | `env_repository_unavailable` |
 | The task workspace has a place: the agent group dir is known and the task has a repository URL | `env_workspace_unconfigured` |
 | The task workspace can be created and read (no `EACCES`, `EPERM` or `EROFS`) | `env_workspace_permission` |
 | The task workspace is a real directory under the workspaces root and a git repository | `env_workspace_invalid` |
@@ -339,14 +340,17 @@ task. No model session starts and no attempt is spent.
 
 ### 3.3.1 Repository preflight
 
-The worker runs the preflight in its own process, before it touches the workspace. It has
-two steps, and no container or model starts for them:
+The worker runs the preflight in its own process, before it touches the workspace. No
+container or model starts for its steps:
 
 1. **Lease.** The attempt's repository lease, whose credential the
    [credential proxy](credential-proxy.spec.md) injects, must be for this repository's
    provider, host, owner and name, compared without case. Otherwise the outcome is
    `assignment_missing`.
-2. **Probe.** `git ls-remote --heads` on the repository's clone URL, through that proxy.
+2. **Read probe.** `git ls-remote --heads` on the repository's clone URL, through that proxy.
+3. **Write probe**, only for a task with `repository:write`. `git push --dry-run` of an empty
+   commit from a temporary repository, through the same proxy. The forge checks push
+   permission before it answers, and a dry run sends no object and creates no ref.
 
 | Outcome | When | Block reason |
 | --- | --- | --- |
@@ -354,13 +358,16 @@ two steps, and no container or model starts for them:
 | `forge_denied` | Git reports a 401, a 403 or a denied credential | `env_repository_unreachable` |
 | `network_failure` | Any other git failure, a timeout included | `env_repository_unreachable` |
 | `session_failure` | The probe itself failed | `env_repository_unreachable` |
+| `write_denied` | The read passed and the forge refuses the push with a 401, a 403 or a denied credential | `env_repository_unavailable` |
 
 - The block `error` is `repository preflight <outcome>: <detail>`. The detail is printable,
   cut to 500 characters, and holds no URL userinfo, proxy value or token.
 - There is no retry: the task is blocked, not failed, and no attempt is spent.
-- A pass proves that the repository can be read through the proxy. It does not prove a
-  credential on a public repository, and it does not prove write access: a task with
-  `repository:write` and a read-only credential finds out when it pushes.
+- A write probe that fails in any other way (a timeout, for example) is logged and the task
+  starts: only a refusal proves that the push cannot work.
+- For a read-only task a pass does not prove a credential on a public repository. For a write
+  task it proves push permission on the repository, not on one branch: branch protection
+  still answers at the push.
 
 - `env_workspace_missing` is not a preflight check: the channel blocks with it
   when the agent group directory stays missing on the host for 90 s while the

@@ -60,8 +60,9 @@ validation rules in task workspace 3.4 apply to all prepared workspaces.
 ## 3.2 Preflight
 
 The worker checks the lease and reads the repository through the credential proxy
-([failure classes](failure-classes.spec.md) 3.3.1). It is the same check for read and write
-tasks: write access is not proven before the push.
+([failure classes](failure-classes.spec.md) 3.3.1). A task with
+`repository:write` also has its push permission checked there, so a credential that cannot
+push blocks the task before any model runs.
 
 ## 3.3 Orchestrator and API surface
 

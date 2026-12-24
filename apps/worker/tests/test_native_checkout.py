@@ -25,6 +25,7 @@ from argus_worker.workspace import checkout
 from argus_worker.workspace import git as git_module
 from argus_worker.workspace.checkout import WorkspaceReady, WorkspaceRefused
 from argus_worker.workspace.git import GitError, default_git
+from argus_worker.workspace.preflight import _push_denied
 from worker_support import (
     FakeArgus,
     StubDocker,
@@ -393,6 +394,50 @@ async def test_an_unusable_repository_blocks_before_the_workspace_is_touched(
     assert error.startswith(text)
     assert native.docker.turns == []
     assert not (native.root / "task-workspaces").exists()
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "answer", "blocked"),
+    [
+        (["repository:write"], "The requested URL returned error: 403", True),
+        (["repository:write"], "timed out", False),  # proves nothing: the task starts
+        ([], "The requested URL returned error: 403", False),  # never probed
+    ],
+    ids=["denied", "unproven", "read-only"],
+)
+async def test_a_credential_that_cannot_push_blocks_a_write_task_before_it_starts(
+    tmp_path: Path, forge: Forge, capabilities: list[str], answer: str, blocked: bool
+) -> None:
+    pushes: list[list[str]] = []
+
+    async def no_push(args: list[str], cwd: str, ceiling: str) -> str:
+        if args[0] == "push":
+            pushes.append(args)
+            raise GitError("git push failed", stderr=f"https://u:{PASSWORD}@h {answer}")
+        return await default_git(args, cwd, ceiling)
+
+    worker, native = native_worker(tmp_path, required_capabilities=capabilities)
+    assert isinstance(worker.hooks, NativeAttemptHooks)
+    worker.hooks._base_git = no_push
+    await worker.run()
+
+    assert len(pushes) == (1 if capabilities else 0)
+    if not blocked:
+        assert native.docker.turns
+        return
+    reason, error = native.refusal()
+    assert reason == "env_repository_unavailable"
+    assert error.startswith("repository preflight write_denied")
+    assert PASSWORD not in error
+    assert native.docker.turns == []
+
+
+async def test_the_push_check_leaves_nothing_on_the_forge(
+    tmp_path: Path, forge: Forge
+) -> None:
+    before = git(forge.bare, "for-each-ref")
+    assert await _push_denied(REPOSITORY, default_git) is None
+    assert git(forge.bare, "for-each-ref") == before
 
 
 async def test_a_failed_fetch_blocks_without_leaking_and_a_retry_recovers(

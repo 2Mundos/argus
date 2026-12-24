@@ -416,6 +416,7 @@ class NativeAttemptHooks:
                 normalized.clone_url,
                 git=self.workspace.git,
                 cwd=self.group_dir,
+                write="repository:write" in (task.required_capabilities or []),
             )
             if failure is not None:
                 return Refusal(failure.reason, failure.error)
