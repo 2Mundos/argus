@@ -2030,23 +2030,33 @@ class Worker:
                 if d.quota is not None and d.quota.code == "auth_expired"
                 else "quota"
             )
-            await self._teardown(cur)
             report_exec = ExecutionReport(
                 attempt=attempt,
                 generation=task.execution.generation,
                 action="advance",
-                stopped=True,
+                stopped=False,
                 failed_role=d.failed_role,
                 reason=reason,
                 until=d.until,
                 detail=d.text[:300] or None,
             )
-            exec_res = await self._send(
-                cur, d, lambda: self.client.report_execution(task.id, report_exec)
+            if reason == "quota" and await self._pauses_in_place(cur, d, report_exec):
+                if not await self._wait_resumed(cur):
+                    return True
+                # The pause kept the claim's leases: the session continues on its own.
+                assert cur.engine_lease is not None
+                await cur.session.apply_lease(cur.engine_lease)
+                return False
+            await self._teardown(cur)
+            stopped = report_exec.model_copy(update={"stopped": True})
+            res = await self._send(
+                cur, d, lambda: self.client.report_execution(task.id, stopped)
             )
-            if exec_res.paused and not await self._wait_resumed(cur):
-                return True
-            return not exec_res.paused
+            if res.paused:  # the last other account went away since the probe
+                await self._deliver_fail(
+                    task, "quota pause after the session was stopped", "session_lost"
+                )
+            return True
         account_id = cur.engine_lease.account_id if cur.engine_lease else ""
         providers = self.factory.runtime_providers
         report = ExhaustedReport(
@@ -2074,6 +2084,24 @@ class Worker:
             await on_lease(task, {"engine": lease})
         await cur.session.apply_lease(lease)
         return False
+
+    async def _pauses_in_place(
+        self, cur: Attempt, d: Directive, report: ExecutionReport
+    ) -> bool:
+        """Ask, with the session still up, whether the route has nowhere to go and the
+        claim pauses (session continuity 3.2). `stop_required` means it advances: the
+        server wrote nothing and wants the report again once the session is stopped."""
+
+        async def probe() -> bool:
+            try:
+                res = await self.client.report_execution(cur.task.id, report)
+            except ArgusError as err:
+                if err.code == "stop_required":
+                    return False
+                raise
+            return res.paused
+
+        return await self._send(cur, d, probe)
 
     async def _send(self, cur: Attempt, d: Directive, make: Any) -> Any:
         """One report with the NanoClaw delivery rules. A transient failure is
