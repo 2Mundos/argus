@@ -84,8 +84,8 @@ def test_cursor_engine_command_and_parse() -> None:
         "--force",
         "--model",
         "composer-2.5",
-        "fix bug",
     )
+    assert cmd.stdin == "fix bug"  # an argument over 128 KiB cannot be executed
 
     ok = eng.parse(ExecResult(0, CURSOR_STREAM.read_text(), ""), NOW)
     assert ok.kind == "complete"
@@ -120,9 +120,8 @@ def test_agy_engine_api_key_and_oauth_modes_and_parse() -> None:
         "gemini-3.1-pro",
         "--effort",
         "high",
-        "-p",
-        "hi",
     )
+    assert cmd_key.stdin == "hi"  # with `-p`, agy ignores stdin
 
     ctx_oauth = _dummy_ctx("google", AccountKind.SUBSCRIPTION)
     eng.wiring(ctx_oauth.leases["engine"], ctx_oauth)
