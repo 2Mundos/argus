@@ -274,6 +274,8 @@ def test_recovery_before_vs_after_spend_budget_exhaustion_and_shared_cost(
     g3 = client.get(f"/api/goals/{goal['id']}", headers=ADMIN).json()
     assert g3["state"] == "paused"
     assert "budget" in (g3["pause_reason"] or "").lower()
+    # The finished cycle's summary no longer describes what happens next.
+    assert g3["next_action"] == g3["pause_reason"]
 
 
 def test_two_consecutive_unchanged_failures_escalate_to_inbox(

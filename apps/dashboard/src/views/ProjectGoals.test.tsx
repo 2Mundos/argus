@@ -5,7 +5,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectGoals } from "./ProjectGoals";
 import { projectRoute } from "./Projects";
 
-vi.hoisted(() => {
+const mock = vi.hoisted(() => {
+  const mock = {
+    detail: {} as Record<string, unknown>,
+    sent: [] as { url: string; body: unknown }[],
+  };
   const Base = globalThis.Request;
   globalThis.Request = class extends Base {
     constructor(input: RequestInfo | URL, init?: RequestInit) {
@@ -108,11 +112,16 @@ vi.hoisted(() => {
 
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    const body = url.includes("/api/goals/goal-1") ? GOAL_DETAIL : GOALS_LIST;
+    if (input instanceof Request && input.method !== "GET")
+      mock.sent.push({ url: new URL(url).pathname, body: await input.json() });
+    const body = url.includes("/api/goals/goal-1")
+      ? { ...GOAL_DETAIL, ...mock.detail }
+      : GOALS_LIST;
     return new Response(JSON.stringify(body), {
       headers: { "Content-Type": "application/json" },
     });
   }) as typeof fetch;
+  return mock;
 });
 
 vi.mock("../live", async () => {
@@ -128,7 +137,11 @@ vi.mock("../live", async () => {
   };
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  mock.detail = {};
+  mock.sent = [];
+});
 
 describe("projectRoute goals routing", () => {
   it("parses goals list, goal detail, new goal, and graph goal_id filter", () => {
@@ -187,7 +200,7 @@ describe("ProjectGoals", () => {
   it("renders goals list and goal detail with keyboard-accessible coverage strip", async () => {
     const { unmount } = render(<ProjectGoals project="demo" />);
     await waitFor(() => expect(screen.getByText("Ship billing v2")).toBeTruthy());
-    expect(screen.getByText("1 / 2 verified")).toBeTruthy();
+    expect(screen.getByText(/1 of 2 verified/)).toBeTruthy();
     expect(screen.getByText("Answer Inbox decision")).toBeTruthy();
     unmount();
 
@@ -201,13 +214,14 @@ describe("ProjectGoals", () => {
       "#projects/demo/graph?goal_id=goal-1",
     );
 
+    // The first criterion still to prove opens, not the verified one.
     const seg1 = screen.getByRole("button", { name: /Charge card returns 200: Verified/ });
     const seg2 = screen.getByRole("button", {
       name: /Invoice PDF matches brand: Open \(human only\)/,
     });
-    expect(seg1.getAttribute("aria-pressed")).toBe("true");
-    fireEvent.keyDown(seg1, { key: "ArrowRight" });
-    await waitFor(() => expect(seg2.getAttribute("aria-pressed")).toBe("true"));
+    expect(seg2.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.keyDown(seg2, { key: "ArrowRight" });
+    await waitFor(() => expect(seg1.getAttribute("aria-pressed")).toBe("true"));
   });
 
   it("keeps a criterion chosen before the first effects ran", async () => {
@@ -229,12 +243,62 @@ describe("ProjectGoals", () => {
       });
       root.render(<ProjectGoals project="demo" goalId="goal-1" />);
       const first = await painted;
-      await waitFor(() => expect(first.getAttribute("aria-pressed")).toBe("false"));
+      const second = host.querySelectorAll(".goal-seg")[1];
+      await waitFor(() => expect(second?.getAttribute("aria-pressed")).toBe("true"));
+      expect(first.getAttribute("aria-pressed")).toBe("false");
     } finally {
       root.unmount();
       host.remove();
       env.IS_REACT_ACT_ENVIRONMENT = before;
     }
+  });
+
+  it("verifies with the newest evidence whose task has succeeded", async () => {
+    const evidence = (id: string, task_id: string | null) => ({
+      id,
+      goal_id: "goal-1",
+      revision: 1,
+      kind: task_id ? "task_delivery" : "external_check",
+      criterion_ids: ["c-2"],
+      task_id,
+      summary: id,
+      submitted_by: "admin:1",
+      created_at: "2026-12-22T11:00:00Z",
+    });
+    const task = {
+      task_id: "t-1",
+      task_title: "Render invoice",
+      task_state: "running",
+      provenance: "launched_by_goal",
+      criterion_ids: ["c-2"],
+      linked_by: "admin:1",
+      created_at: "2026-12-22T11:00:00Z",
+    };
+    // The API lists evidence newest first.
+    mock.detail = {
+      evidence: [evidence("in flight", "t-1"), evidence("newer", null), evidence("older", null)],
+      tasks: [task],
+    };
+    render(<ProjectGoals project="demo" goalId="goal-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Verify" }));
+    await waitFor(() => expect(mock.sent).toHaveLength(1));
+    expect(mock.sent[0]).toMatchObject({
+      url: "/api/goals/goal-1/criteria/c-2/verdict",
+      body: { verdict: "verify", evidence_id: "newer" },
+    });
+  });
+
+  it("asks for a higher cycle limit before resuming a goal that ran out", async () => {
+    mock.detail = { state: "paused", idle_reason: null, cycles_used: 6, open_decisions: [] };
+    render(<ProjectGoals project="demo" goalId="goal-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Resume" }));
+    expect(mock.sent).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Raise limit and resume" }));
+    await waitFor(() => expect(mock.sent).toHaveLength(1));
+    expect(mock.sent[0]).toEqual({
+      url: "/api/goals/goal-1/resume",
+      body: { cycle_budget: 12, expected_version: 2 },
+    });
   });
 
   it("sends New goal to the specs browser", async () => {

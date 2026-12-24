@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { api, call } from "../api";
 import { DateChip } from "../DateChip";
+import { GoalMeter, GoalStatusLabel } from "../GoalStatus";
+import { goalHash } from "../goals";
 import { useLiveData } from "../live";
 import { GoalDetail } from "./GoalDetail";
 import { consumeGoalPrefill, GoalDraftForm, type GoalDraftPrefill } from "./GoalDraftForm";
@@ -71,7 +73,7 @@ export function ProjectGoals({
           setCreating(false);
           setPrefill(null);
           setPreferText(false);
-          window.location.hash = `${projectHash(project, "goals")}/${encodeURIComponent(g.id)}`;
+          window.location.hash = goalHash(project, g.id);
         }}
       />
     );
@@ -88,28 +90,30 @@ export function ProjectGoals({
           />
           Show completed and cancelled
         </label>
-        <button
-          type="button"
-          onClick={() => {
-            setPrefill(null);
-            setPreferText(true);
-            setCreating(true);
-          }}
-        >
-          Text goal
-        </button>
-        <button
-          type="button"
-          className="primary"
-          onClick={() => {
-            setPrefill(null);
-            setPreferText(false);
-            setCreating(false);
-            window.location.hash = projectHash(project, "specs");
-          }}
-        >
-          New goal
-        </button>
+        <div className="goal-actions">
+          <button
+            type="button"
+            onClick={() => {
+              setPrefill(null);
+              setPreferText(true);
+              setCreating(true);
+            }}
+          >
+            Text goal
+          </button>
+          <button
+            type="button"
+            className="primary"
+            onClick={() => {
+              setPrefill(null);
+              setPreferText(false);
+              setCreating(false);
+              window.location.hash = projectHash(project, "specs");
+            }}
+          >
+            New goal
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -131,45 +135,36 @@ export function ProjectGoals({
         <ul className="goals-list">
           {data.items.map((g) => (
             <li key={g.id}>
-              <a
-                className="card goal-row"
-                href={`${projectHash(project, "goals")}/${encodeURIComponent(g.id)}`}
-              >
+              <article className="card goal-row">
                 <div className="goal-row-main">
-                  <strong>{g.title}</strong>
-                  <div className="goal-badges">
-                    <span className={`badge goal-state-${g.state}`}>{g.state}</span>
-                    <span className="badge">
-                      {g.mode === "track_only" ? "track only" : "automatic"}
-                    </span>
-                    <span className="muted small">
-                      {g.verified_count} / {g.total_criteria} verified
-                    </span>
-                    {g.idle_reason && (
-                      <span className={`badge goal-idle-${g.idle_reason}`}>{g.idle_reason}</span>
-                    )}
-                  </div>
+                  <a className="goal-row-title" href={goalHash(project, g.id)}>
+                    {g.title}
+                  </a>
+                  <GoalStatusLabel goal={g} />
                 </div>
+                <GoalMeter goal={g} />
+                {g.next_action && <p className="small">{g.next_action}</p>}
                 <div className="goal-row-meta small muted">
                   <span>
+                    {g.verified_count} of {g.total_criteria} verified ·{" "}
+                    {g.mode === "track_only"
+                      ? "track only"
+                      : `automatic, ${g.cycles_used} of ${g.cycle_budget} cycles used`}
                     {g.source_kind === "spec" && g.source_path && (
                       <>
+                        {" "}
+                        ·{" "}
                         <a
                           href={`${projectHash(project, "specs")}?path=${encodeURIComponent(g.source_path)}`}
                         >
                           <code>{g.source_path}</code>
-                        </a>{" "}
-                        ·{" "}
+                        </a>
                       </>
                     )}
-                    {g.next_action ?? ""}
                   </span>
-                  <span>
-                    {g.latest_change ? `${g.latest_change} · ` : ""}
-                    <DateChip at={g.updated_at} />
-                  </span>
+                  <DateChip at={g.updated_at} />
                 </div>
-              </a>
+              </article>
             </li>
           ))}
         </ul>
