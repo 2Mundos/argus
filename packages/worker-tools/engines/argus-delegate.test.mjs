@@ -163,6 +163,7 @@ function sandbox(t) {
   const env = {
     PATH: `${bin}:${process.env.PATH}`,
     HOME: home,
+    TMPDIR: dir, // the delegate pins each attempt under the temp directory
     CLAUDE_CONFIG_DIR: path.join(home, ".claude"),
     ARGUS_DELEGATE_ROOTS: work,
     ARGUS_ENGINE: "codex",
@@ -926,7 +927,7 @@ cat >/dev/null; ${stdoutLines.map((l) => `echo '${l}'`).join("; ")}`,
     const { policySnapshot } = await import("./model-policy.mjs");
     const snapshot = policySnapshot(
       { harness: {}, implementation: { [executor]: ["sonnet"] } },
-      { task_id: "task1", attempt: 1 },
+      { task_id: `task-${executor}`, attempt: 1 }, // an attempt keeps one executor
     );
     const file = path.join(s.dir, "policy.json");
     fs.writeFileSync(file, JSON.stringify(snapshot));
@@ -2647,7 +2648,7 @@ test("dsh: managed custom and local pins require matching provider, settings and
       file,
       JSON.stringify(
         policySnapshot(policy, {
-          task_id: "t1",
+          task_id: `t-${pinProvider}`, // an attempt keeps one model
           attempt: 1,
           executor_account_provider: heldProvider,
           executor_settings: roleSettings,

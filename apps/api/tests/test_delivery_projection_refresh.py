@@ -1,10 +1,9 @@
 """The stored delivery projection is refreshed on transitions and forge events, and
 its consumers read it instead of the forge (task delivery process spec 3.1, 3.8)."""
 
-import asyncio
 import json
 
-from api_support import refresh_delivery
+from api_support import refresh_delivery, run_on_app
 from argus_api import main as _main  # noqa: F401 - loads packages in order
 from argus_api.tasks import delivery_process
 from fastapi.testclient import TestClient
@@ -32,7 +31,7 @@ def stored(api: TestClient, task_id: str):
         async with state.db.read() as conn:
             return await delivery_process.stored_delivery(conn, task_id)
 
-    return asyncio.run(read())
+    return run_on_app(api, read())
 
 
 def test_an_ingested_forge_event_stores_what_the_forge_reports(

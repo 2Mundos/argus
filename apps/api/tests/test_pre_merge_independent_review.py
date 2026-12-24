@@ -26,7 +26,7 @@ from typing import Any
 
 import httpx2 as httpx
 import pytest
-from api_support import FakeClock, add_forge, refresh_delivery
+from api_support import FakeClock, add_forge, refresh_delivery, run_on_app
 from argus_api import main as _main  # noqa: F401 - loads packages in order
 from argus_api.accounts import service as accounts
 from argus_api.db import Database
@@ -578,8 +578,9 @@ def test_pre_merge_e2e_open_ci_review_changes_re_review_authorized_merge_settle(
         head_ref=f"argus/task-{parent_id[:8]}",
     )
     checker._cache.clear()
-    settled = asyncio.run(
-        review_settle.settle_task(api_client.app.state.db, checker, parent_id)
+    settled = run_on_app(
+        api_client,
+        review_settle.settle_task(api_client.app.state.db, checker, parent_id),
     )
     assert settled is True
     final = api_client.get(f"/api/tasks/{parent_id}").json()
@@ -1385,7 +1386,7 @@ def test_regression_450_451_replacement_pr_blocks_merge_and_accept(
                 ),
             )
 
-    ok_450, bad_451_y, bad_451_x, bad_450_y = asyncio.run(check_gates())
+    ok_450, bad_451_y, bad_451_x, bad_450_y = run_on_app(api_client, check_gates())
     assert ok_450 == (True, None)
     assert bad_451_y == (False, "independent_review_pr_mismatch")
     assert bad_451_x == (False, "independent_review_pr_mismatch")
@@ -1455,7 +1456,7 @@ def test_regression_450_451_replacement_pr_blocks_merge_and_accept(
                 latest_inp = json.loads((await cur.fetchone())[0])
         return settled, row["state"], latest_inp.get("pr"), latest_inp.get("head_sha")
 
-    settled, st, next_pr, next_sha = asyncio.run(settle_under_replacement())
+    settled, st, next_pr, next_sha = run_on_app(api_client, settle_under_replacement())
     assert settled is False
     assert st == "in_review"
     assert next_pr == PR_451_URL
@@ -1624,16 +1625,17 @@ def _events(client: TestClient, task_id: str, kind: str) -> list[dict[str, Any]]
         ):
             return [json.loads(r[0]) for r in await cur.fetchall()]
 
-    return asyncio.run(read())
+    return run_on_app(client, read())
 
 
 def _open_reviewed(client: TestClient, task_id: str) -> bool:
-    return asyncio.run(
+    return run_on_app(
+        client,
         pr_open.open_reviewed(
             client.app.state.db,  # type: ignore[attr-defined] - Starlette State dynamic attr
             client.app.state.pr_checker,  # type: ignore[attr-defined] - Starlette State dynamic attr
             task_id,
-        )
+        ),
     )
 
 
@@ -1774,8 +1776,9 @@ def test_review_before_pr_opens_the_pr_once_after_approval(
     # ...and a retry opens nothing more.
     assert _open_reviewed(api_client, parent_id) is False
     assert (
-        asyncio.run(
-            review_settle.sweep(api_client.app.state.db, checker, {})  # type: ignore[attr-defined] - Starlette State dynamic attr
+        run_on_app(
+            api_client,
+            review_settle.sweep(api_client.app.state.db, checker, {}),  # type: ignore[attr-defined] - Starlette State dynamic attr
         )
         == []
     )
@@ -1854,8 +1857,9 @@ def test_review_before_pr_refuses_and_opens_nothing(
     if setup == "forge_write_fails":
         # A forge failure is retried by the settle loop once the forge recovers.
         forge.create_status = 201
-        asyncio.run(
-            review_settle.sweep(api_client.app.state.db, checker, {})  # type: ignore[attr-defined] - Starlette State dynamic attr
+        run_on_app(
+            api_client,
+            review_settle.sweep(api_client.app.state.db, checker, {}),  # type: ignore[attr-defined] - Starlette State dynamic attr
         )
         assert len(forge.created) == 1
         assert (
@@ -1902,7 +1906,7 @@ def test_review_before_pr_without_an_approval_opens_nothing(
                 tx, "admin:test", "task", parent_id, "review.independent_void", {}
             )
 
-    asyncio.run(void())
+    run_on_app(api_client, void())
     forge.create_status = 201
     assert _open_reviewed(api_client, parent_id) is False
     detail = api_client.get(f"/api/tasks/{parent_id}").json()

@@ -7,10 +7,10 @@ the scoped merge authorization and flips the PR to merged on the mock forge.
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 import pytest
+from api_support import run_on_app
 from argus_api import main as _main  # noqa: F401 - loads packages in order
 from argus_api.tasks import merge_resume, review_settle
 from fastapi.testclient import TestClient
@@ -58,12 +58,13 @@ class Flow:
 
     def settle(self) -> bool:
         self.checker._cache.clear()
-        return asyncio.run(
-            review_settle.settle_task(self.db, self.checker, self.parent_id)
+        return run_on_app(
+            self.client,
+            review_settle.settle_task(self.db, self.checker, self.parent_id),
         )
 
     def events(self, kind: str) -> list[dict[str, Any]]:
-        return asyncio.run(parent_events(self.db, self.parent_id, kind))
+        return run_on_app(self.client, parent_events(self.db, self.parent_id, kind))
 
     def reviewers(self) -> int:
         async def count() -> int:
@@ -77,7 +78,7 @@ class Flow:
             ):
                 return (await cur.fetchone())[0]
 
-        return asyncio.run(count())
+        return run_on_app(self.client, count())
 
     def open_and_review(self) -> None:
         """Attempt 1 opens PR 450 (green on HEAD_1); the independent reviewer approves."""
@@ -205,7 +206,7 @@ def test_merge_attempt_that_leaves_pr_open_asks_instead_of_looping(
     assert done.status_code == 200, done.text
     assert flow.task()["state"] == "in_review"
     assert flow.reviewers() == 1
-    assert len(asyncio.run(open_decisions(flow.db, flow.parent_id))) == 1
+    assert len(run_on_app(api_client, open_decisions(flow.db, flow.parent_id))) == 1
     assert flow.settle() is False  # no second automatic attempt for this approval
     assert len(flow.events(merge_resume.RESUMED_EVENT)) == 1
 
@@ -241,7 +242,7 @@ def test_changed_forge_or_grants_never_resume_the_merge(
     assert flow.events(merge_resume.RESUMED_EVENT) == []
     if change == "grant_revoked" and acceptance:
         # No merge grant: the regular acceptance decision applies, nothing merges.
-        assert len(asyncio.run(open_decisions(flow.db, flow.parent_id))) == 1
+        assert len(run_on_app(api_client, open_decisions(flow.db, flow.parent_id))) == 1
     elif change == "grant_revoked":
         (blocked,) = flow.events(merge_resume.BLOCKED_EVENT)
         assert blocked["reason"] == "merge_not_authorized"
@@ -262,7 +263,7 @@ def test_pr_merged_under_acceptance_and_independent_review_closes_without_owner_
     flow.open_and_review()  # asserts the open, green PR completes into in_review
     flow.approve()
     assert flow.task()["block_reason"] == "awaiting_forge"
-    assert asyncio.run(open_decisions(flow.db, flow.parent_id)) == []
+    assert run_on_app(api_client, open_decisions(flow.db, flow.parent_id)) == []
 
     assert flow.settle() is False
     assert flow.task()["state"] == "ready"
@@ -284,4 +285,4 @@ def test_pr_merged_under_acceptance_and_independent_review_closes_without_owner_
     assert flow.reviewers() == 1  # the merged head is not reviewed again
     # The merged, approved head settles the task: no owner merge, no state edit.
     assert flow.task()["state"] == "succeeded"
-    assert asyncio.run(open_decisions(flow.db, flow.parent_id)) == []
+    assert run_on_app(api_client, open_decisions(flow.db, flow.parent_id)) == []

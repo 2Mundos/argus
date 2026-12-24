@@ -1,4 +1,3 @@
-import asyncio
 import hashlib
 import sqlite3
 from collections.abc import Generator
@@ -6,6 +5,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
+from api_support import run_on_app
 from argus_api.artifacts.service import check_media_type, list_artifacts
 from argus_api.artifacts.store import LocalArtifactStore
 from argus_api.db import Database
@@ -511,7 +511,7 @@ def test_list_artifacts_excludes_attachments_by_default(
                 await list_artifacts(conn, task["id"], include_attachments=True),
             )
 
-    default, withall = asyncio.run(run())
+    default, withall = run_on_app(client, run())
     assert default == []
     assert len(withall) == 1
 
@@ -620,4 +620,4 @@ def test_list_artifacts_include_shared(client: TestClient, orchestrator, task) -
         async with client.app.state.db.read() as conn:
             return await list_artifacts(conn, task["id"], include_shared=True)
 
-    assert [a.id for a in asyncio.run(run())] == [shared.json()["id"]]
+    assert [a.id for a in run_on_app(client, run())] == [shared.json()["id"]]

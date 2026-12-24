@@ -7,7 +7,12 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { COPILOT_SENTINEL_TOKEN, EXECUTORS, MUSE_SENTINEL_API_KEY } from "./argus-delegate.mjs";
+import {
+  AGY_SENTINEL_API_KEY,
+  COPILOT_SENTINEL_TOKEN,
+  EXECUTORS,
+  MUSE_SENTINEL_API_KEY,
+} from "./argus-delegate.mjs";
 import {
   ciState,
   createSink,
@@ -358,6 +363,11 @@ test("argus-delegate emits milestones for a real commit and keeps its report con
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   t.after(() => server.close());
 
+  const policyFile = path.join(dir, "argus-model-policy.json");
+  const defaults = JSON.parse(
+    fs.readFileSync(new URL("./model-policy.defaults.json", import.meta.url), "utf8"),
+  );
+  fs.writeFileSync(policyFile, JSON.stringify(policySnapshot(defaults)));
   const env = {
     ...hermeticEnv(),
     ...gitEnv,
@@ -365,8 +375,9 @@ test("argus-delegate emits milestones for a real commit and keeps its report con
     no_proxy: "127.0.0.1",
     PATH: `${bin}:${process.env.PATH}`,
     HOME: home,
+    TMPDIR: dir,
     ARGUS_DELEGATE_ROOTS: work,
-    ARGUS_MODEL_POLICY_FILE: path.join(dir, "argus-model-policy.json"),
+    ARGUS_MODEL_POLICY_FILE: policyFile,
     ANTHROPIC_API_KEY: "placeholder",
     ARGUS_API_URL: `http://127.0.0.1:${server.address().port}`,
     ARGUS_TASK_ID: "task-1",
@@ -385,7 +396,7 @@ test("argus-delegate emits milestones for a real commit and keeps its report con
     child.stdin.end("go");
     child.on("close", (code) => resolve({ code, stdout, stderr }));
   });
-  assert.equal(result.code, 0);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
   const report = JSON.parse(result.stdout.trim().split("\n").pop());
   assert.equal(report.executor, "claude"); // the report contract is unchanged
   assert.equal(report.milestones, undefined);
@@ -501,6 +512,7 @@ const AUTH = {
     return {};
   },
   copilot: () => ({ COPILOT_GITHUB_TOKEN: COPILOT_SENTINEL_TOKEN }),
+  agy: () => ({ GEMINI_API_KEY: AGY_SENTINEL_API_KEY }),
   muse: () => ({ META_API_KEY: MUSE_SENTINEL_API_KEY }),
 };
 
@@ -549,6 +561,7 @@ for (const executor of EXECUTORS) {
       ...hermeticEnv(),
       PATH: `${bin}:${process.env.PATH}`,
       HOME: s.home,
+      TMPDIR: dir,
       ARGUS_DELEGATE_ROOTS: work,
       ARGUS_ENGINE: "codex",
       ARGUS_MODEL_POLICY_FILE: policyFile,

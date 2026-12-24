@@ -7,13 +7,12 @@ merge stays blocked until that approval exists.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from api_support import refresh_delivery
+from api_support import refresh_delivery, run_on_app
 from argus_api import main as _main  # noqa: F401 - loads packages in order
 from argus_api.tasks import independent_review as indep
 from argus_api.tasks import review_settle
@@ -130,7 +129,7 @@ def _events(client: TestClient, parent_id: str, kind: str) -> list[dict[str, Any
         ):
             return [json.loads(r[0]) for r in await cur.fetchall()]
 
-    return asyncio.run(read())
+    return run_on_app(client, read())
 
 
 def _children(client: TestClient, parent_id: str) -> list[str]:
@@ -145,7 +144,7 @@ def _children(client: TestClient, parent_id: str) -> list[str]:
         ):
             return [r[0] for r in await cur.fetchall()]
 
-    return asyncio.run(read())
+    return run_on_app(client, read())
 
 
 def _approval(client: TestClient, parent_id: str) -> tuple[str | None, str | None]:
@@ -153,7 +152,7 @@ def _approval(client: TestClient, parent_id: str) -> tuple[str | None, str | Non
         async with client.app.state.db.read() as conn:
             return await indep.reviewed_approval_of(conn, parent_id)
 
-    return asyncio.run(read())
+    return run_on_app(client, read())
 
 
 def _may_merge(client: TestClient, parent_id: str) -> bool:
@@ -247,7 +246,7 @@ def _insert_execution(client: TestClient, task_id: str, key: str, model: str) ->
         async with client.app.state.db.write() as tx:
             await record_execution(tx, task_id, key, model, "anthropic", None)
 
-    asyncio.run(write())
+    run_on_app(client, write())
 
 
 def _push_fix(forge: StatefulForge, checker: Any, parent_id: str, head: str) -> None:
@@ -316,8 +315,9 @@ def test_fix_then_fresh_different_model_approval_then_authorized_merge(
         head_ref=f"argus/task-{parent_id[:8]}",
     )
     checker._cache.clear()
-    assert asyncio.run(
-        review_settle.settle_task(api_client.app.state.db, checker, parent_id)
+    assert run_on_app(
+        api_client,
+        review_settle.settle_task(api_client.app.state.db, checker, parent_id),
     )
     assert api_client.get(f"/api/tasks/{parent_id}").json()["state"] == "succeeded"
 
@@ -361,7 +361,7 @@ def test_fixer_model_and_session_never_approve_and_old_approval_is_void(
             )
 
     # The fixing session itself is never clean, whatever model it reports.
-    assert asyncio.run(clean(r1["id"])) is False
+    assert run_on_app(api_client, clean(r1["id"])) is False
 
 
 @pytest.mark.parametrize(
@@ -526,7 +526,7 @@ def test_replayed_fix_completion_is_idempotent(api_client: TestClient) -> None:
                 actor="test",
             )
 
-    asyncio.run(replay())
+    run_on_app(api_client, replay())
     assert len(_events(api_client, parent_id, indep.FIX_PUSHED_EVENT)) == 1
     assert _children(api_client, parent_id) == children
 

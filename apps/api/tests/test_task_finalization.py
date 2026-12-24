@@ -1,6 +1,5 @@
 """Execution versus follow-up of an attempt (task-finalization.spec.md)."""
 
-import asyncio
 import hashlib
 import json
 from collections.abc import Generator
@@ -8,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from api_support import run_on_app
 from argus_api.main import app
 from argus_api.secrets import MemorySecretStore
 from argus_api.tasks.delivery import ForgeSnapshot
@@ -122,7 +122,7 @@ def test_execution_then_failed_follow_up_is_not_success(client: TestClient) -> N
     # The outcome of the attempt is untouched by the follow-up.
     assert client.get(f"/api/tasks/{task['id']}").json()["state"] == "succeeded"
     # An operator retry's claim sees the completed attempt flagged, so its failed step cannot fence.
-    asyncio.run(reopen(task["id"]))
+    run_on_app(client, reopen(task["id"]))
     again = client.post("/api/tasks/claim", json={}, headers=register(client)).json()
     assert [
         (p["checkpoint_state"], p["completed"]) for p in again["prior_workspaces"]

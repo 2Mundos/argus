@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx2 as httpx
 import pytest
+from api_support import run_on_app
 from argus_api.db import ts, utcnow
 from argus_api.main import app
 from argus_api.tasks import delivery
@@ -170,7 +171,7 @@ def test_an_expired_login_names_the_account_and_the_operator_action(
                 (agent_id, ts(tx.now)),
             )
 
-    asyncio.run(lease())
+    run_on_app(client, lease())
     res = client.post(
         f"/api/tasks/{task['id']}/fail",
         json={

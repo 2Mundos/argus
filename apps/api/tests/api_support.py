@@ -1,8 +1,9 @@
 """Test helpers for the API tests (importable because of pytest `pythonpath`)."""
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from argus_api.db import Database, ts
 from argus_core.tasks import TaskResult
@@ -292,3 +293,15 @@ def refresh_delivery(client: TestClient, task_id: str) -> None:
     client.portal.call(
         delivery_process.refresh_task, state.db, state.pr_checker, task_id
     )
+
+
+def run_on_app[T](client: TestClient, work: Coroutine[Any, Any, T]) -> T:
+    """Run a coroutine on the loop of the app that `client` runs. Its database locks belong
+    to that loop: under `asyncio.run` a call fails whenever a background loop holds one."""
+    portal = client.portal
+    assert portal is not None
+
+    async def call() -> T:
+        return await work
+
+    return portal.call(call)
