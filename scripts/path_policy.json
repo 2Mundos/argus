@@ -59,15 +59,7 @@
     "apps/worker/": [".md", ".py", ".toml"],
     "assets/": [".ico", ".png", ".svg", ".webmanifest"],
     "deploy/worker-agent/": [".md", ".sh", "Dockerfile"],
-    "deploy/worker-agent/engines/": [
-      ".Dockerfile",
-      ".cjs",
-      ".engines2-layer",
-      ".mjs",
-      ".py",
-      ".sh",
-      ".tools-layer"
-    ],
+    "deploy/worker-agent/engines/": [".Dockerfile", ".cjs", ".mjs", ".py", ".sh", ".tools-layer"],
     "deploy/": [
       ".api",
       ".json",

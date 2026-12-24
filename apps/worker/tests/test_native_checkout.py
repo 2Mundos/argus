@@ -336,6 +336,65 @@ async def test_an_empty_repository_blocks_instead_of_starting_without_a_head(
     assert run.docker.turns == []
 
 
+@pytest.mark.parametrize(
+    ("repository", "failure", "reason", "text"),
+    [
+        (
+            REPOSITORY,
+            GitError("git failed", stderr=f"403 for https://u:{PASSWORD}@git.example"),
+            "env_repository_unreachable",
+            "repository preflight forge_denied: 403 for https://[redacted]@git.example",
+        ),
+        (
+            REPOSITORY,
+            GitError("timed out"),
+            "env_repository_unreachable",
+            "repository preflight network_failure: timed out",
+        ),
+        (
+            REPOSITORY,
+            RuntimeError(f"token={PASSWORD}"),
+            "env_repository_unreachable",
+            "repository preflight session_failure: token=[redacted]",
+        ),
+        (
+            REPOSITORY,
+            None,
+            "env_repository_unavailable",
+            "repository preflight assignment_missing",
+        ),
+        (  # a forge's names differ in case only: the lease is for this repository
+            REPOSITORY.replace("org/", "Org/"),
+            GitError("timed out"),
+            "env_repository_unreachable",
+            "repository preflight network_failure: timed out",
+        ),
+    ],
+    ids=["denied", "network", "other", "other-repository", "other-case"],
+)
+async def test_an_unusable_repository_blocks_before_the_workspace_is_touched(
+    tmp_path: Path, repository: str, failure: Exception | None, reason: str, text: str
+) -> None:
+    async def broken_git(args: list[str], cwd: str, ceiling: str) -> str:
+        assert failure is not None, "a lease for another repository is never probed"
+        raise failure
+
+    worker, native = native_worker(tmp_path, repository)
+    assert isinstance(worker.hooks, NativeAttemptHooks)
+    worker.hooks._base_git = broken_git
+    if failure is None:
+        lease = native.fake._next(CREDENTIAL, {})
+        assert isinstance(lease, dict)
+        native.fake.on(CREDENTIAL, lease | {"repo": "elsewhere"})
+    await worker.run()
+
+    got, error = native.refusal()
+    assert got == reason
+    assert error.startswith(text)
+    assert native.docker.turns == []
+    assert not (native.root / "task-workspaces").exists()
+
+
 async def test_a_failed_fetch_blocks_without_leaking_and_a_retry_recovers(
     tmp_path: Path, forge: Forge
 ) -> None:

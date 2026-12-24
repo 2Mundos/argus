@@ -114,12 +114,7 @@ from argus_worker.workspace.inputs import (
     is_canonical_task_id,
 )
 from argus_worker.workspace.lifecycle import PublishedHead, WorkspaceLifecycle
-from argus_worker.workspace.preflight import (
-    RepositoryPreflightInput,
-    git_probe_for_proxy,
-    proxy_assignment_check,
-    run_repository_preflight,
-)
+from argus_worker.workspace.preflight import run_repository_preflight
 from argus_worker.workspace.pressure import DiskPressure, PressureSettings
 from argus_worker.workspace.repository import has_credentials, normalize_repository_url
 from argus_worker.workspace.retention import WorkspaceRetention
@@ -416,38 +411,14 @@ class NativeAttemptHooks:
             self.workspace.git = git_with_env(extra)
         if self.probe_repository:
             await asyncio.to_thread(os.makedirs, self.group_dir, exist_ok=True)
-
-            async def _verify() -> Any:
-                return proxy_assignment_check(repo_lease, normalized.clone_url)
-
-            result = await run_repository_preflight(
-                RepositoryPreflightInput(
-                    task_id=task.id,
-                    attempt=task.attempt,
-                    repository_url=normalized.clone_url,
-                    access=(
-                        "write"
-                        if "repository:write" in task.required_capabilities
-                        else "read"
-                    ),
-                    lease={
-                        "lease_id": repo_lease.lease_id,
-                        "role": "repository",
-                        "provider": repo_lease.provider,
-                    },
-                    verify_assignment=_verify,
-                    probe=git_probe_for_proxy(
-                        normalized.clone_url,
-                        git=self.workspace.git,
-                        cwd=self.group_dir,
-                    ),
-                )
+            failure = await run_repository_preflight(
+                repo_lease,
+                normalized.clone_url,
+                git=self.workspace.git,
+                cwd=self.group_dir,
             )
-            if result.outcome != "ok":
-                return Refusal(
-                    result.reason or "env_repository_unavailable",
-                    result.error or result.outcome,
-                )
+            if failure is not None:
+                return Refusal(failure.reason, failure.error)
         return None
 
     async def before_start(self, task: ClaimedTask) -> Refusal | None:
