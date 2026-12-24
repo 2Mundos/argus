@@ -171,4 +171,11 @@ describe("TaskCardMark", () => {
     rerender(<TaskCardMark state="cancelled" percent={null} />);
     expect(screen.getByRole("img", { name: "cancelled" })).toBeTruthy();
   });
+
+  it("shows no ring for a waiting task until it has progress", () => {
+    const { rerender } = render(<TaskCardMark state="ready" percent={null} />);
+    expect(screen.queryByRole("img")).toBeNull();
+    rerender(<TaskCardMark state="blocked" percent={40} />);
+    expect(screen.getByRole("img", { name: "40% complete" })).toBeTruthy();
+  });
 });

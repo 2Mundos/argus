@@ -1,5 +1,5 @@
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 
 // Vite injects env into the config worker; keep this file free of `@types/node`.
 declare const process: { env: Record<string, string | undefined> };
@@ -11,6 +11,8 @@ const apiTarget = process.env.ARGUS_API_URL ?? "http://localhost:8000";
 
 export default defineConfig({
   plugins: [react()],
+  // Vitest empties stylesheets by default; the tests that read this one need its text.
+  test: { css: { include: /styles\.css/ } },
   server: {
     // Allow importing brand assets from the repo `assets/` tree.
     fs: { allow: ["../.."] },

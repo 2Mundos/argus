@@ -71,41 +71,38 @@ export function Home({ onOpenSetup }: { onOpenSetup?: () => void }) {
           id="home-panel-overview"
           aria-labelledby="home-tab-overview"
         >
+          <AttentionList att={att} />
           {o === undefined ? (
             <p className="muted">{overview.error ? "Totals unavailable." : "Loading totals…"}</p>
           ) : (
             <div className="stat-row">
               <BreakdownCard
                 href="#tasks"
-                tone="tasks"
+                wide
                 title="Tasks"
                 counts={o.tasks}
                 icon="M9 6h11M9 12h11M9 18h11M5 6h.01M5 12h.01M5 18h.01"
               />
               <BreakdownCard
                 href="#workers/agents"
-                tone="agents"
                 title="Agents"
                 counts={o.agents.by_state}
                 icon="M16 19v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6"
               />
               <BreakdownCard
                 href="#workers/pools"
-                tone="pools"
                 title="Pools"
                 counts={o.pools.by_status}
                 icon="M12 3 4 7l8 4 8-4zM4 12l8 4 8-4M4 17l8 4 8-4"
               />
               <BreakdownCard
                 href="#inbox"
-                tone="inbox"
                 title="Inbox"
                 counts={o.decisions.by_state}
                 icon="M4 5h16v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM4 5l8 6 8-6"
               />
               <BreakdownCard
                 href="#setup/accounts"
-                tone="accounts"
                 title="Accounts"
                 counts={o.accounts.by_state}
                 icon="M15 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0M5 19a6 6 0 0 1 14 0"
@@ -123,7 +120,6 @@ export function Home({ onOpenSetup }: { onOpenSetup?: () => void }) {
               />
             </div>
           )}
-          <AttentionList att={att} />
           {overview.error !== undefined && (
             <p className="error" role="alert">
               Totals failed to load: {overview.error}{" "}
@@ -224,7 +220,10 @@ function AttentionList({ att }: { att: Attention }) {
     count: att.items.filter((item) => item.severity === kind).length,
   })).filter((row) => row.count > 0);
   return (
-    <div className={`card attention-card${open ? " is-open" : ""}`} aria-live="polite">
+    <div
+      className={`card attention-card${open ? " is-open" : ""}${kinds[0] ? ` is-${kinds[0].kind}` : ""}`}
+      aria-live="polite"
+    >
       <div className="toolbar">
         <h3>Needs attention</h3>
         {kinds.length > 0 && (
@@ -301,7 +300,8 @@ function stateLabel(key: string): string {
 
 function BreakdownCard(props: {
   href: string;
-  tone: string;
+  /** Takes the full row: Tasks has the most states. */
+  wide?: boolean;
   title: string;
   counts: object;
   icon: string;
@@ -312,7 +312,7 @@ function BreakdownCard(props: {
   );
   const total = rows.reduce((acc, [, n]) => acc + n, 0);
   return (
-    <a className={`stat-card stat-${props.tone}`} href={props.href}>
+    <a className={props.wide ? "stat-card stat-wide" : "stat-card"} href={props.href}>
       <span className="stat-head">
         <span className="stat-icon">
           <Stroke d={props.icon} />

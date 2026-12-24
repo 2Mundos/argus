@@ -1,0 +1,80 @@
+---
+status: implemented
+created: 2026-12-24
+updated: 2026-12-24
+---
+
+# Dashboard visual design
+
+# 1. Purpose and Scope
+
+How the dashboard looks and why: colour, surfaces, type, corners, controls and
+focus. It covers every page, because they share one stylesheet
+(`apps/dashboard/src/styles.css`). What each page shows belongs to that page's spec.
+
+# 2. Non-Goals
+
+- No light theme. The dashboard is dark only; named colour roles keep the option open.
+- No component library, CSS framework, web font or other new dependency.
+- No per-user theme setting.
+
+# 3. Decisions Made
+
+- **Tokens hold every value.** Colours, font sizes and corner radii are custom
+  properties in the `:root` block. A rule outside it uses a token, never a literal
+  colour or a pixel or `rem` font size. Sizes relative to the parent (`em`,
+  `inherit`) are allowed.
+- **Colour means state.** Green is healthy or done, amber needs attention, red is
+  failed or destructive, blue is running or interactive, and purple is in review.
+  A state has the same colour in every place it appears. Decoration is neutral: a
+  summary card's icon has no colour of its own. The exceptions are the wordmark,
+  engine marks and terminal output.
+- **Ready is neutral.** A ready task waits its turn; nothing has succeeded yet.
+- **Three surfaces.** The page, menu, workers rail and status bar use `--bg`; cards
+  and board columns use `--surface`; items raised inside them use `--surface-2`.
+  Cards and columns are told apart by surface, not by a border. A shadow belongs only
+  to something that floats over the page.
+- **A filled pill is a state.** Project, worker, model, attempt, lease and time are
+  plain text. A board card does not repeat a state that its column already names
+  (Ready, In review), and shows no progress ring until there is progress.
+- **Attention carries the outline.** On Home, "Needs attention" comes before the
+  totals. Its outline follows its most severe item: red for critical, amber for
+  attention, none otherwise.
+- **Six type sizes.** 11, 12, 13, 14, 16 and 20 px. 14 is body text and 11 is only
+  for labels and counts. The wordmark and the chat greeting are display text and
+  have their own sizes.
+- **Three corners.** 4 px for marks and bars, 6 px for controls and rows, 10 px for
+  cards and panels. Full rounding is for pills, dots and round icon buttons. Chat
+  bubbles and the composer keep their own shape.
+- **One button shape.** Compact buttons are smaller, not rounder. Primary buttons
+  are flat, and get darker on hover.
+- **Contrast.** Text has at least 4.5:1 against its surface, except disabled controls.
+- **Focus.** Every focusable control shows a 2 px accent outline on
+  `:focus-visible`. The chat composer turns its border accent instead: its text area
+  has no edge of its own, and it has focus whenever the page opens.
+
+# 4. Open Questions
+
+- Running board cards stay tall: lease, model and progress each take a line. Moving
+  some of that into the task panel is a content decision, not a visual one.
+
+# 5. Constraints
+
+Dashboard only; no API, schema or wire change, and every engine looks the same.
+Layouts work from 390 px to 1440 px. Motion stops under `prefers-reduced-motion`,
+and what the motion was drawing stays visible.
+
+# 6. Implementation Consequences
+
+`apps/dashboard/src/styles.css` holds the tokens and rules. `styles.test.ts` rejects
+literal colours and font sizes outside `:root` and checks the contrast of the main
+text and button pairs. `index.html` declares one `theme-color`, equal to `--bg`, as
+does the [web manifest](dashboard-pwa.spec.md). [Home](home.spec.md) and
+the [working indicator](dashboard-working.spec.md) own their content and motion.
+
+## Verification boundary
+
+- Commands: `pnpm --filter @argus/dashboard test`,
+  `pnpm --filter @argus/dashboard typecheck`, `python3 scripts/check_specs.py`.
+- Verified in a browser with sample data, at desktop and phone widths.
+- Not verified: a screen reader, or a browser other than Chromium.
