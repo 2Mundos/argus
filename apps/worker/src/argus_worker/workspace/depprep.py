@@ -8,8 +8,9 @@ checked-out workspace. The seed run has network; a second run with
 before anything is published. The published store is content-keyed by the
 lockfile and manifest hashes, the platform, and the image id, inside the
 dependency cache's trust scope. Each attempt then receives a private
-hardlinked copy (uv refuses a read-only cache directory; pnpm's store is
-immutable but the copy keeps one rule for both).
+copy (uv refuses a read-only cache directory; pnpm's store is immutable but
+one rule covers both). Never a hardlink: a session could rewrite the shared
+file through it.
 
 The supervisor itself never downloads and never holds a registry credential:
 a private index therefore misses in prep and surfaces as a prep failure.
@@ -492,7 +493,9 @@ class DepPrep:
                 if await asyncio.to_thread(published.exists):
                     await asyncio.to_thread(self.cache.remove_under_store, published)
                 os.rename(stage, published)
-                self._evict(base, published)
+                # the ecosystems of a scope share one quota: one evictor at a time
+                async with _alocked(self.cache, base.parent):
+                    self._evict(base.parent, published)
                 return False
             finally:
                 if run.unsettled:
@@ -503,17 +506,26 @@ class DepPrep:
                 else:
                     await asyncio.to_thread(self.cache.remove_under_store, work)
 
-    def _evict(self, base: Path, keep: Path) -> None:
-        """Least recently published preparations go first; `keep` (the one just
-        published) always stays, even when it alone exceeds the quota."""
+    def _evict(self, scope_dir: Path, keep: Path) -> None:
+        """Hold the scope's preparations, of all ecosystems together, to the quota.
+        Least recently published go first. The newest of each ecosystem always stays,
+        even over the quota, so two ecosystems cannot evict each other on every
+        attempt; `keep` (the one just published) is one of them."""
         self.cache.use_store()
         entries: list[tuple[float, int, Path]] = []
-        for child in base.iterdir():
-            if child == keep or child.name in ("tmp", ".lock") or not child.is_dir():
+        total = 0
+        for eco_dir in (scope_dir / eco for eco in ADAPTERS):
+            if not eco_dir.is_dir():
                 continue
-            with contextlib.suppress(OSError):
-                entries.append((child.stat().st_mtime, _tree_bytes(child), child))
-        total = _tree_bytes(keep) + sum(size for _t, size, _p in entries)
+            published: list[tuple[float, int, Path]] = []
+            for child in eco_dir.iterdir():
+                if child.name in ("tmp", ".lock") or not child.is_dir():
+                    continue
+                with contextlib.suppress(OSError):
+                    published.append((child.stat().st_mtime, _tree_bytes(child), child))
+            total += sum(size for _t, size, _p in published)
+            published.sort(key=lambda e: (e[2] == keep, e[0]))
+            entries.extend(published[:-1])
         for _mtime, size, path in sorted(entries):
             if total <= self.cache.max_bytes:
                 break

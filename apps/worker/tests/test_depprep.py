@@ -616,6 +616,31 @@ async def test_quota_evicts_the_least_recent_preparation(tmp_path: Path) -> None
     assert len(digests) == 1  # the older preparation was evicted to fit the quota
 
 
+async def test_the_prep_quota_covers_every_ecosystem_of_a_scope(
+    tmp_path: Path,
+) -> None:
+    prep, cache = _prep(tmp_path, FakePrepDocker(payload=b"x" * 100), max_bytes=850)
+    ws = _uv_workspace(tmp_path)
+    (ws / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (ws / "package.json").write_text("{}")
+    ecos = [
+        EcosystemRef(id="uv", lockfile="uv.lock"),
+        EcosystemRef(id="pnpm", lockfile="pnpm-lock.yaml"),
+    ]
+
+    def published(eco: str) -> int:
+        top = cache.root / "preps" / DepScope("demo", "orchestrator").key / eco
+        return sum(1 for d in top.iterdir() if len(d.name) == 64)
+
+    await _prepare(prep, tmp_path, ws, ecosystems=ecos)
+    (ws / "pyproject.toml").write_text('[project]\nname = "z"\n')
+    await _prepare(
+        prep, tmp_path, ws, ecosystems=ecos[:1], scratch=_prep_scratch(cache, "s2")
+    )
+    # one budget for the scope: uv's older entry goes, pnpm's only one stays
+    assert (published("uv"), published("pnpm")) == (1, 1)
+
+
 @pytest.mark.skipif(
     not os.environ.get("ARGUS_DEPPREP_DOCKER_TESTS"),
     reason="opt-in real-Docker prep test (ARGUS_DEPPREP_DOCKER_TESTS=1)",

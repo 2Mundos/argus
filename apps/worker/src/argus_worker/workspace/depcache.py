@@ -1083,7 +1083,13 @@ def locked_artifacts(workspace: Path, platform: str) -> list[LockedArtifact]:
                 if art.manager == "python" and not wheel_fits(art.filename, platform):
                     continue
                 found.setdefault((art.algo, art.digest), art)
-        except (ValueError, TypeError, AttributeError, UnicodeDecodeError) as err:
+        except (
+            ValueError,
+            TypeError,
+            AttributeError,
+            UnicodeDecodeError,
+            RecursionError,  # nesting past the parser's limit
+        ) as err:
             log.info("dependency cache: %s ignored: %s", name, err)
     return list(found.values())
 
@@ -1608,9 +1614,11 @@ class DepCache:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:
             return 0
+        # over the whole quota, eviction would empty the scope and then drop it too
+        limit = min(self.max_blob_bytes, self.max_bytes)
         with os.fdopen(fd, "rb") as src:
             st = os.fstat(src.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_size > self.max_blob_bytes:
+            if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
                 return 0
             tmp_fd, tmp_name = _mkstemp(base / "tmp")
             hashes = {"sha256": hashlib.sha256(), "sha512": hashlib.sha512()}
@@ -1619,7 +1627,7 @@ class DepCache:
                 with os.fdopen(tmp_fd, "wb") as out:
                     while chunk := src.read(_CHUNK):
                         size += len(chunk)
-                        if size > self.max_blob_bytes:
+                        if size > limit:
                             return 0
                         for h in hashes.values():
                             h.update(chunk)

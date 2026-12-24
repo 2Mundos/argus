@@ -384,6 +384,14 @@ def test_a_symlinked_lockfile_is_not_read(tmp_path: Path) -> None:
     assert locked_artifacts(ws, PLATFORM) == []
 
 
+def test_a_lockfile_nested_past_the_parser_limit_contributes_nothing(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "package-lock.json").write_text("[" * 200_000)
+    (tmp_path / "uv.lock").write_text("a = " + "[" * 200_000)
+    assert locked_artifacts(tmp_path, PLATFORM) == []
+
+
 # -- integrity -----------------------------------------------------------------------
 
 
@@ -484,6 +492,15 @@ def test_quota_evicts_least_recently_used_and_caps_one_blob(tmp_path: Path) -> N
     p = small.prepare(SCOPE, ws, attempt_scratch(small, "sbig"))
     shutil.copy(wheels[0], p.wheelhouse)
     assert small.harvest(p, ws).admitted == 0
+
+    # a blob larger than the whole quota must not flush the scope to make room
+    big = tmp_path / "origin" / wheels[0].name.replace("pkg0", "huge")
+    big.write_bytes(b"x" * (2 * size + 1))
+    write_uv_lock(ws, big)
+    p = cache.prepare(SCOPE, ws, attempt_scratch(cache, "shuge"))
+    shutil.copy(big, p.wheelhouse)
+    done = cache.harvest(p, ws)
+    assert (done.admitted, done.evicted) == (0, 0)
 
 
 def test_the_store_may_not_overlap_the_mounted_workspaces_root(tmp_path: Path) -> None:
