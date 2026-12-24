@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-23
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 
 # Muse accounts: import, harness and executor lease, delegated CLI
@@ -17,16 +17,7 @@ daemon, no leased Muse credential; see "Verification record"):
 
 Still open, each blocked on an operator action:
 
-- **The native harness cannot run shell commands (owner decision).** Muse 1.4.25's own
-  sandbox cannot start in a native task container, so native workers do not declare
-  `worker:harness:muse:muse` and chain entries for it are skipped as
-  `worker_capability_missing`
-  ([native worker](native-worker.spec.md) 3.14 has the errors and the probe). Options:
-  pass `--disable-sandbox` to the native harness, as §3 "Harness runtime" decided for the
-  NanoClaw one, which leaves the task container as the only boundary; or change the
-  container (a writable `/var/tmp` and a profile that lets Bubblewrap mount `/proc`).
-  Both loosen a sandbox and neither is built.
-- A live native Muse route also needs an enabled Muse subscription account. The configured
+- A live native Muse route needs a harness that can run commands (§3 "Native harness") and an enabled Muse subscription account. The configured
   one was disabled as of 2026-12-23; enabling it is the owner's step, and an API-key account
   is not a stand-in for it.
 - A worker loop on a leased Muse account in a real agent image, through a
@@ -140,6 +131,15 @@ executor (`argus-delegate muse`):
   memory open each new session. Sessions persist in a per-group directory
   (`XDG_DATA_HOME`, `overlays/muse-host.ts`); a stored session the host no
   longer holds (`-32020`) becomes a new session and the message is kept.
+- **Native harness** (decided 2026-12-24): Muse keeps its own sandbox, and native workers do
+  not declare it. Muse 1.4.25's sandbox cannot start in a native task container, so chain
+  entries for it are skipped as `worker_capability_missing`
+  ([native worker](native-worker.spec.md) 3.14 has the errors and the probe). Rejected:
+  `--disable-sandbox`, which leaves the task container as the only boundary, and a container
+  with a writable `/var/tmp` and a profile that lets Bubblewrap mount `/proc`, which loosens
+  the boundary of every engine. Neither is worth it while no Muse account is enabled. The
+  probe runs again for every new image, so a Muse release that works there is declared
+  without a change here.
 - **Default model**: `muse-spark-1.3` for the harness and for implementation,
   so a worker switching to Muse never keeps the previous engine's model.
 - **Usage and live log**: `parseUsage("muse", …)` reports `not_reported` and

@@ -64,7 +64,7 @@ Every spec in this directory with its status, kept in sync by
 | [Model observability](model-observability.spec.md) | `implemented` |
 | [Preferred models](model-selection.spec.md) | `implemented` |
 | [Muse accounts: import, harness and executor lease, delegated CLI](muse-accounts.spec.md) | `partial` |
-| [Native worker runtime and NanoClaw retirement](native-worker.spec.md) | `partial` |
+| [Native worker runtime and NanoClaw retirement](native-worker.spec.md) | `implemented` |
 | [Onboarding](onboarding.spec.md) | `implemented` |
 | [OneCLI cleanup: vault entries of terminated NanoClaw instances](onecli-cleanup.spec.md) | `superseded` |
 | [Operations Spec](operations.spec.md) | `implemented` |
