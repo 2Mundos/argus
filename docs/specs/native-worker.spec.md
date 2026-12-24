@@ -764,9 +764,9 @@ after merge on a host that has the profile loaded.
 - **Decided Dec 9, 2026 (Pedro): Worker pool policy settings.** No
   `ARGUS_WORKER_*` pool allowlists; Credential Proxy readiness and
   `argus worker setup --native` are enough (Phase 3a added none).
-- **Decided Dec 24, 2026: operator preserve on a launcher install.** The API container will
-  run with the launcher user's uid; the reasons and what is left to build are in
-  [task workspace recovery](task-workspace-recovery.spec.md) Open items.
+- **Decided Dec 24, 2026: operator preserve on a launcher install.** The API container runs
+  with the launcher user's uid ([launcher](launcher.spec.md) 3.12). A host-side helper was
+  rejected: archives are `0700`, so the API could still not list or expire them.
 
 # 5. Constraints
 
