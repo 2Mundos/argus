@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from api_support import FakeClock, insert_agent
+from api_support import FakeClock, insert_agent, run_on_app
 from argus_api.accounts import service as accounts
 from argus_api.accounts.service import NoAccountError
 from argus_api.db import Database, ts
@@ -1007,7 +1007,7 @@ def test_delete_detaches_usage_removes_leases_and_secret_but_not_other_accounts(
     names = [a["name"] for a in client.get("/api/accounts", headers=ADMIN).json()]
     assert names == ["kept"]
     # Usage is detached (null account), not erased — attempt outcome remains.
-    rows = asyncio.run(_usage_for_task(task["id"]))
+    rows = run_on_app(client, _usage_for_task(task["id"]))
     assert len(rows) == 1
     assert rows[0]["account_id"] is None
     assert rows[0]["input_tokens"] == 3
@@ -1866,7 +1866,7 @@ def test_proxy_openai_subscription_without_workspace_id_refuses_proxy_lease(
         ):
             return (await cur.fetchone())[0]
 
-    assert asyncio.run(active_for(task["assignee_agent_id"])) == 0
+    assert run_on_app(proxy_client, active_for(task["assignee_agent_id"])) == 0
 
 
 def test_proxy_openai_claim_without_workspace_id_voids_claim_and_leaves_no_leases(
@@ -1930,7 +1930,7 @@ def test_proxy_openai_claim_without_workspace_id_voids_claim_and_leaves_no_lease
         ):
             return (await cur.fetchone())[0]
 
-    assert asyncio.run(active_for(agent_id)) == 0
+    assert run_on_app(proxy_client, active_for(agent_id)) == 0
 
 
 def test_proxy_anthropic_claim_still_succeeds_alongside_openai_routing_gate(

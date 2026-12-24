@@ -4,10 +4,10 @@ and the verifier's model."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 from typing import Any
 
+from api_support import run_on_app
 from fastapi.testclient import TestClient
 from test_pre_merge_independent_review import (
     HEAD_1,
@@ -47,7 +47,7 @@ def _verification_children(client: TestClient, parent_id: str) -> list[dict[str,
         ):
             return [dict(r) for r in await cur.fetchall()]
 
-    return asyncio.run(read())
+    return run_on_app(client, read())
 
 
 def _review_request(client: TestClient, headers: dict[str, str], findings: list) -> str:
