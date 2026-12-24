@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
+import httpx2 as httpx
 from argus_core.accounts import (
     AccountLease,
     ExhaustedReport,
@@ -30,7 +31,7 @@ from argus_core.logging import (
     unregister_redacted_secret,
 )
 from argus_core.runtime import Selection
-from argus_core.tasks import ClaimedTask, TaskResult
+from argus_core.tasks import ANSWER_PENDING, ClaimedTask, TaskResult
 
 from argus_worker.api_client import (
     CLAIM_LOST,
@@ -85,6 +86,9 @@ MAX_DELIVERABLE_NUDGES = 3
 TMP = "/tmp"  # noqa: S108 - a container path
 _MIB = 1024 * 1024
 _STORAGE_TIMEOUT_S = 10
+# How long a claim waits for the answer to its question before it is given back
+# (worker questions spec 3.6).
+ASK_HOLD_S = 30 * 60.0
 # Failures a full session volume explains; a provider's or the engine route's own
 # failure keeps its class.
 _STORAGE_REASONS = frozenset({"worker_fail", "session_lost"})
@@ -284,6 +288,7 @@ class Worker:
         self._heartbeat_task: asyncio.Task[None] | None = None
         self.heartbeat_interval_s = 30
         self.scratch_check_s = 30.0
+        self.ask_hold_s = ASK_HOLD_S
 
     # -- lifecycle -----------------------------------------------------------------
 
@@ -1106,6 +1111,36 @@ class Worker:
         cur.resumed.clear()
         return True
 
+    async def _wait_answer(self, cur: Attempt, attempt: int) -> bool:
+        """`_wait_resumed`, for `ask_hold_s`. Then the claim goes back to Argus, blocked on
+        the open question, and the attempt ends (False). While Argus does not take it
+        back, the attempt keeps waiting."""
+        waiting = asyncio.ensure_future(self._wait_resumed(cur))
+        hold: float | None = self.ask_hold_s
+        try:
+            while True:
+                await asyncio.wait({waiting}, timeout=hold)
+                if waiting.done():
+                    return waiting.result()
+                try:
+                    await self.client.block(cur.task.id, attempt, ANSWER_PENDING)
+                    log.info("no answer in time: the claim was given back")
+                    return False
+                except ArgusError as err:
+                    if err.claim_lost:
+                        return False
+                    # Answered meanwhile (`not_paused`: the steer is on its way), or a
+                    # server without this reason: only the answer ends the wait.
+                    final = err.permanent or err.code == "not_paused"
+                    hold = None if final else self.heartbeat_interval_s
+                    log.warning("the unanswered claim was not given back: %s", err)
+                except httpx.HTTPError as err:  # Argus is away: ask again later
+                    hold = self.heartbeat_interval_s
+                    log.warning("the unanswered claim was not given back: %s", err)
+        finally:
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+
     async def _before_terminal(
         self, task: ClaimedTask, container: str, kind: str, text: str | None
     ) -> str | None:
@@ -1260,7 +1295,7 @@ class Worker:
                     paused = True
                 else:
                     raise
-            return paused and not await self._wait_resumed(cur)
+            return paused and not await self._wait_answer(cur, attempt)
         return await self._quota(cur, d, attempt)
 
     @staticmethod

@@ -160,6 +160,43 @@ async def test_repeated_ask_with_already_paused_stays_in_the_attempt() -> None:
     assert session.injected == ["the answer"]
 
 
+async def test_an_unanswered_question_gives_the_claim_back() -> None:
+    fake = fake_with_task()
+    session = ScriptedSession([Directive("ask", "which db?"), done()])
+    worker, docker, _ = make_worker(fake, [session])
+    worker.ask_hold_s = 0
+
+    await worker.run()
+
+    (blocked,) = fake.bodies(BLOCK)
+    assert (blocked["attempt"], blocked["reason"]) == (1, "answer_pending")
+    assert COMPLETE not in fake.seen() and FAIL not in fake.seen()
+    assert any(c[0] in ("stop", "rm") for c in docker.calls)
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        err(409, "not_paused", "the claim is not waiting for an answer"),
+        err(422, "validation_failed", "reason must be one of ..."),  # an older server
+    ],
+)
+async def test_a_refused_release_keeps_waiting_for_the_answer(refusal: Any) -> None:
+    fake = fake_with_task()
+    fake.on(BLOCK, refusal)
+    session = ScriptedSession([Directive("ask", "which db?"), done("finished")])
+    worker, _, _ = make_worker(fake, [session])
+    worker.ask_hold_s = 0
+    fake.on(HEARTBEAT, steer_once("t1", 1, "use sqlite"))
+    fake.hooks[BLOCK] = lambda: asyncio.ensure_future(worker.beat())
+
+    await worker.run()
+
+    assert len(fake.bodies(BLOCK)) == 1
+    assert session.injected == ["use sqlite"]
+    assert fake.bodies(COMPLETE)[0]["result"]["summary"] == "finished"
+
+
 async def test_a_question_already_answered_returns_the_answer_and_keeps_the_task() -> (
     None
 ):

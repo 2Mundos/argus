@@ -1,5 +1,5 @@
 ---
-status: partial
+status: implemented
 created: 2026-12-24
 updated: 2026-12-24
 ---
@@ -112,7 +112,8 @@ limit stops a loop of questions; it is a constant, not a setting.
 
 After 30 minutes without an answer the worker saves a checkpoint and gives the claim up. The
 task moves to `blocked` on the same open decision, and a later answer returns it to `ready`.
-The release does not use up one of the task's attempts. The next session starts from the
+The release does not use up one of the task's attempts. An answer that arrives in the same
+moment wins: Argus refuses the release and the attempt continues. The next session starts from the
 checkpoint and finds the answer under **Clarifications**; it has to read its way back in,
 which is the price of not holding a worker, its container and its account lease overnight.
 The 30 minutes are a constant, not a setting.
@@ -143,22 +144,18 @@ None. The owner decided 3.6 and 3.7 on 2026-12-24.
 - `sessions/engine.py`: `parse_question` reads the envelope, validates it with the API's own
   `Ask` model and redacts it. `EngineSession` sends the guidance turns, counts the questions
   and emits `Directive("ask", ...)`. `build_prompt` adds the rules.
-- The release in 3.6: the server already turns any requeue of a claim paused on a
-  question into `blocked` with the decision still open. What is missing is a truthful reason:
-  a worker can only report `session_lost` today. The new reason must not use up one of the
-  task's attempts. This is the only part that changes the API.
+- The release in 3.6: the worker sends `POST /tasks/{id}/block` with `answer_pending`. The
+  server stores `waiting for decision <id>`, counts no failure, and answers 409 `not_paused`
+  when no question holds the claim. The worker then waits for the answer steer. It also keeps
+  waiting, as before, on a server that does not know the reason, and tries again later when
+  Argus is unreachable. The end of the attempt saves the checkpoint, as after any block.
 - No schema, MCP or dashboard change. The task views already show a claim that waits for
   an answer, and the inbox already answers it.
-
-## Open items
-
-- The release after 30 minutes and its reason in the API (3.6). Until then an unanswered
-  question holds its worker without a limit, so it should be ready before a release that
-  includes the questions.
 
 ## Verification boundary
 
 `test_native_question.py` covers the envelope, redaction, both guidance turns, the limit, a
 waiting steer, the prompt and an engine without sessions, with a stand-in engine.
-`test_loop.py` covers the pause, the answer steer and 3.4. Whether real models follow the
+`test_loop.py` covers the pause, the answer steer, 3.4 and the worker's side of 3.6;
+`test_session_continuity.py` covers the server's. Whether real models follow the
 rules in 3.2 has not been measured.

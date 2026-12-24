@@ -369,8 +369,9 @@ two steps, and no container or model starts for them:
   its credential is reported with `FAIL (environment):` (3.4).
 - `BlockRequest` gains an optional `error` (at most 1,500 characters, redacted by
   the channel like the live log), stored as the task's `error`. A worker may block
-  only with an `env_*` reason from `ENV_BLOCK_REASONS` or the reasons it sends
-  today; anything else is `422`.
+  only with a reason from `ENV_BLOCK_REASONS`, or with `answer_pending` to give back a claim
+  whose question nobody answered ([worker questions](worker-questions.spec.md) 3.6); anything
+  else is `422`.
 - Steps after the preflight fail with their own reason and the real error:
   page inlining and injection as `channel_error` naming the step. The blanket
   "repository credential unavailable" message goes away.
