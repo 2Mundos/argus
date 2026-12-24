@@ -1,10 +1,31 @@
 ---
-status: implemented
+status: partial
 created: 2026-11-28
-updated: 2026-12-16
+updated: 2026-12-24
 ---
 
 # Task workspace recovery: node-local preservation across worker instances
+
+## Open items
+
+- **Preserve on a launcher install does not work yet.** The API container runs as `nobody`.
+  It cannot read a `0700` task workspace of the launcher's user, nor write into that user's
+  recovery store. Worker-side checkpoints and restores are not affected.
+
+  **Decided (2026-12-24): run the API container with the launcher user's uid and gid**, on
+  installs with native workers. The alternative, a host-side helper that preserves for the API,
+  is rejected: archives are `0700`, so the API could still not list them or apply retention
+  (3.10), and it needs a second path for the audit event. The uid gives the API no
+  new power there, because that container already holds the Docker socket.
+
+  To build, with a proof on a real Docker host before release:
+  - `--user` on the API container and on the launcher's one-off containers that use the data
+    volume (backup, restore, key checks), so no file changes owner again;
+  - one ownership change of the existing data volume, with Argus stopped, after a backup, and
+    safe to repeat when interrupted;
+  - a way back: an older launcher or image starts that volume as `nobody`;
+  - a refusal, not a guess, where the uid means something else (rootless Docker, user
+    namespace remapping) and when the launcher runs as root.
 
 # 1. Purpose and Scope
 

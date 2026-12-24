@@ -5,6 +5,7 @@ import secrets
 BOOTSTRAP_PREFIX = "argus_boot_"
 AGENT_PREFIX = "argus_agent_"
 ADMIN_PREFIX = "argus_admin_"
+SUPERVISOR_PREFIX = "argus_sup_"
 
 
 def new_token(prefix: str) -> str:

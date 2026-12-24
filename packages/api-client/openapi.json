@@ -26928,7 +26928,8 @@
         "enum": [
           "worker",
           "orchestrator",
-          "admin"
+          "admin",
+          "supervisor"
         ],
         "title": "Scope",
         "type": "string"
@@ -28576,6 +28577,19 @@
           "threshold_s"
         ],
         "title": "Stuck",
+        "type": "object"
+      },
+      "SupervisorTokenIssued": {
+        "properties": {
+          "token": {
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "title": "SupervisorTokenIssued",
         "type": "object"
       },
       "SystemSummary": {
@@ -44507,7 +44521,6 @@
             "name": "name",
             "required": true,
             "schema": {
-              "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
               "title": "Name",
               "type": "string"
             }
@@ -44551,6 +44564,94 @@
           }
         ],
         "summary": "Sync Host Supervisor",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/pools/{name}/supervisor/token": {
+      "delete": {
+        "operationId": "revoke_supervisor_token_api_pools__name__supervisor_token_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Revoke Supervisor Token",
+        "tags": [
+          "fleet"
+        ]
+      },
+      "post": {
+        "description": "Mint the token of this pool's host supervisor, good for its sync only. The\nprevious one stops working; the secret is shown only in this response.",
+        "operationId": "rotate_supervisor_token_api_pools__name__supervisor_token_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupervisorTokenIssued"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Rotate Supervisor Token",
         "tags": [
           "fleet"
         ]

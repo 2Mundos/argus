@@ -76,7 +76,7 @@ CREATE TABLE host_supervisors (
 
 ## 3.2 Reconciliation Sync Protocol (`POST /api/pools/{name}/supervisor/sync`)
 
-Admin-authenticated endpoint called by `argus-worker supervisor` on startup, on every
+Endpoint called with the pool's supervisor token (3.6) by `argus-worker supervisor` on startup, on every
 poll tick (default `2 s`), immediately on child exit, and immediately on `SIGUSR2`
 (sent by `argus worker scale`).
 
@@ -198,14 +198,32 @@ poll tick (default `2 s`), immediately on child exit, and immediately on `SIGUSR
   reused pid is never touched. If the recorded supervisor is still running, nothing is
   reaped. Without `/proc` (not Linux) the workers cannot be verified and are left alone.
 
+## 3.6 Supervisor Token
+
+The supervisor authenticates with its own token (`argus_sup_…`, scope `supervisor`), not
+with the host's admin token. The one exception is an older release (see Launcher below).
+
+- **What it opens.** `POST /api/pools/{name}/supervisor/sync` of the pool it was made for. Any
+  other pool's sync and every other route answer `403`, whatever scope the route asks for,
+  and MCP lists no tool for it. That is one check in `deps.get_caller`, so a new route is
+  closed to it by default. An admin token still works on the sync.
+- **What it can still do.** A sync answer carries bootstrap tokens for the pool's workers, so
+  its holder can register as a worker of that pool. It cannot scale, read tasks or accounts
+  as itself, or mint other tokens.
+- **Life.** `POST /api/pools/{name}/supervisor/token` (admin) mints it and revokes the one
+  before; the secret appears only in that answer. `DELETE` on the same path revokes it. It
+  goes with its pool, and never counts as a live admin token. There is no MCP tool, as for
+  admin tokens.
+- **Launcher.** Every supervisor start mints a fresh one into `worker-supervisor.env` (mode
+  600), and `argus worker remove` revokes it. A release without the endpoint (`404` or `405`)
+  gets the admin token as before; any other failure stops the start. An install changes over
+  at its next worker start, with no step for the operator.
+- **Events** of a sync name `supervisor:<pool>` as their actor.
+
 # 4. Open Questions
 
 - **Remote host supervisors:** deferred until the Credential Proxy supports remote
   workers ([credential proxy](credential-proxy.spec.md) §3.6).
-- **Scoped supervisor token:** currently the host supervisor authenticates with the
-  host's admin token (never passed to child `argus-worker` processes or containers). A
-  dedicated narrower `supervisor` token role can be added later without changing the
-  sync wire protocol.
 
 # 5. Constraints
 
@@ -221,7 +239,8 @@ poll tick (default `2 s`), immediately on child exit, and immediately on `SIGUSR
 
 # 6. Implementation Consequences
 
-- **Migration:** `apps/api/src/argus_api/db/migrations/0109_host_supervisors.sql`.
+- **Migrations:** `0109_host_supervisors.sql` and `0112_supervisor_tokens.sql` in
+  `apps/api/src/argus_api/db/migrations/`.
 - **Core:** `packages/core/src/argus_core/fleet.py` (`ScaleRequest.force`,
   `Pool.supervisor_alive`, `HostChildReport`, `HostSupervisorSyncRequest`,
   `HostWorkerStart`, `HostWorkerStop`, `HostSupervisorSyncResponse`).

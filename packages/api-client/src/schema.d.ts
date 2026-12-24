@@ -2657,6 +2657,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/pools/{name}/supervisor/token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate Supervisor Token
+         * @description Mint the token of this pool's host supervisor, good for its sync only. The
+         *     previous one stops working; the secret is shown only in this response.
+         */
+        post: operations["rotate_supervisor_token_api_pools__name__supervisor_token_post"];
+        /** Revoke Supervisor Token */
+        delete: operations["revoke_supervisor_token_api_pools__name__supervisor_token_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects": {
         parameters: {
             query?: never;
@@ -14278,7 +14300,7 @@ export interface components {
          * Scope
          * @enum {string}
          */
-        Scope: "worker" | "orchestrator" | "admin";
+        Scope: "worker" | "orchestrator" | "admin" | "supervisor";
         /** SearchHit */
         SearchHit: {
             /** Page Id */
@@ -14863,6 +14885,11 @@ export interface components {
             since: string;
             /** Threshold S */
             threshold_s: number;
+        };
+        /** SupervisorTokenIssued */
+        SupervisorTokenIssued: {
+            /** Token */
+            token: string;
         };
         /** SystemSummary */
         SystemSummary: {
@@ -22066,6 +22093,66 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HostSupervisorSyncResponse"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rotate_supervisor_token_api_pools__name__supervisor_token_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SupervisorTokenIssued"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_supervisor_token_api_pools__name__supervisor_token_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
