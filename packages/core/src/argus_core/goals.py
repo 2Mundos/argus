@@ -13,6 +13,7 @@ GOAL_CYCLE_HEADER = "X-Argus-Goal-Cycle"
 DEFAULT_CYCLE_BUDGET = 6
 MIN_CYCLE_BUDGET = 1
 MAX_CYCLE_BUDGET = 50
+MAX_DISPATCHES_PER_CYCLE = 5
 SPEC_MAX_BYTES = 256 * 1024  # bounded forge file reader cap (256 KiB)
 SPEC_LIST_MAX_ITEMS = 2000  # bounded Markdown listing cap (project-specs spec 3.1)
 SPEC_LIST_MAX_TREE_SCAN = 100_000  # CPU guard while scanning forge tree blobs
@@ -192,6 +193,15 @@ class GoalDecisionRef(BaseModel):
     created_at: datetime
 
 
+class GoalAnsweredDecisionRef(BaseModel):
+    id: str
+    question: str
+    choice: str | None = None
+    text: str = ""
+    answered_by: str | None = None
+    answered_at: datetime | None = None
+
+
 class GoalBlockingInfo(BaseModel):
     reason: str
     decision_ids: list[str] = Field(default_factory=list)
@@ -224,6 +234,9 @@ class GoalSummary(BaseModel):
     total_criteria: int
     cycles_used: int
     cycle_budget: int
+    pending_assessment: bool = False
+    pending_retry_at: datetime | None = None
+    last_cycle_outcome: str | None = None
     pause_reason: str | None = None
     next_action: str | None = None
     latest_change: str | None = None
@@ -516,6 +529,7 @@ class AgentGoalClaim(BaseModel):
     goal: GoalDetail
     goal_version: int
     pending_reasons: list[str] = Field(default_factory=list)
+    answered_decisions: list[GoalAnsweredDecisionRef] = Field(default_factory=list)
     cycle_number: int
     cycle_budget: int
 

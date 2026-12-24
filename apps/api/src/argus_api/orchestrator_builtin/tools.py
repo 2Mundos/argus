@@ -60,6 +60,17 @@ CORE = (
     "list_engines",
     "get_fleet_capabilities",
 )
+# Extra tools included alongside CORE during automatic goal turns so small-context
+# models can inspect task artifacts/deliveries and retry/unblock linked work.
+GOAL_EXTRA_CORE = frozenset(
+    {
+        "list_artifacts",
+        "read_artifact",
+        "get_task_delivery",
+        "retry_task",
+        "unblock_task",
+    }
+)
 CORE_PROFILE_BELOW = 65_536  # tokens of context window
 RESULT_CAP = 16 * 1024  # bytes per tool result
 SKILL_URI = "skill://argus-orchestrator/SKILL.md"
@@ -98,10 +109,12 @@ def offered(
     context_tokens: int | None,
     *,
     exclude: frozenset[str] = frozenset(),
+    include_extra: frozenset[str] = frozenset(),
 ) -> list[ToolSpec]:
     items = [t for t in tools if t.name not in exclude] if exclude else tools
     if context_tokens is not None and context_tokens < CORE_PROFILE_BELOW:
-        return [t for t in items if t.name in CORE]
+        allowed = set(CORE) | include_extra
+        return [t for t in items if t.name in allowed]
     return items
 
 

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-31
-updated: 2026-11-06
+updated: 2026-12-24
 ---
 
 # Task drafts
@@ -115,6 +115,10 @@ create ──▶ open ──edit (expected_version)──▶ open ──publish�
     declared by at least one pool or one non-archived agent
     (`unknown_capability`); a capability nobody can serve would leave the task
     `ready` forever;
+  - **goal**: a `goal_id` names an open goal of the task's project and
+    `goal_criterion_ids` its criteria; they need a `goal_id`
+    (`validation_failed`). The new task is linked to the
+    [goal](goals.spec.md) in the same transaction;
   - **dependencies**: every `depends_on` task exists (`not_found`); every
     `depends_on_drafts` id is in this batch or names a draft that is already
     published (then its `published_task_id` is used). Anything else is

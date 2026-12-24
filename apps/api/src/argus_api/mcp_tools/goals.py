@@ -11,16 +11,20 @@ from argus_api.mcp_tools._core import MANAGERS, _call, tool
 @tool(MANAGERS)
 async def list_goals(
     ctx: Context,
-    project: str,
+    project: str | None = None,
     include_closed: bool = False,
+    needs_attention: bool = False,
 ) -> dict[str, Any]:
-    """List a project's goals (state, verified count, next action). Completed and
-    cancelled goals are omitted unless include_closed=true."""
+    """List goals (project optional; needs_attention=true for active Automatic goals needing action)."""
+    path = f"/projects/{project}/goals" if project else "/goals"
     return await _call(
         ctx,
         "GET",
-        f"/projects/{project}/goals",
-        params={"include_closed": include_closed or None},
+        path,
+        params={
+            "include_closed": include_closed or None,
+            "needs_attention": needs_attention or None,
+        },
     )
 
 
@@ -30,8 +34,7 @@ async def get_goal(
     goal_id: str,
     include_history: bool = False,
 ) -> dict[str, Any]:
-    """Read one goal with criteria, linked tasks, evidence, verdicts, open
-    decisions and blocking info. Set include_history=true for audit events."""
+    """Read one goal with criteria, tasks, evidence, verdicts and blockers; include_history=true adds history."""
     detail = await _call(ctx, "GET", f"/goals/{goal_id}")
     if include_history:
         history = await _call(ctx, "GET", f"/goals/{goal_id}/history")
@@ -65,10 +68,8 @@ async def manage_goal(
     goal_id: str | None = None,
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Manage a goal's lifecycle, scope, task links, or human escalation.
-    `project` is required for `list_specs`, `preview_spec` and `create`;
-    `goal_id` for all other actions. Pass action fields in `payload` (for
-    `list_specs`, optional `ref` and `refresh`; for `unlink_task`, `payload.task_id`)."""
+    """Manage a goal (project for list_specs/preview_spec/create, goal_id else).
+    payload: expected_version (lifecycle), task_id (link/unlink), question (escalate)."""
     body = payload or {}
     if action == "list_specs":
         if not project:
@@ -138,8 +139,8 @@ async def review_goal_criterion(
     criterion_id: str | None = None,
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Attach typed evidence (`submit_evidence`) or record a criterion verdict
-    (`verify`, `reject`, `revoke`, requiring `criterion_id`)."""
+    """Submit evidence (kind, criterion_ids, summary, task_id/artifact_id/reference)
+    or verdict (criterion_id, rationale, evidence_id) in payload."""
     body = dict(payload or {})
     if action == "submit_evidence":
         return await _call(ctx, "POST", f"/goals/{goal_id}/evidence", json=body)

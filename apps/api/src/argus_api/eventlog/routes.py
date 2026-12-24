@@ -153,13 +153,13 @@ async def wait(
                 return EventWait(events=[], next_cursor=after, timed_out=True)
 
 
-# What adds a row to the inbox (inbox.py): a decision to answer, a task entering
-# a waiting state, or a pending task stuck on a failed dependency.
+# What adds a row to the inbox (inbox.py) or wakes an Automatic goal (goals.spec.md 3.4).
 _INBOX_KINDS = (
     "decision.opened",
     "task.dependency_failed",
     "task.quiet",
     "task.paused",
+    "goal.assessment_queued",
 )
 _INBOX_STATES = ("blocked", "in_review", "awaiting_approval")
 _INBOX_SQL = (

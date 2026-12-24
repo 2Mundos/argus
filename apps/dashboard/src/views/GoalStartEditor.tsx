@@ -201,7 +201,8 @@ export function GoalStartEditor({
             onChange={(e) => onAutoConfirmedChange(e.target.checked)}
           />
           I confirm automatic continuation may run up to {cycleBudget} orchestrator assessment
-          cycles and dispatch bounded tasks under this project&apos;s budget.
+          cycles and dispatch bounded tasks (via the built-in or an external orchestrator) under
+          this project&apos;s budget.
         </label>
       )}
 

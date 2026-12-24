@@ -123,6 +123,8 @@ async def publish(
     chat_turn: str | None = None,
 ) -> PublishResult:
     """Validate and publish a batch (3.3), idempotently by key (3.4)."""
+    from argus_api.goals import service as goals_service
+
     digest = _digest(req)
     async with tx.conn.execute(
         "SELECT request_digest, answer FROM task_draft_publications"
@@ -210,6 +212,16 @@ async def publish(
                     tx, create, actor, hourly_limit=hourly_limit, chat_turn=chat_turn
                 )
                 await _check_capabilities(tx.conn, task.required_capabilities)
+                if create.goal_id is not None:
+                    cids = await goals_service.validate_task_goal_link(
+                        tx.conn,
+                        create.goal_id,
+                        task.project,
+                        create.goal_criterion_ids,
+                    )
+                    await goals_service.attach_created_task_to_goal(
+                        tx, create.goal_id, task.id, task.project, cids, actor
+                    )
                 await tx.conn.execute(
                     "UPDATE task_drafts SET published_at = ?, published_task_id = ?,"
                     " publication_key = ? WHERE id = ?",
@@ -266,6 +278,8 @@ def _incomplete(
         errors.append("acceptance: a draft needs at least one criterion")
     elif any(not a.strip() for a in body.acceptance):
         errors.append("acceptance: criteria cannot be blank")
+    if body.goal_criterion_ids and not body.goal_id:
+        errors.append("goal_criterion_ids: requires goal_id")
     errors += [
         f"depends_on_drafts: {d} is not in this batch"
         for d in body.depends_on_drafts

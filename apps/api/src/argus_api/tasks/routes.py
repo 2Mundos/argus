@@ -306,12 +306,18 @@ async def create_task(
     import hashlib
 
     from argus_api.goals import fencing as goal_fencing
+    from argus_api.goals import service as goals_service
 
     if body.integrations and caller.scope is not Scope.ADMIN:
         # A credential grant is an operator decision (integrations spec 3.6).
         raise ForbiddenError(
             "only an admin may opt a task into integrations",
             code="integration_admin_only",
+        )
+    if body.goal_criterion_ids and not body.goal_id and not x_argus_goal_cycle:
+        raise ValidationFailedError(
+            "goal_criterion_ids requires goal_id outside an automatic goal turn",
+            code="goal_id_required",
         )
     as_worker = caller.agent_id if caller.scope is Scope.WORKER else None
     limit = settings.max_tasks_per_agent_hour
@@ -320,16 +326,34 @@ async def create_task(
         body.model_dump_json(exclude_unset=True).encode()
     ).hexdigest()
     async with db.write() as tx:
-        live_cycle, dedup_task_id = await goal_fencing.check_create_dispatch(
+        (
+            live_cycle,
+            dedup_task_id,
+            cycle_cids,
+        ) = await goal_fencing.check_create_dispatch(
             tx.conn,
             tx.now,
             caller,
             x_argus_goal_cycle,
             project=body.project,
             digest=digest,
+            goal_id=body.goal_id,
+            criterion_ids=body.goal_criterion_ids,
         )
         if dedup_task_id is not None:
             return await service.get_task(tx.conn, dedup_task_id)
+        ext_cids: list[str] = []
+        # A replay changes nothing, so it neither validates nor links again.
+        links_goal = (
+            live_cycle is None
+            and body.goal_id is not None
+            and not await service.is_replay(tx.conn, caller.actor, idempotency_key)
+        )
+        if links_goal and body.goal_id is not None:
+            goals_service.require_goal_reader(caller)
+            ext_cids = await goals_service.validate_task_goal_link(
+                tx.conn, body.goal_id, body.project, body.goal_criterion_ids
+            )
         task = await service.create_task(
             tx,
             body,
@@ -342,7 +366,21 @@ async def create_task(
         )
         if live_cycle is not None:
             await goal_fencing.record_create_dispatch(
-                tx, live_cycle, task.id, digest, caller.actor
+                tx,
+                live_cycle,
+                task.id,
+                digest,
+                caller.actor,
+                criterion_ids=cycle_cids,
+            )
+        elif links_goal and body.goal_id is not None:
+            await goals_service.attach_created_task_to_goal(
+                tx,
+                body.goal_id,
+                task.id,
+                task.project,
+                ext_cids,
+                caller.actor,
             )
         return task
 

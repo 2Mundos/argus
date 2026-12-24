@@ -936,3 +936,241 @@ def test_an_unresolvable_endpoint_replies_once_with_what_to_change(env: Env) -> 
     logged = "\n".join(loop.handle.tail(50))
     assert "error: unreachable dns_failed account=spark" in logged
     assert "argus-local-harness" not in logged
+
+
+def _run_goal_cycle(env: Env, loop: BuiltinLoop) -> dict[str, Any]:
+    async def one() -> dict[str, Any]:
+        claim = await loop.claim_goal_once()
+        assert claim is not None, "no pending goal assessment to claim"
+        await loop._goal_turn(claim)
+        return claim
+
+    return env.call(one)
+
+
+def _create_goal(
+    env: Env,
+    *,
+    title: str = "Ship widget",
+    confirm_criteria: bool = False,
+    cycle_budget: int = 6,
+) -> dict[str, Any]:
+    env.client.post(
+        "/api/projects", json={"slug": "demo", "name": "Demo"}, headers=ADMIN
+    )
+    created = env.client.post(
+        "/api/projects/demo/goals",
+        headers=ADMIN,
+        json={
+            "title": title,
+            "source": {"kind": "text", "objective": "Build and verify widget."},
+            "criteria": [
+                {
+                    "outcome": "Widget works",
+                    "evidence_requirement": "Report artifact",
+                }
+            ],
+            "mode": "automatic",
+            "cycle_budget": cycle_budget,
+            "confirm_criteria": confirm_criteria,
+        },
+    )
+    assert created.status_code == 201, created.text
+    g = created.json()
+    active = env.client.post(
+        f"/api/goals/{g['id']}/activate",
+        headers=ADMIN,
+        json={"expected_version": g["version"]},
+    )
+    assert active.status_code == 200, active.text
+    return active.json()
+
+
+def test_builtin_goal_turn_autonomous_flow_failover_and_answered_decision(
+    env: Env,
+) -> None:
+    add_account(env, "primary", credential={"api_key": KEY_A}, priority=0)
+    add_account(env, "backup", credential={"api_key": KEY_B}, priority=1)
+    enable(env)
+    loop = boot(env)
+    goal = _create_goal(env)
+    crit_id = goal["criteria"][0]["id"]
+
+    # Cycle 1: 429 on primary fails over to backup, then dispatches a task linked to crit_id
+    env.model.script = [
+        env.model.error(429, "rate_limit_error"),
+        env.model.use(
+            (
+                "create_task",
+                {
+                    "project": "demo",
+                    "title": "Build widget",
+                    "goal_criterion_ids": [crit_id],
+                },
+            )
+        ),
+        env.model.text("Dispatched Build widget for criterion."),
+    ]
+    _run_goal_cycle(env, loop)
+
+    g1 = env.client.get(f"/api/goals/{goal['id']}", headers=ADMIN).json()
+    assert g1["state"] == "active"
+    assert g1["idle_reason"] == "waiting"
+    assert len(g1["tasks"]) == 1
+    task_id = g1["tasks"][0]["task_id"]
+    assert g1["tasks"][0]["criterion_ids"] == [crit_id]
+
+    # Cycle 2: escalate a question -> human answers in Inbox -> cycle 3 sees the human's answer
+    esc = env.client.post(
+        f"/api/goals/{goal['id']}/escalate",
+        headers=ADMIN,
+        json={"question": "Use blue theme?"},
+    )
+    assert esc.status_code == 201, esc.text
+    dec_id = esc.json()["id"]
+    ans = env.client.post(
+        f"/api/decisions/{dec_id}/answer",
+        headers=ADMIN,
+        json={"text": "Yes, use midnight blue.", "request_id": "ans-1"},
+    )
+    assert ans.status_code == 200, ans.text
+
+    # Complete task with an artifact -> queues another assessment (coalesced)
+    async def _finish_task() -> str:
+        from argus_api.db import ts
+
+        async with app.state.db.write() as tx:
+            await tx.conn.execute(
+                "UPDATE tasks SET state = 'succeeded' WHERE id = ?", (task_id,)
+            )
+            art_id = "art-widget-1"
+            await tx.conn.execute(
+                "INSERT INTO artifacts (id, task_id, attempt, name, media_type,"
+                " size, sha256, role, created_by, created_at)"
+                " VALUES (?, ?, 1, 'widget.txt', 'text/plain', 2, 'bb', 'report', 'worker:1', ?)",
+                (art_id, task_id, ts(tx.now)),
+            )
+            return art_id
+
+    art_id = env.call(_finish_task)
+
+    # Cycle 2 (after human answer + succeeded task): submit evidence, verify, complete
+    captured_user_prompts: list[str] = []
+
+    def step_submit(body: dict[str, Any]) -> Answer:
+        captured_user_prompts.append(json.dumps(body["messages"]))
+        return env.model.use(
+            (
+                "review_goal_criterion",
+                {
+                    "goal_id": goal["id"],
+                    "action": "submit_evidence",
+                    "payload": {
+                        "kind": "task_artifact",
+                        "criterion_ids": [crit_id],
+                        "task_id": task_id,
+                        "artifact_id": art_id,
+                        "summary": "Widget report verified",
+                    },
+                },
+            )
+        )
+
+    def step_verify(body: dict[str, Any]) -> Answer:
+        # Read evidence id returned from previous tool call
+        last_msg = body["messages"][-1]["content"][0]["content"]
+        ev_id = json.loads(last_msg)["id"]
+        return env.model.use(
+            (
+                "review_goal_criterion",
+                {
+                    "goal_id": goal["id"],
+                    "action": "verify",
+                    "criterion_id": crit_id,
+                    "payload": {
+                        "evidence_id": ev_id,
+                        "rationale": "Verified from widget report",
+                    },
+                },
+            )
+        )
+
+    def step_complete(body: dict[str, Any]) -> Answer:
+        last_msg = body["messages"][-1]["content"][0]["content"]
+        new_version = json.loads(last_msg)["version"]
+        return env.model.use(
+            (
+                "manage_goal",
+                {
+                    "goal_id": goal["id"],
+                    "action": "complete",
+                    "payload": {"expected_version": new_version},
+                },
+            )
+        )
+
+    env.model.script = [
+        step_submit,
+        step_verify,
+        step_complete,
+        env.model.text("All criteria verified and goal completed."),
+    ]
+    _run_goal_cycle(env, loop)
+
+    # Human decision answer was delivered in the woken cycle's user prompt
+    assert any("Yes, use midnight blue." in p for p in captured_user_prompts)
+    g_done = env.client.get(f"/api/goals/{goal['id']}", headers=ADMIN).json()
+    assert g_done["state"] == "completed"
+    assert g_done["verified_count"] == 1
+
+
+def test_builtin_goal_turn_core_profile_keeps_verification_tools(env: Env) -> None:
+    _local(env, container=False, model="qwen3", context_tokens=32_768)
+    enable(env)
+    loop = boot(env)
+    _create_goal(env, title="Small context goal")
+
+    offered_names: set[str] = set()
+
+    def inspect_tools(body: dict[str, Any]) -> Answer:
+        offered_names.update(t["function"]["name"] for t in body.get("tools") or [])
+        return env.model.oa_text("Checked goal.")
+
+    env.model.script = [inspect_tools]
+    _run_goal_cycle(env, loop)
+    assert {
+        "list_artifacts",
+        "read_artifact",
+        "get_task_delivery",
+        "retry_task",
+        "unblock_task",
+        "review_goal_criterion",
+        "manage_goal",
+    } <= offered_names
+
+
+def test_a_goal_question_survives_the_daily_cap(env: Env) -> None:
+    add_account(env, "primary", credential={"api_key": KEY_A})
+    enable(env)
+    loop = boot(env)
+    goal = _create_goal(env)
+
+    assert put_setting(env, "orchestrator.daily_budget_usd", 0.01).status_code == 200
+    env.model.script = [
+        env.model.use(
+            (
+                "manage_goal",
+                {
+                    "goal_id": goal["id"],
+                    "action": "escalate",
+                    "payload": {"question": "Blue or green?"},
+                },
+            )
+        ),
+        env.model.text("Asked a human.", tokens_in=5_000_000),
+    ]
+    _run_goal_cycle(env, loop)
+
+    after = env.client.get(f"/api/goals/{goal['id']}", headers=ADMIN).json()
+    assert [d["question"] for d in after["open_decisions"]] == ["Blue or green?"]
+    assert after["state"] == "active"
