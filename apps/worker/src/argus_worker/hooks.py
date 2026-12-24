@@ -38,8 +38,8 @@ from argus_worker.delivery import (
     task_may_merge,
     write_process_file_async,
 )
-from argus_worker.integrations.install import ClientSource as ClientIntegrationsSource
 from argus_worker.integrations.install import (
+    TASK_INTEGRATIONS_DIR,
     Installed,
     InstalledIntegrations,
     IntegrationTransports,
@@ -48,6 +48,7 @@ from argus_worker.integrations.install import (
     remove_task_integrations,
     sweep_task_integrations,
 )
+from argus_worker.integrations.install import ClientSource as ClientIntegrationsSource
 from argus_worker.integrations.types import Refused as IntegrationRefused
 from argus_worker.loop import Refusal
 from argus_worker.relays._common import (
@@ -636,6 +637,13 @@ class NativeAttemptHooks:
         # NanoClaw `/workspace/agent`. Files may come from the task checkout only.
         env["ARGUS_TASK_BRIDGE_DIR"] = self.group_dir
         env["ARGUS_TASK_ATTACH_ROOTS"] = self.session_workdir() or self.group_dir
+        # So does `argus-delegate`: where it may run, the frozen policy (its relay files go
+        # beside it), and the kubeconfig that only a Claude executor may use.
+        env["ARGUS_DELEGATE_ROOTS"] = self.group_dir
+        env["ARGUS_MODEL_POLICY_FILE"] = f"{self.group_dir}/{MODEL_POLICY_FILE}"
+        env["ARGUS_TASK_INTEGRATIONS_ROOT"] = (
+            f"{self.group_dir}/{TASK_INTEGRATIONS_DIR}"
+        )
         if bridge := self.git_bridge_dir():
             env[GIT_BRIDGE_ENV] = bridge
         else:

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-21
-updated: 2026-12-09
+updated: 2026-12-24
 ---
 
 # Custom OpenAI-compatible harness (NanoClaw engine)
@@ -127,6 +127,8 @@ account's configured `base_url` with the leased API key held only in host memory
     does not read it). `argus-delegate claude` on a custom harness runs only when the stub
     restores the sentinel through the gateway (`auth_source: gateway_sentinel`); otherwise
     it refuses (`auth_missing`, reason `custom_harness_engine_only`) and nothing runs.
+    In a native worker the executor lease itself is the credential (`auth_source:
+    executor_lease`, [native worker](native-worker.spec.md) 3.15).
   - *Cursor first.* On a custom or local engine lease the channel leases the executor
     with `runtime_providers: ["cursor"]` first, so the Cursor stub is mounted, and falls
     back to the ordinary executor lease (any provider) only on `no_account`. Acquisition

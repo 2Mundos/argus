@@ -433,6 +433,29 @@ export function withoutCustomHarness(e) {
   return out;
 }
 
+/**
+ * What the worker leased for this executor (native-worker 3.15), or null: the variables in
+ * its own file, never in the harness's env. A lease for another executor does not count.
+ */
+export function leasedExecutorEnv(executor, e = process.env) {
+  if (!e.ARGUS_EXECUTOR_ENV_FILE) return null;
+  try {
+    const lease = JSON.parse(fs.readFileSync(e.ARGUS_EXECUTOR_ENV_FILE, "utf8"));
+    return lease.executor === executor && lease.env ? lease.env : null;
+  } catch {
+    return null; // no usable lease: the auth check says which credential is missing
+  }
+}
+
+/** `e` with the leased account in place of the harness's: its Claude endpoint and credential,
+ * and a local harness's account settings and key. */
+export function withExecutorLease(e, leased) {
+  const out = withoutCustomHarness(e);
+  for (const name of ["ANTHROPIC_API_KEY", CLAUDE_OAUTH, CUSTOM_KEY_ENV, "ARGUS_ACCOUNT_SETTINGS"])
+    delete out[name];
+  return { ...out, ...leased };
+}
+
 /** Where the trusted host mounts the gateway stub (argus-claude-stub.ts); never configurable. */
 export const CLAUDE_GATEWAY_STUB = "/home/node/.config/argus/claude-gateway.json";
 const CLAUDE_OAUTH = "CLAUDE_CODE_OAUTH_TOKEN";
@@ -1848,6 +1871,11 @@ export async function main(argv, e = process.env, { claudeStub = CLAUDE_GATEWAY_
   let identity = { engine: e.ARGUS_ENGINE || "unknown", executor };
   if (!EXECUTORS.includes(executor))
     finish(64, { ...identity, error: "usage", detail: "unknown executor", executors: EXECUTORS });
+  // Both describe the harness, so they are read before the executor's lease replaces its env.
+  const customHarness = customHarnessActive(e);
+  const localRefusal = localHarnessRefusal(executor, e);
+  const leased = leasedExecutorEnv(executor, e);
+  if (leased) e = withExecutorLease(e, leased);
   if (opts.transportCheck) {
     const checked = await transportCheck(executor, e, { claudeStub });
     finish(checked.code, checked.report, opts.resultFile);
@@ -1876,8 +1904,11 @@ export async function main(argv, e = process.env, { claudeStub = CLAUDE_GATEWAY_
         preferred_executor: snapshot.context.preferred_executor,
         matches_preferred: snapshot.context.preferred_executor === executor,
       };
+    // A lease names the proxy route its token is for; the snapshot, the account's own URL.
     settings = parseAccountSettings(
-      snapshot.context?.executor_settings ?? e.ARGUS_ACCOUNT_SETTINGS,
+      leased?.ARGUS_ACCOUNT_SETTINGS ??
+        snapshot.context?.executor_settings ??
+        e.ARGUS_ACCOUNT_SETTINGS,
     );
     if (settings) {
       if (!settingsSupport(executor).length)
@@ -1929,7 +1960,7 @@ export async function main(argv, e = process.env, { claudeStub = CLAUDE_GATEWAY_
       snapshot.context.executor_model.executor !== executor ||
       snapshot.context.executor_account_provider !== "custom" ||
       !snapshot.context.executor_settings ||
-      e[CUSTOM_KEY_ENV] !== OPENCODE_GATEWAY_SENTINEL)
+      (!leased && e[CUSTOM_KEY_ENV] !== OPENCODE_GATEWAY_SENTINEL))
   )
     finish(78, {
       ...identity,
@@ -1976,12 +2007,10 @@ export async function main(argv, e = process.env, { claudeStub = CLAUDE_GATEWAY_
   }
 
   // A custom harness's bridge serves only the harness: no executor inherits it.
-  const customHarness = customHarnessActive(e);
   if (customHarness) {
-    e = withoutCustomHarness(e);
+    if (!leased) e = withoutCustomHarness(e);
     identity = { ...identity, harness: "custom" };
   }
-  const localRefusal = localHarnessRefusal(executor, e);
   if (localRefusal) {
     reportBlocked(e, snapshot, selection, executor, "auth_missing");
     finish(78, {
@@ -1991,7 +2020,9 @@ export async function main(argv, e = process.env, { claudeStub = CLAUDE_GATEWAY_
       need: localRefusal,
     });
   }
-  if (executor === "claude") {
+  const leasedClaude = executor === "claude" && leased && env(e, "ANTHROPIC_API_KEY", CLAUDE_OAUTH);
+  if (leasedClaude) identity = { ...identity, auth_source: "executor_lease" };
+  else if (executor === "claude") {
     const restored = restoreClaudeGatewayAuth(e, claudeStub);
     e = restored.env;
     if (restored.source) identity = { ...identity, auth_source: restored.source };
@@ -2026,7 +2057,8 @@ export async function main(argv, e = process.env, { claudeStub = CLAUDE_GATEWAY_
   }
 
   // Auth first: a missing credential blocks, it never reroutes.
-  const auth = authStatus(executor, e, os.homedir(), settings);
+  // A leased Claude's base URL is the proxy route of that lease, not a redirect.
+  const auth = leasedClaude ? { ok: true } : authStatus(executor, e, os.homedir(), settings);
   if (!auth.ok) {
     reportBlocked(e, snapshot, selection, executor, auth.code ?? "auth_missing");
     finish(78, {

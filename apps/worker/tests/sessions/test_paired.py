@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import uuid
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +21,7 @@ from argus_core.execution_chains import (
 )
 from argus_core.tasks import ClaimedTask
 from argus_worker.config import WorkerSettings
+from argus_worker.hooks import NativeAttemptHooks
 from argus_worker.loop import Worker
 from argus_worker.runner import ContainerRunner, check_env
 from argus_worker.sessions.base import Directive, ScriptedSession, SessionContext
@@ -29,7 +32,7 @@ from argus_worker.sessions.paired import (
     RUNTIME_PROVIDERS,
     NativeSessionFactory,
 )
-from argus_worker.sessions.wiring import MUSE_SENTINEL, ProxySettings
+from argus_worker.sessions.wiring import HOME, MUSE_SENTINEL, ProxySettings
 from worker_support import (
     AGENT_TOKEN,
     BOOTSTRAP,
@@ -121,7 +124,11 @@ def _selection(
         {
             "adapter": harness_adapter,
             "provider": harness_provider,
-            "model": {"source": "explicit", "id": harness_model},
+            "model": (
+                {"source": "account"}
+                if harness_provider == "local"
+                else {"source": "explicit", "id": harness_model}
+            ),
         }
     )
     e_sel = (
@@ -129,7 +136,11 @@ def _selection(
             {
                 "adapter": executor[0],
                 "provider": executor[1],
-                "model": {"source": "explicit", "id": executor[2]},
+                "model": (
+                    {"source": "account"}
+                    if executor[1] == "local"
+                    else {"source": "explicit", "id": executor[2]}
+                ),
             }
         )
         if executor is not None
@@ -171,6 +182,13 @@ def _selection(
             else None
         ),
     )
+
+
+def test_only_a_named_executor_changes_the_prompt() -> None:
+    single = _selection("claude", "anthropic", "claude-sonnet-4-6")
+    for more in ({}, {"execution": single.model_dump(mode="json")}):
+        task = ClaimedTask.model_validate(task_json(**more))
+        assert "argus-delegate" not in build_prompt(task)
 
 
 def test_copilot_is_not_in_runtime_providers() -> None:
@@ -221,11 +239,12 @@ async def test_paired_claude_harness_with_muse_executor_wires_both_safely() -> N
     d = await session.next_directive()
     assert d is not None and d.kind == "complete"
     assert EXECUTOR_ENV_FILE in ex.files
-    exec_env = json.loads(ex.files[EXECUTOR_ENV_FILE][0])
-    assert exec_env["META_API_KEY"] == MUSE_SENTINEL
+    leased = json.loads(ex.files[EXECUTOR_ENV_FILE][0])
+    assert leased["executor"] == "muse"
+    assert leased["env"]["META_API_KEY"] == MUSE_SENTINEL
     cli_env = ex.calls[-1][1]
     assert cli_env["ARGUS_EXECUTOR_ENV_FILE"] == EXECUTOR_ENV_FILE
-    assert cli_env["META_API_KEY"] == MUSE_SENTINEL
+    assert "META_API_KEY" not in cli_env
     assert cli_env["ANTHROPIC_API_KEY"] == "pt-engine"
 
 
@@ -336,7 +355,8 @@ async def test_dsh_executor_refused_unless_enabled_and_runs_when_enabled() -> No
     await s_on.start(task, {})
     d_on = await s_on.next_directive()
     assert d_on is not None and d_on.kind == "complete"
-    assert ex_on.calls[-1][1]["ARGUS_DSH_ENABLED"] == "true"
+    leased = json.loads(ex_on.files[EXECUTOR_ENV_FILE][0])
+    assert leased["env"]["ARGUS_DSH_ENABLED"] == "true"
 
 
 async def test_factory_resolves_engine_from_ctx_leases_and_switches_on_failover() -> (
@@ -639,3 +659,205 @@ async def test_chain_quota_that_must_advance_stops_the_session_first(
     assert session.leases == []
     if tail:
         assert fake.bodies("POST /tasks/{id}/fail")[0]["reason"] == "session_lost"
+
+
+# -- the executor, from its lease to its CLI (native-worker 3.15) --
+
+DELEGATE = ROOT / "packages/worker-tools/engines/argus-delegate.mjs"
+PROXY = "http://172.17.0.1:10256"
+ANTHROPIC = f"{PROXY}/proxy/anthropic"
+LOCAL = "http://127.0.0.1:11434"
+MODEL = "exec-model"
+
+# A CLI that records how it was started and answers with nothing a parser rejects.
+CLI = """#!/usr/bin/env python3
+import json, os, pathlib, sys
+if "--version" in sys.argv:
+    print("1.0.0")
+    raise SystemExit
+sys.stdin.read()
+with open(os.environ["ARGUS_TEST_SEEN"], "w") as f:
+    files = [a for a in sys.argv if a.endswith("overlay.yml")]
+    text = "".join(pathlib.Path(p).read_text() for p in files)
+    json.dump({"argv": sys.argv, "env": dict(os.environ), "config": text}, f)
+"""
+
+
+def _settings(base_url: str, label: str) -> LeaseSettings:
+    return LeaseSettings(base_url=base_url, label=label, model=MODEL, provider=None)
+
+
+def _executor_lease(provider: str) -> AccountLease:
+    match provider:
+        case "anthropic":
+            return _lease(provider, "executor", base_url=ANTHROPIC)
+        case "openai":
+            return _lease(provider, "executor", base_url=f"{PROXY}/proxy/openai")
+        case "custom":
+            return _lease(
+                provider,
+                "executor",
+                base_url=f"{PROXY}/proxy/custom/le/v1",
+                settings=_settings("https://openrouter.ai/api/v1", "openrouter"),
+            )
+        case "local":
+            return _lease(provider, "executor", settings=_settings(LOCAL, "local"))
+        case _:
+            return _lease(provider, "executor")
+
+
+async def _delegate(
+    tmp_path: Path,
+    adapter: str,
+    provider: str,
+    *,
+    harness: str = "anthropic",
+    pinned: bool = False,
+    kubeconfig: bool = False,
+) -> tuple[dict[str, str], int, dict[str, Any], dict[str, Any] | None]:
+    """The harness env, then the delegate's exit code, report and what the CLI saw."""
+    group = tmp_path / "ws" / "inst-1"
+    checkout = group / "checkout"
+    checkout.mkdir(parents=True)
+    leases = {
+        "engine": (
+            _lease("local", "engine", settings=_settings(LOCAL, "local"))
+            if harness == "local"
+            else _lease(harness, "engine", base_url=ANTHROPIC)
+        ),
+        "executor": _executor_lease(provider),
+    }
+    more: dict[str, Any] = {"id": str(uuid.uuid4())}
+    if pinned:
+        more["executor_model"] = {
+            "executor": adapter,
+            "model": MODEL,
+            "account_provider": provider if provider in ("custom", "local") else None,
+        }
+        more["model_policy"] = {"harness": {}, "implementation": {}}
+    else:
+        sel = _selection("claude", harness, "h-model", (adapter, provider, MODEL))
+        more["execution"] = sel.model_dump(mode="json")
+    task = ClaimedTask.model_validate(task_json(**more))
+
+    managed = MANAGED_SETTINGS_FILE.read_text()
+    done = json.dumps({"type": "result", "is_error": False, "result": "ok"})
+    ex = FakeExec(
+        lambda argv, _env, _stdin: ExecResult(
+            0, managed if argv[0] == "sh" else done, ""
+        )
+    )
+    session = NativeSessionFactory().create(task)
+    proxy = ProxySettings(
+        connect_url="http://agent-1:pw@172.17.0.1:10256", dsh_enabled=True
+    )
+    session.attach(
+        SessionContext(exec=ex, leases=dict(leases), workdir=str(checkout), proxy=proxy)
+    )
+    await session.start(task, {})
+    directive = await session.next_directive()
+    assert directive is not None and directive.kind == "complete", directive
+    harness_env, prompt = ex.calls[-1][1:]
+    assert prompt is not None and f"argus-delegate {adapter} " in prompt
+
+    hooks = NativeAttemptHooks(None, group_dir=str(group))  # type: ignore[arg-type] — no API call is made
+    container: dict[str, str] = {}
+    hooks.container_env(task, container, leases)  # type: ignore[arg-type] — role keys are literals
+    await hooks._write_model_policy(task, leases)  # type: ignore[arg-type]
+    if kubeconfig:
+        attempt = group / "task-integrations" / task.id / f"{task.attempt}-x"
+        attempt.mkdir(parents=True)
+        (attempt / "kubeconfig").write_text("{}")
+
+    # The container's home and image tools, on this machine.
+    home = tmp_path / "home"
+    for path, (content, _mode) in ex.files.items():
+        real = Path(path.replace(HOME, str(home)))
+        real.parent.mkdir(parents=True, exist_ok=True)
+        real.write_text(content.replace(HOME, str(home)))
+        real.chmod(0o600)
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    cli = tools / adapter
+    cli.write_text(CLI)
+    cli.chmod(0o755)
+    seen = tmp_path / "seen.json"
+    env = {k: v.replace(HOME, str(home)) for k, v in (container | harness_env).items()}
+    env |= {"PATH": f"{tools}:{os.environ['PATH']}", "ARGUS_TEST_SEEN": str(seen)}
+    (home / "tmp").mkdir(parents=True, exist_ok=True)
+    proc = await asyncio.create_subprocess_exec(
+        "node",
+        str(DELEGATE),
+        adapter,
+        "--cwd",
+        str(checkout),
+        env=env,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate(b"implement it")
+    assert proc.returncode is not None
+    assert out.strip(), err.decode()
+    report = json.loads(out.decode().strip().splitlines()[-1])
+    ran = json.loads(seen.read_text()) if seen.exists() else None
+    return harness_env, proc.returncode, report, ran
+
+
+# Executor, account provider, and what its CLI must have been given.
+EXECUTORS = [
+    ("claude", "anthropic", {"ANTHROPIC_BASE_URL": ANTHROPIC}),
+    ("codex", "openai", {"OPENAI_API_KEY": "pt-executor"}),
+    ("agent", "cursor", {}),
+    ("agy", "google", {}),
+    ("muse", "muse", {}),
+    ("opencode", "custom", {"ARGUS_ACCOUNT_API_KEY": "pt-executor"}),
+    ("opencode", "local", {}),
+    ("dsh", "custom", {"ARGUS_ACCOUNT_API_KEY": "pt-executor"}),
+]
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["chain", "pin"])
+@pytest.mark.parametrize(("adapter", "provider", "given"), EXECUTORS)
+async def test_the_delegate_runs_the_leased_executor(
+    tmp_path: Path, adapter: str, provider: str, given: dict[str, str], pinned: bool
+) -> None:
+    harness_env, code, report, ran = await _delegate(
+        tmp_path, adapter, provider, pinned=pinned
+    )
+    assert ran is not None, report
+    assert code == 0 or report.get("exit_code") == 0, report
+    assert MODEL in json.dumps(ran["argv"]) + ran["config"], ran["argv"]
+    assert given.items() <= ran["env"].items()
+    # The harness keeps its own endpoint and token, and never holds the executor's.
+    assert harness_env["ANTHROPIC_BASE_URL"] == ANTHROPIC
+    assert harness_env["ANTHROPIC_API_KEY"] == "pt-engine"
+    assert "pt-executor" not in harness_env.values()
+    assert harness_env["ARGUS_EXECUTOR_ENV_FILE"] == EXECUTOR_ENV_FILE
+    if adapter == "opencode":
+        config = json.loads(ran["env"]["OPENCODE_CONFIG_CONTENT"])
+        [block] = config["provider"].values()
+        want = LOCAL if provider == "local" else f"{PROXY}/proxy/custom/le/v1"
+        assert block["options"]["baseURL"] == want
+
+
+async def test_an_executor_never_takes_the_local_harness_account(
+    tmp_path: Path,
+) -> None:
+    _, _, report, ran = await _delegate(tmp_path, "agent", "cursor", harness="local")
+    assert ran is not None, report
+    assert "account_label" not in report
+    assert LOCAL not in json.dumps(ran)
+
+
+async def test_only_claude_gets_the_attempts_kubeconfig(tmp_path: Path) -> None:
+    _, code, report, ran = await _delegate(
+        tmp_path / "codex", "codex", "openai", kubeconfig=True
+    )
+    assert (code, report["blocked"]) == (78, "integration_engine_unsupported")
+    assert ran is None
+    _, _, report, ran = await _delegate(
+        tmp_path / "claude", "claude", "anthropic", kubeconfig=True
+    )
+    assert ran is not None, report
+    assert ran["env"]["KUBECONFIG"].endswith("/kubeconfig")

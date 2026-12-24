@@ -1,5 +1,5 @@
 ---
-status: implemented
+status: partial
 created: 2026-12-08
 updated: 2026-12-24
 ---
@@ -1054,7 +1054,7 @@ pool `capabilities` are not read by a native worker.
   local endpoint's address (the `host.docker.internal` forwarder included) is reachable.
   The server decides the account side per lease, and a disabled account stays unleased
   (`engine_account_unavailable`). No `worker:executor:*` id is declared, so paired
-  entries behave as before.
+  entries are skipped as `worker_capability_missing` (3.15, Open items).
 - **A CLI that disappears after the probe** ends the turn as `not_installed` (exit 126 or
   127 with no engine event); the chain cursor moves to the next entry and the task blocks
   for a person, as for any other non-quota route failure.
@@ -1078,6 +1078,40 @@ probe passes and the capability appears with no further change.
    `engine_account_unavailable`.
 4. Run one small task on an `agy` entry with an enabled Google subscription account and
    check its result and `account_usage` row.
+
+## 3.15 Delegation to a paired executor (2026-12-24)
+
+A task has a named executor when its chain entry is `paired` or it carries an
+`executor_model` pin. The harness then reaches the second account only through
+`argus-delegate <executor>`:
+
+- **Lease.** The executor's variables go to one mode-600 file,
+  `ARGUS_EXECUTOR_ENV_FILE`: `{"executor": "<adapter>", "env": {...}}`. They never enter
+  the harness's env, where a local executor's `ANTHROPIC_BASE_URL` would replace the
+  harness's own. `argus-delegate` reads the file, drops the harness's Claude endpoint,
+  credential and account settings, and applies the variables to the executor only. A lease written for another
+  executor does not count. The file is rewritten when a lease changes.
+- **Claude as executor** uses the base URL of its own lease, so the redirect guard
+  ([local harness](local-harness.spec.md)) does not apply to it. Without a lease file the
+  guard is unchanged, and `argus-delegate claude` is still refused on a local harness.
+- **Paths.** The container env sets `ARGUS_DELEGATE_ROOTS` (the instance directory),
+  `ARGUS_MODEL_POLICY_FILE` (the frozen policy; the relay files go beside it) and
+  `ARGUS_TASK_INTEGRATIONS_ROOT`. The last keeps a non-Claude executor refused when the
+  attempt has a kubeconfig ([integrations](integrations.spec.md) 3.6). A missing policy file
+  ends the delegate with `model_policy_invalid`; it never falls back to the image defaults.
+- **Prompt.** Only a task with a named executor is told to delegate, with the exact
+  command, and not to do the work itself when the delegate reports `blocked`. An executor
+  account that merely came with the lease leaves the prompt unchanged.
+
+`test_paired.py` runs the real `argus-delegate` against the worker's own wiring for each
+executor (`claude`, `codex`, `agent`, `agy`, `muse`, `opencode`, `dsh`), as a chain entry
+and as a pin, with a stand-in CLI. It does not show that a real CLI works in the image.
+
+## Open items
+
+- **Paired chain entries.** Declare `worker:executor:<adapter>:<provider>` once the
+  executor passes an offline probe through `argus-delegate` in the agent image, as 3.14
+  does for harnesses. Until then native workers skip every paired entry.
 
 ## Verification boundary
 

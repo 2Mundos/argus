@@ -3,8 +3,8 @@
 The harness is the CLI the session drives (`ExecutionSelection.harness`, or the
 engine lease's provider when the task carries no selection). A paired executor is a
 second account the harness reaches through `argus-delegate <executor>` inside the
-container: its env goes to a mode-600 JSON file (`ARGUS_EXECUTOR_ENV_FILE`) so it
-never collides with the harness env, and its token is an opaque lease token like any
+container: its env goes to a mode-600 JSON file (`ARGUS_EXECUTOR_ENV_FILE`), which only
+`argus-delegate` reads, so it never reaches the harness env, and its token is an opaque lease token like any
 other. Copilot is not ported: a copilot lease or chain entry fails the attempt with a
 classified refusal.
 """
@@ -136,13 +136,7 @@ def harness_engine(adapter: str, provider: str) -> Engine:
     )
 
 
-def _build_executor_wiring(
-    adapter: str,
-    provider: str,
-    ctx: SessionContext,
-    *,
-    harness_adapter: str | None = None,
-) -> Wiring:
+def _build_executor_wiring(adapter: str, provider: str, ctx: SessionContext) -> Wiring:
     if adapter == "copilot" or provider == "copilot":
         raise WiringError(copilot_refusal("executor"), UNSUPPORTED)
     lease = ctx.leases.get("executor")
@@ -154,25 +148,18 @@ def _build_executor_wiring(
         )
     w = wire(lease, ctx.proxy)
     out = Wiring(files=list(w.files), opaque=set(w.opaque))
-    out.files.append(File(EXECUTOR_ENV_FILE, json.dumps(w.env, sort_keys=True)))
+    leased = {"executor": adapter, "env": w.env}
+    out.files.append(File(EXECUTOR_ENV_FILE, json.dumps(leased, sort_keys=True)))
     out.env["ARGUS_EXECUTOR_ENV_FILE"] = EXECUTOR_ENV_FILE
-    # Expose non-colliding executor variables directly so `argus-delegate` sees them.
-    if adapter != harness_adapter:
-        base_keys = set(wiring.base_env(ctx.proxy))
-        for k, v in w.env.items():
-            if k not in base_keys:
-                out.env[k] = v
     return out
 
 
-def executor_wiring(sel: ResolvedSelector, *, harness_adapter: str | None = None):
+def executor_wiring(sel: ResolvedSelector):
     """The wiring an executor lease adds: its env in a file, its files and token."""
     adapter, provider = sel.selector.adapter, sel.selector.provider
 
     def build(ctx: SessionContext) -> Wiring:
-        return _build_executor_wiring(
-            adapter, provider, ctx, harness_adapter=harness_adapter
-        )
+        return _build_executor_wiring(adapter, provider, ctx)
 
     return build
 
@@ -184,19 +171,13 @@ def _leased_executor_wiring(task: ClaimedTask):
         lease = ctx.leases.get("executor")
         if lease is None:
             return Wiring()
-        engine_lease = ctx.leases.get("engine")
-        harness_adapter = (
-            _BY_PROVIDER.get(engine_lease.provider) if engine_lease else None
-        )
         if task.executor_model is not None:
             adapter = task.executor_model.executor
             provider = task.executor_model.provider
         else:
             provider = lease.provider
             adapter = _EXECUTOR_BY_PROVIDER.get(provider, provider)
-        return _build_executor_wiring(
-            adapter, provider, ctx, harness_adapter=harness_adapter
-        )
+        return _build_executor_wiring(adapter, provider, ctx)
 
     return build
 
@@ -214,11 +195,7 @@ class NativeSessionFactory:
             provider = sel.harness.selector.provider
             model: str | None = sel.harness.model
             effort = sel.harness.selector.effort
-            more = (
-                executor_wiring(sel.executor, harness_adapter=adapter)
-                if sel.executor
-                else None
-            )
+            more = executor_wiring(sel.executor) if sel.executor else None
             return EngineSession(
                 harness_engine(adapter, provider),
                 task,

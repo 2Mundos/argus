@@ -371,6 +371,29 @@ def undelivered_work_guidance(why: str) -> str:
     )
 
 
+def delegation_lines(task: ClaimedTask) -> list[str]:
+    """What a harness is told when the task names an executor: a paired chain entry or an
+    executor pin. An executor account that merely came with the lease changes nothing."""
+    if task.execution is not None:
+        paired = task.execution.executor
+        executor = paired.selector.adapter if paired else None
+    else:
+        executor = task.executor_model.executor if task.executor_model else None
+    if executor is None:
+        return []
+    return [
+        f"This task runs on a delegated executor, {executor}. Do its investigation, coding and "
+        "review through the delegate, not yourself and not by calling that CLI directly:\n"
+        f"`argus-delegate {executor} --cwd <checkout> --prompt-file <file> --timeout <seconds>` "
+        "(add `--read-only` when it must change nothing). The account and the model are "
+        "already set. It can run for many minutes: start it in the background, or with a "
+        "tool timeout longer than `--timeout`, and wait for it. Its last output line is a "
+        "JSON report. You write its prompt, check its result, run the gates, commit and "
+        "deliver. If the report says `blocked`, do not switch executor and do not do the "
+        "work yourself: end by saying what blocked it."
+    ]
+
+
 def build_prompt(task: ClaimedTask) -> str:
     caps = task.required_capabilities or []
     parts = [
@@ -381,6 +404,7 @@ def build_prompt(task: ClaimedTask) -> str:
             else []
         ),
         *delivery_contract_lines(task),
+        *delegation_lines(task),
         f"# {task.title}",
         task.spec,
     ]
