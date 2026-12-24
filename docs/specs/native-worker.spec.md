@@ -832,7 +832,8 @@ The worker reads a checklist only from a JSON object in the final text whose
 satisfies an item. When acceptance is on, the claim holds a structured checklist
 with open items and the completion carries none, the session sends one guidance turn
 per attempt naming the open ids and the exact JSON form; the next completion goes
-through unchanged. With acceptance off nothing extra runs.
+through unchanged. An engine without sessions (Muse, Cursor) also gets the task and its
+last output with it, as with any message that starts a turn. With acceptance off nothing extra runs.
 
 The same object carries the worker's structured output in `data`, for every engine and
 with or without a checklist: a no-op marker, a routine's findings, a review verdict,

@@ -931,9 +931,10 @@ class EngineSession:
             done = parse_completion(o.text)
             if not done.checklist and (open_ids := self._unguided_open_ids()):
                 self._checklist_guided = True
-                self._launch(
+                self._pending.append(
                     missing_checklist_guidance(open_ids, has_data=done.data is not None)
                 )
+                self._launch(self._take_pending())
                 return
             why = await self._undelivered_work() if self._claims_noop(done) else None
             if why and self._noop_guided < MAX_NOOP_GUIDANCE:
