@@ -58,7 +58,8 @@ Because a blob is stored under its own digest, a task that rewrites its
 lockfile can only ever add bytes that are served to lockfiles pinning exactly
 those bytes. A lockfile that changes a version misses instead of getting the
 old file. A lockfile is opened with `O_NOFOLLOW`, must be a regular file and at
-most 32 MiB; anything unreadable or malformed contributes nothing.
+most 32 MiB; anything unreadable or malformed, including nesting past the
+parser's limit, contributes nothing.
 
 ## 3.2 Trust scope
 
@@ -110,8 +111,8 @@ through its open descriptor or missed.
 
 Each scope has a byte quota (`ARGUS_DEP_CACHE_MAX_BYTES`, default 2 GiB). After
 admitting, least recently served blobs (a hit refreshes the mtime) are removed
-until the scope fits. One blob larger than 512 MiB is never admitted, and one
-harvest reads at most 20,000 files. Under [disk pressure](disk-pressure.spec.md),
+until the scope fits. One blob larger than 512 MiB, or than the whole quota, is
+never admitted, and one harvest reads at most 20,000 files. Under [disk pressure](disk-pressure.spec.md),
 `DepCache.reclaim` also removes least recently served blobs across scopes, under
 the same scope lock, below the quota.
 
@@ -432,11 +433,14 @@ scratch as the only writable mount, and no credential env. A second run with
 (`uv sync --frozen --offline --all-packages`; `pnpm install
 --frozen-lockfile --offline --ignore-scripts`) before anything is published.
 Publish is atomic under the scope flock (stage, `meta.json`, rename); an
-incomplete directory is reprepared. The quota of 3.4 (the same
-`ARGUS_DEP_CACHE_MAX_BYTES`, per scope) evicts least recently published
-preparations; the just-published one always stays.
+incomplete directory is reprepared. The preparations of a scope, of all
+ecosystems together, have their own budget of `ARGUS_DEP_CACHE_MAX_BYTES`,
+separate from the blobs of 3.4. On publish, least recently published
+preparations are evicted until they fit. The newest of each ecosystem always
+stays, even over the budget, so two ecosystems cannot evict each other on every
+attempt.
 
-Each attempt receives a private hardlinked copy of the published store,
+Each attempt receives a private copy (never a hardlink) of the published store,
 mounted read-write at the same path, plus the adapter env: uv
 `UV_CACHE_DIR=<copy>/cache`, `UV_OFFLINE=1`, `UV_FROZEN=true` (a read-only uv
 cache refuses to initialise, because uv writes locks in it); pnpm
