@@ -17,6 +17,7 @@ and engines catalog (3e) are not part of this phase.
 | `runner.py` | Docker lifecycle: run arguments, spec validation, teardown, orphan reaping |
 | `proxy_ca.py` | fetches the credential proxy CA, stores it 0644, and builds the read-only mount |
 | `harness_probe.py`, `muse_shell_probe.py` | before registration: which of the Agy and Muse harnesses the agent image can run ([spec](../../docs/specs/native-worker.spec.md) 3.14) |
+| `attempt_dirs.py` | an attempt's scratch and cache directories, launch records, quarantine |
 | `loop.py` | the supervisor: attempt fencing, pause and resume, failover hooks |
 | `sessions/base.py` | the `Session` protocol and `ScriptedSession`, a deterministic fake |
 | `sessions/claude.py`, `codex.py`, `bridge.py`, `cursor.py`, `agy.py`, `muse.py`, `paired.py` | engine adapters, Credential Proxy wiring (`wiring.py`), recorded-transcript failure/usage parsers (`failures.py`, `usage.py`), and opt-in `dsh` executor |

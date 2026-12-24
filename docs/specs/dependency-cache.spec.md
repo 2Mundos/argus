@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2026-12-19
+updated: 2026-12-24
 ---
 
 # Dependency download cache for native workers
@@ -573,9 +573,9 @@ scratch is `off` and the cache is not configured.
 
 - **Worker:** `apps/worker/src/argus_worker/workspace/depcache.py` (scope,
   lockfile parsing, prepare, harvest, quota) and `depprep.py` (3.6 adapters,
-  prep container, publish, eviction), wired in `loop.py` (`_run_container`
-  prepares before the container and harvests after it) and configured in
-  `cli.py`. The declaration lives in `argus_core.runtime` (`EcosystemRef`,
+  prep container, publish, eviction), wired in `attempt_dirs.py` (`AttemptDirs`: the
+  attempt's directories, launch records, quarantine and re-own fence), which `loop.py`
+  calls before the container and after it, and configured in `cli.py`. The declaration lives in `argus_core.runtime` (`EcosystemRef`,
   `Selection.ecosystems`); the API carries it in the selection and wakes held
   tasks when it changes.
 - **Tests:** `apps/worker/tests/test_depcache.py` (two isolated fixture
