@@ -136,6 +136,11 @@ def harness_engine(adapter: str, provider: str) -> Engine:
     )
 
 
+def executor_env_file(adapter: str, env: dict[str, str]) -> str:
+    """The content of `EXECUTOR_ENV_FILE`, which names the executor it is for."""
+    return json.dumps({"executor": adapter, "env": env}, sort_keys=True)
+
+
 def _build_executor_wiring(adapter: str, provider: str, ctx: SessionContext) -> Wiring:
     if adapter == "copilot" or provider == "copilot":
         raise WiringError(copilot_refusal("executor"), UNSUPPORTED)
@@ -148,8 +153,7 @@ def _build_executor_wiring(adapter: str, provider: str, ctx: SessionContext) -> 
         )
     w = wire(lease, ctx.proxy)
     out = Wiring(files=list(w.files), opaque=set(w.opaque))
-    leased = {"executor": adapter, "env": w.env}
-    out.files.append(File(EXECUTOR_ENV_FILE, json.dumps(leased, sort_keys=True)))
+    out.files.append(File(EXECUTOR_ENV_FILE, executor_env_file(adapter, w.env)))
     out.env["ARGUS_EXECUTOR_ENV_FILE"] = EXECUTOR_ENV_FILE
     return out
 

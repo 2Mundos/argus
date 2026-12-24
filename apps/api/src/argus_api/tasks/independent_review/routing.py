@@ -18,6 +18,7 @@ from argus_core.execution_chains import (
     PairedAlternative,
     Selector,
     alternative_uses_copilot,
+    harness_cannot_delegate,
 )
 from argus_core.settings import ReviewMode
 from argus_core.tasks import (
@@ -280,7 +281,9 @@ async def review_route(
         if sig in seen_sigs:
             continue
         seen_sigs.add(sig)
-        if alternative_uses_copilot(alternative):
+        if alternative_uses_copilot(alternative) or harness_cannot_delegate(
+            alternative
+        ):
             skipped.append(
                 routes.SkippedAlternative(id=alternative.id, reason="unavailable")
             )
