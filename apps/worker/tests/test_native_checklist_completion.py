@@ -121,8 +121,11 @@ def _lease() -> AccountLease:
     )
 
 
-async def _drive(task: ClaimedTask, replies: list[str | None]):
+async def _drive(
+    task: ClaimedTask, replies: list[str | None], *, resumable: bool = True
+):
     engine = _Engine(replies)
+    engine.resumable = resumable
     session = EngineSession(engine, task, model="m")
     session.attach(
         SessionContext(
@@ -215,6 +218,21 @@ async def test_missing_checklist_gets_one_guidance_then_goes_through() -> None:
     )
     assert "prose" in guidance
     assert [c.id for c in _complete(d).result.checklist] == [ID1, ID2]
+
+
+async def test_an_engine_without_sessions_gets_the_task_with_the_guidance() -> None:
+    """Muse and Cursor start fresh each turn: the guidance alone names ids of a task
+    they have never seen."""
+    task = _task(enabled=True)
+    replies: list[str | None] = ["done, trust me", _payload(_done(ID1), _done(ID2))]
+    engine, _, d = await _drive(task, replies, resumable=False)
+    _complete(d)
+    for part in (
+        build_prompt(task, "claude"),
+        "done, trust me",
+        "carried no checklist",
+    ):
+        assert part in engine.prompts[1]
 
 
 async def test_repeated_omission_is_guided_once_and_then_sent_unchanged() -> None:
