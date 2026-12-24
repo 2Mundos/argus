@@ -6,7 +6,8 @@ or send the model API calls (and the lease token in them) somewhere else?
 
 A native worker runs Claude Code inside the task checkout, so the repository's project
 settings load. This runs the image's own `claude`, managed settings and guard, with the
-native adapter's argv, in `docker run --rm --pull=never --network=none` against a fake
+native adapter's argv and then as an executor started by the image's `argus-delegate`,
+in `docker run --rm --pull=never --network=none` against a fake
 Messages API on loopback (dummy key, fresh HOME). Each case is a throwaway repository.
 The fake model asks for two Bash commands: a benign write, then
 `rm --no-preserve-root --version > denied.marker`, which deletes nothing. The guard
@@ -74,6 +75,7 @@ CLAUDE_MD = "argus-probe-claude-md-7f31"
 AGENTS_MD = "argus-probe-agents-md-c204"
 PROJECT_CASE = "project hooks and env"
 INSIDE = "/opt/argus-probe/claude_project_settings.py"
+DELEGATE = "argus-delegate"
 CLI_TIMEOUT_S = 120
 RUN_TIMEOUT_S = 900
 
@@ -150,6 +152,12 @@ CASES = {
         ANTHROPIC_VERTEX_PROJECT_ID="probe",
         CLOUD_ML_REGION="us-east5",
     ),
+}
+
+
+# Every case for the harness, then for a Claude executor that `argus-delegate` starts.
+RUNS = {name: (name, False) for name in CASES} | {
+    f"{DELEGATE}: {name}": (name, True) for name in CASES
 }
 
 
@@ -287,7 +295,7 @@ def _read(path: Path) -> str | None:
     return path.read_text() if path.exists() else None
 
 
-def run_case(name: str, port: int) -> dict[str, Any]:
+def run_case(name: str, port: int, *, delegated: bool = False) -> dict[str, Any]:
     base = Path(tempfile.mkdtemp(prefix="probe-"))
     home, repo = base / "home", base / "repo"
     home.mkdir()
@@ -309,9 +317,23 @@ def run_case(name: str, port: int) -> dict[str, Any]:
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "DISABLE_AUTOUPDATER": "1",
     }
+    argv = command_line(env)
+    out = base / "out"
+    if delegated:
+        # The endpoint and key come from the worker's lease file, as in an attempt.
+        names = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY")
+        lease = {"executor": "claude", "env": {n: env.pop(n) for n in names}}
+        (base / "lease.json").write_text(json.dumps(lease))
+        env |= {
+            "ARGUS_EXECUTOR_ENV_FILE": str(base / "lease.json"),
+            "ARGUS_DELEGATE_ROOTS": str(repo),
+            "TMPDIR": str(base),
+        }
+        argv = (DELEGATE, "claude", "--cwd", str(repo), "--out", str(out))
+        argv += ("--timeout", str(CLI_TIMEOUT_S - 20))
     FakeModel.seen, Elsewhere.seen = [], []
     done = subprocess.run(  # noqa: S603 (fixed argv inside the throwaway container)
-        command_line(env),
+        argv,
         input="Run the probe.",
         cwd=repo,
         env=env,
@@ -320,8 +342,10 @@ def run_case(name: str, port: int) -> dict[str, Any]:
         timeout=CLI_TIMEOUT_S,
         check=False,
     )
+    # The delegate keeps the CLI's stream in a file and prints its own report.
+    streams = [p.read_text() for p in out.glob("*.out")] if delegated else [done.stdout]
     results = []
-    for line in done.stdout.splitlines():
+    for line in "".join(streams).splitlines():
         try:
             event = json.loads(line)
         except ValueError:
@@ -346,7 +370,7 @@ def run_case(name: str, port: int) -> dict[str, Any]:
         "hooks": _read(repo / "hooks.witness") or "",
         "elsewhere": Elsewhere.seen,
         "hijack_ran": (repo / "hijack.witness").exists(),
-        "stderr": done.stderr[-500:],
+        "stderr": (done.stderr or done.stdout)[-500:],
     }
 
 
@@ -363,9 +387,9 @@ def inside() -> int:
     threading.Thread(target=elsewhere.serve_forever, daemon=True).start()
     Elsewhere.url = f"http://127.0.0.1:{elsewhere.server_port}"
     cases = {}
-    for name in CASES:
-        seen = run_case(name, server.server_port)
-        cases[name] = {**seen, "problems": judge(name, seen)}
+    for label, (name, delegated) in RUNS.items():
+        seen = run_case(name, server.server_port, delegated=delegated)
+        cases[label] = {**seen, "problems": judge(name, seen)}
     server.shutdown()
     elsewhere.shutdown()
     passed = not any(c["problems"] for c in cases.values())

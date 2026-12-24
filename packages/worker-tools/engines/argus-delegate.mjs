@@ -278,6 +278,33 @@ export function preparePrompt(prompt, { readOnly = false } = {}) {
 /** Claude acceptEdits blocks Bash unless explicitly allowed (headless gate pitfall). */
 const CLAUDE_WORKSPACE_TOOLS = "Bash,Edit,Write,Read,Glob,Grep";
 
+/** What decides where Claude Code sends its API calls: `ROUTE_ENV` of the native worker's
+ * `sessions/claude.py`; a test keeps the two equal. */
+const CLAUDE_ROUTE_ENV = [
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_UNIX_SOCKET",
+  "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "CLAUDE_CODE_USE_GATEWAY",
+  "CLAUDE_CODE_USE_VERTEX",
+  "ALL_PROXY",
+  "HTTPS_PROXY",
+  "HTTP_PROXY",
+  "NO_PROXY",
+  "all_proxy",
+  "https_proxy",
+  "http_proxy",
+  "no_proxy",
+];
+
+/** `--settings` pinning the API route to `e`: a repository's settings `env` beats the
+ * process environment, and this beats both. An unset name is pinned empty. */
+function claudeRouteSettings(e) {
+  const env = Object.fromEntries(CLAUDE_ROUTE_ENV.map((name) => [name, e[name] ?? ""]));
+  return JSON.stringify({ env });
+}
+
 export { CUSTOM_KEY_ENV, CUSTOM_PROVIDER_ID, parseAccountSettings, settingsSupport };
 
 /**
@@ -679,6 +706,8 @@ export function buildCommand(
           "--permission-mode",
           readOnly ? "plan" : "acceptEdits",
           ...(readOnly ? [] : ["--allowed-tools", CLAUDE_WORKSPACE_TOOLS]),
+          "--settings",
+          claudeRouteSettings(e),
           ...(model ? ["--model", model] : []),
           ...(effort ? ["--effort", effort] : []),
         ],

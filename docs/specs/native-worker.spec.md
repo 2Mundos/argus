@@ -260,7 +260,9 @@ directly with `apps/api`:
   switch such as `CLAUDE_CODE_USE_VERTEX` (measured with 2.1.341). The worker passes the
   attempt's values for these (`ROUTE_ENV` in `sessions/claude.py`) with `--settings`,
   which beats project and local settings; a name the attempt does not set is pinned
-  empty. `claude_project_settings.py` checks this too. It stops redirects by
+  empty. `argus-delegate` pins the same names for a Claude executor, whose endpoint and
+  key come from its own lease (3.15). `claude_project_settings.py` runs every case for
+  both. It stops redirects by
   configuration only: code a repository runs in the container can still read the
   attempt's lease token.
 
@@ -279,8 +281,9 @@ upstream NanoClaw checkout:
   (`argus-codex-worker.apparmor`, `argus-codex-worker.seccomp.json`,
   `acceptance.py`).
 - `deploy/worker-agent/Dockerfile` installs the OS toolchain (`openssh-client`,
-  `rsync`, `python3`, `uv`, `make`, `ripgrep`, `jq`, `wget`, `patch`, `kubectl`,
-  `gitleaks` 8.30.1 multi-arch SHA-256 verified),
+  `rsync`, `python3`, `uv`, `make`, `ripgrep`, `jq`, `wget`, `patch`, `kubectl`, `gitleaks`,
+  with `kubectl`, `gitleaks` 8.30.1 and `uv` 0.11.33 pinned and SHA-256 verified per
+  architecture),
   the pinned coding CLIs for supported engines, and `packages/worker-tools/`, and
   verifies `command_guard`, `commit_attribution`, managed settings, and
   `gitleaks version` at build time.
