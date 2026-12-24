@@ -111,6 +111,18 @@ def test_worker_pool_fails_closed_without_supervisor_and_scales_when_supervised(
     nw_cap = next(p for p in caps["pools"] if p["name"] == "nw")
     assert nw_cap["launchable"] is True
 
+    # A start held back by the supervisor's crash backoff keeps its reservation:
+    # it is not lost, not running, and not replaced.
+    held = {"instance_id": cmd1["instance_id"], "slot": "native", "state": "starting"}
+    waiting = client.post(
+        "/api/pools/nw/supervisor/sync",
+        json={"node_id": "host-a", "children": [held]},
+        headers=ADMIN,
+    )
+    assert waiting.json()["start"] == waiting.json()["stop"] == []
+    kept = client.get("/api/instances?pool=nw", headers=ADMIN).json()
+    assert [(i["id"], i["state"]) for i in kept] == [(cmd1["instance_id"], "reserved")]
+
     # Redeeming the bootstrap token binds the agent to the host-managed instance.
     reg = client.post(
         "/api/agents/register",

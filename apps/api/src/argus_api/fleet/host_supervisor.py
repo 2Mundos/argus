@@ -208,8 +208,7 @@ async def sync(
             await confirm_terminated(tx, inst_id, child.exit_reason or "exited")
             terminated_ids.append(inst_id)
             continue
-        # child.state == "running"
-        if inst["state"] == "reserved":
+        if child.state == "running" and inst["state"] == "reserved":
             ref = f"{HOST_REF_PREFIX}{child.slot}"
             await tx.conn.execute(
                 "UPDATE instances SET state = 'running', provider_ref = ?,"

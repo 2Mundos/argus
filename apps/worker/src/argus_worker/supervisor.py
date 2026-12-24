@@ -43,6 +43,11 @@ log = logging.getLogger(__name__)
 DEFAULT_POOL_NAME = "native"
 DEFAULT_INTERVAL_S = 2.0
 DEFAULT_STOP_GRACE_S = 25.0
+# A child that fails within the window counts as a crash of its slot. The first start
+# after a crash waits the base, doubling up to the cap (under the bootstrap token's 1 h).
+CRASH_WINDOW_S = 60.0
+CRASH_BACKOFF_BASE_S = 5.0
+CRASH_BACKOFF_MAX_S = 300.0
 LOG_TAIL_LINES = 100
 LOG_TAIL_BYTES = 16_384
 
@@ -247,6 +252,46 @@ class _ManagedChild:
     last_log_size: int = -1
     exited_reason: str | None = None
     watcher: asyncio.Task[None] | None = None
+    killer: asyncio.Task[None] | None = None
+
+
+@dataclass
+class _HeldStart:
+    """A start command with no process: waiting out its slot's backoff, or given up."""
+
+    cmd: HostWorkerStart
+    exited_reason: str | None = None
+
+
+def _is_worker_process(
+    pid: int, expected: Mapping[str, str], argument: bytes | None = None
+) -> bool:
+    """Is `pid` an `argus-worker` started with these variables? False when unknown."""
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes()
+        environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return (
+        (b"argus-worker" in argv or b"argus_worker" in argv)
+        and (argument is None or argument in argv.split(b"\0"))
+        and all(f"{key}={value}".encode() in environ for key, value in expected.items())
+    )
+
+
+async def _exited(pidfd: int, timeout_s: float) -> bool:
+    """Wait until the process behind `pidfd` ends."""
+    loop = asyncio.get_running_loop()
+    done = asyncio.Event()
+    loop.add_reader(pidfd, done.set)
+    try:
+        async with asyncio.timeout(timeout_s):
+            await done.wait()
+    except TimeoutError:
+        return False
+    finally:
+        loop.remove_reader(pidfd)
+    return True
 
 
 def _read_redacted_tail(
@@ -289,6 +334,9 @@ class HostSupervisor:
         self.transport = transport
         self.launcher: ProcessLauncher = launcher or SubprocessLauncher()
         self._children: dict[str, _ManagedChild] = {}
+        self._held: dict[str, _HeldStart] = {}
+        self._crashes: dict[str, int] = {}  # per slot, in a row
+        self._not_before: dict[str, float] = {}  # per slot, monotonic
         self._wake = asyncio.Event()
         self._stop = asyncio.Event()
 
@@ -356,6 +404,88 @@ class HostSupervisor:
         except OSError:
             log.debug("could not write supervisor state.json", exc_info=True)
 
+    async def _reap_orphans(self) -> None:
+        """Stop the workers a killed supervisor left running, before the first sync
+        hands their slots, and so their workspaces, to new ones."""
+        try:
+            state = json.loads((self.settings.workers_dir / "state.json").read_text())
+            owner = int(state["supervisor_pid"])
+            recorded = [
+                (int(w["pid"]), {"slot": str(w["slot"]), "name": str(w["agent_name"])})
+                for w in state["workers"]
+                if isinstance(w["pid"], int) and w["pid"] > 1
+            ]
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            log.warning("could not read the previous supervisor state: %s", exc)
+            return
+        if _is_worker_process(owner, {}, b"supervisor"):
+            log.warning("supervisor pid=%s is running; its workers stay", owner)
+            return
+        if recorded and sys.platform != "linux":
+            log.warning("workers of an earlier supervisor cannot be checked here")
+            return
+        await asyncio.gather(*(self._reap(pid, w) for pid, w in recorded))
+
+    async def _reap(self, pid: int, worker: Mapping[str, str]) -> None:
+        # The pidfd pins the process, so a pid reused after the check is never signalled.
+        try:
+            pidfd = os.pidfd_open(pid)
+        except OSError:
+            return  # already gone
+        try:
+            expected = {
+                "ARGUS_URL": self.settings.api_url,
+                "ARGUS_NODE_ID": self.settings.node_id,
+                "ARGUS_WORKER_INSTANCE": worker["slot"],
+                "ARGUS_WORKER_NAME": worker["name"],
+            }
+            if not _is_worker_process(pid, expected):
+                log.info("pid=%s is no longer worker slot=%s", pid, worker["slot"])
+                return
+            log.warning("stopping orphaned worker slot=%s pid=%s", worker["slot"], pid)
+            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+            if not await _exited(pidfd, self.settings.stop_grace_s):
+                log.warning("killing orphaned worker pid=%s", pid)
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                await _exited(pidfd, 5.0)
+        except ProcessLookupError:
+            pass  # it exited in between
+        finally:
+            os.close(pidfd)
+
+    def _record_exit(self, slot: str, *, crashed: bool) -> None:
+        """Count crashes in a row and set when the slot may start again."""
+        if not crashed:
+            self._crashes.pop(slot, None)
+            self._not_before.pop(slot, None)
+            return
+        n = self._crashes[slot] = self._crashes.get(slot, 0) + 1
+        delay = min(CRASH_BACKOFF_BASE_S * 2 ** min(n - 1, 10), CRASH_BACKOFF_MAX_S)
+        self._not_before[slot] = time.monotonic() + delay
+        log.warning(
+            "worker slot=%s crashed %s time(s) in a row; next start in %.0f s",
+            slot,
+            n,
+            delay,
+        )
+
+    async def _escalate(self, child: _ManagedChild) -> None:
+        """SIGKILL a terminated child that outlives the grace period."""
+        try:
+            async with asyncio.timeout(self.settings.stop_grace_s):
+                await child.handle.wait()
+        except TimeoutError:
+            log.warning(
+                "killing worker slot=%s pid=%s: still up %.0f s after SIGTERM",
+                child.slot,
+                child.handle.pid,
+                self.settings.stop_grace_s,
+            )
+            with contextlib.suppress(ProcessLookupError, OSError):
+                child.handle.kill()
+
     async def _watch_child(self, child: _ManagedChild) -> None:
         rc = await child.handle.wait()
         if child.exited_reason is None:
@@ -365,6 +495,8 @@ class HostSupervisor:
                 child.exited_reason = "drained"
             else:
                 child.exited_reason = f"exited (code {rc})"
+                quick = time.monotonic() - child.started_at < CRASH_WINDOW_S
+                self._record_exit(child.slot, crashed=rc != 0 and quick)
         log.info(
             "worker slot=%s instance=%s pid=%s %s",
             child.slot,
@@ -406,6 +538,17 @@ class HostSupervisor:
                         log_tail=tail,
                     )
                 )
+        for inst_id, held in self._held.items():
+            reports.append(
+                HostChildReport(
+                    instance_id=inst_id,
+                    slot=held.cmd.slot,
+                    state="exited" if held.exited_reason else "starting",
+                    exit_reason=held.exited_reason,
+                )
+            )
+            if held.exited_reason:
+                reported_exited.append(inst_id)
         return (
             HostSupervisorSyncRequest(
                 node_id=self.settings.node_id,
@@ -419,6 +562,9 @@ class HostSupervisor:
     async def _start_worker(self, cmd: HostWorkerStart) -> None:
         if cmd.instance_id in self._children:
             return
+        if time.monotonic() < self._not_before.get(cmd.slot, 0.0):
+            self._held[cmd.instance_id] = _HeldStart(cmd)
+            return
         log_path = self._slot_log_path(cmd.slot)
         argv = child_command(self.settings)
         env = child_env(self.settings, cmd)
@@ -431,6 +577,9 @@ class HostSupervisor:
                 cmd.instance_id[:8],
                 exc,
             )
+            reason = redact(f"could not start: {exc}")[:500]
+            self._held[cmd.instance_id] = _HeldStart(cmd, reason)
+            self._record_exit(cmd.slot, crashed=True)
             return
         child = _ManagedChild(
             instance_id=cmd.instance_id,
@@ -450,7 +599,19 @@ class HostSupervisor:
             handle.pid,
         )
 
+    async def _start_due(self) -> None:
+        now = time.monotonic()
+        for inst_id, held in list(self._held.items()):
+            due = now >= self._not_before.get(held.cmd.slot, 0.0)
+            if held.exited_reason is None and due:
+                del self._held[inst_id]
+                await self._start_worker(held.cmd)
+
     def _stop_worker(self, cmd: HostWorkerStop) -> None:
+        held = self._held.get(cmd.instance_id)
+        if held is not None:
+            held.exited_reason = held.exited_reason or "stopped before it started"
+            return
         child = self._children.get(cmd.instance_id)
         if child is None or child.handle.returncode is not None:
             return
@@ -478,8 +639,10 @@ class HostSupervisor:
             )
             with contextlib.suppress(ProcessLookupError, OSError):
                 child.handle.send_signal(signal.SIGTERM)
+            child.killer = asyncio.create_task(self._escalate(child))
 
     async def sync_once(self) -> HostSupervisorSyncResponse | None:
+        await self._start_due()
         payload, reported_exited = self._build_report()
         try:
             response = await self.transport.sync(self.settings.pool_name, payload)
@@ -488,6 +651,7 @@ class HostSupervisor:
             return None
         for inst_id in reported_exited:
             self._children.pop(inst_id, None)
+            self._held.pop(inst_id, None)
         for stop_cmd in response.stop:
             self._stop_worker(stop_cmd)
         for start_cmd in response.start:
@@ -518,18 +682,23 @@ class HostSupervisor:
                 if child.exited_reason is None:
                     child.exited_reason = "supervisor shutdown"
         for child in list(self._children.values()):
-            if child.watcher is not None and not child.watcher.done():
-                child.watcher.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await child.watcher
+            for task in (child.watcher, child.killer):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+        for held in self._held.values():
+            held.exited_reason = held.exited_reason or "supervisor shutdown"
         # Send one final sync so Argus marks every instance terminated immediately.
         with contextlib.suppress(Exception):
             payload, _ = self._build_report()
             await self.transport.sync(self.settings.pool_name, payload)
         self._children.clear()
+        self._held.clear()
         self._write_state()
 
     async def run(self) -> None:
+        await self._reap_orphans()
         self._write_state()
         try:
             while not self._stop.is_set():

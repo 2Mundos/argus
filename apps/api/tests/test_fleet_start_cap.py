@@ -12,7 +12,7 @@ from argus_api.fleet import targets
 from argus_api.fleet.reconciler import FleetSettings, default_start_cap, reconcile
 from argus_api.fleet.targets import DockerTarget, TargetError, TargetRegistry
 from argus_core.auth import Scope
-from argus_core.fleet import PoolUpsert
+from argus_core.fleet import PoolUpsert, RuntimeKind, WorkerOptions
 
 URL = "http://argus.test:8000"
 
@@ -96,6 +96,31 @@ async def test_cap_is_reconciler_wide_across_pools(
     assert len(target.started) == 4
     assert len(await states(db, "a")) == 3
     assert len(await states(db, "b")) == 1
+
+
+async def test_host_worker_reservations_use_none_of_the_budget(
+    db: Database, registry: TargetRegistry, target: FakeTarget
+) -> None:
+    options = WorkerOptions(agent_image="agent:1", workspaces_root="/srv/ws")
+    async with db.write() as tx:
+        await fleet.upsert_pool(
+            tx,
+            "native",
+            PoolUpsert(
+                image="host",
+                runtime=RuntimeKind.WORKER,
+                worker=options,
+                max_replicas=4,
+            ),
+            "admin:test",
+        )
+        await tx.conn.execute(
+            "INSERT INTO instances (id, pool, provider_ref, state, created_at)"
+            " VALUES ('held', 'native', 'host:native', 'reserved', '2000-01-01')"
+        )
+    await make_pool(db, "web", 1)
+    await reconcile(db, registry, settings(1))
+    assert len(target.started) == 1
 
 
 async def test_pending_reservations_hold_the_budget_until_a_listing_confirms(
