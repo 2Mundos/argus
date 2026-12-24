@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-03
-updated: 2026-12-17
+updated: 2026-12-24
 ---
 
 # Launcher
@@ -90,7 +90,7 @@ an optional note (`ARGUS_VERSION`, `up --version`, `update vX.Y.Z`).
 - `age-key.txt`: the age identity. `--age-key FILE` copies an existing
   identity in; otherwise the first `up` creates one with the image's
   `age-keygen`, but only when the volume has no secrets file yet (3.8). Mode
-  `0644` inside the `0700` directory, so the container's `nobody` user can read
+  `0644` inside the `0700` directory, so the container's user (3.12) can read
   the read-only bind mount and other host users cannot reach it. Its public key
   is passed as `SOPS_AGE_RECIPIENTS`.
 
@@ -287,6 +287,37 @@ captured terminal, the tests) and `ARGUS_FANCY=0` disables it, with
 helpers and contract, duplicated because it is fetched and run on its own
 (3.1). A spinner never runs across a confirmation prompt or an `exec`; it is
 stopped on every error exit, marked `✗ ... failed` when a step was running.
+
+## 3.12 Who Argus runs as, and who owns the data volume
+
+Argus runs as the image's user, `nobody` (65534:65534). On an install with native workers it
+runs with the uid and gid of the launcher's user instead. That user owns the `0700` task
+workspaces and the recovery store, so nobody else can preserve, list or expire what is in
+them ([task workspace recovery](task-workspace-recovery.spec.md)). The uid adds no power: that
+container already holds the Docker socket.
+
+- **One owner.** Every file on the data volume belongs to the user Argus runs as. The owner
+  of `/data` is the only record of it, and every one-off container on the volume (backup,
+  restore, checks) runs as that owner.
+- **The change** happens in `start_container`, with Argus stopped, whenever the owner and the
+  wanted user differ: after `worker setup`, `worker remove`, or the first start by this
+  launcher. The database is backed up first unless the command already did. File contents and
+  modes stay as they are.
+- **Interrupted.** `/data/.argus-owner-change` names the new owner until every file has it, and
+  `/data` itself changes last. Argus is not started before that; the next command that uses
+  the volume finishes the change.
+- **Way back.** `argus worker remove` returns the volume to `nobody`, which is needed before
+  plain `docker run`, Compose or an older launcher uses it. A failed `update` that puts back
+  a launcher without this section does so by itself.
+- **Stays `nobody`:** a launcher run by root, rootless Docker, and user namespace remapping,
+  where container uids are not host uids. `argus worker status` says so. An engine that does
+  not report its security options stops the start; the launcher never guesses.
+- **HOME.** The image's `/var/lib/argus` belongs to `nobody`, so another user gets a `tmpfs`
+  there for the Docker CLI.
+
+`scripts/launcher_volume_proof.sh` drives the real launcher on a real engine through setup, a
+preserve of a private workspace, an interrupted change and the way back. CI's `image` job
+runs it.
 
 # 4. Open Questions
 

@@ -84,9 +84,10 @@ COPY --from=dashboard /src/apps/dashboard/dist /app/dashboard
 COPY --chmod=755 deploy/argus /app/bin/argus
 COPY deploy/argus-tray.py /app/bin/argus-tray.py
 COPY docs/releases /app/releases
-# ssh: remote Docker targets (DOCKER_HOST=ssh://…). The data dir is created in the
+# ssh: remote Docker targets (DOCKER_HOST=ssh://…). git: workspace preservation and
+# cleanup read task checkouts with it. The data dir is created in the
 # image so a fresh named volume inherits nobody's ownership.
-RUN apt-get update && apt-get install -y --no-install-recommends openssh-client \
+RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && tar -xzf /tmp/age.tar.gz -C /usr/local/bin --strip-components=1 age/age-keygen \
     && rm /tmp/age.tar.gz \

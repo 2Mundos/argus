@@ -21,8 +21,8 @@ GW=argus-onecli
 GW_DB=argus-onecli-db
 GW_NET=argus-onecli-control
 
-# Backup and restore run in an Argus container as its user, so files keep the
-# volume's ownership. Backups are named argus-<UTC timestamp>-<version>.db and
+# Backup and restore run in an Argus container as the volume's owner, so files keep
+# their ownership. Backups are named argus-<UTC timestamp>-<version>.db and
 # sort oldest first; the newest 5 are kept, plus an optional protected name.
 PY_BACKUP='
 import glob, os, sqlite3, sys
@@ -49,6 +49,24 @@ for suffix in ("-wal", "-shm"):
     except FileNotFoundError:
         pass
 os.replace("/data/argus.db.restore", "/data/argus.db")
+'
+# Prints the uid:gid that owns the data volume. With an argument it first gives the whole
+# volume to that owner. The marker names the new owner until every file has it, so a
+# change that was interrupted is finished by the next call. /data itself goes last.
+SH_VOLUME_USER='
+set -eu
+marker=/data/.argus-owner-change
+owner=$(stat -c %u:%g /data)
+want=$1
+if [ -z "$want" ] && [ -s "$marker" ]; then want=$(cat "$marker"); fi
+if [ -z "$want" ]; then want=$owner; fi
+if [ "$want" != "$owner" ] || [ -e "$marker" ]; then
+	printf %s "$want" >"$marker"
+	find /data -xdev -mindepth 1 ! -path "$marker" -exec chown -h "$want" {} +
+	chown "$want" /data
+	rm "$marker"
+fi
+printf %s "$want"
 '
 # What the volume holds, for `uninstall`: database bytes, secrets yes/no, backup names.
 PY_SUMMARY='
@@ -354,12 +372,20 @@ ensure_image() {
 	step_done
 }
 
-# with_volume IMAGE ENTRYPOINT ARGS...: a one-off container with the volume at /data.
+# volume_user IMAGE [UID:GID]: the volume's owner, after giving it to UID:GID if named.
+# Argus must be stopped for a change.
+volume_user() {
+	docker run --rm --user 0:0 -v "$ARGUS_VOLUME:/data" --entrypoint sh "$1" -c "$SH_VOLUME_USER" sh "${2:-}"
+}
+
+# with_volume IMAGE ENTRYPOINT ARGS...: a one-off container with the volume at /data,
+# running as the volume's owner.
 with_volume() {
 	img=$1
 	ep=$2
 	shift 2
-	docker run --rm -v "$ARGUS_VOLUME:/data" --entrypoint "$ep" "$img" "$@"
+	vuser=$(volume_user "$img") || die "could not read the owner of volume $ARGUS_VOLUME"
+	docker run --rm --user "$vuser" -v "$ARGUS_VOLUME:/data" --entrypoint "$ep" "$img" "$@"
 }
 
 valid_version() {
@@ -863,6 +889,41 @@ gateway_down() {
 	remove_onecli_containers
 }
 
+NOBODY=65534:65534 # the image's own user
+KEEP_NOBODY=0       # 1: an older launcher takes over, which only knows the image's user
+VOLUME_BACKED_UP=0  # 1: this command already made a backup
+
+
+# Who Argus runs as (3.12): with native workers the launcher's user, who owns the task
+# workspaces and the recovery store; otherwise the image's user. Rootless Docker and user
+# namespaces give container uids another meaning, so they keep the image's user. Fails
+# when Docker does not say: an engine that is still starting answers with nothing.
+api_user() {
+	if [ "$KEEP_NOBODY" = 1 ] || ! native_enabled || [ "$(id -u)" = 0 ]; then
+		printf '%s' "$NOBODY"
+		return 0
+	fi
+	case $(docker info --format '{{.SecurityOptions}}' 2>/dev/null) in
+	*rootless* | *userns*) printf '%s' "$NOBODY" ;;
+	*name=*) printf '%s:%s' "$(id -u)" "$(id -g)" ;;
+	*) return 1 ;;
+	esac
+}
+
+# Give the data volume to USER before Argus starts as USER.
+own_volume() {
+	was=$(volume_user "$1") || die "could not read the owner of volume $ARGUS_VOLUME"
+	[ "$was" != "$2" ] || return 0
+	if [ "$VOLUME_BACKED_UP" = 0 ] && with_volume "$1" test -f /data/argus.db; then
+		name=$(backup_offline "$1" "$ARGUS_VERSION")
+		say "Backed up the database before changing the owner of its volume: $name"
+	fi
+	step_begin "giving volume $ARGUS_VOLUME to user $2"
+	volume_user "$1" "$2" >/dev/null ||
+		die "could not give volume $ARGUS_VOLUME to user $2; run \`argus up\` to finish the change"
+	step_done
+}
+
 # (Re)start Argus from the config and wait for it.
 restart_argus() {
 	stop_and_remove
@@ -877,6 +938,8 @@ restart_argus() {
 # Start the container from the config (3.3).
 start_container() {
 	img=$(image)
+	user=$(api_user) || die "Docker did not report its security options; check \`docker info\` and retry"
+	own_volume "$img" "$user"
 	set -- run -d --name "$ARGUS_CONTAINER" --restart unless-stopped \
 		--label io.argus.launcher=1 -e ARGUS_LAUNCHER=1 \
 		-p "127.0.0.1:$ARGUS_PORT:8000" -v "$ARGUS_VOLUME:/data" \
@@ -884,6 +947,10 @@ start_container() {
 		-e "SOPS_AGE_RECIPIENTS=$(recipient)"
 	if [ -s "$ARGUS_EXTRA_ENV" ]; then
 		set -- "$@" --env-file "$ARGUS_EXTRA_ENV"
+	fi
+	if [ "$user" != "$NOBODY" ]; then
+		# The image's HOME belongs to its own user; the docker CLI needs a writable one.
+		set -- "$@" --user "$user" --tmpfs "/var/lib/argus:mode=0700,uid=${user%:*},gid=${user#*:}"
 	fi
 	if [ "$ARGUS_DOCKER" = 1 ]; then
 		gid=$(docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
@@ -1119,6 +1186,7 @@ cmd_up() {
 		name=$(backup_offline "$img_id" "$ARGUS_VERSION")
 		step_done "$name"
 		say "Backed up the database before adopting it: $name"
+		VOLUME_BACKED_UP=1
 	fi
 	workers_failed=0
 	if [ "$want_workers" = 1 ]; then
@@ -1236,6 +1304,7 @@ cmd_apply_update() {
 	backup=$(backup_offline "$old_image" "$current")
 	step_done "$backup"
 	say "Backed up the database: $backup"
+	VOLUME_BACKED_UP=1
 	ARGUS_VERSION=$target
 	save_config
 	start_container
@@ -1252,6 +1321,9 @@ cmd_apply_update() {
 	restore_offline "$old_image" "$backup"
 	ARGUS_VERSION=$current
 	save_config
+	if [ -f "$self.prev" ] && ! grep -q '^volume_user()' "$self.prev"; then
+		KEEP_NOBODY=1
+	fi
 	start_container
 	[ ! -f "$self.prev" ] || mv "$self.prev" "$self"
 	if wait_ready; then
@@ -1298,6 +1370,7 @@ cmd_restore() {
 	before=$(backup_offline "$cur_image" "$ARGUS_VERSION" "$name")
 	step_done "$before"
 	say "Backed up the current database first: $before"
+	VOLUME_BACKED_UP=1
 	step_begin "restoring $name"
 	restore_offline "$cur_image" "$name"
 	step_done "$name"
@@ -1497,6 +1570,11 @@ native_status() {
 	[ -d "$ck" ] && say "Checkpoints:   $ck" || say "Checkpoints:   missing ($ck); run \`argus up\`"
 	wr=$(wsr_root)
 	[ -d "$wr" ] && say "Recovery:      $wr" || say "Recovery:      missing ($wr); run \`argus up\`"
+	case $(api_user || true) in
+	'') say "Argus user:    unknown (Docker did not answer)" ;;
+	"$NOBODY") say "Argus user:    nobody; it cannot preserve task workspaces (needs a launcher that is not root and Docker without user namespaces)" ;;
+	*) say "Argus user:    $(api_user), the owner of the task workspaces" ;;
+	esac
 	say "Proxy bind:    container address, port $NATIVE_PROXY_PORT (resolved at start)"
 	say "Proxy advertise: $(native_proxy_advertise || printf unsupported)"
 	if cs=$(native_codex_seccomp); then

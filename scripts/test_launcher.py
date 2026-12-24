@@ -69,8 +69,24 @@ def version_of(img):
 def vkey(v):
     return tuple(int(p) for p in v.lstrip("v").split("."))
 
+NOBODY = "65534:65534"
+
 def volume(name):
-    return s["volumes"].setdefault(name, {"db": "", "files": []})
+    v = s["volumes"].setdefault(name, {"db": "", "files": []})
+    v.setdefault("owner", NOBODY)
+    return v
+
+def own(v, want):
+    want = want or v.get("pending") or v["owner"]
+    if want != v["owner"] or "pending" in v:
+        if any(c["running"] for c in s["containers"].values()):
+            sys.exit("fake docker: the owner changed under a running Argus")
+        if s.pop("chown_fails", False):
+            v["pending"] = want
+            sys.exit(1)
+        v.pop("pending", None)
+        v["owner"] = want
+    out(want)
 
 def _label_key(template):
     q = template.find('"')
@@ -123,6 +139,13 @@ def run(args):
         if k == "-v" and v.endswith(":/data"):
             vol = v.split(":")[0]
     ep = d.get("--entrypoint")
+    if vol and ep == "sh":
+        return own(volume(vol), cmd[3])
+    if vol and "--name" not in d or d.get("--name") == "argus":
+        # A process that is not the owner cannot write /data.
+        owner = volume(vol)["owner"]
+        if d.get("--user", NOBODY) != owner:
+            sys.exit("fake docker: %s cannot use a volume of %s" % (d.get("--user", NOBODY), owner))
     if "-d" in d and d["--name"].startswith("argus-onecli"):
         # The gateway and its database: recorded, never "Argus".
         labels = {}
@@ -182,6 +205,8 @@ def run(args):
         return
     if ep == "test":
         path = cmd[1].removeprefix("/data/")
+        if path == "argus.db":
+            sys.exit(0 if volume(vol)["db"] else 1)
         sys.exit(0 if path in volume(vol)["files"] else 1)
     if ep == "python":
         script, rest = cmd[1], cmd[2:]
@@ -273,6 +298,8 @@ elif cmd == "rmi":
         sys.exit(1)
     s["images"].remove(ref)
     save()
+elif cmd == "info" and "SecurityOptions" in rest[-1]:
+    out(s.get("security", "[name=apparmor name=seccomp,profile=builtin]") + "\n")
 elif cmd == "info":
     out(s["engine"] + "\n")
 elif cmd == "network":
@@ -1157,7 +1184,7 @@ def test_restore_with_workers_uses_that_versions_workers(env: Env) -> None:
     try:
         env.run("worker", "setup", "-y")
         env.run("update", "-y")
-        (backup,) = env.backups()
+        backup = env.backups()[-1]
         env.state["calls"] = []
         env.run("restore", backup)
         assert (
@@ -1732,6 +1759,80 @@ def test_only_a_release_without_supervisor_tokens_gets_the_admin_token(
         else:
             assert "supervisor token (HTTP 500)" in r.stderr
             assert not written.exists()
+    finally:
+        _stop_fake_worker(env)
+
+
+NOBODY = "65534:65534"
+ME = f"{os.getuid()}:{os.getgid()}"
+
+
+def test_native_workers_run_argus_as_the_launchers_user_and_back(env: Env) -> None:
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    volume = env.state["volumes"]["argus-data"]
+    assert volume["owner"] == NOBODY and "--user" not in env.run_args()
+    try:
+        # Interrupted: Argus does not start on a half-moved volume, `up` finishes it.
+        env.state["chown_fails"] = True
+        r = env.run("worker", "setup", "-y", ok=False)
+        assert "run `argus up` to finish the change" in r.stderr
+        assert "argus" not in env.state["containers"]
+        env.run("up")
+        args = env.run_args()
+        assert args[args.index("--user") + 1] == ME
+        uid, gid = ME.split(":")
+        assert f"/var/lib/argus:mode=0700,uid={uid},gid={gid}" in args
+        assert env.state["volumes"]["argus-data"]["owner"] == ME
+        backups = env.backups()
+        assert backups  # made before the change
+        assert f"Argus user:    {ME}" in env.run("worker", "status").stdout
+
+        env.run("up")
+        env.run("backup")
+        assert len(env.backups()) <= len(backups) + 1  # no change, no backup of its own
+
+        env.run("worker", "remove")
+        assert env.state["volumes"]["argus-data"]["owner"] == NOBODY
+        assert "--user" not in env.run_args()
+    finally:
+        _stop_fake_worker(env)
+
+
+@pytest.mark.parametrize(
+    ("security", "starts"), [("[name=seccomp name=userns]", True), ("[]", False)]
+)
+def test_argus_keeps_the_images_user_unless_container_uids_are_the_hosts(
+    env: Env, security: str, starts: bool
+) -> None:
+    env.install("v0.8.0")
+    env.state["security"] = security
+    _install_fake_argus_worker(env)
+    try:
+        r = env.run("worker", "setup", "-y", ok=starts)
+        assert env.state["volumes"]["argus-data"]["owner"] == NOBODY
+        if starts:
+            assert "--user" not in env.run_args()
+            assert "cannot preserve" in env.run("worker", "status").stdout
+        else:  # an engine that is still starting: no guess
+            assert "security options" in r.stderr
+    finally:
+        _stop_fake_worker(env)
+
+
+def test_a_rollback_to_an_older_launcher_gives_the_volume_back(env: Env) -> None:
+    env.install("v0.7.0")
+    # A launcher from before the owner could change.
+    env.launcher.write_text(env.launcher.read_text().replace("volume_user", "vol_user"))
+    env.state["broken"] = ["v0.8.0"]
+    _install_fake_argus_worker(env)
+    conf = env.home / "argus.env"
+    conf.write_text(conf.read_text().replace("ARGUS_WORKERS='0'", "ARGUS_WORKERS='1'"))
+    try:
+        r = env.run("update", "-y", ok=False)
+        assert "Rolled back" in r.stderr
+        assert env.state["volumes"]["argus-data"]["owner"] == NOBODY
+        assert "--user" not in env.run_args()
     finally:
         _stop_fake_worker(env)
 
