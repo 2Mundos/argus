@@ -88,6 +88,8 @@ class Settings:
     # Dedicated Claude login (claude accounts spec 3): `claude setup-token`, same shape.
     claude_login_image: str | None = None
     claude_bin: str | None = None
+    # Dedicated Google login (google accounts spec 3): `agy login --no-browser`.
+    agy_bin: str | None = None
     # With neither set, download the pinned client on first login (login clients
     # spec). Off in a bare Settings; from_env turns it on unless ARGUS_CLIENT_DOWNLOADS=0.
     client_downloads: bool = False
@@ -255,6 +257,7 @@ class Settings:
             codex_bin=os.environ.get("ARGUS_CODEX_BIN") or None,
             claude_login_image=os.environ.get("ARGUS_CLAUDE_LOGIN_IMAGE") or None,
             claude_bin=os.environ.get("ARGUS_CLAUDE_BIN") or None,
+            agy_bin=os.environ.get("ARGUS_AGY_BIN") or None,
             client_downloads=os.environ.get("ARGUS_CLIENT_DOWNLOADS", "1") != "0",
             pricing_file=(
                 Path(f) if (f := os.environ.get("ARGUS_PRICING_FILE")) else None

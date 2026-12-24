@@ -61,10 +61,31 @@ vi.mock("../api", () => ({
       id: init.params.path.account_id,
       body: init.body,
     }),
+    DELETE: (path: string) => ({ op: "delete", path }),
   },
   call: async (req: unknown) => {
     if (req === "/api/accounts") return mock.list;
     if (req === "/api/accounts/usage") return { accounts: [] };
+    if (
+      typeof req === "object" &&
+      req !== null &&
+      (req as { op?: string; path?: string }).op === "post" &&
+      (req as { path?: string }).path === "/api/accounts/google-login"
+    ) {
+      mock.posts.push((req as { body: Record<string, unknown> }).body);
+      return {
+        login_id: "L1",
+        state: "pending",
+        phase: "waiting_for_code",
+        url: "https://accounts.google.com/o/oauth2/auth?state=S",
+        expires_in_s: 840,
+        account_id: null,
+        error: null,
+      };
+    }
+    if (typeof req === "object" && req !== null && (req as { op?: string }).op === "delete") {
+      return { login_id: "L1", state: "cancelled", phase: null, url: null, expires_in_s: 0 };
+    }
     if (req === "/api/engines") {
       return {
         engines: [
@@ -143,5 +164,29 @@ describe("Accounts with google (Antigravity)", () => {
     render(<Accounts />);
     fireEvent.click(await screen.findByRole("button", { name: "Replace credential of agy-oauth" }));
     expect(screen.getByText(googleCredentialNotice())).toBeTruthy();
+  });
+
+  it("offers Sign in again only for a google subscription account", async () => {
+    mock.list = [
+      account({ id: "id-key", name: "agy-key", kind: "api_key" }),
+      account({ id: "id-oauth", name: "agy-oauth", kind: "subscription" }),
+    ];
+    render(<Accounts />);
+    expect(await screen.findByRole("button", { name: "Sign in again for agy-oauth" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Sign in again for agy-key" })).toBeNull();
+  });
+
+  it("opens Sign in again once when a subscription credential is rejected", async () => {
+    mock.list = [
+      account({
+        id: "id-oauth",
+        name: "agy-oauth",
+        kind: "subscription",
+        lease_block: "auth_rejected",
+      }),
+    ];
+    render(<Accounts />);
+    expect(await screen.findByRole("dialog", { name: "Sign in with Google" })).toBeTruthy();
+    expect(mock.posts).toEqual([{ renew_account_id: "id-oauth" }]);
   });
 });

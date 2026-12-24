@@ -23,6 +23,7 @@ export type Proposal = components["schemas"]["Proposal"];
 export type SearchHit = components["schemas"]["SearchHit"];
 export type Account = components["schemas"]["Account"];
 export type ClaudeLogin = components["schemas"]["ClaudeLogin"];
+export type GoogleLogin = components["schemas"]["GoogleLogin"];
 export type Pool = components["schemas"]["Pool"];
 export type PoolPatch = components["schemas"]["PoolPatch"];
 export type PoolUpsert = components["schemas"]["PoolUpsert"];

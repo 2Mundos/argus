@@ -1,4 +1,4 @@
-"""Machinery shared by the dedicated-login managers (Codex, Claude): in-memory
+"""Machinery shared by the dedicated-login managers (Codex, Claude, Google): in-memory
 sessions with owner, TTL and limits, one shielded teardown that every caller
 waits for, and an account commit that cancel/expiry cannot interrupt.
 
@@ -278,6 +278,36 @@ class LoginManager[S: LoginSession]:
             with contextlib.suppress(Exception):
                 await self._secrets.delete(secret)
             raise
+        finally:
+            s.commit = None
+        s.account_id = account_id
+        s.state, s.ended_at = LoginState.COMPLETED, self._clock()
+
+    async def _persist_renewal(
+        self,
+        s: S,
+        actor: str,
+        account_id: str,
+        doc: dict[str, Any],
+        kind: str,
+        mode: str,
+    ) -> None:
+        try:
+            async with self._db.read() as conn:
+                name = await service.secret_name_for_update(conn, account_id, None)
+            previous = self._secrets.get(name)
+            await self._secrets.put(name, doc)
+            try:
+                async with self._db.write() as tx:
+                    await service.credential_renewed(tx, account_id, kind, mode, actor)
+            except BaseException:
+                # The row did not change: the old credential must stay in force.
+                with contextlib.suppress(Exception):
+                    if previous is None:
+                        await self._secrets.delete(name)
+                    else:
+                        await self._secrets.put(name, previous)
+                raise
         finally:
             s.commit = None
         s.account_id = account_id

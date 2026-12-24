@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-21
-updated: 2026-11-20
+updated: 2026-12-24
 ---
 
 # Custom OpenAI-compatible accounts
@@ -21,7 +21,7 @@ Make an OpenAI-compatible endpoint (presets: OpenRouter,
 - **Presets**: the custom form offers both endpoints and fills their `base_url` and
   `label` (`openrouter`, `google`); the Google preset is named "Google
   (OpenAI-compatible)" and says the Antigravity executor cannot use it. The
-  wizard's **Google AI Studio** tile does not open this form: it creates a native
+  wizard's **Google** tile does not open this form: it creates a native
   `google` account ([google accounts](google-accounts.spec.md)). Any other OpenAI-compatible endpoint stays
   available by editing the two fields.
 - **Registration**: `base_url`, a provider `label` (for example `openrouter`) and an

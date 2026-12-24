@@ -38,6 +38,7 @@ import { CodexAccount } from "./CodexAccount";
 import { CustomAccount } from "./CustomAccount";
 import { AccountQuota, Sparkline } from "./charts";
 import { GoogleAccount } from "./GoogleAccount";
+import { GoogleSignIn } from "./GoogleSignIn";
 import { LocalAccount } from "./LocalAccount";
 import { LocalEndpoints } from "./LocalEndpoints";
 import { ProviderMark, StateIcon } from "./providerIcons";
@@ -47,7 +48,7 @@ type AccountType = "claude" | "codex" | "google" | "custom" | "local" | "other";
 const ACCOUNT_TYPES: { id: AccountType; title: string; hint: string }[] = [
   { id: "claude", title: "Claude", hint: "Subscription login" },
   { id: "codex", title: "Codex", hint: "ChatGPT login or API key" },
-  { id: "google", title: "Google AI Studio", hint: "Gemini API key" },
+  { id: "google", title: "Google", hint: "Sign in or Gemini API key" },
   { id: "custom", title: "Custom provider", hint: "OpenRouter or any compatible API" },
   { id: "local", title: "Local model", hint: "Ollama, LM Studio, vLLM…" },
   { id: "other", title: "Other", hint: "Cursor, Copilot, raw JSON" },
@@ -102,6 +103,11 @@ export function Accounts() {
   const [addingLocal, setAddingLocal] = useState(false);
   // A Claude wizard: new (`{}`) or renewing the given account.
   const [claude, setClaude] = useState<{ renew?: Account }>();
+  // The Google sign-in: renewing the given subscription account. Opened by itself, once per
+  // account, when a Google subscription credential is rejected (the lease block); `offered`
+  // keeps it from reopening.
+  const [google, setGoogle] = useState<{ renew: Account }>();
+  const [offered, setOffered] = useState<Set<string>>(new Set());
   const [editing, setEditing] = useState<Account>();
   const [deleting, setDeleting] = useState<Account>();
   const [replacing, setReplacing] = useState<Account>();
@@ -113,6 +119,15 @@ export function Accounts() {
     error: loadError,
     reload: reloadList,
   } = useLiveData((signal) => call(api.GET("/api/accounts", { signal })), []);
+  const blocked = (accounts ?? []).find(
+    (a) =>
+      a.provider === "google" && a.kind === "subscription" && a.lease_block && !offered.has(a.id),
+  );
+  useEffect(() => {
+    if (!blocked || google) return;
+    setOffered((o) => new Set(o).add(blocked.id));
+    setGoogle({ renew: blocked });
+  }, [blocked, google]);
   const { data: week } = useLiveData(
     (signal) =>
       call(
@@ -344,6 +359,16 @@ export function Accounts() {
                         >
                           {a.state === "disabled" ? "Enable" : "Disable"}
                         </ActionButton>
+                        {a.provider === "google" && a.kind === "subscription" && (
+                          <button
+                            type="button"
+                            className="link"
+                            aria-label={`Sign in again for ${a.name}`}
+                            onClick={() => setGoogle({ renew: a })}
+                          >
+                            Sign in again
+                          </button>
+                        )}
                         {a.provider === "anthropic" ? (
                           <button
                             type="button"
@@ -469,6 +494,17 @@ export function Accounts() {
           }}
         />
       )}
+      {google && (
+        <GoogleSignIn
+          renew={google.renew}
+          onClose={() => setGoogle(undefined)}
+          onDone={() => {
+            setNotice(`Signed in again: “${google.renew.name}”.`);
+            setGoogle(undefined);
+            reloadList();
+          }}
+        />
+      )}
       {addingCustom && (
         <CustomAccount
           preset={addingCustom}
@@ -485,7 +521,7 @@ export function Accounts() {
           onClose={() => setAddingGoogle(false)}
           onDone={() => {
             setAddingGoogle(false);
-            setNotice("Google AI Studio account added for the Antigravity executor.");
+            setNotice("Google account added for the Antigravity harness.");
             reloadList();
           }}
         />

@@ -496,36 +496,8 @@ class ClaudeLoginManager(LoginManager[_Session]):
         else:
             renew_id = s.renew_id
             await self._complete(
-                s, lambda: self._persist_renewal(s, actor, renew_id, doc, summary)
+                s,
+                lambda: self._persist_renewal(
+                    s, actor, renew_id, doc, summary.kind, summary.mode
+                ),
             )
-
-    async def _persist_renewal(
-        self,
-        s: _Session,
-        actor: str,
-        account_id: str,
-        doc: dict[str, Any],
-        summary: claude_auth.ClaudeAuthSummary,
-    ) -> None:
-        try:
-            async with self._db.read() as conn:
-                name = await service.secret_name_for_update(conn, account_id, None)
-            previous = self._secrets.get(name)
-            await self._secrets.put(name, doc)
-            try:
-                async with self._db.write() as tx:
-                    await service.credential_renewed(
-                        tx, account_id, summary.kind, summary.mode, actor
-                    )
-            except BaseException:
-                # The row did not change: the old credential must stay in force.
-                with contextlib.suppress(Exception):
-                    if previous is None:
-                        await self._secrets.delete(name)
-                    else:
-                        await self._secrets.put(name, previous)
-                raise
-        finally:
-            s.commit = None
-        s.account_id = account_id
-        s.state, s.ended_at = LoginState.COMPLETED, self._clock()
