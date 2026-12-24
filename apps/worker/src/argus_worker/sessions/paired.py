@@ -110,7 +110,7 @@ class Refused:
 def copilot_refusal(role: str) -> str:
     return (
         f"copilot_not_supported: the native worker does not run Copilot as the {role}; "
-        "use the NanoClaw channel or another route"
+        "use another route"
     )
 
 

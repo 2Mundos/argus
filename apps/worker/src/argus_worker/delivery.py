@@ -542,7 +542,7 @@ def merge_contract_lines(task: TaskLike) -> list[str]:
                 "review policy above requires it. Respect repository branch protections "
                 "and reviews. Never use force_merge, bypass, force-push, or mark a PR "
                 f"merged without a successful {api_call} through the same allowlisted "
-                f"OneCLI-proxied HTTPS path as other {helper} operations "
+                f"HTTPS path, through the credential proxy, as other {helper} operations "
                 f"({api_cls}.request). If the head changes, re-run gates and CI on the "
                 "new SHA before merging. After merge, read the PR back and record "
                 f"merged state and merge_commit_sha; a failed {http_verb} is not success.",

@@ -2,7 +2,7 @@
 
 import re
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 from urllib.parse import urlsplit
 
 _SEGMENT = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -91,29 +91,6 @@ def same_repository_remote(actual: str, expected: str) -> bool:
         and a.origin == e.origin
         and a.owner.lower() == e.owner.lower()
         and a.repo.lower() == e.repo.lower()
-    )
-
-
-def verified_canonical_repository_url(configured_url: str, reported: Any) -> str | None:
-    """GitHub's own spelling of the configured repository, from its authenticated
-    repository answer (`full_name`, `clone_url`), or None."""
-    try:
-        configured = normalize_repository_url(configured_url)
-    except ValueError:
-        return None
-    if configured.provider != "github" or not isinstance(reported, dict):
-        return None
-    full_name = reported.get("full_name")
-    clone_url = reported.get("clone_url")
-    if not isinstance(full_name, str) or not isinstance(clone_url, str):
-        return None
-    n = strict_repository_url(clone_url)
-    if n is None or clone_url != n.clone_url or full_name != f"{n.owner}/{n.repo}":
-        return None
-    return (
-        n.clone_url
-        if same_repository_remote(n.clone_url, configured.clone_url)
-        else None
     )
 
 

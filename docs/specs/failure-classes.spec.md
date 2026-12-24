@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-10-24
-updated: 2026-12-19
+updated: 2026-12-24
 ---
 
 # Failure classes
@@ -303,9 +303,8 @@ task. No model session starts and no attempt is spent.
 | Check | Reason |
 | --- | --- |
 | The task's project has no repository URL in the pool map but the task needs write or a configured project checkout | `env_repository_unconfigured` |
-| The project's forge credential is delivered and applied (the channel's repository lease), and its OneCLI assignments are confirmed for the preflight's agent (3.3.1) | `env_repository_unavailable` |
-| A preflight session (3.3.1) proves read or write access for exactly this repository (see [project code availability](project-code-availability.spec.md)), within its deadline, and is torn down | `env_repository_unreachable` |
-| The leased executor has a credential and an installed CLI in a preflight session, and its provider does not answer 401 or 403 to a model-list request (3.3.1, "Executor probe"), for a task that delegates to a probed executor | `env_executor_auth` |
+| The project's forge credential is leased for the attempt, and the lease is for this repository (3.3.1) | `env_repository_unavailable` |
+| The repository answers a read through the credential proxy (3.3.1) | `env_repository_unreachable` |
 | The task workspace has a place: the agent group dir is known and the task has a repository URL | `env_workspace_unconfigured` |
 | The task workspace can be created and read (no `EACCES`, `EPERM` or `EROFS`) | `env_workspace_permission` |
 | The task workspace is a real directory under the workspaces root and a git repository | `env_workspace_invalid` |
@@ -329,8 +328,6 @@ task. No model session starts and no attempt is spent.
 | Through that tunnel, each cluster's TLS handshake verifies against the integration's CA and names its host: nothing in between terminates TLS (integrations 3.6 Route); each MCP server's certificate verifies against the public roots | `env_integration_gateway_intercepts` |
 | A guarded engine's managed settings register the command guard hook, when the guard is enabled ([command guard](command-guard.spec.md) 3) | `env_guard_missing` |
 
-- The executor probe runs after the repository checks and before the inputs and the
-  workspace, for every task that delegates to a probed executor.
 - The workspace checks run for every task whose project has a configured
   repository, after the repository checks; [task workspace](task-workspace.spec.md)
   3.4 defines them.
@@ -340,224 +337,36 @@ task. No model session starts and no attempt is spent.
 - The integration checks run for every task that selected an integration, after
   the inputs and before any model runs ([integrations](integrations.spec.md) 3.6).
 
-### 3.3.1 Repository preflight session
+### 3.3.1 Repository preflight
 
-The NanoClaw host has no OneCLI HTTPS proxy: only a session container is configured
-with the proxy and its CA, so a probe run in the host process can never reach the
-forge (it fails with `OneCLI HTTPS proxy is not configured`). The repository check
-therefore runs in a bounded, ephemeral, model-free session:
+The worker runs the preflight in its own process, before it touches the workspace. It has
+two steps, and no container or model starts for them:
 
-- **Lease and assignment check first.** Before any session or forge request, the host
-  confirms, with OneCLI admin reads only (`GET /agents`, `GET /secrets`,
-  `GET /agents/{id}/secrets`): a task-scoped `repository` lease is held for this task
-  with the repository's provider; the OneCLI agent of the agent group exists; both
-  repository secrets (`argus-<group>-repository-rest` and `-git`) exist and are assigned
-  to that agent; and, when OneCLI lists them, their host and path patterns are exactly
-  the repository's REST and Git scopes. When the lease carries a GitHub alias spelling
-  ([GitHub repositories](github-repositories.spec.md) 3.3), both alias secrets are
-  checked the same way; an alias assigned when none is expected is a scope mismatch. The preflight session must then run for that same
-  agent group. A failed check is outcome `assignment_missing` (a check that cannot be
-  read, `assignment_unverified`) and blocks with `env_repository_unavailable`, not as a
-  forge denial. The check writes nothing, so a concurrent worker session's lease and
-  every assignment stay as they are.
-- **Same session machinery.** A session of the Argus agent group, from the same image
-  and the same driver, composed by NanoClaw's own `composeSessionSpec` with the gateway
-  lease taken through `ensureGatewaySession` (the worker path's admission gate;
-  `install.sh` exports it). The composed security profile, user mapping, limits, network
-  and the gateway's mounts are kept exactly; the driver realizes them or refuses the spec
-  (`assertDriverSupportsSecurityProfiles`, then the driver's own checks), and a refusal is
-  `env_repository_unreachable`. Only the worker mounts are left out and one read-write
-  mount, `/preflight`, is added. A cold start works because OneCLI's container config
-  belongs to the agent group, not to a session.
-- **No model, no credential.** PID 1 is the credential-free helper (`argus-github-api` or
-  `argus-gitea-api`, by the repository's host) running `repo-preflight`; no model runner or
-  mailbox starts. Its allowlist is exactly the task's repository. OneCLI injects the
-  credential at the proxy; none is in the host's environment, argv or logs.
-- **Effect on the group.** The preflight lease only reads: OneCLI's `ensure` registers the
-  agent idempotently and reads its container config, and releasing it aborts that lease's
-  own controller. The repository lease, the OneCLI assignments, the task workspace and any
-  live worker session (its lease, availability monitor and container) are not touched. A
-  gateway outage is reported to the preflight through the same shared monitor.
-- **One deadline.** Every step (agent group lookup, gateway lease, composition, prepare, start,
-  status) shares one 90 s deadline, and every teardown step (stop, reap by key, gateway release,
-  late cleanup, listing) is bounded to 10 s, so a probe ends within 165 s
-  (`PREFLIGHT_TOTAL_MS`). A step that outlives its bound keeps running; whatever it produces
-  late (a lease, a prepared handle) is released or stopped, and a container created by a
-  prepare that never returned is found by its key and removed. Failing to stop the container,
-  release the lease, or see it gone is `env_repository_unreachable`, never a pass. No model
-  starts on any of these paths: injection happens only after the preflight returns.
-- **The verdict.** `repo-preflight` writes a verdict file under `/preflight` as its last act.
-  The host reads it without trusting the directory: the directory and file must be plain
-  (not symlinks, one link, ours), the open refuses a symlink, and the size is bounded; the
-  helper creates the file exclusively with mode 0600 and never follows a planted link. The
-  result directory is owned by the container's mapped user (or chowned to it when the host
-  is root); a user that cannot write it fails closed.
-- **Four layers, kept apart.** The preflight distinguishes (1) the **registered lease** the
-  host holds (`lease`), (2) the **desired OneCLI assignment** (`assignment`, admin reads),
-  (3) the **effective published policy** the gateway injects by, and (4) the **observed
-  injection** on the probe request. Layers 3 and 4 are not readable through OneCLI's admin
-  API (only `GET /agents`, `/secrets` and `/agents/{id}/secrets` exist in the adapter), so
-  the event reports them as `injection` (`observed` when the answer proves authentication,
-  `absent` when a 200 has no permissions object or independent evidence says so, else
-  `unknown`) and `independent_evidence` (`not_consulted`, `unavailable`, `missing`,
-  `observed`, `inconclusive`, `mismatch`, `error`), and a closed `diagnosis` (`none`,
-  `assignment`, `missing_injection`, `injection_unverifiable`, `injection_evidence_mismatch`,
-  `forge_denied`, `unknown_evidence`, `network`, `session`, `session_setup`,
-  `session_start_denied`, `session_no_verdict`, `rearm_failed`, `rearm_exhausted`,
-  `rearm_unproven`). A matching assignment never proves injection.
-- **Bounded re-arms when no credential was attached.** The gateway injects only through the
-  policy rule OneCLI publishes for the assignment, and that publication can lag the admin read
-  or fail. The host re-applies the repository lease (the same secrets and assignments, the
-  same host- and path-exact scopes; no new lease; idempotent PATCH/PUT) and probes again, up
-  to 4 rounds, strictly serial, waiting 0.5 s, 1 s, 2 s and 4 s before each with equal jitter
-  (a random wait between half the step and the step, never above 4 s; the clock, the random
-  source and the sleep are injectable). The whole window has a 20 s wall-clock budget
-  (`REARM_WINDOW_MS`): a round whose wait would pass it is not started and the preflight ends
-  `rearm_exhausted`. Preflights for the same OneCLI agent and repository share one in-flight
-  re-arm and probe round (the later caller awaits the first one's answer or failure instead of
-  re-applying the lease again); the entry is dropped when the round settles. Only two
-  shapes authorize a re-arm, and only with the lease held and the assignment confirmed for
-  this exact repository:
-  1. a probe that fails with the forge's 200 and no permissions object (the helper's
-     `policy_denied`), which shows no credential was attached;
-  2. a **404 that proves no authentication** (the probe keeps no body, so a missing repository
-     and a private one nothing was injected for look alike) **together with independent
-     exact-agent evidence** that the injection is missing. The runtime supplies that evidence
-     through `InjectionEvidenceSource`; its answer must name this OneCLI agent and this
-     repository (`origin/owner/repo`), else it is ignored (`mismatch`). **Production supplies
-     none** (`unavailableInjectionEvidence`): no supported OneCLI policy-rule or request-log
-     read exists, so such a 404 ends `unknown` with diagnosis `injection_unverifiable`, which
-     names the missing evidence source. A 404 is never classified as transient and a retry
-     alone is never a fix.
+1. **Lease.** The attempt's repository lease, whose credential the
+   [credential proxy](credential-proxy.spec.md) injects, must be for this repository's
+   provider, host, owner and name, compared without case. Otherwise the outcome is
+   `assignment_missing`.
+2. **Probe.** `git ls-remote --heads` on the repository's clone URL, through that proxy.
 
-  Everything else is final: a 401/403, an answer that proves a credential (including a
-  missing push or read permission), a bare 404, a network error, a session failure, another
-  agent's or repository's evidence, another worker's success, a stale or revoked lease. A
-  re-arm that throws stops with `rearm_failed` and its non-secret hint (the probe's evidence is
-  kept in the event); a failure that survives all rounds stops with `rearm_exhausted`. The cap,
-  the backoff and the counters are unchanged, nothing is requeued, and no attempt or failure
-  count is reset. After a re-arm only a probe that proves an authenticated credential and the
-  required access ends the preflight `ok` (`rearm_unproven` otherwise). The write-access denial
-  hint depends on the verdict: when it shows no credential was attached (200, no permissions
-  object, authentication unknown) it says the gateway attached none because its policy rule is
-  not materialized in OneCLI and to re-apply the repository assignment, rather than that the
-  forge credential lacks push access, which is kept for a verdict that carried a credential.
-- **Outcomes.** Every preflight ends with one outcome from a closed set, named first in the
-  block `error` (`repository preflight <outcome>: …`):
-
-  | Outcome | When | Block reason |
-  | --- | --- | --- |
-  | `ok` | Accepted (below) | none |
-  | `assignment_missing` | No task-scoped lease, no OneCLI agent, a repository secret absent, unassigned or scoped to another host or path, the session's agent group is not the lease's agent, or the re-applied lease for GitHub's verified spelling is not confirmed | `env_repository_unavailable` |
-  | `assignment_unverified` | OneCLI's admin API could not be read for the check, or re-applying the lease for GitHub's verified spelling failed | `env_repository_unavailable` |
-  | `forge_denied` | The forge answered 401 or 403, or a 404 or other response that proves a credential was attached (a private repository) lacks the required permission. A 401 does not say whether the credential was absent or invalid | `env_repository_unreachable` |
-  | `network_failure` | The request did not get a forge answer: proxy or network error, timeout | `env_repository_unreachable` |
-  | `unknown` | The answer cannot prove authentication or token scope: a public (or unlabelled) repository whose response lacks the permissions object or the required permission, a 404 that proves no authentication (a missing repository, or a private one nothing was injected for), or any other forge answer (5xx, rate limit, another repository) | `env_repository_unreachable` |
-  | `session_failure` | The preflight session itself failed: no proxy in the contribution, a driver refusal, a missing verdict, the deadline, an unavailable gateway, an incomplete teardown | `env_repository_unreachable` |
-
-  `session_failure` carries one of four diagnoses naming the layer to fix, all fixed text
-  and none implying a repository permission, network or credential-injection result:
-  `session_setup` (gateway lease, composition or result directory failed before the session
-  existed), `session_start_denied` (the driver or the composed session's environment policy
-  refused or failed the startup, before any probe ran; check the host driver's startup policy
-  and the contributed environment, which the preflight never weakens), `session_no_verdict`
-  (the session ended without a verdict, so forge permission, network and injection are all
-  unknown) and `session` (any later failure: deadline, unavailable gateway, incomplete
-  teardown). A session failure is never retried: it does not enter the bounded re-arm loop,
-  the event has `probe: null`, `rearm_attempts: 0` and `fault: none`, and the gate stays
-  closed. Error text from drivers is scrubbed and bounded (`safeText`); environment values,
-  tokens and proxy URLs never reach the error or the event.
-
-  A response that does not prove a credential is never called anonymous: an unproven case is
-  `unknown`, and the evidence says what was missing.
-- **Evidence events.** Each preflight emits one evidence event, correlated by task, attempt
-  and a random preflight id: provider, access, the lease check (held, role, provider), the
-  assignment checks (agent, each secret's state, scope match, secret mode), the target API
-  and Git hosts and their scoped path patterns, the probe outcome with the forge's HTTP
-  status, whether the permissions object was present, the push bit, the repository's
-  visibility and whether authentication is proven, whether the lease was re-armed and how
-  many times (`rearm_attempts`) and over how many wall-clock ms (`rearm_window_ms`, 0 when not
-  re-armed), the `fault` (`gateway_policy_publish` when a re-arm ended `rearm_exhausted` or
-  `rearm_unproven` with no credential attached, else `none`: a OneCLI policy-publish fault, not
-  a permission or network problem; a final `rearm_exhausted` error also says so, with the
-  attempt count and window from the event), the `canonical` spelling decision
-  ([GitHub repositories](github-repositories.spec.md) 3.3), the `injection`, `independent_evidence` and `diagnosis` values above, and the evidence source of each part
-  (`onecli_admin_read`, `preflight_session_verdict`, `host`). Every field is a closed value,
-  a bounded integer, or a host and path the host derived itself; nothing the container wrote
-  is copied as text. No secret value, header, proxy URL or userinfo, or credential-bearing URL
-  is in an event. The channel logs it and posts it as one line to the task's live log for the
-  attempt (best effort; a failed post never changes the outcome).
-- **What the task is told.** Nothing the container wrote is passed on as text. A failing child
-  is reported as a closed reason: its outcome and the helper's error code if they are in their
-  fixed sets, else "of an unknown kind", else "no verdict was written". For `policy_denied` the
-  helper also names the policy rule (`repository_write_access`, `repository_read_access`,
-  `repository_allowlist`, `forge_proxy`); the host checks it against its own closed table and
-  appends the rule, the host-derived repository (`origin/owner/repo`) and a fixed remediation
-  hint, or "rule not reported by the helper". The block reason stays the closed code; the
-  specifics travel in the block `error`. Provider and repository fields in the verdict are
-  compared, never echoed. Errors from the driver and OneCLI are
-  printable-only, credential-scrubbed and cut to 160 characters, and the channel redacts and
-  bounds the block `error` again.
-- **Startup order.** NanoClaw's `index.ts` starts the channel adapters (the Argus claim loop)
-  before it calls `adoptRunningSessions()`, which stops every listed session that has no
-  database row, as a preflight session is. `install.sh` therefore wraps adoption and exports
-  `startupAdoptionDone` (`patch-startup-adoption-gate.py`, fail-closed on an upstream change).
-  The claim loop claims nothing until adoption succeeds (if the hook export is missing it logs
-  and claims; if adoption throws, claiming stays blocked with periodic visibility). A preflight
-  creates no lease, directory or
-  container before it settles, inside its deadline. A test pins `index.ts`'s order, the hazard
-  and the gate against the real adoption.
-- **Who may declare the task blocked.** Only the preflight itself, after its teardown has
-  concluded (every step, teardown included, is bounded: `PREFLIGHT_TOTAL_MS`). The channel's
-  outer mark (`PREFLIGHT_TOTAL_MS` + 30 s) only logs: the task is never blocked, nor its
-  repository lease released, while the preflight session may still exist.
-- **Secrets in text.** OneCLI's session proxy URL carries its agent token as userinfo and a
-  failed `docker` call prints its argv. URL userinfo and proxy-variable values are redacted
-  from everything the runner throws, from the channel's block `error` and from its log.
-- **Crashes and outages.** A preflight session is not a worker session: NanoClaw's
-  gateway-unavailable stop and its orphan sweep act on registered worker runtimes and never
-  see it, so the preflight watches its own lease (an outage reported at any point, including
-  as the child ends, fails it). If the host dies mid-preflight, startup adoption stops the
-  container (a listed session with no database row is stopped by its own handle, nothing else),
-  and the next preflight removes the scratch directory it left: only a direct child of the
-  group's session directory named exactly `preflight-<12 hex>`, a real directory (never a
-  symlink), unlisted by the driver and older than twice the longest possible preflight. Another
-  session's directory cannot match. Residual: until the next host start the orphan container
-  keeps running, and until the next preflight its scratch directory stays.
-- **What is accepted.** Exit code 0 and an `ok` verdict for the lease's provider and this
-  repository with `allowlist_refuses_other_host` and `allowlist_refuses_sibling` true and,
-  for write, `authenticated` and `write` true; for read, `read` true. `authenticated` is true
-  only when the response proves a credential was attached (`push` true, or a private
-  repository answered); a public repository's `pull` bit does not, so a read verdict may say
-  `authenticated: false` with `authentication: unknown` in its evidence. The driver reports
-  a non-zero exit as `failed` with the code and exit 0 as `stopped`; because Docker's transient `removing` state also reads
-  as `stopped`, the host reads the status again before it trusts `stopped`, and a session that
-  reads running again keeps being polled until the deadline. A lease of the
-  other provider, a repository outside the allowlist, a missing proxy in the gateway
-  contribution (empty counts as missing), any other exit, a missing verdict, an unavailable
-  gateway or an exceeded deadline is `env_repository_unreachable`. The task is blocked, not
-  failed: its leases are released as for any block, its workspace and WIP are untouched, and
-  no attempt is spent. Without a configured preflight (`probeRepository`) the check fails
-  closed.
-
-**Exactly what each part proves.**
-
-| Evidence | Proves | Does not prove |
+| Outcome | When | Block reason |
 | --- | --- | --- |
-| OneCLI assignment check (admin reads) | The lease's agent has both repository secrets assigned, scoped (when listed) to the repository's REST and Git host and path. | That the proxy injected them on the probe request, or that the stored value is a valid token. |
-| `permissions.push` true for the same `owner/repo`, read by the helper through the session's proxy | The credential the gateway attached to that request is authenticated and may write to that repository, as the forge reports it. An anonymous read of a public repository cannot produce it. | That OneCLI's host/path rules stop the token reaching other hosts or repositories; that the token has no broader rights or its OAuth or fine-grained scope; Git smart-HTTP access (a different secret). |
-| A public repository's response without `permissions` or without the required bit | Nothing about authentication: outcome `unknown`. | That no credential was attached (it may be attached and lack rights), or that injection failed. |
-| `allowlist_refuses_other_host`, `allowlist_refuses_sibling` | The helper's own allowlist policy code refuses another host and a sibling repository (a local check, no network). | Anything about the proxy, OneCLI scoping or the token. Treat as a self-test of the helper in the deployed image. |
-| Offline tests with a fake docker CLI | The host's control flow: deadlines, late cleanup, teardown failures, verdict handling, what is accepted. | Forge or gateway behaviour. |
-| Container tests (`argus-repo-preflight.docker.test.ts`, set `ARGUS_PREFLIGHT_DOCKER_IMAGE`) against a synthetic CONNECT proxy and forge with a throwaway CA, and a synthetic OneCLI admin API | With a real daemon and driver: the container user writes the verdict, exit codes (13, 15, 137) and removal, the deadline, a planted symlink is not followed, a wrong user fails closed; the outcomes for an injected, an absent (no assignment: no container), a denied and an unproven public answer; no proxy userinfo or token in events, errors or logs. The synthetic forge's answers are NOT real GitHub authorization. | Any real forge, real OneCLI, a real token or the production image. |
-| The rollout canary ([worker lifecycle](worker-lifecycle.spec.md)) | The real OneCLI account and repository. This is the only evidence of production behaviour. | |
+| `assignment_missing` | The lease is for another repository | `env_repository_unavailable` |
+| `forge_denied` | Git reports a 401, a 403 or a denied credential | `env_repository_unreachable` |
+| `network_failure` | Any other git failure, a timeout included | `env_repository_unreachable` |
+| `session_failure` | The probe itself failed | `env_repository_unreachable` |
+
+- The block `error` is `repository preflight <outcome>: <detail>`. The detail is printable,
+  cut to 500 characters, and holds no URL userinfo, proxy value or token.
+- There is no retry: the task is blocked, not failed, and no attempt is spent.
+- A pass proves that the repository can be read through the proxy. It does not prove a
+  credential on a public repository, and it does not prove write access: a task with
+  `repository:write` and a read-only credential finds out when it pushes.
 
 - `env_workspace_missing` is not a preflight check: the channel blocks with it
   when the agent group directory stays missing on the host for 90 s while the
   task is claimed ([stall visibility](stall-visibility.spec.md) 3.7).
-- `env_executor_auth` is the executor probe's reason (below). A worker whose
-  executor passes the probe but is rejected by its provider later reports it with
-  `FAIL (environment):` (3.4).
+- `env_executor_auth` stays reserved: no check sends it. An executor whose provider rejects
+  its credential is reported with `FAIL (environment):` (3.4).
 - `BlockRequest` gains an optional `error` (at most 1,500 characters, redacted by
   the channel like the live log), stored as the task's `error`. A worker may block
   only with an `env_*` reason from `ENV_BLOCK_REASONS` or the reasons it sends
@@ -568,8 +377,8 @@ therefore runs in a bounded, ephemeral, model-free session:
 - A blocked `env_*` task shows in the inbox under its project, as blocked tasks
   already do ([MCP operations](mcp-operations.spec.md) 3.2).
 
-**Executor probe.** The same session machinery runs `argus-delegate EXECUTOR
---auth-probe` as PID 1 for the leased (or pinned) executor, before any model session,
+**Executor probe.** The native worker does not run this probe. `argus-delegate` keeps it as a
+command; the retired channel ran `argus-delegate EXECUTOR --auth-probe` as PID 1 for the leased (or pinned) executor, before any model session,
 with the same deadline, teardown and gateway lease. It runs the delegate's own pre-run
 gates (credential present for that executor, CLI installed: `--version`), then asks the
 provider once whether it accepts the credential: one authenticated `GET .../models`
@@ -744,19 +553,6 @@ evidence the FAIL is posted as the work's own word (`worker_gave_up`; the probe 
   ChatGPT-login `codex` and a Claude login file stay unprobed. OpenCode's explicit
   custom/OpenRouter executor is probed using its gateway contribution; native and
   local OpenCode and the other custom executor routes stay unprobed (3.3.1).
-- Full recovery of a private-repository 404 whose injection is missing is pending a
-  supported OneCLI evidence or rule read (published policy rule or request log for the exact
-  agent). The host-side interface (`InjectionEvidenceSource`) and the bounded re-arm exist and
-  are tested, but production wires no source, so that 404 stays fail-closed
-  (`injection_unverifiable`). The spec moves to `implemented` when such a source is wired.
-- Read-surface check (2026-11-14, read-only GETs against the deployed gateway and the public
-  OneCLI API reference): no source is wired, because no supported read exists here. The
-  documented `GET /agents/{agentId}/effective-credentials` and `GET /org/policy/rules` (and
-  `GET /org/policy/last-publish`) answer `404 Unrecognized request URL` on the deployed
-  gateway, even for a real agent id. The workspace `GET /policy/effective-app-permissions`
-  is not served either. The organization rule and publish reads are not per-agent and need
-  an org key. The public reference lists no request-log or audit read. The task did not
-  scrape the database or try guessed endpoints.
 
 ## Questions
 
