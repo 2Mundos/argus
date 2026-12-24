@@ -2024,6 +2024,43 @@ echo '{"result":"ok","is_error":false}'`,
   assert.equal(JSON.stringify(report).includes(BRIDGE_KEY), false);
 });
 
+test("custom harness: a leased Claude runs on its own proxy route; another executor's lease never counts", async (t) => {
+  const g = gateway(t);
+  const dump = path.join(g.dir, "child-env");
+  g.fake(
+    "claude",
+    `if [ "$1" = "--version" ]; then echo "9.9.9 (Claude Code)"; exit 0; fi
+cat >/dev/null
+env > ${JSON.stringify(dump)}
+echo '{"result":"ok","is_error":false}'`,
+  );
+  const file = path.join(g.dir, "executor-env.json");
+  const lease = {
+    ANTHROPIC_BASE_URL: "http://172.17.0.1:10256/proxy/anthropic",
+    CLAUDE_CODE_OAUTH_TOKEN: "pt-executor",
+  };
+  const run = async (executor) => {
+    fs.writeFileSync(file, JSON.stringify({ executor, env: lease }));
+    const r = await runShell(
+      `${process.execPath} ${stubDriver(g, path.join(g.dir, "no-stub"))} claude --cwd ${g.work} --timeout 20`,
+      claudeToolEnv({ ...g.env, ...customHarnessEnv(), ARGUS_EXECUTOR_ENV_FILE: file }),
+      "do the thing",
+    );
+    return { status: r.status, report: JSON.parse(r.stdout.trim().split("\n").pop()) };
+  };
+  const other = await run("codex");
+  assert.equal(other.status, 78);
+  assert.equal(fs.existsSync(dump), false);
+  const own = await run("claude");
+  assert.equal(own.status, 0, JSON.stringify(own.report));
+  assert.equal(own.report.auth_source, "executor_lease");
+  const child = fs.readFileSync(dump, "utf8");
+  assert.match(child, /^ANTHROPIC_BASE_URL=http:\/\/172\.17\.0\.1:10256\/proxy\/anthropic$/m);
+  assert.match(child, /^CLAUDE_CODE_OAUTH_TOKEN=pt-executor$/m);
+  assert.doesNotMatch(child, /^(ANTHROPIC_AUTH_TOKEN|ARGUS_CUSTOM_HARNESS)=/m);
+  assert.equal(JSON.stringify(own.report).includes("pt-executor"), false);
+});
+
 test("custom harness: other executors never see the bridge either (codex)", async (t) => {
   const s = sandbox(t);
   const dump = path.join(s.dir, "child-env");
