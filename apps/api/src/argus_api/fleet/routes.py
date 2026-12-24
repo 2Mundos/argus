@@ -32,7 +32,8 @@ from fastapi import APIRouter, Path, Query, Request, status
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
-from argus_api.deps import AdminDep, DbDep, ManagerDep, SettingsDep
+from argus_api import auth
+from argus_api.deps import AdminDep, DbDep, ManagerDep, SettingsDep, SupervisorDep
 from argus_api.errors import DomainError, ForbiddenError
 from argus_api.fleet import (
     capabilities,
@@ -245,13 +246,35 @@ async def scale_pool(
     return ScaleResult(pool=service.redact(pool), decision_id=decision_id)
 
 
+class SupervisorTokenIssued(BaseModel):
+    token: str
+
+
+@router.post("/pools/{name}/supervisor/token", status_code=status.HTTP_201_CREATED)
+async def rotate_supervisor_token(
+    name: PoolName, db: DbDep, caller: AdminDep
+) -> SupervisorTokenIssued:
+    """Mint the token of this pool's host supervisor, good for its sync only. The
+    previous one stops working; the secret is shown only in this response."""
+    async with db.write() as tx:
+        host_supervisor.require_worker_pool(await service.get_pool(tx.conn, name))
+        token = await auth.rotate_supervisor_token(tx, name, caller.actor)
+    return SupervisorTokenIssued(token=token)
+
+
+@router.delete("/pools/{name}/supervisor/token", status_code=status.HTTP_204_NO_CONTENT)
+async def revoke_supervisor_token(name: PoolName, db: DbDep, _: AdminDep) -> None:
+    async with db.write() as tx:
+        await auth.revoke_supervisor_token(tx, name)
+
+
 @router.post("/pools/{name}/supervisor/sync")
 async def sync_host_supervisor(
     name: PoolName,
     body: HostSupervisorSyncRequest,
     request: Request,
     db: DbDep,
-    caller: AdminDep,
+    caller: SupervisorDep,
 ) -> HostSupervisorSyncResponse:
     """Host worker supervisor reconciliation sync (host-worker-supervisor.spec.md 3.2)."""
     async with db.write() as tx:

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-12-16
+updated: 2026-12-24
 ---
 
 # Worker Lifecycle and Task Coordination Spec
@@ -584,17 +584,18 @@ instance on the target. `logs()` streams live container logs for the dashboard
 
 Bearer tokens (`argus_boot_…`, `argus_agent_…`), 256-bit random, stored as
 SHA-256 hashes in SQLite. An invalid token is always `401`, never a downgrade to
-anonymous access. Three scopes:
+anonymous access. Four scopes:
 
 | Scope | Can |
 | --- | --- |
 | `worker` | Claim, heartbeat, update/complete/fail/block its own tasks, report progress, ask questions, lease accounts, create subtasks under a task it holds. |
 | `orchestrator` | Everything `worker` can, plus create/cancel/release any task, edit deps of waiting tasks ([task dependencies](task-dependencies.spec.md)) and edit tasks ([task edit](task-edit.spec.md)), draft and publish tasks ([task drafts](task-drafts.spec.md)), answer `orchestrator` decisions, set `desired_replicas` up to `max_replicas`, drain agents. |
+| `supervisor` | One pool's host supervisor: that pool's sync and nothing else ([host worker supervisor](host-worker-supervisor.spec.md) 3.6). |
 | `admin` (human) | Everything, including pool and account definitions, `max_replicas`, killing instances, revoking tokens. |
 
 Every route requires a token except `GET /healthz` and `POST /agents/register`
-(which carries a bootstrap token in its body). Any valid token may read tasks
-and agents. Worker operations (claim, heartbeat, complete/fail/block, leave)
+(which carries a bootstrap token in its body). Any valid token but a supervisor's
+may read tasks and agents. Worker operations (claim, heartbeat, complete/fail/block, leave)
 need an *agent* token, which orchestrators also hold; admin tokens are not
 agents. Workers may create a task only as a subtask of one they currently hold.
 Worker-created subtasks always receive `prompt_trust: worker`, force

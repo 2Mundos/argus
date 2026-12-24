@@ -762,12 +762,9 @@ after merge on a host that has the profile loaded.
 - **Decided Dec 9, 2026 (Pedro): Worker pool policy settings.** No
   `ARGUS_WORKER_*` pool allowlists; Credential Proxy readiness and
   `argus worker setup --native` are enough (Phase 3a added none).
-- **Open: operator preserve on a launcher install.** The API container runs as
-  `nobody` and writes preservations in-process, so on a launcher install it can list
-  the native recovery store but cannot write into the launcher user's store or read
-  a `0700` task workspace. Worker-side checkpoints and restores are not affected. No
-  fix is chosen (run preserve as the host user, or give the API container the
-  launcher's uid).
+- **Decided Dec 24, 2026: operator preserve on a launcher install.** The API container will
+  run with the launcher user's uid; the reasons and what is left to build are in
+  [task workspace recovery](task-workspace-recovery.spec.md) Open items.
 
 # 5. Constraints
 

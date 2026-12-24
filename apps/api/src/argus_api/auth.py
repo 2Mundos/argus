@@ -10,7 +10,12 @@ from uuid import uuid4
 import aiosqlite
 from argus_core.auth import Scope
 
-from argus_api.agents.tokens import ADMIN_PREFIX, hash_token, new_token
+from argus_api.agents.tokens import (
+    ADMIN_PREFIX,
+    SUPERVISOR_PREFIX,
+    hash_token,
+    new_token,
+)
 from argus_api.db import Tx, ts
 from argus_api.errors import (
     ConflictError,
@@ -30,11 +35,14 @@ class Identity:
     scope: Scope
     agent_id: str | None
     label: str | None
+    pool: str | None = None  # a supervisor token's only pool
 
     @property
     def actor(self) -> str:
         if self.agent_id is not None:
             return f"agent:{self.agent_id}"
+        if self.scope is Scope.SUPERVISOR:
+            return f"supervisor:{self.pool}"
         return f"admin:{self.label or self.token_id[:8]}"
 
 
@@ -44,13 +52,13 @@ async def authenticate(
     *,
     now: datetime | None = None,
 ) -> Identity:
-    """Resolve an agent or admin token. Bootstrap, revoked, unknown tokens, and
+    """Resolve an agent, admin or supervisor token. Bootstrap, revoked, unknown tokens, and
     tokens of agents that have ended, all fail."""
     async with conn.execute(
-        "SELECT t.id, t.kind, t.role, t.agent_id, t.label, t.expires_at FROM tokens t"
+        "SELECT t.id, t.kind, t.role, t.agent_id, t.label, t.pool, t.expires_at FROM tokens t"
         " LEFT JOIN agents a ON a.id = t.agent_id"
         " WHERE t.token_hash = ? AND t.revoked_at IS NULL AND ("
-        "  t.kind = 'admin' OR (t.kind = 'agent' AND a.state IN ('active', 'draining')))",
+        "  t.kind IN ('admin', 'supervisor') OR (t.kind = 'agent' AND a.state IN ('active', 'draining')))",
         (hash_token(token),),
     ) as cur:
         row = await cur.fetchone()
@@ -63,7 +71,9 @@ async def authenticate(
         current = now if now is not None else datetime.now(UTC)
         if expires <= current:
             raise UnauthorizedError("token expired", code="token_expired")
-    return Identity(row["id"], Scope(row["role"]), row["agent_id"], row["label"])
+    return Identity(
+        row["id"], Scope(row["role"]), row["agent_id"], row["label"], row["pool"]
+    )
 
 
 # -- admin tokens -------------------------------------------------------------------
@@ -159,6 +169,26 @@ async def revoke_admin_token(tx: Tx, token_id: str) -> None:
         )
     await tx.conn.execute(
         "UPDATE tokens SET revoked_at = ? WHERE id = ?", (ts(tx.now), token_id)
+    )
+
+
+async def rotate_supervisor_token(tx: Tx, pool: str, actor: str) -> str:
+    """The pool's new supervisor token; the one before it stops working."""
+    await revoke_supervisor_token(tx, pool)
+    token = new_token(SUPERVISOR_PREFIX)
+    await tx.conn.execute(
+        "INSERT INTO tokens (id, token_hash, kind, role, pool, created_by, created_at)"
+        " VALUES (?, ?, 'supervisor', 'supervisor', ?, ?, ?)",
+        (str(uuid4()), hash_token(token), pool, actor, ts(tx.now)),
+    )
+    return token
+
+
+async def revoke_supervisor_token(tx: Tx, pool: str) -> None:
+    await tx.conn.execute(
+        "UPDATE tokens SET revoked_at = ?"
+        " WHERE kind = 'supervisor' AND pool = ? AND revoked_at IS NULL",
+        (ts(tx.now), pool),
     )
 
 

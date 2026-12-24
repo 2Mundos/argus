@@ -14,8 +14,10 @@ from argus_core.fleet import (
     HostSupervisorSyncResponse,
     HostWorkerStart,
     HostWorkerStop,
+    Pool,
     PoolStatus,
     RuntimeKind,
+    WorkerOptions,
 )
 
 from argus_api.agents import service as agents
@@ -157,6 +159,15 @@ async def _drain_instance(tx: Tx, instance_id: str, actor: str) -> None:
     await record(tx, actor, "instance", instance_id, "instance.draining")
 
 
+def require_worker_pool(pool: Pool) -> WorkerOptions:
+    if pool.runtime != RuntimeKind.WORKER or pool.worker is None:
+        raise ConflictError(
+            f"pool {pool.name!r} is runtime {pool.runtime.value!r}, not 'worker'",
+            code="not_worker_pool",
+        )
+    return pool.worker
+
+
 async def sync(
     tx: Tx,
     pool_name: str,
@@ -171,11 +182,7 @@ async def sync(
     from argus_api.fleet.reconciler import confirm_terminated
 
     pool = await fleet.get_pool(tx.conn, pool_name)
-    if pool.runtime != RuntimeKind.WORKER or pool.worker is None:
-        raise ConflictError(
-            f"pool {pool_name!r} is runtime {pool.runtime.value!r}, not 'worker'",
-            code="not_worker_pool",
-        )
+    options = require_worker_pool(pool)
 
     now = ts(tx.now)
     await tx.conn.execute(
@@ -214,7 +221,7 @@ async def sync(
                 "UPDATE instances SET state = 'running', provider_ref = ?,"
                 " running_at = ?, last_error = NULL, agent_image = ?"
                 " WHERE id = ?",
-                (ref, now, pool.worker.agent_image, inst_id),
+                (ref, now, options.agent_image, inst_id),
             )
             await record(tx, actor, "instance", inst_id, "instance.running")
 
@@ -268,7 +275,7 @@ async def sync(
                     now,
                     worker_name,
                     pool.image,
-                    pool.worker.agent_image,
+                    options.agent_image,
                 ),
             )
             await record(
@@ -290,11 +297,11 @@ async def sync(
                     slot=slot,
                     agent_name=worker_name,
                     bootstrap_token=issued.token,
-                    agent_image=pool.worker.agent_image,
-                    workspaces_root=pool.worker.workspaces_root,
-                    checkpoint_dir=pool.worker.checkpoint_dir,
-                    workspace_recovery_dir=pool.worker.workspace_recovery_dir,
-                    keep_alive=pool.worker.keep_alive,
+                    agent_image=options.agent_image,
+                    workspaces_root=options.workspaces_root,
+                    checkpoint_dir=options.checkpoint_dir,
+                    workspace_recovery_dir=options.workspace_recovery_dir,
+                    keep_alive=options.keep_alive,
                 )
             )
     elif len(active) > desired:

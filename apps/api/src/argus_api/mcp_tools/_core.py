@@ -104,7 +104,7 @@ MANAGERS = frozenset({Scope.ORCHESTRATOR, Scope.ADMIN})
 ADMINS = frozenset({Scope.ADMIN})
 
 
-ANYONE = frozenset(Scope)
+ANYONE = MANAGERS | WORKERS
 
 
 audiences: dict[str, frozenset[Scope]] = {}

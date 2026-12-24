@@ -695,6 +695,24 @@ native_provision_pool() {
 	printf '%s' "$tok"
 }
 
+# The supervisor's own token, good for the native pool's sync only
+# (host-worker-supervisor.spec.md 3.6). Prints it; the previous one stops working.
+# An Argus release without the endpoint gets the admin token, as it always did.
+native_supervisor_token() {
+	res=$(curl -sS -w '\n%{http_code}' -X POST -H "Authorization: Bearer $1" \
+		"http://127.0.0.1:$ARGUS_PORT/api/pools/native/supervisor/token" 2>/dev/null || true)
+	code=$(printf '%s\n' "$res" | tail -n 1)
+	case $code in
+	2??)
+		tok=$(printf '%s' "$res" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+		[ -n "$tok" ] || die "the supervisor token response had no token"
+		printf '%s' "$tok"
+		;;
+	404 | 405) printf '%s' "$1" ;;
+	*) die "could not create the worker supervisor token (HTTP ${code:-000})" ;;
+	esac
+}
+
 # Codex needs the bwrap sandbox profile on the agent container (native-worker.spec.md 3.9).
 # Prints the absolute seccomp path of the running release when the extracted file
 # validates; otherwise prints the reason and fails. Never a partial profile.
@@ -741,7 +759,8 @@ native_worker_start() {
 	if [ "$worker_bin" = "$(native_venv)/bin/argus-worker" ] && [ "$(native_venv_version "$(native_venv)")" != "${ARGUS_VERSION#v}" ]; then
 		die "the worker venv $(native_venv) is version '$(native_venv_version "$(native_venv)")', not ${ARGUS_VERSION#v}; run \`argus up\` to rebuild it from the ${ARGUS_VERSION} release"
 	fi
-	sup_tok=$(native_provision_pool "$explicit_count")
+	admin_tok=$(native_provision_pool "$explicit_count")
+	sup_tok=$(native_supervisor_token "$admin_tok")
 	wenv=$ARGUS_HOME/worker-supervisor.env
 	wlog=$ARGUS_HOME/worker-supervisor.log
 	wdir=$ARGUS_HOME/workers
@@ -1540,6 +1559,8 @@ worker_remove() {
 				-H "Authorization: Bearer $tok" -H "Content-Type: application/json" \
 				-d '{"desired_replicas":0,"force":true}' \
 				"http://127.0.0.1:$ARGUS_PORT/api/pools/native/scale" 2>/dev/null || true
+			curl -sS -o /dev/null -X DELETE -H "Authorization: Bearer $tok" \
+				"http://127.0.0.1:$ARGUS_PORT/api/pools/native/supervisor/token" 2>/dev/null || true
 		fi
 	fi
 	ARGUS_WORKERS=0

@@ -441,6 +441,15 @@ if url.endswith("/scale"):
     else:
         print("{}")
     sys.exit(0)
+if url.endswith("/api/pools/native/supervisor/token"):
+    method = sys.argv[sys.argv.index("-X") + 1]
+    code = s.get("supervisor_token_status", "201")
+    s.setdefault("api_calls", []).append([method, "/api/pools/native/supervisor/token"])
+    save()
+    if method == "POST":
+        print(json.dumps({"token": "argus_sup_fake"} if code == "201" else {"detail": "x"}))
+        print(code, end="")
+    sys.exit(0)
 if "/api/pools/" in url:
     name = url.rsplit("/api/pools/", 1)[1]
     if s.get("put_fails") == "all" or (s.get("put_fails") and name.endswith("-native")):
@@ -1686,7 +1695,8 @@ def test_native_worker_setup_configures_proxy_pool_and_process(env: Env) -> None
         assert captured.is_file(), (env.home / "worker-supervisor.log").read_text()
         worker_env = json.loads(captured.read_text())
         assert worker_env["_ARGV"] == ["supervisor"]
-        assert worker_env["ARGUS_SUPERVISOR_TOKEN"]
+        assert worker_env["ARGUS_SUPERVISOR_TOKEN"] == "argus_sup_fake"
+        assert "argus_admin_generated" not in worker_env.values()
         assert worker_env["ARGUS_POOL_NAME"] == "native"
         assert worker_env["ARGUS_WORKERS_DIR"] == str(env.home / "workers")
 
@@ -1701,6 +1711,27 @@ def test_native_worker_setup_configures_proxy_pool_and_process(env: Env) -> None
         _stop_fake_worker(env)
         stopped_status = env.run("worker", "status")
         assert "Supervisor:    stopped" in stopped_status.stdout
+    finally:
+        _stop_fake_worker(env)
+
+
+@pytest.mark.parametrize(("status", "ok"), [("404", True), ("500", False)])
+def test_only_a_release_without_supervisor_tokens_gets_the_admin_token(
+    env: Env, status: str, ok: bool
+) -> None:
+    env.install("v0.8.0")
+    env.state["supervisor_token_status"] = status
+    _install_fake_argus_worker(env)
+    try:
+        r = env.run("worker", "setup", "--native", "-y", ok=ok)
+        written = env.home / "worker-supervisor.env"
+        if ok:
+            assert (
+                "ARGUS_SUPERVISOR_TOKEN='argus_admin_generated'" in written.read_text()
+            )
+        else:
+            assert "supervisor token (HTTP 500)" in r.stderr
+            assert not written.exists()
     finally:
         _stop_fake_worker(env)
 

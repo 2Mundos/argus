@@ -27,7 +27,7 @@ def get_secrets(request: Request) -> SecretStore:
     return request.app.state.secrets
 
 
-async def get_caller(
+async def get_token_identity(
     request: Request,
     db: Annotated[Database, Depends(get_db)],
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
@@ -43,6 +43,27 @@ async def get_caller(
         else identity.scope.value
     )
     return identity
+
+
+def get_caller(
+    identity: Annotated[Identity, Depends(get_token_identity)],
+) -> Identity:
+    """The caller of every route but the supervisor sync, which alone takes a
+    supervisor token."""
+    if identity.scope is Scope.SUPERVISOR:
+        raise ForbiddenError("a supervisor token only works on its own pool's sync")
+    return identity
+
+
+def require_supervisor(
+    name: str, identity: Annotated[Identity, Depends(get_token_identity)]
+) -> Identity:
+    """An admin, or the supervisor token of the pool named in the path."""
+    if identity.scope is Scope.ADMIN or (
+        identity.scope is Scope.SUPERVISOR and identity.pool == name
+    ):
+        return identity
+    raise ForbiddenError(f"requires scope admin or the supervisor token of {name}")
 
 
 def require(*scopes: Scope):
@@ -78,3 +99,4 @@ AgentDep = Annotated[str, Depends(require_agent)]
 TokenDep = Annotated[str | None, Depends(bearer_token)]
 ManagerDep = Annotated[Identity, require(Scope.ORCHESTRATOR, Scope.ADMIN)]
 AdminDep = Annotated[Identity, require(Scope.ADMIN)]
+SupervisorDep = Annotated[Identity, Depends(require_supervisor)]

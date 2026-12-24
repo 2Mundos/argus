@@ -390,6 +390,96 @@ def test_mcp_manages_a_worker_pool_cleanly(client: TestClient) -> None:
     assert gone == {"deleted": True, "name": "nw"}
 
 
+def test_a_supervisor_token_works_on_its_own_pools_sync_only(
+    client: TestClient,
+) -> None:
+    for name in ("nw", "other"):
+        client.put(f"/api/pools/{name}", json=body(), headers=ADMIN).raise_for_status()
+    client.put(
+        "/api/pools/dk", json=body(runtime="plain", worker=None), headers=ADMIN
+    ).raise_for_status()
+
+    def mint(pool: str, headers: dict = ADMIN):
+        return client.post(f"/api/pools/{pool}/supervisor/token", headers=headers)
+
+    def sync(pool: str, headers: dict) -> int:
+        doc = {"node_id": "host-a", "children": []}
+        url = f"/api/pools/{pool}/supervisor/sync"
+        return client.post(url, json=doc, headers=headers).status_code
+
+    assert mint("dk").status_code == 409
+    assert mint("gone").status_code == 404
+    token = mint("nw").json()["token"]
+    mine = {"Authorization": f"Bearer {token}"}
+    assert sync("nw", mine) == 200
+    assert sync("other", mine) == 403
+    # Everything else is closed, whatever scope the route asks for.
+    for method, path in (
+        ("GET", "/api/tasks"),
+        ("GET", "/api/pools"),
+        ("GET", "/api/admin/tokens"),
+        ("POST", "/api/tasks/claim"),
+        ("POST", "/api/pools/nw/supervisor/token"),
+    ):
+        assert client.request(method, path, headers=mine).status_code == 403, path
+    assert rpc(client, token, "tools/list", {})["tools"] == []
+
+    # A new token replaces the old one, of this pool only; revoking ends it.
+    other = {"Authorization": f"Bearer {mint('other').json()['token']}"}
+    renewed = {"Authorization": f"Bearer {mint('nw').json()['token']}"}
+    assert [sync("nw", h) for h in (mine, renewed)] == [401, 200]
+    revoked = client.delete("/api/pools/nw/supervisor/token", headers=ADMIN)
+    assert revoked.status_code == 204
+    assert sync("nw", renewed) == 401
+    assert sync("other", other) == 200
+    # It never counts as an admin: the last one still cannot be revoked.
+    (admin,) = client.get("/api/admin/tokens", headers=ADMIN).json()
+    last = client.post(f"/api/admin/tokens/{admin['id']}/revoke", headers=ADMIN)
+    assert last.status_code == 409
+
+
+async def test_0112_keeps_every_token(tmp_path: Path) -> None:
+    path, migrations = tmp_path / "argus.db", load_migrations()
+    db = await Database.open(
+        path, migrations=[m for m in migrations if m.version < 112]
+    )
+    columns = (
+        "id, token_hash, kind, role, label, agent_id, instance_id, created_by,"
+        " created_at, expires_at, used_at, revoked_at"
+    )
+    t = "2026-12-01T00:00:00+00:00"
+    rows = [
+        (
+            "a",
+            "h1",
+            "admin",
+            "admin",
+            "initial",
+            None,
+            None,
+            "system",
+            t,
+            None,
+            None,
+            t,
+        ),
+        ("b", "h2", "bootstrap", "worker", None, None, "i", "admin:x", t, t, t, None),
+    ]
+    async with db.write() as tx:
+        await tx.conn.executemany(
+            f"INSERT INTO tokens ({columns}) VALUES ({', '.join('?' * 12)})",
+            rows,
+        )
+    await db.close()
+    db = await Database.open(path)
+    async with (
+        db.read() as conn,
+        conn.execute(f"SELECT {columns} FROM tokens ORDER BY id") as cur,
+    ):
+        assert [tuple(r) for r in await cur.fetchall()] == rows
+    await db.close()
+
+
 def test_worker_options_have_no_length_limit_and_keep_repositories_strict() -> None:
     WorkerOptions(workspaces_root="/" + "x" * 200, agent_image="a:1")
     with pytest.raises(ValidationError):
