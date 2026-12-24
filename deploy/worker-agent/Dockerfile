@@ -22,9 +22,9 @@ RUN sh /tmp/install-kubectl.sh && rm -f /tmp/install-kubectl.sh && command -v ku
 # gitleaks, pinned and checksum verified (argus-task deliver runs gitleaks on every repo).
 COPY --chmod=0755 install-gitleaks.sh /tmp/install-gitleaks.sh
 RUN sh /tmp/install-gitleaks.sh && rm -f /tmp/install-gitleaks.sh && test "$(gitleaks version)" = "8.30.1"
-# uv as a standalone binary.
-RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh \
- && command -v uv && uv --version
+# uv as a standalone binary, pinned and checksum verified.
+COPY --chmod=0755 install-uv.sh /tmp/install-uv.sh
+RUN sh /tmp/install-uv.sh && rm -f /tmp/install-uv.sh && command -v uv
 # Coding CLIs. claude, codex and opencode are pinned npm packages (versions from
 # deploy/worker-agent/engines/engine-pins.sh, passed by build.sh); the rest are checksummed
 # downloads. No Copilot CLI (deferred, spec 3.4). dsh only with --build-arg ARGUS_DSH_ENABLED=true.

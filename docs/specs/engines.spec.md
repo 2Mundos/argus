@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-12-16
+updated: 2026-12-24
 ---
 
 # Engines, executors and the local model
@@ -326,7 +326,7 @@ In scope:
   `argus-worker-agent` Dockerfile (`deploy/worker-agent/Dockerfile`, `build.sh`),
   CLI version pins (`deploy/worker-agent/engines/engine-pins.sh`), engine
   installers (`install-cursor-agent.sh`, `install-agy.sh`, `install-muse.sh`,
-  `install-dsh.sh`, `install-gitleaks.sh`, `install-kubectl.sh`),
+  `install-dsh.sh`, `install-gitleaks.sh`, `install-kubectl.sh`, `install-uv.sh`),
   `argus-delegate.mjs` and its tests in `packages/worker-tools/engines/`,
   `smoke.sh`, and the tools layer (`Dockerfile.tools-layer`,
   `apply-tools-layer.sh`, probed offline as uid 1000 by

@@ -20,7 +20,7 @@ cp -p "$tools"/engines/*.mjs "$tools"/engines/*.json "$tools"/engines/{command_g
   "$tools/security/argus-codex-worker.apparmor" "$tools/security/argus-codex-worker.seccomp.json" "$ctx/"
 mkdir -p "$ctx/git-hooks"
 cp -p "$tools/engines/git-hooks/commit-msg" "$ctx/git-hooks/"
-cp -p "$eng"/{probe-managed-settings,install-kubectl,install-gitleaks,install-cursor-agent,install-agy,install-muse,argus-worker-login-path}.sh \
+cp -p "$eng"/{probe-managed-settings,install-kubectl,install-gitleaks,install-uv,install-cursor-agent,install-agy,install-muse,argus-worker-login-path}.sh \
   "$eng/install-dsh.sh" "$eng"/argus-oom-priority.sh "$eng"/argus-cpu-count.sh "$eng"/argus-cpu-count.cjs \
   "$eng"/argus-cpu-count-sitecustomize.py "$ctx/"
 docker build -f "$here/Dockerfile" \

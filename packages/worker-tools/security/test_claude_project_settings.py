@@ -12,7 +12,9 @@ Without that image it is skipped; the other tests only keep the probe itself hon
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -35,6 +37,26 @@ def test_probe_runs_the_native_adapters_command_line() -> None:
     assert probe.command_line(env) == (*probe.ARGV, "--settings", route_settings(env))
     assert probe.ROUTE_ENV == ROUTE_ENV
     assert ClaudeEngine().command(run).argv == probe.command_line({})
+
+
+def test_a_delegated_claude_gets_the_same_route_pin() -> None:
+    delegate = Path(__file__).parents[1] / "engines" / "argus-delegate.mjs"
+    env = {"ANTHROPIC_BASE_URL": "http://proxy", "NO_PROXY": "localhost"}
+    script = (
+        f"import {{ buildCommand }} from {json.dumps(delegate.as_uri())};"
+        f"const build = (readOnly) => buildCommand('claude', {{ cwd: '/w', readOnly }},"
+        f" {json.dumps(env)}).args;"
+        "console.log(JSON.stringify([build(true), build(false)]));"
+    )
+    done = subprocess.run(  # noqa: S603 -- fixed argv
+        ["node", "--input-type=module", "-e", script],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for args in json.loads(done.stdout):
+        pinned = json.loads(args[args.index("--settings") + 1])
+        assert pinned == json.loads(route_settings(env))
 
 
 def test_only_an_argus_denial_of_a_command_that_never_ran_passes() -> None:
@@ -73,6 +95,6 @@ def test_only_an_argus_denial_of_a_command_that_never_ran_passes() -> None:
 def test_the_image_keeps_the_command_guard_under_repository_settings() -> None:
     code, report = probe.run_image(IMAGE)
     cases = report.get("cases", {})
-    assert set(cases) == set(probe.CASES), report
+    assert set(cases) == set(probe.RUNS), report
     assert {name: c["problems"] for name, c in cases.items() if c["problems"]} == {}
     assert code == probe.EXIT_PASSED
