@@ -3,16 +3,16 @@
 An `Engine` knows one CLI: its credential wiring, its command line and how to read
 its output. `EngineSession` is the `Session` the loop drives. A turn is one
 `docker exec` of the CLI; a steer or a lease swap starts the next turn, resumed on
-the engine's own session id where the CLI has one. The session derives only
-`complete`, `fail` and `quota`: asks, blocks and progress come with the relays
-(phase 3d), so the engine's final message is the result summary.
+the engine's own session id where the CLI has one. The session derives `complete`,
+`fail` and `quota` from a turn, and `ask` when its final reply is a question
+(docs/specs/worker-questions.spec.md).
 """
 
 import asyncio
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
@@ -23,8 +23,10 @@ from argus_core.accounts import (
     proxy_lease_has_raw_credential,
 )
 from argus_core.continuation import ChecklistReport, ItemStatus
+from argus_core.decisions import Ask
 from argus_core.execution_chains import NO_DELEGATION_HARNESSES
 from argus_core.quota import QuotaHit
+from argus_core.redact import redact
 from argus_core.tasks import ClaimedTask, TaskResult
 from pydantic import ValidationError
 
@@ -34,7 +36,7 @@ from argus_worker.runner import DockerError
 from argus_worker.sessions.base import Directive, Reporter, SessionContext
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.failures import STRUCTURED_AGY_AUTH_REASON, json_objects
-from argus_worker.sessions.livelog import FORMATTERS, LiveLines
+from argus_worker.sessions.livelog import FORMATTERS, LiveLines, env_secrets
 from argus_worker.sessions.usage import Usage, engine_usage_record
 from argus_worker.sessions.wiring import Wiring, WiringError
 
@@ -307,12 +309,9 @@ def _is_envelope(obj: object) -> bool:
     )
 
 
-def parse_completion(text: str) -> Completion:
-    """The summary, checklist and `data` of a final reply: the last completion object in
-    `text`. Anything else (prose, broken JSON, an invalid checklist entry) reports
-    nothing: neither a status nor an outcome is ever inferred from prose."""
+def _json_objects_in(text: str) -> Iterator[Any]:
+    """The outermost JSON objects a reply holds, in order."""
     dec = json.JSONDecoder()
-    found: dict[str, Any] | None = None
     i = text.find("{")
     while i != -1:
         try:
@@ -320,9 +319,18 @@ def parse_completion(text: str) -> Completion:
         except ValueError:
             i = text.find("{", i + 1)
             continue
+        yield obj
+        i = text.find("{", end)
+
+
+def parse_completion(text: str) -> Completion:
+    """The summary, checklist and `data` of a final reply: the last completion object in
+    `text`. Anything else (prose, broken JSON, an invalid checklist entry) reports
+    nothing: neither a status nor an outcome is ever inferred from prose."""
+    found: dict[str, Any] | None = None
+    for obj in _json_objects_in(text):
         if _is_envelope(obj):
             found = obj
-        i = text.find("{", end)
     if found is None:
         return Completion(text)
     data = found.get("data")
@@ -336,6 +344,84 @@ def parse_completion(text: str) -> Completion:
     summary = found.get("summary")
     return Completion(
         summary if isinstance(summary, str) and summary else text, reports, data
+    )
+
+
+QUESTION_FORM = (
+    '`{"question": {"text": "...", "options": ["...", "..."], '
+    '"category": "decision|assistance", "resource": "..."}}`'
+)
+# The kind of an independent review: its parent waits for it, so it is not offered questions.
+_REVIEW_KIND = "code_review"
+QUESTION_RULES = (
+    "To ask a question, end your turn with this JSON object instead of a completion: "
+    f"{QUESTION_FORM}. Only `text` is required, and it must make sense without this "
+    "session. The answer arrives as your next message.\n"
+    "- First settle what the task, its clarifications, the repository and your tools can "
+    "settle.\n"
+    "- Ask for a decision only when it changes scope, cost or permission and a wrong guess "
+    "is expensive to undo. Otherwise choose, and state the choice in your summary.\n"
+    "- Ask for `assistance` when a tool, credential or service is missing; `resource` "
+    "names it (`pr-merge` for a pull request that only needs merging).\n"
+    "- Never ask whether to run a gate, accept a partial result or verify merged work.\n"
+    "- Put everything into one question, and commit or save your work first."
+)
+
+# Questions an attempt may send, repeats included: the brake on a loop of questions.
+MAX_QUESTIONS = 5
+QUESTION_LIMIT_GUIDANCE = (
+    f"[Argus] Your question was not sent: this attempt already asked {MAX_QUESTIONS}. Do "
+    "not ask again: decide on your own and state the choice in your summary, or finish and "
+    "report the acceptance items it affects as `pending`."
+)
+
+
+def parse_question(
+    text: str, attempt: int, secrets: tuple[str, ...] = ()
+) -> Ask | str | None:
+    """The question a final reply ends with, redacted; why it cannot be sent, as text; or
+    None when the reply's last envelope is not a question."""
+    asked: object = None
+    for obj in _json_objects_in(text):
+        if isinstance(obj, dict) and isinstance(obj.get("question"), (dict, str)):
+            asked = obj["question"]
+        elif _is_envelope(obj):
+            asked = None
+    if asked is None:
+        return None
+    if not isinstance(asked, dict):
+        return "`question` must be an object"
+
+    def clean(value: object) -> object:
+        return redact(value, secrets).strip() if isinstance(value, str) else value
+
+    options = asked.get("options") or None
+    if isinstance(options, list):
+        options = [clean(o) for o in options]
+    category = asked.get("category") or "decision"
+    try:
+        return Ask.model_validate(
+            {
+                "attempt": attempt,
+                "question": clean(asked.get("text")),
+                "options": options,
+                "category": category,
+                "resource": (clean(asked.get("resource")) or None)
+                if category == "assistance"
+                else None,
+            }
+        )
+    except ValidationError as err:
+        first = err.errors(include_input=False, include_url=False)[0]
+        name = "text" if first["loc"][0] == "question" else first["loc"][0]
+        return f"`{name}`: {first['msg']}"
+
+
+def invalid_question_guidance(why: str) -> str:
+    return (
+        f"[Argus] Your question was not sent: {why}. To ask it, reply again in this same "
+        f"attempt ending with {QUESTION_FORM}; `text` is required and `options` needs two "
+        "or more entries. If you are not asking, reply again with your completion."
     )
 
 
@@ -384,6 +470,11 @@ def delegation_lines(task: ClaimedTask, harness: str | None) -> list[str]:
         executor = task.executor_model.executor if task.executor_model else None
     if executor is None:
         return []
+    blocked = (
+        "end by saying what blocked it."
+        if task.kind == _REVIEW_KIND
+        else "ask for assistance and name the executor."
+    )
     return [
         f"This task runs on a delegated executor, {executor}. Do its investigation, coding and "
         "review through the delegate, not yourself and not by calling that CLI directly:\n"
@@ -393,7 +484,7 @@ def delegation_lines(task: ClaimedTask, harness: str | None) -> list[str]:
         "tool timeout longer than `--timeout`, and wait for it. Its last output line is a "
         "JSON report. You write its prompt, check its result, run the gates, commit and "
         "deliver. If the report says `blocked`, do not switch executor and do not do the "
-        "work yourself: end by saying what blocked it."
+        f"work yourself: {blocked}"
     ]
 
 
@@ -408,6 +499,7 @@ def build_prompt(task: ClaimedTask, harness: str | None = None) -> str:
         ),
         *delivery_contract_lines(task),
         *delegation_lines(task, harness),
+        *([] if task.kind == _REVIEW_KIND else [QUESTION_RULES]),
         f"# {task.title}",
         task.spec,
     ]
@@ -472,6 +564,9 @@ class EngineSession:
         self._last_prompt = ""
         self._agy_auth_retried = False
         self._checklist_guided = False
+        self._question_guided = False
+        self._questions = 0  # sent in this attempt
+        self._limit_told = False
         self._noop_guided = 0
         # The live log lines of the turns; the live log relay takes them (hooks.py).
         self.live = LiveLines()
@@ -831,6 +926,8 @@ class EngineSession:
             self._end_harness("failed")
             self._out.put_nowait(Directive("fail", o.text, reason="provider_failure"))
         elif o.kind == "complete":
+            if self._handle_question(o.text):
+                return
             done = parse_completion(o.text)
             if not done.checklist and (open_ids := self._unguided_open_ids()):
                 self._checklist_guided = True
@@ -873,6 +970,46 @@ class EngineSession:
                     execution_reason=o.execution_reason,
                 )
             )
+
+    def _handle_question(self, text: str) -> bool:
+        """Send the question a reply ends with, or say why not. False: the reply is not
+        a question, or its question was unusable twice, and is read as a completion."""
+        asked = parse_question(text, self.task.attempt, env_secrets(self.env))
+        if asked is None:
+            return False
+        if isinstance(asked, str):
+            if self._question_guided:
+                return False
+            self._question_guided = True
+            guidance = invalid_question_guidance(asked)
+        elif self._questions < MAX_QUESTIONS:
+            self._questions += 1
+            self._out.put_nowait(
+                Directive(
+                    "ask",
+                    asked.question,
+                    options=tuple(asked.options or ()),
+                    category=asked.category,
+                    resource=asked.resource,
+                )
+            )
+            return True
+        elif not self._limit_told:
+            self._limit_told = True
+            guidance = QUESTION_LIMIT_GUIDANCE
+        else:
+            self._end_harness("failed")
+            self._out.put_nowait(
+                Directive(
+                    "fail",
+                    f"asked again after the limit of {MAX_QUESTIONS} questions per attempt",
+                    reason="worker_fail",
+                )
+            )
+            return True
+        self._pending.append(guidance)
+        self._launch(self._take_pending())
+        return True
 
     def _claims_noop(self, done: Completion) -> bool:
         """A no-op the server may accept (task deliverable spec 3.4.1); it refuses any

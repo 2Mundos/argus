@@ -838,7 +838,8 @@ The same object carries the worker's structured output in `data`, for every engi
 with or without a checklist: a no-op marker, a routine's findings, a review verdict,
 `review_responses`, a held PR's `head_sha`. The worker takes the last JSON object of the
 reply that has a `checklist` array, or a `data` object next to a `summary` string; other
-JSON the reply quotes is not a report. It forwards `data` as written and the server
+JSON the reply quotes is not a report. A last object with a `question` is a question, not a
+completion ([worker questions](worker-questions.spec.md) 3.1). It forwards `data` as written and the server
 validates it. An invalid checklist does not discard `data`, and the checklist guidance
 turn asks for `data` again, since the new reply replaces the old one. The PR URLs of a
 completion are read from the whole reply, not only from its `summary`.
@@ -1117,7 +1118,8 @@ A task has a named executor when its chain entry is `paired` or it carries an
   attempt has a kubeconfig ([integrations](integrations.spec.md) 3.6). A missing policy file
   ends the delegate with `model_policy_invalid`; it never falls back to the image defaults.
 - **Prompt.** Only a task with a named executor is told to delegate, with the exact
-  command, and not to do the work itself when the delegate reports `blocked`. An executor
+  command. When the delegate reports `blocked`, it does not do the work itself: it asks for
+  assistance and names the executor (an independent review ends and says what blocked it). An executor
   account that merely came with the lease leaves the prompt unchanged.
 - **Not from a Codex or Muse harness.** Each runs shell commands in its own sandbox. Codex's
   has no network by design ([Codex sandbox profile](codex-sandbox-profile.spec.md)), so an

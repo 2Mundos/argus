@@ -8,14 +8,10 @@ updated: 2026-12-24
 
 # 1. Purpose and Scope
 
-A native worker cannot ask. The path exists end to end: `POST /api/tasks/{id}/ask` opens a
-decision and pauses the claim in place ([session continuity](session-continuity.spec.md)
-3.2), the worker loop delivers an `ask` directive and waits, and the answer returns as a
-steer. But no native engine ever emits that directive, and no prompt says that a question
-is possible. NanoClaw had `ASK:` and `ASSIST:` lines, which went away with it.
-
-So an agent that needs a decision guesses, or ends its turn with the question in prose. That
-prose is taken as the final reply, and the task completes with the question unread.
+A native worker asks through `POST /api/tasks/{id}/ask`, which opens a decision and pauses
+the claim in place ([session continuity](session-continuity.spec.md) 3.2). The answer returns
+as a steer. An agent that cannot ask guesses, or ends its turn with the question in prose,
+which is taken as the final reply: the task completes with the question unread.
 
 This spec gives every native harness one way to ask, the rules for when to use it, and what
 the worker does with a question that Argus refuses.
@@ -56,8 +52,9 @@ tool time limits.
 - The last envelope in the reply decides. An object with a `question` is a question even
   when it also has a `checklist` or `data`; both are ignored, because a task that waits for an
   answer is not complete.
-- An object whose `question` has no usable `text` gets one guidance turn with the exact form.
-  A second one is handled as the reply it would be without `question`.
+- A `question` that `/ask` would refuse (no `text`, a single option, not an object) gets one
+  guidance turn per attempt that names the problem and the exact form. A second one is
+  handled as the reply it would be without `question`.
 - If a steer is waiting when the turn ends, the agent gets the steer first and the question is
   not sent: the steer may already answer it. The agent asks again if it does not.
 
@@ -68,14 +65,15 @@ Every task prompt gets the form above and these rules, in a few lines:
 - First settle what the task, its clarifications, the repository and its tools can settle.
 - Ask for a decision only when the choice changes scope, cost or permission, and a wrong guess
   would be expensive to undo. Otherwise choose, and state the choice in the summary.
-- Ask for assistance when a tool, credential or service is missing.
+- Ask for assistance when a tool, credential or service is missing. A pull request that only
+  needs merging has the resource `pr-merge`, so that a merge elsewhere closes the question
+  ([task delivery](task-delivery.spec.md) 3.7).
 - Never ask whether to run a gate, accept a partial result, or verify merged work.
 - Put everything into one question, with options when the choices are known, and commit or
   save work in progress first.
 
-The delegation prompt (native worker 3.15) changes its last sentence: when `argus-delegate`
-reports `blocked`, the harness asks for assistance and names the executor, instead of ending
-with a summary that reads as a completion.
+When `argus-delegate` reports `blocked`, the delegation prompt (native worker 3.15) tells the
+harness to ask for assistance and name the executor. A summary would read as a completion.
 
 An independent review is the exception. Its parent waits for it, so its prompt does not
 offer questions, and an unclear point becomes a finding.
@@ -107,7 +105,7 @@ in 3.5.
 
 An attempt may ask five questions, repeated ones included. The next one is not sent: the agent
 is told to decide on its own, or to finish and report the affected acceptance items as
-`pending`. If its next reply is a question again, the attempt fails as `worker_fail`. The
+`pending`. If it asks once more, the attempt fails as `worker_fail`. The
 limit stops a loop of questions; it is a constant, not a setting.
 
 ## 3.6 An unanswered question gives the worker back
@@ -142,32 +140,25 @@ None. The owner decided 3.6 and 3.7 on 2026-12-24.
 
 # 6. Implementation Consequences
 
-- `sessions/engine.py`: read the envelope, send the guidance turn, emit a redacted
-  `Directive("ask", ...)`, add the rules to `build_prompt`, and count questions per attempt.
+- `sessions/engine.py`: `parse_question` reads the envelope, validates it with the API's own
+  `Ask` model and redacts it. `EngineSession` sends the guidance turns, counts the questions
+  and emits `Directive("ask", ...)`. `build_prompt` adds the rules.
 - The release in 3.6: the server already turns any requeue of a claim paused on a
   question into `blocked` with the decision still open. What is missing is a truthful reason:
   a worker can only report `session_lost` today. The new reason must not use up one of the
   task's attempts. This is the only part that changes the API.
-- Specs updated in the same change: native worker 3.10 and 3.15, session continuity 3.2 (which
-  still describes the NanoClaw channel), and worker lifecycle 3.10, which still says that a
-  question always blocks the task and releases its lease.
 - No schema, MCP or dashboard change. The task views already show a claim that waits for
   an answer, and the inbox already answers it.
 
-Tests, each at the lowest layer that fails today: envelope parsing (question, question with
-checklist, missing text, quoted JSON), one engine session from question to resumed turn, one
-fresh-session engine, the limit, a steer that arrives before the question is sent, and the
-release after the hold with its attempt count.
-
 ## Open items
 
-- The question envelope, the prompt rules, redaction and the limit per attempt (3.1, 3.2, 3.5).
-  Until they are built no native engine asks.
-- The release after 30 minutes and its reason in the API (3.6). It should be ready before a
-  release that includes the item above, because until then an unanswered question holds its
-  worker without a limit.
+- The release after 30 minutes and its reason in the API (3.6). Until then an unanswered
+  question holds its worker without a limit, so it should be ready before a release that
+  includes the questions.
 
 ## Verification boundary
 
-Built: the `already_answered` row of 3.4, covered by `test_loop.py`. The pause and the answer
-steer are covered by the session continuity and loop tests. No engine emits `ask` yet.
+`test_native_question.py` covers the envelope, redaction, both guidance turns, the limit, a
+waiting steer, the prompt and an engine without sessions, with a stand-in engine.
+`test_loop.py` covers the pause, the answer steer and 3.4. Whether real models follow the
+rules in 3.2 has not been measured.

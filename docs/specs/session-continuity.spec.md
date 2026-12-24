@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-30
-updated: 2026-12-08
+updated: 2026-12-24
 ---
 
 # Session continuity: one attempt stays one session
@@ -94,12 +94,12 @@ answering that decision clears the pause.
 
 | Reason | Who sets it | What clears it |
 | --- | --- | --- |
-| `ask` | `POST /tasks/{id}/ask` (`ASK` or `ASSIST`) when the assignee declares `features: ["steer"]` | answering the pausing decision (`pause_decision_id`), or Argus auto-closing that `ASSIST: pr-merge` when the PR merges elsewhere, injecting the answer as an internal steer |
+| `ask` | `POST /tasks/{id}/ask` (a decision or an assistance question; a native worker's comes from its [final reply](worker-questions.spec.md)) when the assignee declares `features: ["steer"]` | answering the pausing decision (`pause_decision_id`), or Argus auto-closing that `pr-merge` assistance question when the PR merges elsewhere, injecting the answer as an internal steer |
 | `quota` | quota classification on a legacy claim, or on an execution chain with no admissible next account or alternative, when the assignee declares `features: ["steer"]` | `pause_account_id` becoming `available` again (`accounts.recover`, admin re-enable, or secrets reload), injecting a quota-cleared internal steer |
 
 **Timers and leases while paused:**
 
-- **Lease safety net.** The NanoClaw host remains alive and continues its 30 s
+- **Lease safety net.** The worker keeps the container and continues its 30 s
   heartbeats. As a safety net (matching `renew_paused_disk`), the reaper extends
   still-valid leases (`lease_expires_at > tx.now`) for claims with
   `pause_reason IS NOT NULL` **before** lease-expiry stages in the same pass.

@@ -1148,7 +1148,7 @@ def task_input_lines(task_id: str, inputs: list[MaterializedInput]) -> list[str]
                 "Run the verifier before applying anything from them (for example "
                 "before `git apply --check` against the exact base commit).",
                 "If the verifier prints FAIL or a file does not match, stop and "
-                "report the mismatch with ASSIST.",
+                "report the mismatch; ask for assistance if you can ask questions.",
             ]
         )
     return lines

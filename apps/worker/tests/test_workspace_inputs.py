@@ -1071,7 +1071,7 @@ class TestPromptBlock:
         assert "Read these files in place" in text
         assert "Do not re-download" in text
         assert "git apply --check" in text
-        assert "ASSIST" in text
+        assert "ask for assistance" in text
         assert (
             f"input {failed['id']} could not be materialized (env_input_unavailable)"
             in text
