@@ -126,6 +126,7 @@ class BridgeClaudeEngine(ClaudeEngine):
     """Claude Code behind the bridge (`custom`) or straight at a local URL (`local`)."""
 
     def __init__(self, provider: str) -> None:
+        super().__init__()
         self.provider = provider
         self.name = "claude"
         self._lease: AccountLease | None = None
