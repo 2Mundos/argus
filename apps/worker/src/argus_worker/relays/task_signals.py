@@ -1,8 +1,8 @@
 """Host side of the argus-task file channel (task helpers spec 3.4).
 
 The helper runs in the agent container without an Argus token. It and the host share
-`<task workspace>/.git/argus/`: the host writes `interrupt` when it injects a steer, so a
-blocking `argus-task wait` returns at once; the helper writes `waiting.json` while it
+`<task workspace>/.git/argus/`: the host writes `interrupt` while a steer waits for the
+turn to end, so a blocking `argus-task wait` returns; the helper writes `waiting.json` while it
 waits, and the host turns it into a `waiting` progress milestone.
 
 The workspace belongs to the container, so everything in it is untrusted. The host walks
@@ -328,6 +328,10 @@ class TaskSignalsRelay(PollingRelay):
 
     `claimed_at_ms` is the attempt's start: an older record is the previous attempt's wait.
     A failed post is retried on the next poll; 401 or a lost claim stops the relay.
+
+    It also keeps the `interrupt` marker fresh while `steer_pending` says the session holds
+    a steer its agent has not read: the helper ignores a marker older than its own start, so
+    a single write would miss a wait that starts later in the same turn.
     """
 
     name = "task signals"
@@ -340,8 +344,10 @@ class TaskSignalsRelay(PollingRelay):
         claimed_at_ms: float,
         post: Callable[[dict[str, Any]], Awaitable[object]],
         now: Clock | None = None,
+        steer_pending: Callable[[], bool] = lambda: False,
     ) -> None:
         super().__init__(task_id, now)
+        self._steer_pending = steer_pending
         self.group_dir = str(group_dir)
         self.attempt = attempt
         self.claimed_at_ms = claimed_at_ms
@@ -350,6 +356,9 @@ class TaskSignalsRelay(PollingRelay):
 
     async def _cycle(self) -> None:
         now = self.now()
+        if self._steer_pending():
+            at = datetime.fromtimestamp(now / 1000, UTC)
+            await mark_steer(self.group_dir, self.task_id, at)
         waiting = await read_waiting(
             self.group_dir, self.task_id, now, self.claimed_at_ms
         )

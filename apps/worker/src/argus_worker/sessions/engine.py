@@ -618,6 +618,11 @@ class EngineSession:
     async def next_directive(self) -> Directive | None:
         return await self._out.get()
 
+    @property
+    def steer_pending(self) -> bool:
+        """A message waits for the running turn to end before the agent can read it."""
+        return bool(self._pending)
+
     async def inject(self, message: str) -> None:
         self._pending.append(message)
         if self._awaiting_lease or (self._turn is not None and not self._turn.done()):

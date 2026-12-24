@@ -138,6 +138,10 @@ function writeJson(file, value) {
   renameSync(temp, file);
 }
 
+/** What the agent does on exit 11: the host hands it the message only between turns. */
+const STEER_NEXT =
+  "an operator message is waiting and reaches you when this turn ends: end your turn now with a one-line status; you continue in the next turn";
+
 /** A steer the host wrote after `sinceMs`, or null. */
 function interruptAfter(dir, sinceMs) {
   const marker = dir ? readJson(join(dir, "interrupt")) : null;
@@ -575,7 +579,10 @@ async function wait(api, o, ctx) {
       const steer = interruptAfter(ctx.dir, start);
       if (steer) {
         clear();
-        return { code: EXIT.interrupted, result: { on, ref, interrupted: steer.reason } };
+        return {
+          code: EXIT.interrupted,
+          result: { on, ref, interrupted: steer.reason, next: STEER_NEXT },
+        };
       }
       let check;
       try {
@@ -879,7 +886,7 @@ async function mergePr(api, o, ctx) {
         note(false);
         return {
           code: EXIT.interrupted,
-          result: { on: "merge", ref, merged: false, interrupted: "steer" },
+          result: { on: "merge", ref, merged: false, interrupted: "steer", next: STEER_NEXT },
         };
       }
       let observation = null;
