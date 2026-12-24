@@ -1072,8 +1072,8 @@ pool `capabilities` are not read by a native worker.
   local endpoint's address (the `host.docker.internal` forwarder included) is reachable.
   The server decides the account side per lease, and a disabled account stays unleased
   (`engine_account_unavailable`). Executors have their own ids (3.15).
-- **A CLI that disappears after the probe** ends the turn as `not_installed` (exit 126 or
-  127 with no engine event); the chain cursor moves to the next entry and the task blocks
+- **A CLI that is not in the container**, for any harness, ends the turn as `not_installed`
+  (exit 126 or 127 with no engine event); the chain cursor moves to the next entry and the task blocks
   for a person, as for any other non-quota route failure.
 
 **Muse is not declared today.** Measured on 2026-12-23 with Muse Code 1.4.25 inside a live

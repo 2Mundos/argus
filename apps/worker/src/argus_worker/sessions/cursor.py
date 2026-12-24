@@ -13,7 +13,7 @@ from argus_core.accounts import AccountLease
 from argus_worker.sessions import wiring
 from argus_worker.sessions.base import SessionContext
 from argus_worker.sessions.claude import tail
-from argus_worker.sessions.engine import Command, Outcome, Run
+from argus_worker.sessions.engine import Command, Outcome, Run, cli_missing
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.failures import auth_rejected_text, json_objects
 from argus_worker.sessions.usage import parse_usage
@@ -53,6 +53,8 @@ class CursorEngine:
         return Command(tuple(argv), stdin=run.prompt)
 
     def parse(self, result: ExecResult, now: datetime) -> Outcome:
+        if missing := cli_missing(self.name, result):
+            return missing
         usage = parse_usage("agent", result.stdout)
         final = next(
             (

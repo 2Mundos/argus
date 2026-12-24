@@ -15,7 +15,14 @@ from argus_core.quota import sanitize_notice
 
 from argus_worker.sessions import wiring
 from argus_worker.sessions.base import SessionContext
-from argus_worker.sessions.engine import ENVIRONMENT, Command, EngineError, Outcome, Run
+from argus_worker.sessions.engine import (
+    ENVIRONMENT,
+    Command,
+    EngineError,
+    Outcome,
+    Run,
+    cli_missing,
+)
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.failures import claude_quota, derive_claude, json_objects
 from argus_worker.sessions.usage import parse_usage
@@ -172,7 +179,7 @@ class ClaudeEngine:
         return Command(tuple(argv), stdin=run.prompt)
 
     def parse(self, result: ExecResult, now: datetime) -> Outcome:
-        return claude_outcome(result, now)
+        return cli_missing(self.name, result) or claude_outcome(result, now)
 
     async def close(self) -> None:
         return None

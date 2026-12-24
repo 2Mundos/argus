@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -31,6 +32,11 @@ from argus_worker.api_client import ArgusClient
 from argus_worker.config import EXECUTION_CAPABILITIES
 from argus_worker.runner import ContainerRunner
 from argus_worker.sessions.bridge import BRIDGE_DIR
+from argus_worker.sessions.claude import ClaudeEngine
+from argus_worker.sessions.codex import CodexEngine
+from argus_worker.sessions.cursor import CursorEngine
+from argus_worker.sessions.engine import Engine
+from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.paired import NativeSessionFactory
 from test_mode_a_e2e import _install_container_rootfs, _LocalExecDocker
 from test_mode_b_e2e import harness_module  # noqa: F401  (a fixture)
@@ -666,6 +672,19 @@ async def test_a_disabled_account_is_never_leased_whatever_the_worker_declares(
     assert ran.selected == ["anthropic-route"]
     assert ran.accounts[provider]["state"] == "disabled"
     assert ran.hits == []
+
+
+@pytest.mark.parametrize("engine", [ClaudeEngine(), CodexEngine(), CursorEngine()])
+@pytest.mark.parametrize("code", [126, 127])
+def test_a_missing_cli_is_not_the_tasks_failure(engine: Engine, code: int) -> None:
+    gone = ExecResult(code, "", f"{engine.name}: not found")
+    outcome = engine.parse(gone, datetime.now(UTC))
+    assert (outcome.kind, outcome.reason, outcome.execution_reason) == (
+        "fail",
+        "runtime_switch_failed",
+        "not_installed",
+    )
+    assert f"`{engine.name}` is not installed" in outcome.text
 
 
 @pytest.mark.parametrize("provider", ["google", "muse"])
