@@ -58,6 +58,16 @@ LAUNCH = (
 )
 
 
+def bridge_env(url: str, bridge_key: str) -> dict[str, str]:
+    """What points Claude Code at the bridge listening on `url`."""
+    return {
+        "ANTHROPIC_BASE_URL": url,
+        "ANTHROPIC_AUTH_TOKEN": wiring.CUSTOM_PLACEHOLDER,
+        "ARGUS_ALLOWED_ANTHROPIC_BASE_URL": url,
+        "ANTHROPIC_CUSTOM_HEADERS": f"{BRIDGE_KEY_HEADER}: {bridge_key}",
+    }
+
+
 def needs_host_gateway(*leases: AccountLease | None) -> bool:
     """A local lease whose URL names the Docker host needs the container's host alias."""
     for lease in leases:
@@ -216,13 +226,7 @@ class BridgeClaudeEngine(ClaudeEngine):
             raise EngineError(
                 ENVIRONMENT, "worker_env: the custom bridge did not start"
             )
-        url = f"http://127.0.0.1:{port}"
-        env |= {
-            "ANTHROPIC_BASE_URL": url,
-            "ANTHROPIC_AUTH_TOKEN": wiring.CUSTOM_PLACEHOLDER,
-            "ARGUS_ALLOWED_ANTHROPIC_BASE_URL": url,
-            "ANTHROPIC_CUSTOM_HEADERS": f"{BRIDGE_KEY_HEADER}: {bridge_key}",
-        }
+        env |= bridge_env(f"http://127.0.0.1:{port}", bridge_key)
 
     def parse(self, result: ExecResult, now: datetime) -> Outcome:
         o = super().parse(result, now)
