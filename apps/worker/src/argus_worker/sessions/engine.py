@@ -391,6 +391,12 @@ def build_prompt(task: ClaimedTask) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
+FRESH_SESSION_NOTE = (
+    "[Argus] An earlier session of this attempt worked on this task. Look at what it left "
+    "in the workspace before you change anything."
+)
+
+
 class _RoleRefusal(Exception):
     def __init__(
         self, err: Exception, failed_role: Literal["harness", "executor"]
@@ -628,7 +634,9 @@ class EngineSession:
             self._out.put_nowait(self._refusal(err))
             return
         self._awaiting_lease = False
-        self._launch(self._take_pending() if self._pending else "Continue the task.")
+        if not self._pending:
+            self._pending.append("Continue the task.")
+        self._launch(self._take_pending())
 
     async def flush(self) -> None:
         return None
@@ -689,10 +697,11 @@ class EngineSession:
         self._pending.clear()
         if self.engine is not None and self.engine.resumable and self.session_id:
             return text
-        # No session to resume: carry the earlier output into the fresh run.
-        return (
-            f"{build_prompt(self.task)}\n\nEarlier output:\n{self._last_text}\n\n{text}"
-        )
+        # No session to resume: the fresh run gets the task and the earlier output.
+        parts = [build_prompt(self.task), FRESH_SESSION_NOTE]
+        if self._last_text:
+            parts.append(f"Earlier output:\n{self._last_text}")
+        return "\n\n".join([*parts, text])
 
     def _launch(self, prompt: str) -> None:
         self._last_prompt = prompt
@@ -763,7 +772,8 @@ class EngineSession:
                         self.model,
                     )
                 )
-        self._last_text = o.text or self._last_text
+        if o.kind == "complete":  # any other text is the provider's notice, not work
+            self._last_text = o.text or self._last_text
         if o.kind == "complete" and self._pending:
             self._launch(self._take_pending())  # a steer landed mid-turn: keep going
             return

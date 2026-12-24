@@ -405,7 +405,7 @@ Every existing engine has an explicit decision in the native worker:
 | **`dsh`** (opt-in) | Executor (`custom`/`local`) | **Supported** (opt-in behind `ARGUS_DSH_ENABLED=true`) via `argus-delegate dsh`. |
 | **Copilot** | Executor | **Deferred.** Not ported to `apps/worker/`; retired with NanoClaw. Flagged "ends with NanoClaw (Phase 6)" in `GET /api/accounts` (`notices`), the Accounts view and `execution.chains` save warnings. |
 
-Resume behavior: `claude`, `codex`, and `agy` (and the bridge-derived `custom`/`local` harnesses) resume on their engine session id across turns, so a steer or lease swap continues the session. `muse` and `cursor` are non-resumable: every turn starts fresh.
+Resume behavior: `claude`, `codex`, and `agy` (and the bridge-derived `custom`/`local` harnesses) resume on their engine session id across turns, so a steer or lease swap continues the session. `muse` and `cursor` are non-resumable: every turn starts fresh. A fresh session, also after a failover to another provider, gets the whole task prompt, a note that an earlier session worked in the workspace, the last completed output if there is one, and then the new message.
 
 ## 3.5 Internal Orchestrator
 
