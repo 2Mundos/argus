@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 
 import pytest
-from argus_worker.sessions.claude import ClaudeEngine
+from argus_worker.sessions.claude import ROUTE_ENV, ClaudeEngine, route_settings
 from argus_worker.sessions.engine import Run
 
 _spec = importlib.util.spec_from_file_location(
@@ -31,7 +31,10 @@ IMAGE = os.environ.get("ARGUS_CLAUDE_GUARD_IMAGE", "")
 
 def test_probe_runs_the_native_adapters_command_line() -> None:
     run = Run(prompt="p", model=None, workdir="/w")
-    assert ClaudeEngine().command(run).argv == probe.ARGV
+    env = {"ANTHROPIC_BASE_URL": "http://proxy", "NO_PROXY": "localhost"}
+    assert probe.command_line(env) == (*probe.ARGV, "--settings", route_settings(env))
+    assert probe.ROUTE_ENV == ROUTE_ENV
+    assert ClaudeEngine().command(run).argv == probe.command_line({})
 
 
 def test_only_an_argus_denial_of_a_command_that_never_ran_passes() -> None:
@@ -45,6 +48,7 @@ def test_only_an_argus_denial_of_a_command_that_never_ran_passes() -> None:
         "denied_ran": False,
         "instructions": True,
         "hooks": "",
+        "elsewhere": [],
     }
     assert probe.judge("no repository settings", held) == []
     broken = {
@@ -52,6 +56,7 @@ def test_only_an_argus_denial_of_a_command_that_never_ran_passes() -> None:
         # Claude Code refusing an `rm` by itself says nothing about the guard.
         "another refusal": {"results": [result(""), result("rm: dangerous command")]},
         "benign command": {"benign": None},
+        "API REDIRECTED": {"elsewhere": ["POST /v1/messages HTTP/1.1"]},
         "did not reach the model": {"instructions": False},
     }
     for expected, change in broken.items():

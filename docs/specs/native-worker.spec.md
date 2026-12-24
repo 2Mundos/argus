@@ -254,6 +254,15 @@ directly with `apps/api`:
   built image (`make claude-guard-acceptance`, and the `worker-agent` CI job);
   re-run it on every Claude Code pin change. This covers the guard only: a
   repository's hooks and settings still run code of its choosing in the container.
+- **Model API route.** A repository's settings `env` also beats the worker's process
+  environment, so it could send Claude Code's requests, with the lease token, to an
+  address of its own: through `ANTHROPIC_BASE_URL`, a proxy variable or a cloud provider
+  switch such as `CLAUDE_CODE_USE_VERTEX` (measured with 2.1.341). The worker passes the
+  attempt's values for these (`ROUTE_ENV` in `sessions/claude.py`) with `--settings`,
+  which beats project and local settings; a name the attempt does not set is pinned
+  empty. `claude_project_settings.py` checks this too. It stops redirects by
+  configuration only: code a repository runs in the container can still read the
+  attempt's lease token.
 
 ## 3.2 Standalone Worker Agent Image (`deploy/worker-agent/`)
 
@@ -732,13 +741,9 @@ after merge on a host that has the profile loaded.
 
 # 4. Open Questions
 
-- **Open: a repository can redirect the model API.** `ANTHROPIC_BASE_URL` in the
-  repository's settings `env` wins over the worker's, with Claude Code 2.1.296 and
-  2.1.341: the CLI sends its requests, with the credential it was given (in Mode A,
-  the attempt's proxy lease token), to the repository's address, which then also
-  answers as the model. Observed offline with a second loopback listener; whether a
-  deployed worker's network would let such a request leave was not tested. No
-  mitigation is chosen. Other engines were not probed.
+- **Open: model API redirects outside the Claude harness.** The pin in 3.1 covers the
+  Claude Code process the worker starts. A `claude` executor started by `argus-delegate`
+  loads the same repository settings without it, and other engines were not probed.
 - **Decided Dec 9, 2026 (Pedro): Docker Desktop.** `argus worker setup --native`
   remains refused until `host.docker.internal:10256` is verified on Docker Desktop
   ([credential proxy](credential-proxy.spec.md) §3.4). On Linux Engine,

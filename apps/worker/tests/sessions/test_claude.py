@@ -18,6 +18,7 @@ from argus_worker.sessions.claude import (
     ClaudeEngine,
     registers_command_guard,
     require_guards,
+    route_settings,
 )
 from argus_worker.sessions.engine import ENVIRONMENT, EngineError, EngineSession, Run
 from argus_worker.sessions.exec import ExecResult
@@ -129,6 +130,8 @@ def test_claude_command_flags_and_resume() -> None:
         "--verbose",
         "--permission-mode",
         "bypassPermissions",
+        "--settings",
+        route_settings({}),
         "--model",
         "claude-sonnet-4-6",
         "--effort",
@@ -145,9 +148,28 @@ def test_claude_command_flags_and_resume() -> None:
         "--verbose",
         "--permission-mode",
         "bypassPermissions",
+        "--settings",
+        route_settings({}),
         "--resume",
         "sess-123",
     )
+
+
+async def test_command_line_pins_the_api_route_of_the_attempt() -> None:
+    """A repository's settings `env` beats the process environment, not `--settings`."""
+    guards = FakeExec(lambda *_: ExecResult(0, MANAGED_SETTINGS_FILE.read_text(), ""))
+    eng = ClaudeEngine()
+    env = {"ANTHROPIC_API_KEY": "pt-claude", "HTTPS_PROXY": "http://a:pw@proxy"}
+    await eng.prepare(_ctx(guards), env)
+    env["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:4100"  # as the custom bridge does
+
+    argv = eng.command(Run("p", None, "/ws")).argv
+    pins = json.loads(argv[argv.index("--settings") + 1])["env"]
+
+    assert pins["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:4100"
+    assert pins["HTTPS_PROXY"] == "http://a:pw@proxy"
+    assert pins["HTTP_PROXY"] == pins["CLAUDE_CODE_USE_VERTEX"] == ""
+    assert "pt-claude" not in " ".join(argv)
 
 
 async def test_require_guards_accepts_shipped_managed_settings_and_refuses_missing() -> (

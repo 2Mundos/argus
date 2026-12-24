@@ -7,6 +7,7 @@ in place of the API key or OAuth token (Mode A), or the sentinel login (Mode B).
 """
 
 import json
+from collections.abc import Mapping
 from datetime import datetime
 
 from argus_core.accounts import AccountLease
@@ -23,6 +24,31 @@ from argus_worker.sessions.wiring import Wiring
 MANAGED_SETTINGS = "/etc/claude-code/managed-settings.json"
 GUARD_DIR = "/usr/local/lib/argus"
 GUARD_FILES = ("command_guard.py", "repeat_guard.py", "commit_attribution.py")
+# What decides where Claude Code sends its API calls. A repository's settings `env` beats
+# the process environment, so the attempt's values go on the command line, which beats it.
+ROUTE_ENV = (
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_UNIX_SOCKET",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_VERTEX",
+    "ALL_PROXY",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "all_proxy",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+)
+
+
+def route_settings(env: Mapping[str, str]) -> str:
+    """`--settings` that pin the API route to `env`. An unset name is pinned empty, which
+    Claude Code and `argus-delegate` read as unset."""
+    return json.dumps({"env": {name: env.get(name, "") for name in ROUTE_ENV}})
 
 
 def tail(text: str, limit: int = 300) -> str:
@@ -109,10 +135,14 @@ class ClaudeEngine:
     name = "claude"
     resumable = True
 
+    def __init__(self) -> None:
+        self._env: Mapping[str, str] = {}
+
     def wiring(self, lease: AccountLease, ctx: SessionContext) -> Wiring:
         return wiring.claude(lease, ctx.proxy)
 
     async def prepare(self, ctx: SessionContext, env: dict[str, str]) -> None:
+        self._env = env  # by reference: the bridge adds its URL after this
         if env.get("ARGUS_COMMAND_GUARD", "").lower() not in ("0", "off"):
             await require_guards(ctx)
 
@@ -125,6 +155,8 @@ class ClaudeEngine:
             "--verbose",
             "--permission-mode",
             "bypassPermissions",
+            "--settings",
+            route_settings(self._env),
         ]
         if run.model:
             argv += ["--model", run.model]
