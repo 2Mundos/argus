@@ -925,11 +925,12 @@ async def test_run_prep_cancelled_during_launch_begin_keeps_fence_when_lookup_un
     _make_prep_out_dir(out_dir, widen=False)
     run = depprep._PrepRun()
     real_begin = cache.launch_begin
+    loop = asyncio.get_running_loop()
     begin_seen = asyncio.Event()
     begin_gate = threading.Event()
 
     def gated_begin(instance: str, token: str) -> None:
-        begin_seen.set()
+        loop.call_soon_threadsafe(begin_seen.set)  # called in a thread
         begin_gate.wait()
         real_begin(instance, token)
 
@@ -974,11 +975,12 @@ async def test_run_prep_cancelled_during_launch_begin_drops_orphan_record(
     _make_prep_out_dir(out_dir, widen=False)
     run = depprep._PrepRun()
     real_begin = cache.launch_begin
+    loop = asyncio.get_running_loop()
     begin_seen = asyncio.Event()
     begin_gate = threading.Event()
 
     def gated_begin(instance: str, token: str) -> None:
-        begin_seen.set()
+        loop.call_soon_threadsafe(begin_seen.set)  # called in a thread
         begin_gate.wait()
         real_begin(instance, token)
 

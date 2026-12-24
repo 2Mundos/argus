@@ -2297,6 +2297,7 @@ async def test_cancelled_during_prep_launch_begin_settles_late_record_without_cr
     cache = worker.dep_cache
     assert cache is not None and worker.dep_prep is not None
     real_begin = cache.launch_begin
+    loop = asyncio.get_running_loop()
     begin_seen = asyncio.Event()
     begin_gate = threading.Event()
     gated_calls = 0
@@ -2306,7 +2307,7 @@ async def test_cancelled_during_prep_launch_begin_settles_late_record_without_cr
         gated_calls += 1
         if gated_calls > 1:
             return real_begin(instance, token)
-        begin_seen.set()
+        loop.call_soon_threadsafe(begin_seen.set)  # called in a thread
         begin_gate.wait()
         real_begin(instance, token)
 
