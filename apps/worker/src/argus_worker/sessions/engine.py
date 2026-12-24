@@ -371,9 +371,16 @@ def undelivered_work_guidance(why: str) -> str:
     )
 
 
-def delegation_lines(task: ClaimedTask) -> list[str]:
+# Harnesses whose own sandbox gives a shell command no network (native-worker 3.15): an
+# executor started from one cannot reach its model.
+_NO_DELEGATION = frozenset({"codex", "muse"})
+
+
+def delegation_lines(task: ClaimedTask, harness: str | None) -> list[str]:
     """What a harness is told when the task names an executor: a paired chain entry or an
     executor pin. An executor account that merely came with the lease changes nothing."""
+    if harness in _NO_DELEGATION:
+        return []
     if task.execution is not None:
         paired = task.execution.executor
         executor = paired.selector.adapter if paired else None
@@ -394,7 +401,7 @@ def delegation_lines(task: ClaimedTask) -> list[str]:
     ]
 
 
-def build_prompt(task: ClaimedTask) -> str:
+def build_prompt(task: ClaimedTask, harness: str | None = None) -> str:
     caps = task.required_capabilities or []
     parts = [
         COMMIT_ATTRIBUTION_RULE,
@@ -404,7 +411,7 @@ def build_prompt(task: ClaimedTask) -> str:
             else []
         ),
         *delivery_contract_lines(task),
-        *delegation_lines(task),
+        *delegation_lines(task, harness),
         f"# {task.title}",
         task.spec,
     ]
@@ -637,7 +644,7 @@ class EngineSession:
             self._end_harness("failed")
             self._out.put_nowait(self._refusal(err))
             return
-        self._launch(build_prompt(task))
+        self._launch(self._task_prompt())
 
     async def next_directive(self) -> Directive | None:
         return await self._out.get()
@@ -721,13 +728,16 @@ class EngineSession:
         await self.engine.prepare(ctx, self.env)
         self._start_harness(lease)
 
+    def _task_prompt(self) -> str:
+        return build_prompt(self.task, self.engine.name if self.engine else None)
+
     def _take_pending(self) -> str:
         text = "\n\n".join(self._pending)
         self._pending.clear()
         if self.engine is not None and self.engine.resumable and self.session_id:
             return text
         # No session to resume: the fresh run gets the task and the earlier output.
-        parts = [build_prompt(self.task), FRESH_SESSION_NOTE]
+        parts = [self._task_prompt(), FRESH_SESSION_NOTE]
         if self._last_text:
             parts.append(f"Earlier output:\n{self._last_text}")
         return "\n\n".join([*parts, text])
@@ -944,7 +954,7 @@ class EngineSession:
         )
         if outcome.status == "refreshed" and outcome.lease is not None:
             ctx.leases["engine"] = outcome.lease
-            self._launch(self._last_prompt or build_prompt(self.task))
+            self._launch(self._last_prompt or self._task_prompt())
             return
         if outcome.status == "rejected":
             self._end_harness("failed")
