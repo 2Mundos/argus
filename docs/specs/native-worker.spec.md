@@ -1028,9 +1028,10 @@ pool `capabilities` are not read by a native worker.
 - **Fixed part.** `execution-chains-v1`, `worker:harness:claude:anthropic` and
   `worker:harness:codex:openai` are always declared, as before.
 - **Proven part** (`harness_probe.py`, run by `cli.serve` before registration).
-  `worker:harness:agy:google` and `worker:harness:muse:muse` are declared only when the
-  CLI passes a probe in a throwaway container of `ARGUS_AGENT_IMAGE`: the read-only root,
-  dropped capabilities, seccomp and AppArmor profiles and limits of a task container,
+  `worker:harness:agy:google`, `worker:harness:muse:muse`, `worker:harness:claude:local`
+  and `worker:harness:claude:custom` are declared only when the CLI passes a probe in a
+  throwaway container of `ARGUS_AGENT_IMAGE`: the read-only root, dropped capabilities,
+  seccomp and AppArmor profiles and limits of a task container,
   `--network none`, `--pull never`, no mount, no credential and no proxy URL.
   - Agy: `agy --version` exits 0. Agy runs commands without a sandbox of its own.
   - Muse: `muse_shell_probe.py` starts `muse exec` with the session's own arguments
@@ -1038,12 +1039,20 @@ pool `capabilities` are not read by a native worker.
     for one `ls`, and passes only when the command's output comes back. An executable that
     starts is not enough: a harness that cannot run `git` or `argus-task` fails every task
     it is given.
+  - Claude on a local or custom endpoint: `claude_endpoint_probe.py` starts `claude -p`
+    with the session's own arguments (`sessions/claude.py` `base_argv`) against a loopback
+    model that asks for one `ls`, and passes only when the command's output comes back.
+    `local` answers the Messages API directly. `custom` answers chat completions behind
+    the real bridge, started with the session's launch script, so it also proves that Node
+    and `anthropic-openai-bridge.mjs` work in the image. A worker whose engines directory
+    has no bridge file leaves out `custom` only.
 - **Fail closed.** No executable, no local image, no Docker, a refused launch or a timeout
   leaves the capability out with one `harness not declared: <id>: <reason>` warning. The
   worker still registers and serves Claude and Codex. The probe runs once per worker
   start, so a new image or profile needs a restart.
-- **Not proven by a capability:** an account, its login, the model or quota. The server
-  decides those per lease, and a disabled account stays unleased
+- **Not proven by a capability:** an account, its login, the model or quota, or that a
+  local endpoint's address (the `host.docker.internal` forwarder included) is reachable.
+  The server decides the account side per lease, and a disabled account stays unleased
   (`engine_account_unavailable`). No `worker:executor:*` id is declared, so paired
   entries behave as before.
 - **A CLI that disappears after the probe** ends the turn as `not_installed` (exit 126 or
@@ -1062,7 +1071,7 @@ probe passes and the capability appears with no further change.
 **After a release** (owner steps; they use live accounts):
 
 1. Upgrade the worker and read its start log: one `harness declared` or `harness not
-   declared` line for each of the two ids.
+   declared` line for each of the four ids.
 2. `GET /api/agents`: the live worker's `capabilities` agree with the log.
 3. `GET /api/tasks/{id}/route` of a waiting task: `worker_capability_missing` is gone for
    the `agy` entry. A remaining skip names the next cause, such as

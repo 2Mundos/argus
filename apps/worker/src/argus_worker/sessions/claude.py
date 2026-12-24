@@ -51,6 +51,21 @@ def route_settings(env: Mapping[str, str]) -> str:
     return json.dumps({"env": {name: env.get(name, "") for name in ROUTE_ENV}})
 
 
+def base_argv(env: Mapping[str, str]) -> list[str]:
+    """Every turn's arguments; `harness_probe.py` proves these same ones work."""
+    return [
+        "claude",
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--permission-mode",
+        "bypassPermissions",
+        "--settings",
+        route_settings(env),
+    ]
+
+
 def tail(text: str, limit: int = 300) -> str:
     return sanitize_notice(" ".join(text.split())[-limit:], limit)
 
@@ -147,17 +162,7 @@ class ClaudeEngine:
             await require_guards(ctx)
 
     def command(self, run: Run) -> Command:
-        argv = [
-            "claude",
-            "-p",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--permission-mode",
-            "bypassPermissions",
-            "--settings",
-            route_settings(self._env),
-        ]
+        argv = base_argv(self._env)
         if run.model:
             argv += ["--model", run.model]
         if run.effort:

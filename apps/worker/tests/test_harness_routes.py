@@ -1,4 +1,4 @@
-"""Agy and Muse single-harness routes end to end, offline (native-worker spec 3.14).
+"""Agy, Muse and Claude-endpoint single-harness routes end to end, offline (native-worker spec 3.14).
 
 `cli.serve` runs whole: the startup probe, registration with the real in-process API,
 the execution-chain claim, the session and its CONNECT traffic through the real
@@ -8,8 +8,12 @@ does. All credentials are offline fixtures; no provider is called."""
 
 import asyncio
 import json
+import os
+import shutil
+import signal
 import sys
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
@@ -24,6 +28,7 @@ from argus_worker import cli, harness_probe
 from argus_worker.api_client import ArgusClient
 from argus_worker.config import EXECUTION_CAPABILITIES
 from argus_worker.runner import ContainerRunner
+from argus_worker.sessions.bridge import BRIDGE_DIR
 from argus_worker.sessions.paired import NativeSessionFactory
 from test_mode_a_e2e import _install_container_rootfs, _LocalExecDocker
 from test_mode_b_e2e import harness_module  # noqa: F401  (a fixture)
@@ -33,6 +38,7 @@ ADMIN_TOKEN = "harness-routes-admin-" + "h" * 32
 SECRETS = {
     "google": "ya29.offline-fixture-google-access",
     "muse": "offline-fixture-muse-login-token",
+    "custom": "offline-fixture-custom-endpoint-key",
 }
 CREDENTIALS: dict[str, dict[str, Any]] = {
     "google": {
@@ -45,12 +51,27 @@ CREDENTIALS: dict[str, dict[str, Any]] = {
         "auth_method": "consumer",
     },
     "muse": {"oauth_token": SECRETS["muse"]},
+    "custom": {"api_key": SECRETS["custom"]},
 }
-MODELS = {"google": "gemini-3.1-pro", "muse": "muse-spark-1.3"}
-ADAPTERS = {"google": "agy", "muse": "muse"}
+CONFIGS = {
+    "custom": {
+        "base_url": "https://models.example.com/v1",
+        "label": "example",
+        "engine": {"model": "example/coder"},
+    }
+}
+MODELS = {
+    "google": "gemini-3.1-pro",
+    "muse": "muse-spark-1.3",
+    "custom": None,  # the account's own model
+    "local": None,
+}
+ADAPTERS = {"google": "agy", "muse": "muse", "custom": "claude", "local": "claude"}
 UPSTREAM = {
     "google": ("cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent"),
     "muse": ("api.meta.ai", "/v1/responses"),
+    "custom": ("models.example.com", "/v1/chat/completions"),
+    "local": ("127.0.0.1", "/v1/messages"),
 }
 CAPS = {p: f"worker:harness:{a}:{p}" for p, a in ADAPTERS.items()}
 
@@ -114,8 +135,34 @@ finish("answer from muse")
 """
 )
 
+# On an endpoint of its own (a probe, or behind the bridge) it makes the calls the real
+# CLI makes: one turn, the tool the model asked for, and the tool's output back.
 CLAUDE_SHIM = """
-import json
+import json, os, subprocess, urllib.request
+
+def turn(messages):
+    doc = {"model": "m", "stream": True, "messages": messages, "max_tokens": 9,
+           "tools": [{"name": "Bash", "input_schema": {"type": "object"}}]}
+    name, _, key = os.environ.get("ANTHROPIC_CUSTOM_HEADERS", "").partition(": ")
+    headers = {"Content-Type": "application/json", **({name: key} if name else {})}
+    raw = urllib.request.urlopen(urllib.request.Request(
+        os.environ["ANTHROPIC_BASE_URL"] + "/v1/messages",
+        data=json.dumps(doc).encode(), headers=headers), timeout=10).read().decode()
+    events = [json.loads(l[6:]) for l in raw.splitlines() if l[:6] == "data: "]
+    return "".join(
+        e["delta"].get("partial_json", "") for e in events if e["type"] == "content_block_delta")
+
+if "127.0.0.1" in os.environ.get("ANTHROPIC_BASE_URL", "") and "/proxy/" not in os.environ[
+    "ANTHROPIC_BASE_URL"]:
+    ask = [{"role": "user", "content": "list the files"}]
+    if call := turn(ask):
+        out = subprocess.run(json.loads(call)["command"], shell=True,
+                             capture_output=True, text=True).stdout if SHELL_WORKS else ""
+        turn([*ask,
+              {"role": "assistant", "content": [
+                  {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]},
+              {"role": "user", "content": [
+                  {"type": "tool_result", "tool_use_id": "t1", "content": out}]}])
 print(json.dumps({"type": "result", "is_error": False, "result": "answer from claude",
                   "session_id": "s1"}))
 """
@@ -129,6 +176,15 @@ class _Docker(_LocalExecDocker):
         self.image = image
         self.probes: list[tuple[str, ...]] = []
         self.after_probes: Callable[[], None] = lambda: None
+
+    def _remap(self, text: str) -> str:
+        return super()._remap(text).replace(BRIDGE_DIR, str(self.root / "bridge"))
+
+    def stop_bridge(self) -> None:
+        """A container's end takes the bridge with it; here it is a local process."""
+        with suppress(OSError, ValueError):
+            pid = int((self.root / "bridge" / "bridge.pid").read_text())
+            os.kill(pid, signal.SIGTERM)
 
     async def run(
         self, *args: str, stdin: str | None = None, on_stdout: Any = None
@@ -171,6 +227,7 @@ class Rig:
         *,
         installed: bool = True,
         shell_works: bool = True,
+        has_node: bool = True,
         vanishes: bool = False,
         disabled: bool = False,
     ) -> Ran:
@@ -179,12 +236,16 @@ class Rig:
         env.setenv("ARGUS_ADMIN_TOKEN", ADMIN_TOKEN)
         env.setenv("ARGUS_CREDENTIAL_PROXY_BIND", f"127.0.0.1:{free_port()}")
         env.delenv("ARGUS_CREDENTIAL_PROXY_CA_DIR", raising=False)
+        node = shutil.which("node")
         # Never the CLIs of the machine the tests run on.
         env.setenv("PATH", "/usr/bin:/bin")
         shims = tmp / "shims"
         shims.mkdir()
         (shims / "python3").symlink_to(sys.executable)
-        bodies = {"claude": CLAUDE_SHIM}
+        assert node is not None, "Node runs the custom endpoint's bridge"
+        # Without Node the bridge cannot start.
+        (shims / "node").symlink_to(node if has_node else "/bin/false")
+        bodies = {"claude": f"SHELL_WORKS = {shell_works}\n{CLAUDE_SHIM}"}
         if installed:
             muse = f"SHELL_WORKS = {shell_works}\n{MUSE_SHIM}"
             bodies |= {"agy": AGY_SHIM, "muse": muse}
@@ -196,6 +257,7 @@ class Rig:
             proxy = app.state.credential_proxy
             proxy.resolver._secrets = store
             proxy.server.connect._open_upstream = self.harness._open_verified
+            proxy.server.reverse.__self__._connector = self.harness._connector
             for name, secret in SECRETS.items():
                 self.harness.markers.add(secret, f"real:{name}")
 
@@ -203,15 +265,22 @@ class Rig:
             admin = ArgusClient("http://argus.test", ADMIN_TOKEN, transport=asgi)
             boot = await admin._call("POST", "/agents/bootstrap-tokens", {})
             await admin._call("PUT", "/projects/demo", {"name": "Demo"})
+            local = f"http://127.0.0.1:{self.harness.upstream.plain_port}"
             credentials = {
-                provider: CREDENTIALS[provider],
+                provider: CREDENTIALS.get(provider)
+                or {"base_url": local, "model": "local-coder"},
                 "anthropic": {"api_key": "sk-ant-api03-offline-fixture"},
             }
             for name, credential in credentials.items():
                 account = await admin._call(
                     "POST",
                     "/accounts",
-                    {"name": name, "provider": name, "credential": credential},
+                    {
+                        "name": name,
+                        "provider": name,
+                        "credential": credential,
+                    }
+                    | ({"config": CONFIGS[name]} if name in CONFIGS else {}),
                 )
                 if disabled and name == provider:
                     await admin._call(
@@ -225,7 +294,9 @@ class Rig:
                     "harness": {
                         "adapter": adapter,
                         "provider": name,
-                        "model": {"source": "explicit", "id": model},
+                        "model": {"source": "explicit", "id": model}
+                        if model
+                        else {"source": "account"},
                     },
                 }
                 for name, adapter, model in (
@@ -274,7 +345,10 @@ class Rig:
             )
             env.setattr(cli, "Worker", OneAttemptWorker)
             env.setattr(cli, "ProjectRuntimeResolver", lambda *_: None)
-            await cli.serve(settings, NativeSessionFactory())
+            try:
+                await cli.serve(settings, NativeSessionFactory())
+            finally:
+                docker.stop_bridge()
 
             (agent,) = await admin._call("GET", "/agents")
             events = await admin._call("GET", "/events?limit=500")
@@ -284,7 +358,8 @@ class Rig:
                 capabilities=set(agent["capabilities"]),
                 events=events,
                 accounts={a["provider"]: a for a in accounts},
-                hits=self.harness.upstream.hits,
+                # The server reads a local endpoint's model list and settings with GETs.
+                hits=[h for h in self.harness.upstream.hits if h.method == "POST"],
                 docker=docker,
             )
             assert ran.capabilities == seen["capabilities"]  # registered as claimed
@@ -307,29 +382,38 @@ async def rig(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
+    canned = harness_module.canned
+
+    def answer(method: str, path: str, *rest: Any) -> tuple[int, str, bytes]:
+        if path == "/v1/models":  # the server asks a local endpoint what it serves
+            return 200, "application/json", b'{"data": [{"id": "local-coder"}]}'
+        return canned(method, path, *rest)
+
+    monkeypatch.setattr(harness_module, "canned", answer)
     async with harness_module.Harness(tmp_path / "fake") as harness:
         yield Rig(harness, tmp_path, monkeypatch)
 
 
-@pytest.mark.parametrize("provider", ["google", "muse"])
+@pytest.mark.parametrize("provider", ["google", "muse", "custom", "local"])
 async def test_a_proven_harness_is_registered_and_serves_its_route(
     rig: Rig, provider: str
 ) -> None:
     ran = await rig.run(provider)
+    answer = f"answer from {'claude' if ADAPTERS[provider] == 'claude' else provider}"
 
     assert set(CAPS.values()) | set(EXECUTION_CAPABILITIES) <= ran.capabilities
     # Harness routes only: no paired executor is claimed from this proof.
     assert not any(c.startswith("worker:executor:") for c in ran.capabilities)
     assert ran.task["state"] == "succeeded"
     assert ran.task["attempt"] == 1
-    assert ran.task["result"]["summary"].strip() == f"answer from {provider}"
+    assert ran.task["result"]["summary"].strip() == answer
     assert ran.selected == [f"{provider}-route"]
     assert ran.skips == []
     # The sentinel left the container; the leased login reached the provider host.
     (hit,) = ran.hits
-    assert ((hit.host, hit.path), hit.markers) == (
+    assert ((hit.host.partition(":")[0], hit.path), hit.markers) == (
         UPSTREAM[provider],
-        [f"real:{provider}"],
+        [f"real:{provider}"] if provider in SECRETS else [],
     )
     for probe in ran.docker.probes:
         flags = probe[: probe.index(ran.docker.image)]
@@ -351,8 +435,16 @@ async def test_a_proven_harness_is_registered_and_serves_its_route(
         ("muse", {"installed": False}),
         # Muse Code 1.4.25 in today's container: installed, and no command can start.
         ("muse", {"shell_works": False}),
+        ("local", {"shell_works": False}),
+        ("custom", {"has_node": False}),
     ],
-    ids=["agy-absent", "muse-absent", "muse-shell-denied"],
+    ids=[
+        "agy-absent",
+        "muse-absent",
+        "muse-shell-denied",
+        "local-shell-denied",
+        "custom-no-bridge",
+    ],
 )
 async def test_an_unproven_harness_is_not_registered_and_its_route_is_skipped(
     rig: Rig, caplog: pytest.LogCaptureFixture, provider: str, broken: dict[str, bool]
@@ -367,6 +459,13 @@ async def test_an_unproven_harness_is_not_registered_and_its_route_is_skipped(
     assert ran.task["state"] == "succeeded"
     assert ran.task["attempt"] == 1
     assert ran.hits == []
+
+
+def test_a_missing_bridge_file_leaves_out_only_the_custom_endpoint(
+    tmp_path: Path,
+) -> None:
+    probed = {p.capability for p in harness_probe.harness_probes(tmp_path)}
+    assert probed == set(CAPS.values()) - {CAPS["custom"]}
 
 
 @pytest.mark.parametrize("failure", ["hangs", "no docker", "no image"])
@@ -385,7 +484,7 @@ async def test_a_probe_without_an_answer_declares_nothing(
             return 125, "", "No such image"
 
     probe = harness_probe.HarnessProbe("agy", "google", ("agy", "--version"), 0.01)
-    monkeypatch.setattr(harness_probe, "harness_probes", lambda: (probe,))
+    monkeypatch.setattr(harness_probe, "harness_probes", lambda _: (probe,))
     settings = make_settings()
     runner = ContainerRunner(Docker(), settings.instance_id)
     assert await harness_probe.probed_harnesses(settings, runner, ["google"]) == ()
