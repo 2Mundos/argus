@@ -763,7 +763,7 @@ async def _delegate(
     hooks = NativeAttemptHooks(None, group_dir=str(group))  # type: ignore[arg-type] — no API call is made
     container: dict[str, str] = {}
     hooks.container_env(task, container, leases)  # type: ignore[arg-type] — role keys are literals
-    await hooks._write_model_policy(task, leases)  # type: ignore[arg-type]
+    await hooks._write_model_policy(task, leases)  # type: ignore[arg-type] — as above
     if kubeconfig:
         attempt = group / "task-integrations" / task.id / f"{task.attempt}-x"
         attempt.mkdir(parents=True)
