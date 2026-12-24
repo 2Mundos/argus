@@ -139,6 +139,9 @@ answering that decision clears the pause.
   `ready`, clearing `pause_reason` and keeping the open decision alive so a new
   worker is never dispatched without the answer. Answering it later returns the
   task to `ready` as today.
+- **A native worker gives the claim back after 30 minutes** without an answer
+  (`/block` with `answer_pending`), with the same result and no failure counted
+  ([worker questions](worker-questions.spec.md) 3.6).
 
 **Rules for `quota`:**
 

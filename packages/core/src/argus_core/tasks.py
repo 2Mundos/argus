@@ -378,6 +378,10 @@ ENV_BLOCK_REASONS = frozenset(
     }
 )
 
+# The other block reason a worker may send: nobody answered its question in time, so it
+# gives the paused claim back (worker questions 3.6). Stored as `waiting for decision <id>`.
+ANSWER_PENDING = "answer_pending"
+
 # Argus's own block for a pool's consecutive OOM-killed sessions (failure classes
 # 3.2.1); never one a worker may send, so it is not in ENV_BLOCK_REASONS.
 ENV_OOM = "env_oom"

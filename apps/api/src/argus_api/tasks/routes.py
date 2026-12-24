@@ -23,6 +23,7 @@ from argus_core.task_edit import (
     TaskEdit,
 )
 from argus_core.tasks import (
+    ANSWER_PENDING,
     ENV_BLOCK_REASONS,
     TERMINAL,
     ClaimedTask,
@@ -263,7 +264,9 @@ class ForceAcceptRequest(BaseModel):
 class BlockRequest(BaseModel):
     attempt: int
     reason: str = Field(min_length=1)
-    """An environment problem (failure classes 3.3): one of `ENV_BLOCK_REASONS`."""
+    """An environment problem (failure classes 3.3): one of `ENV_BLOCK_REASONS`.
+    Or `answer_pending`: nobody answered the question that paused this claim, so the
+    task waits as `blocked` on it. 409 `not_paused` when no question holds the claim."""
     error: str | None = Field(default=None, max_length=1500)
     workspace_refused: bool = False
     """The workspace fence refused the claim before it created or changed anything: the
@@ -275,8 +278,9 @@ class BlockRequest(BaseModel):
     @field_validator("reason")
     @classmethod
     def _environment(cls, value: str) -> str:
-        if value not in ENV_BLOCK_REASONS:
-            raise ValueError(f"reason must be one of {sorted(ENV_BLOCK_REASONS)}")
+        allowed = ENV_BLOCK_REASONS | {ANSWER_PENDING}
+        if value not in allowed:
+            raise ValueError(f"reason must be one of {sorted(allowed)}")
         return value
 
 

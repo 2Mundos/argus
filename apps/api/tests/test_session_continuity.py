@@ -14,10 +14,11 @@ from argus_api.reaper import reap
 from argus_api.tasks import pause as task_pause
 from argus_api.tasks import quota_resume, steers
 from argus_api.tasks import service as tasks
+from argus_api.tasks.routes import BlockRequest
 from argus_core.accounts import NativeSessionReport
 from argus_core.auth import Scope
 from argus_core.decisions import Ask, Audience, DecisionAnswer, DecisionKind
-from argus_core.tasks import TaskCreate
+from argus_core.tasks import ANSWER_PENDING, TaskCreate
 
 A = "agent-a"
 ADMIN = Identity("t-admin", Scope.ADMIN, None, "test")
@@ -142,6 +143,39 @@ async def test_release_while_ask_paused_moves_to_blocked(db: Database, claimed) 
     assert any(
         p.get("from") == "claimed" and p.get("to") == "blocked" for p in payloads
     )
+
+
+async def test_a_worker_gives_an_unanswered_claim_back_without_spending_an_attempt(
+    db: Database, claimed
+) -> None:
+    async with db.write() as tx:
+        asked = await decisions.ask(
+            tx, A, claimed.id, Ask(attempt=claimed.attempt, question="Which color?")
+        )
+        body = BlockRequest(attempt=claimed.attempt, reason=ANSWER_PENDING)
+        blocked = await tasks.block(tx, A, claimed.id, body.attempt, body.reason)
+    assert blocked.state == "blocked"
+    assert blocked.block_reason == f"waiting for decision {asked.id}"
+    after = await row(db, claimed.id)
+    assert (after["failures"], after["error"], after["pause_reason"]) == (0, None, None)
+
+    async with db.write() as tx:
+        await decisions.answer(tx, asked.id, DecisionAnswer(text="blue"), ADMIN)
+    after = await row(db, claimed.id)
+    assert after["state"] == "ready" and "blue" in after["spec"]
+
+
+async def test_an_answered_claim_is_not_given_back(db: Database, claimed) -> None:
+    """The answer and the worker's release race: the claim just resumed stays."""
+    async with db.write() as tx:
+        asked = await decisions.ask(
+            tx, A, claimed.id, Ask(attempt=claimed.attempt, question="Which color?")
+        )
+        await decisions.answer(tx, asked.id, DecisionAnswer(text="blue"), ADMIN)
+        with pytest.raises(ConflictError) as refused:
+            await tasks.block(tx, A, claimed.id, claimed.attempt, ANSWER_PENDING)
+    assert refused.value.code == "not_paused"
+    assert (await row(db, claimed.id))["state"] == "claimed"
 
 
 async def test_paused_claim_skips_quiet_stall_timeout_and_shifts_on_resume(

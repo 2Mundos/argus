@@ -9,6 +9,7 @@ import aiosqlite
 from argus_core.continuation import ContinuationProvenance, ItemStatus, merge_acceptance
 from argus_core.quota import failure_class, sanitize_notice
 from argus_core.tasks import (
+    ANSWER_PENDING,
     ENV_OOM,
     ENV_PROVIDER_AUTH,
     RETRY_BUDGET,
@@ -25,7 +26,7 @@ from argus_core.tasks import (
 
 from argus_api.accounts.usage import insert_usage
 from argus_api.db import Tx, ts
-from argus_api.errors import RateLimitedError, ValidationFailedError
+from argus_api.errors import ConflictError, RateLimitedError, ValidationFailedError
 from argus_api.events import record
 from argus_api.kinds import service as kinds
 from argus_api.tasks import continuation as cont
@@ -567,6 +568,13 @@ async def block(
     workspace_refused: bool = False,
 ) -> Task:
     row = await _owned(tx, task_id, attempt, agent_id)
+    if reason == ANSWER_PENDING:
+        if row["pause_reason"] != "ask" or row["pause_decision_id"] is None:
+            # Answered meanwhile: the answer steer is on its way to this claim.
+            raise ConflictError(
+                f"task {task_id} is not waiting for an answer", code="not_paused"
+            )
+        reason = f"waiting for decision {row['pause_decision_id']}"
     kind = retry_class(reason)
     budget = RETRY_BUDGET.get(kind)
     if budget is not None and await env_blocks_spent(tx, task_id) >= budget:

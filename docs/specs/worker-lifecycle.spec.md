@@ -259,7 +259,8 @@ Large outputs are never stored in `result`; it holds artifact references (3.12).
   and a `worker_fail` with attempts left blocks the task as `worker_gave_up` for
   a human. A worker that finds the environment broken does not fail the task: it
   blocks it with an `env_*` reason and an optional `error` (`POST
-  /tasks/{id}/block` accepts only `ENV_BLOCK_REASONS`), spending no attempt, and
+  /tasks/{id}/block` accepts only `ENV_BLOCK_REASONS` and
+  `answer_pending`, 3.10), spending no attempt, and
   a manager unblocks it once the environment is fixed. A `provider_failure`
   whose error is a refused credential (401/403, `token_expired`,
   `credential_rejected`, `auth_rejected`, not logged in) is environmental too:
@@ -920,7 +921,8 @@ Uses:
 
 - **Questions from a worker** (`POST /tasks/{id}/ask`, lease required): a worker that takes
   steers keeps its claim, paused until the answer arrives as a steer ([session
-  continuity](session-continuity.spec.md) 3.2). For any other worker the
+  continuity](session-continuity.spec.md) 3.2). A native worker gives it back after 30 minutes
+  without an answer, and the task goes `blocked`. For any other worker the
   task goes `blocked` (lease released) until answered. The answer is appended to
   the task spec under a **Clarifications** heading (audit history; the effective
   decision lives in the [continuation contract](task-continuation.spec.md)). A blocked task then returns to
