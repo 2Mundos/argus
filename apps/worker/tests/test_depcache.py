@@ -5,6 +5,7 @@ real installers (`uv pip`, `npm ci`) run offline when they are on PATH.
 """
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -604,6 +605,38 @@ def test_reclaim_refuses_an_untrusted_layout(tmp_path: Path) -> None:
     cache = DepCache(store)
     with pytest.raises(StoreUntrusted, match="scopes"):
         cache.reclaim(need_bytes=0, max_items=1, max_bytes=1, dry_run=True)
+
+
+@pytest.mark.parametrize("linked", ["blobs", "blobs/sha256"])
+@pytest.mark.parametrize("action", ["harvest", "reclaim"])
+def test_a_linked_blob_directory_never_redirects_removal_or_admission(
+    tmp_path: Path, action: str, linked: str
+) -> None:
+    old, new = (make_wheel(tmp_path / "origin", f"pkg{i}") for i in range(2))
+    cache = DepCache(_private_store(tmp_path), max_bytes=old.stat().st_size)
+    other = DepScope("other-project", "orchestrator", PLATFORM)
+    for scope in (SCOPE, other):
+        stored(cache, scope, tmp_path, old)
+    outside = tmp_path / "outside"
+    link = cache.scope_dir(SCOPE) / linked
+    link.rename(outside)
+    link.symlink_to(outside)
+    before = {f: f.read_bytes() for f in outside.rglob("*") if f.is_file()}
+    assert before
+
+    if action == "harvest":
+        ws = tmp_path / "ws"
+        write_uv_lock(ws, new)
+        p = cache.prepare(SCOPE, ws, attempt_scratch(cache, "next"))
+        shutil.copy(new, p.wheelhouse)
+        with contextlib.suppress(OSError):  # the caller logs it; nothing is admitted
+            cache.harvest(p, ws)
+        assert not list((cache.scope_dir(SCOPE) / "tmp").iterdir())
+    else:
+        cache.reclaim(need_bytes=2**40, max_items=9, max_bytes=2**40, dry_run=False)
+        # the neighbouring scope is still reclaimed
+        assert not cache.blob_path(other, "sha256", sha256(old)).exists()
+    assert {f: f.read_bytes() for f in outside.rglob("*") if f.is_file()} == before
 
 
 def test_a_foreign_owned_0755_ancestor_refuses_the_store(tmp_path: Path) -> None:

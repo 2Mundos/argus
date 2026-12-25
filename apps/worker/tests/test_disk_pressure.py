@@ -375,16 +375,16 @@ class TestSafety:
         clock, disk, cache = setup(tmp_path, base=1 * MIB)
         sweep = FakeSweep()
         sweep.fail = True
-        real = Path.unlink
+        real = os.unlink
         calls = {"n": 0}
 
-        def crash_on_second(self: Path, missing_ok: bool = False) -> None:
+        def crash_on_second(path: str, *, dir_fd: int | None = None) -> None:
             calls["n"] += 1
             if calls["n"] == 2:
                 raise OSError("disk went away")
-            real(self, missing_ok=missing_ok)
+            real(path, dir_fd=dir_fd)
 
-        monkeypatch.setattr(Path, "unlink", crash_on_second)
+        monkeypatch.setattr(os, "unlink", crash_on_second)
         p = controller(tmp_path, disk, clock, sweep=sweep, cache=cache)
         audit = await p.maybe_run()
         assert audit is not None
@@ -394,7 +394,7 @@ class TestSafety:
             {"step": "ttl_sweep", "error": "ConnectionError"},
         ]
         assert len(left(cache)) == 3 and audit.delta and audit.delta > 0
-        monkeypatch.setattr(Path, "unlink", real)
+        monkeypatch.setattr(os, "unlink", real)
         sweep.fail = False
         clock.t += 60
         again = await p.maybe_run()

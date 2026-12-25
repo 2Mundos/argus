@@ -54,7 +54,7 @@ from argus_worker.workspace.depcache import (
 
 log = logging.getLogger("argus_worker")
 
-SCHEMA = 1  # bump when an adapter's seed/probe scripts or key parts change
+SCHEMA = 2  # bump when an adapter's seed/probe scripts or key parts change
 PREP_CONTAINER_UID = (
     1000  # session task images expect this uid on bind-mounted prep trees
 )
@@ -134,17 +134,29 @@ class _UvAdapter(Adapter):
 
 @dataclass(frozen=True)
 class _PnpmAdapter(Adapter):
-    def seed_script(self, rel_dir: str) -> str:
+    @staticmethod
+    def _enter_copy(rel_dir: str) -> str:
+        """pnpm has no counterpart of `UV_PROJECT_ENVIRONMENT`: even `fetch` writes
+        `node_modules` next to the lockfile, and `install` next to every manifest. The
+        input is mounted read-only, so each run works in a fresh copy of it below the
+        output mount (on disk; `/tmp` is a small tmpfs), which is never published."""
+        work = Path(OUT_DIR) / "work"
+        cwd = work / Path(rel_dir).relative_to(INPUT_DIR)
         return (
-            f"set -eu; cd {shlex.quote(rel_dir)}; "
-            f"pnpm fetch --store-dir {OUT_DIR}/store"
+            f"set -eu; rm -rf {work}; cp -RP {INPUT_DIR} {work}; "
+            f"cd {shlex.quote(str(cwd))}; "
         )
 
+    def seed_script(self, rel_dir: str) -> str:
+        return self._enter_copy(rel_dir) + f"pnpm fetch --store-dir {OUT_DIR}/store"
+
     def probe_script(self, rel_dir: str) -> str:
-        return (
-            f"set -eu; cd {shlex.quote(rel_dir)}; "
+        # Later pnpm 10 releases register each project that used the store as a link in
+        # `store/<version>/projects`. It leads out of the store, to the copy above, so
+        # it is dropped; only `pnpm store prune` reads it.
+        return self._enter_copy(rel_dir) + (
             f"pnpm install --frozen-lockfile --offline --ignore-scripts "
-            f"--store-dir {OUT_DIR}/store"
+            f"--store-dir {OUT_DIR}/store; rm -rf {OUT_DIR}/store/*/projects"
         )
 
     def prep_env(self) -> dict[str, str]:
@@ -248,13 +260,13 @@ def prep_digest(
 
 
 def _ignore_input(_dirpath: str, names: list[str]) -> list[str]:
-    """What the prep container never sees: generated trees and secret files."""
+    """What the prep container never sees: generated trees and secret files. `.env*` is
+    meant literally and so covers `.envrc`: direnv files export credentials as a matter
+    of course, and neither uv nor pnpm reads them."""
     return [
         name
         for name in names
-        if name in _EXCLUDED_DIRS
-        or name in (".env", ".npmrc")
-        or name.startswith(".env.")
+        if name in _EXCLUDED_DIRS or name == ".npmrc" or name.startswith(".env")
     ]
 
 
@@ -585,8 +597,9 @@ class DepPrep:
         refused = False
         launch_begin_handled = False
         try:
-            begin = await self._join_launch_begin(adapter.id, token)
+            begin = await self._join_launch_begin(adapter.id, token, remover)
             if begin.cancelled:
+                # an unsettled write is settled by `late` once it lands
                 launch_begin_handled = True
                 if begin.settled and begin.fault is None:
                     await self._abort_launch_before_create(token, run, remover)
@@ -698,9 +711,10 @@ class DepPrep:
                 self.active_launches.discard(token)
 
     async def _join_launch_begin(
-        self, adapter_id: str, token: str
+        self, adapter_id: str, token: str, remover: ContainerRunner
     ) -> DurableWriteOutcome:
-        """Durably record a launch; cancellation is joined before the outcome is returned."""
+        """Durably record a launch; cancellation is joined (bounded) before the outcome
+        is returned."""
         finished = threading.Event()
         fault: list[BaseException] = []
 
@@ -713,7 +727,13 @@ class DepPrep:
                 finished.set()
 
         writing = asyncio.ensure_future(asyncio.to_thread(write))
-        outcome = await join_durable_write(writing, finished, fault)
+        outcome = await join_durable_write(
+            writing,
+            finished,
+            fault,
+            # the run is over by then: its directory stays, only the record is dropped
+            late=lambda: self._abort_launch_before_create(token, _PrepRun(), remover),
+        )
         if outcome.fault and not outcome.cancelled:
             exc = outcome.fault
             if isinstance(exc, OSError):
