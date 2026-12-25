@@ -153,7 +153,10 @@ export function Tasks({
   const [creating, setCreating] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [archived, setArchived] = useState(false);
-  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  // Columns stack on a phone, where a long Done list would bury the ones after it.
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(
+    () => new Set(window.matchMedia?.("(max-width: 720px)").matches ? ["Done"] : []),
+  );
   // The submitted search lives in the URL filter; the text being typed is local.
   const [draft, setDraft] = useState(q);
   useEffect(() => setDraft(q), [q]);

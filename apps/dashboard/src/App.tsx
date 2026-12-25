@@ -3,6 +3,7 @@ import { api, call, handleUnauthorized, type SystemSummary, setToken, token } fr
 import { Brand } from "./Brand";
 import { LiveProvider, useLiveData } from "./live";
 import { onboardingEvent, overviewEvent, systemEvent } from "./liveEvents";
+import { MobileNav } from "./MobileNav";
 import { verdict } from "./overview";
 import { Palette, usePaletteKeys } from "./Palette";
 import { Icon, isCurrent, PrimaryNav, SEARCH_ICON, SIGN_OUT_ICON } from "./PrimaryNav";
@@ -323,6 +324,15 @@ function Shell({ onSignOut }: { onSignOut: () => void }) {
         </div>
         <WorkersSidebar selectedId={selectedWorker} />
         <LiveStatusBar system={system} overview={overview} />
+        <MobileNav
+          route={route}
+          awaiting={awaiting}
+          openDecisions={openDecisions}
+          orchestrator={orchestrator}
+          onSignOut={onSignOut}
+        >
+          <ServerBox system={system} />
+        </MobileNav>
         <OnboardingHost
           status={onboarding}
           reload={reloadOnboarding}

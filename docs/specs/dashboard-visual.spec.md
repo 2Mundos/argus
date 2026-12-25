@@ -58,6 +58,15 @@ focus. It covers every page, because they share one stylesheet
   `:focus-visible`. The chat composer turns its border accent instead: its text area
   has no edge of its own, and it has focus whenever the page opens.
 
+- **Phones** (720 px and below). Nothing is cut off or needs sideways scrolling except
+  wide tables, graphs and terminal output, which scroll inside their own box.
+  - Board columns stack in one page, and Done starts collapsed.
+  - Events are two-line rows instead of table columns.
+  - Header actions wrap under the title. A task's title takes as many lines as it
+    needs, with its actions below it.
+- **Touch** (`pointer: coarse`). Buttons, tabs, menu entries and form controls are at
+  least 40 px high, and form text is 16 px, because iOS zooms the page on smaller text.
+
 # 4. Open Questions
 
 None.
@@ -65,7 +74,7 @@ None.
 # 5. Constraints
 
 Dashboard only; no API, schema or wire change, and every engine looks the same.
-Layouts work from 390 px to 1440 px. Motion stops under `prefers-reduced-motion`,
+Layouts work from 360 px to 1440 px. Motion stops under `prefers-reduced-motion`,
 and what the motion was drawing stays visible.
 
 # 6. Implementation Consequences

@@ -131,7 +131,7 @@ why you are here.
 - [Dashboard visual design](specs/dashboard-visual.spec.md) — colour roles, surfaces, type,
   corners, buttons and focus shared by every page
 - [Dashboard navigation](specs/dashboard-navigation.spec.md) — a nine-entry menu, Workers
-  and Setup as tab groups, and the menu moving to the top on narrow screens
+  and Setup as tab groups, and a bottom tab bar on phones
 - [Agent hygiene](specs/agent-hygiene.spec.md) — lost/gone identities by pool and
   heartbeat age, bounded opt-in archiving, and the lost-holding-claims and
   lost-spike alerts

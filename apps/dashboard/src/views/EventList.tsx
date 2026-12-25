@@ -31,7 +31,7 @@ export function EventList({ events }: { events: ArgusEvent[] }) {
               <td>
                 <DateChip at={e.at} />
               </td>
-              <td>{eventDetail(e)}</td>
+              <td className="event-detail">{eventDetail(e)}</td>
               <td>
                 <span className={`badge ${eventTone(e.kind)}`}>{e.kind.split(".").pop()}</span>
               </td>

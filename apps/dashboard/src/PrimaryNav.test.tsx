@@ -30,8 +30,6 @@ describe("PrimaryNav accessibility", () => {
     });
     for (const link of links) {
       expect(link.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
-      // jsdom does not apply the stylesheet, so the CSS hiding of this text below 960px is not
-      // verified here; the label must stay in the DOM and exposed so it remains the accessible name.
       const text = link.querySelector(".nav-text");
       expect(text?.textContent).toBeTruthy();
       expect(text?.closest("[aria-hidden]")).toBeNull();
