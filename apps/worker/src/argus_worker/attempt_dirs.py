@@ -461,7 +461,12 @@ class AttemptDirs:
 
         writing = asyncio.ensure_future(asyncio.to_thread(write))
         try:
-            outcome = await join_durable_write(writing, finished, fault)
+            outcome = await join_durable_write(
+                writing,
+                finished,
+                fault,
+                late=lambda: self._drop_launch_before_create(token),
+            )
             if outcome.cancelled:
                 if outcome.settled and outcome.fault is None:
                     await self._drop_launch_before_create(token)

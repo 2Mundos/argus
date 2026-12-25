@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 
 # Dependency download cache for native workers
@@ -160,8 +160,12 @@ re-validates:
   `scratch/<instance-id>/…` with validated instance and name segments. Prep
   publish paths are built only from validated scope keys, ecosystem ids and
   digests. Destructive operations remove entries only through `openat` from the
-  verified store root so a symlink leaf cannot redirect deletion outside the
-  store.
+  verified store root, so a symlink cannot redirect deletion outside the store,
+  whether it is the entry itself or a directory on the way to it. Harvest and
+  reclaim list a scope's blobs through the same directory handles, and harvest
+  admits through them: a `blobs/` or `blobs/<algo>/` that is a symlink fails that
+  harvest, and reclaim skips it (a linked `blobs/` counts as one unknown entry) and
+  goes on with the other scopes.
 
 Blob reads walk the store with verified directory `openat` handles, open each
 blob with `O_NOFOLLOW` and `O_NONBLOCK`, and `fstat` it as a regular file before
@@ -318,16 +322,19 @@ error response settles the create.
 **Cancellation during `launch_begin`.** The durable record is written in a worker
 thread (`asyncio.to_thread`). An in-process cancellation joins that thread before
 deciding (the asyncio future may already be cancelled while the callable still runs, or
-cancelled before the callable is scheduled at all; join is bounded and must not wait
-forever). Cleanup runs only after the write's `finally` has run (`settled`); if join
-times out without settlement the durable fence stays. A later cancellation during join
-must not abandon an in-flight write. If `docker create` was not yet issued and docker
+cancelled before the callable is scheduled at all). The join is bounded: the first
+cancellation starts a 10 s deadline (`launch_write.JOIN_TIMEOUT_S`), which a later one
+neither shortens nor extends; an attempt nobody cancels waits for its write. Cleanup runs
+only after the write's `finally` has run (`settled`); if the join times out without
+settlement the durable fence stays and the cancellation propagates, while the write, which
+no cancellation can stop, goes on. If `docker create` was not yet issued and docker
 **confirms** nothing carries the token (a successful `ps` listing with zero matches),
 the record is dropped; a lookup error, timeout, nonzero listing, ambiguous ids or a
 failed inspect keeps the fence. The per-run directory is preserved and the worker may
 become idle again in the same process or after a restart only when the record was
-dropped on a confirmed absence. If the thread finishes after the cancellation, that late
-completion is settled the same way — no orphaned token without recovery. Cancellation
+dropped on a confirmed absence. If the thread finishes after the cancellation, or after
+the join gave up, that late completion is settled the same way — no orphaned token without
+recovery. A process that exits before that leaves the record as a crash would (below). Cancellation
 always propagates to the caller; it is never treated like a failed registration
 (`protect=False` still raises). A **process crash** after the record is durable but
 before `docker create` is issued is indistinguishable from a lost create response that
@@ -428,7 +435,13 @@ Preparation never runs in the supervisor process. It runs
 container from the selected project image: read-only root, all capabilities
 dropped, `no-new-privileges`, the worker's uid, tmpfs `/tmp`, a copy of the workspace
 mounted read-only (generated trees and `.env*`/`.npmrc` excluded), the output
-scratch as the only writable mount, and no credential env. A second run with
+scratch as the only writable mount, and no credential env. `.env*` is every name that
+starts with `.env`, so `.env-prod` and also `.envrc`: direnv files commonly export
+credentials, and no approved ecosystem reads them. pnpm writes `node_modules` next to
+the lockfile and every manifest, so each pnpm run first copies the input to a work
+directory under the output scratch and runs there; it is never published. The links to
+that directory which pnpm registers in the store (`projects/`) are dropped before the
+store is validated. A second run with
 `--network none` must reproduce the install offline from the produced store
 (`uv sync --frozen --offline --all-packages`; `pnpm install
 --frozen-lockfile --offline --ignore-scripts`) before anything is published.
@@ -538,8 +551,8 @@ scratch is `off` and the cache is not configured.
   is durable and before `docker create` is sent leaves the same state as a lost response.
   Nothing tells the two apart, so the record stays and needs the same manual steps.
 - **Not tested.** A worker whose uid is not 1000, rootless Docker, a daemon with
-  `userns-remap`, and a pnpm preparation with the real `pnpm` (its adapter is exercised
-  only with a fake daemon).
+  `userns-remap`, and a pnpm preparation in a real container (the tests run the adapter's
+  scripts on the host with a stand-in `pnpm`).
 
 # 4. Open Questions
 

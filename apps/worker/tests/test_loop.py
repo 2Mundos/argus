@@ -18,6 +18,7 @@ import httpx2 as httpx
 import pytest
 from argus_core.runtime import EcosystemRef, SelectedImage, Selection
 from argus_core.tasks import TaskResult
+from argus_worker import launch_write
 from argus_worker.attempt_dirs import ScrubState, ScrubUnsettled
 from argus_worker.loop import Worker
 from argus_worker.proxy_ca import ProxyCa
@@ -2355,12 +2356,14 @@ async def test_unknown_launch_handed_to_recovery_even_if_cleanup_runs_first(
     assert not await worker.dirs._launches_resolved()
 
 
+@pytest.mark.parametrize("overruns", [False, True])
 async def test_session_launch_begin_cancelled_with_protect_false_raises(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overruns: bool
 ) -> None:
     """Cancellation while registering an unprotected launch must propagate; it must not
     fall through like a registration failure (`protect=False` would otherwise return
-    the spec on disk errors)."""
+    the spec on disk errors). A write that outlives the bounded join is settled once it
+    lands."""
     fake = fake_with_task()
     docker = LaunchDocker()
     session = ScriptedSession([done()])
@@ -2398,11 +2401,17 @@ async def test_session_launch_begin_cancelled_with_protect_false_raises(
         tmpfs=(),
     )
     task = asyncio.ensure_future(worker.dirs.launch_begin(spec, protect=False))
+    if overruns:
+        monkeypatch.setattr(launch_write, "JOIN_TIMEOUT_S", 0)
     await asyncio.sleep(0)
     task.cancel()
-    submit_block.set()
+    if not overruns:
+        submit_block.set()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout=2.0)
+    submit_block.set()
+    await asyncio.gather(*launch_write._late)
+    assert len(dropped) == 1
     assert cache.launch_tokens("inst-1") == []
 
 

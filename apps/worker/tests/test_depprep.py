@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from argus_core.runtime import EcosystemRef
+from argus_worker import launch_write
 from argus_worker import runner as runner_mod
 from argus_worker.runner import ContainerRunner, LaunchTokenLookup, SubprocessDocker
 from argus_worker.workspace import depprep
@@ -223,6 +224,83 @@ async def test_pnpm_adapter_points_the_store_offline(tmp_path: Path) -> None:
     scripts = " ".join(c[-1] for c in docker.prep_calls())
     assert "pnpm fetch --store-dir /prep/out/store" in scripts
     assert "pnpm install --frozen-lockfile --offline" in scripts
+
+
+class ScriptPrepDocker(FakePrepDocker):
+    """Runs the prep scripts for real, against the host paths of the mounts."""
+
+    def _play(self, args: tuple[str, ...]) -> tuple[int, str, str]:
+        script = args[-1]
+        for mount in (args[i + 1] for i, a in enumerate(args) if a == "-v"):
+            source, target = mount.removesuffix(":ro").split(":")
+            script = script.replace(target, source)
+        done = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+        return done.returncode, done.stdout, done.stderr
+
+
+@pytest.mark.parametrize("lock_dir", ["", "web app"])
+async def test_pnpm_prep_works_from_a_read_only_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock_dir: str
+) -> None:
+    """pnpm writes `node_modules` next to the lockfile, and since 10.x also registers
+    the project in the store with a link that leads out of it. The stand-in does both,
+    failing as pnpm does when it runs in the input, which the container mounts
+    read-only. Neither may fail the preparation or reach the published store."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    pnpm = bin_dir / "pnpm"
+    pnpm.write_text(
+        "#!/bin/sh\nset -eu\n"
+        'for last; do :; done; store="$last/v10"\n'
+        "test -f pnpm-lock.yaml\n"
+        'case "$PWD/" in */input/*) echo EACCES >&2; exit 243 ;; esac\n'
+        "mkdir node_modules\n"
+        'mkdir -p "$store/files" "$store/projects"\n'
+        'echo x > "$store/files/blob"\n'
+        'ln -sfn "$PWD" "$store/projects/$1"\n'
+    )
+    pnpm.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    prep, _ = _prep(tmp_path, ScriptPrepDocker())
+    ws = tmp_path / "ws"
+    (ws / lock_dir).mkdir(parents=True)
+    (ws / lock_dir / "package.json").write_text('{"name": "x"}')
+    (ws / lock_dir / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    lockfile = (Path(lock_dir) / "pnpm-lock.yaml").as_posix()
+    outcome = await _prepare(
+        prep, tmp_path, ws, ecosystems=[EcosystemRef(id="pnpm", lockfile=lockfile)]
+    )
+    assert outcome.failures == []
+    store = outcome.prepared[0].published / "store" / "v10"
+    assert [p.name for p in store.iterdir()] == ["files"]
+    assert not (ws / lock_dir / "node_modules").exists()
+
+
+async def test_prep_input_excludes_secret_files_and_generated_trees(
+    tmp_path: Path,
+) -> None:
+    seen: set[str] = set()
+
+    class InputDocker(FakePrepDocker):
+        def _play(self, args: tuple[str, ...]) -> tuple[int, str, str]:
+            source = next(a for a in args if a.endswith(":/prep/input:ro"))
+            top = Path(source.split(":")[0])
+            seen.update(p.relative_to(top).as_posix() for p in top.rglob("*"))
+            return super()._play(args)
+
+    prep, _ = _prep(tmp_path, InputDocker())
+    ws = _uv_workspace(tmp_path)
+    (ws / "pkg" / "node_modules").mkdir(parents=True)
+    for name in (
+        ".env", ".env.local", ".env-prod", ".env_prod", ".envrc", ".npmrc",
+        "environment.py",
+    ):  # fmt: skip
+        (ws / name).write_text("SECRET=1\n")
+        (ws / "pkg" / name).write_text("SECRET=1\n")
+    assert (await _prepare(prep, tmp_path, ws)).failures == []
+    assert seen == {
+        "pyproject.toml", "uv.lock", "environment.py", "pkg", "pkg/environment.py",
+    }  # fmt: skip
 
 
 async def test_prep_container_is_credential_free_and_isolated(tmp_path: Path) -> None:
@@ -987,9 +1065,12 @@ async def test_run_prep_cancelled_during_launch_begin_keeps_fence_when_lookup_un
     assert run.unsettled is True
 
 
+@pytest.mark.parametrize("overruns", [False, True])
 async def test_run_prep_cancelled_during_launch_begin_drops_orphan_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overruns: bool
 ) -> None:
+    """Also when the write outlives the bounded join: the run is over and its directory
+    stays, and the record that lands afterwards is dropped the same way."""
     import threading
 
     docker = FakePrepDocker()
@@ -1010,6 +1091,8 @@ async def test_run_prep_cancelled_during_launch_begin_drops_orphan_record(
         real_begin(instance, token)
 
     monkeypatch.setattr(cache, "launch_begin", gated_begin)
+    if overruns:
+        monkeypatch.setattr(launch_write, "JOIN_TIMEOUT_S", 0)
     task = asyncio.ensure_future(
         prep._run_prep(
             depprep.ADAPTERS["uv"],
@@ -1024,13 +1107,18 @@ async def test_run_prep_cancelled_during_launch_begin_drops_orphan_record(
     )
     await begin_seen.wait()
     task.cancel()
-    begin_gate.set()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    if not overruns:
+        begin_gate.set()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert run.unsettled is overruns
+    finally:
+        begin_gate.set()
+    await asyncio.gather(*launch_write._late)
     assert not any(c[0] == "create" for c in docker.calls)
     assert cache.launch_tokens("inst-1") == []
     assert prep.active_launches == set()
-    assert run.unsettled is False
 
 
 async def test_run_prep_never_starts_when_create_id_cannot_be_proved(

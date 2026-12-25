@@ -389,10 +389,13 @@ def _assert_scratch_layout(rel: Path) -> None:
         raise StoreUntrusted("scratch paths must include a valid instance id")
 
 
-def _open_store_dir(root: Path, rel: Path) -> int:
+def _open_store_dir(root: Path, rel: Path, *, create: bool = False) -> int:
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in rel.parts:
+            if create:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=fd)
             next_fd = os.open(
                 part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
             )
@@ -890,6 +893,43 @@ def _remove_under_store(root: Path, path: Path) -> None:
         _rmtree_at(parent_fd, leaf)
     finally:
         os.close(parent_fd)
+
+
+def _unlink_store_file(root: Path, rel: Path) -> bool:
+    """Unlink one file by `openat` from the store root; False when it is gone already.
+    A parent directory that is a link raises instead of redirecting the removal."""
+    try:
+        parent_fd = _open_store_dir(root, rel.parent)
+    except FileNotFoundError:
+        return False
+    try:
+        os.unlink(rel.name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return False
+    finally:
+        os.close(parent_fd)
+    return True
+
+
+def _store_files(root: Path, top: Path) -> Iterator[tuple[Path, os.stat_result]]:
+    """The regular files below the store directory `top`, by store-relative path. Walked
+    by directory fds from the store root: a link inside is skipped, one on the way to
+    `top` raises. An absent `top` has none."""
+    try:
+        fd = _open_store_dir(root, top)
+    except FileNotFoundError:
+        return
+    try:
+        for cur, _, names, dir_fd in os.fwalk(".", dir_fd=fd, follow_symlinks=False):
+            for name in names:
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    yield top / cur / name, st
+    finally:
+        os.close(fd)
 
 
 _FENCE_TOKEN = re.compile(r"[0-9a-f]{32}")
@@ -1559,9 +1599,9 @@ class DepCache:
                 out.write(chunk)
                 size += len(chunk)
         if h.hexdigest() != art.digest:
-            dest.unlink()
+            _unlink_store_file(self.root, dest.relative_to(self.root))
             with self._locked(prepared.scope):
-                blob.unlink(missing_ok=True)
+                _unlink_store_file(self.root, blob_rel)
             log.warning("dependency cache: %s failed its integrity check", art.filename)
             report.integrity_failures.append(art)
             report.misses.append(art)
@@ -1593,8 +1633,12 @@ class DepCache:
         if not wanted:
             return result
         with self._locked(prepared.scope) as base:
-            for leftover in (base / "tmp").iterdir():  # an interrupted admission
-                _remove(leftover)
+            tmp_fd = _open_store_dir(self.root, self._assert_under_store(base / "tmp"))
+            try:
+                for leftover in os.listdir(tmp_fd):  # an interrupted admission
+                    _rmtree_at(tmp_fd, leftover)
+            finally:
+                os.close(tmp_fd)
             for path in _regular_files(prepared.dir, MAX_HARVEST_FILES):
                 if not wanted:
                     break
@@ -1644,30 +1688,32 @@ class DepCache:
                 )
                 if key is None:
                     return 0
-                final = self.blob_path(scope, *key)
-                final.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                os.chmod(tmp_name, 0o400)
-                os.replace(tmp_name, final)  # atomic; same digest means same bytes
+                final = self._assert_under_store(self.blob_path(scope, *key))
+                blobs_fd = _open_store_dir(self.root, final.parent, create=True)
+                try:
+                    os.chmod(tmp_name, 0o400)
+                    # atomic; same digest means same bytes
+                    os.replace(tmp_name, final.name, dst_dir_fd=blobs_fd)
+                finally:
+                    os.close(blobs_fd)
                 wanted.discard(key)
                 return size
             finally:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(tmp_name)
+                _unlink_store_file(self.root, Path(tmp_name).relative_to(self.root))
 
     def _evict(self, base: Path) -> int:
         """Remove least recently used blobs until the scope is within its quota.
         The caller holds the scope lock."""
-        blobs: list[tuple[float, int, Path]] = []
-        for path in _regular_files(base / "blobs", 10**7):
-            with contextlib.suppress(OSError):
-                st = path.lstat()
-                blobs.append((st.st_mtime, st.st_size, path))
+        top = self._assert_under_store(base / "blobs")
+        blobs = [
+            (st.st_mtime, st.st_size, rel) for rel, st in _store_files(self.root, top)
+        ]
         total = sum(b[1] for b in blobs)
         evicted = 0
-        for _, size, path in sorted(blobs, key=lambda b: (b[0], str(b[2]))):
+        for _, size, rel in sorted(blobs, key=lambda b: (b[0], str(b[2]))):
             if total <= self.max_bytes:
                 break
-            path.unlink(missing_ok=True)
+            _unlink_store_file(self.root, rel)
             total -= size
             evicted += 1
         return evicted
@@ -1678,7 +1724,8 @@ class DepCache:
         """Disk pressure (disk-pressure spec 3.3): remove least recently served blobs
         across every scope until `need_bytes` are freed or a per-pass limit is hit.
         Only a regular file at `scopes/<key>/blobs/<algo>/<digest>` whose name is a
-        digest of that algorithm counts; anything else is left and counted unknown.
+        digest of that algorithm counts; anything else, a scope whose blobs are reached
+        through a link included, is left and counted unknown.
         Each removal holds its scope lock, the one admission and eviction take."""
         self._guard()
         out = Reclaimed()
@@ -1692,20 +1739,24 @@ class DepCache:
             if not scope.is_dir(follow_symlinks=False):
                 out.unknown += 1
                 continue
-            for path in _regular_files(Path(scope.path) / "blobs", 10**7):
-                algo = path.parent.name
-                pattern = _HEX.get(algo)
+            top = Path("scopes", scope.name, "blobs")
+            try:
+                files = list(_store_files(self.root, top))
+            except OSError as err:
+                log.warning("dependency cache: %s not reclaimed: %s", top, err)
+                out.unknown += 1
+                continue
+            for rel, st in files:
+                pattern = _HEX.get(rel.parent.name)
                 if (
                     pattern is None
-                    or not pattern.match(path.name)
-                    or path.parent.parent != Path(scope.path) / "blobs"
+                    or not pattern.match(rel.name)
+                    or rel.parent.parent != top
                 ):
                     out.unknown += 1
                     continue
-                with contextlib.suppress(OSError):
-                    st = path.lstat()
-                    blobs.append((st.st_mtime, scope.name, st.st_blocks * 512, path))
-        for _, key, size, path in sorted(blobs, key=lambda b: (b[0], str(b[3]))):
+                blobs.append((st.st_mtime, scope.name, st.st_blocks * 512, rel))
+        for _, key, size, rel in sorted(blobs, key=lambda b: (b[0], str(b[3]))):
             if out.bytes >= need_bytes:
                 break
             if out.items >= max_items or out.bytes + size > max_bytes:
@@ -1715,9 +1766,7 @@ class DepCache:
                 fd = _open_scope_lock(self.root, key)
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX)
-                    try:
-                        path.unlink()
-                    except FileNotFoundError:
+                    if not _unlink_store_file(self.root, rel):
                         continue  # evicted by a harvest meanwhile
                 finally:
                     os.close(fd)
@@ -1986,13 +2035,6 @@ def _regular_files(top: Path, limit: int) -> Iterable[Path]:
                     yield Path(entry.path)
             except OSError:
                 continue
-
-
-def _remove(path: Path) -> None:
-    if path.is_symlink() or path.is_file():
-        path.unlink(missing_ok=True)
-    elif path.exists():
-        shutil.rmtree(path, ignore_errors=True)
 
 
 def from_env(env: Mapping[str, str], workspaces_root: str) -> DepCache | None:
