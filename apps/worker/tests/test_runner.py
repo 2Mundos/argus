@@ -257,6 +257,24 @@ class InspectDocker:
         return [c for c in self.calls if c[0] in ("kill", "rm", "stop")]
 
 
+@pytest.mark.parametrize(
+    ("state", "oom"),
+    [
+        ((0, "false|137|true|/c1\n", ""), True),
+        ((0, "false|137|false|/c1\n", ""), False),  # a plain SIGKILL
+        ((0, "false|1|true|/c1\n", ""), False),
+        ((0, "true|137|true|/c1\n", ""), False),
+        ((0, "false|137|true|/other\n", ""), False),
+        ((1, "", "No such container"), False),
+    ],
+)
+async def test_an_oom_kill_needs_the_runtimes_whole_evidence(
+    state: tuple[int, str, str], oom: bool
+) -> None:
+    info = await ContainerRunner(InspectDocker(state), "inst-1").wait("c1")
+    assert info.oom_killed is oom
+
+
 CID = "a" * 64
 OWN = "argus-inst-1-task-1"
 
@@ -392,6 +410,20 @@ async def test_confirm_stopped_with_real_disposable_containers() -> None:
             subprocess.run(
                 ["docker", "rm", "-f", cid], capture_output=True, check=False
             )
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_subprocess_docker_output_that_is_not_utf8_is_still_an_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    docker = tmp_path / "docker"
+    docker.write_text("#!/bin/sh\nprintf 'a\\377b'\nprintf 'c\\377d' >&2\nexit 3\n")
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    got = await SubprocessDocker().run(
+        "start", on_stdout=(lambda _line: None) if streaming else None
+    )
+    assert got == (3, "a\ufffdb", "c\ufffdd")
 
 
 @pytest.mark.parametrize("streaming", [False, True])

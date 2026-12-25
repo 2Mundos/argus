@@ -1260,3 +1260,15 @@ async def test_a_claim_that_ends_during_the_checkout_stops_git_and_starts_nothin
     assert native.docker.turns == []
     assert not {BLOCK, COMPLETE, "POST /tasks/{id}/fail"} & set(native.fake.seen())
     assert "POST /accounts/release" in native.fake.seen()
+
+
+async def test_a_write_task_without_a_repository_starts_no_session(
+    tmp_path: Path,
+) -> None:
+    native = await run_native(
+        tmp_path, None, required_capabilities=["repository:write"]
+    )
+    reason, error = native.refusal()
+    assert reason == "env_repository_unconfigured"
+    assert "demo" in error
+    assert native.docker.turns == [] and "run" not in native.docker.verbs()

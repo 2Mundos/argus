@@ -131,10 +131,13 @@ export function Tasks({
   filter = NO_TASK_FILTER,
   project,
   showHeader = true,
+  openNew = false,
 }: {
   filter?: TaskFilter;
   project?: string;
   showHeader?: boolean;
+  /** `#tasks?new=1`: the new-task form is open and closing it leaves that hash. */
+  openNew?: boolean;
 }) {
   const { states, q } = filter;
   const filterKey = states.join(",");
@@ -359,7 +362,15 @@ export function Tasks({
         </div>
       )}
       {archiving && <ArchiveTasks onClose={() => setArchiving(false)} />}
-      {creating && <NewTask onClose={() => setCreating(false)} initialProject={project} />}
+      {(creating || openNew) && (
+        <NewTask
+          onClose={() => {
+            setCreating(false);
+            if (openNew) window.location.hash = tasksHash(filter);
+          }}
+          initialProject={project}
+        />
+      )}
     </section>
   );
 }

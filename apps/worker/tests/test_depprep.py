@@ -4,6 +4,7 @@ and each attempt gets a private copy. Docker is faked; the real offline
 uv/pnpm behavior is covered by the opt-in Docker test at the bottom."""
 
 import asyncio
+import errno
 import json
 import os
 import shutil
@@ -19,6 +20,7 @@ from argus_worker.runner import ContainerRunner, LaunchTokenLookup, SubprocessDo
 from argus_worker.workspace import depprep
 from argus_worker.workspace.depcache import DepCache, DepScope
 from argus_worker.workspace.depprep import DepPrep
+from test_depcache import dig
 from worker_support import StubDocker
 
 
@@ -183,6 +185,45 @@ async def test_prep_key_changes_with_manifests_and_scope(tmp_path: Path) -> None
     assert len(docker.prep_calls()) > runs  # scopes never share a preparation
 
 
+@pytest.mark.parametrize("linked", ["manifest", "directory"])
+async def test_a_symlinked_manifest_counts_in_the_prep_key(
+    tmp_path: Path, linked: str
+) -> None:
+    ws = _uv_workspace(tmp_path)
+    for name in ("one", "two"):
+        (ws / name).mkdir()
+        (ws / name / "project.txt").write_text(name)
+    link, manifest = ws / "pkg" / "pyproject.toml", ws / "one" / "project.txt"
+    if linked == "manifest":
+        link.parent.mkdir()
+        targets = ["../one/project.txt", "../two/project.txt"]
+    else:
+        link, targets = ws / "pkg", ["one", "two"]
+        manifest = manifest.rename(ws / "one" / "pyproject.toml")
+    link.symlink_to(targets[0])
+    outside = tmp_path / "outside.toml"
+    outside.write_text("1")
+    (ws / "one" / "pyproject.toml").unlink(missing_ok=linked == "manifest")
+    if linked == "manifest":
+        (ws / "one" / "pyproject.toml").symlink_to(outside)
+    else:
+        manifest.write_text("one")
+
+    def key() -> str | None:
+        eco = EcosystemRef(id="uv", lockfile="uv.lock")
+        return depprep.prep_digest(ws, eco, DepScope("demo", "worker"), "image")
+
+    first = key()
+    outside.write_text("2")  # the container never sees it: neither read nor counted
+    assert key() == first
+    manifest.write_text("changed")
+    second = key()
+    assert second != first
+    link.unlink()
+    link.symlink_to(targets[1])
+    assert key() not in (first, second)
+
+
 async def test_required_failure_fails_and_optional_failure_is_recorded(
     tmp_path: Path,
 ) -> None:
@@ -274,6 +315,9 @@ async def test_pnpm_prep_works_from_a_read_only_input(
     (ws / lock_dir).mkdir(parents=True)
     (ws / lock_dir / "package.json").write_text('{"name": "x"}')
     (ws / lock_dir / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (ws / "generated").mkdir()
+    (ws / "generated" / "f").write_text("x")
+    (ws / "generated").chmod(0o555)  # its copy goes with the work directory
     lockfile = (Path(lock_dir) / "pnpm-lock.yaml").as_posix()
     outcome = await _prepare(
         prep, tmp_path, ws, ecosystems=[EcosystemRef(id="pnpm", lockfile=lockfile)]
@@ -670,6 +714,102 @@ async def test_uv_and_pnpm_prepare_side_by_side_in_one_pass(tmp_path: Path) -> N
         p.attempt_dir.is_relative_to(cache.root / "scratch" / "inst-1")
         for p in outcome.prepared
     )
+
+
+class ReadOnlyOutputDocker(FakePrepDocker):
+    """Leaves the store and a directory in it without the write bit."""
+
+    def _play(self, args: tuple[str, ...]) -> tuple[int, str, str]:
+        out = next(Path(a.split(":")[0]) for a in args if a.endswith(":/prep/out"))
+        store = out / "cache"
+        if store.exists():  # the probe, after the seed
+            for path in (store, store / "bin"):
+                path.chmod(0o755)
+        result = super()._play(args)
+        for path in (store / "bin", store):
+            path.chmod(0o555)
+        return result
+
+
+async def test_a_read_only_directory_fails_no_attempt_and_is_evicted(
+    tmp_path: Path,
+) -> None:
+    prep, cache = _prep(tmp_path, ReadOnlyOutputDocker(), max_bytes=150)
+    ws = _uv_workspace(tmp_path)
+    (ws / "generated").mkdir()
+    (ws / "generated" / "f").write_text("x")
+    (ws / "generated").chmod(0o555)
+    first = await _prepare(prep, tmp_path, ws)
+    assert first.failures == []
+    assert (first.prepared[0].attempt_dir / "cache" / "bin" / "fixture-tool").is_file()
+    assert _run_dirs(cache) == []
+    (ws / "pyproject.toml").write_text('[project]\nname = "z"\n')
+    second = await _prepare(prep, tmp_path, ws, scratch=_prep_scratch(cache, "s2"))
+    assert _published(cache) == [second.prepared[0].published]
+    for got in (first, second):
+        assert cache.discard_attempt(got.prepared[0].attempt_dir) == frozenset()
+
+
+async def test_a_preparation_that_stays_is_not_counted_as_freed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prep, cache = _prep(tmp_path, FakePrepDocker())
+    ws = _uv_workspace(tmp_path)
+    published: list[Path] = []
+    for i in range(3):
+        (ws / "pyproject.toml").write_text(f'[project]\nname = "p{i}"\n')
+        got = await _prepare(prep, tmp_path, ws, scratch=_prep_scratch(cache, f"s{i}"))
+        published.append(got.prepared[0].published)
+        os.utime(published[-1], (i + 1, i + 1))
+    stuck, middle, newest = published
+    remove = cache.remove_under_store
+
+    def refuse(path: Path) -> None:
+        if path == stuck:
+            raise PermissionError("another user owns it")
+        remove(path)
+
+    monkeypatch.setattr(cache, "remove_under_store", refuse)
+    cache.max_bytes = depprep._tree_bytes(newest) * 2  # room for two of the three
+    prep._evict(newest.parent.parent, newest)
+    assert stuck.exists() and newest.exists() and not middle.exists()
+
+
+class DeepOutputDocker(FakePrepDocker):
+    def _play(self, args: tuple[str, ...]) -> tuple[int, str, str]:
+        result = super()._play(args)
+        out = next(Path(a.split(":")[0]) for a in args if a.endswith(":/prep/out"))
+        if not (out / "cache" / "d").exists():
+            dig(out / "cache", 1500)
+        return result
+
+
+@pytest.mark.parametrize("deep", ["workspace", "output"])
+async def test_a_very_deep_tree_runs_cold(tmp_path: Path, deep: str) -> None:
+    docker = DeepOutputDocker() if deep == "output" else FakePrepDocker()
+    prep, cache = _prep(tmp_path, docker)
+    ws = _uv_workspace(tmp_path)
+    if deep == "workspace":
+        dig(ws, 1500)
+    outcome = await _prepare(prep, tmp_path, ws)
+    assert outcome.prepared == [] and len(outcome.failures) == 1
+    assert _run_dirs(cache) == [] and _published(cache) == []
+
+
+async def test_a_failed_copy_leaves_nothing_in_scratch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prep, cache = _prep(tmp_path, FakePrepDocker())
+    copy = depprep.shutil.copyfileobj
+
+    def full(*args: object, **kwargs: object) -> None:
+        copy(*args, **kwargs)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(depprep.shutil, "copyfileobj", full)
+    outcome = await _prepare(prep, tmp_path, _uv_workspace(tmp_path))
+    assert len(outcome.failures) == 1
+    assert list(_prep_scratch(cache, "attempt").iterdir()) == []
 
 
 async def test_quota_evicts_the_least_recent_preparation(tmp_path: Path) -> None:

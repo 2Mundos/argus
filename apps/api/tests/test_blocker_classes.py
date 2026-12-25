@@ -36,7 +36,10 @@ async def block_once(db: Database, task_id: str, reason: str) -> Task:
         return await service.block(tx, A, task_id, c.attempt, reason, "boom")
 
 
-@pytest.mark.parametrize("reason", ["worker_env", "env_workspace_prior_unverified"])
+@pytest.mark.parametrize(
+    "reason",
+    ["worker_env", "env_workspace_prior_unverified", "runtime_switch_failed"],
+)
 async def test_an_environment_block_loop_ends_failed_and_stays_failed(
     db: Database, reason: str
 ) -> None:

@@ -96,11 +96,27 @@ async def test_an_inline_claim_lease_is_refused_and_nothing_starts(
     worker, docker, _ = make_worker(fake, [session])
     await worker.run()
 
-    assert "lease_not_proxied" in fake.bodies(FAIL)[0]["error"]
+    (fail,) = fake.bodies(FAIL)
+    assert "lease_not_proxied" in fail["error"]
+    assert fail["reason"] == "channel_error"  # it repeats: back off, and bounded
     assert "sk-raw-key" not in str(fake.calls) + caplog.text
     assert "run" not in docker.verbs()
     assert not session.started
     assert LEASE not in fake.seen()
+
+
+async def test_a_refused_account_lease_is_admission_not_the_workers_word() -> None:
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+    fake.on(LEASE, err(409, "no_account", "no usable engine account"))
+    session = ScriptedSession([done()])
+    worker, docker, _ = make_worker(fake, [session])
+    await worker.run()
+
+    (fail,) = fake.bodies(FAIL)
+    assert fail["reason"] == "account_unavailable"
+    assert "no usable engine account" in fail["error"]
+    assert "run" not in docker.verbs()
 
 
 async def test_a_local_lease_is_used_as_delivered() -> None:

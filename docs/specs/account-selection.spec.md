@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-12-16
+updated: 2026-12-25
 ---
 
 # Global account selection
@@ -417,7 +417,7 @@ the model-policy snapshot or `argus-delegate` output.
   (`Action.REQUEUE`, `ready → blocked`, `refill_at`, `serving_account`,
   `failover`), `accounts.py` (`AwaitingQuotaRequest/Result`); `apps/api`
   `accounts/service/` (`failover.py`: `fail_task`, `exhausted`, `mark_awaiting_quota`),
-  `tasks/service.py` (`pause_for_quota`, `await_quota_ready`, `block_switch_failed`),
+  `tasks/service.py` (`pause_for_quota`, `await_quota_ready`, `block`),
   `accounts/eligibility.py`, `tasks/routes.py`,
   `accounts/routes.py`; dashboard `failover.tsx`; OpenAPI and client regenerated.
 - Rollout: the channel change (`argus.ts`, `argus-accounts.ts`) needs the NanoClaw

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-31
-updated: 2026-11-09
+updated: 2026-12-25
 ---
 
 # Task discovery and prerequisite evidence
@@ -34,7 +34,7 @@ REST and MCP.
 - No semantic, vector, stemming, or ranking search — only literal substrings.
 - No new table, migration, required service or forge write. The dashboard changes
   only by the Tasks board search of §3.5 and the read-only prerequisites panel of
-  §3.2; no other page gains search.
+  §3.2. The [command palette](command-palette.spec.md) reads the same search.
 
 # 3. Decisions Made
 

@@ -4,8 +4,11 @@ import { Brand } from "./Brand";
 import { LiveProvider, useLiveData } from "./live";
 import { onboardingEvent, overviewEvent, systemEvent } from "./liveEvents";
 import { verdict } from "./overview";
-import { Icon, isCurrent, PrimaryNav, SIGN_OUT_ICON } from "./PrimaryNav";
-import { hashPath, parseTaskFilter, type TaskFilter } from "./taskRoute";
+import { Palette, usePaletteKeys } from "./Palette";
+import { Icon, isCurrent, PrimaryNav, SEARCH_ICON, SIGN_OUT_ICON } from "./PrimaryNav";
+import { SETUP_SUB, type SetupSub, TABS, WORKERS_SUB, type WorkersSub } from "./pages";
+import { modKey } from "./palette";
+import { hashPath, isNewTask, parseTaskFilter, type TaskFilter } from "./taskRoute";
 import { confirmDiscard, subscribeHash } from "./unsaved";
 import { Home } from "./views/Home";
 import { LiveStatusBar } from "./views/LiveStatusBar";
@@ -35,36 +38,6 @@ const Routines = lazy(() => import("./views/Routines").then((m) => ({ default: m
 const Settings = lazy(() => import("./views/Settings").then((m) => ({ default: m.Settings })));
 const Tasks = lazy(() => import("./views/Tasks").then((m) => ({ default: m.Tasks })));
 
-const TABS = {
-  chat: "Chat",
-  dashboard: "Dashboard",
-  inbox: "Inbox",
-  tasks: "Tasks",
-  projects: "Projects",
-  workers: "Workers",
-  knowledge: "Knowledge",
-  routines: "Routines",
-  setup: "Setup",
-} as const;
-type Tab = keyof typeof TABS;
-
-const WORKERS_SUB = {
-  agents: "Agents",
-  pools: "Pools",
-  fleet: "Fleet",
-} as const;
-type WorkersSub = keyof typeof WORKERS_SUB;
-
-const SETUP_SUB = {
-  settings: "Settings",
-  accounts: "Accounts",
-  integrations: "Integrations",
-  engines: "Engines",
-  cost: "Cost",
-  events: "Events",
-} as const;
-type SetupSub = keyof typeof SETUP_SUB;
-
 /** Old top-level hashes → nested path under Workers / Setup, or the Dashboard rename. */
 const LEGACY: Record<string, string> = {
   home: "dashboard",
@@ -81,7 +54,7 @@ const LEGACY: Record<string, string> = {
 
 export type Route =
   | { tab: "chat" | "dashboard" | "inbox" | "knowledge" | "projects" | "routines" }
-  | { tab: "tasks"; taskId: string | null; filter: TaskFilter }
+  | { tab: "tasks"; taskId: string | null; filter: TaskFilter; creating?: boolean }
   | { tab: "workers"; sub: WorkersSub }
   | { tab: "setup"; sub: SetupSub };
 
@@ -106,7 +79,12 @@ export function parseRoute(): Route {
   const head = parts[0] ?? "";
   const leaf = parts[1];
   if (head === "tasks") {
-    return { tab: "tasks", taskId: leaf ?? null, filter: parseTaskFilter(hash) };
+    return {
+      tab: "tasks",
+      taskId: leaf ?? null,
+      filter: parseTaskFilter(hash),
+      ...(isNewTask(hash) && { creating: true }),
+    };
   }
   if (head === "workers") {
     const sub = leaf && leaf in WORKERS_SUB ? (leaf as WorkersSub) : "agents";
@@ -278,6 +256,18 @@ function Shell({ onSignOut }: { onSignOut: () => void }) {
   const openWorker = useCallback((id: string | null) => {
     if (id === null || confirmDiscard()) setSelectedWorker(id);
   }, []);
+  const goTo = useCallback((hash: string) => {
+    if (hash !== window.location.hash) {
+      window.location.hash = hash;
+      return;
+    }
+    // Already on that hash: no change event will clear the panel covering the page.
+    if (!confirmDiscard()) return;
+    setSelectedWorker(null);
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+  }, []);
+  const orchestrator = onboarding?.orchestrator ?? false;
+  const palette = usePaletteKeys({ orchestrator, goTo });
   useEffect(() => {
     if (!onboarding) return;
     const next = defaultHash(window.location.hash, onboarding.orchestrator);
@@ -293,11 +283,21 @@ function Shell({ onSignOut }: { onSignOut: () => void }) {
       <div className={`shell${selectedWorker ? " shell-worker" : ""}`}>
         <aside className="nav-side">
           <Brand as="a" href={BRAND_HREF} />
+          <button
+            type="button"
+            className="nav-search"
+            aria-haspopup="dialog"
+            onClick={() => palette.setOpen(true)}
+          >
+            <Icon d={SEARCH_ICON} />
+            <span className="nav-text">Search</span>
+            <kbd aria-hidden="true">{modKey()} K</kbd>
+          </button>
           <PrimaryNav
             route={route}
             awaiting={awaiting}
             openDecisions={openDecisions}
-            orchestrator={onboarding?.orchestrator ?? false}
+            orchestrator={orchestrator}
           />
           <ServerBox system={system} />
           <button type="button" className="nav-signout" onClick={onSignOut}>
@@ -329,6 +329,17 @@ function Shell({ onSignOut }: { onSignOut: () => void }) {
           requestOpen={onboardingStep}
           onRequestHandled={() => setOnboardingStep(null)}
         />
+        {palette.open && (
+          <Palette
+            orchestrator={orchestrator}
+            letters={palette.letters}
+            onLetters={palette.setLetters}
+            goTo={goTo}
+            openWorker={openWorker}
+            onSignOut={onSignOut}
+            onClose={() => palette.setOpen(false)}
+          />
+        )}
       </div>
     </WorkerPanelProvider>
   );
@@ -372,7 +383,7 @@ function RouteView({
     case "inbox":
       return <Inbox />;
     case "tasks":
-      return <Tasks filter={route.filter} />;
+      return <Tasks filter={route.filter} openNew={route.creating} />;
     case "knowledge":
       return <Knowledge />;
     case "projects":

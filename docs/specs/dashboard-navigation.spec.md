@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-04
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 
 # Dashboard navigation
@@ -16,8 +16,9 @@ the page. On a narrow screen the menu moves to a bar across the top.
 
 - No new top-level menu entries, and no change to what existing pages show
   beyond the project Specs tab ([project specs](project-specs.spec.md)).
-- No change to the live status bar. There is no page search and no top bar of its
-  own: the menu replaces them.
+- No change to the live status bar, and no top bar of its own: the menu replaces it.
+  Search is the [command palette](command-palette.spec.md), opened from a button above
+  the menu entries.
 - No breaking of links: every existing hash (`#setup/accounts`, `#workers/pools`, the
   legacy single-word ones) keeps opening the same page.
 
@@ -37,7 +38,8 @@ the page. On a narrow screen the menu moves to a bar across the top.
   Inbox bell and the "Live" label are gone: the Inbox entry carries the count, and
   the live status bar at the foot of the page shows the connection.
 - **Narrow screens** (1100 px and below): the menu is one row across the top, brand
-  first, the entries scrolling sideways if they do not fit, Sign out at the end;
+  first, then Search, the entries scrolling sideways if they do not fit, Sign out at
+  the end;
   below 960 px only icons show, each keeping its text as its accessible name. The
   server status box is not shown there.
 - **Projects** lists each project as one link with its open task count and

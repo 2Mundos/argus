@@ -133,7 +133,10 @@ def claude_outcome(
     o = derive_claude(events, now)
     usage = parse_usage(usage_engine, result.stdout)
     if o.auth_expired_failure is not None:
-        text = o.auth_expired_error or "authentication failed"
+        # The provider's own words, beside the SDK's fixed label.
+        text = ": ".join(
+            x for x in (o.auth_expired_error, tail(o.result_text or "")) if x
+        )
         return Outcome("auth", text, session_id=o.session_id, usage=usage)
     hit = claude_quota(o, now)
     if hit is not None:

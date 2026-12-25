@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-10-24
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 
 # Failure classes
@@ -54,8 +54,8 @@ service and the dashboard read it; nothing else maps reasons.
 | Class | Reasons |
 | --- | --- |
 | `admission` | `quota`, `account_unavailable` |
-| `environment` | `env_*` block reasons (3.3), `worker_env` (3.4), `env_oom` (3.2; the promoted, pool-level block only, not a per-task reason) |
-| `transient` | `provider_failure`, `channel_error`, `runtime_switch_failed`, `execution_lease_missing` |
+| `environment` | `env_*` block reasons (3.3), `worker_env` (3.4), `env_oom` (3.2; the promoted, pool-level block only, not a per-task reason), `runtime_switch_failed` |
+| `transient` | `provider_failure`, `channel_error`, `execution_lease_missing` |
 | `session` | `session_lost`, `stalled`, `timeout`, `lease_expired`, `agent_ended`; fact `oom_kill` (the session container was OOM-killed) |
 | `task` | `worker_fail`, `context_overflow`, `verification_failed` |
 
@@ -67,7 +67,7 @@ reasons and adds `failure_class` to each failure row and a count per class.
 | Class | Action | Spends an attempt |
 | --- | --- | --- |
 | `admission` | requeue, `awaiting_quota`, or pause in place (`pause_reason = 'quota'`) on a `steer`-capable claim | no |
-| `environment` | `blocked` with the `env_*` reason (including `env_provider_auth`, below); inbox row; a manager unblocks | no |
+| `environment` | `blocked` with the reason (`env_*`, including `env_provider_auth`, below, `worker_env` or `runtime_switch_failed`); inbox row; a manager unblocks | no |
 | `transient` | requeue after a backoff (below) | yes |
 | `session` | requeue once after a confirmed exit; a further automatic requeue needs progress since the last automatic resume, else the task fails with the cause | yes |
 | `task` | escalating reasons: requeue one difficulty up, as today; `worker_fail`: `blocked` as `worker_gave_up` | yes |
@@ -90,12 +90,24 @@ reasons and adds `failure_class` to each failure row and a count per class.
   a loop. The same words under `worker_fail` or `channel_error` stay
   `implementation`: the work's own text is not evidence (3.5). Genuine
   implementation failures count exactly as before.
+- **A login the engine reports as refused.** Each engine words it differently (Claude's
+  `authentication_failed` and `Invalid API key`, Codex's `unexpected status 401
+  Unauthorized`, Muse's rejected `META_API_KEY`), and most of those words match no
+  pattern. The native worker therefore sends `auth_rejected: <the engine's words>` as
+  the `provider_failure`, and nothing else before it: a separate
+  `account.auth_rejected` report would release the lease the failure is judged by.
+  With the engine lease held this is an expired login (next bullet); without one it
+  blocks as `env_provider_auth`. On an execution route the worker reports `advance`
+  with reason `auth_expired`. A Codex 401 counts only in the CLI's own turn error or
+  stderr, never in the output of a command the model ran.
 - **An expired login is the account's failure, not the task's.** Engine output
   (the `provider_failure` error, or the stderr tail of a `session_lost`) that
   matches one row of the `AUTH_EXPIRED_OUTPUT` table in `quota.py` (HTTP 401 with
   `token_expired`, "Provided authentication token is expired", "Please try signing
   in again", Codex "workspace routing discovery unauthorized (401)" and
-  `unauthorized_unknown`, "OAuth token has expired", `authentication_error`) while the agent
+  `unauthorized_unknown`, "OAuth token has expired", `authentication_error`, and the
+  native worker's `auth_rejected:` head), or a `provider_failure` that starts with an
+  expired-login notice of the leased provider (`HTTP 401 Unauthorized`), while the agent
   holds an engine lease is class `auth_expired`. This is the one place that
   searches the output instead of its first words (3.5): the patterns are specific
   to a provider's own wording. `POST /tasks/{id}/fail` then records
@@ -143,15 +155,22 @@ reasons and adds `failure_class` to each failure row and a count per class.
 - **Automatic resume rule** (for `session_lost` and `agent_ended`):
   - A **confirmed exit** means the old container is confirmed gone. No new check
     is added; the existing evidence is reused:
-    - `session_lost`: the channel sends it only after its session listing has
-      shown no container for the attempt for 90 s
-      ([worker lifecycle](worker-lifecycle.spec.md) 3.8). That check is the
-      confirmation.
+    - `session_lost`: the worker sends it only after it has removed the session's
+      container and Docker has shown it gone for 90 s without a break. That check
+      is the confirmation. It covers a container that exits on its own (also under
+      a paused claim, or when the running turn is what notices), an engine session
+      that ends without a result and a failed `docker exec`; the worker stops the
+      container of the last two. The claim is renewed meanwhile, and no steer starts
+      a turn. If the claim ends first, nothing is sent. If Docker does not confirm
+      it within 10 min, the attempt ends as `channel_error`, which is no confirmed
+      exit.
     - `agent_ended` (the reaper ends a lost or departed agent): confirmed only
       when the host's lease observations for this attempt, after its claim, saw
       the session `gone` without a break for the same 90 s grace, up to the last
       one (stall visibility 3.7). Each heartbeat's `gone` starts or extends
-      `tasks.session_gone_at` (migration `0059_task_session_gone_at.sql`); any
+      `tasks.session_gone_at` (migration `0059_task_session_gone_at.sql`); the
+      native worker sends the session state of its exact container with every
+      heartbeat once there is one; any
       other session state, or a renewal without an observation, clears it, and a
       claim or an expiry resets it. One `gone` listing (a container restart, a
       gap) is not a confirmation. Without it, the exit is not confirmed and keeps
@@ -172,8 +191,9 @@ reasons and adds `failure_class` to each failure row and a count per class.
     another task or an earlier attempt.
   - Otherwise the task fails with the cause: the attempt is spent, the task is
     `failed` whatever is left of `max_attempts`, and its `error` is the exit's own
-    text (for `session_lost` the exit code and the redacted stderr excerpt the
-    channel sends, at most 2 KiB, with the `stderr-tail` artifact as the full
+    text (for `session_lost` the container's exit code, whether it exited or the
+    worker stopped it, and the redacted stderr excerpt the
+    worker sends, at most 2 KiB, with the `stderr-tail` artifact as the full
     tail; the server keeps at most 2,048 UTF-8 bytes, cut on a character
     boundary). The reaper's own `error` is built from ids, times and enum names,
     never session output. The `task.fail` (or
@@ -212,7 +232,7 @@ reasons and adds `failure_class` to each failure row and a count per class.
   the 6th ends the task `failed` (terminal, no automatic way back to `ready`) with the
   reason, `retry budget of 5 blocks spent` and the last error, and its event data keeps
   `retry_class`. Operator `retry` resets the budget, as it resets attempt and failures.
-  The budget counts `env_*` blocks only; a quota pause (`awaiting_quota` or
+  The budget counts blocks of this class only (3.1); a quota pause (`awaiting_quota` or
   pause-in-place) is admission
   and never counts, and no block spends a failure.
 - **Login expiry and quota name the account.** The actionable inbox (`get_inbox
@@ -227,21 +247,19 @@ reasons and adds `failure_class` to each failure row and a count per class.
 ### 3.2.1 OOM evidence and the `env_oom` promotion
 
 - **Evidence.** Only the container runtime's own exit state of the exact session
-  container the channel saw for this claim counts. When the channel confirms a
-  `session_lost` (3.2), it reads `docker inspect` of that container (by the name
-  it listed, `seenSessionId`) as structured data: `State.Running`,
+  container of this claim counts. When that container exits on its own, the worker
+  reads `docker inspect` of it (by its name) as structured data: `State.Running`,
   `State.ExitCode`, `State.OOMKilled` and `Name`. The session was OOM-killed only
   when the container is not running, `OOMKilled` is the boolean `true`, the exit
-  code is exactly `137`, and the inspected `Name` is the container the channel
-  saw. Anything else is no evidence: exit 137 alone (a `SIGKILL`, a `docker kill`,
-  a `docker stop` past its grace), a stop Argus or the channel made (recycle,
-  resend, an ended claim: no `session_lost` is sent), any other exit code,
+  code is exactly `137`, and the inspected `Name` is the attempt's container.
+  Anything else is no evidence: exit 137 alone (a `SIGKILL`, a `docker kill`,
+  a `docker stop` past its grace), a stop the worker made (3.2), any other exit code,
   `OOMKilled` false or missing, a running container, an inspect that fails, times
   out or answers unparsable output, and another container's state. Log and stderr
   text, model output and error prose never set it, whatever they say ("Out of
   memory", "OOMKilled"). Only container-cgroup kills are seen: a pool without a
   memory limit, or a host-wide OOM kill, produces no evidence.
-- **The fact.** The channel adds `oom_kill: true` to `POST /tasks/{id}/fail` only
+- **The fact.** The worker adds `oom_kill: true` to `POST /tasks/{id}/fail` only
   with that evidence; otherwise the field is absent. The server accepts it only
   with `reason: session_lost` (`422` otherwise) and from the lease holder, fenced
   as every fail (agent, attempt, state): a stale, repeated or foreign fail is a
@@ -379,6 +397,12 @@ container or model starts for its steps:
   only with a reason from `ENV_BLOCK_REASONS`, or with `answer_pending` to give back a claim
   whose question nobody answered ([worker questions](worker-questions.spec.md) 3.6); anything
   else is `422`.
+- **Account lease.** A refused lease (`409`) fails the attempt as
+  `account_unavailable` (class `admission`): no attempt is spent, and the task waits for
+  an account or goes to another agent. A lease that was not delivered through the
+  credential proxy, an unavailable proxy, a server error, and any lease error on an
+  execution route (whose leases come with the claim) are `channel_error`, which backs
+  off and is bounded by `max_attempts`.
 - Steps after the preflight fail with their own reason and the real error:
   page inlining and injection as `channel_error` naming the step. The blanket
   "repository credential unavailable" message goes away.
@@ -536,13 +560,13 @@ and whether the model's or the work's own output can forge it.
 | --- | --- | --- | --- | --- |
 | `quota.py classify_quota()` — quota / auth | Provider-level error text; structured JSON `codexErrorInfo`/`code`/`type`; `auth_expired` notices | `_PREFIX` stripped then patterns anchored at `^` via `_fold` → `_PREFIX.sub` + `body` start | No | No — anchored at start after runner prefix |
 | `quota.py failure_class()` — provider credential (`provider_auth`) | Runner's error head after the same prefixes: HTTP 401/403, `token_expired`, `credential_rejected`, `auth_rejected`, `auth_missing`, `invalid_api_key`, "not logged in"; acted on only for reason `provider_failure` | `PROVIDER_AUTH_NOTICES.match(head)` — `^` anchored | No | No — only the runner's first line, and never under `worker_fail` |
-| `quota.py auth_expired_output()` — expired login | Engine error or stderr tail of a `provider_failure` / `session_lost` while the agent holds an engine lease; the `AUTH_EXPIRED_OUTPUT` table | Search, not anchored; every row names a provider's own expiry wording | No | Partly: a model can print the words, but the effect is an account block with a notice, never a task failure, and a passed check or accepted run lifts it |
+| `quota.py auth_expired_output()` — expired login | Engine error or stderr tail of a `provider_failure` / `session_lost` while the agent holds an engine lease; the `AUTH_EXPIRED_OUTPUT` table | Search, not anchored; every row names a provider's own expiry wording, except the native worker's `auth_rejected:` head, anchored at `^` | No | Partly: a model can print the words, but the effect is an account block with a notice, never a task failure, and a passed check or accepted run lifts it |
 | `quota.py failure_class()` — network | Runner's own error head after `_PREFIX`, `_CHANNEL_STEP`, `_JS_ERROR` stripped | `NETWORK_NOTICES.match(head)` — `^` anchored | No | No — only the runner's first line classifies |
 | `overlays/claude-rate-limit.ts classifyRateLimit()` | SDK `RateLimitError` mark or one exact whole-line notice | Pattern anchored at `^` after prefix strip | No | No — SDK mark or exact runner line |
 | `overlays/agy-provider.ts isAgyQuotaNotice()` and `agy.py agy_quota_notice()` — agy quota | The whole short single-line assistant message `Individual quota reached…`, optionally in the runner's `<undelivered_text>` quote; the marker carries a 200-character sanitized copy | Whole message, anchored at `^` | No | No — a message that merely mentions the words never matches |
 | `overlays/codex-usage-limit.ts codexUsageLimitFailure()` | Structured `codexErrorInfo`/`code`/`type` field, or runner-prefixed text | `LIMIT_TEXT` anchored at `^` after `NOTICE_PREFIX` strip; structured path bypasses text match | No | No — anchored after prefix strip |
 | `argus.ts` stall causes (`argus-stall-causes.test.ts`) | Channel's own stall detection logic | Channel-side, not from model output | No | No — channel-internal |
-| `argus-oom` OOM classification | Container runtime `docker inspect` structured data: `OOMKilled`, `ExitCode 137`, `Name` | Structured field (3.2.1) | Yes (137 required) | No — only container runtime data |
+| `runner.py wait()` — OOM kill | Container runtime `docker inspect` structured data: `OOMKilled`, `ExitCode 137`, `Name` | Structured field (3.2.1) | Yes (137 required) | No — only container runtime data |
 | `loop.py read_storage()` — full session storage | The worker's own `df -Pk` in the live container when the attempt ends, or its measurement of the scratch directory | Structured fields of the two known mount points | No | Partly: a task can fill its own volume, and the effect is a block that a human lifts, at most 5 times; its words change nothing |
 
 A model `FAIL:` reply is not classified, but the channel checks the harness's own evidence first: a
@@ -617,8 +641,9 @@ evidence the FAIL is posted as the work's own word (`worker_gave_up`; the probe 
 
 - Commands:
   - `uv run pytest -q apps/api/tests/test_auto_resume.py apps/api/tests/test_dead_session_recovery.py apps/api/tests/test_stall_causes.py apps/api/tests/test_tasks_service.py`
-  - `integrations/nanoclaw/provision.sh check` (vitest in a NanoClaw checkout;
-    the automatic resume half is `argus-auto-resume.test.ts`).
+  - `uv run pytest -q apps/worker/tests/test_failure_reports.py apps/worker/tests/test_runner.py`
+    (the native worker's half, with a stub Docker CLI and a fake clock; the OOM fail
+    also runs against the real API).
   - `make check` runs the rest.
 - Verified, against a disposable SQLite database, a fake clock and the HTTP routes
   through a test client:
@@ -677,11 +702,12 @@ evidence the FAIL is posted as the work's own word (`worker_gave_up`; the probe 
   Not verified in a preflight session: a real provider's answer, the gateway injecting on the probed host and path (a gateway
   that does not would answer 401 and block), TLS through the real gateway CA, and a real
   image's delegate.
-- Not verified: real Docker sessions dying, a real NanoClaw host lost mid-claim,
+- Not verified: real Docker sessions dying, a real worker host lost mid-claim, the
+  text a real revoked Claude, Codex or Muse login prints,
   whether Docker sets `OOMKilled` when a non-init process of the session is
   killed (the [OOM smoke](../runbooks/2026-10-31.oom-smoke.ref.md) checks the
   init case on a disposable container), and any deployed node.
 - Accepted as is: the server trusts a `session_lost` from the lease holder (the
-  channel's 90 s check is the confirmation; a fenced worker can only spend its
+  worker's 90 s check is the confirmation; a fenced worker can only spend its
   own attempt), and the rule's reads are separate `LIMIT 1` seeks rather than
   one combined query.

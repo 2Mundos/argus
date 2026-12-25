@@ -42,6 +42,17 @@ describe("menu", () => {
     }
   });
 
+  it("opens the new-task form only on the board's own hash", () => {
+    for (const [hash, creating] of [
+      ["#tasks?new=1", true],
+      ["#tasks", false],
+      ["#tasks/t1?new=1", false],
+    ] as const) {
+      window.location.hash = hash;
+      expect("creating" in parseRoute()).toBe(creating);
+    }
+  });
+
   it("opens the first tab of a group and keeps old deep links", () => {
     for (const [hash, expected] of [
       ["#workers", { tab: "workers", sub: "agents" }],

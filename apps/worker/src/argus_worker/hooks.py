@@ -381,7 +381,16 @@ class NativeAttemptHooks:
 
     async def _prepare_repository_lease(self, task: ClaimedTask) -> Refusal | None:
         repository_url = task.project_repository
-        if not repository_url or has_credentials(repository_url):
+        writes = "repository:write" in (task.required_capabilities or [])
+        if not repository_url:
+            if not writes:
+                return None
+            return Refusal(
+                "env_repository_unconfigured",
+                f"the task needs repository:write, but project {task.project} has no"
+                " repository configured",
+            )
+        if has_credentials(repository_url):
             return None
         try:
             normalized = normalize_repository_url(repository_url)
@@ -416,7 +425,7 @@ class NativeAttemptHooks:
                 normalized.clone_url,
                 git=self.workspace.git,
                 cwd=self.group_dir,
-                write="repository:write" in (task.required_capabilities or []),
+                write=writes,
             )
             if failure is not None:
                 return Refusal(failure.reason, failure.error)
@@ -1016,7 +1025,7 @@ class NativeAttemptHooks:
         if kind == "complete" and text:
             await self._relay_pr_urls(task, text)
         uploaded = await self._upload_stderr_tail(task, container)
-        if uploaded is not None and kind in ("fail", "exited", "session_lost") and text:
+        if uploaded is not None and kind in ("fail", "session_lost") and text:
             return inline_excerpt(
                 f"{text}; last output: ", uploaded, STDERR_TAIL_POINTER
             )

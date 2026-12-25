@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-23
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 
 # Muse accounts: import, harness and executor lease, delegated CLI
@@ -207,8 +207,10 @@ No secret value appears below.
   `argus-delegate muse` now classifies a run whose output carries
   `authentication failed: your API key from META_API_KEY was rejected` as
   `auth_rejected`, the same path Copilot and Antigravity use to exhaust the
-  executor account (`museAuthRejected`, unit-tested). The harness path (ACP
-  provider) and the end-to-end rotation are unverified.
+  executor account (`museAuthRejected`, unit-tested). As a harness, the native worker
+  reports the same words as a refused login ([failure
+  classes](failure-classes.spec.md) 3.2); the account is excluded and the route moves
+  on (tested against the real API with a stub CLI, not a real rejected key).
 - Rate limit: no signal observed; no paid call was made.
 - Sandbox: `unshare -U true` fails with `Operation not permitted` and `bwrap`
   is absent in the worker container, consistent with the denial this spec

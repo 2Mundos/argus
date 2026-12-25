@@ -167,6 +167,9 @@ async def test_runtime_switch_failed_blocks_without_spending_an_attempt(
     assert (after.state, after.block_reason) == (S.BLOCKED, "runtime_switch_failed")
     assert (after.attempt, after.failures) == (1, 0)
     assert after.failure_class == "runtime_switch_failed"
+    # The class that picks this action, not `transient`, which requeues.
+    [blocked] = await events(db, "task.block")
+    assert blocked["retry_class"] == "environment"
     [event] = await events(db, "account.switch_failed")
     assert event["account"] == "codex-a" and "abcdefghijkl" not in json.dumps(event)
     async with (
@@ -343,6 +346,39 @@ async def test_expired_login_blocks_the_account_and_the_next_claim_uses_another(
     nxt = await claim(db)
     assert (nxt.attempt, nxt.failures) == (2, 0)
     assert (await lease(db, store, nxt)).name == "codex-b"
+
+
+@pytest.mark.parametrize(
+    ("provider", "error"),
+    [
+        ("anthropic", "auth_rejected: authentication_failed: Invalid API key"),
+        ("muse", "auth_rejected: authentication failed: your API key was rejected"),
+        ("openai", "auth_rejected: unexpected status 401 Unauthorized: nope"),
+        # The provider's own first words, which match no `AUTH_EXPIRED_OUTPUT` row.
+        ("openai", "HTTP 401 Unauthorized"),
+    ],
+)
+async def test_a_refused_login_is_the_accounts_and_never_pauses_in_place(
+    db: Database, store: MemorySecretStore, clock: FakeClock, provider: str, error: str
+) -> None:
+    account = await add(db, store, "only", provider)
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE agents SET runtime = ? WHERE id = ?", ('{"features": ["steer"]}', A)
+        )
+        await tasks.create_task(tx, TaskCreate(project="demo", title="t"), "u")
+    task = await claim(db)
+    async with db.write() as tx:
+        await accounts.lease(
+            tx, A, [provider], store, task_id=task.id, attempt=task.attempt
+        )
+    after = await fail(db, store, task, error)
+    assert (after.state, after.block_reason) == (S.BLOCKED, "awaiting_quota")
+    assert after.failures == 0
+    assert await block_of(db, clock, account) == "auth_rejected"
+    assert len(await events(db, "account.auth_expired")) == 1
+    assert len(await notices(db, account)) == 1
+    assert await events(db, "account.exhausted") == []
 
 
 async def test_expired_login_on_the_only_account_waits_instead_of_failing(

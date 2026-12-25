@@ -50,6 +50,14 @@ export function parseTaskFilter(hash: string): TaskFilter {
   return { states: TASK_STATES.filter((s) => states.has(s)), q };
 }
 
+/** The board with its new-task form open. */
+export const NEW_TASK_HASH = "#tasks?new=1";
+
+export function isNewTask(hash: string): boolean {
+  const query = hash.split("?")[1];
+  return hashPath(hash) === "tasks" && new URLSearchParams(query).get("new") === "1";
+}
+
 /** The hash for the Tasks board with `filter` applied; bare `#tasks` when it is empty. */
 export function tasksHash(filter: Partial<TaskFilter>): string {
   const query = new URLSearchParams((filter.states ?? []).map((s) => ["state", s]));

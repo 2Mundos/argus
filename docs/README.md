@@ -121,6 +121,8 @@ why you are here.
   and a versioned wiki shared by agents and people, delivered with every claim
 - [Home](specs/home.spec.md) — the default dashboard tab: what needs attention,
   complete totals for every core state, recent activity, and health
+- [Command palette](specs/command-palette.spec.md) — Ctrl+K search over pages, projects,
+  workers and tasks, and letter shortcuts
 - [Dashboard action feedback](specs/dashboard-actions.spec.md) — every control
   that awaits a server mutation disables and shows an in-button spinner
 - [Dashboard PWA](specs/dashboard-pwa.spec.md) — installable dashboard: manifest, shell-only service worker, mobile install banner

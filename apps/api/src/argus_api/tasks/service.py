@@ -57,7 +57,6 @@ from argus_api.tasks.expiry import (
 )
 from argus_api.tasks.holds import (
     await_quota_ready,
-    block_switch_failed,
     fail_runtime_holds,
     hold_for_runtime,
     pause_for_quota,
@@ -140,7 +139,6 @@ __all__ = [
     "await_quota_ready",
     "awaiting_quota",
     "block",
-    "block_switch_failed",
     "cancel",
     "check_acceptance_met",
     "check_create",

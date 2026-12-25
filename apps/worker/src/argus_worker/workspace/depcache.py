@@ -43,10 +43,12 @@ DEFAULT_SCRATCH_DIR = "~/.argus-worker-scratch"
 DEFAULT_MAX_BLOB_BYTES = 512 * 1024**2
 # Harvest reads at most this many files from one attempt's private directory.
 MAX_HARVEST_FILES = 20_000
+# Measuring a scratch holds a descriptor per level, so it goes at most this deep.
+_MEASURE_DEPTH = 256
 _CHUNK = 1024 * 1024
 _HEX = {
-    "sha256": re.compile(r"^[0-9a-f]{64}$"),
-    "sha512": re.compile(r"^[0-9a-f]{128}$"),
+    "sha256": re.compile(r"[0-9a-f]{64}\Z"),
+    "sha512": re.compile(r"[0-9a-f]{128}\Z"),
 }
 _WHEEL_OS = ("win", "macosx", "linux", "manylinux", "musllinux", "any")
 _STORE_TOP = frozenset({"scopes", "scratch", "preps"})
@@ -799,8 +801,7 @@ def _copy_prep_tree_at(
                 if session_mount
                 else _copied_file_mode(st)
             )
-            target_path.mkdir(mode=mode, exist_ok=True)
-            os.chmod(target_path, mode)
+            target_path.mkdir(mode=0o700, exist_ok=True)
             sub = os.open(
                 name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd
             )
@@ -815,6 +816,7 @@ def _copy_prep_tree_at(
                 )
             finally:
                 os.close(sub)
+            os.chmod(target_path, mode)  # last: it may take the write bit away
         else:
             raise StoreUntrusted("prep store contains a special file")
 
@@ -843,6 +845,7 @@ def _open_scope_lock(root: Path, scope_key: str) -> int:
         os.close(root_fd)
         raise StoreUntrusted("the dependency cache scope is not readable") from err
     try:
+        _fstat_private_dir(scope_fd, what="scope directory")
         lock_fd = os.open(
             ".lock",
             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
@@ -857,22 +860,10 @@ def _open_scope_lock(root: Path, scope_key: str) -> int:
 
 
 def _rmtree_at(parent_fd: int, name: str) -> None:
-    st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    if stat.S_ISLNK(st.st_mode):
-        os.unlink(name, dir_fd=parent_fd)
-        return
-    if not stat.S_ISDIR(st.st_mode):
-        os.unlink(name, dir_fd=parent_fd)
-        return
-    dir_fd = os.open(
-        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
-    )
-    try:
-        for entry in os.listdir(dir_fd):
-            _rmtree_at(dir_fd, entry)
-    finally:
-        os.close(dir_fd)
-    os.rmdir(name, dir_fd=parent_fd)
+    """Remove `name` below `parent_fd`, whatever is left of it; raises when another
+    uid's entries stay."""
+    if not _purge_at(parent_fd, name, set()):
+        raise PermissionError(errno.EACCES, "another user owns part of the tree", name)
 
 
 def _remove_under_store(root: Path, path: Path) -> None:
@@ -943,20 +934,70 @@ _FENCE_TOKEN = re.compile(r"[0-9a-f]{32}")
 _FENCE_NAME = re.compile(r"\.f-([0-9a-f]{32})$")
 
 
+@dataclass
+class _Level:
+    """One directory a removal is inside of: its name in the level above, its identity,
+    the entries still to visit, and whether everything visited so far is gone."""
+
+    name: str
+    inode: tuple[int, int]
+    todo: list[str]
+    clear: bool = True
+
+
+def _inode(fd: int) -> tuple[int, int]:
+    st = os.fstat(fd)
+    return st.st_dev, st.st_ino
+
+
 def _purge_at(parent_fd: int, name: str, blockers: set[tuple[int, int]]) -> bool:
     """Remove `name` below `parent_fd`; True when it is gone.
 
     A permission failure on an entry owned by a different uid is recorded in
     `blockers` and the walk goes on with the siblings. Worker-owned directories get
     their owner bits back through the fd that was just opened, never through a path.
+
+    A session decides how deep its tree is, so neither the call stack nor the number of
+    open descriptors grows with it: only the current directory is held, and the way up
+    is `..`, taken only if it is the very directory the walk came down from.
     """
+    cur = os.dup(parent_fd)
+    try:
+        levels = [_Level("", _inode(cur), [name])]
+        while True:
+            level = levels[-1]
+            if level.todo:
+                entry = level.todo.pop()
+                got = _purge_entry(cur, entry, blockers)
+                if isinstance(got, bool):
+                    level.clear &= got
+                    continue
+                os.close(cur)
+                cur, names = got
+                levels.append(_Level(entry, _inode(cur), names))
+                continue
+            levels.pop()
+            if not levels:
+                return level.clear
+            up = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=cur)
+            os.close(cur)
+            cur = up
+            if _inode(cur) != levels[-1].inode:
+                raise StoreUntrusted("a directory was moved while it was removed")
+            levels[-1].clear &= level.clear and _purge_rmdir(cur, level.name, blockers)
+    finally:
+        os.close(cur)
+
+
+def _purge_entry(
+    parent_fd: int, name: str, blockers: set[tuple[int, int]]
+) -> bool | tuple[int, list[str]]:
+    """Remove one entry that needs no descent and say whether it is gone; for a
+    directory with entries of its own, its descriptor and their names instead."""
     try:
         st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
         return True
-    except PermissionError:  # a foreign directory without search permission
-        blockers.add(_owner_of_parent(parent_fd))
-        return False
     if not stat.S_ISDIR(st.st_mode):
         try:
             os.unlink(name, dir_fd=parent_fd)
@@ -964,37 +1005,40 @@ def _purge_at(parent_fd: int, name: str, blockers: set[tuple[int, int]]) -> bool
             blockers.add(_owner_of_parent(parent_fd))
             return False
         return True
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        dir_fd = os.open(
-            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
-        )
+        dir_fd = os.open(name, os.O_RDONLY | flags, dir_fd=parent_fd)
     except PermissionError:
         if not _worker_owns(st):
             blockers.add((st.st_uid, st.st_gid))
             return False
-        path_fd = os.open(
-            name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
-        )
+        path_fd = os.open(name, os.O_PATH | flags, dir_fd=parent_fd)
         try:
             if not _worker_owns(os.fstat(path_fd)):
                 raise StoreUntrusted("attempt directory changed owner") from None
             os.chmod(f"/proc/self/fd/{path_fd}", 0o700)
         finally:
             os.close(path_fd)
-        dir_fd = os.open(
-            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
-        )
-    clear = True
+        dir_fd = os.open(name, os.O_RDONLY | flags, dir_fd=parent_fd)
+    names: list[str] = []
+    entered = False
     try:
         fst = os.fstat(dir_fd)
         if _worker_owns(fst) and fst.st_mode & 0o700 != 0o700:
             os.fchmod(dir_fd, 0o700)
-        for entry in os.listdir(dir_fd):
-            clear = _purge_at(dir_fd, entry, blockers) and clear
+        names = os.listdir(dir_fd)
+        if names and not os.access(".", os.X_OK, dir_fd=dir_fd):
+            # listed but closed to lookups, `..` included: there is no way back up
+            blockers.add((fst.st_uid, fst.st_gid))
+            return False
+        entered = bool(names)
     finally:
-        os.close(dir_fd)
-    if not clear:
-        return False
+        if not entered:
+            os.close(dir_fd)
+    return (dir_fd, names) if entered else _purge_rmdir(parent_fd, name, blockers)
+
+
+def _purge_rmdir(parent_fd: int, name: str, blockers: set[tuple[int, int]]) -> bool:
     try:
         os.rmdir(name, dir_fd=parent_fd)
     except PermissionError:
@@ -1107,10 +1151,11 @@ def read_capped(path: Path, limit: int = MAX_LOCKFILE_BYTES) -> bytes | None:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+        os.close(fd)  # `fdopen` would raise on a directory and keep the descriptor
+        return None
     with os.fdopen(fd, "rb") as f:
-        st = os.fstat(f.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
-            return None
         data = f.read(limit + 1)
     return None if len(data) > limit else data
 
@@ -1125,7 +1170,8 @@ def locked_artifacts(workspace: Path, platform: str) -> list[LockedArtifact]:
         if data is None:
             continue
         try:
-            parsed = _uv_lock(data) if name == "uv.lock" else _npm_lock(data)
+            # parsed to its end first: an error in it discards the entries before it
+            parsed = list(_uv_lock(data) if name == "uv.lock" else _npm_lock(data))
             for art in parsed:
                 if art.manager == "python" and not wheel_fits(art.filename, platform):
                     continue
@@ -1409,6 +1455,8 @@ class DepCache:
             if not stat.S_ISDIR(st.st_mode):
                 raise StoreUntrusted("prep output is not a directory")
             _validate_prep_tree_at(fd, store_root_path, fd, Path("."))
+            if _worker_owns(st):  # publishing moves it, which needs its write bit
+                os.fchmod(fd, _copied_file_mode(st) | 0o700)
         finally:
             os.close(fd)
 
@@ -1554,13 +1602,17 @@ class DepCache:
 
     def scratch_bytes(self, scratch: Path) -> int:
         """Allocated bytes below an attempt directory a session is writing to: walked
-        by directory fds, never through a link; what vanishes or cannot be read is not
-        counted."""
+        by directory fds, never through a link; what vanishes, cannot be read or lies
+        deeper than `_MEASURE_DEPTH` is not counted."""
         fd = _open_store_dir(self.root, self._attempt_rel(scratch))
         total = 0
         linked: set[int] = set()
         try:
-            for _, _, files, dir_fd in os.fwalk(".", dir_fd=fd, follow_symlinks=False):
+            for at, dirs, files, dir_fd in os.fwalk(
+                ".", dir_fd=fd, follow_symlinks=False
+            ):
+                if at.count("/") >= _MEASURE_DEPTH:
+                    dirs.clear()
                 for name in files:
                     with contextlib.suppress(OSError):
                         st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -1731,8 +1783,8 @@ class DepCache:
         """Disk pressure (disk-pressure spec 3.3): remove least recently served blobs
         across every scope until `need_bytes` are freed or a per-pass limit is hit.
         Only a regular file at `scopes/<key>/blobs/<algo>/<digest>` whose name is a
-        digest of that algorithm counts; anything else, a scope whose blobs are reached
-        through a link included, is left and counted unknown.
+        digest of that algorithm counts; anything else is left and counted unknown, and
+        so is a scope that is not a private directory or is reached through a link.
         Each removal holds its scope lock, the one admission and eviction take."""
         self._guard()
         out = Reclaimed()
@@ -1743,12 +1795,10 @@ class DepCache:
         except OSError:
             return out
         for scope in entries:
-            if not scope.is_dir(follow_symlinks=False):
-                out.unknown += 1
-                continue
             top = Path("scopes", scope.name, "blobs")
             odd: list[Path] = []
             try:
+                _assert_store_child(scopes / scope.name, what="scope directory")
                 files = list(_store_files(self.root, top, odd))
             except OSError as err:
                 log.warning("dependency cache: %s not reclaimed: %s", top, err)
@@ -1765,14 +1815,23 @@ class DepCache:
                     out.unknown += 1
                     continue
                 blobs.append((st.st_mtime, scope.name, st.st_blocks * 512, rel))
+        refused: set[str] = set()
         for _, key, size, rel in sorted(blobs, key=lambda b: (b[0], str(b[3]))):
             if out.bytes >= need_bytes:
                 break
+            if key in refused:
+                continue
             if out.items >= max_items or out.bytes + size > max_bytes:
                 out.limited = True
                 break
             if not dry_run:
-                fd = _open_scope_lock(self.root, key)
+                try:
+                    fd = _open_scope_lock(self.root, key)
+                except OSError as err:
+                    log.warning("dependency cache: %s not reclaimed: %s", key, err)
+                    out.unknown += 1
+                    refused.add(key)
+                    continue
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX)
                     if not _unlink_store_file(self.root, rel):
@@ -1782,9 +1841,6 @@ class DepCache:
             out.items += 1
             out.bytes += size
         return out
-
-    def discard(self, prepared: Prepared) -> None:
-        self.remove_under_store(prepared.dir)
 
     def _attempt_rel(self, path: Path) -> Path:
         """The store-relative path of an attempt copy: a scratch directory below an

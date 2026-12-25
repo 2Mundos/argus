@@ -329,7 +329,15 @@ async def fail_task(
             (agent_id,),
         ) as cur:
             held = await cur.fetchone()
-    if held is not None and (pattern := auth_expired_output(error)):
+    hit = (
+        classify_quota(error, held["provider"], tx.now)
+        if held and reason == "provider_failure"
+        else None
+    )
+    pattern = auth_expired_output(error) or (
+        "notice" if hit is not None and hit.code == "auth_expired" else None
+    )
+    if held is not None and pattern:
         await _login_required(
             tx, agent_id, held["id"], task_id, attempt, "stderr", pattern
         )
@@ -337,11 +345,6 @@ async def fail_task(
             return await _auth_expired_failover(
                 tx, agent_id, task_id, attempt, held, native_session
             )
-    hit = (
-        classify_quota(error, held["provider"], tx.now)
-        if held and reason == "provider_failure"
-        else None
-    )
     if held is None or hit is None:
         task = await tasks.fail(
             tx,
@@ -561,7 +564,16 @@ async def _switch_failed(
             "error": note,
         },
     )
-    return await tasks.block_switch_failed(tx, agent_id, task_id, attempt, note)
+    return await tasks.block(
+        tx,
+        agent_id,
+        task_id,
+        attempt,
+        tasks.RUNTIME_SWITCH_FAILED,
+        note,
+        allow_expired=True,
+        note="account switch failed; the old runtime did not stop",
+    )
 
 
 async def switch_applied(
