@@ -36,8 +36,8 @@ describe("TaskSignal", () => {
       />,
     );
     expect(screen.getByText("Commit created")).toBeTruthy();
-    expect(screen.getByText("0123456")).toBeTruthy();
-    expect(screen.getByText(/2 min ago|2m ago|ago/)).toBeTruthy();
+    expect(screen.getByText("Commit created").title).toBe("0123456");
+    expect(screen.getByText("2m")).toBeTruthy();
 
     rerender(
       <TaskSignal

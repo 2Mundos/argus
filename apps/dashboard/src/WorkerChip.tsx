@@ -1,5 +1,5 @@
 import type { Agent } from "./api";
-import { eventWorker } from "./format";
+import { age, eventWorker } from "./format";
 import { ProjectChip } from "./TaskLabel";
 import { shortModelName } from "./views/ModelChip";
 import { ConfiguredIcon, ProviderMark } from "./views/providerIcons";
@@ -19,15 +19,6 @@ function stateWord(kind: WorkerKind): string {
   if (kind === "busy") return "running";
   if (kind === "paused") return "paused";
   return kind;
-}
-
-/** Compact age for the workers rail: "12s", "3m", "2h". */
-function age(iso: string, now: number): string {
-  const s = Math.max(0, Math.round((now - new Date(iso).getTime()) / 1000));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.round(s / 60)}m`;
-  if (s < 86_400) return `${Math.round(s / 3600)}h`;
-  return `${Math.round(s / 86_400)}d`;
 }
 
 /** Rail status mark: icon instead of a text pill so the name keeps the width. */

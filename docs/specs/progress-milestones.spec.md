@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-12-03
+updated: 2026-12-25
 ---
 
 # Progress milestones
@@ -142,8 +142,9 @@ Any other kind, or `data` that does not match its kind, is `422 validation_faile
 
 ## 3.4 Dashboard
 
-- A task card and the activity header show the milestone label, short SHA, the PR as a
-  link when present, and its relative time (`progress_data.at`).
+- A task card and the activity header show the milestone label, the PR as a link when
+  present, and its relative time (`progress_data.at`). The activity header also shows the
+  short SHA; the card has it in the label's tooltip.
 - The task card and activity header also show overall progress as a small pie with its
   percentage whenever `progress_percent` is set. It is separate from the note and the
   milestone, so a milestone does not hide it, and it persists until a later post

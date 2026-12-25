@@ -64,11 +64,23 @@ function waitingText(data: Record<string, unknown>, now: number): string | null 
   return `${on}${ref ? ` for ${ref}` : ""}${minutes == null ? "" : ` · ${minutes} min`}`;
 }
 
-/** Milestone label, short SHA, PR link and when it happened; nothing for a task without a kind. */
-export function MilestoneLine({ task, now }: { task: Signal; now: number }) {
+/**
+ * Milestone label, short SHA, PR link and when it happened; nothing for a task without a
+ * kind. `compact` (board cards) moves the SHA to the tooltip and shortens the time.
+ */
+export function MilestoneLine({
+  task,
+  now,
+  compact = false,
+}: {
+  task: Signal;
+  now: number;
+  compact?: boolean;
+}) {
   if (!task.progress_kind) return null;
   const data = (task.progress_data ?? {}) as Record<string, unknown>;
   const sha = text(data.sha);
+  const shortSha = sha && shortId(sha).slice(0, 7);
   const url = text(data.url);
   const number = typeof data.number === "number" ? data.number : null;
   const at = text(data.at) ?? task.progress_at;
@@ -82,8 +94,10 @@ export function MilestoneLine({ task, now }: { task: Signal; now: number }) {
     );
   return (
     <span className="milestone small">
-      <strong>{LABELS[task.progress_kind] ?? task.progress_kind}</strong>
-      {sha && <code> {shortId(sha).slice(0, 7)}</code>}
+      <strong title={(compact && shortSha) || undefined}>
+        {LABELS[task.progress_kind] ?? task.progress_kind}
+      </strong>
+      {shortSha && !compact && <code> {shortSha}</code>}
       {text(data.gate) && <> · {text(data.gate)}</>}
       {link && number != null && (
         <>
@@ -107,7 +121,7 @@ export function MilestoneLine({ task, now }: { task: Signal; now: number }) {
       {at && (
         <span className="muted">
           {" · "}
-          <DateChip at={at} now={now} />
+          <DateChip at={at} now={now} short={compact} />
         </span>
       )}
     </span>
@@ -262,7 +276,7 @@ export function TaskSignal({ task, now }: { task: Signal; now: number }) {
   return (
     <>
       <NoSignal task={task} now={now} />
-      <MilestoneLine task={task} now={now} />
+      <MilestoneLine task={task} now={now} compact />
       {note && (
         <span className={quiet ? "progress stale" : "progress"}>
           <span className="small" title={task.progress_message ?? undefined}>
