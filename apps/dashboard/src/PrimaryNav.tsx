@@ -41,19 +41,21 @@ export function Icon({ d }: { d: string }) {
   );
 }
 
-function NavLink({
+export function NavLink({
   href,
   label,
   current,
   count,
+  onClick,
 }: {
   href: string;
   label: string;
   current: boolean;
   count?: number;
+  onClick?: () => void;
 }) {
   return (
-    <a href={href} aria-current={current ? "page" : undefined}>
+    <a href={href} onClick={onClick} aria-current={current ? "page" : undefined}>
       <Icon d={iconFor(href)} />
       <span className="nav-text">{label}</span>
       {count !== undefined && count > 0 && <span className="nav-count">{count}</span>}

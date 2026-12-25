@@ -10,7 +10,7 @@ updated: 2026-12-25
 
 The dashboard's main menu is short enough to read at a glance. Pages that belong
 together share one menu entry and switch between each other with tabs at the top of
-the page. On a narrow screen the menu moves to a bar across the top.
+the page. On a phone the everyday pages are tabs at the bottom of the screen.
 
 # 2. Non-Goals
 
@@ -37,11 +37,17 @@ the page. On a narrow screen the menu moves to a bar across the top.
 - **Sign out** is the last item of the menu column, under the server status box. The
   Inbox bell and the "Live" label are gone: the Inbox entry carries the count, and
   the live status bar at the foot of the page shows the connection.
-- **Narrow screens** (1100 px and below): the menu is one row across the top, brand
-  first, then Search, the entries scrolling sideways if they do not fit, Sign out at
-  the end;
-  below 960 px only icons show, each keeping its text as its accessible name. The
-  server status box is not shown there.
+- **Tablets** (961 to 1100 px): the menu is one row across the top, brand first, then
+  Search, the entries scrolling sideways if they do not fit, Sign out at the end.
+- **Phones and small tablets** (960 px and below): a bar across the top holds the brand
+  and Search, and a labelled tab bar at the bottom holds Dashboard, Tasks, Inbox, Chat
+  (Workers when the orchestrator is off) and **More**. More opens a sheet with every
+  other entry, the server status box and Sign out; it is marked current on their pages.
+  A choice, a tap outside or Escape closes it.
+- **Below 1100 px** the page scrolls as one. The workers and goals rail shows only on the
+  Dashboard, under its content; elsewhere it would push every page down.
+- **At 960 px and below** the live status strip shows only while the connection is not
+  live. Its events are under Setup, Events.
 - **Projects** lists each project as one link with its open task count and
   the number of those tasks that are blocked. Global shows its knowledge
   page count. Repository and Git author controls live inside the project.
@@ -76,8 +82,6 @@ the page. On a narrow screen the menu moves to a bar across the top.
 
 - Whether Routines belongs under Setup. It stays top level while it is an
   everyday page.
-- Whether the server status box should come back on narrow screens, for example
-  in the page header.
 
 # 5. Constraints
 
