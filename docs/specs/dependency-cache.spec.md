@@ -173,10 +173,12 @@ copying (3.1). Harvest walks already refuse symlinks and non-regular files (3.3)
 Prep-container output trees are validated before publication. **Contained symlinks**
 inside a prep store (`cache/` or `store/`) are allowed when the resolved target is a
 file or directory under that store tree. Absolute link text emitted inside the prep
-container under `/prep/out/cache` or `/prep/out/store` is rewritten to the host store
-root before validation; other absolute paths must lie under the host store directory.
-Escaping, dangling, or out-of-tree links are refused, as are
-FIFOs, sockets and other special types. Private copies rewrite links to
+container under `/prep/out/cache` or `/prep/out/store` is resolved against the host
+store root whenever the store is validated or copied; other absolute paths must lie
+under the host store directory. The published store keeps the container's text (older uv
+releases link each wheel to its archive this way), so such a link dangles for an
+ordinary host tool. Links that escape, leave the tree or dangle once resolved are
+refused, as are FIFOs, sockets and other special types. Private copies rewrite links to
 store-relative text so the attempt directory is self-contained, and preserve each
 entry's permission bits (`0o777` mask) without setuid, setgid, or sticky. Admission
 only chmods temporaries the supervisor just created under a validated scope lock.
@@ -184,8 +186,10 @@ only chmods temporaries the supervisor just created under a validated scope lock
 **Prep/session UID.** Prep containers run as the worker's own `uid:gid`
 (`depprep.prep_identity`), so the private per-run directories stay `0700`, the output
 is owned by the worker and can be validated, renamed and removed with no widened
-permission. A prep uid that differs from the worker's cannot traverse those
-directories and fails closed with nothing published (real-Docker test); a root worker
+permission. The mounted output directory is itself `0700` whatever the prep uid is: a
+bind mount is entered without passing the private directories above it, so a container of
+another uid is stopped by that mode alone. It then fails closed, with nothing published
+and nothing left that the worker cannot remove (real-Docker test); a root worker
 is not a supported way to run dependency preparation (it would fall back to the
 unprivileged `1000:1000`, which cannot reach the per-run directories either). Session
 containers use the project image user (typically uid 1000) with each

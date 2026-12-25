@@ -18,7 +18,7 @@ from argus_worker import runner as runner_mod
 from argus_worker.runner import ContainerRunner, LaunchTokenLookup, SubprocessDocker
 from argus_worker.workspace import depprep
 from argus_worker.workspace.depcache import DepCache, DepScope
-from argus_worker.workspace.depprep import DepPrep, _make_prep_out_dir
+from argus_worker.workspace.depprep import DepPrep
 from worker_support import StubDocker
 
 
@@ -66,6 +66,9 @@ class FakePrepDocker(StubDocker):
         store = mounts["/prep/out"] / ("cache" if "uv" in script else "store")
         store.mkdir(parents=True, exist_ok=True)
         (store / "marker").write_bytes(self.payload)
+        # older uv releases link a wheel to its archive by the path they see
+        (store / "wheel").unlink(missing_ok=True)
+        (store / "wheel").symlink_to(f"/prep/out/{store.name}/marker")
         bin_dir = store / "bin"
         bin_dir.mkdir(exist_ok=True)
         tool = bin_dir / "fixture-tool"
@@ -138,6 +141,11 @@ async def test_uv_prep_publishes_once_then_reuses(tmp_path: Path) -> None:
     assert got.env["UV_OFFLINE"] == "1" and got.env["UV_FROZEN"] == "true"
     assert got.env["UV_CACHE_DIR"].endswith("/cache")
     assert (got.attempt_dir / "cache" / "marker").exists()
+    # the published link keeps the container's path; the attempt's leads into its copy
+    link = Path("cache") / "wheel"
+    assert os.readlink(got.published / link) == "/prep/out/cache/marker"
+    assert os.readlink(got.attempt_dir / link) == "marker"
+    assert _unusable_by_worker(cache.root) == []
     assert (got.published / "cache" / "marker").exists()
     assert got.attempt_dir != got.published  # the attempt never shares the store
     runs = len(docker.prep_calls())
@@ -355,46 +363,33 @@ def _local_prep_image() -> str:
     return image
 
 
-@pytest.mark.skipif(os.getuid() == 0, reason="root ignores directory permissions")
-@pytest.mark.parametrize("umask", [0o022, 0o077])
-def test_prep_output_dir_is_writable_by_a_distinct_uid_under_any_umask(
-    tmp_path: Path, umask: int
+class _ForeignUidDocker(FakePrepDocker):
+    """A prep container whose uid is not the worker's. The bind mount puts it straight
+    into the output directory, past the private directories above, so only that
+    directory's own mode stops it. What it writes is not the worker's to remove; a
+    directory without the write bit stands in for the other owner."""
+
+    def _play(self, args: tuple[str, ...]) -> tuple[int, str, str]:
+        out = next(Path(a.split(":")[0]) for a in args if a.endswith(":/prep/out"))
+        if out.stat().st_mode & 0o003 != 0o003:
+            return 2, "", "Permission denied (os error 13)"
+        if (out / "cache").exists():  # the probe, after the seed
+            (out / "cache").chmod(0o755)
+        result = super()._play(args)
+        (out / "cache").chmod(0o555)
+        return result
+
+
+async def test_a_foreign_prep_uid_cannot_write_and_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A container uid other than the worker's can write the fresh output dir."""
-    image = _local_prep_image()
-    out_dir = tmp_path / "out"
-    old = os.umask(umask)
-    try:
-        _make_prep_out_dir(out_dir)
-    finally:
-        os.umask(old)
-    assert out_dir.stat().st_mode & 0o777 == 0o777
-    uid = os.getuid() + 1
-    run = subprocess.run(
-        [
-            "docker", "run", "--rm", "--network", "none", "--read-only",
-            "--cap-drop", "ALL", "--user", f"{uid}:{uid}",
-            "-v", f"{out_dir}:/prep/out", image,
-            "sh", "-c", "mkdir /prep/out/cache && echo x > /prep/out/cache/marker",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )  # fmt: skip
-    assert run.returncode == 0, run.stderr
-    assert (out_dir / "cache" / "marker").read_text() == "x\n"
-    assert (out_dir / "cache").stat().st_uid == uid
-
-
-def test_prep_output_dir_refuses_an_existing_or_swapped_path(tmp_path: Path) -> None:
-    victim = tmp_path / "victim"
-    victim.mkdir(mode=0o700)
-    link = tmp_path / "out"
-    link.symlink_to(victim)
-    with pytest.raises(OSError):
-        _make_prep_out_dir(link)
-    assert victim.stat().st_mode & 0o777 == 0o700
+    prep, cache = _prep(tmp_path, _ForeignUidDocker())
+    ws = _uv_workspace(tmp_path)
+    monkeypatch.setattr(depprep, "prep_identity", lambda: (os.getuid() + 234, 1234))
+    outcome = await _prepare(prep, tmp_path, ws)
+    assert outcome.prepared == [] and len(outcome.failures) == 1
+    assert _run_dirs(cache) == [] and _published(cache) == []
+    assert "exited 2: Permission denied" in outcome.failures[0].error
 
 
 _SESSION_CONTAINER_TEST_UID = 1001
@@ -808,14 +803,6 @@ def test_prep_identity_is_the_workers_own_and_never_root(
     assert depprep.prep_identity() == (1000, 1000)  # a root worker is not mirrored
 
 
-def test_prep_output_dir_stays_private_when_the_container_is_the_worker(
-    tmp_path: Path,
-) -> None:
-    out = tmp_path / "out"
-    _make_prep_out_dir(out, widen=False)
-    assert (out.stat().st_mode & 0o777) == 0o700
-
-
 _REAL = pytest.mark.skipif(
     not os.environ.get("ARGUS_DEPPREP_DOCKER_TESTS"),
     reason="opt-in real-Docker prep test (ARGUS_DEPPREP_DOCKER_TESTS=1)",
@@ -857,8 +844,15 @@ def _run_dirs(cache: DepCache) -> list[Path]:
     return list(cache.root.glob("preps/*/uv/tmp/*"))
 
 
-def _readable_tree(root: Path) -> list[str]:
-    return [str(p) for p in root.rglob("*") if not os.access(p, os.R_OK)]
+def _unusable_by_worker(root: Path) -> list[str]:
+    """What the worker cannot read or remove. Links are not followed: one that uv wrote
+    as an absolute container path dangles on the host by design (spec 3.7)."""
+    return [
+        str(p)
+        for p in root.rglob("*")
+        if not p.is_symlink()
+        and not os.access(p, os.R_OK | (os.W_OK | os.X_OK if p.is_dir() else 0))
+    ]
 
 
 @_REAL
@@ -884,7 +878,7 @@ async def test_real_prep_publishes_and_a_distinct_session_uid_reuses_it_offline(
     finally:
         os.umask(old)
     assert outcome.failures == [], outcome.failures
-    assert _readable_tree(cache.root) == []  # nothing the worker cannot read or remove
+    assert _unusable_by_worker(cache.root) == []
     assert _run_dirs(cache) == []  # per-run directory removed
     prepared = outcome.prepared[0]
     session_ws = tmp_path / "session"
@@ -917,8 +911,8 @@ async def test_real_prep_with_a_foreign_uid_fails_closed_and_publishes_nothing(
     tmp_path: Path, owned_dep_cache_stores: list[Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The mismatch this design removes: a prep container whose uid is not the
-    worker's cannot traverse the worker's private per-run directories. It must fail
-    and leave nothing published or behind (no widening of the private store)."""
+    worker's cannot write to the worker's private output directory. It must fail and
+    leave nothing published or behind (no widening of the private store)."""
     ws = _real_workspace(tmp_path)
     cache = DepCache(tmp_path / "store")
     owned_dep_cache_stores.append(cache.root.resolve())
@@ -930,8 +924,8 @@ async def test_real_prep_with_a_foreign_uid_fails_closed_and_publishes_nothing(
         DepPrep(cache, SubprocessDocker(), "inst-1"), ws, cache, image
     )
     assert outcome.prepared == [] and len(outcome.failures) == 1
-    assert _published(cache) == []
-    assert _readable_tree(cache.root) == []
+    assert _published(cache) == [] and _run_dirs(cache) == []
+    assert _unusable_by_worker(cache.root) == []
 
 
 class _HostileRealDocker(SubprocessDocker):
@@ -973,7 +967,7 @@ async def test_run_prep_cancelled_before_launch_begin_thread_keeps_fence(
     prep.cache.use_store()
     in_dir, out_dir = tmp_path / "in", tmp_path / "out"
     in_dir.mkdir()
-    _make_prep_out_dir(out_dir, widen=False)
+    out_dir.mkdir()
     run = depprep._PrepRun()
     real_to_thread = asyncio.to_thread
     submit_block = asyncio.Event()
@@ -1025,7 +1019,7 @@ async def test_run_prep_cancelled_during_launch_begin_keeps_fence_when_lookup_un
     prep.cache.use_store()
     in_dir, out_dir = tmp_path / "in", tmp_path / "out"
     in_dir.mkdir()
-    _make_prep_out_dir(out_dir, widen=False)
+    out_dir.mkdir()
     run = depprep._PrepRun()
     real_begin = cache.launch_begin
     loop = asyncio.get_running_loop()
@@ -1078,7 +1072,7 @@ async def test_run_prep_cancelled_during_launch_begin_drops_orphan_record(
     prep.cache.use_store()
     in_dir, out_dir = tmp_path / "in", tmp_path / "out"
     in_dir.mkdir()
-    _make_prep_out_dir(out_dir, widen=False)
+    out_dir.mkdir()
     run = depprep._PrepRun()
     real_begin = cache.launch_begin
     loop = asyncio.get_running_loop()
@@ -1129,7 +1123,7 @@ async def test_run_prep_never_starts_when_create_id_cannot_be_proved(
     prep.cache.use_store()
     in_dir, out_dir = tmp_path / "in", tmp_path / "out"
     in_dir.mkdir()
-    _make_prep_out_dir(out_dir, widen=False)
+    out_dir.mkdir()
     run = depprep._PrepRun()
 
     async def _never_prove(self, *args: object, **kwargs: object) -> None:
@@ -1175,7 +1169,7 @@ async def test_run_prep_never_starts_a_container_whose_mounts_are_not_proved(
     prep.cache.use_store()
     in_dir, out_dir = tmp_path / "in", tmp_path / "out"
     in_dir.mkdir()
-    _make_prep_out_dir(out_dir, widen=False)
+    out_dir.mkdir()
     run = depprep._PrepRun()
     running = asyncio.ensure_future(
         prep._run_prep(
@@ -1212,7 +1206,7 @@ async def test_run_prep_fails_closed_when_removal_is_unconfirmed(
     prep.cache.use_store()
     in_dir, out_dir = tmp_path / "in", tmp_path / "out"
     in_dir.mkdir()
-    _make_prep_out_dir(out_dir, widen=False)
+    out_dir.mkdir()
     monkeypatch.setattr(depprep, "PREP_REMOVE_TIMEOUT_S", 0.05)
     run = depprep._PrepRun()
     with pytest.raises(depprep.PrepError, match="not confirmed removed"):
@@ -1262,7 +1256,7 @@ async def test_real_prep_that_overruns_is_removed_by_id_before_its_directory_goe
     prep = DepPrep(cache, SubprocessDocker(), inst)
     in_dir, out_dir = tmp_path / "in", tmp_path / "out"
     in_dir.mkdir()
-    depprep._make_prep_out_dir(out_dir, widen=False)
+    out_dir.mkdir()
     monkeypatch.setattr(depprep, "PREP_TIMEOUT_S", 1)
     run = depprep._PrepRun()
     with pytest.raises(depprep.PrepError, match="timed out"):
