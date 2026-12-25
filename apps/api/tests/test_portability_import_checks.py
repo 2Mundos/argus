@@ -335,8 +335,8 @@ async def test_scale_batches(
     db: Database, target: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await seed(db, MemorySecretStore())
-    await clone(db, "tasks", 50_000, "id", "'bulk-' || i")
-    await clone(db, "events", 500_000, None, None)
+    await clone(db, "tasks", 2 * manifest.BATCH, "id", "'bulk-' || i")
+    await clone(db, "events", 5 * manifest.BATCH, None, None)
     store = MemorySecretStore()
     result = await build_export(
         db, settings_for(tmp_path / "src"), store, actor="admin:test",
@@ -354,5 +354,6 @@ async def test_scale_batches(
         target, settings_for(tmp_path / "dst"), store, upload=result.path,
         passphrase=None, dry_run=False, actor="admin:test",
     )  # fmt: skip
-    assert report["counts"]["tasks"] >= 50_000
+    assert report["counts"]["tasks"] >= 2 * manifest.BATCH
+    assert report["counts"]["events"] >= 5 * manifest.BATCH
     assert max(sizes) <= manifest.BATCH

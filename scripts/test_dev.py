@@ -1,4 +1,5 @@
 import hashlib
+import shutil
 import sqlite3
 from pathlib import Path
 
@@ -117,11 +118,19 @@ def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+@pytest.fixture(scope="module")
+def built_source(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Built once: running every migration costs seconds, a copy milliseconds."""
+    path = tmp_path_factory.mktemp("source") / "argus.db"
+    build_source(path)
+    return path
+
+
 @pytest.fixture
-def source(tmp_path: Path) -> Path:
+def source(built_source: Path, tmp_path: Path) -> Path:
     path = tmp_path / "preview" / "argus.db"
     path.parent.mkdir()
-    build_source(path)
+    shutil.copyfile(built_source, path)
     return path
 
 

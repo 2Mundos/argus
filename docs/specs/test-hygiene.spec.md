@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-05
-updated: 2026-12-19
+updated: 2026-12-25
 ---
 
 # Test hygiene checks
@@ -63,6 +63,15 @@ Worker tests accept the directories above pytest's base temp directory as truste
 (`apps/worker/tests/conftest.py`): the dependency cache refuses a store below a
 directory others can write, such as `/tmp`.
 
+## 3.5 CI runs the Python suite in shards
+
+The `pytest` job of `quality.yaml` is a matrix of three runners. `pytest-split` deals
+the collected tests out one by one, with no recorded durations to maintain, so every
+test runs in exactly one shard and a new test needs no registration. The shard count is
+the length of the matrix list. `make test` runs the whole suite on one machine. Each
+shard prints its 15 slowest tests. One test cannot be split across processes: keep
+independent scenarios in separate tests.
+
 # 4. Open Questions
 
 - Whether `tx-clock` should cover every module under `argus_api`, not only
@@ -76,6 +85,7 @@ directory others can write, such as `/tmp`.
 # 6. Implementation Consequences
 
 - `scripts/check_tests.py`; `make lint` and `.github/workflows/quality.yaml` run it with `--strict`.
+- `.github/workflows/quality.yaml`: the `pytest` matrix (3.5).
 - Tests: `scripts/test_check_tests.py`.
 
 ## Verification boundary

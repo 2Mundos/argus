@@ -44,7 +44,9 @@ TEXT_ENGINES: frozenset[str] = frozenset()
 _VERSION = re.compile(r"\d+\.\d+")
 
 
-_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# Takes each run of address characters once, email or not: a pattern that needs the `@`
+# rescans a long run from every start in it.
+_EMAIL = re.compile(r"[\w.+-]++(@[\w-]+(?:\.[\w-]+)+)?")
 _HOME = re.compile(r"(/home|/Users)/[^/\s\"']+")
 
 
@@ -53,7 +55,7 @@ def scrub(text: str, extra: tuple[str, ...] = ()) -> str:
     for value in extra:
         text = text.replace(value, "[redacted]")
     text = redact_credentials(text)
-    text = _EMAIL.sub("[redacted email]", text)
+    text = _EMAIL.sub(lambda m: "[redacted email]" if m[1] else m[0], text)
     return _HOME.sub(r"\1/user", text)
 
 
