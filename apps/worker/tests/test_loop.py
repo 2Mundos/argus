@@ -435,27 +435,6 @@ async def test_native_hooks_clear_pr_relay_memory_on_deliverable_missing() -> No
     assert hooks._pr_relayed == set()
 
 
-async def test_a_session_that_ends_without_a_directive_is_session_lost() -> None:
-    fake = fake_with_task()
-    worker, _, _ = make_worker(fake, [ScriptedSession([None])])
-    await worker.run()
-    assert fake.bodies(FAIL)[0]["reason"] == "session_lost"
-
-
-async def test_container_oom_exit_is_reported_as_an_oom_kill() -> None:
-    fake = fake_with_task()
-    docker = StubDocker()
-    docker.exits["argus-inst-1-t1-1"] = (137, True)
-    never = asyncio.Event()
-    session = ScriptedSession([Wait(never)])
-    worker, _, _ = make_worker(fake, [session], docker)
-    await worker.run()
-
-    body = fake.bodies(FAIL)[0]
-    assert body["oom_kill"] is True
-    assert "137" in body["error"]
-
-
 async def test_sigterm_stops_the_container_flushes_and_leaves() -> None:
     fake = fake_with_task()
     never = asyncio.Event()

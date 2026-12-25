@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-08
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -241,7 +241,8 @@ directly with `apps/api`:
   ([session continuity](session-continuity.spec.md) 3.2). `stop_required` means the
   route advances: the worker stops the session, then reports again with
   `stopped: true`. If that second report is answered with a pause, no session is left
-  to resume and the attempt fails as `session_lost`. An expired login never pauses, so
+  to resume and the attempt fails as `session_lost`, after the 90 s check of [failure
+  classes](failure-classes.spec.md) 3.2. An expired login never pauses, so
   its session is stopped at once.
 - **Repository settings and the command guard** (decided Dec 10, 2026 by the
   owner). Running in the checkout means Claude Code loads the repository's

@@ -725,3 +725,19 @@ def test_codex_parse_quota_auth_expired_and_unauth() -> None:
     assert exp.kind == "quota"
     assert exp.quota is not None
     assert exp.quota.code == "auth_expired"
+
+    # A 401 the model's own command met is not the login's.
+    quoted = [
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "command": "curl api.test",
+                "exit_code": 22,
+                "aggregated_output": "401 Unauthorized: token_expired",
+            },
+        },
+        {"type": "turn.failed", "error": {"message": "turn aborted"}},
+    ]
+    own = eng.parse(ExecResult(1, "\n".join(map(json.dumps, quoted)), ""), NOW)
+    assert own.kind == "fail" and "token_expired" in own.text

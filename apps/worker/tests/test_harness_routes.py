@@ -702,7 +702,7 @@ async def test_a_cli_that_vanished_after_the_probe_is_named_and_not_retried(
     assert ran.hits == []
 
 
-async def test_a_rejected_muse_login_ends_the_attempt_and_its_lease(
+async def test_a_rejected_muse_login_moves_the_route_on_and_blocks_the_account(
     rig: Rig,
     harness_module: ModuleType,  # noqa: F811 - the imported fixture
     monkeypatch: pytest.MonkeyPatch,
@@ -714,8 +714,14 @@ async def test_a_rejected_muse_login_ends_the_attempt_and_its_lease(
 
     assert ran.selected == ["muse-route"]
     assert ran.task["state"] == "ready"
-    assert ran.task["failures"] == 1
+    assert ran.task["failures"] == 0
     kinds = {e["kind"] for e in ran.events if e["subject_type"] == "account"}
     # Not leased again until the credential is renewed (`LEASE_BLOCK_SQL`).
-    assert {"account.auth_rejected", "account.lease_released"} <= kinds
+    assert {
+        "account.auth_rejected",
+        "account.auth_expired",
+        "account.lease_released",
+    } <= kinds
+    (moved,) = [e for e in ran.events if e["kind"] == "task.execution_route_advanced"]
+    assert (moved["data"]["reason"], moved["data"]["cursor"]) == ("auth_expired", 1)
     assert [h.markers for h in ran.hits] == [["real:muse"]]

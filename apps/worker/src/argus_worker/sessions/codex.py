@@ -383,10 +383,13 @@ class CodexEngine:
             text = codex_turn_failure_text(
                 o, events, stderr=result.stderr, exit_code=result.code
             )
-            if auth_expired_output(text) is not None:
+            # Only what the CLI said of its own turn: `text` also quotes the model and
+            # the commands it ran, whose 401 is not this login's.
+            said = o.error or result.stderr
+            if auth_expired_output(said) is not None:
                 exp = QuotaHit(sanitize_notice(text), None, "auth_expired")
                 return Outcome("quota", exp.reason, exp, o.thread_id, usage)
-            kind = "auth" if AUTH_REJECTED.search(text) else "fail"
+            kind = "auth" if AUTH_REJECTED.search(said) else "fail"
             return Outcome(kind, text, session_id=o.thread_id, usage=usage)
         return Outcome(
             "complete", o.last_message or "", session_id=o.thread_id, usage=usage

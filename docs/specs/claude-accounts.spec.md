@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-12-10
+updated: 2026-12-25
 ---
 
 # Claude accounts: import, dedicated login, renewal
@@ -130,9 +130,10 @@ let the operator **renew** an existing one without recreating it:
   been re-checked. The value is in the 2.1.296 binary's message schema but not in the shipped public typings, and live
   emission for an expired or revoked login in `-p` stream mode is **unverified**:
   no forced-failure run has been done, and one needs a credentialed run on a
-  disposable credential. On such a rejection the channel records
-  `account.auth_rejected` (see the account-selection spec, §3.6, and the Codex
-  spec's structured auth-expiry signal).
+  disposable credential. On such a rejection the native worker fails the attempt as
+  `provider_failure` with `auth_rejected:` and Claude Code's own words, and Argus
+  records `account.auth_rejected` and `account.auth_expired` and opens the notice
+  ([failure classes](failure-classes.spec.md) 3.2).
 
 # 4. Open Questions
 

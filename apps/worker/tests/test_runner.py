@@ -257,6 +257,24 @@ class InspectDocker:
         return [c for c in self.calls if c[0] in ("kill", "rm", "stop")]
 
 
+@pytest.mark.parametrize(
+    ("state", "oom"),
+    [
+        ((0, "false|137|true|/c1\n", ""), True),
+        ((0, "false|137|false|/c1\n", ""), False),  # a plain SIGKILL
+        ((0, "false|1|true|/c1\n", ""), False),
+        ((0, "true|137|true|/c1\n", ""), False),
+        ((0, "false|137|true|/other\n", ""), False),
+        ((1, "", "No such container"), False),
+    ],
+)
+async def test_an_oom_kill_needs_the_runtimes_whole_evidence(
+    state: tuple[int, str, str], oom: bool
+) -> None:
+    info = await ContainerRunner(InspectDocker(state), "inst-1").wait("c1")
+    assert info.oom_killed is oom
+
+
 CID = "a" * 64
 OWN = "argus-inst-1-task-1"
 

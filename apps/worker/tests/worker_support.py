@@ -383,6 +383,8 @@ class StubDocker:
             return 0, cid + "\n", ""
         if verb == "start" and args[-1] in self.by_id:
             self.started.append(args[-1])
+            if self._name(args[-1]) not in self.exits:
+                self.running_ids.add(args[-1])
             return 0, args[-1] + "\n", ""
         if verb == "wait":
             name = self._name(args[1])
@@ -393,6 +395,7 @@ class StubDocker:
         if verb == "kill":
             if args[2] == "SIGKILL" or self.honors_sigterm:
                 self._event(self._name(args[3])).set()
+                self.running_ids.discard(args[3])
             return 0, "", ""
         if verb == "inspect" and "--type" in args and any(".Mounts" in a for a in args):
             from argus_worker.runner import INSTANCE_LABEL, LAUNCH_LABEL
@@ -408,7 +411,11 @@ class StubDocker:
                 self.tamper(cid, made)
             return 0, json.dumps(made) + "\n", ""
         if verb == "inspect" and "--type" in args:
-            from argus_worker.runner import _INSPECT_FORMAT, LAUNCH_PROOF_FORMAT
+            from argus_worker.runner import (
+                _EXIT_FORMAT,
+                _INSPECT_FORMAT,
+                LAUNCH_PROOF_FORMAT,
+            )
 
             ref = args[-1]
             cid = next(
@@ -423,6 +430,10 @@ class StubDocker:
                 return 1, "", f"Error: No such container: {ref}"
             name, label = self.by_id[cid]
             fmt = args[args.index("-f") + 1] if "-f" in args else ""
+            if fmt == _EXIT_FORMAT:
+                code, oom = self.exits.get(name, (137, False))
+                running = str(cid in self.running_ids).lower()
+                return 0, f"{running}|{code}|{str(oom).lower()}|/{name}\n", ""
             if fmt == LAUNCH_PROOF_FORMAT:
                 launch = self.launch_by_id.get(cid, "")
                 return 0, f"{cid}|{label}|{launch}\n", ""
@@ -434,9 +445,7 @@ class StubDocker:
         if verb == "rm":
             for ref in args[2:]:
                 self.by_id.pop(ref, None)
-        if verb == "inspect":
-            oom = self.exits.get(args[-1], (0, False))[1]
-            return 0, "true" if oom else "false", ""
+                self.running_ids.discard(ref)
         if verb == "ps":
             return 0, "\n".join(self.orphans) + "\n", ""
         return 0, "", ""
@@ -470,6 +479,7 @@ def make_worker(
     )
     factory = ScriptedFactory(sessions)
     worker = Worker(settings, client, factory, runner, ca=ca)
+    worker.session_gone_s = 0
     fake.on_idle = worker.request_stop
     return worker, docker, factory
 

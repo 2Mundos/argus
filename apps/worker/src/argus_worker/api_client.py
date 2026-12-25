@@ -37,7 +37,7 @@ from argus_core.runtime import (
     UsedRequest,
     UsedResult,
 )
-from argus_core.tasks import ClaimedTask, TaskResult
+from argus_core.tasks import ClaimedTask, LeaseObservation, TaskResult
 from pydantic import BaseModel
 
 # 409 codes meaning the claim is no longer ours: released, superseded or reassigned.
@@ -128,6 +128,7 @@ class LeaseRef(BaseModel):
     task_id: str
     attempt: int
     activity_at: datetime | None = None
+    observation: LeaseObservation | None = None
 
 
 class Steer(BaseModel):
