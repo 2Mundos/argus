@@ -846,3 +846,97 @@ async def test_a_native_run_that_fixes_code_still_needs_its_pr_merged(
     assert refused["state"] == "failed"
     assert "not merged" in refused["error"]
     assert found == []
+
+
+# -- an artifact deliverable ------------------------------------------------------------
+
+
+class AttachingEngine(ReplyEngine):
+    """Stores `report` in the claimed attempt before its first reply, with the upload
+    `argus-task attach` ends in. The reply names no artifact id."""
+
+    def __init__(self, replies: list[str], report: Callable[[], Any] | None) -> None:
+        super().__init__(replies, lambda ws: None)
+        self.report = report
+
+    async def prepare(self, ctx: SessionContext, env: dict[str, str]) -> None:
+        if self.report is not None:
+            await self.report()
+            self.report = None
+
+
+@pytest.mark.parametrize("attaches", [True, False], ids=["attached", "nothing"])
+async def test_a_native_artifact_task_completes_with_what_its_attempt_attached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: Path, attaches: bool
+) -> None:
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("ARGUS_CREDENTIAL_PROXY_BIND", f"127.0.0.1:{free_port()}")
+
+    async def docker_logs(args: list[str]) -> tuple[str, str]:
+        # A session that logged something: the host stores its own `stderr-tail`.
+        return ("0|true|false|/c", "") if args[0] == "inspect" else ("log line\n", "")
+
+    async with app.router.lifespan_context(app):
+        store = MemorySecretStore()
+        app.state.secrets = store
+        app.state.secrets_ok = True
+        app.state.credential_proxy.resolver._secrets = store
+        asgi = httpx.ASGITransport(app=app)
+        admin = ArgusClient("http://argus.test", ADMIN_TOKEN, transport=asgi)
+        boot = await admin._call("POST", "/agents/bootstrap-tokens", {})
+        await admin._call("PUT", "/projects/demo", {"name": "Demo"})
+        created = await admin._call(
+            "POST",
+            "/tasks",
+            {
+                "project": "demo",
+                "title": "write the report",
+                "deliverable": "artifact",
+                "max_attempts": 1,
+            },
+        )
+        task_id = created["id"]
+        settings = make_settings(
+            ARGUS_WORKSPACES_ROOT=str(tmp_path / "ws"),
+            ARGUS_BOOTSTRAP_TOKEN=boot["token"],
+            ARGUS_KEEP_ALIVE="0",
+        )
+        client = ArgusClient(settings.api_url, transport=LeaseLocally(asgi))
+        group = f"{settings.options.workspaces_root}/{settings.instance_id}"
+        Path(group).mkdir(parents=True, exist_ok=True)
+
+        async def report() -> None:
+            await client.attach(task_id, 1, "report.md", b"# report", "text/markdown")
+
+        engine = AttachingEngine(
+            ["COMPLETE: report stored"] * 6, report if attaches else None
+        )
+        worker = Worker(
+            settings,
+            client,
+            EngineFactory(engine),
+            ContainerRunner(GitDocker(), settings.instance_id),
+            hooks=NativeAttemptHooks(
+                client,
+                group_dir=group,
+                checkpoint_dir=str(tmp_path / "store"),
+                docker_run=docker_logs,
+                prior_recheck_s=0,
+                relay_interval_s=0.05,
+            ),
+        )
+        await worker.run()
+        task = await admin._call("GET", f"/tasks/{task_id}")
+        stored = await admin._call("GET", f"/tasks/{task_id}/artifacts")
+        await admin.aclose()
+        await client.aclose()
+
+    by_name = {a["name"]: a["id"] for a in stored}
+    assert STDERR_TAIL_ARTIFACT in by_name  # stored, but never a result
+    if attaches:
+        assert task["state"] == "succeeded", task["error"]
+        assert task["result"]["artifacts"] == [by_name["report.md"]]
+    else:
+        assert task["state"] == "failed"
+        assert "attach an artifact" in task["error"]

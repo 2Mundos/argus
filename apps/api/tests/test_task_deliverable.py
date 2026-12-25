@@ -277,6 +277,29 @@ def test_a_knowledge_task_needs_the_workers_own_page_and_names_the_command(
     assert complete(client, w, claimed).status_code == 200
 
 
+def test_an_earlier_attempts_artifact_counts_only_when_the_result_names_it(
+    client: TestClient,
+) -> None:
+    w = worker(client)
+    create(client, "artifact")
+    first = claim(client, w)
+    [earlier] = artifact(client, w, first)["artifacts"]
+    res = client.post(
+        f"/api/tasks/{first['id']}/fail",
+        json={"attempt": first["attempt"], "error": "gone", "reason": "session_lost"},
+        headers=w,
+    )
+    assert res.status_code == 200, res.text
+    second = claim(client, w)
+    assert (second["id"], second["attempt"]) == (first["id"], first["attempt"] + 1)
+
+    refused = complete(client, w, second)
+    assert (refused.status_code, code(refused)) == (422, "deliverable_missing")
+    done = complete(client, w, second, artifacts=[earlier])
+    assert done.status_code == 200, done.text
+    assert done.json()["result"]["artifacts"] == [earlier]
+
+
 def test_a_branch_task_is_not_met_by_a_closed_branch(client: TestClient) -> None:
     w = worker(client)
     create(client, "branch")

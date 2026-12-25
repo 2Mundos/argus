@@ -48785,7 +48785,7 @@
         ]
       },
       "post": {
-        "description": "Upload the raw request body as an artifact of the attempt you hold.\n\nList the returned id in `result.artifacts` when completing the task. `role`\nsays what it is for (report, delegate_report, \u2026); it is never inferred.",
+        "description": "Upload the raw request body as an artifact of the attempt you hold.\n\nCompleting that attempt with no `result.artifacts` lists every upload of it.\n`role` says what it is for (report, delegate_report, \u2026); it is never inferred.",
         "operationId": "upload_artifact_api_tasks__task_id__artifacts_post",
         "parameters": [
           {

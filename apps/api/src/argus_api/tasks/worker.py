@@ -13,6 +13,7 @@ from argus_core.tasks import (
     ENV_OOM,
     ENV_PROVIDER_AUTH,
     RETRY_BUDGET,
+    STDERR_TAIL_ARTIFACT,
     Action,
     Deliverable,
     RetryClass,
@@ -60,7 +61,8 @@ async def complete(
     noop_forge: deliverable.NoopForge | None = None,
 ) -> Task:
     """Complete with the result envelope; `data` must match the kind's result
-    schema and every listed artifact must belong to this task (3.11).
+    schema and every listed artifact must belong to this task (3.11). A result that
+    lists none gets the attempt's own uploads.
 
     When `review.independent` is on for the project and the task delivers code,
     completion moves it to `in_review` and spawns a `code_review` child instead
@@ -90,6 +92,8 @@ async def complete(
         )
     await _oom_outcome(tx, agent_id, oom_kill=False)
     await _check_artifacts(tx.conn, task_id, result.artifacts)
+    if not result.artifacts:
+        result = await _list_attempt_artifacts(tx.conn, task_id, attempt, result)
     have = cont.load(row)
     # The deliverable's evidence comes first: the worker still holds its claim and can
     # fix the gap in this attempt (task deliverable spec 3.4).
@@ -661,3 +665,17 @@ async def _check_artifacts(
             "result lists artifacts that were not uploaded for this task",
             details=missing,
         )
+
+
+async def _list_attempt_artifacts(
+    conn: aiosqlite.Connection, task_id: str, attempt: int, result: TaskResult
+) -> TaskResult:
+    """`result` listing this attempt's uploads: a native worker's final reply names
+    no ids (task deliverable 3.4)."""
+    async with conn.execute(
+        "SELECT id FROM artifacts WHERE source = 'worker' AND task_id = ?"
+        " AND attempt = ? AND name != ? ORDER BY created_at, id",
+        (task_id, attempt, STDERR_TAIL_ARTIFACT),
+    ) as cur:
+        uploaded = [r["id"] for r in await cur.fetchall()]
+    return result.model_copy(update={"artifacts": uploaded})

@@ -3803,8 +3803,8 @@ export interface paths {
          * Upload Artifact
          * @description Upload the raw request body as an artifact of the attempt you hold.
          *
-         *     List the returned id in `result.artifacts` when completing the task. `role`
-         *     says what it is for (report, delegate_report, …); it is never inferred.
+         *     Completing that attempt with no `result.artifacts` lists every upload of it.
+         *     `role` says what it is for (report, delegate_report, …); it is never inferred.
          */
         post: operations["upload_artifact_api_tasks__task_id__artifacts_post"];
         delete?: never;

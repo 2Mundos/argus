@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Any
 
 from argus_core.quota import classify_quota, reset_of, sanitize_notice
+from argus_core.tasks import STDERR_TAIL_ARTIFACT
 
 from ._common import parse_instant_ms, safe_int
 
-STDERR_TAIL_ARTIFACT = "stderr-tail"
 STDERR_TAIL_MAX_BYTES = 16 * 1024  # the in-memory tail, and the artifact
 STDERR_TAIL_INLINE_BYTES = (
     2 * 1024

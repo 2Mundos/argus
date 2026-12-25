@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-12-23
+updated: 2026-12-25
 ---
 
 # Task deliverable
@@ -53,7 +53,7 @@ a task.
 | --- | --- | --- |
 | `response` | the result has a non-empty summary (the envelope already requires one) | nothing |
 | `knowledge` | the completing agent published or proposed a knowledge page or revision since this attempt was claimed (a worker writes it with `argus-task knowledge write`, [task helpers 3.12](task-helpers.spec.md)) | nothing |
-| `artifact` | the result lists at least one artifact of this task | nothing |
+| `artifact` | the result lists at least one artifact of this task (a result that lists none gets the completing attempt's uploads, 3.4) | nothing |
 | `subtasks` | the task has at least one child task that is not cancelled | nothing |
 | `branch` | a branch artifact observed as pushed (state `open` or `merged`), or any open or merged PR artifact | `repository:write`, a project repository |
 | `pr_open` | a PR artifact of the task that is open or merged (from the `pr_opened` milestone or an observation) | same |
@@ -141,6 +141,14 @@ Missing evidence is `422 deliverable_missing` with `details` naming what to do
 recorded and the worker keeps its claim, so it can fix the gap in the same
 attempt; if it cannot, it fails or blocks as before. The gate runs before
 the checklist and review steps.
+
+**Listed artifacts.** A completion whose result lists no artifact gets every
+artifact the worker uploaded in the completing attempt, for every task and
+whatever the transport. The native worker's final reply carries no ids, so this is
+how `argus-task attach` counts. A result that names ids keeps exactly those. The
+host's `stderr-tail` diagnostic and orchestrator attachments are never added. An
+artifact of an earlier attempt is not added either: it counts only when the result
+names its id, so a native worker on a new attempt attaches the report again.
 
 **Held PR.** With `review.before_pr` on and independent review required
 ([settings](settings.spec.md) 3.14), a `pr_green` or `pr_merged` completion with no PR

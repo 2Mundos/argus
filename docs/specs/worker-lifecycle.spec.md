@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 
 # Worker Lifecycle and Task Coordination Spec
@@ -971,7 +971,7 @@ inbox. Chat notifications are a later, optional integration (single-node 3.5).
 | --- | --- | --- |
 | Progress notes | "tests written, fixing 2 failures" | `POST /tasks/{id}/progress` with a message and optional percent. Latest note on the task row, history in `events` (`task.progress`), shown live on the dashboard. A progress post is a worker write (3.3) and also renews the lease. Rate-limited per task (one per 10 s, `429` otherwise). |
 | Container log tail | last bytes of agent stdout/stderr | Bounded attempt-level artifact `stderr-tail` (3.12.1). Live streaming via `Target.logs` is unchanged and applies only while the container exists; the stored tail does not replace it. |
-| Artifacts | files, diffs, reports, transcripts | `POST /tasks/{id}/artifacts?attempt=&name=` with the raw body, by the lease holder, before completing; listed by id in `result.artifacts`. A worker without Argus credentials stores a report or delegate output with `argus-task attach`, which the channel uploads and verifies on its behalf and returns as a receipt ([task helpers 3.10](task-helpers.spec.md)); the channel lists the IDs it recorded in `result.artifacts`. Stored under `/data/artifacts/tasks/<task_id>/<attempt>/<name>`, immutable, with size (`ARGUS_ARTIFACT_MAX_BYTES`, default 100 MB) and SHA-256 recorded. Bytes are staged to a temporary file outside the write transaction; a short transaction then checks the lease, records the row, and renames the file into place (single-node 3.4). |
+| Artifacts | files, diffs, reports, transcripts | `POST /tasks/{id}/artifacts?attempt=&name=` with the raw body, by the lease holder, before completing; a completion that lists no id in `result.artifacts` gets the attempt's uploads ([task deliverable 3.4](task-deliverable.spec.md)). A worker without Argus credentials stores a report or delegate output with `argus-task attach`, which the channel uploads and verifies on its behalf and returns as a receipt ([task helpers 3.10](task-helpers.spec.md)). Stored under `/data/artifacts/tasks/<task_id>/<attempt>/<name>`, immutable, with size (`ARGUS_ARTIFACT_MAX_BYTES`, default 100 MB) and SHA-256 recorded. Bytes are staged to a temporary file outside the write transaction; a short transaction then checks the lease, records the row, and renames the file into place (single-node 3.4). |
 | Attachments | orchestrator input or evidence | `POST /tasks/{id}/attachments` by an orchestrator or admin, no lease, task-level (attempt 0) ([MCP operations 3.2](mcp-operations.spec.md)). Readable by managers only unless attached with `worker_readable=true`; then any worker holding a lease grant on the task can list, read and verify it, list it in `GET /tasks/{id}/inputs` and post receipts (`POST /tasks/{id}/inputs/{artifact_id}/receipt`, attempt-fenced like progress). Never accepted in `result.artifacts`. A worker that materializes inputs advertises the `task-inputs` capability and feature ([task inputs](task-inputs.spec.md)). |
 
 ### 3.12.1 Stderr tail
