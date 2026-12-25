@@ -19,9 +19,10 @@ const NAV_ICON: Record<string, string> = {
   "#setup": "M4 7h16M4 12h16M4 17h16M8 7v.01M14 12v.01M10 17v.01",
 };
 
+export const SEARCH_ICON = "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14M16 16l4.5 4.5";
 export const SIGN_OUT_ICON = "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9";
 
-function iconFor(href: string): string {
+export function iconFor(href: string): string {
   return NAV_ICON[href] ?? "M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1z";
 }
 
