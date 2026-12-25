@@ -5,11 +5,13 @@ import asyncio
 import contextlib
 import logging
 import socket
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from api_support import insert_agent
+from argus_api.accounts.eligibility import LEASE_BLOCK_SQL
 from argus_api.accounts.google_refresh import (
     ATTEMPT_COOLDOWN,
     GoogleTokenRefresher,
@@ -199,6 +201,100 @@ async def test_permanent_failure_records_rejection_once_and_others_still_refresh
     # not record a second rejection.
     await refresher.refresh_pass(db, store, now=NOW + timedelta(minutes=5))
     assert await events(db, "account.auth_rejected") == 1
+
+
+# What agy 1.6.1 does, observed against a fake Google: it picks the OAuth client by
+# token file (a token only works with its issuer), reads the `-unified` file only next
+# to its `-session` marker, and after any failed refresh asks for a sign-in and waits,
+# with the reason only in cli.log.
+FAKE_AGY = """#!{python}
+import json, os, pathlib, signal
+cli = pathlib.Path(os.environ["HOME"], ".gemini", "antigravity-cli")
+unified = cli / "antigravity-oauth-token-unified"
+legacy = cli / "antigravity-oauth-token"
+session = cli / "antigravity-oauth-token-unified-session"
+path, client = (unified, "login") if unified.exists() and session.exists() else (legacy, "legacy")
+error = {error!r}
+if path.exists():
+    doc = json.loads(path.read_text())
+    if not error and client != {issuer!r}:
+        error = 'oauth2: "invalid_grant" "Bad Request"'
+    if not error:
+        doc["token"].update(access_token={access!r}, expiry="2099-01-01T00:00:00Z")
+        path.write_text(json.dumps(doc))
+        raise SystemExit(1)
+    (cli / "cli.log").write_text("token refresh failed: " + error + "\\n")
+print("Authentication required. Please visit the URL to log in:", flush=True)
+print("  https://accounts.google.com/o/oauth2/auth?state=SIGNIN_STATE", flush=True)
+signal.pause()
+"""
+
+
+@pytest.mark.parametrize("unified", [True, False], ids=["dashboard-login", "legacy"])
+@pytest.mark.parametrize(
+    ("error", "outcome", "rejections"),
+    [
+        ("", "refreshed", 0),
+        ('oauth2: "invalid_grant" "Bad Request"', "permanent", 1),
+        ('oauth2: "unauthorized_client" "Unauthorized"', "permanent", 1),
+        ("oauth2: cannot fetch token: 503", "transient", 0),
+    ],
+    ids=["ok", "invalid-grant", "unauthorized-client", "unavailable"],
+)
+async def test_agy_refresh_outcome_when_the_client_falls_into_interactive_login(
+    db: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    unified: bool,
+    error: str,
+    outcome: str,
+    rejections: int,
+) -> None:
+    monkeypatch.delenv("ARGUS_GOOGLE_OAUTH_CLIENT_ID", raising=False)
+    monkeypatch.delenv("ARGUS_GOOGLE_OAUTH_CLIENT_SECRET", raising=False)
+    agy = tmp_path / "agy"
+    agy.write_text(
+        FAKE_AGY.format(
+            python=sys.executable,
+            error=error,
+            access=NEW_ACCESS,
+            issuer="login" if unified else "legacy",
+        )
+    )
+    agy.chmod(0o755)
+    store = MemorySecretStore()
+    account = await add_google(db, store, "cli", timedelta(minutes=2))
+    doc: dict = {
+        "token": store.get("account-cli"),
+        "auth_method": "consumer",
+        "tier_display_name": "kept",
+    }
+    if unified:
+        doc["unified"] = True
+    await store.put("account-cli", doc)
+
+    refresher = GoogleTokenRefresher(agy_bin=str(agy))
+    with caplog.at_level(logging.DEBUG):
+        assert await refresher.refresh_pass(db, store, now=NOW) == [outcome]
+    assert await events(db, "account.auth_rejected") == rejections
+    async with (
+        db.read() as conn,
+        conn.execute(
+            f"SELECT {LEASE_BLOCK_SQL} FROM accounts a WHERE a.id = ?",
+            (account,),
+        ) as cur,
+    ):
+        row = await cur.fetchone()
+    assert row is not None and (row[0] is not None) == bool(rejections)
+    stored = store.get("account-cli")
+    assert stored is not None
+    expected = NEW_ACCESS if outcome == "refreshed" else OLD_ACCESS
+    assert stored["token"]["access_token"] == expected
+    assert stored["token"]["refresh_token"] == REFRESH
+    assert {**stored, "token": None} == {**doc, "token": None}  # metadata kept
+    for secret in (OLD_ACCESS, NEW_ACCESS, REFRESH, "SIGNIN_STATE"):
+        assert secret not in caplog.text
 
 
 async def test_transient_failure_is_retried_only_after_the_cooldown(

@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import tempfile
 import time
 import urllib.error
@@ -29,6 +30,7 @@ from argus_core import google_auth
 
 from argus_api.accounts import clients
 from argus_api.accounts.eligibility import LEASE_BLOCK_SQL
+from argus_api.accounts.login_base import signal_group
 from argus_api.config import Settings
 from argus_api.db import Database
 from argus_api.events import record
@@ -55,6 +57,9 @@ _SCRUB_ENV = (
     "ARGUS_AGY_OAUTH_STUB",
 )
 _PERMANENT_OAUTH_ERRORS = frozenset({"invalid_grant", "unauthorized_client"})
+# `agy` prints this when it gives up on the stored token, whatever the reason, and
+# then waits 60 s for a sign-in nobody will do. The reason is only in its log.
+_LOGIN_PROMPT = b"Authentication required"
 # Mid-lease refresh is one provider attempt per account per window: a failed or
 # forced attempt makes later calls inside it answer from the last outcome, so a
 # worker that keeps hitting 401 cannot drive unbounded token-endpoint traffic.
@@ -206,7 +211,7 @@ async def _refresh_via_http(
 
 
 def _staged_doc(doc: dict[str, Any]) -> dict[str, Any]:
-    """Native `antigravity-oauth-token` shape with past expiry to force CLI refresh."""
+    """Native token file shape with past expiry to force CLI refresh."""
     inner = doc.get("token")
     fields = inner if isinstance(inner, dict) else doc
     payload: dict[str, Any] = {
@@ -221,6 +226,8 @@ def _staged_doc(doc: dict[str, Any]) -> dict[str, Any]:
     }
     if "id_token_email" in doc:
         staged["id_token_email"] = doc["id_token_email"]
+    if doc.get("unified") is True:
+        staged["unified"] = True
     return staged
 
 
@@ -229,7 +236,13 @@ def _stage_temp_home(doc: dict[str, Any]) -> tuple[Path, Path]:
     tmp.chmod(0o700)
     cli_dir = tmp / ".gemini" / "antigravity-cli"
     cli_dir.mkdir(parents=True, mode=0o700)
+    # A refresh token only works with the OAuth client that issued it, and `agy`
+    # picks the client by file: `agy login` tokens (`"unified": true`) belong in the
+    # `-unified` file, which it reads only next to an empty `-session` marker.
     dest = cli_dir / "antigravity-oauth-token"
+    if doc.get("unified") is True:
+        dest = cli_dir / "antigravity-oauth-token-unified"
+        (cli_dir / "antigravity-oauth-token-unified-session").touch(mode=0o600)
     fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(_staged_doc(doc), fh)
@@ -244,6 +257,36 @@ def _read_json_file(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _read_log(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+async def _probe_output(proc: asyncio.subprocess.Process) -> tuple[str, bool]:
+    """The client's output up to its exit, its login prompt or the timeout, and
+    whether it timed out. The client is gone when this returns."""
+    assert proc.stdout is not None
+    out = bytearray()
+    timed_out = False
+    try:
+        async with asyncio.timeout(CLI_TIMEOUT_S):
+            while _LOGIN_PROMPT not in out:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    await proc.wait()
+                    break
+                out += chunk
+    except TimeoutError:
+        timed_out = True
+    finally:
+        if proc.returncode is None:
+            signal_group(proc.pid, signal.SIGKILL)
+            await proc.wait()
+    return out.decode("utf-8", errors="ignore"), timed_out
+
+
 async def _refresh_via_agy(
     doc: dict[str, Any],
     *,
@@ -252,7 +295,8 @@ async def _refresh_via_agy(
 ) -> dict[str, Any]:
     """Stage the credential in an isolated 0700 HOME with D-Bus/keyring scrubbed,
     let `agy` refresh the token before failing on an unknown model name, and read
-    the refreshed token back."""
+    the refreshed token back. Its output and log hold a sign-in link: they are
+    searched for an OAuth error code and never logged or raised."""
     prior_access = google_auth.extract_oauth_fields(doc).get("access_token")
     tmp, token_file = await asyncio.to_thread(_stage_temp_home, doc)
     try:
@@ -274,16 +318,10 @@ async def _refresh_via_agy(
             env=env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
         )
-        try:
-            stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(), timeout=CLI_TIMEOUT_S
-            )
-        except TimeoutError:
-            proc.kill()
-            await proc.wait()
-            raise GoogleRefreshError("agy OAuth refresh timed out") from None
+        output, timed_out = await _probe_output(proc)
 
         updated_raw = await asyncio.to_thread(_read_json_file, token_file)
 
@@ -322,18 +360,15 @@ async def _refresh_via_agy(
                 google_auth.validate(merged, now=now)
                 return merged
 
-        combined = (
-            stdout_b.decode("utf-8", errors="ignore")
-            + "\n"
-            + stderr_b.decode("utf-8", errors="ignore")
-        ).lower()
-        if (
-            "invalid_grant" in combined
-            or "token has been expired or revoked" in combined
-        ):
-            raise GoogleRefreshError(
-                "google OAuth refresh token rejected (invalid_grant)", permanent=True
-            )
+        agy_log = await asyncio.to_thread(_read_log, token_file.with_name("cli.log"))
+        evidence = (output + agy_log).lower()
+        for code in sorted(_PERMANENT_OAUTH_ERRORS):
+            if code in evidence:
+                raise GoogleRefreshError(
+                    f"google OAuth refresh token rejected ({code})", permanent=True
+                )
+        if timed_out:
+            raise GoogleRefreshError("agy OAuth refresh timed out")
         raise GoogleRefreshError("agy did not refresh the google OAuth access_token")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
