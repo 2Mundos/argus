@@ -98,6 +98,7 @@ class AttemptDirs:
         self._active_launches: set[str] = set()
         self._launch_of: dict[str, str] = {}
         self._unsettled: set[str] = set()  # attempts whose container may still start
+        self._last_swept = ""  # quarantine group; the next sweep starts after it
 
     def created(self, name: str, cid: str) -> None:
         """The container exists, stopped. Until `started`, or until its removal is
@@ -115,7 +116,7 @@ class AttemptDirs:
         scratch = cache.root / "scratch" / self.settings.instance_id
         try:
             await asyncio.to_thread(cache.discard_dir, scratch)  # crash leftover
-        except OSError as err:
+        except Exception as err:
             # Debris the worker cannot delete must not block every later task:
             # park it in quarantine (the startup orphan reaper already ran).
             log.warning("dependency scratch cleanup failed: %s", err)
@@ -138,7 +139,7 @@ class AttemptDirs:
                 await self._clear_scratch(cache)
             path = cache.root / "scratch" / self.settings.instance_id / f"{name}-tmp"
             return await asyncio.to_thread(cache.make_session_scratch, path)
-        except OSError as err:
+        except Exception as err:
             log.warning(
                 "session scratch unavailable, temporary files and caches stay in the "
                 "container's %s /tmp: %s",
@@ -164,7 +165,7 @@ class AttemptDirs:
             deps = await asyncio.to_thread(
                 cache.prepare, scope, Path(workspace), scratch / name
             )
-        except OSError as err:
+        except Exception as err:
             log.warning("dependency cache unavailable: %s", err)
             return None
         r = deps.report
@@ -177,7 +178,9 @@ class AttemptDirs:
         )
         return deps
 
-    async def _finish_deps(self, deps: Prepared | None, workspace: str | None) -> None:
+    async def _finish_deps(
+        self, deps: Prepared | None, workspace: str | None, key: str
+    ) -> None:
         cache = self.dep_cache
         if cache is None or deps is None:
             return
@@ -191,11 +194,10 @@ class AttemptDirs:
                 done.admitted_bytes,
                 done.evicted,
             )
-        except OSError as err:
+        except Exception as err:
             log.warning("dependency cache harvest failed: %s", err)
         finally:
-            with contextlib.suppress(OSError):
-                await asyncio.to_thread(cache.discard, deps)
+            await self._finish_dirs([deps.dir], key, stopped=True)
 
     async def prepare_ecosystems(
         self,
@@ -286,7 +288,7 @@ class AttemptDirs:
             await self._finish_dirs([*dirs, scratch] if scratch else dirs, key, stopped)
         finally:
             if stopped:
-                await self._finish_deps(deps, workspace)
+                await self._finish_deps(deps, workspace, key)
             elif deps is not None:
                 await self._quarantine(self.dep_cache, deps.dir, key)
         await self._sweep_quarantine(skip=key)
@@ -358,13 +360,18 @@ class AttemptDirs:
 
     async def _sweep_quarantine(self, skip: str = "") -> None:
         """Retry one quarantined container group, only if its container is gone and
-        no entry of it is fenced by an unsettled helper creation."""
+        no entry of it is fenced by an unsettled helper creation. Each sweep starts
+        after the group the last one looked at, so a group that stays (or fails) does
+        not keep the others waiting."""
         cache = self.dep_cache
         if cache is None:
             return
         instance = self.settings.instance_id
         try:
-            for key in (await asyncio.to_thread(cache.quarantine_keys, instance))[:20]:
+            keys = await asyncio.to_thread(cache.quarantine_keys, instance)
+            keys.sort(key=lambda k: (k <= self._last_swept, k))
+            for key in keys[:20]:
+                self._last_swept = key
                 if key == skip or not await self._quarantine_owner_gone(key):
                     continue
                 entries = await asyncio.to_thread(
@@ -375,8 +382,13 @@ class AttemptDirs:
                     released = await self._fence_resolved(cache, entry)
                     if released is None:
                         continue  # still fenced: no mutation of any kind
-                    await self._discard_attempt(cache, released, key, quarantine=False)
                     handled += 1
+                    try:
+                        await self._discard_attempt(
+                            cache, released, key, quarantine=False
+                        )
+                    except Exception as err:
+                        log.warning("quarantined %s stays: %s", released, err)
                 if entries and not handled:
                     continue  # nothing could progress; look at the next group
                 await asyncio.to_thread(cache.drop_quarantine_key, instance, key)

@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import resource
 import shutil
 import stat
 import struct
@@ -189,7 +190,7 @@ def test_python_cold_install_then_isolated_warm_install(tmp_path: Path) -> None:
         wheel, a.wheelhouse
     )  # what `pip download -d $ARGUS_DEP_WHEELHOUSE` leaves
     harvested = cache.harvest(a, ws_a)
-    cache.discard(a)
+    cache.discard_attempt(a.dir)
     assert harvested.admitted == 1
 
     # Task B: a separate workspace and scratch; the index is gone, the install is
@@ -238,7 +239,7 @@ def test_npm_cold_install_then_isolated_warm_install(tmp_path: Path) -> None:
     seed_npm(a.npm_cache, tarball)  # the cold download, into A's private npm cache
     run("npm", "ci", "--offline", "--no-audit", "--no-fund", cwd=ws_a, env=a.env())
     assert cache.harvest(a, ws_a).admitted == 1
-    cache.discard(a)
+    cache.discard_attempt(a.dir)
 
     ws_b = tmp_path / "task-b"
     write_npm_lock(ws_b, tarball)
@@ -287,7 +288,7 @@ def stored(cache: DepCache, scope: DepScope, tmp_path: Path, wheel: Path) -> Non
     p = cache.prepare(scope, ws, attempt_scratch(cache, f"seed-{scope.key}"))
     shutil.copy(wheel, p.wheelhouse)
     assert cache.harvest(p, ws).admitted == 1
-    cache.discard(p)
+    cache.discard_attempt(p.dir)
 
 
 @pytest.mark.parametrize(
@@ -393,6 +394,39 @@ def test_a_lockfile_nested_past_the_parser_limit_contributes_nothing(
     assert locked_artifacts(tmp_path, PLATFORM) == []
 
 
+def test_a_malformed_lockfile_contributes_none_of_its_entries(tmp_path: Path) -> None:
+    good = f'{{ url = "https://f/b-1-py3-none-any.whl", hash = "sha256:{"a" * 64}" }}'
+    (tmp_path / "uv.lock").write_text(
+        f"[[package]]\nwheels = [{good}]\n[[package]]\nwheels = [1]\n"
+    )
+    pins = {
+        "resolved": "https://r/a/-/a-1.tgz",
+        "integrity": "sha512-" + base64.b64encode(b"\1" * 64).decode(),
+    }
+    (tmp_path / "package-lock.json").write_text(
+        json.dumps({"packages": {"a": pins, "b": {**pins, "resolved": "https://[r/b"}}})
+    )
+    assert locked_artifacts(tmp_path, PLATFORM) == []
+
+
+def test_a_directory_in_place_of_a_lockfile_hides_no_other_lockfile(
+    tmp_path: Path,
+) -> None:
+    write_npm_lock(tmp_path, make_tarball(tmp_path / "origin"))
+    (tmp_path / "uv.lock").mkdir()
+    before = _open_fd_count()
+    assert [a.manager for a in locked_artifacts(tmp_path, PLATFORM)] == ["npm"]
+    assert _open_fd_count() == before
+
+
+def test_a_digest_with_a_trailing_newline_is_no_pin(tmp_path: Path) -> None:
+    (tmp_path / "uv.lock").write_text(
+        '[[package]]\nwheels = [{ url = "https://f/b-1-py3-none-any.whl", '
+        f'hash = "sha256:{"a" * 64}\\n" }}]\n'
+    )
+    assert locked_artifacts(tmp_path, PLATFORM) == []
+
+
 # -- integrity -----------------------------------------------------------------------
 
 
@@ -464,7 +498,7 @@ def test_concurrent_writers_leave_one_verified_blob_per_digest(tmp_path: Path) -
         for w in wheels:
             shutil.copy(w, p.wheelhouse)
         admitted = cache.harvest(p, ws).admitted
-        cache.discard(p)
+        cache.discard_attempt(p.dir)
         return admitted
 
     with ThreadPoolExecutor(8) as pool:
@@ -605,6 +639,28 @@ def test_reclaim_refuses_an_untrusted_layout(tmp_path: Path) -> None:
     cache = DepCache(store)
     with pytest.raises(StoreUntrusted, match="scopes"):
         cache.reclaim(need_bytes=0, max_items=1, max_bytes=1, dry_run=True)
+
+
+@pytest.mark.parametrize("fault", ["readable by others", "linked lock"])
+def test_reclaim_skips_an_untrusted_scope_and_goes_on(
+    tmp_path: Path, fault: str
+) -> None:
+    wheel = make_wheel(tmp_path / "origin")
+    cache = DepCache(_private_store(tmp_path))
+    other = DepScope("other-project", "orchestrator", PLATFORM)
+    bad, good = sorted((SCOPE, other), key=lambda s: s.key)
+    for scope in (bad, good):
+        stored(cache, scope, tmp_path, wheel)
+        os.utime(cache.blob_path(scope, "sha256", sha256(wheel)), (1, 1))
+    if fault == "linked lock":
+        (cache.scope_dir(bad) / ".lock").unlink()
+        (cache.scope_dir(bad) / ".lock").symlink_to(tmp_path / "elsewhere")
+    else:
+        cache.scope_dir(bad).chmod(0o755)
+    out = cache.reclaim(need_bytes=2**40, max_items=9, max_bytes=2**40, dry_run=False)
+    assert (out.items, out.unknown) == (1, 1)
+    assert cache.blob_path(bad, "sha256", sha256(wheel)).exists()
+    assert not cache.blob_path(good, "sha256", sha256(wheel)).exists()
 
 
 @pytest.mark.parametrize("linked", ["blobs", "blobs/sha256"])
@@ -874,6 +930,91 @@ def test_discard_attempt_refuses_broad_paths_and_never_follows_links(
     )  # the link goes, not its target
     assert not attempt.is_symlink()
     assert (outside / "f").read_text() == "keep"
+
+
+def _attempt_dir(cache: DepCache, name: str = "probe") -> Path:
+    cache.use_store()
+    attempt = attempt_scratch(cache, name)
+    cache._mkdir_private(attempt)
+    return attempt
+
+
+def dig(top: Path, depth: int) -> None:
+    """Directories nested `depth` deep below `top`."""
+    fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+    for _ in range(depth):
+        os.mkdir("d", dir_fd=fd)
+        child = os.open("d", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    os.close(os.open("f", os.O_WRONLY | os.O_CREAT, dir_fd=fd))
+    os.close(fd)
+
+
+@pytest.mark.parametrize("remove", ["discard_attempt", "discard_dir"])
+def test_a_tree_of_any_depth_is_removed_with_few_descriptors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remove: str
+) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    attempt = _attempt_dir(cache)
+    dig(attempt, 1500)
+    (attempt / "sibling").write_bytes(b"x" * 64 * 1024)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (_open_fd_count() + 64, hard))
+    monkeypatch.setattr(depcache, "_MEASURE_DEPTH", 16)
+    try:
+        assert cache.scratch_bytes(attempt) >= 64 * 1024  # and measured, up to there
+        getattr(cache, remove)(attempt)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert not attempt.exists()
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root bypasses permission checks")
+@pytest.mark.parametrize("mode", [0o500, 0o400, 0o000])
+def test_removal_reports_another_owners_debris_and_takes_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int
+) -> None:
+    """A directory the worker may not repair stands in for another uid's."""
+    cache = DepCache(_private_store(tmp_path))
+    attempt = _attempt_dir(cache)
+    foreign = attempt / "a" / "foreign"
+    for path in (foreign / "deep", attempt / "a" / "z" / "deep", attempt / "0"):
+        path.mkdir(parents=True)
+        (path / "f").write_text("x")
+    foreign.chmod(mode)
+    ino, owns = foreign.stat().st_ino, depcache._worker_owns
+    monkeypatch.setattr(
+        depcache, "_worker_owns", lambda st: st.st_ino != ino and owns(st)
+    )
+    assert cache.discard_attempt(attempt) == {(os.getuid(), os.getgid())}
+    assert [p.name for p in attempt.iterdir()] == ["a"]
+    assert [p.name for p in (attempt / "a").iterdir()] == ["foreign"]
+    with pytest.raises(PermissionError):  # a plain removal says so, it never claims it
+        cache.discard_dir(attempt)
+    foreign.chmod(0o700)
+
+
+def test_removal_never_climbs_into_a_directory_it_did_not_come_from(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = DepCache(_private_store(tmp_path))
+    attempt = _attempt_dir(cache)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("keep")
+    (attempt / "a" / "b").mkdir(parents=True)
+    (attempt / "a" / "b" / "last").write_text("x")
+    real = os.unlink
+
+    def moved(name: str, *, dir_fd: int) -> None:
+        real(name, dir_fd=dir_fd)
+        (attempt / "a" / "b").rename(outside / "b")  # while the removal is inside it
+
+    monkeypatch.setattr(depcache.os, "unlink", moved)
+    with pytest.raises(StoreUntrusted):
+        cache.discard_attempt(attempt)
+    assert (outside / "keep").read_text() == "keep"
 
 
 def test_quarantine_moves_an_attempt_intact_and_refuses_bad_paths(
@@ -1229,7 +1370,7 @@ def test_repeated_missing_blob_materialize_does_not_leak_fds(
     for i in range(60):
         prepared = cache.prepare(SCOPE, ws, attempt_scratch(cache, f"m{i}"))
         assert prepared.report.misses and not prepared.report.hits
-        cache.discard(prepared)
+        cache.discard_attempt(prepared.dir)
     assert _open_fd_count() <= baseline + 3
 
 
@@ -1243,7 +1384,7 @@ def test_prepare_refuses_blob_symlink_fifo_and_reads_a_legitimate_blob(
     seed = cache.prepare(SCOPE, ws, attempt_scratch(cache, "seed"))
     shutil.copy(wheel, seed.wheelhouse)
     cache.harvest(seed, ws)
-    cache.discard(seed)
+    cache.discard_attempt(seed.dir)
     blob = cache.blob_path(SCOPE, "sha256", sha256(wheel))
     assert blob.is_file()
     payload = blob.read_bytes()
@@ -1278,7 +1419,7 @@ def test_prepare_misses_when_an_intermediate_blob_directory_is_a_symlink_outside
     seed = cache.prepare(SCOPE, ws, attempt_scratch(cache, "seed"))
     shutil.copy(wheel, seed.wheelhouse)
     cache.harvest(seed, ws)
-    cache.discard(seed)
+    cache.discard_attempt(seed.dir)
     blob = cache.blob_path(SCOPE, "sha256", sha256(wheel))
     algo_dir = blob.parent
     backing = tmp_path / "backing-sha256"

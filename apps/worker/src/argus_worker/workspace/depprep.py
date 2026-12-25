@@ -54,7 +54,7 @@ from argus_worker.workspace.depcache import (
 
 log = logging.getLogger("argus_worker")
 
-SCHEMA = 2  # bump when an adapter's seed/probe scripts or key parts change
+SCHEMA = 3  # bump when an adapter's seed/probe scripts or key parts change
 PREP_CONTAINER_UID = (
     1000  # session task images expect this uid on bind-mounted prep trees
 )
@@ -144,7 +144,8 @@ class _PnpmAdapter(Adapter):
         cwd = work / Path(rel_dir).relative_to(INPUT_DIR)
         return (
             f"set -eu; rm -rf {work}; cp -RP {INPUT_DIR} {work}; "
-            f"cd {shlex.quote(str(cwd))}; "
+            # the copy keeps read-only directories, which no later run could remove
+            f"chmod -R u+rwX {work}; cd {shlex.quote(str(cwd))}; "
         )
 
     def seed_script(self, rel_dir: str) -> str:
@@ -219,15 +220,33 @@ class _PrepRun:
 
 
 def _manifest_paths(workspace: Path, names: frozenset[str]) -> list[str]:
+    """The manifests, and every linked directory: a manifest may be reached through it."""
     found: list[str] = []
     for root, dirs, files in os.walk(workspace):
         dirs[:] = [d for d in dirs if d not in _EXCLUDED_DIRS]
         found.extend(
             (Path(root) / name).relative_to(workspace).as_posix()
-            for name in files
-            if name in names
+            for name in (
+                *(f for f in files if f in names),
+                *(d for d in dirs if (Path(root) / d).is_symlink()),
+            )
         )
     return sorted(found)
+
+
+def _manifest_key(workspace: Path, rel: str) -> list[str | None]:
+    """One manifest's part of the key: its path, link text and content. The container
+    follows a link within its copy of the workspace, so the file it leads to there is
+    hashed; one that leads out is not read (the image id stands for what it finds)."""
+    path = workspace / rel
+    real = Path(os.path.realpath(path))
+    inside = real.is_relative_to(os.path.realpath(workspace))
+    data = read_capped(real) if inside else None
+    return [
+        rel,
+        os.readlink(path) if path.is_symlink() else None,
+        None if data is None else hashlib.sha256(data).hexdigest(),
+    ]
 
 
 def prep_digest(
@@ -242,11 +261,10 @@ def prep_digest(
     lock = read_capped(workspace / eco.lockfile)
     if lock is None:
         return None
-    manifests: list[list[str]] = []
-    for rel in _manifest_paths(workspace, adapter.manifests):
-        data = read_capped(workspace / rel)
-        if data is not None:
-            manifests.append([rel, hashlib.sha256(data).hexdigest()])
+    manifests = [
+        _manifest_key(workspace, rel)
+        for rel in _manifest_paths(workspace, adapter.manifests)
+    ]
     doc = {
         "schema": SCHEMA,
         "adapter": eco.id,
@@ -337,7 +355,7 @@ class DepPrep:
                     scratch=scratch,
                 )
                 outcome.prepared.append(got)
-            except (PrepError, OSError) as err:
+            except Exception as err:  # whatever a workspace or a tool can provoke
                 outcome.failures.append(PrepFailure(eco, str(err)[:400]))
                 log.warning("dependency prep failed for %s: %s", eco.id, err)
         return outcome
@@ -369,7 +387,11 @@ class DepPrep:
         attempt_dir = scratch / f"{eco.id}-{digest[:12]}"
         store_rel = self.cache.prep_store_relpath(published, adapter.store_name)
         dest = attempt_dir / adapter.store_name
-        await asyncio.to_thread(self.cache.link_prep_store, store_rel, dest)
+        try:
+            await asyncio.to_thread(self.cache.link_prep_store, store_rel, dest)
+        except Exception:
+            await self._discard(attempt_dir)  # a partial copy, which nobody else knows
+            raise
         log.info(
             "dependency prep: %s %s (%s) %s",
             eco.id,
@@ -497,7 +519,14 @@ class DepPrep:
                     # record keeps scratch and later preps blocked until it is gone)
                     log.warning("prep directory %s kept: container unsettled", work)
                 else:
-                    await asyncio.to_thread(self.cache.remove_under_store, work)
+                    await self._discard(work)
+
+    async def _discard(self, path: Path) -> None:
+        """Remove a directory of this run; what stays is logged and fails nothing."""
+        try:
+            await asyncio.to_thread(self.cache.remove_under_store, path)
+        except OSError as err:
+            log.warning("prep directory %s not removed: %s", path, err)
 
     def _evict(self, scope_dir: Path, keep: Path) -> None:
         """Hold the scope's preparations, of all ecosystems together, to the quota.
@@ -522,9 +551,12 @@ class DepPrep:
         for _mtime, size, path in sorted(entries):
             if total <= self.cache.max_bytes:
                 break
-            with contextlib.suppress(OSError):
+            try:
                 self.cache.remove_under_store(path)
-            total -= size
+            except OSError as err:
+                log.warning("preparation %s not evicted: %s", path, err)
+            else:
+                total -= size
 
     async def _run_prep(
         self,

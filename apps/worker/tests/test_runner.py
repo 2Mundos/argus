@@ -395,6 +395,20 @@ async def test_confirm_stopped_with_real_disposable_containers() -> None:
 
 
 @pytest.mark.parametrize("streaming", [False, True])
+async def test_subprocess_docker_output_that_is_not_utf8_is_still_an_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    docker = tmp_path / "docker"
+    docker.write_text("#!/bin/sh\nprintf 'a\\377b'\nprintf 'c\\377d' >&2\nexit 3\n")
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    got = await SubprocessDocker().run(
+        "start", on_stdout=(lambda _line: None) if streaming else None
+    )
+    assert got == (3, "a\ufffdb", "c\ufffdd")
+
+
+@pytest.mark.parametrize("streaming", [False, True])
 async def test_subprocess_docker_cancel_kills_and_reaps_its_own_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streaming: bool
 ) -> None:
