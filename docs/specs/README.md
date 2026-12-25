@@ -24,6 +24,7 @@ Every spec in this directory with its status, kept in sync by
 | [Codex hook trust](codex-hook-trust.spec.md) | `partial` |
 | [Codex worker sandbox profile (default on; profiles candidate)](codex-sandbox-profile.spec.md) | `partial` |
 | [Command guard](command-guard.spec.md) | `implemented` |
+| [Command palette and shortcuts](command-palette.spec.md) | `implemented` |
 | [Copilot accounts: import, executor lease, delegated CLI](copilot-accounts.spec.md) | `deferred` |
 | [Cost view](cost-view.spec.md) | `implemented` |
 | [Credential proxy (replacing OneCLI)](credential-proxy.spec.md) | `implemented` |
