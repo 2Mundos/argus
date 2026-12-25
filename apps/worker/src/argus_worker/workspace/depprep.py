@@ -294,28 +294,6 @@ def _acquire(cache: DepCache, base: Path) -> int:
     return cache.open_directory_lock(base)
 
 
-def _make_prep_out_dir(out_dir: Path, *, widen: bool = True) -> None:
-    """Create the prep container's output dir, immune to the umask.
-
-    `mkdir(mode=0o777)` is masked by the umask, so a prep container running as a uid
-    other than the worker's could not write. With `widen` only this freshly created
-    directory is widened, through its own fd; it sits in a private per-run directory
-    and is never published (only the store the container produced is moved out of
-    it). A container running as the worker's own uid needs no widening (`widen` off)
-    and the directory stays 0700.
-    """
-    os.mkdir(out_dir, 0o700)
-    fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        st = os.fstat(fd)
-        if st.st_uid != os.getuid():
-            raise PrepError("the prep output directory is not owned by the worker")
-        if widen:
-            os.fchmod(fd, 0o777)
-    finally:
-        os.close(fd)
-
-
 class DepPrep:
     """Prepares declared ecosystems into the dependency cache's store and
     hands each attempt a private copy. Reuses the cache's root and quota."""
@@ -456,7 +434,10 @@ class DepPrep:
                     symlinks=True,
                     ignore=_ignore_input,
                 )
-                _make_prep_out_dir(out_dir, widen=prep_identity()[0] != os.getuid())
+                # Never widened for another uid: a bind mount is entered without
+                # passing the private directories above it, so this mode alone keeps a
+                # foreign container from leaving files the worker cannot remove.
+                self.cache._mkdir_private(out_dir)
                 rel_dir = (Path(INPUT_DIR) / eco.lockfile).parent.as_posix()
                 await self._run_prep(
                     adapter,
