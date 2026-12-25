@@ -2232,7 +2232,8 @@ main > section.home > .page-header {
   gap: 0.4rem;
   min-height: 0;
   flex: 1 1 0;
-  min-width: 180px;
+  /* Six of these fit beside the menu and the workers rail at 1440 px. */
+  min-width: 150px;
   max-width: 300px;
   overflow: hidden;
 }
@@ -2310,6 +2311,12 @@ main > section.home > .page-header {
 .column:is([data-state="failed"], [data-state="cancelled"]) {
   --tone: var(--danger);
 }
+@media (min-width: 721px) {
+  .column:is([data-state="failed"], [data-state="cancelled"]) {
+    /* The longest column title, with a three-digit count. */
+    min-width: 205px;
+  }
+}
 .column-toggle {
   flex: 0 0 auto;
   width: 1.35rem;
@@ -2351,7 +2358,7 @@ main > section.home > .page-header {
   background: var(--surface-2);
   border: 1px solid transparent;
   border-radius: var(--radius-md);
-  padding: 0.55rem 0.6rem;
+  padding: 0.55rem 0.5rem;
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
@@ -2524,8 +2531,20 @@ main > section.home > .page-header {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.task-card .badge.meta-attempt,
-.task-card .badge.meta-lease {
+.task-card .meta-who,
+.task-card .meta-who .meta {
+  flex-wrap: nowrap;
+  gap: 0.35rem;
+  min-width: 0;
+}
+/* A long model name gives way before the worker's. */
+.task-card .meta-who .worker-chip-inline {
+  flex-shrink: 0;
+}
+.task-card .meta-who .model-chip {
+  gap: 0.25rem;
+}
+.task-card .badge.meta-attempt {
   display: inline-flex;
   align-items: center;
   gap: 0.2rem;
@@ -2534,19 +2553,10 @@ main > section.home > .page-header {
   color: var(--muted);
   text-transform: none;
 }
-.task-card .badge.meta-attempt svg,
-.task-card .badge.meta-lease svg {
+.task-card .badge.meta-attempt svg {
   width: 0.7rem;
   height: 0.7rem;
   flex: 0 0 auto;
-}
-.task-card .badge.meta-lease .date-chip {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font-size: inherit;
-  line-height: inherit;
 }
 .task-card .worker-chip-inline {
   max-width: 6.5rem;

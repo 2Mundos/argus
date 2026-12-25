@@ -388,6 +388,8 @@ const TaskCard = memo(
     onOpen: (id: string) => void;
     now: number;
   }) {
+    const worker = task.state === "claimed" ? task.assignee_agent_id : null;
+    const models = task.models?.used ?? [];
     return (
       <button type="button" className="task-card has-pie" onClick={() => onOpen(task.id)}>
         <TaskCardMark state={task.state} percent={task.progress_percent} />
@@ -399,17 +401,10 @@ const TaskCard = memo(
         />
         <span className="meta">
           <ProjectChip project={task.project} />
-          {!NAMED_STATES.has(task.state) && <TaskStateBadge state={task.state} />}
           {task.kind !== "generic" && <span className="badge badge-plain">{task.kind}</span>}
           {task.priority !== 0 && (
             <span className="badge badge-plain" title={`priority ${task.priority}`}>
               p{task.priority}
-            </span>
-          )}
-          {task.review_badge && (
-            <span className={`badge review-${task.review_badge.verdict ?? "none"}`}>
-              review {task.review_badge.round} ·{" "}
-              {verdictText(task.review_badge.verdict, task.review_badge.state)}
             </span>
           )}
           {task.attempt > 0 && (
@@ -427,37 +422,34 @@ const TaskCard = memo(
               {task.attempt}
             </span>
           )}
-          {task.state === "claimed" && task.assignee_agent_id && (
-            <WorkerChip agentId={task.assignee_agent_id} layout="inline" />
-          )}
-          {task.state === "claimed" && (
-            <span className="badge meta-lease" title="lease expires">
-              <svg viewBox="0 0 16 16" aria-hidden="true">
-                <circle cx="8" cy="8" r="5.2" fill="none" stroke="currentColor" strokeWidth="1.5" />
-                <path
-                  d="M8 5v3.2l2 1.3"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  strokeLinecap="round"
-                />
-              </svg>
-              <DateChip at={task.lease_expires_at} now={now} />
+          {!NAMED_STATES.has(task.state) && <TaskStateBadge state={task.state} />}
+          {task.review_badge && (
+            <span
+              className={`badge review-${task.review_badge.verdict ?? "none"}`}
+              title={verdictText(task.review_badge.verdict, task.review_badge.state)}
+            >
+              review {task.review_badge.round} ·{" "}
+              {verdictText(task.review_badge.verdict, task.review_badge.state)}
             </span>
           )}
         </span>
-        {task.models?.used?.length ? (
-          <span className="meta" aria-label="Models used">
-            {task.models.used.map((item) => (
-              <ModelChip
-                key={`${item.layer}-${item.tool}-${item.model}`}
-                tool={item.tool ?? item.layer}
-                model={item.model}
-                observed={item.observed}
-              />
-            ))}
+        {(worker || models.length > 0) && (
+          <span className="meta meta-who">
+            {worker && <WorkerChip agentId={worker} layout="inline" />}
+            {models.length > 0 && (
+              <span className="meta" role="group" aria-label="Models used">
+                {models.map((item) => (
+                  <ModelChip
+                    key={`${item.layer}-${item.tool}-${item.model}`}
+                    tool={item.tool ?? item.layer}
+                    model={item.model}
+                    observed={item.observed}
+                  />
+                ))}
+              </span>
+            )}
           </span>
-        ) : null}
+        )}
         {task.state === "claimed" && <TaskSignal task={task} now={now} />}
         {task.state === "claimed" && task.pause_reason === "ask" && (
           <span className="small muted">paused · waiting for an answer</span>
@@ -493,7 +485,6 @@ function cardFields(task: TaskSummary) {
     task.priority,
     task.attempt,
     task.assignee_agent_id,
-    task.lease_expires_at,
     task.block_reason,
     task.pause_reason,
     task.models?.used,

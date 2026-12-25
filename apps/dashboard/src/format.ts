@@ -33,6 +33,15 @@ export function relative(iso: string | null | undefined, now: number = Date.now(
   return "—";
 }
 
+/** Compact age for tight places: "12s", "3m", "2h". */
+export function age(iso: string, now: number): string {
+  const s = Math.max(0, Math.round((now - new Date(iso).getTime()) / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.round(s / 60)}m`;
+  if (s < 86_400) return `${Math.round(s / 3600)}h`;
+  return `${Math.round(s / 86_400)}d`;
+}
+
 /** Stable UTC ISO-8601 for tooltips and `dateTime` attributes. */
 export function utcIso(iso: string | null | undefined): string | null {
   if (!iso) return null;

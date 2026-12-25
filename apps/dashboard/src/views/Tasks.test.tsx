@@ -29,6 +29,10 @@ vi.mock("../live", async () => {
     },
   };
 });
+vi.mock("../WorkerPanel", async (original) => ({
+  ...(await original<typeof import("../WorkerPanel")>()),
+  useWorkerPanel: () => ({ openWorker: () => {}, selectedId: null, agents: [] }),
+}));
 vi.mock("./TaskDetail", () => ({ TaskDetail: () => null }));
 vi.mock("./ArchiveTasks", () => ({ ArchiveTasks: () => null }));
 
@@ -83,6 +87,34 @@ describe("Tasks model chips", () => {
     expect(screen.getByLabelText("Anthropic")).toBeTruthy();
     const card = screen.getByRole("button", { name: /No model/ });
     expect(card.querySelector('[aria-label="Models used"]')).toBeNull();
+  });
+
+  it("shows a running task's worker and milestone, without lease or SHA text", async () => {
+    mock.items = [
+      {
+        id: "1",
+        title: "Ship it",
+        project: "global",
+        state: "claimed",
+        kind: "generic",
+        priority: 0,
+        attempt: 1,
+        assignee_agent_id: "a1",
+        lease_expires_at: new Date(Date.now() + 900_000).toISOString(),
+        progress_kind: "commit_created",
+        progress_data: {
+          sha: "0123456789abcdef",
+          at: new Date(Date.now() - 7_200_000).toISOString(),
+        },
+        progress_at: new Date().toISOString(),
+      },
+    ];
+    render(<Tasks />);
+    const card = await screen.findByRole("button", { name: /Ship it/ });
+    expect(card.querySelector('[aria-label^="Open worker"]')).not.toBeNull();
+    expect(screen.getByText("Commit created").title).toBe("0123456");
+    expect(card.querySelectorAll("time")).toHaveLength(1);
+    expect(card.querySelector("time")?.textContent).toBe("2h");
   });
 });
 
