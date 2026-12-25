@@ -186,6 +186,7 @@ def test_unclosed_resets_markers_do_not_backtrack() -> None:
             '{"type":"authentication_error","message":"x"}',
             "claude_authentication_error",
         ),
+        ("auth_rejected: Invalid API key", "engine_login_refused"),
     ],
 )
 def test_auth_expired_output_names_its_pattern(output: str, pattern: str) -> None:
@@ -202,6 +203,7 @@ def test_every_auth_expired_pattern_has_a_case() -> None:
         "codex_unauthorized_unknown",
         "claude_oauth_expired",
         "claude_authentication_error",
+        "engine_login_refused",
     }
     assert {name for name, _ in AUTH_EXPIRED_OUTPUT} == cases
 
@@ -215,6 +217,7 @@ def test_every_auth_expired_pattern_has_a_case() -> None:
         "please try again",
         "authentication failed: bad password",
         "403 Forbidden",
+        "the delegate said auth_rejected: Invalid API key",
         "tests failed: assert 400 == 401",
         "",
     ],

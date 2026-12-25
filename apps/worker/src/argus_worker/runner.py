@@ -25,6 +25,7 @@ _INSPECT_FORMAT = (
 TASK_LABEL = "argus.worker.task"
 LAUNCH_LABEL = "argus.worker.launch"  # one unique token per `docker run`
 _CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
+_EXIT_FORMAT = "{{.State.Running}}|{{.State.ExitCode}}|{{.State.OOMKilled}}|{{.Name}}"
 LAUNCH_PROOF_FORMAT = (
     '{{.Id}}|{{index .Config.Labels "'
     + INSTANCE_LABEL
@@ -309,7 +310,7 @@ class LaunchRefused(DockerError):
 
 @dataclass(frozen=True)
 class ExitInfo:
-    code: int
+    code: int | None  # None: Docker did not say
     oom_killed: bool = False
 
 
@@ -569,15 +570,25 @@ class ContainerRunner:
         return cid
 
     async def wait(self, name: str) -> ExitInfo:
+        """The container's exit, once it ended. `oom_killed` only on the runtime's own
+        state of this very container (failure classes 3.2.1); 137 alone is a SIGKILL."""
         out = await self._ok("wait", name)
         code = int(out.strip() or "0")
-        oom = False
         rc, state, _ = await self.docker.run(
-            "inspect", "-f", "{{.State.OOMKilled}}", name
+            "inspect", "--type", "container", "-f", _EXIT_FORMAT, name
         )
-        if rc == 0:
-            oom = state.strip() == "true"
+        oom = rc == 0 and state.strip() == f"false|137|true|/{name}"
         return ExitInfo(code, oom)
+
+    async def session_state(
+        self, container_id: str, *, call_timeout_s: float = 5.0
+    ) -> Literal["running", "gone", "unknown"]:
+        """Whether this exact container still runs; `unknown` when Docker cannot say
+        or the container is not provably this worker's."""
+        proof = await self._identify(container_id, None, call_timeout_s=call_timeout_s)
+        if proof is None or proof[0] == "foreign":
+            return "unknown"
+        return "running" if proof[0] == "running" else "gone"
 
     async def _identify(
         self, ref: str, name: str | None, *, call_timeout_s: float
@@ -616,9 +627,11 @@ class ContainerRunner:
         grace_s: float,
         *,
         name: str | None = None,
+        remove: bool = True,
         call_timeout_s: float = 10.0,
     ) -> bool:
-        """SIGTERM, wait up to `grace_s`, then SIGKILL, then remove: only the
+        """SIGTERM, wait up to `grace_s`, then SIGKILL, then remove (unless `remove` is
+        off, so its state and logs can still be read): only the
         container with this exact id, and only after it is proved to be ours. A
         missing id (never launched, or a start that never returned one) or a name
         alone is never enough to act on: names are reused.
@@ -643,7 +656,8 @@ class ContainerRunner:
                 await asyncio.wait_for(
                     self.docker.run("kill", "--signal", "SIGKILL", cid), call_timeout_s
                 )
-            await asyncio.wait_for(self.docker.run("rm", "-f", cid), call_timeout_s)
+            if remove:
+                await asyncio.wait_for(self.docker.run("rm", "-f", cid), call_timeout_s)
         except (TimeoutError, DockerError, OSError):
             return False
         return True

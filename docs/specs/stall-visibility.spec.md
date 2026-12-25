@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-24
-updated: 2026-12-03
+updated: 2026-12-25
 ---
 
 # Stall visibility
@@ -58,6 +58,10 @@ mid-resend, the channel:
 - finishes the task (same cleanup as any other fail).
 
 A quiet container that is still running is never failed this way.
+
+The native worker watches its one container instead of a group listing: `docker wait`
+or the engine session tells it that the session ended, and it reports `session_lost`
+under the rule of [failure classes](failure-classes.spec.md) 3.2.
 
 ## 3.2 Activity and quiet (control plane)
 
@@ -156,7 +160,9 @@ been deleted, so sessions never started and each claim sat quiet until
   delegate: active|silent|unknown}`. `session` is what the 3.1 watch saw
   (`unknown` when listing fails, before the first container, or mid-recycle).
   `delegate` is `active` when the newest `activity_at` source (3.2) is under
-  5 min old, `silent` when older, `unknown` when no source answered.
+  5 min old, `silent` when older, `unknown` when no source answered. The native worker
+  sends `session` only, from `docker inspect` of its container (`unknown` when Docker
+  does not answer within 5 s); the other two stay `unknown`.
 - Server: each part is a closed enum (`422` otherwise); unknown keys are
   ignored. The heartbeat stores the newest observation in `tasks.observation`
   (JSON) and `tasks.observation_at` (`tx.now`, never moved backwards); expiry

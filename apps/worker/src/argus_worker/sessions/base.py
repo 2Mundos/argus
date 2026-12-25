@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Literal, Protocol
 
 from argus_core.accounts import AccountLease
 from argus_core.quota import QuotaHit
@@ -67,9 +67,7 @@ Step = Directive | Wait | Call | None  # None: the session ends without a direct
 
 
 class Reporter(Protocol):
-    """The slice of the API client an adapter reports provider failures through."""
-
-    async def auth_rejected(self, account_id: str, body: dict[str, Any]) -> None: ...
+    """The slice of the API client an adapter refreshes its credential through."""
 
     async def refresh_credential(
         self,

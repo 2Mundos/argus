@@ -70,12 +70,6 @@ class FakeExec:
 
 
 class FakeReporter:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, dict]] = []
-
-    async def auth_rejected(self, account_id: str, body: dict) -> None:
-        self.calls.append((account_id, body))
-
     async def refresh_credential(
         self,
         account_id: str,
@@ -271,9 +265,8 @@ async def test_claude_session_steer_quota_and_auth_rejected() -> None:
         return ExecResult(1, auth_events, "")
 
     ex = FakeExec(handler)
-    reporter = FakeReporter()
     session = EngineSession(ClaudeEngine(), _task(), model="claude-sonnet-4-6")
-    session.attach(_ctx(ex, reporter))
+    session.attach(_ctx(ex, FakeReporter()))
     await session.start(_task(), {})
 
     d1 = await session.next_directive()
@@ -290,8 +283,6 @@ async def test_claude_session_steer_quota_and_auth_rejected() -> None:
     await session.inject("please double check")
     d3 = await session.next_directive()
     assert d3 is not None and d3.kind == "fail" and d3.reason == "provider_failure"
-    assert len(reporter.calls) == 1
-    assert reporter.calls[0][0] == "acct-claude"
     # Second and third turns resumed on a session_id.
     cli_calls = [c[0] for c in ex.calls if c[0][0] == "claude"]
     assert "--resume" in cli_calls[1]

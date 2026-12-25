@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
@@ -32,7 +33,12 @@ from argus_core.logging import (
     unregister_redacted_secret,
 )
 from argus_core.runtime import Selection
-from argus_core.tasks import ANSWER_PENDING, ClaimedTask, TaskResult
+from argus_core.tasks import (
+    ANSWER_PENDING,
+    ClaimedTask,
+    LeaseObservation,
+    TaskResult,
+)
 
 from argus_worker.api_client import (
     CLAIM_LOST,
@@ -49,6 +55,7 @@ from argus_worker.runner import (
     ContainerRunner,
     ContainerSpec,
     DockerError,
+    ExitInfo,
     Mount,
     session_tmpfs,
 )
@@ -91,12 +98,18 @@ _STORAGE_TIMEOUT_S = 10
 # How long a claim waits for the answer to its question before it is given back
 # (worker questions spec 3.6).
 ASK_HOLD_S = 30 * 60.0
-# Failures a full session volume explains; a provider's or the engine route's own
-# failure keeps its class.
-_STORAGE_REASONS = frozenset({"worker_fail", "session_lost"})
+# How long the session's container must stay gone before the attempt is reported
+# `session_lost`, which Argus takes as a confirmed exit (failure classes 3.2).
+SESSION_GONE_S = 90.0
+SESSION_CHECK_S = 10.0
+# Docker never confirmed it for this long: the attempt ends as a `channel_error`.
+SESSION_GONE_LIMIT_S = 10 * 60.0
+_EXIT_INFO_TIMEOUT_S = 10
 _ENOSPC = re.compile(
     r"no space left on device|\bENOSPC\b|\berrno 28\b|\bos error 28\b", re.IGNORECASE
 )
+
+LEASE_NOT_PROXIED = "lease_not_proxied"
 
 # Providers the credential proxy deliberately does not carry: a `local` lease holds no
 # secret and is used as delivered.
@@ -199,6 +212,14 @@ class GaveUp(Exception):
     """A report kept failing transiently; the lease expiry will release the claim."""
 
 
+class SessionExited(Exception):
+    """The session's container ended while its claim was paused."""
+
+    def __init__(self, info: ExitInfo) -> None:
+        super().__init__(f"container exited with code {info.code}")
+        self.info = info
+
+
 @dataclass(frozen=True)
 class Refusal:
     """The environment cannot run this task: the task is blocked with a typed reason."""
@@ -248,6 +269,8 @@ class Attempt:
     nudged: set[str] = field(default_factory=set)
     deliverable_nudges: int = 0
     completed: bool = False
+    ending: bool = False  # the session is over: no steer may start another turn
+    gone_since: float | None = None  # its container was seen gone ever since
     scratch_full: asyncio.Future[str] = field(
         default_factory=lambda: asyncio.get_running_loop().create_future()
     )  # set once, when the scratch outgrew its limit
@@ -293,6 +316,8 @@ class Worker:
         self.heartbeat_interval_s = 30
         self.scratch_check_s = 30.0
         self.ask_hold_s = ASK_HOLD_S
+        self.session_gone_s = SESSION_GONE_S
+        self.clock: Callable[[], float] = time.monotonic
 
     # -- lifecycle -----------------------------------------------------------------
 
@@ -385,7 +410,12 @@ class Worker:
         cur = self.current
         claim = cur or self.preparing
         held = claim.task if claim else None
-        leases = [LeaseRef(task_id=held.id, attempt=held.attempt)] if held else []
+        seen = await self._observe(cur) if cur else None
+        leases = (
+            [LeaseRef(task_id=held.id, attempt=held.attempt, observation=seen)]
+            if held
+            else []
+        )
         acks, self._acks = self._acks, []
         try:
             res = await self.client.heartbeat(leases, self.runtime(), acks)
@@ -406,7 +436,7 @@ class Worker:
                 claim.lost.set()
         if cur is None:
             return  # a steer stays pending until a session can take it
-        if not cur.lost.is_set():
+        if not cur.lost.is_set() and not cur.ending:
             self._sync_steers(cur, res.steers)
         if (
             not cur.lost.is_set()
@@ -414,6 +444,15 @@ class Worker:
             and (on_hb := getattr(self.hooks, "on_heartbeat", None)) is not None
         ):
             await on_hb(cur.task)
+
+    async def _observe(self, cur: Attempt) -> LeaseObservation:
+        """What Docker says of the session's container now (stall visibility 3.7)."""
+        state = await self.runner.session_state(cur.container_id or cur.container)
+        if state != "gone":
+            cur.gone_since = None
+        elif cur.gone_since is None:
+            cur.gone_since = self.clock()
+        return LeaseObservation(session=state)
 
     def _ack(self, steer_id: str) -> None:
         self._acks.append(steer_id)
@@ -551,7 +590,7 @@ class Worker:
             ):
                 raise ArgusError(
                     409,
-                    "lease_not_proxied",
+                    LEASE_NOT_PROXIED,
                     f"the {role} lease for {lease.provider} was not delivered "
                     "through the credential proxy",
                 )
@@ -584,7 +623,7 @@ class Worker:
                     await self._refresh_ca(self.ca)
         except ArgusError as err:
             if not self._abandoned(claim):
-                await self._preflight_failed(task, err)
+                await self._lease_failed(task, err)
             await self._release(("engine", "executor"))
             return
         task = task.model_copy(update={"engine_lease": None, "executor_lease": None})
@@ -617,7 +656,7 @@ class Worker:
                 await hooks.after_attempt(task, completed=task.id in self._completed)
             self._completed.discard(task.id)
 
-    def _abandoned(self, claim: Claim) -> bool:
+    def _abandoned(self, claim: "Claim | Attempt") -> bool:
         """Nothing more may start or be reported for this claim."""
         return claim.lost.is_set() or self.stop.is_set()
 
@@ -968,34 +1007,16 @@ class Worker:
                     await self._deliver_block(task, f"worker_env: {msg or value}")
                     return
                 if kind == "exited":
-                    info = value
-                    msg = await self._before_terminal(
-                        task,
-                        cur.container,
-                        "exited",
-                        f"container exited with code {info.code}",
-                    )
-                    await self._deliver_fail(
-                        task,
-                        msg or f"container exited with code {info.code}",
-                        oom_kill=info.oom_killed,
-                    )
+                    await self._lose_session(cur, "", value)
                     return
                 pending = None
                 directive: Directive | None = value
                 if directive is None:
-                    msg = await self._before_terminal(
-                        task,
-                        cur.container,
-                        "session_lost",
+                    await self._lose_session(
+                        cur,
                         "the engine session ended without a result",
+                        await self._own_exit(cur),
                     )
-                    msg = msg or "the engine session ended without a result"
-                    full, msg = await self._storage_verdict(cur, msg)
-                    if full:
-                        await self._deliver_block(task, msg)
-                    else:
-                        await self._deliver_fail(task, msg, "session_lost")
                     return
                 try:
                     if await self._handle(cur, directive):
@@ -1007,6 +1028,9 @@ class Worker:
                 except Nudged:
                     continue
                 except GaveUp:
+                    return
+                except SessionExited as gone:
+                    await self._lose_session(cur, "", gone.info)
                     return
         finally:
             if starting is not None and not starting.done():
@@ -1025,6 +1049,12 @@ class Worker:
                 unregister_redacted_secret(secret)
 
     async def _teardown(self, cur: Attempt) -> None:
+        await self._stop_session(cur)
+        if cur.exited is not None:
+            cur.exited.cancel()
+        self.current = None if self.current is cur else self.current
+
+    async def _stop_session(self, cur: Attempt, *, remove: bool = True) -> None:
         with log_span(log, "teardown"):
             with contextlib.suppress(Exception):
                 await cur.session.flush()
@@ -1032,15 +1062,126 @@ class Worker:
                 await cur.session.stop()
             with contextlib.suppress(Exception):
                 await self.runner.stop(
-                    cur.container_id, self.settings.stop_grace_s, name=cur.container
+                    cur.container_id,
+                    self.settings.stop_grace_s,
+                    name=cur.container,
+                    remove=remove,
                 )
-        if cur.exited is not None:
-            cur.exited.cancel()
-        self.current = None if self.current is cur else self.current
 
-    async def _preflight_failed(self, task: ClaimedTask, err: ArgusError) -> None:
-        log.error("lease preflight failed: %s", err)
-        await self._deliver_fail(task, f"{err.code}: {err.message}")
+    async def _exit_info(self, cur: Attempt) -> ExitInfo:
+        """The exit of a container that ended; its code is None when Docker does not
+        answer."""
+        assert cur.exited is not None
+        with contextlib.suppress(TimeoutError, DockerError, OSError):
+            return await asyncio.wait_for(
+                asyncio.shield(cur.exited), _EXIT_INFO_TIMEOUT_S
+            )
+        return ExitInfo(None, False)
+
+    async def _own_exit(self, cur: Attempt) -> ExitInfo | None:
+        """The exit of a container that ended before the worker stopped it, else None.
+        A turn whose container died fails before `docker wait` answers."""
+        assert cur.exited is not None
+        if not cur.exited.done() and (await self._observe(cur)).session != "gone":
+            return None
+        return await self._exit_info(cur)
+
+    async def _lose_session(
+        self, cur: Attempt, why: str, exited: ExitInfo | None
+    ) -> None:
+        """End an attempt whose session is gone; `exited` is the container's own exit,
+        None when it still runs and the worker stops it (never an OOM kill then)."""
+        task = cur.task
+        cur.ending = True
+        storage = Storage() if exited else await self._storage(cur)
+        if storage.full:
+            text = await self._before_terminal(task, cur.container, "session_lost", why)
+            await self._deliver_block(task, self._explain(storage, text or why)[1])
+            return
+        # Stopped but not removed yet: its exit code and logs are the evidence.
+        await self._stop_session(cur, remove=False)
+        info = exited or await self._exit_info(cur)
+        code = "unknown" if info.code is None else info.code
+        how = "exited" if exited else "was stopped by the worker"
+        text = f"session container {how} (code {code})" + (f": {why}" if why else "")
+        text = (
+            await self._before_terminal(task, cur.container, "session_lost", text)
+            or text
+        )
+        _, text = self._explain(storage, text)
+        await self._report_lost(
+            cur, text, oom_kill=exited is not None and exited.oom_killed
+        )
+
+    async def _report_lost(
+        self, cur: Attempt, text: str, *, oom_kill: bool = False
+    ) -> None:
+        """Report `session_lost` only once the exit is confirmed: Argus may hand the task
+        to another worker at once, so this container must be out of the way."""
+        gone = await self._confirm_gone(cur)
+        if gone:
+            await self._deliver_fail(cur.task, text, "session_lost", oom_kill=oom_kill)
+        elif gone is False:
+            await self._deliver_fail(
+                cur.task,
+                f"the session container could not be confirmed gone: {text}",
+                "channel_error",
+            )
+
+    async def _confirm_gone(self, cur: Attempt) -> bool | None:
+        """Remove the session's container and see it gone for `session_gone_s` without a
+        break, the claim still renewed. False when Docker does not confirm it in
+        `SESSION_GONE_LIMIT_S`, None when the claim was lost or the worker stops."""
+        self.current, cur.ending = cur, True
+        give_up = self.clock() + SESSION_GONE_LIMIT_S
+        removed = False
+        while not self._abandoned(cur):
+            removed = removed or await self.runner.remove_created(
+                cur.container_id or cur.container
+            )
+            await self._observe(cur)
+            wait = SESSION_CHECK_S
+            if removed and cur.gone_since is not None:
+                left = cur.gone_since + self.session_gone_s - self.clock()
+                if left <= 0:
+                    return True
+                wait = min(wait, left)
+            if self.clock() >= give_up:
+                return False
+            await self._pause(cur, wait)
+        return None
+
+    async def _pause(self, cur: Attempt, seconds: float) -> None:
+        """Wait, or less when the claim is lost or the worker stops."""
+        waiters = [
+            asyncio.ensure_future(cur.lost.wait()),
+            asyncio.ensure_future(self.stop.wait()),
+        ]
+        try:
+            await asyncio.wait(
+                waiters, timeout=seconds, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            for w in waiters:
+                w.cancel()
+
+    async def _lease_failed(self, task: ClaimedTask, err: ArgusError) -> None:
+        """No model ran. A refused lease is admission: Argus finds or waits for another
+        account and no attempt is spent. A delivery that repeats (no proxy, the raw
+        credential, a server error) backs off and is bounded; so does a route, whose
+        leases only come with the claim."""
+        log.error("account lease failed: %s", err)
+        refused = (
+            err.status == 409
+            and err.code != LEASE_NOT_PROXIED
+            and not err.proxy_unavailable
+            and task.execution is None
+        )
+        await self._deliver_fail(
+            task,
+            f"account lease failed: {err.code}: {err.message}",
+            "account_unavailable" if refused else "channel_error",
+        )
 
     async def _watch_scratch(self, cur: Attempt, scratch: Path | None) -> None:
         """Bound the scratch: a bind mount has no size of its own, so its use is
@@ -1079,7 +1220,10 @@ class Worker:
     async def _storage_verdict(self, cur: Attempt, text: str) -> tuple[bool, str]:
         """Whether a full volume is why the attempt ends, and its text. Words alone
         ("No space left on device") only add the measured use to the same failure."""
-        storage = await self._storage(cur)
+        return self._explain(await self._storage(cur), text)
+
+    @staticmethod
+    def _explain(storage: Storage, text: str) -> tuple[bool, str]:
         if storage.full:
             return True, f"worker_env: {storage.full}. {text}"
         if storage.use and _ENOSPC.search(text):
@@ -1120,19 +1264,22 @@ class Worker:
         steer after a pause is the resume signal."""
         while True:
             steer, receipt = await cur.steers.get()
-            if receipt.cancelled:
+            if receipt.cancelled or cur.ending:
                 continue
             await cur.session.inject(steer.message, receipt)
             cur.resumed.set()
 
     async def _wait_resumed(self, cur: Attempt) -> bool:
         """Hold the attempt, lease renewed by heartbeat, until the resume steer.
-        False when the claim was lost or the worker is stopping."""
+        False when the claim was lost or the worker is stopping; `SessionExited` when
+        there is no session left to resume."""
         fut = asyncio.ensure_future(cur.resumed.wait())
         try:
-            kind, _ = await self._race(cur, fut)
+            kind, value = await self._race(cur, fut)
         finally:
             fut.cancel()
+        if kind == "exited":
+            raise SessionExited(value)
         if kind != "value":
             return False
         cur.resumed.clear()
@@ -1249,6 +1396,12 @@ class Worker:
             self._completed.add(task.id)
             return True
         if d.kind == "fail":
+            reason = d.reason or "worker_fail"
+            if reason in ("worker_fail", "session_lost"):
+                exited = await self._own_exit(cur)
+                if exited is not None or reason == "session_lost":
+                    await self._lose_session(cur, d.text, exited)
+                    return True
             err_msg = (
                 await self._before_terminal(task, cur.container, "fail", d.text)
                 or d.text
@@ -1273,8 +1426,7 @@ class Worker:
                     "repeat your delegation step and continue."
                 )
                 raise Nudged
-            reason = d.reason or "worker_fail"
-            if reason in _STORAGE_REASONS:
+            if reason == "worker_fail":
                 full, err_msg = await self._storage_verdict(cur, err_msg)
                 if full:
                     await self._deliver_block(task, err_msg)
@@ -1368,8 +1520,8 @@ class Worker:
                 cur, d, lambda: self.client.report_execution(task.id, stopped)
             )
             if res.paused:  # the last other account went away since the probe
-                await self._deliver_fail(
-                    task, "quota pause after the session was stopped", "session_lost"
+                await self._report_lost(
+                    cur, "quota pause after the session was stopped"
                 )
             return True
         account_id = cur.engine_lease.account_id if cur.engine_lease else ""

@@ -73,6 +73,11 @@ AUTH_EXPIRED_NOTICES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("custom", _AUTH_EXPIRED),
 )
 
+# What the native worker puts before the engine's words when the engine itself reports
+# that the provider refused its login: each engine words it differently, and most of
+# those words match no pattern below. Anchored, so quoting it later proves nothing.
+LOGIN_REFUSED = "auth_rejected"
+
 # An expired login named anywhere in the engine's own output (the stderr tail a
 # lost session leaves, a runner's failure text), not only at the start of a notice:
 # `AUTH_EXPIRED_NOTICES` above needs the anchor, this table does not. One row per
@@ -94,6 +99,8 @@ AUTH_EXPIRED_OUTPUT: tuple[tuple[str, re.Pattern[str]], ...] = (
     # Claude Code.
     ("claude_oauth_expired", re.compile(r"oauth token has expired", re.I)),
     ("claude_authentication_error", re.compile(r"\bauthentication_error\b", re.I)),
+    # The native worker's own head for a login the engine reported as refused.
+    ("engine_login_refused", re.compile(rf"^{LOGIN_REFUSED}:")),
 )
 
 # A credential the provider or the executor refused, whatever the account: HTTP 401

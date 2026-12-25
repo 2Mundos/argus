@@ -16,34 +16,8 @@ from argus_api.tasks.reasons import (
     RUNTIME_FAILED,
     RUNTIME_PREPARING,
     RUNTIME_PREPARING_NOTE,
-    RUNTIME_SWITCH_FAILED,
 )
 from argus_api.tasks.transitions import _apply
-
-
-async def block_switch_failed(
-    tx: Tx, agent_id: str, task_id: str, attempt: int, error: str
-) -> Task:
-    """The old runtime did not stop, so the new account cannot be applied safely:
-    block the task (`runtime_switch_failed`) with `attempt` and `failures` as they
-    were. Nothing releases it automatically (`wake_waiting` only wakes quota waits):
-    the task stays blocked until an operator acts."""
-    row = await _owned(tx, task_id, attempt, agent_id, allow_expired=True)
-    await _apply(
-        tx,
-        row,
-        Action.BLOCK,
-        f"agent:{agent_id}",
-        set_={
-            "error": error,
-            "block_reason": RUNTIME_SWITCH_FAILED,
-            "progress_message": "account switch failed; the old runtime did not stop",
-            "progress_percent": None,
-            "progress_at": ts(tx.now),
-        },
-        data={"reason": RUNTIME_SWITCH_FAILED, "error": error},
-    )
-    return await get_task(tx.conn, task_id)
 
 
 async def pause_for_quota(

@@ -25,7 +25,7 @@ from argus_core.accounts import (
 from argus_core.continuation import ChecklistReport, ItemStatus
 from argus_core.decisions import Ask
 from argus_core.execution_chains import NO_DELEGATION_HARNESSES
-from argus_core.quota import QuotaHit
+from argus_core.quota import LOGIN_REFUSED, QuotaHit
 from argus_core.redact import redact
 from argus_core.tasks import ClaimedTask, TaskResult
 from pydantic import ValidationError
@@ -934,9 +934,17 @@ class EngineSession:
             ):
                 await self._recover_agy_auth(lease)
                 return
-            await self._report_auth()
+            # Argus records the refused login with this very report. Told apart, it
+            # would release the lease the report is judged by.
             self._end_harness("failed")
-            self._out.put_nowait(Directive("fail", o.text, reason="provider_failure"))
+            self._out.put_nowait(
+                Directive(
+                    "fail",
+                    f"{LOGIN_REFUSED}: {o.text}",
+                    reason="provider_failure",
+                    execution_reason="auth_expired",
+                )
+            )
         elif o.kind == "complete":
             if self._handle_question(o.text):
                 return
@@ -1127,24 +1135,6 @@ class EngineSession:
                 execution_reason="provider_protocol",
             )
         )
-
-    async def _report_auth(self) -> None:
-        ctx = self._ctx()
-        lease = ctx.leases.get("engine")
-        if ctx.reporter is None or lease is None:
-            return
-        try:
-            await ctx.reporter.auth_rejected(
-                lease.account_id,
-                {
-                    "task_id": self.task.id,
-                    "attempt": self.task.attempt,
-                    "role": "engine",
-                    "source": "log",
-                },
-            )
-        except Exception:
-            log.exception("reporting the auth rejection failed")
 
     @staticmethod
     def _refusal(err: Exception) -> Directive:

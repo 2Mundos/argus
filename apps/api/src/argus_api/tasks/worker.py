@@ -570,8 +570,13 @@ async def block(
     reason: str,
     error: str | None = None,
     workspace_refused: bool = False,
+    *,
+    allow_expired: bool = False,
+    note: str | None = None,
 ) -> Task:
-    row = await _owned(tx, task_id, attempt, agent_id)
+    """End the claim as `blocked`, spending no attempt. `note` replaces the progress
+    message; `allow_expired` accepts the write after the lease deadline, as `fail`."""
+    row = await _owned(tx, task_id, attempt, agent_id, allow_expired=allow_expired)
     if reason == ANSWER_PENDING:
         if row["pause_reason"] != "ask" or row["pause_decision_id"] is None:
             # Answered meanwhile: the answer steer is on its way to this claim.
@@ -584,7 +589,7 @@ async def block(
     if budget is not None and await env_blocks_spent(tx, task_id) >= budget:
         # The environment kept refusing: more unblocks would loop, so the task ends
         # with the reason and only an operator retry reopens it (failure classes 3.2.2).
-        note = f"{reason}: retry budget of {budget} blocks spent" + (
+        spent = f"{reason}: retry budget of {budget} blocks spent" + (
             f"; last error: {error}" if error else ""
         )
         await _apply(
@@ -592,8 +597,8 @@ async def block(
             row,
             Action.FAIL,
             f"agent:{agent_id}",
-            set_={"error": note[:500]},
-            data={"error": note[:500], "reason": reason, "retry_class": kind},
+            set_={"error": spent[:500]},
+            data={"error": spent[:500], "reason": reason, "retry_class": kind},
             exhausted=True,
         )
         if workspace_refused:
@@ -604,8 +609,18 @@ async def block(
         row,
         Action.BLOCK,
         f"agent:{agent_id}",
-        set_={"block_reason": reason} | ({"error": error} if error else {}),
-        data={"reason": reason, "retry_class": retry_class(reason)}
+        set_={"block_reason": reason}
+        | ({"error": error} if error else {})
+        | (
+            {
+                "progress_message": note,
+                "progress_percent": None,
+                "progress_at": ts(tx.now),
+            }
+            if note
+            else {}
+        ),
+        data={"reason": reason, "retry_class": kind}
         | ({"error": error} if error else {}),
     )
     if workspace_refused:

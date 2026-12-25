@@ -400,9 +400,11 @@ FAILURE_CLASS: dict[str, RetryClass] = {
     ENV_PROVIDER_AUTH: RetryClass.ENVIRONMENT,
     # The disk guard stopped the session that wrote most (operations.spec.md 3.5).
     "env_disk_full": RetryClass.ENVIRONMENT,
+    # The old runtime did not stop, or the image cannot run the route: a retry would
+    # meet the same runtime (account-selection.spec.md 3.6).
+    "runtime_switch_failed": RetryClass.ENVIRONMENT,
     "provider_failure": RetryClass.TRANSIENT,
     "channel_error": RetryClass.TRANSIENT,
-    "runtime_switch_failed": RetryClass.TRANSIENT,
     "execution_lease_missing": RetryClass.TRANSIENT,
     "session_lost": RetryClass.SESSION,
     "stalled": RetryClass.SESSION,
