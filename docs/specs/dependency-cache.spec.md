@@ -58,8 +58,8 @@ Because a blob is stored under its own digest, a task that rewrites its
 lockfile can only ever add bytes that are served to lockfiles pinning exactly
 those bytes. A lockfile that changes a version misses instead of getting the
 old file. A lockfile is opened with `O_NOFOLLOW`, must be a regular file and at
-most 32 MiB; anything unreadable or malformed, including nesting past the
-parser's limit, contributes nothing.
+most 32 MiB; a file that is unreadable or malformed, including nesting past the
+parser's limit, contributes nothing, not even the entries before the error.
 
 ## 3.2 Trust scope
 
@@ -90,9 +90,10 @@ neutral.
    files whose sha256 or sha512 matches a digest pinned by the lockfile as read
    before or after the attempt and missing from the store. Each candidate is
    copied into `scopes/<scope>/tmp/`, hashed while copying, `fsync`ed, made
-   read-only and renamed into place. Then the scratch directory is deleted.
+   read-only and renamed into place. Then the scratch directory is removed by the
+   attempt cleanup of 3.7, quarantine included.
 
-A cache error never fails the attempt: it logs and the install runs cold.
+A cache error of any kind never fails the attempt: it logs and the install runs cold.
 Counts of hits, misses, integrity failures and bytes are logged per attempt.
 
 What fills the store: npm's own downloads into `npm_config_cache`, pip's
@@ -154,7 +155,9 @@ re-validates:
 - **Existing top-level children.** When present, each of `scopes/`, `scratch/`,
   and `preps/` is a real private directory owned by the worker, not a symlink.
 - **Existing scope directories.** When present, each `scopes/<scope>/` in use is
-  likewise a real private directory, not a symlink.
+  likewise a real private directory, not a symlink. Reclaim checks each one before it
+  lists it and again before it takes the lock; one that fails, or whose lock cannot be
+  opened, is left and counts as one unknown entry, and the other scopes go on.
 - **Paths under the store.** Every path passed in or derived for I/O uses safe
   single path components (no `.`, `..`, or separators). Scratch paths must be
   `scratch/<instance-id>/…` with validated instance and name segments. Prep
@@ -233,7 +236,10 @@ follows the inode) and nothing is deleted, chmod-ed or harvested.
 
 With a confirmed stop, `DepCache.discard_attempt` removes the tree with directory fds
 and `O_NOFOLLOW` (a planted symlink is unlinked, never followed; worker-owned
-directories left unreadable get their owner bits back through the fd just opened).
+directories left unreadable or read-only get their owner bits back through the fd just
+opened). Every removal under the store is this one walk. It takes a tree of any depth
+with a fixed number of descriptors and no recursion: it goes back up through `..`, and
+stops if that is not the directory it came down from.
 Entries another uid made unreadable or unwritable are reported as `(uid, gid)` owners.
 For each owner the worker runs one throwaway container from the **operator's agent
 image** (`ARGUS_AGENT_IMAGE`; never the project runtime image, which the project
@@ -404,9 +410,11 @@ cleanup error, moves the attempt to quarantine instead of leaving it in `scratch
 so it cannot block later scratch cleanup; a scratch leftover the host cannot delete
 (a crash's debris) is parked the same way. After each attempt the worker retries at
 most one quarantined container group, only once docker confirms that container is
-gone. Cleanup never raises into the attempt: teardown, lease release and the
-dependency harvest are not skipped, and a stop that cannot be confirmed also skips the
-harvest. Quarantine is not yet counted by [disk pressure](disk-pressure.spec.md).
+gone. It starts after the group it looked at last, and an entry that cannot be removed
+does not stop the others, so debris that stays never keeps the rest waiting. Cleanup
+never raises into the attempt: teardown, lease release and the dependency harvest are
+not skipped, and a stop that cannot be confirmed also skips the harvest. Quarantine is not yet counted by
+[disk pressure](disk-pressure.spec.md).
 Contained symlinks are resolved with a depth cap and cycle detection, including
 directory-alias chains (`alias` → `real`, then `../alias/nested/f`).
 
@@ -432,7 +440,10 @@ each declared ecosystem once per key: a sha256 over the lockfile and every
 manifest of that ecosystem in the workspace (all `pyproject.toml` for uv; all
 `package.json` and `pnpm-workspace.yaml` for pnpm), the platform, the selected
 image id, and the prep schema — inside the trust scope of 3.2, under
-`preps/<scope>/<ecosystem>/<digest>/`.
+`preps/<scope>/<ecosystem>/<digest>/`. A manifest that is a symbolic link counts by its
+link text and by the content of the file it leads to in the workspace; nothing outside
+the workspace is read. The link text of every linked directory counts too, since a
+manifest may be reached through it.
 
 Preparation never runs in the supervisor process. It runs
 `uv sync --frozen --all-packages` (uv) or `pnpm fetch` (pnpm) in a one-shot
@@ -455,7 +466,13 @@ ecosystems together, have their own budget of `ARGUS_DEP_CACHE_MAX_BYTES`,
 separate from the blobs of 3.4. On publish, least recently published
 preparations are evicted until they fit. The newest of each ecosystem always
 stays, even over the budget, so two ecosystems cannot evict each other on every
-attempt.
+attempt. A preparation that could not be removed still counts against the budget.
+
+Read-only directories in the workspace or in the produced store fail nothing: copies and
+the published store get their modes after their content, and removal restores the owner
+bits. A workspace or store nested too deep to copy, or any other error, is a failed
+preparation (below), never a failed worker; output that is not UTF-8 is decoded with
+replacement characters.
 
 Each attempt receives a private copy (never a hardlink) of the published store,
 mounted read-write at the same path, plus the adapter env: uv
@@ -499,8 +516,8 @@ engine's `docker exec`.
   worker measures the allocated bytes every 30 s; an attempt over
   `ARGUS_WORKER_SCRATCH_SIZE` is blocked as `worker_env`
   ([failure classes](failure-classes.spec.md) 3.4). Writes may pass the limit until the
-  next measurement. It stops a runaway, not a hostile task, which can fill the
-  workspace's disk just as well.
+  next measurement, and directories nested more than 256 deep are not measured. It
+  stops a runaway, not a hostile task, which can fill the workspace's disk just as well.
 - **Fallback.** When the store is untrusted or an earlier container may still be alive,
   the attempt runs with everything in `/tmp`, as before, and the worker logs why.
 

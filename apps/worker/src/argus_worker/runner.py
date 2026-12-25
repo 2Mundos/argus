@@ -239,6 +239,11 @@ async def _stream_lines(
     return bytes(out)
 
 
+def _text(raw: bytes) -> str:
+    """Docker's output, which a container may fill with any bytes."""
+    return raw.decode(errors="replace")
+
+
 class SubprocessDocker:
     async def run(
         self,
@@ -262,7 +267,7 @@ class SubprocessDocker:
                 if proc.returncode is None:  # cancelled: kill and reap our own CLI
                     proc.kill()
                     await proc.wait()
-            return proc.returncode or 0, out.decode(), err.decode()
+            return proc.returncode or 0, _text(out), _text(err)
         assert proc.stdout is not None and proc.stderr is not None
 
         async def feed() -> None:
@@ -282,7 +287,7 @@ class SubprocessDocker:
             if proc.returncode is None:  # cancelled: never leave the exec running
                 proc.kill()
                 await proc.wait()
-        return proc.returncode or 0, out.decode(), err.decode()
+        return proc.returncode or 0, _text(out), _text(err)
 
     async def start(self, *args: str) -> DockerProcess:
         proc = await asyncio.create_subprocess_exec(

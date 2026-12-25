@@ -32,6 +32,7 @@ from argus_worker.sessions.base import (
     Wait,
 )
 from argus_worker.sessions.wiring import base_env
+from argus_worker.workspace import depcache
 from argus_worker.workspace.depcache import DepCache, DepScope
 from argus_worker.workspace.depprep import DepPrep, PrepFailure
 from worker_support import (
@@ -2834,7 +2835,85 @@ async def test_hung_helper_quarantines_and_still_releases_everything(
     assert worker.dirs.dep_cache.quarantine_keys("inst-1")  # parked, not lost
 
 
-async def test_undeletable_scratch_leftover_is_parked_not_fatal(tmp_path: Path) -> None:
+def _disown(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    """Let `path` pass for another uid's, which the worker may neither repair nor
+    remove as long as its own mode refuses."""
+    ino, owns = path.stat().st_ino, depcache._worker_owns
+    monkeypatch.setattr(
+        depcache, "_worker_owns", lambda st: st.st_ino != ino and owns(st)
+    )
+
+
+async def test_undeletable_download_debris_is_quarantined_after_the_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker = StateDocker()
+    session = ScriptedSession([])
+
+    def plant() -> None:
+        locked = Path(session.env["ARGUS_DEP_WHEELHOUSE"]) / "locked"
+        (locked / "inner").mkdir(parents=True)
+        locked.chmod(0)
+        _disown(monkeypatch, locked)
+
+    session.steps = [Call(plant), done()]
+    worker, _factory, _resolver = _eco_worker(tmp_path, docker, [], session)
+    await worker.run()
+    cache = worker.dirs.dep_cache
+    assert not Path(session.env["ARGUS_DEP_WHEELHOUSE"]).exists()
+    (entry,) = cache.quarantine_entries("inst-1", docker.last_id)
+    (entry / "wheelhouse" / "locked").chmod(0o700)
+
+
+@pytest.mark.parametrize("fault", ["raises", "stays"])
+async def test_a_group_that_cannot_be_removed_does_not_starve_the_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    worker, _factory, _resolver = _eco_worker(
+        tmp_path, StateDocker(), [], ScriptedSession([done()])
+    )
+    cache = worker.dirs.dep_cache
+    cache.use_store()
+    for key in ("a-stuck", "b-next", "c-last"):
+        cache.quarantine_attempt(_mk_attempt(cache, key), key)
+    cache.quarantine_attempt(_mk_attempt(cache, "z-sibling"), "a-stuck")
+    (stuck, _sibling) = cache.quarantine_entries("inst-1", "a-stuck")
+    discard = worker.dirs._discard_attempt
+
+    async def refuse(cache: DepCache, path: Path, key: str, **kw: bool) -> None:
+        if path != stuck:
+            await discard(cache, path, key, **kw)
+        elif fault == "raises":
+            raise PermissionError("worker-owned attempt directory refused")
+
+    monkeypatch.setattr(worker.dirs, "_discard_attempt", refuse)
+    left = []
+    for _ in range(3):
+        await worker.dirs._sweep_quarantine()
+        left.append(cache.quarantine_keys("inst-1"))
+    # one group per sweep, and the stuck entry held up neither its sibling nor the rest
+    assert left == [["a-stuck", "b-next", "c-last"], ["a-stuck", "c-last"], ["a-stuck"]]
+    assert cache.quarantine_entries("inst-1", "a-stuck") == [stuck]
+
+
+async def test_any_cache_error_leaves_the_install_cold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = ScriptedSession([done()])
+    worker, factory, _resolver = _eco_worker(tmp_path, StateDocker(), [], session)
+
+    def broken(*_args: object) -> None:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    for name in ("prepare", "make_session_scratch"):
+        monkeypatch.setattr(worker.dirs.dep_cache, name, broken)
+    await worker.run()
+    assert factory.created == 1 and "ARGUS_DEP_WHEELHOUSE" not in session.env
+
+
+async def test_undeletable_scratch_leftover_is_parked_not_fatal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     docker = StateDocker()
     session = ScriptedSession([done()])
     worker, _factory, _resolver = _eco_worker(
@@ -2846,7 +2925,8 @@ async def test_undeletable_scratch_leftover_is_parked_not_fatal(tmp_path: Path) 
     cache._mkdir_private(leftover)
     (leftover / "locked").mkdir()
     (leftover / "locked" / "f").write_text("x")
-    (leftover / "locked").chmod(0)  # the host cannot delete this tree with rmtree
+    (leftover / "locked").chmod(0)  # another uid's: the host cannot repair it
+    _disown(monkeypatch, leftover / "locked")
     task = SimpleNamespace(project="demo", prompt_trust="orchestrator")
     deps = await worker.dirs.prepare_deps(
         task, "argus-inst-1-t-1", str(tmp_path / "workspace")
@@ -3180,6 +3260,8 @@ def _fenced_worker(
     asked: list[Path] = []
 
     def discard(path: Path) -> frozenset[tuple[int, int]]:
+        if (path / "wheelhouse").is_dir():  # the download cache: no foreign debris
+            return real(path)
         asked.append(path)
         return frozenset({(4242, 4242)}) if foreign["on"] else real(path)
 
