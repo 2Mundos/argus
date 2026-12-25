@@ -2031,9 +2031,7 @@ async def test_an_unconfirmed_removal_keeps_the_record_and_the_attempt_untouched
     fake = fake_with_task()
     docker = LaunchDocker()
     docker.hang_verbs = {"rm"}
-    monkeypatch.setattr("argus_worker.attempt_dirs._DISCARD_TIMEOUT_S", 0.05)
-    monkeypatch.setattr("argus_worker.attempt_dirs._LAUNCH_STOP_TIMEOUT_S", 0.05)
-    monkeypatch.setattr("argus_worker.attempt_dirs._LAUNCH_REAP_TIMEOUT_S", 0.5)
+    _short_recovery_timeouts(monkeypatch)
     ws = tmp_path / "ws"
     (ws / "inst-1").mkdir(parents=True)
     worker, session = _mount_worker(tmp_path, docker, ws, fake)
@@ -2156,6 +2154,14 @@ def _digest_published_dirs(cache: DepCache) -> list[Path]:
     ]
 
 
+def _short_recovery_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For a daemon that hangs until its client gives up: recovery gives up at once."""
+    monkeypatch.setattr("argus_worker.attempt_dirs._REOWN_REMOVE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.attempt_dirs._DISCARD_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.attempt_dirs._LAUNCH_STOP_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("argus_worker.attempt_dirs._LAUNCH_REAP_TIMEOUT_S", 0.5)
+
+
 def _prep_worker(
     tmp_path: Path, docker: LaunchDocker, fake: FakeArgus
 ) -> tuple[Worker, StubResolver, ScriptedFactory]:
@@ -2217,9 +2223,7 @@ async def test_a_cancelled_prep_whose_container_cannot_be_removed_keeps_its_dire
     docker.hang_prep_start = True
     docker.hang_prep_verbs = {"rm"}
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 0.05)
-    monkeypatch.setattr("argus_worker.attempt_dirs._DISCARD_TIMEOUT_S", 0.05)
-    monkeypatch.setattr("argus_worker.attempt_dirs._LAUNCH_STOP_TIMEOUT_S", 0.05)
-    monkeypatch.setattr("argus_worker.attempt_dirs._LAUNCH_REAP_TIMEOUT_S", 0.5)
+    _short_recovery_timeouts(monkeypatch)
     worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
     cache = worker.dirs.dep_cache
     assert cache is not None
@@ -2250,6 +2254,7 @@ async def test_prep_seed_whose_removal_is_unconfirmed_never_probes_or_publishes(
     docker = LaunchDocker()
     docker.hang_prep_verbs = {"rm"}
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 0.05)
+    _short_recovery_timeouts(monkeypatch)
     worker, resolver, factory = _prep_worker(tmp_path, docker, fake)
     cache = worker.dirs.dep_cache
     assert cache is not None
@@ -2450,6 +2455,7 @@ async def test_cancelled_during_prep_label_lookup_keeps_work_and_launch_record(
     docker.prep_create_mode = "transport"
     docker.hang_prep_label_lookup = True
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_CREATE_TIMEOUT_S", 0.05)
+    _short_recovery_timeouts(monkeypatch)
     worker, _resolver, factory = _prep_worker(tmp_path, docker, fake)
     cache = worker.dirs.dep_cache
     assert cache is not None
@@ -2485,6 +2491,7 @@ async def test_cancelled_during_prep_removal_discards_active_launch_for_same_wor
     docker = LaunchDocker()
     docker.hang_prep_verbs = {"rm"}
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 30)
+    _short_recovery_timeouts(monkeypatch)
     worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
     cache = worker.dirs.dep_cache
     assert cache is not None and worker.dirs.dep_prep is not None
@@ -2543,6 +2550,7 @@ async def test_cancelled_prep_start_in_flight_hands_off_without_false_idle(
     docker.hang_prep_start = True
     docker.hang_prep_verbs = {"rm"}
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 0.05)
+    _short_recovery_timeouts(monkeypatch)
     worker, _resolver, _factory = _prep_worker(tmp_path, docker, fake)
     cache = worker.dirs.dep_cache
     assert cache is not None and worker.dirs.dep_prep is not None
@@ -2593,6 +2601,7 @@ async def test_cancelled_during_prep_removal_keeps_work_until_confirmed_gone(
     docker = LaunchDocker()
     docker.hang_prep_verbs = {"rm"}
     monkeypatch.setattr("argus_worker.workspace.depprep.PREP_REMOVE_TIMEOUT_S", 30)
+    _short_recovery_timeouts(monkeypatch)
     worker, _resolver, factory = _prep_worker(tmp_path, docker, fake)
     cache = worker.dirs.dep_cache
     assert cache is not None

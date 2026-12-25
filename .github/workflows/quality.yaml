@@ -21,11 +21,40 @@ permissions:
   contents: read
 
 jobs:
-  # Every job is bounded: the slowest healthy one (python) takes about 7 minutes, and
+  # Every job is bounded: the slowest healthy one (worker-agent) takes about 5 minutes, and
   # the default is 6 hours. pytest ends a stuck test well before (pyproject.toml).
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync --all-packages --group dev --frozen
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run python scripts/check_tests.py --strict
+      - run: uv run ty check
+      - name: Credential isolation, local workload (each check also shown to fail when broken)
+        run: make credential-isolation ARGS=--self-test
+      - name: Install argus-worker tool from checkout
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          UV_TOOL_DIR="$tmp/tools" UV_TOOL_BIN_DIR="$tmp/bin" uv tool install ./apps/worker
+          "$tmp/bin/argus-worker" --help
+      - name: OpenAPI contract drift
+        run: uv run python scripts/export_openapi.py --check
+
+  # The suite, dealt out to three runners test by test (test-hygiene.spec.md 3.5).
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -48,25 +77,15 @@ jobs:
           echo "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10  /tmp/age.tgz" | sha256sum -c -
           tar -xzf /tmp/age.tgz -C /tmp && sudo install -m 755 /tmp/age/age /tmp/age/age-keygen /usr/local/bin/
           sudo env GITLEAKS_DEST=/usr/local/bin/gitleaks sh deploy/worker-agent/engines/install-gitleaks.sh
-      - run: uv run ruff check .
-      - run: uv run ruff format --check .
-      - run: uv run python scripts/check_tests.py --strict
-      - run: uv run ty check
       - name: Git identity for the temp repos the path-gate tests commit in
         run: |
           git config --global user.name "Argus CI"
           git config --global user.email "ci@example.invalid"
-      - run: uv run pytest -n auto
-      - name: Credential isolation, local workload (each check also shown to fail when broken)
-        run: make credential-isolation ARGS=--self-test
-      - name: Install argus-worker tool from checkout
-        run: |
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          UV_TOOL_DIR="$tmp/tools" UV_TOOL_BIN_DIR="$tmp/bin" uv tool install ./apps/worker
-          "$tmp/bin/argus-worker" --help
-      - name: OpenAPI contract drift
-        run: uv run python scripts/export_openapi.py --check
+      - name: Tests, shard ${{ matrix.shard }} of ${{ strategy.job-total }}
+        run: >-
+          uv run pytest -n auto --dist worksteal --durations 15
+          --splits ${{ strategy.job-total }} --group ${{ matrix.shard }}
+          --splitting-algorithm least_duration
 
   node:
     runs-on: ubuntu-latest

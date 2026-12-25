@@ -354,6 +354,8 @@ def _delivery_env(group_dir: Path, *, path: str | None = None) -> dict[str, str]
         "UV_NO_SYNC": "1",
         "UV_OFFLINE": "1",
         "UV_PROJECT_ENVIRONMENT": str(venv),
+        # The checkout's own pytest run must not prune this run's temporary directories.
+        "PYTEST_DEBUG_TEMPROOT": str(group_dir),
     }
     if path is not None:
         extra["PATH"] = path
@@ -364,13 +366,12 @@ def _delivery_env(group_dir: Path, *, path: str | None = None) -> dict[str, str]
     shutil.which("gitleaks") is None,
     reason="gitleaks binary is required on PATH for real delivery regression",
 )
-async def test_guarded_delivery_docs_python_and_dashboard_paths_with_real_tools(
+async def test_guarded_delivery_of_a_docs_change_with_real_tools(
     tmp_path: Path,
 ) -> None:
-    """Exercise real `make check-changed`, real `make secret-scan` (`gitleaks`),
-    `argus-task commit`, and bridged `argus-task deliver` to a disposable fake forge
-    for docs-only, Python, and dashboard diffs."""
-    # 1. Docs-only diff
+    """Real `make check-changed`, real `make secret-scan` (`gitleaks`), `argus-task commit`
+    and bridged `argus-task deliver` to a disposable fake forge, for a docs-only diff.
+    The next two tests do the same for a Python and a dashboard diff."""
     docs_id = "11111111-aaaa-4bbb-8ccc-000000000001"
     g_dir, ws, bare, prs, relay = await _prepare_bridged_workspace(tmp_path, docs_id)
     relay.start(0.05)
@@ -404,7 +405,15 @@ async def test_guarded_delivery_docs_python_and_dashboard_paths_with_real_tools(
     finally:
         await relay.stop()
 
-    # 2. Python change (runs real uv run ruff check, ruff format --check, pytest, ty)
+
+@pytest.mark.skipif(
+    shutil.which("gitleaks") is None,
+    reason="gitleaks binary is required on PATH for real delivery regression",
+)
+async def test_guarded_delivery_of_a_python_change_with_real_tools(
+    tmp_path: Path,
+) -> None:
+    """Runs real uv run ruff check, ruff format --check, pytest, ty."""
     py_id = "22222222-aaaa-4bbb-8ccc-000000000002"
     g_dir2, ws2, bare2, prs2, relay2 = await _prepare_bridged_workspace(tmp_path, py_id)
     relay2.start(0.05)
@@ -450,7 +459,15 @@ async def test_guarded_delivery_docs_python_and_dashboard_paths_with_real_tools(
     finally:
         await relay2.stop()
 
-    # 3. Dashboard change (runs real pnpm exec biome check, pnpm typecheck, pnpm build)
+
+@pytest.mark.skipif(
+    shutil.which("gitleaks") is None,
+    reason="gitleaks binary is required on PATH for real delivery regression",
+)
+async def test_guarded_delivery_of_a_dashboard_change_with_real_tools(
+    tmp_path: Path,
+) -> None:
+    """Runs real pnpm exec biome check, pnpm typecheck, pnpm build."""
     web_id = "33333333-aaaa-4bbb-8ccc-000000000003"
     g_dir3, ws3, bare3, prs3, relay3 = await _prepare_bridged_workspace(
         tmp_path, web_id

@@ -90,7 +90,7 @@ typecheck: ## ty + tsc.
 	$(UV) run ty check
 	$(PNPM) typecheck
 test: ## Run Python and Node tests.
-	$(UV) run pytest -n auto
+	$(UV) run pytest -n auto --dist worksteal
 	$(PNPM) test
 build: ## Build the dashboard.
 	$(PNPM) build
