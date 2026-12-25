@@ -21,6 +21,7 @@ that may safely be removed.
 """
 
 import asyncio
+import errno
 import fcntl
 import json
 import logging
@@ -32,7 +33,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 from argus_worker.workspace.depcache import DepCache
-from argus_worker.workspace.retention import Phase
+from argus_worker.workspace.retention import Phase, acted_on
 
 log = logging.getLogger("argus_worker")
 
@@ -46,7 +47,7 @@ class PressureSettings:
     low_free_pct: float = 10.0
     high_free_pct: float = 15.0
     cooldown_s: float = 900.0
-    max_items: int = 200  # blobs plus workspaces examined, per pass
+    max_items: int = 200  # blobs plus workspaces acted on, per pass
     max_bytes: int = 50 * 1024**3  # freed per pass
     max_sample_age_s: float = 60.0
 
@@ -68,13 +69,19 @@ def settings_from_env(env: Mapping[str, str]) -> PressureSettings:
             raise ValueError(f"{name} must be positive")
         return value
 
+    def count(name: str, default: int) -> int:
+        value = num(name, default)
+        if not value.is_integer():
+            raise ValueError(f"{name} must be a whole number")
+        return int(value)
+
     s = PressureSettings(
         mode=mode,  # type: ignore[arg-type]  # checked above
         low_free_pct=num("ARGUS_DISK_PRESSURE_LOW_FREE_PCT", d.low_free_pct),
         high_free_pct=num("ARGUS_DISK_PRESSURE_HIGH_FREE_PCT", d.high_free_pct),
         cooldown_s=num("ARGUS_DISK_PRESSURE_COOLDOWN_S", d.cooldown_s),
-        max_items=int(num("ARGUS_DISK_PRESSURE_MAX_ITEMS", d.max_items)),
-        max_bytes=int(num("ARGUS_DISK_PRESSURE_MAX_BYTES", d.max_bytes)),
+        max_items=count("ARGUS_DISK_PRESSURE_MAX_ITEMS", d.max_items),
+        max_bytes=count("ARGUS_DISK_PRESSURE_MAX_BYTES", d.max_bytes),
         max_sample_age_s=num(
             "ARGUS_DISK_PRESSURE_MAX_SAMPLE_AGE_S", d.max_sample_age_s
         ),
@@ -114,7 +121,7 @@ class Sweep(Protocol):
         held: Any = (),
         *,
         dry_run: bool = False,
-        stop: Callable[[], bool] | None = None,
+        stop: Callable[[int], bool] | None = None,
         phase: Phase | None = None,
     ) -> dict[str, int]: ...
 
@@ -122,7 +129,7 @@ class Sweep(Protocol):
 @dataclass
 class PressureAudit:
     mode: Mode
-    outcome: str  # recovered, reclaimed, exhausted, busy, stale_metrics, ...
+    outcome: str  # recovered, reclaimed, exhausted, busy, lock_error, ...
     free_before: int | None = None
     free_after: int | None = None
     total: int | None = None
@@ -182,29 +189,33 @@ class DiskPressure:
         now = self.clock()
         if self._last_pass is not None and now - self._last_pass < s.cooldown_s:
             return None
-        lock = await asyncio.to_thread(self._lock)
-        if lock is None:
+        try:
+            lock = await asyncio.to_thread(self._lock)
+        except BlockingIOError:  # another process holds it
             self._last_pass = now
             return self._log(PressureAudit(s.mode, "busy"))
+        except OSError as err:
+            self._last_pass = now
+            code = errno.errorcode.get(err.errno or 0, type(err).__name__)
+            return self._log(
+                PressureAudit(s.mode, "lock_error", skips=[f"lock_{code}"])
+            )
         try:
             return await self._run()
         finally:
             os.close(lock)
 
-    def _lock(self) -> int | None:
-        try:
-            fd = os.open(
-                os.path.join(self.group_dir, LOCK_NAME),
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o600,
-            )
-        except OSError:
-            return None
+    def _lock(self) -> int:
+        fd = os.open(
+            os.path.join(self.group_dir, LOCK_NAME),
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             os.close(fd)
-            return None
+            raise
         return fd
 
     def _sample(self) -> DiskSample | None:
@@ -246,7 +257,7 @@ class DiskPressure:
         )
         target = self._target(before)
         items = 0
-        limited = False
+        limited = False  # a limit or a held lock left something safe untried
 
         if self.dep_cache is None:
             audit.skips.append("dep_cache_off")
@@ -292,31 +303,37 @@ class DiskPressure:
                 limited = True
                 continue
             budget = s.max_items - items
-            seen = 0
-            stopped_by_limit = False
+            acted = 0
+            capped = False
 
-            def stop(budget: int = budget) -> bool:
-                nonlocal seen, stopped_by_limit
-                if seen >= budget:
-                    stopped_by_limit = True
+            def stop(done: int, budget: int = budget) -> bool:
+                nonlocal acted, capped
+                acted = done
+                if done >= budget:
+                    capped = True
                     return True
-                seen += 1
                 if dry:
                     return False
                 now = self._sample()
                 if now is None:
                     return True  # stale metrics: stop rather than act blind
-                return now.free >= target or now.free - before.free >= s.max_bytes
+                if now.free >= target:
+                    return True
+                capped = now.free - before.free >= s.max_bytes
+                return capped
 
             try:
                 out = await self.retention.sweep(dry_run=dry, stop=stop, phase=phase)
-                audit.steps.append(
-                    {"step": step, "outcomes": out, "limited": stopped_by_limit}
-                )
+                acted = acted_on(out)
+                capped = capped or "cache_deferred" in out
+                if "busy" in out:  # the hourly sweep's lock is held
+                    audit.skips.append(f"{step}_busy")
+                    limited = True
+                audit.steps.append({"step": step, "outcomes": out, "limited": capped})
             except Exception as err:  # tombstones and trash finish on the next sweep
                 audit.steps.append({"step": step, "error": type(err).__name__})
-            items += seen
-            limited |= stopped_by_limit
+            items += acted
+            limited |= capped
 
         after = await asyncio.to_thread(self._sample)
         if after is None:
@@ -342,6 +359,8 @@ class DiskPressure:
         line = json.dumps(audit.as_dict(), sort_keys=True)
         if audit.alert:
             log.error("disk pressure: no safe recovery remains: %s", line)
+        elif audit.outcome == "lock_error":
+            log.warning("disk pressure: %s", line)
         else:
             log.info("disk pressure: %s", line)
         return audit
