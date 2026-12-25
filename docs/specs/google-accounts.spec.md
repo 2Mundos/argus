@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-19
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 
 # Google (Antigravity) accounts: import, harness and executor lease, delegated CLI
@@ -137,8 +137,10 @@ Antigravity CLI (`argus-delegate agy`):
   - **Direct HTTP**: when `client_id` and `client_secret` are provided in the
     credential document or via `ARGUS_GOOGLE_OAUTH_CLIENT_ID` /
     `ARGUS_GOOGLE_OAUTH_CLIENT_SECRET`, posts `grant_type=refresh_token` to
-    `https://oauth2.googleapis.com/token`. No upstream OAuth client secret is
-    committed in Argus.
+    `https://oauth2.googleapis.com/token`. The client must be the one that issued
+    the refresh token: `agy login` credentials (`"unified": true`) and older ones
+    come from different clients. No upstream OAuth client secret is committed in
+    Argus.
   - **CLI-delegated fallback**: otherwise, resolves `agy` in order from
     `ARGUS_AGY_BIN`, `PATH`, `~/.local/bin/agy`, or the pinned `agy 1.6.1`
     client downloaded on first use into `<data_dir>/tools/agy-1.6.1/agy` via
@@ -151,6 +153,17 @@ Antigravity CLI (`argus-delegate agy`):
     `agy --output-format stream-json --model __argus_refresh_probe__ -p .` so
     `agy` refreshes the token and exits before any model call, validates the
     updated file, and removes the temp directory.
+    - **File name.** `agy` picks the OAuth client by token file, and Google rejects
+      a refresh token presented by a client that did not issue it. A credential
+      with `"unified": true` (every `agy login`, so every dashboard sign-in) is
+      staged as `antigravity-oauth-token-unified` next to the empty
+      `antigravity-oauth-token-unified-session` marker `agy` requires; any other
+      as `antigravity-oauth-token`.
+    - **Failure.** After any failed refresh `agy` prints "Authentication required"
+      and waits 60 s for a sign-in. Argus kills it at that prompt (or after 20 s)
+      and searches its output and its `cli.log`, the only place `agy` writes the
+      reason, for a permanent error code. Neither is ever logged or returned: they
+      hold a sign-in link. Any other reason is transient.
   - Refreshed credentials preserve original shape (native or flat), extra
     metadata fields, and any rotated `refresh_token`, and are written back to
     SOPS. Permanent rejection (`invalid_grant` / `unauthorized_client`) records
