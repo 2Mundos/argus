@@ -581,6 +581,7 @@ class TaskCreate(BaseModel):
     # Optional goal link & target criteria (goals spec 3.4): links the created
     # task atomically as `launched_by_goal` and populates `goal_task_criteria`.
     goal_id: str | None = Field(default=None, min_length=1, max_length=100)
+    goal_spec_update_version: int | None = Field(default=None, ge=1)
     goal_criterion_ids: list[str] = Field(default_factory=list, max_length=100)
 
     @field_validator("input")

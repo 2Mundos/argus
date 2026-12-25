@@ -108,6 +108,10 @@ def _system_prompt(skill: str, claim: dict[str, Any]) -> str:
         " `external_check`).",
         "- Never mark `human_only` criteria verified; leave them for an admin or"
         " escalate when ready.",
+        "- Plan from the selected scope and gaps in evidence. Criteria are outcomes,"
+        " not a task queue. Group related outcomes into one reviewable change,"
+        " split large changes, reuse linked work, and sequence dependencies."
+        " Explain the grouping and next steps in your summary.",
         f"- Up to {MAX_DISPATCHES_PER_CYCLE} independent tasks may be created,"
         " retried, or unblocked in this cycle for distinct open criteria. Pass"
         " `goal_criterion_ids` on `create_task` so each task is linked to the"
@@ -117,7 +121,11 @@ def _system_prompt(skill: str, claim: dict[str, Any]) -> str:
         " is needed right now, summarize what you are waiting on and finish —"
         " waiting on in-flight work keeps the goal active.",
         "- When all criteria are verified and no goal-launched tasks remain"
-        " non-terminal, call `manage_goal` with `action='complete'` and"
+        " non-terminal, refresh get_goal. For a spec goal with spec_update_status"
+        " required, dispatch one final create_task with title, project, goal_id"
+        " and goal_spec_update_version equal to the latest version. Wait while"
+        " pending. Investigate failed updates and escalate blockers. Only for a"
+        " text goal or a merged spec update, call `manage_goal` with `action='complete'` and"
         " `payload={'expected_version': <latest goal version>}` (note that each"
         " verdict or link bumps `version` in its response).",
         "- If you cannot make concrete progress without human input, call"
@@ -173,7 +181,13 @@ def _user_prompt(claim: dict[str, Any]) -> str:
         f"Goal: {goal['title']} (id={goal['id']}, version={goal['version']},"
         f" cycles_used={goal['cycles_used']}/{goal['cycle_budget']})",
         f"Source kind: {source.get('kind')}",
+        f"Spec update: {goal.get('spec_update_status')} task={goal.get('spec_update_task_id')}",
+        "Source excerpt truncated. Read get_goal before planning."
+        if len(source.get("excerpt") or source.get("objective") or "")
+        > len(source_text)
+        else "",
         "--- BEGIN UNTRUSTED SPEC DATA ---",
+        f"Path: {source.get('path')} section={source.get('section')} commit={source.get('commit_sha')}",
         source_text,
         "--- END UNTRUSTED SPEC DATA ---",
         "Criteria:",

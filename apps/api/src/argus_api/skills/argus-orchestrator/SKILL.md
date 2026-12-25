@@ -145,10 +145,13 @@ checkpointed by the channel; unpublished work may exist only on that worker:
 
 ## Goals
 
-Inspect active Automatic goals with get_goal; dispatch open criteria via
+Inspect active Automatic goals with get_goal. Plan by dependency and reviewable
+change. Group related criteria and split large outcomes. Dispatch work via
 create_task (goal_id, goal_criterion_ids) and wait while tasks run; attach typed
 evidence and verify/reject via review_goal_criterion (no bare summaries or
-human_only); escalate or complete via manage_goal.
+human_only). When spec_update_status is required, call create_task with title,
+project, goal_id and goal_spec_update_version set to the latest goal version.
+Wait for merged status. Investigate failures. Escalate or complete via manage_goal.
 
 ## Creating and routing work
 

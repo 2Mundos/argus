@@ -209,6 +209,7 @@ class GoalBlockingInfo(BaseModel):
 
 
 class GoalFinalReport(BaseModel):
+    spec_update_task_id: str | None = None
     completed_at: datetime
     completed_by: str
     revision: int
@@ -243,6 +244,8 @@ class GoalSummary(BaseModel):
     origin_conversation_id: str | None = None
     source_kind: GoalSourceKind | None = None
     source_path: str | None = None
+    spec_update_task_id: str | None = None
+    spec_update_status: Literal["required", "pending", "failed", "merged"] | None = None
     created_at: datetime
     updated_at: datetime
 

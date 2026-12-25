@@ -9803,6 +9803,10 @@ export interface components {
             source_kind?: components["schemas"]["GoalSourceKind"] | null;
             /** Source Path */
             source_path?: string | null;
+            /** Spec Update Status */
+            spec_update_status?: ("required" | "pending" | "failed" | "merged") | null;
+            /** Spec Update Task Id */
+            spec_update_task_id?: string | null;
             state: components["schemas"]["GoalState"];
             /** Tasks */
             tasks?: components["schemas"]["GoalTaskLink"][];
@@ -9905,6 +9909,8 @@ export interface components {
             /** Revision */
             revision: number;
             source: components["schemas"]["GoalSource"];
+            /** Spec Update Task Id */
+            spec_update_task_id?: string | null;
             /** Verdicts */
             verdicts: components["schemas"]["GoalVerdict"][];
         };
@@ -10168,6 +10174,10 @@ export interface components {
             source_kind?: components["schemas"]["GoalSourceKind"] | null;
             /** Source Path */
             source_path?: string | null;
+            /** Spec Update Status */
+            spec_update_status?: ("required" | "pending" | "failed" | "merged") | null;
+            /** Spec Update Task Id */
+            spec_update_task_id?: string | null;
             state: components["schemas"]["GoalState"];
             /** Title */
             title: string;
@@ -15472,6 +15482,8 @@ export interface components {
             goal_criterion_ids?: string[];
             /** Goal Id */
             goal_id?: string | null;
+            /** Goal Spec Update Version */
+            goal_spec_update_version?: number | null;
             /** Harness Account */
             harness_account?: string | null;
             harness_model?: components["schemas"]["HarnessModel"] | null;
@@ -15842,6 +15854,8 @@ export interface components {
             goal_criterion_ids?: string[];
             /** Goal Id */
             goal_id?: string | null;
+            /** Goal Spec Update Version */
+            goal_spec_update_version?: number | null;
             /** Harness Account */
             harness_account?: string | null;
             harness_model?: components["schemas"]["HarnessModel"] | null;

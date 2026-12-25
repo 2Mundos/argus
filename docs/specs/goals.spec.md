@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-21
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 
 # Goals
@@ -24,8 +24,7 @@ next. A worker can finish its assignment while the goal remains open.
 - No new task kind, worker loop, recurring schedule or cross-project roadmap.
   [Routines](routines.spec.md) own work that repeats on a clock.
 - No goals on the `global` project (`422`, matching task creation).
-- No requirement that projects use Argus's spec template. No automatic edits
-  to a project's specs, status fields or acceptance criteria.
+- No requirement that projects use Argus's spec template. Only a regular repository task can change a project's source spec.
 - No completion estimates based on task counts, time spent or model confidence.
 - No separate whole-report approval state or cross-project goals page:
   per-criterion human-only sign-off covers final human approval, `human` goal
@@ -187,7 +186,19 @@ Server-side evidence and role rules follow Argus's three scopes (`admin`,
 
 **Complete** requires every current criterion verified and no non-terminal
 (`not in {succeeded, failed, cancelled}`) task with `launched_by_goal`
-provenance. Recheck both conditions atomically. Show a final report linking
+provenance. For a spec goal, once both hold, dispatch one final ordinary
+task via create_task with goal_id and goal_spec_update_version set to the
+current goal version. Automatic mode uses its existing dispatch budget.
+Track only requires explicit dispatch. Generate the brief from the pinned
+scope and verified outcomes. Require repository write access and a merged
+documentation PR without deviation or no-op. Report partial coverage and
+remaining work using the project's conventions. Preserve the pinned source.
+Before closing, read the merged PR outside the write transaction. Require
+the source path among its changes and readable Markdown at the same head.
+Retry an unavailable forge read. Unlink a terminal update to replace a wrong
+delivery. A failed or cancelled update can be replaced directly. New work, a revised scope,
+reopening or a changed verdict invalidates the update. Recheck all gates
+atomically and record the update task in the report. Show a final report linking
 each verdict to its proof and the exact scope covered. Keep the report until
 explicitly reopened. Reopening names the affected criteria, returns them to
 Open and leaves the goal paused for review.
@@ -245,7 +256,10 @@ their history when automation is disabled.
    verdicts and choose the next actions: complete the goal, wait for existing
    work, answer blocking task decisions, open a `human` goal decision in Inbox,
    or dispatch up to `5` independent ordinary tasks (`MAX_DISPATCHES_PER_CYCLE`)
-   for distinct open gaps. Reuse matching work and link created tasks directly
+   for distinct open gaps. The orchestrator plans from the selected scope,
+   grouping related acceptance criteria into reviewable changes, sequencing
+   dependencies and splitting large outcomes as needed. Markdown suggestions
+   describe outcomes and never prescribe a task count. Reuse matching work and link created tasks directly
    to target `criterion_ids` (`goal_id` / `goal_criterion_ids` on `create_task`,
    or on a task draft, which links when it is published; an `Idempotency-Key`
    replay changes nothing on the goal)

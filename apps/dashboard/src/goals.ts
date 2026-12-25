@@ -36,6 +36,10 @@ export function goalStatus(goal: GoalSummary): { label: string; tone: GoalTone }
   if (goal.last_cycle_outcome === "reserved" || goal.last_cycle_outcome === "running")
     return { label: "Assessing", tone: "working" };
   if (goal.idle_reason === "waiting") return { label: "Waiting on tasks", tone: "working" };
+  if (goal.spec_update_status === "failed")
+    return { label: "Spec update failed", tone: "attention" };
+  if (goal.spec_update_status === "required")
+    return { label: "Spec update needed", tone: "attention" };
   if (goal.total_criteria > 0 && goal.verified_count === goal.total_criteria)
     return { label: "Ready to complete", tone: "ready" };
   if (goal.pending_assessment)
