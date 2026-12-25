@@ -5,6 +5,7 @@ dependency store has lost since the start, so the measured delta follows real
 removals. Workspace TTL decisions come from a fake Argus, never from a live fleet.
 """
 
+import errno
 import fcntl
 import logging
 import os
@@ -22,6 +23,7 @@ from argus_worker.workspace.pressure import (
     PressureSettings,
     settings_from_env,
 )
+from argus_worker.workspace.retention import LOCK_NAME as RETENTION_LOCK
 from test_workspace_cachereclaim import CACHES, project, without
 from test_workspace_checkout import (  # noqa: F401  (isolated_home is autouse)
     isolated_home,
@@ -104,7 +106,7 @@ class FakeSweep:
         held: Any = (),
         *,
         dry_run: bool = False,
-        stop: Callable[[], bool] | None = None,
+        stop: Callable[[int], bool] | None = None,
         phase: str | None = None,
     ) -> dict[str, int]:
         self.calls.append({"dry_run": dry_run, "phase": phase})
@@ -114,7 +116,7 @@ class FakeSweep:
             return {}
         removed = 0
         for _ in range(self.per_call):
-            if stop is not None and stop():
+            if stop is not None and stop(removed):
                 break
             if not dry_run and self.disk is not None:
                 self.disk.extra += self.size
@@ -177,6 +179,8 @@ class TestSettings:
             {"ARGUS_DISK_PRESSURE_HIGH_FREE_PCT": "101"},
             {"ARGUS_DISK_PRESSURE_COOLDOWN_S": "0"},
             {"ARGUS_DISK_PRESSURE_MAX_ITEMS": "nan"},
+            {"ARGUS_DISK_PRESSURE_MAX_ITEMS": "0.5"},
+            {"ARGUS_DISK_PRESSURE_MAX_BYTES": "2.5"},
             {"ARGUS_DISK_PRESSURE_MAX_BYTES": "lots"},
         ],
     )
@@ -218,17 +222,23 @@ class TestWatermarks:
         clock, disk, cache = setup(tmp_path, base=9 * MIB)
         stray = cache.root / "scopes" / ("a" * 32) / "blobs" / "sha256" / "notes.txt"
         stray.write_text("not a blob")
+        # Entries at blob paths that are not regular files, and a stray directory.
+        odd = [stray.with_name(c * 64) for c in "cde"] + [stray.parent.parent / "x"]
+        odd[0].symlink_to(stray)
+        os.mkfifo(odd[1])
+        odd[2].mkdir()
+        odd[3].symlink_to(tmp_path)  # a link to a directory
         disk.start = allocated(cache.root)
         sweep = FakeSweep()
         p = controller(tmp_path, disk, clock, sweep=sweep, cache=cache)
         audit = await p.maybe_run()
         assert audit is not None
         # 9 MiB free, 15 MiB target: the three oldest 2 MiB blobs go, the newest stays.
-        assert left(cache) == ["3"]
-        assert stray.exists()
+        assert left(cache) == ["3", "c", "d", "e"]  # c, d, e: the odd entries
+        assert stray.exists() and all(os.path.lexists(p) for p in odd)
         assert audit.outcome == "recovered" and not audit.alert
         assert audit.delta == audit.steps[0]["bytes"] >= 6 * MIB
-        assert audit.steps[0]["unknown_kept"] == 1
+        assert audit.steps[0]["unknown_kept"] == 1 + len(odd)
         assert sweep.calls == []  # the cache was enough
         assert p.active is False
 
@@ -288,6 +298,19 @@ class TestWatermarks:
             "limited": True,
         }
         assert audit.outcome == "reclaimed" and not audit.alert  # more may follow
+
+    async def test_max_bytes_on_workspaces_is_not_exhaustion(
+        self, tmp_path: Path
+    ) -> None:
+        clock, disk, _ = setup(tmp_path, base=1 * MIB, blobs=0)
+        sweep = FakeSweep(disk, size=2 * MIB, per_call=10)
+        settings = PressureSettings(
+            mode="on", cooldown_s=60, max_bytes=2 * MIB, max_sample_age_s=5
+        )
+        p = controller(tmp_path, disk, clock, sweep=sweep, settings=settings)
+        audit = await p.maybe_run()
+        assert audit is not None and step(audit, "ttl_sweep")["limited"] is True
+        assert audit.outcome == "reclaimed" and not audit.alert
 
     async def test_max_bytes_bounds_the_pass(self, tmp_path: Path) -> None:
         clock, disk, cache = setup(tmp_path, base=1 * MIB)
@@ -357,6 +380,31 @@ class TestSafety:
         finally:
             os.close(fd)
         assert audit is not None and audit.outcome == "busy"
+        assert len(left(cache)) == 4 and disk.calls == 0
+
+    @pytest.mark.parametrize(
+        ("module", "name", "code"),
+        [(os, "open", errno.ENOSPC), (fcntl, "flock", errno.ENOLCK)],
+    )
+    async def test_a_lock_failure_is_not_reported_as_busy(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        module: Any,
+        name: str,
+        code: int,
+    ) -> None:
+        clock, disk, cache = setup(tmp_path, base=1 * MIB)
+        p = controller(tmp_path, disk, clock, cache=cache)
+
+        def fail(*args: Any, **kw: Any) -> None:
+            raise OSError(code, os.strerror(code))
+
+        with monkeypatch.context() as m:
+            m.setattr(module, name, fail)
+            audit = await p.maybe_run()
+        assert audit is not None and audit.outcome == "lock_error"
+        assert audit.skips == [f"lock_{errno.errorcode[code]}"]
         assert len(left(cache)) == 4 and disk.calls == 0
 
     async def test_another_volume_is_not_touched(self, tmp_path: Path) -> None:
@@ -500,3 +548,71 @@ class TestRealTtlSweep:
         assert step(audit, "ttl_sweep")["outcomes"] == {"clean": 1}
         assert snapshot(ws) == without(before, *CACHES)
         assert entries(group) == [cached]
+
+    async def test_the_item_budget_counts_only_what_was_acted_on(
+        self, tmp_path: Path
+    ) -> None:
+        group = tmp_path / "group"
+        made = dict([await published(group) for _ in range(2)])
+        wip, gone = sorted(made)  # the sweep's order: the kept one is looked at first
+        write(made[wip], "draft.txt", content="unpublished work\n")
+        fake = FakeArgus()
+        fake.expire(wip, gone)
+        fake.reclaimable.update((wip, gone))  # with the cache reclaim off: no action
+        clock = Clock()
+        disk = Disk(clock, tmp_path / "nostore", base=1 * MIB)
+        p = controller(
+            tmp_path,
+            disk,
+            clock,
+            sweep=retention(fake, group, cache_reclaim="off"),
+            settings=PressureSettings(mode="on", max_items=1, max_sample_age_s=5),
+        )
+        audit = await p.maybe_run()
+        assert audit is not None and audit.skips == ["dep_cache_off"]
+        assert step(audit, "ttl_sweep")["outcomes"] == {"unpublished": 1, "clean": 1}
+        assert entries(group) == [wip]
+
+    async def test_a_held_retention_lock_is_not_exhaustion(
+        self, tmp_path: Path
+    ) -> None:
+        group = tmp_path / "group"
+        gone, _ = await published(group)
+        fake = FakeArgus()
+        fake.expire(gone)
+        clock = Clock()
+        disk = Disk(clock, tmp_path / "nostore", base=1 * MIB)
+        p = controller(tmp_path, disk, clock, sweep=retention(fake, group))
+        fd = os.open(group / RETENTION_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            audit = await p.maybe_run()
+        finally:
+            os.close(fd)
+        assert audit is not None and entries(group) == [gone]
+        assert audit.outcome == "reclaimed" and not audit.alert
+        assert audit.skips == [
+            "dep_cache_off",
+            "workspace_caches_busy",
+            "ttl_sweep_busy",
+        ]
+
+    async def test_the_cache_task_cap_is_not_exhaustion(self, tmp_path: Path) -> None:
+        group = tmp_path / "group"
+        fake = FakeArgus()
+        for _ in range(2):
+            tid, _ = await project(group)
+            fake.verdicts[tid] = ("keep", "not_expired")
+            fake.reclaimable.add(tid)
+        clock = Clock()
+        disk = Disk(clock, tmp_path / "nostore", base=1 * MIB)
+        sweep = retention(fake, group)
+        sweep.caches.max_tasks = 1
+        p = controller(tmp_path, disk, clock, sweep=sweep)
+        audit = await p.maybe_run()
+        assert audit is not None and not audit.alert
+        assert step(audit, "workspace_caches")["limited"] is True
+        clock.t += 900
+        audit = await p.maybe_run()  # the other one; the first is settled now
+        assert audit is not None and audit.alert
+        assert step(audit, "workspace_caches")["outcomes"] == {"cache_reclaimed": 1}

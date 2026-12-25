@@ -104,6 +104,22 @@ def _real_dir(st: os.stat_result | None) -> bool:
     return st is not None and stat.S_ISDIR(st.st_mode)
 
 
+def acted_on(outcomes: dict[str, int]) -> int:
+    """Workspaces a sweep removed something from, or tried to (in a disk-pressure dry
+    run: would have); those it only looked at do not count."""
+    return sum(
+        outcomes.get(key, 0)
+        for key in (
+            "clean",
+            "remove_failed",
+            "cache_reclaimed",
+            "cache_remove_failed",
+            "dry_run_clean",
+            "dry_run_cache_dry_run",
+        )
+    )
+
+
 def _inside(path: str, parent: str) -> bool:
     return path == parent or path.startswith(parent.rstrip("/") + "/")
 
@@ -134,6 +150,7 @@ class WorkspaceRetention:
         self.git = git
         self._last: float | None = None
         self._cache_scans = 0
+        self._cache_deferred = 0  # left for a later pass by the per-pass cap
         self.caches = CacheReclaim(
             group_dir=self.group_dir,
             mode=cache_reclaim,
@@ -158,7 +175,7 @@ class WorkspaceRetention:
         held: Collection[str] = (),
         *,
         dry_run: bool = False,
-        stop: Callable[[], bool] | None = None,
+        stop: Callable[[int], bool] | None = None,
         phase: Phase | None = None,
     ) -> dict[str, int]:
         """One pass; returns the outcome counts. `held`: task ids this worker holds
@@ -166,7 +183,8 @@ class WorkspaceRetention:
         3.3) may pass `phase` to run only the cache reclaim or only the expiry,
         `dry_run`, which proves each candidate but removes, purges and reports
         nothing (counted `dry_run_<outcome>`), and `stop`, asked before each
-        workspace, which ends the pass early."""
+        workspace with the number acted on so far (`acted_on`), which ends the pass
+        early. `cache_deferred` counts those the cache reclaim's per-pass cap left."""
         lock = await asyncio.to_thread(self._lock)
         if lock is None:
             return {"busy": 1}
@@ -218,7 +236,7 @@ class WorkspaceRetention:
         held: set[str],
         *,
         dry_run: bool = False,
-        stop: Callable[[], bool] | None = None,
+        stop: Callable[[int], bool] | None = None,
         phase: Phase | None = None,
     ) -> dict[str, int]:
         outcomes: dict[str, int] = {}
@@ -230,7 +248,7 @@ class WorkspaceRetention:
             if await asyncio.to_thread(self._removable, self._path(stone)) is None:
                 with contextlib.suppress(OSError):
                     await asyncio.to_thread(self._rmtree, self._path(stone))
-        self._cache_scans = 0
+        self._cache_scans = self._cache_deferred = 0
         if self.caches.mode != "off" and not dry_run:
             await asyncio.to_thread(self.caches.purge_trash)
         candidates = [t for t in tasks if t not in held]
@@ -250,7 +268,7 @@ class WorkspaceRetention:
                 acts = (expired and phase != "caches") or (
                     verdict.caches_reclaimable and phase != "expire"
                 )
-                if acts and stop is not None and stop():
+                if acts and stop is not None and stop(acted_on(outcomes)):
                     stopped = True
                     break
                 if expired and phase != "caches":
@@ -278,6 +296,8 @@ class WorkspaceRetention:
                 else:
                     cache_report.append(result)
                 outcomes[key] = outcomes.get(key, 0) + 1
+        if self._cache_deferred:
+            outcomes["cache_deferred"] = self._cache_deferred
         for start in range(0, len(report), WORKSPACE_RETENTION_BATCH):
             items = report[start : start + WORKSPACE_RETENTION_BATCH]
             try:
@@ -304,9 +324,10 @@ class WorkspaceRetention:
         if not verdict.caches_reclaimable:
             caches.forget(task_id)  # a retry may install again: scan it next time
             return None
-        if caches.mode == "off" or self._cache_scans >= caches.max_tasks:
+        if caches.mode == "off" or await asyncio.to_thread(caches.settled, task_id):
             return None
-        if await asyncio.to_thread(caches.settled, task_id):
+        if self._cache_scans >= caches.max_tasks:
+            self._cache_deferred += 1
             return None
         self._cache_scans += 1
 

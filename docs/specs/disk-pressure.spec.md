@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2026-12-14
+updated: 2026-12-25
 ---
 
 # Disk pressure: bounded safe reclamation on native workers
@@ -55,13 +55,15 @@ does not depend on it, because the API may not share the worker's filesystem.
   higher. Between the two, an open episode keeps reclaiming and a closed one
   does nothing.
 - One reclaiming pass runs at most once per `cooldown_s`. A skipped pass
-  (`busy`, `stale_metrics`) also waits for the cooldown.
+  (`busy`, `lock_error`, `stale_metrics`) also waits for the cooldown.
 - A pass runs from the worker's existing idle hook
   (`NativeAttemptHooks.on_idle`, called by the claim loop between claims),
   before the hourly TTL sweep. There is no new loop or timer.
 - A non-blocking `flock` on `<group>/.argus-disk-pressure.lock` keeps two
   processes on the same instance directory from running a pass at once; a held
-  lock records `busy`.
+  lock records `busy`. Any other failure to create or take the lock (a full
+  volume, permissions) records `lock_error` with the errno in `skips`, logged as
+  a warning; the pass does not run.
 
 ## 3.3 Order and bounds of a pass
 
@@ -71,7 +73,8 @@ soon as a fresh sample shows them. It runs, in order:
 1. **Verified disposable caches.** `DepCache.reclaim` removes least recently
    served blobs across all scopes. A blob counts only when it is a regular
    file at `scopes/<key>/blobs/<algo>/<digest>` whose name is a digest of that
-   algorithm; any other entry is left and counted as `unknown_kept`. Each
+   algorithm; any other entry (a symlink, FIFO or stray directory too) is left
+   and counted as `unknown_kept`. Each
    removal takes the scope's `.lock`, the lock admission and quota eviction
    already take. Blobs are content addressed and the next miss downloads them
    again through the task's own path. The step is skipped when the cache is off
@@ -92,7 +95,8 @@ Steps 2 and 3 are skipped once a fresh sample shows the target reached; each
 asks a `stop` check before every workspace it would act on. Per-pass limits
 bound all steps together: `max_items` (blobs removed plus workspaces acted on)
 and `max_bytes` (blob bytes removed, and measured free-space gain for
-workspaces).
+workspaces). A workspace is acted on when a removal in it succeeds or fails (in
+a dry run, would be made); one that is only examined and kept does not count.
 
 ## 3.4 What is never touched
 
@@ -117,14 +121,16 @@ episode stays open in a dry run.
 
 Every pass that acts or is skipped logs one `disk pressure:` line with a JSON
 object: `mode`, `outcome` (`reclaimed`, `recovered`, `exhausted`, `dry_run`,
-`busy`, `stale_metrics`), free bytes before and after, the measured
+`busy`, `lock_error`, `stale_metrics`), free bytes before and after, the measured
 `free_delta`, `total`, each step's counts (items, bytes, `unknown_kept`,
 `limited`, the sweep outcomes) or error class, and the `skips` reasons. TTL
 removals and cache reclaims are also reported to Argus as the hourly sweep
 reports them.
 
-When free space is still below the low watermark after a pass that was not
-stopped by a limit, no safe recovery remains: the outcome is `exhausted`,
+When free space is still below the low watermark after a pass, and neither a
+limit (`max_items`, `max_bytes`, the cache reclaim's per-pass task cap, counted
+`cache_deferred`) nor the hourly sweep's held lock (`<step>_busy` in `skips`)
+left something untried, no safe recovery remains: the outcome is `exhausted`,
 `alert` is true and the line is logged at error level. The episode stays open,
 and later passes try again after the cooldown.
 
@@ -139,7 +145,7 @@ fresh sample.
 ## 3.8 Settings
 
 Worker environment, read at start; an invalid value fails `argus-worker`
-start:
+start. `MAX_ITEMS` and `MAX_BYTES` are whole numbers:
 
 | Variable | Default | Meaning |
 |---|---|---|

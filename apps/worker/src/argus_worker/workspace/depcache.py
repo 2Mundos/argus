@@ -911,23 +911,30 @@ def _unlink_store_file(root: Path, rel: Path) -> bool:
     return True
 
 
-def _store_files(root: Path, top: Path) -> Iterator[tuple[Path, os.stat_result]]:
+def _store_files(
+    root: Path, top: Path, odd: list[Path] | None = None
+) -> Iterator[tuple[Path, os.stat_result]]:
     """The regular files below the store directory `top`, by store-relative path. Walked
-    by directory fds from the store root: a link inside is skipped, one on the way to
-    `top` raises. An absent `top` has none."""
+    by directory fds from the store root: a link inside is not followed, one on the way
+    to `top` raises. An absent `top` has none. `odd` collects every other entry, the
+    `<algo>` directories aside."""
     try:
         fd = _open_store_dir(root, top)
     except FileNotFoundError:
         return
     try:
-        for cur, _, names, dir_fd in os.fwalk(".", dir_fd=fd, follow_symlinks=False):
-            for name in names:
+        for cur, dirs, names, dir_fd in os.fwalk(".", dir_fd=fd, follow_symlinks=False):
+            for name in (*dirs, *names):
                 try:
                     st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
                 except OSError:
                     continue
                 if stat.S_ISREG(st.st_mode):
                     yield top / cur / name, st
+                elif odd is not None and not (
+                    stat.S_ISDIR(st.st_mode) and cur == "." and name in _HEX
+                ):
+                    odd.append(top / cur / name)
     finally:
         os.close(fd)
 
@@ -1740,12 +1747,14 @@ class DepCache:
                 out.unknown += 1
                 continue
             top = Path("scopes", scope.name, "blobs")
+            odd: list[Path] = []
             try:
-                files = list(_store_files(self.root, top))
+                files = list(_store_files(self.root, top, odd))
             except OSError as err:
                 log.warning("dependency cache: %s not reclaimed: %s", top, err)
                 out.unknown += 1
                 continue
+            out.unknown += len(odd)
             for rel, st in files:
                 pattern = _HEX.get(rel.parent.name)
                 if (
