@@ -27,22 +27,32 @@ This spec:
 
 # 2. Non-Goals
 
-- No owned workspace or worktree (P2's workspace half) and no session resume
-  (P4): the automatic resume of 3.2 requeues the task into a new attempt and a
-  new session; it does not resume the old session's conversation.
+- Argus owns the task workspace ([task workspace](task-workspace.spec.md)). No
+  session resume by the native worker (P4): the automatic resume of 3.2 requeues
+  the task into a new attempt, and the native worker never sends a
+  `native_session`, so it starts a new session and does not resume the old
+  conversation. The server does offer a session: a `session_lost` fail that
+  carries a `native_session` is kept by `quota_resume.record_session` and offered
+  to the next same-node claim ([session continuity](session-continuity.spec.md)
+  3.4; `accounts/service/failover.py`). Only a sender of that field gets it.
 - No change to admission (`quota`, `account_unavailable`;
   [account selection](account-selection.spec.md)) or to difficulty escalation
   ([task difficulty](task-difficulty.spec.md)).
-- No classification of free-form error text on the server beyond what Fleet
-  already does. One fixed text is read: the channel's `channel_error` fail that
-  quotes Argus's `(422 deliverable_missing)` refusal marks a task as eligible for
-  the delivery reconciliation ([deliverable](task-deliverable.spec.md) 3.8). It
-  changes no class and no action.
+- The server reads free-form error text only where 3.2 and 3.5 name it: the
+  expired-login patterns (`AUTH_EXPIRED_OUTPUT` in `quota.py`, which also reads the
+  native worker's `auth_rejected:` head), and the provider notices of a
+  `provider_failure`. Each changes the class or action only as 3.2 states. One
+  fixed text is also read: the channel's `channel_error` fail that quotes Argus's
+  `(422 deliverable_missing)` refusal marks a task as eligible for the delivery
+  reconciliation ([deliverable](task-deliverable.spec.md) 3.8). It changes no
+  class and no action.
 - A `channel_error` fail may carry `details` (the bounded 422 `validation_failed`
   reasons of a refused reply, at most 20 of 300 characters): they are appended to
   `error`, kept in the `task.fail` event data and written to the task log, with no
   effect on the class ([pre-merge review](pre-merge-independent-review.spec.md) 3.7).
-- No new service; one nullable column, and two counters for OOM (3.2.1).
+- No new service. The schema adds two nullable columns (`tasks.retry_at`,
+  `tasks.session_gone_at`), one flag (`tasks.oom_kill`) and one counter
+  (`pools.oom_streak`); see 3.2 and 3.2.1.
 
 # 3. Decisions Made
 
@@ -131,15 +141,19 @@ reasons and adds `failure_class` to each failure row and a count per class.
 - **An agy 401 is not an expired login.** NanoClaw's `agy` provider (Google
   accounts) reports a 401 as `providerFailure {provider: "agy", kind: "auth_expired"}`.
   The vault copy of the Google token may only be stale, so it is no evidence against
-  the account: the channel forces one credential refresh and sends the turn again
+  the account. The native worker (`_recover_agy_auth` in `sessions/engine.py`) forces
+  one credential refresh and sends the turn again
   ([Google accounts](google-accounts.spec.md), "Mid-lease credential refresh"). When
-  that fails too, the attempt ends with the fixed text "Antigravity (agy) rejected
-  the Google credential and the refreshed one" as `provider_failure` (class `task`,
-  the text matches no pattern above), or on an execution route as an `advance` with
-  reason `provider_protocol`: no `account.auth_rejected`, no `auth_expired` block, no
-  notice. Only `409 credential_refresh_rejected` from the refresh endpoint is
-  the account's permanent failure, and the server records that itself. The native
-  worker never sees this class: its credential proxy resolves the token per request.
+  that does not yield a usable credential, the attempt ends with the fixed text
+  "Antigravity (agy) rejected the Google credential and the refreshed one" as
+  `provider_failure`. That reason is class `transient` (3.1), not `task`: the text
+  matches no pattern above, so the attempt is requeued after backoff and spends an
+  attempt. On an execution route it is an `advance` with reason `provider_protocol`:
+  no `account.auth_rejected`, no `auth_expired` block, no notice. Only
+  `409 credential_refresh_rejected` from the refresh endpoint is the account's
+  permanent failure: the worker then fails with the refresh's own text, and on an
+  execution route with reason `auth_expired`, and the server records that rejection
+  itself (`accounts/routes.py`).
 - **Backoff.** A `transient` fail that requeues sets `tasks.retry_at` to
   `tx.now + min(60 · 2^(failures − 1), 900)` s, `failures` counted after this
   fail (60 s, 120 s, 240 s, …, at most 15 min). `claim()` skips a ready task
