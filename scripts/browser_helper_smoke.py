@@ -24,8 +24,10 @@ import os
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -82,6 +84,7 @@ INNER_COMMAND = (
 SERVED_DOWNLOAD = b"ARGUS_DOWNLOAD_SMOKE\n" * 50  # the bytes smoke.mjs serves
 SERVED_SHA256 = hashlib.sha256(SERVED_DOWNLOAD).hexdigest()
 RECEIPT_TAIL = 65536
+MAX_ARTEFACT_BYTES = 64 * 1024 * 1024
 
 # Every `docker run` option, one token each and each exactly once: docker lets a later option override
 # an earlier one and spells most of them several ways, so anything not listed here is refused.
@@ -288,13 +291,40 @@ def assert_hardened(argv: list[str]) -> None:
 # ---------------------------------------------------------------- output checks
 
 
+def read_artefact(path: Path) -> bytes:
+    """A file the container wrote: opening it follows no symlink and never waits for a FIFO's writer."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with open(path, "rb", opener=lambda p, _: os.open(p, flags)) as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise HelperError(f"special file in output: {path.name}")
+        data = f.read(MAX_ARTEFACT_BYTES + 1)
+    if len(data) > MAX_ARTEFACT_BYTES:
+        raise HelperError(f"{path.name} is larger than {MAX_ARTEFACT_BYTES} bytes")
+    return data
+
+
+def write_receipt(out_dir: Path, receipt: dict) -> None:
+    """Rename a new file over receipt.json: whatever the container left there is replaced, never opened."""
+    fd, tmp = tempfile.mkstemp(prefix=".receipt-", dir=out_dir)
+    try:
+        with open(fd, "w") as f:
+            f.write(json.dumps(receipt, indent=2))
+        os.replace(tmp, out_dir / "receipt.json")
+    except OSError:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def verify_output(out_dir: Path) -> dict:
     """Independent host-side checks of the artefacts; raises on anything short of a full pass."""
     for p in out_dir.rglob("*"):
-        if p.is_symlink():
+        mode = p.lstat().st_mode
+        if stat.S_ISLNK(mode):
             raise HelperError(f"symlink in output: {p.name}")
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            raise HelperError(f"special file in output: {p.name}")
     try:
-        result = json.loads((out_dir / "result.json").read_text())
+        result = json.loads(read_artefact(out_dir / "result.json"))
     except (OSError, ValueError) as e:
         raise HelperError(f"result.json missing or invalid: {e}") from e
     if result.get("error"):
@@ -310,7 +340,7 @@ def verify_output(out_dir: Path) -> dict:
     if failed or result.get("all_pass") is not True:
         raise HelperError(f"assertions failed: {failed or ['all_pass is not true']}")
     shot = (
-        (out_dir / "screenshot.png").read_bytes()
+        read_artefact(out_dir / "screenshot.png")
         if (out_dir / "screenshot.png").is_file()
         else b""
     )
@@ -322,7 +352,7 @@ def verify_output(out_dir: Path) -> dict:
     dl = result["steps"]["download"]
     downloads = out_dir / "downloads"
     hashes = (
-        [sha256_bytes(f.read_bytes()) for f in downloads.iterdir()]
+        [sha256_bytes(read_artefact(f)) for f in downloads.iterdir()]
         if downloads.is_dir()
         else []
     )
@@ -341,13 +371,22 @@ def _docker(*args: str, timeout: float = 30) -> subprocess.CompletedProcess[str]
 
 
 def _cleanup(*args: str) -> str | None:
-    """A cleanup command whose failure must not skip the next step or the receipt."""
+    """A cleanup command whose failure is reported but must not skip the next step or the receipt."""
     try:
-        _docker(*args)
+        done = _docker(*args)
+        # Older docker clients fail `rm -f` when `--rm` has already removed the container.
+        gone = args[0] == "rm" and "No such container" in done.stderr
+        if done.returncode == 0 or gone:
+            return None
+        why = f"exited {done.returncode}: {done.stderr.strip()[-500:]}"
     except (OSError, subprocess.SubprocessError) as e:
-        print(f"WARNING: cleanup `docker {args[0]}` failed: {e}", file=sys.stderr)
-        return f"docker {args[0]}: {e}"[:1000]
-    return None
+        why = str(e)
+    command = " ".join(("docker", *args))
+    print(
+        f"WARNING: cleanup `{command}` failed, the container may still exist: {why}",
+        file=sys.stderr,
+    )
+    return f"{command}: {why}"[:1000]
 
 
 def _tail(text: str | bytes | None) -> str:
@@ -357,8 +396,9 @@ def _tail(text: str | bytes | None) -> str:
 
 
 def run_smoke(image: str, out: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
-    """Run the smoke in a disposable container; the container is always removed afterwards.
+    """Run the smoke in a disposable container, then remove it whatever the outcome.
 
+    A removal that fails is a warning on stderr and an entry in the receipt's `cleanup_errors`.
     `receipt.json` in the output directory records argv, resolved image ID, return code, bounded
     stdout/stderr and the timeout outcome, whether the run passes or fails. SIGINT, SIGTERM and
     SIGHUP count as an interrupt: the run fails and is cleaned up like any other failure.
@@ -420,9 +460,7 @@ def run_smoke(image: str, out: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
             stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             receipt["timed_out"] = True
-            raise HelperError(
-                f"smoke exceeded {timeout}s; container {name} removed"
-            ) from None
+            raise HelperError(f"smoke exceeded {timeout}s") from None
         receipt.update(
             returncode=proc.returncode, stdout=_tail(stdout), stderr=_tail(stderr)
         )
@@ -454,9 +492,15 @@ def run_smoke(image: str, out: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
                 )
             errors.append(_cleanup("rm", "-f", name))
         receipt["cleanup_errors"] = [e for e in errors if e]
-        (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=2))
-        for s, handler in previous.items():
-            signal.signal(s, handler)
+        try:
+            write_receipt(out_dir, receipt)
+        except OSError as e:
+            print(f"WARNING: receipt.json not written: {e}", file=sys.stderr)
+            if receipt["status"] == "pass":  # else keep the error already raised
+                raise HelperError(f"receipt.json not written: {e}") from e
+        finally:
+            for s, handler in previous.items():
+                signal.signal(s, handler)
 
 
 def main(argv: list[str] | None = None) -> int:
