@@ -2,8 +2,11 @@
 
 import hashlib
 import json
+import os
 import shutil
+import signal
 import subprocess
+import sys
 from pathlib import Path
 
 import browser_helper_smoke as bh
@@ -113,8 +116,12 @@ def test_image_accepts_id_and_repo_digest():
     assert bh.check_image("registry.example/app@sha256:" + "b" * 64)
 
 
+def _argv(out: Path) -> list[str]:
+    return bh.docker_argv(IMAGE, out, "argus-browser-smoke-" + "0" * 16)
+
+
 def test_docker_argv_is_hardened(tmp_path):
-    argv = bh.docker_argv(IMAGE, tmp_path, "argus-browser-smoke-" + "0" * 16)
+    argv = _argv(tmp_path)
     bh.assert_hardened(argv)
     assert argv.index(IMAGE) > argv.index("--entrypoint=/bin/sh")
     assert f"--security-opt=seccomp={bh.CANDIDATE}" in argv
@@ -126,38 +133,67 @@ def test_docker_argv_is_hardened(tmp_path):
         "--privileged",
         "--cap-add=SYS_ADMIN",
         "--security-opt=seccomp=unconfined",
+        "--security-opt seccomp=unconfined",
+        "--security-opt=seccomp:unconfined",
         "--security-opt=apparmor=unconfined",
         "--network=host",
+        "--network=bridge",
+        "--net bridge",
         "--ipc=host",
+        "--pid=host",
+        "--pid host",
+        "--user=0:0",
+        "-u 0:0",
+        "--memory=0",
+        "--memory=2g",  # even a harmless repeat: nothing may follow the checked value
+        "--read-only=false",
         "--device=/dev/fuse",
+        "--env=HOME=/root",
+        "--volume=/var/run/docker.sock:/s",
+        "-v /:/host",
         "--no-sandbox",
-        "--disable-namespace-sandbox",
-        "--disable-seccomp-filter-sandbox",
-        "/var/run/docker.sock:/s",
     ],
 )
-def test_assert_hardened_rejects_forbidden(tmp_path, extra):
-    argv = bh.docker_argv(IMAGE, tmp_path, "argus-browser-smoke-" + "0" * 16)
-    with pytest.raises(bh.HelperError, match="forbidden"):
-        bh.assert_hardened([*argv, extra])
+def test_assert_hardened_rejects_added_and_overriding_options(tmp_path, extra):
+    argv = _argv(tmp_path)
+    at = argv.index(IMAGE)
+    for bad in (
+        [*argv[:at], *extra.split(), *argv[at:]],  # docker lets the last one win
+        [*argv[:2], *extra.split(), *argv[2:]],
+        [*argv, *extra.split()],
+    ):
+        with pytest.raises(bh.HelperError, match="forbidden"):
+            bh.assert_hardened(bad)
 
 
-@pytest.mark.parametrize("flag", list(bh.REQUIRED_ARGV))
+@pytest.mark.parametrize("flag", [*bh.REQUIRED_ARGV, bh.INNER_COMMAND])
 def test_assert_hardened_rejects_missing_protection(tmp_path, flag):
-    argv = bh.docker_argv(IMAGE, tmp_path, "argus-browser-smoke-" + "0" * 16)
+    argv = _argv(tmp_path)
     with pytest.raises(bh.HelperError, match="missing"):
         bh.assert_hardened([a for a in argv if a != flag])
 
 
+@pytest.mark.parametrize("profile", [bh.BASELINE, "/tmp/permissive.json"])
+def test_assert_hardened_accepts_only_the_candidate_profile(tmp_path, profile):
+    argv = [a.replace(str(bh.CANDIDATE), str(profile)) for a in _argv(tmp_path)]
+    with pytest.raises(bh.HelperError, match="missing"):
+        bh.assert_hardened(argv)
+
+
 def test_assert_hardened_requires_the_inner_timeout(tmp_path):
-    argv = bh.docker_argv(IMAGE, tmp_path, "argus-browser-smoke-" + "0" * 16)
+    argv = _argv(tmp_path)
     unbounded = argv[-1].replace("timeout -k 5 90 ", "")
     assert unbounded != argv[-1]
     with pytest.raises(bh.HelperError, match="missing"):
         bh.assert_hardened([*argv[:-1], unbounded])
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+needs_node = pytest.mark.skipif(
+    shutil.which("node") is None, reason="node is not installed"
+)
+
+
+@needs_node
 def test_smoke_fails_closed_on_an_uncaught_error(tmp_path):
     # No `chromium` on PATH: the spawn error arrives as an event, outside any try block.
     proc = subprocess.run(
@@ -172,6 +208,129 @@ def test_smoke_fails_closed_on_an_uncaught_error(tmp_path):
     assert result["all_pass"] is False and "ENOENT" in result["error"]
 
 
+@needs_node
+def test_smoke_fails_closed_when_the_output_directory_is_unusable(tmp_path):
+    # A plain file as OUTDIR: unlike mode bits, this also fails for root.
+    out = tmp_path / "out"
+    out.write_text("")
+    proc = subprocess.run(
+        [str(shutil.which("node")), str(bh.SMOKE), str(out)],
+        env={"PATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 3, proc.stderr
+    assert "ALL_PASS=false" in proc.stdout and "not written" in proc.stderr
+
+
+UID_1000 = "\t".join(["1000"] * 4)
+NO_CAPS, SYS_CHROOT, ALL_CAPS = "0" * 16, "0000000000200000", "000001ffffffffff"
+
+
+def _fake_process(proc: Path, pid: int, argv: str, **over: str) -> None:
+    """One /proc entry; `caps` sets are Inh, Prm, Eff, Bnd, Amb."""
+    d = proc / str(pid)
+    (d / "ns").mkdir(parents=True)
+    (d / "attr").mkdir()
+    nested = over.get("userns") == "nested"
+    caps = dict.fromkeys(("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"), NO_CAPS)
+    if nested:
+        caps["CapBnd"] = ALL_CAPS  # what the kernel gives every new user namespace
+    fields = {
+        "State": "S (sleeping)",
+        "PPid": "0",
+        "Uid": UID_1000,
+        "Gid": UID_1000,
+        **caps,
+        "NoNewPrivs": "1",
+        "Seccomp": "2",
+    }
+    fields |= {k: v for k, v in over.items() if k in fields}
+    (d / "status").write_text("".join(f"{k}:\t{v}\n" for k, v in fields.items()))
+    (d / "cmdline").write_text("".join(f"{a}\0" for a in argv.split()))
+    (d / "attr" / "current").write_text("docker-default (enforce)\n")
+    for name in ("uid_map", "gid_map"):
+        (d / name).write_text("1000 1000 1\n" if nested else "0 0 4294967295\n")
+    for name in ("user", "net", "pid"):
+        (d / "ns" / name).symlink_to(f"{name}:[{over.get('userns', 'container')}]")
+
+
+def _failed_proc_assertions(tmp_path: Path, *changes: tuple) -> set[str]:
+    """Names smoke.mjs fails for a healthy Chromium process tree with `changes` applied."""
+    tree: dict[int, tuple[str, dict[str, str]]] = {
+        1: ("timeout -k 5 90 node /probe/smoke.mjs /out", {}),
+        7: ("node /probe/smoke.mjs /out", {"PPid": "1"}),
+        20: ("/usr/lib/chromium/chromium --headless=new", {"PPid": "7"}),
+        # Chromium starts this one, with this switch, on every healthy run.
+        21: ("/usr/lib/chromium/chromium --type=zygote --no-zygote-sandbox", {}),
+        22: (
+            "/usr/lib/chromium/chromium --type=zygote",
+            {"userns": "nested", "CapPrm": SYS_CHROOT, "CapEff": SYS_CHROOT},
+        ),
+        23: ("/usr/lib/chromium/chromium --type=renderer", {"userns": "nested"}),
+        24: ("", {"State": "Z (zombie)"}),
+    }
+    for pid, argv, over in changes:
+        old_argv, old = tree.get(pid, ("", {}))
+        tree[pid] = (old_argv if argv is None else argv, {**old, **over})
+    proc = tmp_path / "proc"
+    for pid, (argv, over) in tree.items():
+        _fake_process(proc, pid, argv, **over)
+    script = (
+        f"import {{ inspectProcs, procAssertions }} from {json.dumps(bh.SMOKE.as_uri())};"
+        f"const seen = inspectProcs(20, {json.dumps(str(proc))}, '7');"
+        "console.log(JSON.stringify(procAssertions(seen)));"
+    )
+    run = subprocess.run(
+        [str(shutil.which("node")), "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, run.stderr
+    assertions = json.loads(run.stdout)
+    assert {a["name"] for a in assertions} <= set(bh.REQUIRED_ASSERTIONS)
+    return {a["name"] for a in assertions if not a["ok"]}
+
+
+@needs_node
+def test_proc_assertions_accept_a_healthy_process_tree(tmp_path):
+    assert _failed_proc_assertions(tmp_path) == set()
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("change", "failed"),
+    [
+        # Nested processes: every set they hold counts, not only the effective one.
+        ((22, None, {"CapPrm": ALL_CAPS}), "nested_caps_only_sys_chroot_bit21"),
+        ((22, None, {"CapInh": ALL_CAPS}), "nested_caps_only_sys_chroot_bit21"),
+        ((22, None, {"CapAmb": ALL_CAPS}), "nested_caps_only_sys_chroot_bit21"),
+        ((23, None, {"CapPrm": SYS_CHROOT}), "renderers_nested_zero_caps"),
+        ((20, None, {"CapPrm": SYS_CHROOT}), "container_userns_procs_zero_caps"),
+        *(
+            ((pid, f"chromium {kind} {flag}", {}), "no_bypass_flag_in_any_argv")
+            for pid, kind, flag in [
+                (20, "", "--no-sandbox"),
+                (20, "", "--disable-gpu-sandbox"),
+                (20, "", "--disable-landlock-sandbox"),
+                (20, "", "-disable-landlock-sandbox"),
+                (20, "", "--no-zygote-sandbox"),
+                (23, "--type=renderer", "--no-zygote-sandbox"),
+                (21, "--type=zygote --no-zygote-sandbox", "--disable-gpu-sandbox"),
+            ]
+        ),
+        # Processes not named after Chromium are held to the same assertions.
+        ((30, "/tmp/helper", {"Uid": "0\t0\t0\t0"}), "all_uid_gid_1000"),
+        ((30, "/proc/self/exe --no-sandbox", {}), "no_bypass_flag_in_any_argv"),
+        ((30, "", {}), "every_proc_has_argv"),
+    ],
+)
+def test_proc_assertions_reject(tmp_path, change, failed):
+    assert _failed_proc_assertions(tmp_path, change) == {failed}
+
+
 def test_smoke_script_never_disables_the_sandbox():
     text = bh.SMOKE.read_text()
     launch = text[
@@ -181,6 +340,9 @@ def test_smoke_script_never_disables_the_sandbox():
         "--no-sandbox",
         "--disable-setuid-sandbox",
         "--disable-namespace-sandbox",
+        "--disable-gpu-sandbox",
+        "--no-zygote-sandbox",
+        "--disable-landlock-sandbox",
     ):
         assert flag not in launch
     assert "/home/" not in text
@@ -445,6 +607,46 @@ def test_stuck_kill_still_removes_and_writes_the_receipt(tmp_path, monkeypatch):
     assert proc.killed and [c[0] for c in calls].count("rm") == 1
     receipt = json.loads((out / "receipt.json").read_text())
     assert receipt["timed_out"] is True and "kill" in receipt["cleanup_errors"][0]
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_a_stop_signal_removes_the_container_and_writes_the_receipt(tmp_path, sig):
+    """A real runner process: the fake client signals it mid-run, then again during cleanup."""
+    calls, out = tmp_path / "calls", tmp_path / "out"
+    docker = tmp_path / "docker.sh"
+    docker.write_text(
+        f"""echo "$*" >> {calls}
+case $1 in
+  image) echo {IMAGE} ;;
+  run) kill -{int(sig)} $PPID; exec sleep 60 ;;
+  kill) kill -{int(sig)} $PPID ;;
+esac
+"""
+    )
+    # Started through sh, since the temporary directory may be mounted noexec.
+    runner = f"""
+import signal, subprocess, sys
+import browser_helper_smoke as bh
+signal.signal({int(sig)}, signal.SIG_DFL)
+popen = subprocess.Popen
+subprocess.Popen = lambda a, **k: popen(["/bin/sh", {str(docker)!r}, *a[1:]], **k)
+bh.require_host_uid_1000 = lambda: None
+sys.exit(bh.main(["run", "--image", {IMAGE!r}, "--out", {str(out)!r}]))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", runner],
+        env={**os.environ, "PYTHONPATH": str(Path(bh.__file__).parent)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1 and f"interrupted by {sig.name}" in proc.stderr
+    lines = calls.read_text().splitlines()
+    name = lines[1].split()[1].removeprefix("--name=")
+    assert lines[2:] == [f"kill {name}", f"rm -f {name}"]
+    receipt = json.loads((out / "receipt.json").read_text())
+    assert receipt["status"] == "fail" and sig.name in receipt["error"]
+    assert receipt["cleanup_errors"] == []
 
 
 def test_receipt_records_timeout(tmp_path, monkeypatch):

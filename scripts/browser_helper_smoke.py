@@ -23,6 +23,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -82,44 +83,38 @@ SERVED_DOWNLOAD = b"ARGUS_DOWNLOAD_SMOKE\n" * 50  # the bytes smoke.mjs serves
 SERVED_SHA256 = hashlib.sha256(SERVED_DOWNLOAD).hexdigest()
 RECEIPT_TAIL = 65536
 
-# Options the container must have, and values it must never have.
+# Every `docker run` option, one token each and each exactly once: docker lets a later option override
+# an earlier one and spells most of them several ways, so anything not listed here is refused.
 REQUIRED_ARGV = (
+    "--rm",
+    "--label=argus.browser-helper-smoke=1",
+    "--pull=never",
     "--user=1000:1000",
     "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    f"--security-opt=seccomp={CANDIDATE}",
+    "--security-opt=apparmor=docker-default",
     "--network=none",
     "--read-only",
     "--ipc=private",
-    "--pull=never",
-    "--security-opt=no-new-privileges",
-    "--security-opt=apparmor=docker-default",
+    "--tmpfs=/tmp:rw,exec,nosuid,size=512m",
+    "--shm-size=1024m",
     "--memory=2g",
     "--memory-swap=2g",
     "--pids-limit=512",
     "--cpus=2",
     "--ulimit=core=0",
-    "--shm-size=1024m",
-    "--tmpfs=/tmp:rw,exec,nosuid,size=512m",
-    INNER_COMMAND,
+    "--env=HOME=/tmp/home",
+    "--env=XDG_CONFIG_HOME=/tmp/config",
+    f"--volume={SMOKE}:/probe/smoke.mjs:ro",
+    "--entrypoint=/bin/sh",
 )
-FORBIDDEN_ARGV = (
-    "--privileged",
-    "--cap-add",
-    "--device",
-    "--pid=host",
-    "--ipc=host",
-    "--network=host",
-    "--userns=host",
-    "seccomp=unconfined",
-    "apparmor=unconfined",
-    "systempaths=unconfined",
-    "label=disable",
-    "SYS_ADMIN",
-    "--no-sandbox",
-    "--disable-setuid-sandbox",
-    "--disable-namespace-sandbox",
-    "--disable-seccomp-filter-sandbox",
-    "/var/run/docker.sock",
+# The two options that differ per run, also exactly once each.
+PER_RUN_ARGV = (
+    re.compile(r"--name=argus-browser-smoke-[0-9a-f]{16}"),
+    re.compile(r"--volume=/(?![^:]*docker\.sock)[^:,\n\0]+:/out:rw"),
 )
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 class HelperError(Exception):
@@ -253,47 +248,41 @@ def prepare_out_dir(path: str, repo_root: Path = ROOT) -> Path:
     return resolved
 
 
-def docker_argv(
-    image: str, out_dir: Path, name: str, seccomp: Path = CANDIDATE
-) -> list[str]:
+def docker_argv(image: str, out_dir: Path, name: str) -> list[str]:
     """The `docker run` command. Pure, so tests can inspect every flag."""
     check_image(image)
     if not NAME_RE.fullmatch(name):
         raise HelperError(f"bad container name {name!r}")
-    mounts = {"smoke": SMOKE.resolve(), "seccomp": seccomp.resolve(), "out": out_dir}
-    if any(set(str(p)) & set(":,\n\0") for p in mounts.values()):
+    if any(set(str(p)) & set(":,\n\0") for p in (SMOKE, CANDIDATE, out_dir)):
         raise HelperError(
             "paths used in mounts must not contain ':' ',' or control characters"
         )
     return [
-        "docker", "run", "--rm", f"--name={name}", "--label=argus.browser-helper-smoke=1",
-        "--pull=never",
-        "--user=1000:1000", "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
-        f"--security-opt=seccomp={mounts['seccomp']}",
-        "--security-opt=apparmor=docker-default",
-        "--network=none", "--read-only", "--ipc=private",
-        "--tmpfs=/tmp:rw,exec,nosuid,size=512m", "--shm-size=1024m",
-        "--memory=2g", "--memory-swap=2g", "--pids-limit=512", "--cpus=2", "--ulimit=core=0",
-        "-e", "HOME=/tmp/home", "-e", "XDG_CONFIG_HOME=/tmp/config",
-        "-v", f"{mounts['smoke']}:/probe/smoke.mjs:ro",
-        "-v", f"{out_dir}:/out:rw",
-        "--entrypoint=/bin/sh", image, "-c", INNER_COMMAND,
+        "docker", "run", f"--name={name}", f"--volume={out_dir}:/out:rw",
+        *REQUIRED_ARGV,
+        image, "-c", INNER_COMMAND,
     ]  # fmt: skip
 
 
 def assert_hardened(argv: list[str]) -> None:
-    """Refuse an argv missing a required protection or carrying a forbidden one."""
-    missing = [a for a in REQUIRED_ARGV if a not in argv]
+    """Refuse an argv that is not exactly the hardened shape: nothing missing, nothing added."""
+    missing = [a for a in (*REQUIRED_ARGV, INNER_COMMAND) if a not in argv]
     if missing:
         raise HelperError(f"hardening missing: {missing}")
-    bad = [f for f in FORBIDDEN_ARGV if any(f in a for a in argv)]
-    if bad:
-        raise HelperError(f"forbidden option present: {bad}")
-    if not any(
-        a.startswith("--security-opt=seccomp=") and a.endswith(".json") for a in argv
-    ):
-        raise HelperError("a seccomp profile file is required")
+    options, command = argv[2:-3], argv[-3:]
+    for option in REQUIRED_ARGV:
+        if option in options:
+            options.remove(option)
+    for pattern in PER_RUN_ARGV:
+        found = next((o for o in options if pattern.fullmatch(o)), None)
+        if found is None:
+            raise HelperError(f"hardening missing: {pattern.pattern}")
+        options.remove(found)
+    if options:
+        raise HelperError(f"forbidden or repeated option present: {options}")
+    if argv[:2] != ["docker", "run"] or command[1:] != ["-c", INNER_COMMAND]:
+        raise HelperError("forbidden command: only the bounded smoke may run")
+    check_image(command[0])
 
 
 # ---------------------------------------------------------------- output checks
@@ -371,7 +360,8 @@ def run_smoke(image: str, out: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
     """Run the smoke in a disposable container; the container is always removed afterwards.
 
     `receipt.json` in the output directory records argv, resolved image ID, return code, bounded
-    stdout/stderr and the timeout outcome, whether the run passes or fails.
+    stdout/stderr and the timeout outcome, whether the run passes or fails. SIGINT, SIGTERM and
+    SIGHUP count as an interrupt: the run fails and is cleaned up like any other failure.
     """
     timeout = check_timeout(timeout)
     require_host_uid_1000()
@@ -401,10 +391,31 @@ def run_smoke(image: str, out: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
         "status": "fail",
         "error": None,
     }
-    proc = subprocess.Popen(
-        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-    )
+    proc: subprocess.Popen[str] | None = None
+    interrupted: list[str] = []
+    # A signal the caller already ignores (nohup) stays ignored.
+    previous = {
+        s: h for s in STOP_SIGNALS if (h := signal.getsignal(s)) != signal.SIG_IGN
+    }
+
+    def ignore_signals() -> None:
+        for s in previous:
+            signal.signal(s, signal.SIG_IGN)
+
+    def on_signal(signum: int, _frame: object) -> None:
+        ignore_signals()  # a second one must not cut the cleanup short
+        interrupted.append(f"interrupted by {signal.Signals(signum).name}")
+        if proc is not None:  # else the client is still starting; checked right after
+            raise HelperError(interrupted[0])
+
     try:
+        for s in previous:
+            signal.signal(s, on_signal)
+        proc = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        if interrupted:
+            raise HelperError(interrupted[0])
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -421,25 +432,31 @@ def run_smoke(image: str, out: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
         receipt["status"] = "pass"
         return result
     except BaseException as e:
-        receipt["error"] = f"{type(e).__name__}: {e}"[:1000]
+        receipt.update(status="fail", error=f"{type(e).__name__}: {e}"[:1000])
         raise
     finally:
+        ignore_signals()
         # Only the uniquely named container this call started.
         errors = []
-        if proc.poll() is None:
-            errors.append(_cleanup("kill", name))
-            proc.kill()
-        try:
-            stdout, stderr = proc.communicate()
-        except ValueError:
-            stdout = stderr = ""
-        if receipt["returncode"] is None:
-            receipt.update(
-                returncode=proc.returncode, stdout=_tail(stdout), stderr=_tail(stderr)
-            )
-        errors.append(_cleanup("rm", "-f", name))
+        if proc is not None:
+            if proc.poll() is None:
+                errors.append(_cleanup("kill", name))
+                proc.kill()
+            try:
+                stdout, stderr = proc.communicate()
+            except ValueError:
+                stdout = stderr = ""
+            if receipt["returncode"] is None:
+                receipt.update(
+                    returncode=proc.returncode,
+                    stdout=_tail(stdout),
+                    stderr=_tail(stderr),
+                )
+            errors.append(_cleanup("rm", "-f", name))
         receipt["cleanup_errors"] = [e for e in errors if e]
         (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=2))
+        for s, handler in previous.items():
+            signal.signal(s, handler)
 
 
 def main(argv: list[str] | None = None) -> int:
