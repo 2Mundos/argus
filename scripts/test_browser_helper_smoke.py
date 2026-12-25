@@ -524,6 +524,30 @@ def test_verify_output_rejects_non_png_and_symlinks(tmp_path):
         bh.verify_output(_good_output_again)
 
 
+@pytest.mark.parametrize("name", ["result.json", "downloads/extra"])
+def test_verify_output_rejects_a_fifo_without_waiting_on_it(tmp_path, name):
+    _good_output(tmp_path)
+    fifo = tmp_path / name
+    fifo.unlink(missing_ok=True)
+    os.mkfifo(fifo)
+    # A writer, so that code which does open the FIFO fails here instead of hanging the suite.
+    with subprocess.Popen(["/bin/sh", "-c", 'echo {} > "$0"', str(fifo)]) as writer:
+        try:
+            with pytest.raises(bh.HelperError, match="special file"):
+                bh.verify_output(tmp_path)
+            with pytest.raises(bh.HelperError, match="special file"):
+                bh.read_artefact(fifo)  # also when it appears after the directory scan
+        finally:
+            writer.kill()
+
+
+def test_verify_output_bounds_what_it_reads(tmp_path):
+    _good_output(tmp_path)
+    os.truncate(tmp_path / "result.json", bh.MAX_ARTEFACT_BYTES + 1)  # sparse
+    with pytest.raises(bh.HelperError, match="larger than"):
+        bh.verify_output(tmp_path)
+
+
 # -------------------------------------------------------------------- lifecycle
 
 
@@ -570,6 +594,51 @@ def test_timeout_kills_and_removes_only_the_named_container(tmp_path, monkeypatc
         "argus-browser-smoke-"
     )
     assert removes[0][1] == "-f"
+
+
+REFUSED = "Error response from daemon: permission denied"
+
+
+@pytest.mark.parametrize(
+    ("command", "stderr", "reported"),
+    [
+        ("kill", REFUSED, True),
+        ("rm", REFUSED, True),
+        ("rm", "Error: No such container: x", False),  # `--rm` was faster
+    ],
+)
+def test_a_failing_cleanup_command_is_reported(
+    tmp_path, monkeypatch, capsys, command, stderr, reported
+):
+    calls = _patch_docker(monkeypatch, _FakeProc(hang=True))
+    working = bh._docker
+
+    def failing(*args, timeout=30):
+        done = working(*args, timeout=timeout)
+        if args[0] == command:
+            done.returncode, done.stderr = 1, stderr
+        return done
+
+    monkeypatch.setattr(bh, "_docker", failing)
+    out = tmp_path / "out"
+    assert (
+        bh.main(["run", "--image", IMAGE, "--out", str(out), "--timeout", "0.01"]) == 1
+    )
+    assert [c[0] for c in calls] == ["image", "kill", "rm"]
+    receipt = json.loads((out / "receipt.json").read_text())
+    printed = capsys.readouterr().err
+    assert "removed" not in printed + receipt["error"]
+    container = calls[-1][-1]
+    if reported:
+        [error] = receipt["cleanup_errors"]
+        assert (
+            stderr in error
+            and container in error
+            and error.startswith(f"docker {command}")
+        )
+        assert f"WARNING: cleanup `docker {command}" in printed and stderr in printed
+    else:
+        assert receipt["cleanup_errors"] == [] and "WARNING" not in printed
 
 
 def test_nonzero_exit_fails_and_still_removes(tmp_path, monkeypatch):
@@ -657,6 +726,56 @@ def test_receipt_records_timeout(tmp_path, monkeypatch):
     receipt = json.loads((out / "receipt.json").read_text())
     assert receipt["timed_out"] is True and receipt["timeout_s"] == 0.01
     assert receipt["status"] == "fail"
+
+
+@pytest.mark.parametrize("planted", ["symlink", "fifo"])
+def test_receipt_replaces_what_the_container_planted(tmp_path, monkeypatch, planted):
+    out, victim = tmp_path / "out", tmp_path / "victim"
+    victim.write_text("precious")
+    readers = []
+
+    class Planting(_FakeProc):
+        def communicate(self, timeout=None):
+            path = out / "receipt.json"
+            if timeout is not None and planted == "symlink":
+                path.symlink_to(victim)
+            elif timeout is not None:
+                os.mkfifo(path)
+                # A reader, so that code which opens the FIFO fails here instead of hanging.
+                readers.append(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+            return super().communicate(timeout)
+
+    _patch_docker(monkeypatch, Planting(hang=False, rc=3))
+    with pytest.raises(bh.HelperError, match="exited 3"):
+        bh.run_smoke(IMAGE, str(out))
+    for fd in readers:
+        os.close(fd)
+    assert victim.read_text() == "precious"
+    receipt = out / "receipt.json"
+    assert receipt.is_file() and not receipt.is_symlink()
+    assert json.loads(receipt.read_text())["returncode"] == 3
+    assert [p.name for p in out.iterdir()] == ["receipt.json"]
+
+
+@pytest.mark.parametrize(("rc", "error"), [(3, "exited 3"), (0, "not written")])
+def test_an_unwritable_receipt_fails_the_run_and_keeps_its_error(
+    tmp_path, monkeypatch, capsys, rc, error
+):
+    out = tmp_path / "out"
+
+    class Planting(_FakeProc):
+        def communicate(self, timeout=None):
+            (out / "receipt.json").mkdir(exist_ok=True)
+            return super().communicate(timeout)
+
+    _patch_docker(monkeypatch, Planting(hang=False, rc=rc))
+    monkeypatch.setattr(bh, "verify_output", lambda d: {"assertions": []})
+    handler = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(bh.HelperError, match=error):
+        bh.run_smoke(IMAGE, str(out))
+    assert "receipt.json not written" in capsys.readouterr().err
+    assert signal.getsignal(signal.SIGTERM) == handler
+    assert [p.name for p in out.iterdir()] == ["receipt.json"]
 
 
 def test_receipt_records_pass(tmp_path, monkeypatch):

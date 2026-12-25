@@ -64,6 +64,12 @@ Related: [codex-sandbox-profile](codex-sandbox-profile.spec.md),
    artefacts independently of the script's own verdict: every required assertion
    present exactly once and `true`, a PNG whose hash matches, and a download whose
    hash equals the known served constant (not the hash the smoke reports).
+   The container controls what sits in that directory, so the host never follows or
+   waits on it: a symlink, FIFO or other special file fails the check, and each file
+   is opened without following a link or blocking and read up to 64 MiB. The receipt
+   is a new file renamed over `receipt.json`, which replaces a planted symlink or FIFO
+   without opening it. A receipt that cannot be written is a warning on stderr and
+   fails the run.
    `receipt.json` in the output directory records the docker argv, requested and
    resolved image ID, return code, bounded stdout/stderr, timeout outcome,
    cleanup errors and status, also on failure. Receipts hold machine-local IDs, so keep them in
@@ -96,8 +102,11 @@ Related: [codex-sandbox-profile](codex-sandbox-profile.spec.md),
    SIGTERM or SIGHUP: how the operator's shell, service manager or closed terminal stops
    the command must not decide whether the container outlives it. On timeout, error or
    interrupt the run exits 1, and only that container is killed and `docker rm -f`ed; nothing is matched
-   by name pattern. A failed or hung cleanup command is reported and does not skip
-   the next one or the receipt.
+   by name pattern. A cleanup command that exits non-zero, cannot start or hangs is
+   reported, on stderr and in the receipt's `cleanup_errors`, and does not skip the
+   next one or the receipt. The one exception is `rm -f` answering "No such
+   container": `--rm` was faster and nothing is left. The run never states that the
+   container was removed.
 
 # 4. Open Questions
 
@@ -137,7 +146,8 @@ python3 scripts/browser_helper_smoke.py run --image <sha256:id> --out /abs/fresh
 - Commands: `uv run pytest -q -p no:cacheprovider scripts/test_browser_helper_smoke.py`;
   `python3 scripts/browser_helper_smoke.py run …` (needs Docker).
 - Verified: derivation, one-rule check, the exact option set, image, timeout and
-  output-directory rules, output rejection, timeout and signal cleanup (fake docker)
+  output-directory rules, output rejection, planted symlinks and FIFOs, failed, timeout
+  and signal cleanup (fake docker)
   and the per-process assertions (fake `/proc` tree) at unit level; on 2026-11-09, real runs on Docker 29.5.2 with
   Chromium 156 passing the then 18 assertions with the candidate and failing closed
   with the baseline. Unit tests run `smoke.mjs` itself only up to a failed browser
