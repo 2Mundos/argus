@@ -14,7 +14,7 @@
     "smoke.mjs": {
       "file": "smoke.mjs",
       "original_sha256": "bbd95b7b72d3d0edd5c929944de7933aec8392ef1856845ef1e978a2732e35b1",
-      "adapted": "fail-closed error and deadline handling; strict /proc reads (a live process that cannot be inspected fails the run, only a vanished one is skipped); all four Uid/Gid fields must be 1000; launch argv assertion; outer-userns assertion renamed outer_userns_map_recorded because it only records the map; no machine-local paths"
+      "adapted": "fail-closed error and deadline handling; strict /proc reads (every live process except the smoke and its ancestors is inspected, one that cannot be inspected fails the run, only an exited one is skipped); all capability sets and more bypass flags checked; all four Uid/Gid fields must be 1000; launch argv assertion; outer-userns assertion renamed outer_userns_map_recorded because it only records the map; no machine-local paths"
     },
     "run_smoke.sh": {
       "original_sha256": "dcdd2499c3c6918d8fb993937cada65ca3c5992d6ad6438b80dec340d127123b",

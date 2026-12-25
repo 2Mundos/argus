@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-09
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 
 # Browser-helper validation assets (isolated Chromium)
@@ -51,7 +51,10 @@ Related: [codex-sandbox-profile](codex-sandbox-profile.spec.md),
    `--ulimit core=0`, 90 s inside the container and a finite outside timeout in
    (0, 600] s (default 150). `--pull=never`. No sandbox-disabling
    flag, no `unconfined`, no privileged mode, no `SYS_ADMIN`.
-   `assert_hardened` refuses an argv that lacks any of these or adds a forbidden one.
+   `assert_hardened` accepts only that exact option set: each option once, in one
+   spelling, with the shipped candidate as the seccomp profile and HOME and
+   `XDG_CONFIG_HOME` on the `/tmp` tmpfs. A missing, repeated or any other option is
+   refused, because docker lets a later option override an earlier one.
 2. **Image.** Required, never defaulted, and only an image ID or `name@sha256:digest`
    (tags move). It must already exist locally.
 3. **Output.** A fresh absolute directory outside the repository, mode `0700`,
@@ -67,18 +70,32 @@ Related: [codex-sandbox-profile](codex-sandbox-profile.spec.md),
    scratch, never in git.
 4. **Fail closed.** `smoke.mjs` writes `all_pass=false` and exits 3 on any exception,
    including one raised outside its main flow (such as a failed browser spawn), or
-   after an 80 s deadline. Assertions: DOM and JS result, PNG screenshot and hash,
+   after an 80 s deadline. If the output directory is not writable, `result.json` cannot
+   exist; the exit status is still 3 and `ALL_PASS=false` is on stdout, which the
+   receipt keeps. Assertions: DOM and JS result, PNG screenshot and hash,
    download hash, `chrome://sandbox` "adequately sandboxed" with the Namespace layer,
-   and for every Chromium process its full argv (no bypass flag), all four
+   and for every process its full argv (no bypass flag), all four
    Uid/Gid fields 1000,
-   `docker-default (enforce)`, NoNewPrivs 1, Seccomp 2, namespaces and capabilities
-   (container-level processes hold none; the only non-zero set is `CAP_SYS_CHROOT`
-   inside Chromium's own single-uid user namespace; renderers hold none). The
+   `docker-default (enforce)`, NoNewPrivs 1, Seccomp 2, namespaces and capabilities.
+   "Every process" is every live one in the container, whatever its name, except the
+   smoke itself and its ancestors (the `timeout` wrapper), whose pids are recorded.
+   The bypass flags are `--no-sandbox`, `--no-zygote-sandbox` and
+   `--disable-{setuid,namespace,seccomp-filter,gpu,landlock}-sandbox`. Only a
+   `--type=zygote` process may carry `--no-zygote-sandbox`: Chromium starts its second
+   zygote with it on every run, and the launch and browser argv are checked for it.
+   Container-level processes have all five capability sets empty. Inside Chromium's own
+   single-uid user namespace the inheritable, permitted, effective and ambient sets are
+   empty or exactly `CAP_SYS_CHROOT`, and empty for renderers; the bounding set there is
+   recorded, not asserted, because the kernel fills it for every new user namespace and
+   it grants nothing by itself. The
    outer user-namespace maps are recorded but no property of them is asserted. A live
    process whose `/proc` files cannot be read fails the run
-   (`all_live_procs_inspected`); only a process that has exited is skipped.
-5. **Lifecycle.** The container has a unique name and a label. On timeout, error or
-   interrupt only that container is killed and `docker rm -f`ed; nothing is matched
+   (`all_live_procs_inspected`); only a process that has exited (or is a zombie) is
+   skipped.
+5. **Lifecycle.** The container has a unique name and a label. An interrupt is SIGINT,
+   SIGTERM or SIGHUP: how the operator's shell, service manager or closed terminal stops
+   the command must not decide whether the container outlives it. On timeout, error or
+   interrupt the run exits 1, and only that container is killed and `docker rm -f`ed; nothing is matched
    by name pattern. A failed or hung cleanup command is reported and does not skip
    the next one or the receipt.
 
@@ -119,11 +136,11 @@ python3 scripts/browser_helper_smoke.py run --image <sha256:id> --out /abs/fresh
 
 - Commands: `uv run pytest -q -p no:cacheprovider scripts/test_browser_helper_smoke.py`;
   `python3 scripts/browser_helper_smoke.py run …` (needs Docker).
-- Verified: derivation, one-rule check, hardening flags (including tmpfs, shm and
-  core limits), image, timeout and output-directory rules, output rejection and
-  timeout cleanup at unit level; on 2026-11-09, real runs on Docker 29.5.2 with
+- Verified: derivation, one-rule check, the exact option set, image, timeout and
+  output-directory rules, output rejection, timeout and signal cleanup (fake docker)
+  and the per-process assertions (fake `/proc` tree) at unit level; on 2026-11-09, real runs on Docker 29.5.2 with
   Chromium 156 passing the then 18 assertions with the candidate and failing closed
-  with the baseline. Unit tests run `smoke.mjs` only up to a failed browser spawn
-  (skipped without Node); its 19 assertions are exercised by the CI job above. The
+  with the baseline. Unit tests run `smoke.mjs` itself only up to a failed browser
+  spawn (skipped without Node); its 19 assertions are exercised by the CI job above. The
   source evidence's earlier 17/17 replay is historical, not proof.
 - Not verified: everything listed under Open items.
