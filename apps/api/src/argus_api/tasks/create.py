@@ -163,6 +163,10 @@ async def _create_task(
             )
     elif as_worker is not None:
         raise ForbiddenError("workers may only create subtasks (set parent_id)")
+    if body.goal_spec_update_version is not None:
+        from argus_api.goals.service import prepare_spec_update
+
+        body = await prepare_spec_update(tx.conn, body)
     own_pins = body.knowledge
     kind = await kinds.get_kind(tx.conn, body.kind)
     body = _apply_kind_defaults(body, kind)
@@ -266,6 +270,11 @@ async def _create_task(
             int(body.allow_noop),
         ),
     )
+    if body.goal_spec_update_version is not None:
+        await tx.conn.execute(
+            "UPDATE goals SET spec_update_task_id = ? WHERE id = ?",
+            (task_id, body.goal_id),
+        )
     await tx.conn.executemany(
         "INSERT INTO task_knowledge (task_id, page_id) VALUES (?, ?)",
         [(task_id, p) for p in dict.fromkeys(body.knowledge)],

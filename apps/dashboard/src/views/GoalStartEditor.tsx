@@ -87,6 +87,10 @@ export function GoalStartEditor({
 }) {
   const criteriaEditor = (
     <>
+      <p className="muted small">
+        Define verifiable outcomes here. In Automatic mode the orchestrator groups related outcomes
+        and plans tasks by dependency.
+      </p>
       <div className="goal-criteria-editor">
         {criteria.map((c, idx) => (
           <div key={c.key} className="goal-criterion-edit">

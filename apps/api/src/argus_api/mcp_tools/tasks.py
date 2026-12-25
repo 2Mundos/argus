@@ -409,6 +409,7 @@ async def create_task(
     deliverable: Deliverable | None = None,
     budget_usd: float | None = None,
     goal_id: str | None = None,
+    goal_spec_update_version: int | None = None,
     goal_criterion_ids: list[str] | None = None,
     idempotency_key: str | None = None,
 ) -> dict:
@@ -450,6 +451,8 @@ async def create_task(
         body["deliverable"] = deliverable.value
     if budget_usd is not None:
         body["budget_usd"] = budget_usd
+    if goal_spec_update_version is not None:
+        body["goal_spec_update_version"] = goal_spec_update_version
     if goal_id is not None:
         body["goal_id"] = goal_id
     if goal_criterion_ids is not None:

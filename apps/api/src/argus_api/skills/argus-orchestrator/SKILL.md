@@ -145,29 +145,26 @@ checkpointed by the channel; unpublished work may exist only on that worker:
 
 ## Goals
 
-Inspect active Automatic goals with get_goal; dispatch open criteria via
-create_task (goal_id, goal_criterion_ids) and wait while tasks run; attach typed
-evidence and verify/reject via review_goal_criterion (no bare summaries or
-human_only); escalate or complete via manage_goal.
+Inspect active Automatic goals with get_goal. Group related criteria, split large
+outcomes and sequence dependencies via create_task
+(goal_id, goal_criterion_ids). Wait for tasks. Use review_goal_criterion with
+typed evidence, never bare summaries or human_only verdicts. For required
+spec_update_status, create_task with title, project, goal_id and goal_spec_update_version
+(current version). Investigate failures and escalate blockers via manage_goal.
+Require merged before completing a spec goal.
 
 ## Creating and routing work
 
-Split large goals into tasks one worker can finish and one reviewer can verify.
-On `create_task`, include a self-contained `spec` (goal, context, constraints,
-out of scope), checkable `acceptance` items, relevant `knowledge` page ids
-(`search_knowledge`), and leave model/account pins unset unless required
-(pinning disables fallback).
+Scope each task for one worker and reviewer. Include a self-contained `spec`
+(goal, context, constraints, exclusions), checkable `acceptance` and relevant
+`knowledge` IDs from `search_knowledge`. Avoid pins that disable fallback.
 
 ### Repository work and task inputs
 
-- Read `get_project_repository(project)` rather than asking the user for a URL
-  Argus already stores. `checkout_project_repository(project, ref?)` only starts
-  a checkout task—follow it with `get_task`.
-- Configured project repositories are checked out read-only automatically; pool
-  `ARGUS_CAPABILITIES` say what a pool *can* serve, not what a task *may* do.
-  Before creating a task, confirm the project has a repository configured and a
-  pool advertises every required capability:
-  - Read tree / local checks: no extra capability.
+- Verify `get_project_repository(project)` and pool `ARGUS_CAPABILITIES` before
+  dispatch. Track `checkout_project_repository(project, ref?)` via `get_task`.
+  Automatic checkouts permit reads and local checks. Request task capabilities
+  explicitly for writes and shared inputs.
   - Commit / push / PR (`branch`, `pr_*` deliverables): `repository:write`.
   - Shared input files: `task-inputs` capability.
 - For small extra inputs (logs, notes), call

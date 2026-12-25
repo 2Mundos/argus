@@ -222,7 +222,7 @@ export function GoalDetail({
       !["succeeded", "failed", "cancelled"].includes(t.task_state ?? ""),
   );
   const allVerified = criteria.length > 0 && criteria.every((c) => c.status === "verified");
-  const canComplete =
+  const readyForFinalStep =
     (goal.state === "active" || goal.state === "paused") &&
     allVerified &&
     nonTerminalLaunched.length === 0;
@@ -366,25 +366,54 @@ export function GoalDetail({
               Resume
             </button>
           )}
-          {canComplete && (
-            <button
-              type="button"
-              className="primary"
-              disabled={busy}
-              onClick={() =>
-                runAction("Goal completed.", () =>
-                  call(
-                    api.POST("/api/goals/{goal_id}/complete", {
-                      params: { path: { goal_id: goal.id } },
-                      body: { expected_version: goal.version },
-                    }),
-                  ),
-                )
-              }
-            >
-              Complete goal
-            </button>
-          )}
+          {readyForFinalStep &&
+            goal.source.kind === "spec" &&
+            (goal.spec_update_status === "required" || goal.spec_update_status === "failed") && (
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() =>
+                  runAction("Source spec update dispatched.", () =>
+                    call(
+                      api.POST("/api/tasks", {
+                        body: {
+                          project: goal.project,
+                          title: "Update source spec",
+                          goal_id: goal.id,
+                          goal_spec_update_version: goal.version,
+                        },
+                      }),
+                    ),
+                  )
+                }
+              >
+                {goal.spec_update_status === "failed"
+                  ? "Retry spec update"
+                  : "Create spec update task"}{" "}
+                (merged PR required)
+              </button>
+            )}
+          {readyForFinalStep &&
+            (goal.source.kind !== "spec" || goal.spec_update_status === "merged") && (
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() =>
+                  runAction("Goal completed.", () =>
+                    call(
+                      api.POST("/api/goals/{goal_id}/complete", {
+                        params: { path: { goal_id: goal.id } },
+                        body: { expected_version: goal.version },
+                      }),
+                    ),
+                  )
+                }
+              >
+                Complete goal
+              </button>
+            )}
           {!closed && (
             <button type="button" disabled={busy} onClick={() => togglePanel("cancel")}>
               Cancel goal
@@ -896,24 +925,26 @@ export function GoalDetail({
                 <span className="muted small">
                   {t.provenance === "launched_by_goal" ? "created for this goal" : "linked"}
                 </span>
-                {!closed && (
-                  <button
-                    type="button"
-                    className="link small"
-                    disabled={busy}
-                    onClick={() =>
-                      runAction("Task unlinked.", () =>
-                        call(
-                          api.DELETE("/api/goals/{goal_id}/tasks/{task_id}", {
-                            params: { path: { goal_id: goal.id, task_id: t.task_id } },
-                          }),
-                        ),
-                      )
-                    }
-                  >
-                    Unlink
-                  </button>
-                )}
+                {!closed &&
+                  (goal.spec_update_task_id !== t.task_id ||
+                    goal.spec_update_status !== "pending") && (
+                    <button
+                      type="button"
+                      className="link small"
+                      disabled={busy}
+                      onClick={() =>
+                        runAction("Task unlinked.", () =>
+                          call(
+                            api.DELETE("/api/goals/{goal_id}/tasks/{task_id}", {
+                              params: { path: { goal_id: goal.id, task_id: t.task_id } },
+                            }),
+                          ),
+                        )
+                      }
+                    >
+                      Unlink
+                    </button>
+                  )}
               </li>
             ))}
           </ul>
@@ -1053,6 +1084,9 @@ export function GoalDetail({
       {goal.final_report && (
         <section className="card goal-section">
           <h4>Final report</h4>
+          {goal.final_report.spec_update_task_id && (
+            <a href={`#tasks/${goal.final_report.spec_update_task_id}`}>Source spec update</a>
+          )}
           <p className="small">
             Completed by <strong>{goal.final_report.completed_by}</strong> on{" "}
             <DateChip at={goal.final_report.completed_at} /> (revision {goal.final_report.revision},{" "}

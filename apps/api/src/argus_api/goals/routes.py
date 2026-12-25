@@ -292,13 +292,22 @@ async def reopen_goal(
 async def complete_goal(
     goal_id: str,
     body: GoalComplete,
+    request: Request,
     db: DbDep,
     caller: CallerDep,
     x_argus_goal_cycle: GoalCycleHeader = None,
 ) -> GoalDetail:
+    verified = await service.verify_spec_delivery(
+        db, request.app.state.pr_checker, goal_id, body, caller
+    )
     async with db.write() as tx:
         return await service.complete_goal(
-            tx, goal_id, body, caller, goal_cycle=x_argus_goal_cycle
+            tx,
+            goal_id,
+            body,
+            caller,
+            verified_spec_task=verified,
+            goal_cycle=x_argus_goal_cycle,
         )
 
 

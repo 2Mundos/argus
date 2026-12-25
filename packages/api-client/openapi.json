@@ -13630,6 +13630,34 @@
             ],
             "title": "Source Path"
           },
+          "spec_update_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "required",
+                  "pending",
+                  "failed",
+                  "merged"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Spec Update Status"
+          },
+          "spec_update_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Spec Update Task Id"
+          },
           "state": {
             "$ref": "#/components/schemas/GoalState"
           },
@@ -14010,6 +14038,17 @@
           },
           "source": {
             "$ref": "#/components/schemas/GoalSource"
+          },
+          "spec_update_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Spec Update Task Id"
           },
           "verdicts": {
             "items": {
@@ -14933,6 +14972,34 @@
               }
             ],
             "title": "Source Path"
+          },
+          "spec_update_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "required",
+                  "pending",
+                  "failed",
+                  "merged"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Spec Update Status"
+          },
+          "spec_update_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Spec Update Task Id"
           },
           "state": {
             "$ref": "#/components/schemas/GoalState"
@@ -30281,6 +30348,18 @@
             ],
             "title": "Goal Id"
           },
+          "goal_spec_update_version": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Goal Spec Update Version"
+          },
           "harness_account": {
             "anyOf": [
               {
@@ -31516,6 +31595,18 @@
               }
             ],
             "title": "Goal Id"
+          },
+          "goal_spec_update_version": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Goal Spec Update Version"
           },
           "harness_account": {
             "anyOf": [
