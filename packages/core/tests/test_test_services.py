@@ -26,7 +26,8 @@ def ts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return module
 
 
-def test_declaration_is_validated(ts) -> None:
+def test_declaration_is_validated(ts, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ARGUS_TASK_ID", raising=False)  # set in a worker's own session
     ok = ts.check_spec(
         {
             "task_id": "t-1",
