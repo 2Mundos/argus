@@ -187,6 +187,6 @@ describe("Accounts with google (Antigravity)", () => {
     ];
     render(<Accounts />);
     expect(await screen.findByRole("dialog", { name: "Sign in with Google" })).toBeTruthy();
-    expect(mock.posts).toEqual([{ renew_account_id: "id-oauth" }]);
+    await waitFor(() => expect(mock.posts).toEqual([{ renew_account_id: "id-oauth" }]));
   });
 });
