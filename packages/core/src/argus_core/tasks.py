@@ -501,6 +501,10 @@ class Usage(BaseModel):
     account_id: str | None = None
 
 
+# The host's diagnostic upload of an attempt (worker lifecycle 3.12.1): not a result.
+STDERR_TAIL_ARTIFACT = "stderr-tail"
+
+
 class TaskResult(BaseModel):
     """The one result envelope every task completes with (3.11)."""
 
@@ -511,7 +515,8 @@ class TaskResult(BaseModel):
     envelope: dict[str, Any] | None = Field(
         default=None, exclude=True
     )  # wire input only
-    artifacts: list[str] = []  # artifact ids uploaded for this task
+    # Artifact ids uploaded for this task; empty: completion lists the attempt's own.
+    artifacts: list[str] = []
     usage: Usage | None = None
     # The worker's claim per checklist item; an item without proof is not done.
     checklist: list[ChecklistReport] = []

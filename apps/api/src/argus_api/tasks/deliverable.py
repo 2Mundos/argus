@@ -429,7 +429,10 @@ async def _missing(
         case Deliverable.ARTIFACT:
             if result.artifacts:
                 return None
-            return "attach an artifact and list it in result.artifacts"
+            return (
+                "attach an artifact in this attempt (`argus-task attach`), or list an"
+                " earlier attempt's artifact id in result.artifacts"
+            )
         case Deliverable.SUBTASKS:
             async with conn.execute(
                 "SELECT 1 FROM tasks WHERE parent_id = ? AND state != 'cancelled'",

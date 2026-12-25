@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-02
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 
 # Task helpers (`argus-task`)
@@ -428,9 +428,9 @@ for engines whose sandbox lets the worker write under the group directory (the c
 `{stored, task_id, attempt, artifact_id, name, role, bytes, sha256, duplicate, renamed,
 request_id}`. `attach` prints it only after checking that task, attempt, request, size
 and SHA-256 are those of the file it sent. A failure prints no stdout and an
-`{"error": {"code", "message"}}` line on stderr. The channel keeps the recorded
-`artifact_id`s for the attempt; completion lists exactly those in `result.artifacts` and
-the worker never types an ID.
+`{"error": {"code", "message"}}` line on stderr. Completion lists the attempt's uploads
+in a `result.artifacts` that names none ([task deliverable 3.4](task-deliverable.spec.md)); the worker
+never types an ID.
 
 **Exit codes** are the table in 3.2: 0 stored; 10 no receipt before the wait (default 20 s,
 `--max` clamped to `ARGUS_TASK_WAIT_MAX_S`; the rerun adopts the pending request); 12
@@ -465,7 +465,7 @@ the channel hashes the spooled copy again. At most 50 requests per attempt.
 only while that claim is current. Another task, another attempt, a late request after the
 attempt ended or completed, a malformed field or a wrong protocol gets an error receipt
 with its code and uploads nothing. A request whose `request_id` or `nonce` is not well
-formed is ignored. Only IDs the channel itself recorded feed `result.artifacts`.
+formed is ignored.
 
 **Missing support.** The status file is absent when the channel predates this feature, no
 attempt is active, or the bridge files are not writable. `attach` then exits 1 with

@@ -508,6 +508,8 @@ why you are here.
 
 - [Dashboard Google sign-ins died after an hour and looked healthy](postmortems/2026-12-25.google-login-refresh.ref.md) —
   the refresh used the wrong OAuth client, and the rejection was reported as a timeout (#843)
+- [Native artifact tasks could never complete](postmortems/2026-12-25.native-artifacts-not-listed.ref.md) —
+  the native worker never listed the attempt's uploads in the result
 - [Native workers dropped the structured data of every completion](postmortems/2026-12-23.native-completion-data-dropped.ref.md) —
   no-op markers and routine findings never reached the API after the NanoClaw removal
 - [Worker tests hung CI because the temp root was not trusted](postmortems/2026-12-19.ci-pytest-hang.ref.md) —
