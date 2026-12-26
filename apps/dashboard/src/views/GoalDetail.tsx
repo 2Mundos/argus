@@ -17,14 +17,17 @@ import { budgetExhausted } from "../goals";
 import { useLiveData } from "../live";
 import { Markdown } from "../Markdown";
 import { TaskStateBadge } from "../TaskStateBadge";
+import { ExcludedItems } from "./GoalCriteria";
 import { GoalExecution, GoalExtendForm } from "./GoalExecution";
 import { GoalHistory } from "./GoalHistory";
+import { GoalReview } from "./GoalReview";
 import { projectHash } from "./Projects";
 
 const STATUS_LABELS: Record<CriterionStatus, string> = {
   verified: "Verified",
   needs_review: "Needs review",
   open: "Open",
+  proposed: "Proposed",
 };
 
 const EVIDENCE_LABELS: Record<EvidenceKind, string> = {
@@ -267,6 +270,16 @@ export function GoalDetail({
     if (saved) setVerdictRationale("");
   }
 
+  const specDraft = goal.state === "draft" && goal.source.kind === "spec";
+  const readyToActivate =
+    goal.state === "draft" &&
+    (!specDraft || (goal.criteria_review_state === "confirmed" && goal.criteria_confirmed));
+  // An unconfirmed spec draft holds proposals: nothing to prove or verify yet.
+  // Its lists are edited in the review panel, which replaces the criteria view.
+  const proposalOpen =
+    specDraft &&
+    (goal.criteria_review_state === "proposed" ||
+      (goal.criteria_review_state === "confirmed" && !goal.criteria_confirmed));
   const closed = goal.state === "completed" || goal.state === "cancelled";
   const openDecisions = goal.open_decisions ?? [];
   const blockingTaskIds = goal.blocking?.blocking_task_ids ?? [];
@@ -312,7 +325,8 @@ export function GoalDetail({
               <button
                 type="button"
                 className="primary"
-                disabled={busy}
+                disabled={busy || !readyToActivate}
+                title={readyToActivate ? undefined : "Confirm the reviewed criteria first"}
                 onClick={() =>
                   runAction("Goal activated.", () =>
                     call(
@@ -326,7 +340,7 @@ export function GoalDetail({
               >
                 Activate
               </button>
-              {!goal.criteria_confirmed && (
+              {!specDraft && !goal.criteria_confirmed && (
                 <button
                   type="button"
                   disabled={busy}
@@ -435,7 +449,9 @@ export function GoalDetail({
         <div>
           <dt>Verified</dt>
           <dd>
-            {goal.verified_count} of {goal.total_criteria}
+            {specDraft && !goal.criteria_confirmed
+              ? "Nothing pending until the criteria are confirmed"
+              : `${goal.verified_count} of ${goal.total_criteria}`}
           </dd>
         </div>
         {goal.mode === "automatic" && (
@@ -668,244 +684,254 @@ export function GoalDetail({
         </div>
       )}
 
-      <CriterionCoverageStrip
-        criteria={criteria}
-        selectedId={selectedCriterion?.id ?? null}
-        onSelect={setSelectedCriterionId}
-      />
+      {specDraft && <GoalReview goal={goal} busy={busy} run={runAction} />}
 
-      <div className="goal-split">
-        <section className="card goal-criteria-list" aria-label="Acceptance criteria">
-          <h4>Criteria ({criteria.length})</h4>
-          <ul className="goal-crit-ul">
-            {criteria.map((c) => (
-              <li key={c.id}>
-                <button
-                  type="button"
-                  className={`goal-crit-row${selectedCriterion?.id === c.id ? " is-selected" : ""}`}
-                  onClick={() => setSelectedCriterionId(c.id)}
-                >
-                  <span className={`goal-status goal-crit-${c.status}`}>
-                    {STATUS_LABELS[c.status]}
-                  </span>
-                  <span className="goal-crit-title">{c.outcome}</span>
-                  {c.human_only && <span className="muted small">human only</span>}
-                </button>
-              </li>
-            ))}
-          </ul>
-        </section>
+      {!proposalOpen && (
+        <>
+          <CriterionCoverageStrip
+            criteria={criteria}
+            selectedId={selectedCriterion?.id ?? null}
+            onSelect={setSelectedCriterionId}
+          />
 
-        {selectedCriterion && (
-          <section className="card goal-criterion-pane" aria-label="Selected criterion details">
-            <header className="goal-criterion-head">
-              <h4>{selectedCriterion.outcome}</h4>
-              <span className={`goal-status goal-crit-${selectedCriterion.status}`}>
-                {STATUS_LABELS[selectedCriterion.status]}
-              </span>
-            </header>
-            {selectedCriterion.evidence_requirement && (
-              <p className="muted small">
-                <strong>Required evidence:</strong> {selectedCriterion.evidence_requirement}
-              </p>
-            )}
-            {selectedCriterion.source_ref && (
-              <p className="muted small">
-                <strong>Source ref:</strong> {selectedCriterion.source_ref}
-              </p>
-            )}
-            {selectedCriterion.human_only && (
-              <p className="notice small">
-                This criterion is marked <strong>human only</strong> and can only be verified by an
-                admin.
-              </p>
-            )}
-
-            {criterionTasks.length > 0 && (
-              <>
-                <h5>Work ({criterionTasks.length})</h5>
-                <ul className="goal-task-ul">
-                  {criterionTasks.map((t) => (
-                    <li key={t.task_id} className="goal-task-row small">
-                      <a href={`#tasks/${t.task_id}`}>{t.task_title ?? t.task_id.slice(0, 8)}</a>
-                      {t.task_state && <TaskStateBadge state={t.task_state as TaskState} />}
-                    </li>
-                  ))}
-                </ul>
-              </>
-            )}
-
-            <h5>Evidence ({criterionEvidence.length})</h5>
-            {criterionEvidence.length === 0 ? (
-              <p className="muted small">No evidence attached yet.</p>
-            ) : (
-              <ul className="goal-ev-list">
-                {criterionEvidence.map((ev) => (
-                  <li key={ev.id} className="small">
-                    <span className="badge">{EVIDENCE_LABELS[ev.kind]}</span> {ev.summary}{" "}
-                    {ev.task_id && (
-                      <a href={`#tasks/${ev.task_id}`}>task {ev.task_id.slice(0, 8)}</a>
-                    )}{" "}
-                    {ev.reference && <code>{ev.reference}</code>}{" "}
-                    <span className="muted">
-                      · <DateChip at={ev.created_at} />
-                    </span>
+          <div className="goal-split">
+            <section className="card goal-criteria-list" aria-label="Acceptance criteria">
+              <h4>Criteria ({criteria.length})</h4>
+              <ul className="goal-crit-ul">
+                {criteria.map((c) => (
+                  <li key={c.id}>
+                    <button
+                      type="button"
+                      className={`goal-crit-row${selectedCriterion?.id === c.id ? " is-selected" : ""}`}
+                      onClick={() => setSelectedCriterionId(c.id)}
+                    >
+                      <span className={`goal-status goal-crit-${c.status}`}>
+                        {STATUS_LABELS[c.status]}
+                      </span>
+                      <span className="goal-crit-title">{c.outcome}</span>
+                      {c.human_only && <span className="muted small">human only</span>}
+                    </button>
                   </li>
                 ))}
               </ul>
-            )}
+            </section>
 
-            {!closed && (
-              <details className="goal-disclosure">
-                <summary>Attach evidence</summary>
-                <div className="goal-inline-form">
-                  <label>
-                    Kind
-                    <select
-                      value={evKind}
-                      onChange={(e) => setEvKind(e.target.value as EvidenceKind)}
-                    >
-                      <option value="external_check">External check / pre-existing proof</option>
-                      <option value="task_artifact">Task artifact</option>
-                      <option value="task_delivery">Task delivery</option>
-                      <option value="independent_review">Independent review</option>
-                      <option value="human_observation">Human observation (admin only)</option>
-                    </select>
-                  </label>
-                  {(evKind === "task_artifact" || evKind === "task_delivery") && (
-                    <div className="goal-form-row">
+            {selectedCriterion && (
+              <section className="card goal-criterion-pane" aria-label="Selected criterion details">
+                <header className="goal-criterion-head">
+                  <h4>{selectedCriterion.outcome}</h4>
+                  <span className={`goal-status goal-crit-${selectedCriterion.status}`}>
+                    {STATUS_LABELS[selectedCriterion.status]}
+                  </span>
+                </header>
+                {selectedCriterion.evidence_requirement && (
+                  <p className="muted small">
+                    <strong>Required evidence:</strong> {selectedCriterion.evidence_requirement}
+                  </p>
+                )}
+                {selectedCriterion.source_ref && (
+                  <p className="muted small">
+                    <strong>Source ref:</strong> {selectedCriterion.source_ref}
+                  </p>
+                )}
+                {selectedCriterion.human_only && (
+                  <p className="notice small">
+                    This criterion is marked <strong>human only</strong> and can only be verified by
+                    an admin.
+                  </p>
+                )}
+
+                {criterionTasks.length > 0 && (
+                  <>
+                    <h5>Work ({criterionTasks.length})</h5>
+                    <ul className="goal-task-ul">
+                      {criterionTasks.map((t) => (
+                        <li key={t.task_id} className="goal-task-row small">
+                          <a href={`#tasks/${t.task_id}`}>
+                            {t.task_title ?? t.task_id.slice(0, 8)}
+                          </a>
+                          {t.task_state && <TaskStateBadge state={t.task_state as TaskState} />}
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+
+                <h5>Evidence ({criterionEvidence.length})</h5>
+                {criterionEvidence.length === 0 ? (
+                  <p className="muted small">No evidence attached yet.</p>
+                ) : (
+                  <ul className="goal-ev-list">
+                    {criterionEvidence.map((ev) => (
+                      <li key={ev.id} className="small">
+                        <span className="badge">{EVIDENCE_LABELS[ev.kind]}</span> {ev.summary}{" "}
+                        {ev.task_id && (
+                          <a href={`#tasks/${ev.task_id}`}>task {ev.task_id.slice(0, 8)}</a>
+                        )}{" "}
+                        {ev.reference && <code>{ev.reference}</code>}{" "}
+                        <span className="muted">
+                          · <DateChip at={ev.created_at} />
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {!closed && selectedCriterion.status !== "proposed" && (
+                  <details className="goal-disclosure">
+                    <summary>Attach evidence</summary>
+                    <div className="goal-inline-form">
                       <label>
-                        Linked task
-                        <select value={evTaskId} onChange={(e) => setEvTaskId(e.target.value)}>
-                          <option value="">Choose a task…</option>
-                          {linkedTasks.map((t) => (
-                            <option key={t.task_id} value={t.task_id}>
-                              {t.task_title ?? t.task_id.slice(0, 8)}
-                            </option>
-                          ))}
+                        Kind
+                        <select
+                          value={evKind}
+                          onChange={(e) => setEvKind(e.target.value as EvidenceKind)}
+                        >
+                          <option value="external_check">
+                            External check / pre-existing proof
+                          </option>
+                          <option value="task_artifact">Task artifact</option>
+                          <option value="task_delivery">Task delivery</option>
+                          <option value="independent_review">Independent review</option>
+                          <option value="human_observation">Human observation (admin only)</option>
                         </select>
                       </label>
-                      {evKind === "task_artifact" && (
-                        <label>
-                          Artifact ID
-                          <input
-                            type="text"
-                            value={evArtifactId}
-                            onChange={(e) => setEvArtifactId(e.target.value)}
-                          />
-                        </label>
+                      {(evKind === "task_artifact" || evKind === "task_delivery") && (
+                        <div className="goal-form-row">
+                          <label>
+                            Linked task
+                            <select value={evTaskId} onChange={(e) => setEvTaskId(e.target.value)}>
+                              <option value="">Choose a task…</option>
+                              {linkedTasks.map((t) => (
+                                <option key={t.task_id} value={t.task_id}>
+                                  {t.task_title ?? t.task_id.slice(0, 8)}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          {evKind === "task_artifact" && (
+                            <label>
+                              Artifact ID
+                              <input
+                                type="text"
+                                value={evArtifactId}
+                                onChange={(e) => setEvArtifactId(e.target.value)}
+                              />
+                            </label>
+                          )}
+                        </div>
+                      )}
+                      {(evKind === "external_check" || evKind === "independent_review") && (
+                        <div className="goal-form-row">
+                          <label>
+                            Reference (URL, commit SHA, or check ID)
+                            <input
+                              type="text"
+                              value={evReference}
+                              onChange={(e) => setEvReference(e.target.value)}
+                            />
+                          </label>
+                          <label>
+                            Tested revision (optional)
+                            <input
+                              type="text"
+                              value={evTestedRevision}
+                              onChange={(e) => setEvTestedRevision(e.target.value)}
+                            />
+                          </label>
+                        </div>
+                      )}
+                      <label>
+                        Summary
+                        <textarea
+                          rows={2}
+                          value={evSummary}
+                          onChange={(e) => setEvSummary(e.target.value)}
+                          placeholder="What does this evidence prove?"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={
+                          busy ||
+                          !evSummary.trim() ||
+                          ((evKind === "task_artifact" || evKind === "task_delivery") && !evTaskId)
+                        }
+                        onClick={() => submitEvidence(goal, selectedCriterion.id)}
+                      >
+                        Submit evidence
+                      </button>
+                    </div>
+                  </details>
+                )}
+
+                <h5>Verdicts ({criterionVerdicts.length})</h5>
+                {criterionVerdicts.length > 0 && (
+                  <ul className="goal-ev-list">
+                    {criterionVerdicts.map((v) => (
+                      <li key={v.id} className="small">
+                        <span className="badge">{VERDICT_LABELS[v.verdict]}</span> {v.rationale}{" "}
+                        <span className="muted">
+                          · {actor(v.reviewer)} · <DateChip at={v.created_at} />
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {!closed && selectedCriterion.status !== "proposed" && (
+                  <div className="goal-verdict-box">
+                    <p className="muted small">
+                      {citedEvidence
+                        ? `Verifying cites the newest usable evidence: ${citedEvidence.summary}`
+                        : criterionEvidence.length > 0
+                          ? "The evidence can verify this once its task has succeeded."
+                          : "Attach evidence before verifying."}
+                    </p>
+                    <input
+                      type="text"
+                      aria-label="Verdict rationale"
+                      value={verdictRationale}
+                      onChange={(e) => setVerdictRationale(e.target.value)}
+                      placeholder="Verdict rationale…"
+                    />
+                    <div className="goal-inline-actions">
+                      <button
+                        type="button"
+                        className="primary compact"
+                        disabled={busy || !citedEvidence}
+                        onClick={() => recordVerdict(goal, selectedCriterion.id, "verify")}
+                      >
+                        Verify
+                      </button>
+                      {selectedCriterion.status === "needs_review" && (
+                        <button
+                          type="button"
+                          className="compact"
+                          disabled={busy}
+                          onClick={() => recordVerdict(goal, selectedCriterion.id, "reject")}
+                        >
+                          Reject
+                        </button>
+                      )}
+                      {selectedCriterion.status === "verified" && (
+                        <button
+                          type="button"
+                          className="compact"
+                          disabled={busy}
+                          onClick={() => recordVerdict(goal, selectedCriterion.id, "revoke")}
+                        >
+                          Revoke
+                        </button>
                       )}
                     </div>
-                  )}
-                  {(evKind === "external_check" || evKind === "independent_review") && (
-                    <div className="goal-form-row">
-                      <label>
-                        Reference (URL, commit SHA, or check ID)
-                        <input
-                          type="text"
-                          value={evReference}
-                          onChange={(e) => setEvReference(e.target.value)}
-                        />
-                      </label>
-                      <label>
-                        Tested revision (optional)
-                        <input
-                          type="text"
-                          value={evTestedRevision}
-                          onChange={(e) => setEvTestedRevision(e.target.value)}
-                        />
-                      </label>
-                    </div>
-                  )}
-                  <label>
-                    Summary
-                    <textarea
-                      rows={2}
-                      value={evSummary}
-                      onChange={(e) => setEvSummary(e.target.value)}
-                      placeholder="What does this evidence prove?"
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    disabled={
-                      busy ||
-                      !evSummary.trim() ||
-                      ((evKind === "task_artifact" || evKind === "task_delivery") && !evTaskId)
-                    }
-                    onClick={() => submitEvidence(goal, selectedCriterion.id)}
-                  >
-                    Submit evidence
-                  </button>
-                </div>
-              </details>
+                  </div>
+                )}
+              </section>
             )}
-
-            <h5>Verdicts ({criterionVerdicts.length})</h5>
-            {criterionVerdicts.length > 0 && (
-              <ul className="goal-ev-list">
-                {criterionVerdicts.map((v) => (
-                  <li key={v.id} className="small">
-                    <span className="badge">{VERDICT_LABELS[v.verdict]}</span> {v.rationale}{" "}
-                    <span className="muted">
-                      · {actor(v.reviewer)} · <DateChip at={v.created_at} />
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-
-            {!closed && (
-              <div className="goal-verdict-box">
-                <p className="muted small">
-                  {citedEvidence
-                    ? `Verifying cites the newest usable evidence: ${citedEvidence.summary}`
-                    : criterionEvidence.length > 0
-                      ? "The evidence can verify this once its task has succeeded."
-                      : "Attach evidence before verifying."}
-                </p>
-                <input
-                  type="text"
-                  aria-label="Verdict rationale"
-                  value={verdictRationale}
-                  onChange={(e) => setVerdictRationale(e.target.value)}
-                  placeholder="Verdict rationale…"
-                />
-                <div className="goal-inline-actions">
-                  <button
-                    type="button"
-                    className="primary compact"
-                    disabled={busy || !citedEvidence}
-                    onClick={() => recordVerdict(goal, selectedCriterion.id, "verify")}
-                  >
-                    Verify
-                  </button>
-                  {selectedCriterion.status === "needs_review" && (
-                    <button
-                      type="button"
-                      className="compact"
-                      disabled={busy}
-                      onClick={() => recordVerdict(goal, selectedCriterion.id, "reject")}
-                    >
-                      Reject
-                    </button>
-                  )}
-                  {selectedCriterion.status === "verified" && (
-                    <button
-                      type="button"
-                      className="compact"
-                      disabled={busy}
-                      onClick={() => recordVerdict(goal, selectedCriterion.id, "revoke")}
-                    >
-                      Revoke
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-          </section>
-        )}
-      </div>
+          </div>
+        </>
+      )}
 
       <section className="card goal-section">
         <header className="goal-section-head">
@@ -1048,6 +1074,12 @@ export function GoalDetail({
         )}
         {excludedSections.length > 0 && (
           <p className="muted small">Excluded sections: {excludedSections.join(", ")}</p>
+        )}
+        {!proposalOpen && (
+          <ExcludedItems
+            items={goal.source.excluded_items ?? []}
+            omitted={goal.source.omitted_items}
+          />
         )}
         {compare && (
           <div className="goal-compare">

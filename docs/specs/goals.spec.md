@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-21
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 
 # Goals
@@ -41,8 +41,8 @@ next. A worker can finish its assignment while the goal remains open.
 **New goal** in a project's Goals tab opens the project's
 [specs browser](project-specs.spec.md), which lists the repository's
 Markdown files with cached frontmatter status, previews one pinned to its
-commit, and starts a goal from its extracted criteria after the execution
-mode is confirmed; the draft
+commit, and creates a draft from its extracted criteria whose agent review
+starts at once (3.1.2); the draft
 form's typed repository path, optional section and desired outcome remain
 as a fallback for a path the browser did not list. **Use text instead**
 works without a repository. **Save as goal** on a chat request opens the
@@ -58,18 +58,18 @@ client (`PrChecker`), using the project's configured
 (path validation, size cap, TLS verified, no redirects). Where the forge API
 cannot serve the file, offer an explicitly requested inspection task under
 [project code availability](project-code-availability.spec.md), showing that
-task and its cost separately from subsequent automation. Deterministic Markdown
-heading and checklist extraction proposes initial criteria with no model call,
-so both spec and text drafts work with the orchestrator disabled; optional
-orchestrator-assisted criterion extraction is explicit and billed separately.
+task and its cost separately from subsequent automation. Deterministic
+extraction (3.1.1) proposes the initial criteria with no model call, so a draft
+can be created with the orchestrator disabled.
 If the source cannot be read, keep the draft editable and explain why. Never
 silently substitute a different revision or treat a guessed summary as the
 source.
 
 The draft's scope and criteria are set and the execution mode confirmed before
-activation. Admin confirmation of the criteria is optional per goal and recorded
+activation. Admin confirmation of the criteria is recorded
 on the goal; only an admin can confirm or withdraw it, and enabling `Automatic`
-does not implicitly confirm them. Confirmed criteria are trusted operator
+does not implicitly confirm them. It is optional for a text goal and required,
+after an agent review, for a spec goal (3.1.2). Confirmed criteria are trusted operator
 requirements; unconfirmed criteria remain untrusted data derived from the source.
 Each criterion has a stable id, an observable outcome, what evidence would
 establish it and, when available, a source heading or line range. Require at
@@ -83,7 +83,88 @@ moving branch never changes the target. To adopt changes, pause an Active goal (
 Completed goal), review additions, edits and removals, then confirm a new
 revision. Keep history and carry forward verification only where the
 criterion, evidence requirement and cited source are unchanged. The same
-revision rules apply to edits on text goals.
+revision rules apply to edits on text goals. A revision of a paused goal is an
+admin's own explicit list after reading the diff, so it takes no agent review;
+revising or editing a draft never skips the one it needs.
+
+### 3.1.1 Sort requirements from context
+
+Extraction reads a spec in document order and puts each list item, wrapped lines
+included, in one of two lists:
+
+- **Proposed criteria:** checklist items; without any, bullets and numbered
+  items; without those, the requirement subheadings.
+- **Excluded items:** everything else, each with its text, source reference,
+  kind and reason. Items under a section or label whose whole title names
+  context are excluded: non-goals and out of scope, glossary and terms, open
+  questions, constraints and assumptions, current state and background,
+  rationale and alternatives, history and references. So are items that start
+  with such a label, items that end in a question mark, bullets outside the
+  spec's checklist, and items too short to state an outcome. Prose, tables and
+  code blocks are not split into items: each section's text is listed as one
+  excluded item, since it may state requirements. Only a line that introduces a
+  list ("It supports:") is left out.
+
+A title that only contains such a word ("Constraint solver", "Non-goals and
+rollout") excludes nothing. The document's own title, or the section the
+operator chose, does not classify what is in it.
+
+A goal holds at most 100 criteria. Candidates past the limit become excluded
+items that say so; past 300 excluded items, the response counts the rest in
+`omitted_items` and the dashboard shows the number. The preview, the draft and
+**Compare with latest** carry both lists. Restoring an excluded item makes it a
+criterion, and removing a criterion makes it an excluded item. The lists are
+pinned with the source in the goal and its revisions.
+
+### 3.1.2 Review a spec goal before it starts
+
+A spec draft's criteria are proposals: they read as `proposed`, count as neither
+open nor pending, and take no evidence, verdict or criterion-linked task
+(`409 criteria_review_required`). They become the goal's criteria in two steps:
+
+1. **An agent reviews them.** `POST /api/goals/{id}/criteria-review`
+   (`manage_goal` action `review_criteria`, admin or orchestrator) creates an
+   ordinary read-only task of kind `goal_criteria_review`, linked to the goal.
+   Its agent reads the spec, or only the chosen section, at the pinned commit, keeps only deliverable
+   requirements, merges duplicates, adds requirements the extraction missed,
+   and checks each one against the repository. A requirement that is already
+   satisfied is returned as already met with one to three citations (file and
+   line, test or commit) and the commit checked; the kind's result schema
+   refuses one without a citation.
+2. **An admin confirms.** The finished review is a proposal that changes nothing
+   by itself. The goal page shows its criteria, citations and excluded items for
+   editing, restoring and removing. `confirm-criteria` applies it, with the
+   admin's edited lists when sent (both or neither). Each citation of an
+   already-met criterion becomes `external_check` evidence tied to the review
+   task, so the criterion starts in **Needs review** under the authority of 3.3.
+   The review never verifies anything.
+
+Activation requires both. An item the review does not mention stays excluded, with
+the extractor's reason or a note that the review skipped it. The goal's version
+moves when a review ends, so nobody confirms a proposal they have not seen. A new
+review replaces the earlier one and withdraws its confirmation. While a review
+runs or its proposal waits, the draft's lists cannot be edited, because
+confirming would overwrite the edit (`409`). Editing them afterwards withdraws the
+confirmation but keeps the review. A criterion with the same outcome keeps its
+evidence and linked tasks, even in another position; one whose outcome changes
+gets a new id and inherits neither. Changing the source requires a new review. Drafts created before this
+rule lose their confirmation and need a review too; goals already active do not.
+
+The review is a task, not an assessment cycle, because it needs a repository
+checkout and because built-in cycles run on API-key accounts
+([built-in orchestrator](builtin-orchestrator.spec.md) 3.4). It may lease only
+`subscription` accounts, for its engine and any executor
+([account selection](account-selection.spec.md) 3), and never spends a paid API
+key. This replaces the earlier rule that assisted extraction was optional. It is
+still explicit and separate: creating a draft starts nothing, the review is
+requested by its own call (the dashboard's **Create draft & start review** makes
+both), and its usage is recorded on its own task.
+
+When the review cannot run, the goal stays a draft that says why: without a
+usable subscription account the request is refused
+(`409 no_subscription_account`), a spent account leaves the task waiting and the
+goal names the block, and a failed or cancelled task is reported with its error
+and can be started again.
 
 ## 3.2 Show the remaining work
 
@@ -113,7 +194,8 @@ History   #82 merged → board count still needs a before/after check
 
 - **Next** is the last cycle's summary only while the goal is active, unblocked
   and has unverified criteria. Otherwise it is the pause reason, the open
-  decision or blocked task, or that the goal is ready to complete.
+  decision or blocked task, a spec draft's next review step (3.1.2), or that the
+  goal is ready to complete.
 - The first criterion needing review opens by default, then the first open one.
   **Verify** cites the newest evidence that can verify it and names that evidence
   first; without any, it is disabled.
@@ -317,6 +399,7 @@ evidence. A paused or cancelled goal never wakes itself.
 | --- | --- | --- | --- |
 | Read goals, history, graph focus | Yes | Yes | `403` |
 | Draft, edit criteria, adopt revision | Yes | Draft only; revision approval admin-only | `403` |
+| Start a criteria review | Yes | Yes | `403` |
 | Confirm or withdraw criteria | Yes | `403` | `403` |
 | Activate `Track only`, link/unlink tasks, submit evidence | Yes | Yes | `403` |
 | Verify, reject or revoke non-human criterion | Yes | Yes | `403` |
@@ -327,6 +410,9 @@ evidence. A paused or cancelled goal never wakes itself.
 | Way in | Way out | Where it shows |
 | --- | --- | --- |
 | Create draft | Cancel draft (reopen returns to `draft`) | Project Goals tab |
+| Start a criteria review | Cancel its task, or start another | Goal page, goal tray, History |
+| Confirm criteria | Withdraw the confirmation, edit the draft, or review again | Goal header, History |
+| Exclude a spec item | Restore it before confirming; adopt a revision later | Spec preview, goal page |
 | Activate (`Track only` / `Automatic`) | Pause, switch mode while paused, or Cancel | Goal header, History |
 | Verify criterion | Revoke verification (returns to `Open`) | Criterion row, History |
 | Complete goal | Reopen named criteria (returns to `paused`) | Final report, History |
@@ -396,12 +482,16 @@ evidence. A paused or cancelled goal never wakes itself.
    [built-in orchestrator](builtin-orchestrator.spec.md) (§3.6),
    [MCP operations](mcp-operations.spec.md) (§3.3), and the
    `argus-orchestrator` skill.
+4. **Criteria review.** Add migration `0115_goal_criteria_review.sql` (the review
+   table and the `goal_criteria_review` kind), `goals/criteria_review.py`, the
+   context sorting in `goals/markdown.py`, and the account-kind restriction in
+   account selection.
 
 ## Verification boundary
 
 - Commands:
-  - `uv run pytest apps/api/tests/test_goals.py apps/api/tests/test_goals_automatic.py apps/api/tests/test_builtin_orchestrator.py apps/api/tests/test_task_graph.py`
+  - `uv run pytest apps/api/tests/test_goals.py apps/api/tests/test_goal_criteria_review.py apps/api/tests/test_goals_automatic.py apps/api/tests/test_builtin_orchestrator.py apps/api/tests/test_task_graph.py`
   - `pnpm --filter @argus/dashboard typecheck` and `pnpm --filter @argus/dashboard test`
   - `make check`, `make tool-tokens`, `python3 scripts/check_specs.py`, `python3 scripts/validate_docs.py`, `make language-lint`
-- Verified: unit and integration tests covering `global` refusal, worker/orchestrator/admin §3.5 scope checks on REST and MCP, bounded forge file-and-ref reading (`PrChecker.read_markdown_file`) with path validation and 256 KiB cap, deterministic Markdown extraction and inspection-task fallback, compare-with-latest diff, scope revisions and verification carry-forward, typed evidence and verdict gates (including bare `response`-deliverable refusal, task `succeeded` gate, and `human_only` admin gate), completion and reopen, Inbox `goal:<project>` decisions, task-graph `goal_id` anchor, task detail back-links, automatic cycle coalescing, `X-Argus-Goal-Cycle` fencing, multi-dispatch cap (5/cycle) and digest deduplication, atomic `goal_id`/`goal_criterion_ids` task linking, `403 goal_turn_restricted` routes, restart recovery before vs after spend, pre-spend abort requeue with backoff and retry cap, waiting vs `no_progress` guard, `answer_decision` progress tracking, `goal_turn.py` end-to-end built-in loop (activation → dispatch → completion, quota failover, answered-decision context, `<65k` core profile tools), external orchestrator cross-project `list_goals(needs_attention=True)` + `wait_for_events(inbox=True)` flow, cycle budget exhaustion, repeated unchanged failure escalation, and dashboard Goals list, detail, coverage strip, graph focus, and routing.
-- Not verified: live production forge repositories or live cloud model calls during automatic goal cycles.
+- Verified: unit and integration tests covering `global` refusal, worker/orchestrator/admin §3.5 scope checks on REST and MCP, bounded forge file-and-ref reading (`PrChecker.read_markdown_file`) with path validation and 256 KiB cap, deterministic extraction on fixtures shaped like two real specs, the criteria review from request to activation (citations, unmentioned items, restored items, re-review, failure and refusal), subscription-only leasing, inspection-task fallback, compare-with-latest diff, scope revisions and verification carry-forward, typed evidence and verdict gates (including bare `response`-deliverable refusal, task `succeeded` gate, and `human_only` admin gate), completion and reopen, Inbox `goal:<project>` decisions, task-graph `goal_id` anchor, task detail back-links, automatic cycle coalescing, `X-Argus-Goal-Cycle` fencing, multi-dispatch cap (5/cycle) and digest deduplication, atomic `goal_id`/`goal_criterion_ids` task linking, `403 goal_turn_restricted` routes, restart recovery before vs after spend, pre-spend abort requeue with backoff and retry cap, waiting vs `no_progress` guard, `answer_decision` progress tracking, `goal_turn.py` end-to-end built-in loop (activation → dispatch → completion, quota failover, answered-decision context, `<65k` core profile tools), external orchestrator cross-project `list_goals(needs_attention=True)` + `wait_for_events(inbox=True)` flow, cycle budget exhaustion, repeated unchanged failure escalation, and dashboard Goals list, detail, coverage strip, graph focus, and routing.
+- Not verified: the judgement of a live agent on a real spec review; live production forge repositories or live cloud model calls during automatic goal cycles.

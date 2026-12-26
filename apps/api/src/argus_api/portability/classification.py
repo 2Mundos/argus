@@ -53,6 +53,7 @@ HISTORY_TABLES = (
     "goal_evidence",
     "goal_verdicts",
     "goal_cycles",
+    "goal_criteria_reviews",
     "goal_cycle_dispatches",
     "goal_usage",
 )

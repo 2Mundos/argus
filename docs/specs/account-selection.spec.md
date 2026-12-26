@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 
 # Global account selection
@@ -54,7 +54,10 @@ secret isolation, or sandbox/TLS restrictions.
   The optional `credential_kinds` (`api_key`, `subscription`) narrows the same
   way. The built-in orchestrator sends `["api_key"]` so it never receives a
   credential issued to a CLI ([built-in orchestrator](builtin-orchestrator.spec.md)
-  3.4). The old `providers` field is accepted and ignored. Every
+  3.4). A `goal_criteria_review` task accepts only `subscription` accounts, for
+  every role ([goals](goals.spec.md) 3.1.2): claim, lease, failover, parking and
+  waking all apply it, an agent holding another kind of account is not offered
+  the task, and execution chains are bypassed for it. The old `providers` field is accepted and ignored. Every
   credential-bearing lease is bound to `task_id` and `attempt` and requires that
   task to be currently claimed by the caller with an unexpired lease. The one
   exception is the internal orchestrator's engine: an agent of the system pool

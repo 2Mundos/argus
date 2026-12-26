@@ -33,7 +33,7 @@ from pydantic import TypeAdapter
 from argus_api.accounts.eligibility import LEASE_BLOCK_SQL, engine_pool
 from argus_api.accounts.service._store import _disable
 from argus_api.db import Tx, ts
-from argus_api.engine_choice import EngineChoice
+from argus_api.engine_choice import EngineChoice, required_credential
 from argus_api.events import record
 from argus_api.secrets import SecretStore, ref_name
 from argus_api.tasks import service as tasks
@@ -117,11 +117,13 @@ async def _prefer_local(tx: Tx, task_id: str, role: LeaseRole) -> bool:
 
 class _Scope(NamedTuple):
     """Where a task's lease may land: `providers` (None: any the runtime applies), the
-    one `account` (a harness account pin) and the pin `choice` behind them."""
+    one `account` (a harness account pin), the pin `choice` behind them, and the
+    credential `kinds` the task accepts (None: any)."""
 
     providers: list[str] | None
     account: str | None
     choice: EngineChoice | None
+    kinds: tuple[str, ...] | None = None
 
 
 async def _scope(
@@ -138,8 +140,10 @@ async def _scope(
     only narrows, never widens. An empty result means no account is eligible."""
     choice = None
     account = None
+    row = await tasks.task_row(tx.conn, task_id)
+    required = required_credential(row)
+    kinds = None if required is None else (required,)
     if role == "engine":
-        row = await tasks.task_row(tx.conn, task_id)
         choice = await tasks.engine_choice_for(
             tx.conn, tx.now, row, agent_id, runtime_providers
         )
@@ -149,8 +153,10 @@ async def _scope(
     else:
         restriction = None
     if runtime_providers is None or restriction is None:
-        return _Scope(runtime_providers, account, choice)
-    return _Scope([p for p in runtime_providers if p in restriction], account, choice)
+        return _Scope(runtime_providers, account, choice, kinds)
+    return _Scope(
+        [p for p in runtime_providers if p in restriction], account, choice, kinds
+    )
 
 
 def _only(rows: list[aiosqlite.Row], account_id: str | None) -> list[aiosqlite.Row]:

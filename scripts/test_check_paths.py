@@ -45,6 +45,9 @@ def commit(repo: Path, message: str = "change") -> None:
 def repo(tmp_path: Path) -> Path:
     """A repo whose `main` holds an existing stray file, with a branch `work` off it."""
     run_git(tmp_path, "init", "-q", "-b", "main")
+    # The temp repo's own identity: the machine may have none configured.
+    run_git(tmp_path, "config", "user.name", "Test")
+    run_git(tmp_path, "config", "user.email", "test@example.invalid")
     write(tmp_path, "README.md")
     write(tmp_path, "old-stray.txt")  # already there: never judged
     write(tmp_path, "docs/runbooks/bad-name.md")  # already there: never judged

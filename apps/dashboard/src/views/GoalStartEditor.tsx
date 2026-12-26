@@ -1,23 +1,5 @@
 import type { GoalMode } from "../api";
-import { type CriterionDraft, emptyCriterion } from "./GoalDraftForm";
-
-export type CleanedGoalCriterion = {
-  outcome: string;
-  evidence_requirement: string;
-  source_ref: string | null;
-  human_only: boolean;
-};
-
-export function cleanGoalCriteria(criteria: CriterionDraft[]): CleanedGoalCriterion[] {
-  return criteria
-    .map((c) => ({
-      outcome: c.outcome.trim(),
-      evidence_requirement: c.evidence_requirement.trim() || "Typed evidence confirming outcome",
-      source_ref: c.source_ref.trim() || null,
-      human_only: c.human_only,
-    }))
-    .filter((c) => c.outcome.length > 0);
-}
+import { CriteriaEditor, type CriterionDraft, cleanGoalCriteria } from "./GoalCriteria";
 
 /** Shared validation before create / activate (source-specific checks stay in callers). */
 export function validateGoalStartCommon(
@@ -54,14 +36,14 @@ export function GoalStartEditor({
   onModeChange,
   cycleBudget,
   onCycleBudgetChange,
-  confirmCriteria,
+  confirmCriteria = false,
   onConfirmCriteriaChange,
   autoConfirmed,
   onAutoConfirmedChange,
   saving,
   onSaveDraft,
   onActivate,
-  activateLabel = "Create & activate",
+  needsReview = false,
   wrapCriteriaFieldset = true,
 }: {
   title: string;
@@ -74,14 +56,16 @@ export function GoalStartEditor({
   onModeChange: (mode: GoalMode) => void;
   cycleBudget: number;
   onCycleBudgetChange: (value: number) => void;
-  confirmCriteria: boolean;
-  onConfirmCriteriaChange: (value: boolean) => void;
+  /** Text goals only: a spec goal is confirmed after its review. */
+  confirmCriteria?: boolean;
+  onConfirmCriteriaChange?: (value: boolean) => void;
   autoConfirmed: boolean;
   onAutoConfirmedChange: (value: boolean) => void;
   saving: boolean;
   onSaveDraft: () => void;
   onActivate: () => void;
-  activateLabel?: string;
+  /** A spec goal: an agent reviews the criteria before they can be confirmed. */
+  needsReview?: boolean;
   /** When false, criteria render inline (e.g. inside another fieldset). */
   wrapCriteriaFieldset?: boolean;
 }) {
@@ -91,59 +75,18 @@ export function GoalStartEditor({
         Define verifiable outcomes here. In Automatic mode the orchestrator groups related outcomes
         and plans tasks by dependency.
       </p>
-      <div className="goal-criteria-editor">
-        {criteria.map((c, idx) => (
-          <div key={c.key} className="goal-criterion-edit">
-            <div className="goal-form-row">
-              <label className="grow">
-                Criterion {idx + 1} outcome
-                <input
-                  type="text"
-                  value={c.outcome}
-                  onChange={(e) => onUpdateCriterion(idx, { outcome: e.target.value })}
-                  placeholder="Observable outcome that must be true"
-                />
-              </label>
-              <label className="check small goal-human-toggle">
-                <input
-                  type="checkbox"
-                  checked={c.human_only}
-                  onChange={(e) => onUpdateCriterion(idx, { human_only: e.target.checked })}
-                />
-                Human only
-              </label>
-              {criteria.length > 1 && (
-                <button type="button" className="link small" onClick={() => onRemoveCriterion(idx)}>
-                  Remove
-                </button>
-              )}
-            </div>
-            <div className="goal-form-row">
-              <label className="grow">
-                Evidence requirement
-                <input
-                  type="text"
-                  value={c.evidence_requirement}
-                  onChange={(e) => onUpdateCriterion(idx, { evidence_requirement: e.target.value })}
-                  placeholder="e.g. pytest pass artifact or CI run URL"
-                />
-              </label>
-              <label>
-                Source ref (optional)
-                <input
-                  type="text"
-                  value={c.source_ref}
-                  onChange={(e) => onUpdateCriterion(idx, { source_ref: e.target.value })}
-                  placeholder="e.g. Section 3.2"
-                />
-              </label>
-            </div>
-          </div>
-        ))}
-      </div>
-      <button type="button" className="compact" onClick={onAddCriterion}>
-        + Add criterion
-      </button>
+      {needsReview && (
+        <p className="muted small">
+          These are proposals. An agent on a subscription account checks them against the repository
+          as a separate task, then you confirm the result before the goal can start.
+        </p>
+      )}
+      <CriteriaEditor
+        criteria={criteria}
+        onUpdate={onUpdateCriterion}
+        onRemove={onRemoveCriterion}
+        onAdd={onAddCriterion}
+      />
     </>
   );
 
@@ -188,14 +131,16 @@ export function GoalStartEditor({
         </label>
       </div>
 
-      <label className="check small">
-        <input
-          type="checkbox"
-          checked={confirmCriteria}
-          onChange={(e) => onConfirmCriteriaChange(e.target.checked)}
-        />
-        Confirm criteria as trusted admin requirements (admin token required)
-      </label>
+      {!needsReview && (
+        <label className="check small">
+          <input
+            type="checkbox"
+            checked={confirmCriteria}
+            onChange={(e) => onConfirmCriteriaChange?.(e.target.checked)}
+          />
+          Confirm criteria as trusted admin requirements (admin token required)
+        </label>
+      )}
 
       {mode === "automatic" && (
         <label className="check small">
@@ -215,13 +160,9 @@ export function GoalStartEditor({
           {saving ? "Saving…" : "Save draft"}
         </button>
         <button type="button" className="primary" disabled={saving} onClick={onActivate}>
-          {saving ? "Activating…" : activateLabel}
+          {saving ? "Working…" : needsReview ? "Create draft & start review" : "Create & activate"}
         </button>
       </div>
     </>
   );
-}
-
-export function addEmptyCriterion(prev: CriterionDraft[]): CriterionDraft[] {
-  return [...prev, emptyCriterion(prev.length)];
 }

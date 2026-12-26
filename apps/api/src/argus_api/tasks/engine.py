@@ -12,7 +12,7 @@ from argus_core.tasks import ExecutorModel, HarnessModel
 
 from argus_api.accounts.eligibility import LEASE_BLOCK_SQL, engine_pool
 from argus_api.db import Tx, ts
-from argus_api.engine_choice import EngineAccount, EngineChoice
+from argus_api.engine_choice import EngineAccount, EngineChoice, required_credential
 from argus_api.errors import ConflictError
 from argus_api.events import record
 from argus_api.tasks.manage import unblock
@@ -237,15 +237,27 @@ async def _restriction_met(
     runtime_providers: list[str] | None,
     agent_id: str | None = None,
     account_id: str | None = None,
+    credential: str | None = None,
 ) -> bool:
     """Can the caller start a task allowing `providers` now: the runtime applies one
     of them and either the caller already holds an engine lease of one, or an account
     of one is usable (available or past its reset, below `max_leases`; an
     unreachable local model is disabled by its probe, so it never counts). With
-    `account_id` (a harness account pin) only that account counts, held or usable."""
+    `account_id` (a harness account pin) only that account counts, held or usable.
+    With `credential` only accounts of that kind count, and a caller already holding
+    another kind is refused: it would keep that account for the task."""
     wanted = sorted(set(providers) & set(runtime_providers or []))
     if not wanted:
         return False
+    if credential is not None:
+        async with tx.conn.execute(
+            "SELECT 1 FROM account_leases l JOIN accounts a ON a.id = l.account_id"
+            " WHERE l.agent_id = ? AND l.role = 'engine' AND l.released_at IS NULL"
+            " AND a.kind != ?",
+            (agent_id, credential),
+        ) as cur:
+            if await cur.fetchone() is not None:
+                return False
     async with tx.conn.execute(
         "SELECT EXISTS (SELECT 1 FROM account_leases l JOIN accounts a"  # noqa: S608
         "  ON a.id = l.account_id WHERE l.agent_id = ? AND l.role = 'engine'"
@@ -255,6 +267,7 @@ async def _restriction_met(
         " OR EXISTS (SELECT 1 FROM accounts a"
         " WHERE a.provider IN (SELECT value FROM json_each(?))"
         "  AND (? IS NULL OR a.id = ?)"
+        "  AND (? IS NULL OR a.kind = ?)"
         "  AND (a.state = 'available'"
         "   OR (a.state = 'exhausted' AND a.exhausted_until <= ?))"
         f"  AND {LEASE_BLOCK_SQL} IS NULL"
@@ -269,6 +282,8 @@ async def _restriction_met(
             json.dumps(wanted),
             account_id,
             account_id,
+            credential,
+            credential,
             ts(tx.now),
         ),
     ) as cur:
@@ -320,7 +335,7 @@ async def _served_providers(conn: aiosqlite.Connection) -> set[str] | None:
 
 
 async def engine_capacity(tx: Tx) -> list[list[Any]]:
-    """`[provider, slots, account_id]` of each usable engine account, cloud before
+    """`[provider, slots, account_id, kind]` of each usable engine account, cloud before
     the local model: how many more tasks it can serve now. Slots are the free lease slots plus
     the engine leases held by agents with no claimed task (they can take one at
     once); None means no lease limit. Accounts with no slot are left out, and so are
@@ -328,7 +343,7 @@ async def engine_capacity(tx: Tx) -> list[list[Any]]:
     worker runs is no capacity)."""
     served = await _served_providers(tx.conn)
     async with tx.conn.execute(
-        "SELECT a.id, a.provider, a.max_leases,"  # noqa: S608
+        "SELECT a.id, a.provider, a.kind, a.max_leases,"  # noqa: S608
         " (SELECT count(*) FROM account_leases l WHERE l.account_id = a.id"
         "  AND l.released_at IS NULL) AS active,"
         " (SELECT count(*) FROM account_leases l WHERE l.account_id = a.id"
@@ -349,11 +364,11 @@ async def engine_capacity(tx: Tx) -> list[list[Any]]:
         if served is not None and r["provider"] not in served:
             continue
         if r["max_leases"] is None:
-            out.append([r["provider"], None, r["id"]])
+            out.append([r["provider"], None, r["id"], r["kind"]])
             continue
         slots = max(0, r["max_leases"] - r["active"]) + r["idle"]
         if slots > 0:
-            out.append([r["provider"], slots, r["id"]])
+            out.append([r["provider"], slots, r["id"], r["kind"]])
     out.sort(key=lambda c: c[0] == LOCAL_PROVIDER)  # stable: cloud first
     return out
 
@@ -373,10 +388,16 @@ async def _capacity_choice(
     )
 
 
+def _accepting(row: aiosqlite.Row, capacity: list[list[Any]]) -> list[list[Any]]:
+    """The capacity whose account kind the task accepts; the entries are shared."""
+    kind = required_credential(row)
+    return capacity if kind is None else [c for c in capacity if c[3] == kind]
+
+
 async def can_serve(tx: Tx, row: aiosqlite.Row) -> bool:
     """Could any agent run this task's engine role now, under its effective provider
     set (pin preference included)?"""
-    capacity = await engine_capacity(tx)
+    capacity = _accepting(row, await engine_capacity(tx))
     choice = await _capacity_choice(tx, row, capacity)
     return any(choice.fits(c[0], c[2]) for c in capacity)
 
@@ -394,7 +415,7 @@ async def wake_waiting(tx: Tx, actor: str = "system") -> list[str]:
     if not capacity:
         return []
     async with tx.conn.execute(
-        "SELECT id, account_providers, harness_model, harness_account FROM tasks"
+        "SELECT id, kind, account_providers, harness_model, harness_account FROM tasks"
         " WHERE state = 'blocked'"
         " AND block_reason IN (?, ?) ORDER BY priority DESC, created_at, id",
         QUOTA_WAIT_REASONS,
@@ -402,11 +423,12 @@ async def wake_waiting(tx: Tx, actor: str = "system") -> list[str]:
         rows = await cur.fetchall()
     woken: list[str] = []
     for r in rows:
-        choice = await _capacity_choice(tx, r, capacity)
+        accepting = _accepting(r, capacity)
+        choice = await _capacity_choice(tx, r, accepting)
         slot = next(
             (
                 c
-                for c in capacity
+                for c in accepting
                 if (c[1] is None or c[1] > 0) and choice.fits(c[0], c[2])
             ),
             None,

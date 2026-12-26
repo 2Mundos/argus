@@ -35,6 +35,7 @@ from pydantic import BaseModel
 
 from argus_api.config import is_dsh_enabled
 from argus_api.db import Tx, ts
+from argus_api.engine_choice import required_credential
 from argus_api.errors import ConflictError, ValidationFailedError
 from argus_api.events import record
 from argus_api.secrets import SecretStore
@@ -291,6 +292,9 @@ async def resolve(conn: aiosqlite.Connection, row: aiosqlite.Row) -> RoutePolicy
             alternatives=alternatives,
             bypass=bypass,
         )
+    if required_credential(row) is not None:
+        # Chain selectors do not filter by account kind; account selection does.
+        policy.bypass = "required_credential"
     async with conn.execute(
         "SELECT * FROM task_execution_routes WHERE task_id = ?", (row["id"],)
     ) as cur:

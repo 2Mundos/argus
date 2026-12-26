@@ -15,6 +15,7 @@ from argus_core.tasks import Action, Task
 from argus_api.access import record_lease_grant
 from argus_api.db import Tx, ts
 from argus_api.disk_guard import DiskGuard
+from argus_api.engine_choice import required_credential
 from argus_api.errors import ConflictError
 from argus_api.events import record
 from argus_api.runtime.gate import claim_gate
@@ -243,6 +244,7 @@ async def claim(
             candidate["account_providers"] is None
             and pinned is None
             and candidate["harness_model"] is None
+            and required_credential(candidate) is None
             and not gated
         ):
             row = candidate
@@ -257,7 +259,12 @@ async def claim(
             await can_lease(tx, candidate)
             if can_lease is not None
             else await _restriction_met(
-                tx, providers, runtime_providers, agent_id, choice.account
+                tx,
+                providers,
+                runtime_providers,
+                agent_id,
+                choice.account,
+                required_credential(candidate),
             )
         ):
             row = candidate

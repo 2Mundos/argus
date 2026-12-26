@@ -5,6 +5,7 @@ history, and forge spec preview/compare (docs/specs/goals.spec.md)."""
 from __future__ import annotations
 
 import json
+from collections.abc import Collection, Sequence
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
@@ -16,6 +17,7 @@ from argus_core.delivery import PrState
 from argus_core.goals import (
     SPEC_INDEX_CACHE_MAX_ROWS,
     SPEC_MAX_BYTES,
+    CriteriaReviewState,
     CriterionInput,
     CriterionStatus,
     EvidenceKind,
@@ -25,6 +27,8 @@ from argus_core.goals import (
     GoalComplete,
     GoalConfirmCriteria,
     GoalCreate,
+    GoalCriteriaReview,
+    GoalCriteriaReviewRequest,
     GoalCriterion,
     GoalCriterionVerdictCreate,
     GoalDecisionRef,
@@ -55,6 +59,7 @@ from argus_core.goals import (
     GoalTaskLinkCreate,
     GoalVerdict,
     IdleReason,
+    MetEvidence,
     ProjectSpecGoalRef,
     ProjectSpecItem,
     ProjectSpecsResponse,
@@ -75,8 +80,9 @@ from argus_api.errors import (
     ValidationFailedError,
 )
 from argus_api.events import record
-from argus_api.goals import cycles, fencing
+from argus_api.goals import criteria_review, cycles, fencing
 from argus_api.goals.markdown import (
+    body_first_line,
     slice_spec,
     spec_frontmatter,
     strip_frontmatter,
@@ -185,6 +191,91 @@ def _normalize_criteria(
     return out
 
 
+def _same_criterion(prev: aiosqlite.Row, c: CriterionInput) -> bool:
+    return (
+        prev["outcome"] == c.outcome
+        and prev["evidence_requirement"] == c.evidence_requirement
+        and prev["source_ref"] == c.source_ref
+        and bool(prev["human_only"]) == c.human_only
+    )
+
+
+async def _draft_criteria(
+    conn: aiosqlite.Connection, goal_id: str, criteria: Sequence[CriterionInput]
+) -> list[tuple[str, CriterionInput]]:
+    """Ids for a draft's new criteria. An id that evidence or a linked task refers to
+    stays with its outcome, wherever that moved; a different outcome gets a fresh id
+    instead of inheriting them."""
+    async with conn.execute(
+        "SELECT u.id, c.outcome FROM ("
+        " SELECT v.value AS id FROM goal_evidence e, json_each(e.criterion_ids_json) v"
+        "  WHERE e.goal_id = ?"
+        " UNION SELECT criterion_id FROM goal_task_criteria WHERE goal_id = ?"
+        ") u LEFT JOIN goal_criteria c ON c.goal_id = ? AND c.id = u.id",
+        (goal_id, goal_id, goal_id),
+    ) as cur:
+        used = {r["id"]: r["outcome"] for r in await cur.fetchall()}
+    kept = {c.id for c in criteria if c.id in used and used[c.id] == c.outcome}
+    moved = {outcome: cid for cid, outcome in used.items() if cid not in kept}
+    items = [
+        c
+        if c.id in kept or (c.id not in used and c.outcome not in moved)
+        else c.model_copy(update={"id": moved.pop(c.outcome, None)})
+        for c in criteria
+    ]
+    return _normalize_criteria(
+        items, existing_ids=set(used) | {c.id for c in items if c.id}
+    )
+
+
+async def _replace_criteria(
+    tx: Tx,
+    goal_id: str,
+    revision: int,
+    normalized: list[tuple[str, CriterionInput]],
+    *,
+    needs_review: Collection[str] = (),
+) -> list[dict[str, Any]]:
+    """Replace a draft's criteria and return the revision snapshot of them."""
+    await tx.conn.execute("DELETE FROM goal_criteria WHERE goal_id = ?", (goal_id,))
+    await tx.conn.executemany(
+        "INSERT INTO goal_criteria (goal_id, id, revision, position, outcome,"
+        " evidence_requirement, source_ref, human_only, status)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                goal_id,
+                cid,
+                revision,
+                pos,
+                c.outcome,
+                c.evidence_requirement,
+                c.source_ref,
+                int(c.human_only),
+                CriterionStatus.NEEDS_REVIEW
+                if cid in needs_review
+                else CriterionStatus.OPEN,
+            )
+            for pos, (cid, c) in enumerate(normalized)
+        ],
+    )
+    await tx.conn.execute(
+        "DELETE FROM goal_task_criteria WHERE goal_id = ? AND criterion_id NOT IN"
+        " (SELECT id FROM goal_criteria WHERE goal_id = ?)",
+        (goal_id, goal_id),
+    )
+    return [
+        {
+            "id": cid,
+            "outcome": c.outcome,
+            "evidence_requirement": c.evidence_requirement,
+            "source_ref": c.source_ref,
+            "human_only": c.human_only,
+        }
+        for cid, c in normalized
+    ]
+
+
 def _validate_source(source: GoalSource) -> None:
     if source.kind is GoalSourceKind.SPEC:
         if not source.path or not source.path.strip():
@@ -240,7 +331,11 @@ async def preview_spec(
             can_request_inspection_task=read.can_request_inspection_task,
         )
     meta = spec_frontmatter(read.path, read.content)
-    sliced = slice_spec(meta.body, body.section)
+    sliced = slice_spec(
+        meta.body,
+        body.section,
+        first_line=body_first_line(read.content, meta.body),
+    )
     if sliced.error:
         return GoalSpecPreviewResponse(
             ok=False,
@@ -263,6 +358,8 @@ async def preview_spec(
         excerpt=sliced.excerpt,
         excluded_sections=sliced.excluded_sections,
         proposed_criteria=sliced.proposed_criteria,
+        excluded_items=sliced.excluded_items,
+        omitted_items=sliced.omitted_items,
         can_request_inspection_task=False,
         status=meta.status,
         status_created=meta.created,
@@ -594,7 +691,12 @@ async def compare_with_latest(
             latest_commit=read.commit_sha,
             error=read.error or "could not read latest spec from forge",
         )
-    sliced = slice_spec(strip_frontmatter(read.content), source.section)
+    latest_body = strip_frontmatter(read.content)
+    sliced = slice_spec(
+        latest_body,
+        source.section,
+        first_line=body_first_line(read.content, latest_body),
+    )
     if sliced.error:
         return GoalSpecCompareResponse(
             pinned_commit=source.commit_sha,
@@ -619,6 +721,8 @@ async def compare_with_latest(
         latest_excerpt=latest_text,
         latest_excluded_sections=sliced.excluded_sections,
         proposed_criteria=sliced.proposed_criteria,
+        excluded_items=sliced.excluded_items,
+        omitted_items=sliced.omitted_items,
     )
 
 
@@ -635,6 +739,12 @@ async def create_goal(
         require_admin(caller, "enable Automatic mode on a goal")
     if body.confirm_criteria:
         require_admin(caller, "confirm goal criteria")
+        if body.source.kind is GoalSourceKind.SPEC:
+            raise ValidationFailedError(
+                "a spec goal's criteria are confirmed after their review; create the"
+                " draft, then start the criteria review",
+                code="criteria_review_required",
+            )
     if body.origin_conversation_id is not None:
         async with tx.conn.execute(
             "SELECT 1 FROM conversations WHERE id = ?", (body.origin_conversation_id,)
@@ -679,33 +789,7 @@ async def create_goal(
         ),
     )
 
-    criteria_snap: list[dict[str, Any]] = []
-    for pos, (cid, c) in enumerate(normalized):
-        await tx.conn.execute(
-            "INSERT INTO goal_criteria (goal_id, id, revision, position, outcome,"
-            " evidence_requirement, source_ref, human_only, status)"
-            " VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)",
-            (
-                goal_id,
-                cid,
-                pos,
-                c.outcome,
-                c.evidence_requirement,
-                c.source_ref,
-                int(c.human_only),
-                CriterionStatus.OPEN,
-            ),
-        )
-        criteria_snap.append(
-            {
-                "id": cid,
-                "outcome": c.outcome,
-                "evidence_requirement": c.evidence_requirement,
-                "source_ref": c.source_ref,
-                "human_only": c.human_only,
-            }
-        )
-
+    criteria_snap = await _replace_criteria(tx, goal_id, 1, normalized)
     await tx.conn.execute(
         "INSERT INTO goal_revisions (id, goal_id, revision, source_json,"
         " criteria_json, criteria_confirmed, confirmed_by, confirmed_at, note,"
@@ -764,6 +848,16 @@ async def edit_draft(
         else GoalSource.model_validate_json(row["source_json"])
     )
     _validate_source(source)
+    prev_source = GoalSource.model_validate_json(row["source_json"])
+    source_unchanged = _source_unchanged(prev_source, source)
+    if not source_unchanged:
+        await criteria_review.supersede(tx, goal_id)
+    elif (
+        body.criteria is not None or source.excluded_items != prev_source.excluded_items
+    ):
+        criteria_review.require_no_open_review(
+            await criteria_review.latest(tx.conn, goal_id)
+        )
     mode = body.mode if body.mode is not None else GoalMode(row["mode"])
     cycle_budget = (
         body.cycle_budget if body.cycle_budget is not None else row["cycle_budget"]
@@ -801,35 +895,26 @@ async def edit_draft(
     )
 
     if body.criteria is not None:
-        normalized = _normalize_criteria(body.criteria)
-        await tx.conn.execute("DELETE FROM goal_criteria WHERE goal_id = ?", (goal_id,))
-        snap = []
-        for pos, (cid, c) in enumerate(normalized):
-            await tx.conn.execute(
-                "INSERT INTO goal_criteria (goal_id, id, revision, position, outcome,"
-                " evidence_requirement, source_ref, human_only, status)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    goal_id,
-                    cid,
-                    row["revision"],
-                    pos,
-                    c.outcome,
-                    c.evidence_requirement,
-                    c.source_ref,
-                    int(c.human_only),
-                    CriterionStatus.OPEN,
-                ),
-            )
-            snap.append(
-                {
-                    "id": cid,
-                    "outcome": c.outcome,
-                    "evidence_requirement": c.evidence_requirement,
-                    "source_ref": c.source_ref,
-                    "human_only": c.human_only,
-                }
-            )
+        # Evidence on an unchanged criterion still stands: it needs review again.
+        async with tx.conn.execute(
+            "SELECT * FROM goal_criteria WHERE goal_id = ? AND status != ?",
+            (goal_id, CriterionStatus.OPEN),
+        ) as cur:
+            evidenced = {r["id"]: r for r in await cur.fetchall()}
+        normalized = await _draft_criteria(tx.conn, goal_id, body.criteria)
+        snap = await _replace_criteria(
+            tx,
+            goal_id,
+            row["revision"],
+            normalized,
+            needs_review={
+                cid
+                for cid, c in normalized
+                if source_unchanged
+                and (prev := evidenced.get(cid)) is not None
+                and _same_criterion(prev, c)
+            },
+        )
         await tx.conn.execute(
             "UPDATE goal_revisions SET source_json = ?, criteria_json = ?,"
             " criteria_confirmed = ?, confirmed_by = ?, confirmed_at = ?"
@@ -900,10 +985,25 @@ async def adopt_revision(
     new_version = int(row["version"]) + 1
     now = ts(tx.now)
     title = body.title.strip() if body.title is not None else row["title"]
+    spec_draft = (
+        row["state"] == GoalState.DRAFT and new_source.kind is GoalSourceKind.SPEC
+    )
+    if spec_draft and body.confirm_criteria:
+        raise ConflictError(
+            "a spec draft's criteria are confirmed after their review; adopt the"
+            " revision without confirm_criteria, then start the criteria review",
+            code="criteria_review_required",
+        )
+    if not source_unchanged:
+        await criteria_review.supersede(tx, goal_id)
+    elif spec_draft:
+        criteria_review.require_no_open_review(
+            await criteria_review.latest(tx.conn, goal_id)
+        )
     confirmed = (
         body.confirm_criteria
         if body.confirm_criteria is not None
-        else bool(row["criteria_confirmed"])
+        else bool(row["criteria_confirmed"]) and not spec_draft
     )
     confirmed_by = caller.actor if confirmed else None
     confirmed_at = now if confirmed else None
@@ -920,10 +1020,7 @@ async def adopt_revision(
             prev is not None
             and prev["status"] == CriterionStatus.VERIFIED
             and source_unchanged
-            and prev["outcome"] == c.outcome
-            and prev["evidence_requirement"] == c.evidence_requirement
-            and prev["source_ref"] == c.source_ref
-            and bool(prev["human_only"]) == c.human_only
+            and _same_criterion(prev, c)
         )
         if can_carry and prev is not None:
             carried.append(cid)
@@ -1060,33 +1157,105 @@ def _source_unchanged(prev: GoalSource, curr: GoalSource) -> bool:
     return (prev.objective or "") == (curr.objective or "")
 
 
+async def request_criteria_review(
+    tx: Tx, goal_id: str, body: GoalCriteriaReviewRequest, caller: Identity
+) -> GoalDetail:
+    """Start the agent review a spec draft needs before activation (3.1.2). A new
+    review replaces an earlier one and withdraws the confirmation based on it."""
+    require_goal_reader(caller)
+    row = await _goal_row(tx.conn, goal_id)
+    _check_version(row, body.expected_version)
+    if row["state"] != GoalState.DRAFT or row["source_kind"] != GoalSourceKind.SPEC:
+        raise ConflictError(
+            "only a draft goal with a spec source takes a criteria review",
+            code="criteria_review_not_applicable",
+        )
+    review = await criteria_review.latest(tx.conn, goal_id)
+    if review is not None and review.state is CriteriaReviewState.RUNNING:
+        raise ConflictError(
+            f"criteria review task {review.task_id} is still running",
+            code="criteria_review_running",
+        )
+    async with tx.conn.execute(
+        "SELECT id, outcome, evidence_requirement, source_ref, human_only"
+        " FROM goal_criteria WHERE goal_id = ? ORDER BY position, id",
+        (goal_id,),
+    ) as cur:
+        criteria = [
+            CriterionInput.model_validate(dict(r)) for r in await cur.fetchall()
+        ]
+    task_id = await criteria_review.start(tx, row, criteria, caller.actor)
+    await attach_created_task_to_goal(
+        tx, goal_id, task_id, row["project"], [], caller.actor
+    )
+    await tx.conn.execute(
+        "UPDATE goals SET criteria_confirmed = 0, criteria_confirmed_by = NULL,"
+        " criteria_confirmed_at = NULL, latest_change = ? WHERE id = ?",
+        ("Criteria review started", goal_id),
+    )
+    await record(
+        tx,
+        caller.actor,
+        "goal",
+        goal_id,
+        "goal.criteria_review_requested",
+        {"task_id": task_id, "revision": row["revision"]},
+    )
+    return await get_goal_detail(tx.conn, goal_id)
+
+
 async def confirm_criteria(
     tx: Tx, goal_id: str, body: GoalConfirmCriteria, caller: Identity
 ) -> GoalDetail:
-    """Admin-only confirmation or withdrawal of criteria trust state (3.1, 3.5)."""
+    """Admin-only confirmation or withdrawal of criteria trust state (3.1, 3.5). On a
+    spec draft, confirming applies the finished review (3.1.2)."""
     require_goal_reader(caller)
     require_admin(caller, "confirm or withdraw goal criteria")
     row = await _goal_row(tx.conn, goal_id)
     _check_version(row, body.expected_version)
+    review = None
+    if body.confirmed and row["state"] == GoalState.CANCELLED:
+        raise ConflictError(
+            "reopen the goal before confirming its criteria",
+            code="invalid_goal_transition",
+        )
+    if (
+        body.confirmed
+        and row["state"] == GoalState.DRAFT
+        and row["source_kind"] == GoalSourceKind.SPEC
+    ):
+        review = await criteria_review.latest(tx.conn, goal_id)
+        state = criteria_review.draft_state(review)
+        if state is CriteriaReviewState.CONFIRMED:
+            review = None  # already applied: confirm the draft as edited since
+        elif state is not CriteriaReviewState.PROPOSED:
+            raise ConflictError(
+                "an agent must review this spec goal's criteria before they are"
+                f" confirmed ({criteria_review.next_step(review, confirmed=False)})",
+                code="criteria_review_required",
+            )
+    if body.criteria is not None and review is None:
+        raise ConflictError(
+            "there is no proposed review to edit; change the draft's criteria"
+            " instead, then confirm",
+            code="no_criteria_proposal",
+        )
     now = ts(tx.now)
-    new_version = int(row["version"]) + 1
     confirmed_by = caller.actor if body.confirmed else None
     confirmed_at = now if body.confirmed else None
+    met: list[tuple[str, MetEvidence]] = []
+    if review is not None:
+        met = await _apply_review(tx, row, review, body)
+    change = (
+        "Criteria confirmed by admin"
+        if body.confirmed
+        else "Criteria confirmation withdrawn"
+    )
     await tx.conn.execute(
         "UPDATE goals SET criteria_confirmed = ?, criteria_confirmed_by = ?,"
-        " criteria_confirmed_at = ?, version = ?, latest_change = ?, updated_at = ?"
+        " criteria_confirmed_at = ?, version = version + 1, updated_at = ?"
         " WHERE id = ?",
-        (
-            int(body.confirmed),
-            confirmed_by,
-            confirmed_at,
-            new_version,
-            "Criteria confirmed by admin"
-            if body.confirmed
-            else "Criteria confirmation withdrawn",
-            now,
-            goal_id,
-        ),
+        (int(body.confirmed), confirmed_by, confirmed_at, now, goal_id),
     )
     await tx.conn.execute(
         "UPDATE goal_revisions SET criteria_confirmed = ?, confirmed_by = ?,"
@@ -1105,9 +1274,77 @@ async def confirm_criteria(
         "goal",
         goal_id,
         "goal.criteria_confirmed" if body.confirmed else "goal.criteria_unconfirmed",
-        {"confirmed": body.confirmed, "revision": row["revision"]},
+        {
+            "confirmed": body.confirmed,
+            "revision": row["revision"],
+            **({"review_task_id": review.task_id} if review else {}),
+        },
+    )
+    # Already-met requirements arrive as cited evidence through the ordinary path:
+    # `needs_review`, for whoever may verify them (3.3).
+    for cid, cited in met:
+        assert review is not None
+        await submit_evidence(
+            tx,
+            goal_id,
+            GoalEvidenceCreate(
+                kind=EvidenceKind.EXTERNAL_CHECK,
+                criterion_ids=[cid],
+                task_id=review.task_id,
+                reference=cited.reference,
+                tested_revision=review.checked_commit,
+                summary=f"Cited by the criteria review: {cited.summary}",
+            ),
+            caller,
+        )
+    await tx.conn.execute(
+        "UPDATE goals SET latest_change = ? WHERE id = ?", (change, goal_id)
     )
     return await get_goal_detail(tx.conn, goal_id)
+
+
+async def _apply_review(
+    tx: Tx, row: aiosqlite.Row, review: GoalCriteriaReview, body: GoalConfirmCriteria
+) -> list[tuple[str, MetEvidence]]:
+    """Replace the draft's criteria and context with the confirmed review, and return
+    the evidence to attach per already-met criterion."""
+    goal_id = row["id"]
+    criteria = body.criteria if body.criteria is not None else review.criteria
+    excluded = (
+        body.excluded_items
+        if body.excluded_items is not None
+        else review.excluded_items
+    )
+    if not criteria:
+        raise ValidationFailedError(
+            "the review found no requirement in this spec; restore an excluded item"
+            " or add a criterion before confirming",
+            code="criteria_required",
+        )
+    normalized = await _draft_criteria(tx.conn, goal_id, criteria)
+    snap = await _replace_criteria(tx, goal_id, row["revision"], normalized)
+    source_json = (
+        GoalSource.model_validate_json(row["source_json"])
+        .model_copy(update={"excluded_items": excluded})
+        .model_dump_json()
+    )
+    await tx.conn.execute(
+        "UPDATE goals SET source_json = ? WHERE id = ?", (source_json, goal_id)
+    )
+    await tx.conn.execute(
+        "UPDATE goal_revisions SET source_json = ?, criteria_json = ?"
+        " WHERE goal_id = ? AND revision = ?",
+        (source_json, json.dumps(snap), goal_id, row["revision"]),
+    )
+    await tx.conn.execute(
+        "UPDATE goal_criteria_reviews SET state = ? WHERE task_id = ?",
+        (CriteriaReviewState.CONFIRMED, review.task_id),
+    )
+    return [
+        (cid, cited)
+        for (cid, _), c in zip(normalized, criteria, strict=True)
+        for cited in c.met_evidence
+    ]
 
 
 # -- Lifecycle transitions (3.4, 3.5) -------------------------------------------
@@ -1142,6 +1379,20 @@ async def activate_goal(
             "a goal requires at least one criterion before activation",
             code="criteria_required",
         )
+
+    if row["source_kind"] == GoalSourceKind.SPEC:
+        review = await criteria_review.latest(tx.conn, goal_id)
+        confirmed = bool(row["criteria_confirmed"])
+        if (
+            not confirmed
+            or criteria_review.draft_state(review) is not CriteriaReviewState.CONFIRMED
+        ):
+            raise ConflictError(
+                "a spec goal activates only after an agent reviewed its criteria and"
+                " an admin confirmed them"
+                f" ({criteria_review.next_step(review, confirmed=confirmed)})",
+                code="criteria_review_required",
+            )
 
     now = ts(tx.now)
     new_version = int(row["version"]) + 1
@@ -1710,6 +1961,8 @@ async def validate_task_goal_link(
             code="task_wrong_project",
         )
     cids = list(dict.fromkeys(criterion_ids))
+    if cids:
+        criteria_review.require_confirmed(row)
     await _check_criteria_exist(conn, goal_id, cids)
     return cids
 
@@ -1789,6 +2042,8 @@ async def link_task(
             code="task_wrong_project",
         )
     cids = list(dict.fromkeys(body.criterion_ids))
+    if cids:
+        criteria_review.require_confirmed(row)
     await _check_criteria_exist(tx.conn, goal_id, cids)
 
     now = ts(tx.now)
@@ -1909,6 +2164,7 @@ async def submit_evidence(
             f"cannot submit evidence on a {row['state']} goal",
             code="invalid_goal_transition",
         )
+    criteria_review.require_confirmed(row)
     cids = list(dict.fromkeys(body.criterion_ids))
     await _check_criteria_exist(tx.conn, goal_id, cids)
 
@@ -2108,6 +2364,7 @@ async def record_verdict(
             f"cannot review criteria on a {row['state']} goal",
             code="invalid_goal_transition",
         )
+    criteria_review.require_confirmed(row)
     async with tx.conn.execute(
         "SELECT * FROM goal_criteria WHERE goal_id = ? AND id = ?",
         (goal_id, criterion_id),
@@ -2512,6 +2769,7 @@ async def get_goal_detail(conn: aiosqlite.Connection, goal_id: str) -> GoalDetai
         criteria_confirmed_at=datetime.fromisoformat(row["criteria_confirmed_at"])
         if row["criteria_confirmed_at"]
         else None,
+        criteria_review=await criteria_review.latest(conn, goal_id),
         criteria=criteria,
         tasks=tasks,
         evidence=evidence,
@@ -2588,6 +2846,7 @@ async def _assemble_core(
     ) as cur:
         crit_rows = list(await cur.fetchall())
 
+    proposed = criteria_review.is_unconfirmed_draft(row)
     criteria = [
         GoalCriterion(
             id=c["id"],
@@ -2598,7 +2857,9 @@ async def _assemble_core(
             evidence_requirement=c["evidence_requirement"],
             source_ref=c["source_ref"],
             human_only=bool(c["human_only"]),
-            status=CriterionStatus(c["status"]),
+            status=CriterionStatus.PROPOSED
+            if proposed
+            else CriterionStatus(c["status"]),
             verified_revision=c["verified_revision"],
             verified_evidence_id=c["verified_evidence_id"],
             tested_revision=c["tested_revision"],
@@ -2670,6 +2931,12 @@ async def _assemble_core(
         else:
             update_status = "failed"
 
+    review = (
+        await criteria_review.latest(conn, goal_id)
+        if row["state"] == GoalState.DRAFT and row["source_kind"] == GoalSourceKind.SPEC
+        else None
+    )
+
     # Derive idle_reason and blocking info on active goals (goals spec 3.2, 3.4).
     idle_reason: IdleReason | None = None
     blocking: GoalBlockingInfo | None = None
@@ -2719,7 +2986,13 @@ async def _assemble_core(
     )
     if not next_action:
         if state is GoalState.DRAFT:
-            next_action = "Confirm scope and criteria, then activate"
+            next_action = (
+                criteria_review.next_step(
+                    review, confirmed=bool(row["criteria_confirmed"])
+                )
+                if row["source_kind"] == GoalSourceKind.SPEC
+                else "Confirm scope and criteria, then activate"
+            )
         elif state is GoalState.PAUSED:
             next_action = row["pause_reason"] or "Paused — review and resume"
         elif state is GoalState.ACTIVE:
@@ -2779,6 +3052,9 @@ async def _assemble_core(
         version=int(row["version"]),
         revision=int(row["revision"]),
         criteria_confirmed=bool(row["criteria_confirmed"]),
+        criteria_review_state=criteria_review.draft_state(review)
+        if state is GoalState.DRAFT and row["source_kind"] == GoalSourceKind.SPEC
+        else None,
         verified_count=verified_count,
         needs_review_count=needs_review_count,
         open_count=open_count,

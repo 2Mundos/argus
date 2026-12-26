@@ -9,6 +9,9 @@ const LABELS: Record<string, string> = {
   "goal.completed": "Completed",
   "goal.created": "Created",
   "goal.criteria_confirmed": "Criteria confirmed",
+  "goal.criteria_review_failed": "Criteria review failed",
+  "goal.criteria_review_proposed": "Criteria review ready",
+  "goal.criteria_review_requested": "Criteria review started",
   "goal.criteria_unconfirmed": "Criteria confirmation withdrawn",
   "goal.criterion_rejected": "Evidence rejected",
   "goal.criterion_revoked": "Verification revoked",
@@ -34,7 +37,7 @@ function historyDetail(entry: GoalHistoryEntry, criteria: GoalCriterion[]): stri
   const criterion = criteria.find((c) => c.id === data.criterion_id)?.outcome;
   // An assessment's reason is a wake key such as `evidence:<id>`, not prose.
   if (entry.kind === "goal.assessment_queued") return "";
-  const text = [data.summary, data.reason, data.question, data.rationale].find(
+  const text = [data.summary, data.reason, data.question, data.rationale, data.error].find(
     (value): value is string => typeof value === "string" && value !== "",
   );
   return [criterion, text].filter(Boolean).join(" — ");

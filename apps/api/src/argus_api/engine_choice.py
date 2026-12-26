@@ -6,7 +6,21 @@ them without an import cycle.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
+
+from argus_core.accounts import AccountKind
+
+GOAL_CRITERIA_REVIEW_KIND = "goal_criteria_review"
+# Tasks Argus itself requires of the operator: they never spend a paid API key.
+_SUBSCRIPTION_KINDS = frozenset({GOAL_CRITERIA_REVIEW_KIND})
+
+
+def required_credential(task: Mapping[str, Any] | Any) -> str | None:
+    """The only account kind that may serve this task row, or None for any
+    (account selection spec 3)."""
+    return AccountKind.SUBSCRIPTION if task["kind"] in _SUBSCRIPTION_KINDS else None
 
 
 @dataclass(frozen=True)

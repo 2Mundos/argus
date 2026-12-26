@@ -29,6 +29,7 @@ from argus_api.decisions import store as decisions
 from argus_api.disk_guard import DiskGuard
 from argus_api.errors import ConflictError, ForbiddenError, NotFoundError
 from argus_api.events import record
+from argus_api.goals import criteria_review
 from argus_api.goals.fencing import GOAL_CYCLE_TIMEOUT
 from argus_api.orchestrator import SYSTEM_MARKER, agent_system_pool
 from argus_api.settings import service as settings_service
@@ -880,6 +881,10 @@ async def on_linked_task_transition(
         TaskState.FAILED,
         TaskState.CANCELLED,
         TaskState.BLOCKED,
+    ):
+        return
+    if new_state is not TaskState.BLOCKED and await criteria_review.on_task_ended(
+        tx, task_id, new_state
     ):
         return
     async with tx.conn.execute(

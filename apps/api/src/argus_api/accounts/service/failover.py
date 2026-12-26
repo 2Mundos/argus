@@ -136,7 +136,7 @@ async def exhausted(
             role,
             allowed,
             prefer_local=prefer_local,
-            kinds=report.credential_kinds,
+            kinds=scope.kinds or report.credential_kinds,
         ),
         scope.account,
     )
@@ -381,6 +381,7 @@ async def fail_task(
             "engine",
             scope.providers,
             prefer_local=await _prefer_local(tx, task_id, "engine"),
+            kinds=scope.kinds,
         ),
         scope.account,
     )
@@ -499,6 +500,7 @@ async def _auth_expired_failover(
             "engine",
             scope.providers,
             prefer_local=await _prefer_local(tx, task_id, "engine"),
+            kinds=scope.kinds,
         ),
         scope.account,
     )

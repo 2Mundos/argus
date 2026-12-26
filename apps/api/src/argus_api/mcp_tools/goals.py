@@ -51,6 +51,7 @@ async def manage_goal(
         "create",
         "edit",
         "adopt_revision",
+        "review_criteria",
         "confirm_criteria",
         "activate",
         "pause",
@@ -101,6 +102,8 @@ async def manage_goal(
         return await _call(ctx, "PATCH", f"/goals/{goal_id}", json=body)
     if action == "adopt_revision":
         return await _call(ctx, "POST", f"/goals/{goal_id}/revisions", json=body)
+    if action == "review_criteria":
+        return await _call(ctx, "POST", f"/goals/{goal_id}/criteria-review", json=body)
     if action == "confirm_criteria":
         return await _call(ctx, "POST", f"/goals/{goal_id}/confirm-criteria", json=body)
     if action == "activate":
