@@ -64,7 +64,8 @@ export function GoalReview({ goal, busy, run }: { goal: GoalDetail; busy: boolea
   if (state === "confirmed" && !goal.criteria_confirmed)
     return (
       <ReviewedLists
-        key={goal.id}
+        // Another edit to the draft reloads the form instead of being overwritten.
+        key={goal.version}
         goal={goal}
         initial={{
           criteria: (goal.criteria ?? []).map(criterionDraft),

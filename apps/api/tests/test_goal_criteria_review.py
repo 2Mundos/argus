@@ -2,8 +2,12 @@
 """Sorting a spec into criteria and context, and the agent review a spec goal needs
 before an admin confirms and activates it (goals spec 3.1.1, 3.1.2)."""
 
+import json
+import sqlite3
+
 import pytest
 from argus_api.db import Database
+from argus_api.db.migrate import load_migrations
 from argus_api.goals.markdown import (
     body_first_line,
     context_kind,
@@ -148,6 +152,20 @@ def test_prose_and_tables_beside_a_list_are_shown_with_file_line_numbers() -> No
     assert [(e.text, e.kind.value) for e in sliced.excluded_items] == [
         ("The importer must accept CSV.", "prose_section"),
         ("| Format | Limit |", "prose_section"),
+    ]
+
+
+def test_text_in_context_bold_lines_and_code_blocks_is_listed() -> None:
+    found = extract_criteria(
+        "# Spec\n\n## Constraints\n\nOne region only.\n\n- No new vendor\n\n"
+        "## Export\n\n**Exports must be encrypted.**\n\n- Write one file per day\n\n"
+        "```gherkin\nThen the file is signed\n```\n"
+    )
+    assert [c.outcome for c in found.criteria] == ["Write one file per day"]
+    assert [(e.text, e.kind.value) for e in found.excluded] == [
+        ("No new vendor", "constraint"),
+        ("One region only.", "constraint"),
+        ("Exports must be encrypted. Then the file is signed", "prose_section"),
     ]
 
 
@@ -320,6 +338,12 @@ def test_a_spec_goal_activates_only_after_review_and_confirmation(
     }
     refused = client.patch(f"/api/goals/{goal['id']}", headers=ADMIN, json=edit)
     assert refused.json()["detail"]["code"] == "criteria_review_running"
+    edit = {
+        "source": {**started["source"], "excluded_items": []},
+        "expected_version": started["version"],
+    }
+    refused = client.patch(f"/api/goals/{goal['id']}", headers=ADMIN, json=edit)
+    assert refused.json()["detail"]["code"] == "criteria_review_running"
     task = client.get(f"/api/tasks/{review_task}", headers=ADMIN).json()
     assert task["required_capabilities"] == [] and task["deliverable"] == "response"
     assert '"id": "c5"' in task["spec"] and '"id": "x11"' in task["spec"]
@@ -414,12 +438,30 @@ def test_the_admin_restores_an_item_and_edits_survive_reconfirmation(
     again = _act(client, edited, "confirm-criteria", confirmed=True).json()
     assert [c["status"] for c in again["criteria"]] == ["needs_review", "open"]
 
+    # The same outcomes keep their ids and evidence without ids or in another order.
+    swapped = client.patch(
+        f"/api/goals/{goal['id']}",
+        headers=ADMIN,
+        json={
+            "criteria": [
+                {k: c[k] for k in fields if k != "id"}
+                for c in reversed(again["criteria"])
+            ],
+            "expected_version": again["version"],
+        },
+    ).json()
+    again = _act(client, swapped, "confirm-criteria", confirmed=True).json()
+    assert {c["outcome"]: c["status"] for c in again["criteria"]} == {
+        c["outcome"]: c["status"] for c in goal["criteria"][:2]
+    }
+    assert again["criteria"][1]["id"] == "c1"
+
     # A second review that rewords c1 or c2 must not hand it the first one's evidence
     # or linked work.
     linked = client.post(
         f"/api/goals/{goal['id']}/tasks",
         headers=ADMIN,
-        json={"task_id": task_id, "criterion_ids": ["c2"]},
+        json={"task_id": task_id, "criterion_ids": [again["criteria"][0]["id"]]},
     )
     again = linked.json()
     rerun = _act(client, again, "criteria-review").json()
@@ -485,3 +527,42 @@ def test_a_review_that_cannot_run_leaves_a_draft_that_says_why(
     )
     assert _act(client, goal, "activate").status_code == 409
     assert _act(client, goal, "criteria-review").status_code == 200
+
+
+def test_migration_0115_sends_spec_drafts_to_review() -> None:
+    conn = sqlite3.connect(":memory:")
+    for migration in load_migrations()[:114]:
+        conn.executescript(migration.sql)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    whole = json.dumps({"kind": "spec", "section": "1. Why", "excluded_sections": []})
+    part = json.dumps({"kind": "spec", "section": "2", "excluded_sections": ["1"]})
+    rows = [
+        ("whole", "draft", None, "spec", whole),
+        ("part", "cancelled", "draft", "spec", part),
+        ("active", "active", None, "spec", whole),
+        ("text", "draft", None, "text", "{}"),
+    ]
+    for goal_id, state, previous, kind, source in rows:
+        conn.execute(
+            "INSERT INTO goals (id, project, title, state, previous_state, mode,"
+            " source_kind, source_json, criteria_confirmed, created_by, created_at,"
+            " updated_at) VALUES (?, 'p', 't', ?, ?, 'track_only', ?, ?, 1, 'a', '', '')",
+            (goal_id, state, previous, kind, source),
+        )
+        conn.execute(
+            "INSERT INTO goal_revisions (id, goal_id, revision, source_json,"
+            " criteria_json, criteria_confirmed, created_by, created_at)"
+            " VALUES (?, ?, 1, ?, '[]', 1, 'a', '')",
+            (goal_id, goal_id, source),
+        )
+    conn.executescript(load_migrations()[114].sql)
+    for table in ("goals", "goal_revisions"):
+        assert conn.execute(
+            "SELECT id, criteria_confirmed, json_extract(source_json, '$.section')"
+            f" FROM {table} ORDER BY rowid"
+        ).fetchall() == [
+            ("whole", 0, None),
+            ("part", 0, "2"),
+            ("active", 1, "1. Why"),
+            ("text", 1, None),
+        ]

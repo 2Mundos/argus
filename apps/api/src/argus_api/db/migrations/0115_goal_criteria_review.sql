@@ -26,6 +26,16 @@ WHERE goal_id IN (SELECT id FROM goals WHERE source_kind = 'spec'
 UPDATE goals SET criteria_confirmed = 0, criteria_confirmed_by = NULL, criteria_confirmed_at = NULL
 WHERE source_kind = 'spec' AND (state = 'draft' OR previous_state = 'draft');
 
+-- A draft of a whole file stored the file's first heading as its section, which would
+-- limit the review to it. A chosen section always lists the sections it leaves out.
+UPDATE goal_revisions SET source_json = json_set(source_json, '$.section', NULL)
+WHERE json_array_length(source_json, '$.excluded_sections') = 0
+  AND goal_id IN (SELECT id FROM goals WHERE source_kind = 'spec'
+                  AND (state = 'draft' OR previous_state = 'draft'));
+UPDATE goals SET source_json = json_set(source_json, '$.section', NULL)
+WHERE source_kind = 'spec' AND (state = 'draft' OR previous_state = 'draft')
+  AND json_array_length(source_json, '$.excluded_sections') = 0;
+
 INSERT INTO task_kinds (
     name, description, input_schema, result_schema,
     default_capabilities, default_lease_ttl_s, default_max_attempts,

@@ -133,7 +133,7 @@ EXCLUSION_REASONS: dict[ExclusionKind, str] = {
     ExclusionKind.RATIONALE: "Explains a decision",
     ExclusionKind.HISTORY: "History or a reference",
     ExclusionKind.OUTSIDE_CHECKLIST: "Outside the spec's own checklist",
-    ExclusionKind.PROSE_SECTION: "Prose or a table, not split into items; it may state requirements",
+    ExclusionKind.PROSE_SECTION: "Text outside a list, not split into items; it may state requirements",
     ExclusionKind.OVER_LIMIT: f"Past the limit of {MAX_GOAL_CRITERIA} criteria",
     ExclusionKind.NOT_REVIEWED: "The review did not say what to do with this item",
     ExclusionKind.OTHER: "Too short to state an outcome",
@@ -270,7 +270,6 @@ class _Section:
     kind: ExclusionKind | None
     is_root: bool
     prose: list[str] = field(default_factory=list)
-    has_items: bool = False  # in it or in a subsection
 
 
 def _unfenced(lines: list[str]) -> Iterator[tuple[int, str]]:
@@ -423,15 +422,10 @@ def extract_criteria(
         candidates = [
             _Item(base_line, first_line or "Deliver the specified outcome", default_ref)
         ]
-    # Prose and tables are not split into items, but may state requirements: show
-    # them unless the section is a candidate, or is context whose list is shown.
+    # Text outside lists is not split into items, but may state requirements: show it
+    # unless its section is itself a candidate.
     for s in sections:
-        if s.is_root:
-            covered = from_text
-        elif s.kind is None:
-            covered = from_sections
-        else:
-            covered = s.has_items
+        covered = from_text if s.is_root else from_sections and s.kind is None
         if s.prose and not covered:
             excluded.append(
                 _excluded(
@@ -471,7 +465,26 @@ def _scan(
     parents: list[tuple[int, ExclusionKind | None]] = []  # open bullets by indent
     current: _Item | None = None  # the item a wrapped line continues
     after_blank = True
-    for number, line in _unfenced(lines):
+    visible = {number for number, _ in _unfenced(lines)}
+
+    def note(number: int, line: str) -> None:
+        """Keep text that belongs to no item with its section."""
+        if not stack:  # text before the first heading
+            root = _Section(
+                line=base_line + number - 1,
+                title=default_ref or "Introduction",
+                kind=None,
+                is_root=True,
+            )
+            sections.append(root)
+            stack.append((0, root))
+        stack[-1][1].prose.append(_clean_text(line))
+
+    for number, line in enumerate(lines, start=1):
+        if number not in visible:
+            if line.strip() and not _FENCE_RE.match(line):
+                note(number, line)
+            continue
         if heading := by_line.get(number):
             while stack and stack[-1][0] >= heading.level:
                 stack.pop()
@@ -516,8 +529,6 @@ def _scan(
                 checked=check.group(1) in "xX" if check else None,
             )
             items.append(current)
-            for _, open_section in stack:
-                open_section.has_items = True
         elif current is not None:
             current.text = f"{current.text} {_clean_text(line)}"
         else:
@@ -525,17 +536,9 @@ def _scan(
             if after_blank and not line[0].isspace():
                 label = context_kind(line) if is_label else None
                 parents = []
-            if not is_label:
-                if section is None:  # text before the first heading
-                    section = _Section(
-                        line=base_line + number - 1,
-                        title=default_ref or "Introduction",
-                        kind=None,
-                        is_root=True,
-                    )
-                    sections.append(section)
-                    stack.append((0, section))
-                section.prose.append(_clean_text(line))
+            # A line that only names or introduces its list says nothing by itself.
+            if not (is_label and (label or line.rstrip(" *").endswith(":"))):
+                note(number, line)
         after_blank = False
     for item in items:
         if item.kind is None and item.text.endswith("?"):

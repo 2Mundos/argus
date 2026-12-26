@@ -100,9 +100,10 @@ included, in one of two lists:
   questions, constraints and assumptions, current state and background,
   rationale and alternatives, history and references. So are items that start
   with such a label, items that end in a question mark, bullets outside the
-  spec's checklist, and items too short to state an outcome. Prose and tables are
-  not split into items: each section's text is listed as one excluded item, since
-  it may state requirements.
+  spec's checklist, and items too short to state an outcome. Prose, tables and
+  code blocks are not split into items: each section's text is listed as one
+  excluded item, since it may state requirements. Only a line that introduces a
+  list ("It supports:") is left out.
 
 A title that only contains such a word ("Constraint solver", "Non-goals and
 rollout") excludes nothing. The document's own title, or the section the
@@ -142,11 +143,11 @@ Activation requires both. An item the review does not mention stays excluded, wi
 the extractor's reason or a note that the review skipped it. The goal's version
 moves when a review ends, so nobody confirms a proposal they have not seen. A new
 review replaces the earlier one and withdraws its confirmation. While a review
-runs or its proposal waits, the draft's criteria cannot be edited, because
+runs or its proposal waits, the draft's lists cannot be edited, because
 confirming would overwrite the edit (`409`). Editing them afterwards withdraws the
-confirmation but keeps the review, and an unchanged criterion keeps its evidence.
-A criterion whose outcome changes gets a new id when evidence or a task refers to
-the old one. Changing the source requires a new review. Drafts created before this
+confirmation but keeps the review. A criterion with the same outcome keeps its
+evidence and linked tasks, even in another position; one whose outcome changes
+gets a new id and inherits neither. Changing the source requires a new review. Drafts created before this
 rule lose their confirmation and need a review too; goals already active do not.
 
 The review is a task, not an assessment cycle, because it needs a repository

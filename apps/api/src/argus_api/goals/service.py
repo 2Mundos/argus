@@ -204,7 +204,8 @@ async def _draft_criteria(
     conn: aiosqlite.Connection, goal_id: str, criteria: Sequence[CriterionInput]
 ) -> list[tuple[str, CriterionInput]]:
     """Ids for a draft's new criteria. An id that evidence or a linked task refers to
-    keeps its outcome: a different one gets a fresh id instead of inheriting them."""
+    stays with its outcome, wherever that moved; a different outcome gets a fresh id
+    instead of inheriting them."""
     async with conn.execute(
         "SELECT u.id, c.outcome FROM ("
         " SELECT v.value AS id FROM goal_evidence e, json_each(e.criterion_ids_json) v"
@@ -214,10 +215,12 @@ async def _draft_criteria(
         (goal_id, goal_id, goal_id),
     ) as cur:
         used = {r["id"]: r["outcome"] for r in await cur.fetchall()}
+    kept = {c.id for c in criteria if c.id in used and used[c.id] == c.outcome}
+    moved = {outcome: cid for cid, outcome in used.items() if cid not in kept}
     items = [
-        c.model_copy(update={"id": None})
-        if c.id in used and used[c.id] != c.outcome
-        else c
+        c
+        if c.id in kept or (c.id not in used and c.outcome not in moved)
+        else c.model_copy(update={"id": moved.pop(c.outcome, None)})
         for c in criteria
     ]
     return _normalize_criteria(
@@ -845,12 +848,13 @@ async def edit_draft(
         else GoalSource.model_validate_json(row["source_json"])
     )
     _validate_source(source)
-    source_unchanged = _source_unchanged(
-        GoalSource.model_validate_json(row["source_json"]), source
-    )
+    prev_source = GoalSource.model_validate_json(row["source_json"])
+    source_unchanged = _source_unchanged(prev_source, source)
     if not source_unchanged:
         await criteria_review.supersede(tx, goal_id)
-    elif body.criteria is not None:
+    elif (
+        body.criteria is not None or source.excluded_items != prev_source.excluded_items
+    ):
         criteria_review.require_no_open_review(
             await criteria_review.latest(tx.conn, goal_id)
         )
