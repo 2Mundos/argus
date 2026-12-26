@@ -9,12 +9,16 @@ import {
 } from "../api";
 import { Markdown } from "../Markdown";
 import {
-  addEmptyCriterion,
-  clampCycleBudget,
+  type CriteriaSplit,
+  type CriterionDraft,
   cleanGoalCriteria,
-  GoalStartEditor,
-  validateGoalStartCommon,
-} from "./GoalStartEditor";
+  criterionDraft,
+  ExcludedItems,
+  emptyCriterion,
+  excludeCriterion,
+  restoreItem,
+} from "./GoalCriteria";
+import { clampCycleBudget, GoalStartEditor, validateGoalStartCommon } from "./GoalStartEditor";
 import { projectHash } from "./Projects";
 
 export const GOAL_DRAFT_PREFILL_KEY = "argus.goalDraftPrefill";
@@ -24,24 +28,6 @@ export interface GoalDraftPrefill {
   body: string;
   origin_conversation_id?: string | null;
   origin_message_id?: string | null;
-}
-
-export interface CriterionDraft {
-  key: string;
-  outcome: string;
-  evidence_requirement: string;
-  source_ref: string;
-  human_only: boolean;
-}
-
-export function emptyCriterion(index: number): CriterionDraft {
-  return {
-    key: `c-${Date.now()}-${index}`,
-    outcome: "",
-    evidence_requirement: "",
-    source_ref: "",
-    human_only: false,
-  };
 }
 
 export function consumeGoalPrefill(): GoalDraftPrefill | null {
@@ -83,7 +69,12 @@ export function GoalDraftForm({
   const [previewing, setPreviewing] = useState(false);
   const [inspectionTaskId, setInspectionTaskId] = useState<string | null>(null);
 
-  const [criteria, setCriteria] = useState<CriterionDraft[]>([emptyCriterion(0)]);
+  const [split, setSplit] = useState<CriteriaSplit>(() => ({
+    criteria: [emptyCriterion()],
+    excluded: [],
+  }));
+  const { criteria, excluded } = split;
+  const [createdDraft, setCreatedDraft] = useState<GoalDetail | null>(null);
   const [mode, setMode] = useState<GoalMode>("track_only");
   const [cycleBudget, setCycleBudget] = useState(6);
   const [confirmCriteria, setConfirmCriteria] = useState(false);
@@ -131,18 +122,11 @@ export function GoalDraftForm({
               ?.replace(/\.spec\.md$|\.md$/i, "") ?? "";
           if (base) setTitle(base.replace(/[-_]/g, " "));
         }
-        const proposed = res.proposed_criteria ?? [];
-        if (proposed.length > 0) {
-          setCriteria(
-            proposed.map((c, idx) => ({
-              key: `p-${Date.now()}-${idx}`,
-              outcome: c.outcome,
-              evidence_requirement: c.evidence_requirement,
-              source_ref: c.source_ref ?? "",
-              human_only: Boolean(c.human_only),
-            })),
-          );
-        }
+        const proposed = (res.proposed_criteria ?? []).map(criterionDraft);
+        setSplit({
+          criteria: proposed.length > 0 ? proposed : [emptyCriterion()],
+          excluded: res.excluded_items ?? [],
+        });
       }
     } catch (err) {
       setError((err as Error).message);
@@ -174,11 +158,10 @@ export function GoalDraftForm({
   }
 
   function updateCriterion(index: number, patch: Partial<CriterionDraft>) {
-    setCriteria((prev) => prev.map((c, i) => (i === index ? { ...c, ...patch } : c)));
-  }
-
-  function removeCriterion(index: number) {
-    setCriteria((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
+    setSplit((prev) => ({
+      ...prev,
+      criteria: prev.criteria.map((c, i) => (i === index ? { ...c, ...patch } : c)),
+    }));
   }
 
   async function submit(andActivate: boolean) {
@@ -212,27 +195,40 @@ export function GoalDraftForm({
               section: sourceKind === "spec" ? specSection.trim() || null : null,
               excerpt: sourceKind === "spec" ? excerpt : null,
               excluded_sections: sourceKind === "spec" ? excludedSections : [],
+              excluded_items: sourceKind === "spec" ? excluded : [],
+              omitted_items: sourceKind === "spec" ? (preview?.omitted_items ?? 0) : 0,
               objective: sourceKind === "text" ? objective.trim() : null,
             },
             criteria: cleaned,
             mode,
             cycle_budget: clampCycleBudget(cycleBudget),
-            confirm_criteria: confirmCriteria,
+            confirm_criteria: sourceKind === "text" && confirmCriteria,
             origin_conversation_id: initialPrefill?.origin_conversation_id ?? null,
             origin_message_id: initialPrefill?.origin_message_id ?? null,
           },
         }),
       );
-      if (andActivate) {
-        const active = await call(
-          api.POST("/api/goals/{goal_id}/activate", {
-            params: { path: { goal_id: created.id } },
-            body: { expected_version: created.version },
-          }),
-        );
-        onCreated(active);
-      } else {
+      if (!andActivate) {
         onCreated(created);
+        return;
+      }
+      const next =
+        sourceKind === "spec"
+          ? "/api/goals/{goal_id}/criteria-review"
+          : "/api/goals/{goal_id}/activate";
+      try {
+        onCreated(
+          await call(
+            api.POST(next, {
+              params: { path: { goal_id: created.id } },
+              body: { expected_version: created.version },
+            }),
+          ),
+        );
+      } catch (err) {
+        // The draft exists and stays editable; offer the way to it.
+        setCreatedDraft(created);
+        setError(`Goal draft created, but it could not continue: ${(err as Error).message}`);
       }
     } catch (err) {
       setError((err as Error).message);
@@ -251,7 +247,12 @@ export function GoalDraftForm({
       </header>
       {error && (
         <p className="error" role="alert">
-          {error}
+          {error}{" "}
+          {createdDraft && (
+            <button type="button" className="link" onClick={() => onCreated(createdDraft)}>
+              Open the draft goal
+            </button>
+          )}
         </p>
       )}
       <div className="goal-source-tabs" role="group" aria-label="Goal source">
@@ -379,13 +380,23 @@ export function GoalDraftForm({
         </label>
       )}
 
+      {sourceKind === "spec" && (
+        <ExcludedItems
+          items={excluded}
+          omitted={preview?.omitted_items}
+          onRestore={(index) => setSplit((prev) => restoreItem(prev, index))}
+        />
+      )}
+
       <GoalStartEditor
         title={title}
         onTitleChange={setTitle}
         criteria={criteria}
         onUpdateCriterion={updateCriterion}
-        onRemoveCriterion={removeCriterion}
-        onAddCriterion={() => setCriteria((prev) => addEmptyCriterion(prev))}
+        onRemoveCriterion={(index) => setSplit((prev) => excludeCriterion(prev, index))}
+        onAddCriterion={() =>
+          setSplit((prev) => ({ ...prev, criteria: [...prev.criteria, emptyCriterion()] }))
+        }
         mode={mode}
         onModeChange={setMode}
         cycleBudget={cycleBudget}
@@ -397,6 +408,7 @@ export function GoalDraftForm({
         saving={saving}
         onSaveDraft={() => void submit(false)}
         onActivate={() => void submit(true)}
+        needsReview={sourceKind === "spec"}
       />
     </div>
   );

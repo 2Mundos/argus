@@ -5,6 +5,8 @@ import { ProjectSpecs } from "./ProjectSpecs";
 
 const h = vi.hoisted(() => ({
   calls: [] as string[],
+  created: null as Record<string, unknown> | null,
+  reviewFails: false,
   mode: "repo" as string,
   incomplete: false,
 }));
@@ -76,6 +78,15 @@ vi.hoisted(() => {
         human_only: false,
       },
     ],
+    excluded_items: [
+      {
+        text: "Crypto payouts",
+        source_ref: "Non-goals (L9)",
+        kind: "non_goal",
+        reason: "Listed as a non-goal or out of scope",
+      },
+    ],
+    omitted_items: 0,
     error: null,
     can_request_inspection_task: false,
   };
@@ -86,8 +97,15 @@ vi.hoisted(() => {
     h.calls.push(`${method} ${url}`);
     let body: unknown = SPECS;
     if (url.includes("/goals/preview-spec")) body = PREVIEW;
-    else if (url.includes("/activate")) body = { id: "goal-new", version: 2 };
-    else if (method === "POST" && url.includes("/api/projects/demo/goals")) {
+    else if (url.includes("/criteria-review")) {
+      if (h.reviewFails)
+        return new Response(
+          JSON.stringify({ detail: { code: "x", message: "no subscription account" } }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      body = { id: "goal-new", version: 2 };
+    } else if (method === "POST" && url.includes("/api/projects/demo/goals")) {
+      h.created = await (input as Request).json();
       body = { id: "goal-new", version: 1 };
     } else if (url.includes("/specs")) {
       body =
@@ -120,13 +138,15 @@ beforeEach(() => {
   h.calls.length = 0;
   h.mode = "repo";
   h.incomplete = false;
+  h.created = null;
+  h.reviewFails = false;
   window.location.hash = "#projects/demo/specs";
 });
 
 afterEach(cleanup);
 
 describe("ProjectSpecs", () => {
-  it("previews a spec and starts an active goal from the confirmed criteria", async () => {
+  it("previews a spec, restores an excluded item and starts the criteria review", async () => {
     render(<ProjectSpecs project="demo" />);
     await waitFor(() => expect(screen.getByText("docs/specs/payments.spec.md")).toBeTruthy());
     expect(screen.getByText("README.md")).toBeTruthy();
@@ -145,7 +165,13 @@ describe("ProjectSpecs", () => {
     )[0] as HTMLInputElement;
     expect(firstCriterion.value).toBe("Charge card via Stripe");
 
-    fireEvent.click(screen.getByRole("button", { name: "Create & activate goal" }));
+    // Excluded items say why, can be restored, and take what the operator removes.
+    expect(screen.getByText(/Listed as a non-goal or out of scope/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Restore Crypto payouts" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove criterion 2" }));
+    expect(screen.getByRole("button", { name: "Restore Record ledger row" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create draft & start review" }));
     await waitFor(() => expect(window.location.hash).toBe("#projects/demo/goals/goal-new"));
     expect(h.calls.some((c) => c.startsWith("POST") && c.includes("/goals/preview-spec"))).toBe(
       true,
@@ -153,7 +179,22 @@ describe("ProjectSpecs", () => {
     expect(
       h.calls.some((c) => c.startsWith("POST") && c.endsWith("/api/projects/demo/goals")),
     ).toBe(true);
-    expect(h.calls.some((c) => c.includes("/api/goals/goal-new/activate"))).toBe(true);
+    expect(h.calls.some((c) => c.includes("/api/goals/goal-new/criteria-review"))).toBe(true);
+    expect(h.created).toMatchObject({
+      criteria: [{ outcome: "Charge card via Stripe" }, { outcome: "Crypto payouts" }],
+      source: { excluded_items: [{ text: "Record ledger row", kind: "removed" }] },
+    });
+  });
+
+  it("says why the review could not start and links the draft", async () => {
+    h.reviewFails = true;
+    render(<ProjectSpecs project="demo" />);
+    fireEvent.click(await screen.findByRole("button", { name: /Start goal from this spec/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Create draft & start review" }));
+    await waitFor(() => expect(screen.getByText(/no subscription account/)).toBeTruthy());
+    expect(screen.getByText("Open the draft goal").getAttribute("href")).toBe(
+      "#projects/demo/goals/goal-new",
+    );
   });
 
   it("explains a missing repository and links to the project overview", async () => {

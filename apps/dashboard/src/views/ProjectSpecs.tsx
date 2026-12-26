@@ -11,14 +11,17 @@ import { relative } from "../format";
 import { useLiveData } from "../live";
 import { Markdown } from "../Markdown";
 import { SpecStatusBadge } from "../SpecStatusBadge";
-import { type CriterionDraft, emptyCriterion } from "./GoalDraftForm";
 import {
-  addEmptyCriterion,
-  clampCycleBudget,
+  type CriteriaSplit,
+  type CriterionDraft,
   cleanGoalCriteria,
-  GoalStartEditor,
-  validateGoalStartCommon,
-} from "./GoalStartEditor";
+  criterionDraft,
+  ExcludedItems,
+  emptyCriterion,
+  excludeCriterion,
+  restoreItem,
+} from "./GoalCriteria";
+import { clampCycleBudget, GoalStartEditor, validateGoalStartCommon } from "./GoalStartEditor";
 import { projectHash } from "./Projects";
 
 function titleFromPath(path: string): string {
@@ -69,11 +72,14 @@ export function ProjectSpecs({
   const [showStart, setShowStart] = useState(false);
   const [title, setTitle] = useState("");
   const titleForPath = useRef<string | null>(null);
-  const [criteria, setCriteria] = useState<CriterionDraft[]>([emptyCriterion(0)]);
+  const [split, setSplit] = useState<CriteriaSplit>(() => ({
+    criteria: [emptyCriterion()],
+    excluded: [],
+  }));
+  const { criteria, excluded } = split;
   const criteriaForPath = useRef<string | null>(null);
   const [mode, setMode] = useState<GoalMode>("track_only");
   const [cycleBudget, setCycleBudget] = useState(6);
-  const [confirmCriteria, setConfirmCriteria] = useState(false);
   const [autoConfirmed, setAutoConfirmed] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -189,18 +195,11 @@ export function ProjectSpecs({
           const criteriaKey = `${selectedPath}::${appliedSection ?? ""}`;
           if (criteriaForPath.current !== criteriaKey) {
             criteriaForPath.current = criteriaKey;
-            const proposed = res.proposed_criteria ?? [];
-            setCriteria(
-              proposed.length > 0
-                ? proposed.map((c, idx) => ({
-                    key: `p-${Date.now()}-${idx}`,
-                    outcome: c.outcome,
-                    evidence_requirement: c.evidence_requirement,
-                    source_ref: c.source_ref ?? "",
-                    human_only: Boolean(c.human_only),
-                  }))
-                : [emptyCriterion(0)],
-            );
+            const proposed = (res.proposed_criteria ?? []).map(criterionDraft);
+            setSplit({
+              criteria: proposed.length > 0 ? proposed : [emptyCriterion()],
+              excluded: res.excluded_items ?? [],
+            });
           }
         }
       })
@@ -239,21 +238,20 @@ export function ProjectSpecs({
   }
 
   function updateCriterion(index: number, patch: Partial<CriterionDraft>) {
-    setCriteria((prev) => prev.map((c, i) => (i === index ? { ...c, ...patch } : c)));
+    setSplit((prev) => ({
+      ...prev,
+      criteria: prev.criteria.map((c, i) => (i === index ? { ...c, ...patch } : c)),
+    }));
   }
 
-  function removeCriterion(index: number) {
-    setCriteria((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
-  }
-
-  async function submit(andActivate: boolean) {
+  async function submit(andReview: boolean) {
     setError(null);
     setCreatedDraftId(null);
     if (!selectedPath || !preview?.ok) {
       setError("Preview this spec first so its commit is pinned.");
       return;
     }
-    const commonError = validateGoalStartCommon(title, criteria, andActivate, mode, autoConfirmed);
+    const commonError = validateGoalStartCommon(title, criteria, andReview, mode, autoConfirmed);
     if (commonError) {
       setError(commonError);
       return;
@@ -278,31 +276,34 @@ export function ProjectSpecs({
               section: preview.section ?? appliedSection,
               excerpt: preview.excerpt ?? null,
               excluded_sections: preview.excluded_sections ?? [],
+              excluded_items: excluded,
+              omitted_items: preview.omitted_items ?? 0,
               objective: null,
             },
             criteria: cleaned,
             mode,
             cycle_budget: clampCycleBudget(cycleBudget),
-            confirm_criteria: confirmCriteria,
           },
         }),
       );
-      if (!andActivate) {
+      if (!andReview) {
         window.location.hash = `${projectHash(project, "goals")}/${encodeURIComponent(created.id)}`;
         return;
       }
       try {
-        const active = await call(
-          api.POST("/api/goals/{goal_id}/activate", {
+        const reviewing = await call(
+          api.POST("/api/goals/{goal_id}/criteria-review", {
             params: { path: { goal_id: created.id } },
             body: { expected_version: created.version },
           }),
         );
-        window.location.hash = `${projectHash(project, "goals")}/${encodeURIComponent(active.id)}`;
+        window.location.hash = `${projectHash(project, "goals")}/${encodeURIComponent(reviewing.id)}`;
       } catch (err) {
         // The draft exists and stays editable; offer the way out to it.
         setCreatedDraftId(created.id);
-        setError(`Goal draft created, but activation failed: ${(err as Error).message}`);
+        setError(
+          `Goal draft created, but its criteria review did not start: ${(err as Error).message}`,
+        );
       }
     } catch (err) {
       setError((err as Error).message);
@@ -544,9 +545,10 @@ export function ProjectSpecs({
                       {preview?.ok && (
                         <>
                           <p className="notice small" role="status">
-                            {(preview.proposed_criteria ?? []).length} proposed criteria
+                            {criteria.filter((c) => c.outcome.trim()).length} proposed criteria ·{" "}
+                            {excluded.length} spec items excluded
                             {preview.excluded_sections && preview.excluded_sections.length > 0 && (
-                              <> · excluded: {preview.excluded_sections.join(", ")}</>
+                              <> · excluded sections: {preview.excluded_sections.join(", ")}</>
                             )}
                           </p>
                           {preview.excerpt && (
@@ -566,6 +568,11 @@ export function ProjectSpecs({
                               )}
                             </p>
                           )}
+                          <ExcludedItems
+                            items={excluded}
+                            omitted={preview.omitted_items}
+                            onRestore={(index) => setSplit((prev) => restoreItem(prev, index))}
+                          />
                           {!showStart ? (
                             <button
                               type="button"
@@ -582,22 +589,25 @@ export function ProjectSpecs({
                                 onTitleChange={setTitle}
                                 criteria={criteria}
                                 onUpdateCriterion={updateCriterion}
-                                onRemoveCriterion={removeCriterion}
+                                onRemoveCriterion={(index) =>
+                                  setSplit((prev) => excludeCriterion(prev, index))
+                                }
                                 onAddCriterion={() =>
-                                  setCriteria((prev) => addEmptyCriterion(prev))
+                                  setSplit((prev) => ({
+                                    ...prev,
+                                    criteria: [...prev.criteria, emptyCriterion()],
+                                  }))
                                 }
                                 mode={mode}
                                 onModeChange={setMode}
                                 cycleBudget={cycleBudget}
                                 onCycleBudgetChange={setCycleBudget}
-                                confirmCriteria={confirmCriteria}
-                                onConfirmCriteriaChange={setConfirmCriteria}
                                 autoConfirmed={autoConfirmed}
                                 onAutoConfirmedChange={setAutoConfirmed}
                                 saving={saving}
                                 onSaveDraft={() => void submit(false)}
                                 onActivate={() => void submit(true)}
-                                activateLabel="Create & activate goal"
+                                needsReview
                                 wrapCriteriaFieldset={false}
                               />
                             </fieldset>

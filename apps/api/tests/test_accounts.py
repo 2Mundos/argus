@@ -1318,6 +1318,59 @@ async def test_claim_keeps_the_engine_lease_an_agent_already_holds(
     assert task is not None and second is None
 
 
+async def test_a_criteria_review_runs_only_on_a_subscription_account(
+    db: Database, store: MemorySecretStore
+) -> None:
+    """Goals spec 3.1.2: no path hands the review a paid API key."""
+    await add(db, store, "key", "anthropic", priority=100)
+    await _make_ready(db)
+    async with db.write() as tx:  # A now holds the key account
+        _, held, _ = await accounts.claim(tx, A, [], ["anthropic"], store)
+    assert held is not None and held.name == "key"
+    async with db.write() as tx:
+        review = await tasks.create_task(
+            tx,
+            TaskCreate(
+                project="demo",
+                title="review",
+                kind="goal_criteria_review",
+                input={"goal_id": "g"},
+            ),
+            "admin:test",
+        )
+
+    async def claim(agent: str):
+        async with db.write() as tx:
+            task, leased, _ = await accounts.claim(tx, agent, [], ["anthropic"], store)
+        return task, leased
+
+    assert await claim(B) == (None, None)
+    waiting = await _task(db, review.id)
+    assert (waiting.state, waiting.block_reason) == (S.BLOCKED, "awaiting_quota")
+    async with db.write() as tx:
+        assert await tasks.wake_waiting(tx) == []
+
+    plan = await add(db, store, "plan", "anthropic", kind="subscription")
+    assert (await _task(db, review.id)).state == S.READY
+    assert await claim(A) == (None, None)  # A would keep the key it holds
+    task, leased = await claim(B)
+    assert task is not None and task.id == review.id
+    assert leased is not None and leased.name == "plan"
+    async with db.write() as tx:
+        executor = await accounts.lease(
+            tx,
+            B,
+            ["anthropic"],
+            store,
+            "executor",
+            task_id=task.id,
+            attempt=task.attempt,
+        )
+    assert executor.name == "plan"
+    result = await exhaust(db, store, plan, B, task_id=task.id, attempt=task.attempt)
+    assert result.next_account_id is None
+
+
 # -- credential write is bound to the live claim and the same document --------------------
 
 

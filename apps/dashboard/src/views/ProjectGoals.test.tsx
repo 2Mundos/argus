@@ -301,6 +301,89 @@ describe("ProjectGoals", () => {
     });
   });
 
+  it("confirms a reviewed proposal with the admin's edits", async () => {
+    const met = { reference: "src/pay.py:4", summary: "Returns 200" };
+    mock.detail = {
+      state: "draft",
+      criteria_confirmed: false,
+      criteria_review_state: "proposed",
+      open_decisions: [],
+      blocking: null,
+      criteria_review: {
+        task_id: "t-review",
+        state: "proposed",
+        checked_commit: "abcdef1234567890abcdef1234567890abcdef12",
+        summary: "One requirement is already met.",
+        criteria: [
+          {
+            id: "c1",
+            outcome: "Charge card returns 200",
+            evidence_requirement: "pytest",
+            source_ref: null,
+            human_only: false,
+            met_evidence: [met],
+          },
+        ],
+        excluded_items: [
+          { text: "Refund flow", source_ref: "L9", kind: "duplicate", reason: "In another spec" },
+          { text: "No crypto", source_ref: "L12", kind: "non_goal", reason: "A non-goal" },
+        ],
+        requested_by: "admin:1",
+        requested_at: "2026-12-26T10:00:00Z",
+      },
+    };
+    render(<ProjectGoals project="demo" goalId="goal-1" />);
+    await waitFor(() => expect(screen.getByText("src/pay.py:4")).toBeTruthy());
+    expect((screen.getByRole("button", { name: "Activate" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(screen.queryByRole("button", { name: "Verify" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Restore Refund flow" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm criteria" }));
+    await waitFor(() => expect(mock.sent).toHaveLength(1));
+    expect(mock.sent[0]).toMatchObject({
+      url: "/api/goals/goal-1/confirm-criteria",
+      body: {
+        confirmed: true,
+        expected_version: 2,
+        criteria: [
+          { id: "c1", met_evidence: [met] },
+          { id: null, outcome: "Refund flow", met_evidence: [] },
+        ],
+        excluded_items: [{ text: "No crypto" }],
+      },
+    });
+  });
+
+  it("reopens confirmed criteria for editing", async () => {
+    mock.detail = {
+      state: "draft",
+      criteria_confirmed: true,
+      criteria_review_state: "confirmed",
+      open_decisions: [],
+      blocking: null,
+    };
+    const { unmount } = render(<ProjectGoals project="demo" goalId="goal-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Withdraw and edit" }));
+    await waitFor(() => expect(mock.sent).toHaveLength(1));
+    expect(mock.sent[0]).toMatchObject({ body: { confirmed: false } });
+    unmount();
+
+    mock.detail = { ...mock.detail, criteria_confirmed: false };
+    render(<ProjectGoals project="demo" goalId="goal-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Remove criterion 2" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm criteria" }));
+    await waitFor(() => expect(mock.sent).toHaveLength(3));
+    expect(mock.sent[1]).toMatchObject({
+      url: "/api/goals/goal-1",
+      body: {
+        criteria: [{ id: "c-1" }],
+        source: { excluded_items: [{ text: "Invoice PDF matches brand", kind: "removed" }] },
+      },
+    });
+    expect(mock.sent[2]).toMatchObject({ body: { confirmed: true, expected_version: 2 } });
+  });
+
   it("sends New goal to the specs browser", async () => {
     render(<ProjectGoals project="demo" />);
     await waitFor(() => expect(screen.getByText("Ship billing v2")).toBeTruthy());

@@ -7379,6 +7379,18 @@
         "title": "Criteria",
         "type": "object"
       },
+      "CriteriaReviewState": {
+        "enum": [
+          "required",
+          "running",
+          "proposed",
+          "failed",
+          "superseded",
+          "confirmed"
+        ],
+        "title": "CriteriaReviewState",
+        "type": "string"
+      },
       "CriterionInput": {
         "description": "One proposed or authored acceptance criterion.",
         "properties": {
@@ -7434,6 +7446,7 @@
       },
       "CriterionStatus": {
         "enum": [
+          "proposed",
           "open",
           "needs_review",
           "verified"
@@ -11274,6 +11287,27 @@
         "title": "EvidenceRef",
         "type": "object"
       },
+      "ExclusionKind": {
+        "description": "Why a spec item is context rather than a criterion (goals spec 3.1.1).",
+        "enum": [
+          "non_goal",
+          "glossary",
+          "open_question",
+          "constraint",
+          "current_state",
+          "rationale",
+          "history",
+          "duplicate",
+          "outside_checklist",
+          "prose_section",
+          "over_limit",
+          "not_reviewed",
+          "removed",
+          "other"
+        ],
+        "title": "ExclusionKind",
+        "type": "string"
+      },
       "Execution": {
         "properties": {
           "account_id": {
@@ -13082,10 +13116,42 @@
         "type": "object"
       },
       "GoalConfirmCriteria": {
+        "description": "`criteria` and `excluded_items` replace the review's proposal with the admin's\nedited lists; omit both to accept it as is.",
         "properties": {
           "confirmed": {
             "title": "Confirmed",
             "type": "boolean"
+          },
+          "criteria": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ReviewedCriterion"
+                },
+                "maxItems": 100,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Criteria"
+          },
+          "excluded_items": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/GoalExcludedItem"
+                },
+                "maxItems": 800,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Excluded Items"
           },
           "expected_version": {
             "minimum": 1.0,
@@ -13165,6 +13231,130 @@
           "criteria"
         ],
         "title": "GoalCreate",
+        "type": "object"
+      },
+      "GoalCriteriaReview": {
+        "description": "The latest agent review of a spec goal's criteria and what it proposes.",
+        "properties": {
+          "block_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Block Reason"
+          },
+          "checked_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked Commit"
+          },
+          "criteria": {
+            "items": {
+              "$ref": "#/components/schemas/ReviewedCriterion"
+            },
+            "title": "Criteria",
+            "type": "array"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "excluded_items": {
+            "items": {
+              "$ref": "#/components/schemas/GoalExcludedItem"
+            },
+            "title": "Excluded Items",
+            "type": "array"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "requested_at": {
+            "format": "date-time",
+            "title": "Requested At",
+            "type": "string"
+          },
+          "requested_by": {
+            "title": "Requested By",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/CriteriaReviewState"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          },
+          "task_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task State"
+          }
+        },
+        "required": [
+          "task_id",
+          "state",
+          "requested_by",
+          "requested_at"
+        ],
+        "title": "GoalCriteriaReview",
+        "type": "object"
+      },
+      "GoalCriteriaReviewRequest": {
+        "properties": {
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_version"
+        ],
+        "title": "GoalCriteriaReviewRequest",
         "type": "object"
       },
       "GoalCriterion": {
@@ -13461,6 +13651,26 @@
               }
             ],
             "title": "Criteria Confirmed By"
+          },
+          "criteria_review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GoalCriteriaReview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "criteria_review_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CriteriaReviewState"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "cycle_budget": {
             "title": "Cycle Budget",
@@ -14007,6 +14217,45 @@
         "title": "GoalEvidenceCreate",
         "type": "object"
       },
+      "GoalExcludedItem": {
+        "description": "A spec item kept as context, with the reason; an admin can restore it.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/ExclusionKind"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "source_ref": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Ref"
+          },
+          "text": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "kind",
+          "reason"
+        ],
+        "title": "GoalExcludedItem",
+        "type": "object"
+      },
       "GoalFinalReport": {
         "properties": {
           "completed_at": {
@@ -14495,6 +14744,14 @@
             ],
             "title": "Excerpt"
           },
+          "excluded_items": {
+            "items": {
+              "$ref": "#/components/schemas/GoalExcludedItem"
+            },
+            "maxItems": 800,
+            "title": "Excluded Items",
+            "type": "array"
+          },
           "excluded_sections": {
             "items": {
               "type": "string"
@@ -14517,6 +14774,12 @@
               }
             ],
             "title": "Objective"
+          },
+          "omitted_items": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Omitted Items",
+            "type": "integer"
           },
           "path": {
             "anyOf": [
@@ -14592,6 +14855,13 @@
             ],
             "title": "Error"
           },
+          "excluded_items": {
+            "items": {
+              "$ref": "#/components/schemas/GoalExcludedItem"
+            },
+            "title": "Excluded Items",
+            "type": "array"
+          },
           "latest_commit": {
             "anyOf": [
               {
@@ -14631,6 +14901,11 @@
               }
             ],
             "title": "Latest Ref"
+          },
+          "omitted_items": {
+            "default": 0,
+            "title": "Omitted Items",
+            "type": "integer"
           },
           "pinned_commit": {
             "anyOf": [
@@ -14733,6 +15008,13 @@
             ],
             "title": "Excerpt"
           },
+          "excluded_items": {
+            "items": {
+              "$ref": "#/components/schemas/GoalExcludedItem"
+            },
+            "title": "Excluded Items",
+            "type": "array"
+          },
           "excluded_sections": {
             "items": {
               "type": "string"
@@ -14743,6 +15025,11 @@
           "ok": {
             "title": "Ok",
             "type": "boolean"
+          },
+          "omitted_items": {
+            "default": 0,
+            "title": "Omitted Items",
+            "type": "integer"
           },
           "path": {
             "title": "Path",
@@ -14838,6 +15125,16 @@
           "criteria_confirmed": {
             "title": "Criteria Confirmed",
             "type": "boolean"
+          },
+          "criteria_review_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CriteriaReviewState"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "cycle_budget": {
             "title": "Cycle Budget",
@@ -19506,6 +19803,29 @@
         ],
         "title": "MessageState",
         "type": "string"
+      },
+      "MetEvidence": {
+        "description": "A file, test or commit that shows a requirement is already satisfied.",
+        "properties": {
+          "reference": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reference",
+            "type": "string"
+          },
+          "summary": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reference",
+          "summary"
+        ],
+        "title": "MetEvidence",
+        "type": "object"
       },
       "ModelEndpoint": {
         "description": "One host serving a model (OpenRouter `\u2026/endpoints`), for the routing pickers.",
@@ -25790,6 +26110,67 @@
           "selected"
         ],
         "title": "ReviewRoute",
+        "type": "object"
+      },
+      "ReviewedCriterion": {
+        "description": "A criterion proposed by the review. `met_evidence` marks it already met: it is\nconfirmed as `needs_review` with that evidence, never as `verified`.",
+        "properties": {
+          "evidence_requirement": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Evidence Requirement",
+            "type": "string"
+          },
+          "human_only": {
+            "default": false,
+            "title": "Human Only",
+            "type": "boolean"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
+          "met_evidence": {
+            "items": {
+              "$ref": "#/components/schemas/MetEvidence"
+            },
+            "maxItems": 3,
+            "title": "Met Evidence",
+            "type": "array"
+          },
+          "outcome": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Outcome",
+            "type": "string"
+          },
+          "source_ref": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Ref"
+          }
+        },
+        "required": [
+          "outcome",
+          "evidence_requirement"
+        ],
+        "title": "ReviewedCriterion",
         "type": "object"
       },
       "Revision": {
@@ -42659,7 +43040,7 @@
     },
     "/api/goals/{goal_id}/confirm-criteria": {
       "post": {
-        "description": "Admin-only: confirm criteria as trusted operator requirements or withdraw.",
+        "description": "Admin-only: confirm criteria as trusted operator requirements or withdraw. On a\nspec draft this applies the finished criteria review, with the caller's edits.",
         "operationId": "confirm_goal_criteria_api_goals__goal_id__confirm_criteria_post",
         "parameters": [
           {
@@ -42710,6 +43091,64 @@
           }
         ],
         "summary": "Confirm Goal Criteria",
+        "tags": [
+          "goals"
+        ]
+      }
+    },
+    "/api/goals/{goal_id}/criteria-review": {
+      "post": {
+        "description": "Start the agent review of a spec draft's criteria: an ordinary read-only task,\nbilled to a subscription account, never to a paid API key.",
+        "operationId": "review_goal_criteria_api_goals__goal_id__criteria_review_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "goal_id",
+            "required": true,
+            "schema": {
+              "title": "Goal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GoalCriteriaReviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoalDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Review Goal Criteria",
         "tags": [
           "goals"
         ]

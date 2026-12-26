@@ -4,7 +4,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from argus_core.conversations import TurnUsage
 
@@ -14,6 +14,9 @@ DEFAULT_CYCLE_BUDGET = 6
 MIN_CYCLE_BUDGET = 1
 MAX_CYCLE_BUDGET = 50
 MAX_DISPATCHES_PER_CYCLE = 5
+MAX_GOAL_CRITERIA = 100
+MAX_EXCLUDED_ITEMS = 300  # proposed by the extractor; a review may move criteria here
+MAX_MET_EVIDENCE = 3  # citations per already-met criterion
 SPEC_MAX_BYTES = 256 * 1024  # bounded forge file reader cap (256 KiB)
 SPEC_LIST_MAX_ITEMS = 2000  # bounded Markdown listing cap (project-specs spec 3.1)
 SPEC_LIST_MAX_TREE_SCAN = 100_000  # CPU guard while scanning forge tree blobs
@@ -41,6 +44,9 @@ class GoalSourceKind(StrEnum):
 
 
 class CriterionStatus(StrEnum):
+    # Derived for a spec draft until an admin confirms its reviewed criteria; never
+    # stored: a proposal is not pending work (goals spec 3.1.2).
+    PROPOSED = "proposed"
     OPEN = "open"
     NEEDS_REVIEW = "needs_review"
     VERIFIED = "verified"
@@ -78,6 +84,43 @@ class GoalCycleState(StrEnum):
     ABORTED = "aborted"
 
 
+class ExclusionKind(StrEnum):
+    """Why a spec item is context rather than a criterion (goals spec 3.1.1)."""
+
+    NON_GOAL = "non_goal"
+    GLOSSARY = "glossary"
+    OPEN_QUESTION = "open_question"
+    CONSTRAINT = "constraint"
+    CURRENT_STATE = "current_state"
+    RATIONALE = "rationale"
+    HISTORY = "history"
+    DUPLICATE = "duplicate"
+    OUTSIDE_CHECKLIST = "outside_checklist"
+    PROSE_SECTION = "prose_section"
+    OVER_LIMIT = "over_limit"
+    NOT_REVIEWED = "not_reviewed"
+    REMOVED = "removed"
+    OTHER = "other"
+
+
+class CriteriaReviewState(StrEnum):
+    REQUIRED = "required"  # derived: a spec draft with no usable review
+    RUNNING = "running"
+    PROPOSED = "proposed"
+    FAILED = "failed"
+    SUPERSEDED = "superseded"
+    CONFIRMED = "confirmed"
+
+
+class GoalExcludedItem(BaseModel):
+    """A spec item kept as context, with the reason; an admin can restore it."""
+
+    text: str = Field(min_length=1, max_length=500)
+    source_ref: str | None = Field(default=None, max_length=200)
+    kind: ExclusionKind
+    reason: str = Field(min_length=1, max_length=500)
+
+
 class CriterionInput(BaseModel):
     """One proposed or authored acceptance criterion."""
 
@@ -104,6 +147,22 @@ class CriterionInput(BaseModel):
         return s or None
 
 
+class MetEvidence(BaseModel):
+    """A file, test or commit that shows a requirement is already satisfied."""
+
+    reference: str = Field(min_length=1, max_length=500)
+    summary: str = Field(min_length=1, max_length=1000)
+
+
+class ReviewedCriterion(CriterionInput):
+    """A criterion proposed by the review. `met_evidence` marks it already met: it is
+    confirmed as `needs_review` with that evidence, never as `verified`."""
+
+    met_evidence: list[MetEvidence] = Field(
+        default_factory=list, max_length=MAX_MET_EVIDENCE
+    )
+
+
 class GoalSource(BaseModel):
     """Pinned source of truth for a goal: either a repository Markdown spec or text."""
 
@@ -114,6 +173,12 @@ class GoalSource(BaseModel):
     section: str | None = Field(default=None, max_length=200)
     excerpt: str | None = Field(default=None, max_length=262_144)
     excluded_sections: list[str] = Field(default_factory=list, max_length=200)
+    # Up to every extracted item: proposed criteria can move here too.
+    excluded_items: list[GoalExcludedItem] = Field(
+        default_factory=list, max_length=2 * (MAX_GOAL_CRITERIA + MAX_EXCLUDED_ITEMS)
+    )
+    # Spec items past both limits, listed nowhere.
+    omitted_items: int = Field(default=0, ge=0)
     objective: str | None = Field(default=None, max_length=20_000)
 
 
@@ -219,6 +284,23 @@ class GoalFinalReport(BaseModel):
     evidence: list[GoalEvidence]
 
 
+class GoalCriteriaReview(BaseModel):
+    """The latest agent review of a spec goal's criteria and what it proposes."""
+
+    task_id: str
+    state: CriteriaReviewState
+    task_state: str | None = None
+    block_reason: str | None = None
+    error: str | None = None
+    checked_commit: str | None = None
+    summary: str | None = None
+    criteria: list[ReviewedCriterion] = Field(default_factory=list)
+    excluded_items: list[GoalExcludedItem] = Field(default_factory=list)
+    requested_by: str
+    requested_at: datetime
+    finished_at: datetime | None = None
+
+
 class GoalSummary(BaseModel):
     id: str
     project: str
@@ -229,6 +311,7 @@ class GoalSummary(BaseModel):
     version: int
     revision: int
     criteria_confirmed: bool
+    criteria_review_state: CriteriaReviewState | None = None  # spec drafts only
     verified_count: int
     needs_review_count: int
     open_count: int
@@ -254,6 +337,7 @@ class GoalDetail(GoalSummary):
     source: GoalSource
     criteria_confirmed_by: str | None = None
     criteria_confirmed_at: datetime | None = None
+    criteria_review: GoalCriteriaReview | None = None
     criteria: list[GoalCriterion] = Field(default_factory=list)
     tasks: list[GoalTaskLink] = Field(default_factory=list)
     evidence: list[GoalEvidence] = Field(default_factory=list)
@@ -329,6 +413,8 @@ class GoalSpecPreviewResponse(BaseModel):
     excerpt: str | None = None
     excluded_sections: list[str] = Field(default_factory=list)
     proposed_criteria: list[CriterionInput] = Field(default_factory=list)
+    excluded_items: list[GoalExcludedItem] = Field(default_factory=list)
+    omitted_items: int = 0
     error: str | None = None
     can_request_inspection_task: bool = False
     status: ProjectSpecStatus | None = None
@@ -379,6 +465,8 @@ class GoalSpecCompareResponse(BaseModel):
     latest_excerpt: str | None = None
     latest_excluded_sections: list[str] = Field(default_factory=list)
     proposed_criteria: list[CriterionInput] = Field(default_factory=list)
+    excluded_items: list[GoalExcludedItem] = Field(default_factory=list)
+    omitted_items: int = 0
     error: str | None = None
 
 
@@ -432,7 +520,28 @@ class GoalRevisionCreate(BaseModel):
 
 
 class GoalConfirmCriteria(BaseModel):
+    """`criteria` and `excluded_items` replace the review's proposal with the admin's
+    edited lists; omit both to accept it as is."""
+
     confirmed: bool
+    criteria: list[ReviewedCriterion] | None = Field(
+        default=None, min_length=1, max_length=MAX_GOAL_CRITERIA
+    )
+    excluded_items: list[GoalExcludedItem] | None = Field(
+        default=None, max_length=2 * (MAX_GOAL_CRITERIA + MAX_EXCLUDED_ITEMS)
+    )
+    expected_version: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _both_lists(self) -> "GoalConfirmCriteria":
+        if (self.criteria is None) != (self.excluded_items is None):
+            raise ValueError("send criteria and excluded_items together, or neither")
+        if self.criteria is not None and not self.confirmed:
+            raise ValueError("criteria apply only with confirmed=true")
+        return self
+
+
+class GoalCriteriaReviewRequest(BaseModel):
     expected_version: int = Field(ge=1)
 
 

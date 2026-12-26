@@ -6180,6 +6180,7 @@ label.header-toggle {
   color: var(--ok);
 }
 .goal-tone-idle,
+.goal-crit-proposed,
 .goal-crit-open {
   color: var(--muted);
 }
@@ -6270,6 +6271,10 @@ label.header-toggle {
   flex-direction: column;
   gap: 0.5rem;
 }
+.goal-excluded {
+  max-height: 22rem;
+  overflow-y: auto;
+}
 .goal-row {
   position: relative;
   display: flex;
@@ -6329,6 +6334,7 @@ label.header-toggle {
   background: var(--warn);
   border-color: var(--warn);
 }
+.goal-seg-proposed,
 .goal-seg-open {
   background: var(--surface-2);
 }

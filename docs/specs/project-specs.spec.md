@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-22
-updated: 2026-12-23
+updated: 2026-12-26
 ---
 
 # Project specs browser
@@ -12,9 +12,8 @@ An operator looking at a project should be able to browse the Markdown specs
 in its repository and turn one into an active [goal](goals.spec.md) without
 typing a repository path from memory. The Specs tab lists the project's
 Markdown files at a ref, shows each spec or draft file's frontmatter status,
-previews a selected spec pinned to its commit, and starts a goal from the
-deterministically extracted criteria after the operator confirms the
-execution mode.
+previews a selected spec pinned to its commit, and creates a goal draft from the
+deterministically extracted criteria and starts their agent review.
 
 # 2. Non-Goals
 
@@ -22,8 +21,8 @@ execution mode.
   the project's forge integration, like the existing spec preview.
 - No editing of repository specs, and no requirement that a project use
   Argus's spec template or `docs/specs/` layout; any Markdown file counts.
-- No silent activation: criteria, execution mode and (for Automatic) the
-  cycle budget are confirmed in the browser before a goal is created.
+- No activation from this tab: it creates a draft with its execution mode and
+  (for Automatic) a confirmed cycle budget, and starts the criteria review.
 - No specs on the `global` project, matching goals.
 - No live forge poll of every spec on each tab visit: status comes from the
   exact-commit index described below.
@@ -113,18 +112,21 @@ preview response also carries the selected document's status and dates.
 
 Selecting a spec previews it through the existing
 `POST /api/projects/{slug}/goals/preview-spec`: the excerpt pinned to a
-commit, excluded sections, and criteria proposed by deterministic Markdown
-extraction with no model call. The operator may preview one section heading
-instead of the whole file.
+commit, excluded sections, and the criteria and excluded items sorted by
+deterministic Markdown extraction with no model call
+([goals](goals.spec.md) 3.1.1). Each excluded item shows its reason and can be
+restored. The operator may preview one section heading instead of the whole
+file.
 
 **Start goal** from the preview offers the extracted criteria for editing,
 a title derived from the file name, **Track only** or **Automatic** mode
 with its cycle budget (1-50, default 6), the explicit Automatic confirmation
-the goals spec requires before activation, and the optional admin criteria
-confirmation. Confirming creates the goal and activates it in the same
-step; if activation fails, the created draft stays open on its goal page
-where it can be cancelled. Saving a draft without activating stays
-available. Enabling Automatic never implies criteria confirmation.
+the goals spec requires before activation. **Create draft & start review**
+creates the draft and starts the agent review of its criteria in the same step;
+if the review cannot start, the page says why and links the draft, where it can
+be started again or cancelled. The goal activates from its own page once an
+admin confirms the reviewed criteria ([goals](goals.spec.md) 3.1.2). Saving a
+draft without a review stays available.
 
 **New goal** on the Goals tab opens the Specs tab. Chat **Save as goal**
 still opens the text draft at `#projects/<slug>/goals?new=1`

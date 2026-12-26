@@ -16,6 +16,7 @@ from argus_core.goals import (
     GoalComplete,
     GoalConfirmCriteria,
     GoalCreate,
+    GoalCriteriaReviewRequest,
     GoalCriterionVerdictCreate,
     GoalDecisionRef,
     GoalDetail,
@@ -218,6 +219,19 @@ async def adopt_goal_revision(
         return await service.adopt_revision(tx, goal_id, body, caller)
 
 
+@router.post("/goals/{goal_id}/criteria-review")
+async def review_goal_criteria(
+    goal_id: str,
+    body: GoalCriteriaReviewRequest,
+    db: DbDep,
+    caller: CallerDep,
+) -> GoalDetail:
+    """Start the agent review of a spec draft's criteria: an ordinary read-only task,
+    billed to a subscription account, never to a paid API key."""
+    async with db.write() as tx:
+        return await service.request_criteria_review(tx, goal_id, body, caller)
+
+
 @router.post("/goals/{goal_id}/confirm-criteria")
 async def confirm_goal_criteria(
     goal_id: str,
@@ -225,7 +239,8 @@ async def confirm_goal_criteria(
     db: DbDep,
     caller: CallerDep,
 ) -> GoalDetail:
-    """Admin-only: confirm criteria as trusted operator requirements or withdraw."""
+    """Admin-only: confirm criteria as trusted operator requirements or withdraw. On a
+    spec draft this applies the finished criteria review, with the caller's edits."""
     async with db.write() as tx:
         return await service.confirm_criteria(tx, goal_id, body, caller)
 

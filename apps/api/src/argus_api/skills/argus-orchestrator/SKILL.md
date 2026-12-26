@@ -145,6 +145,8 @@ checkpointed by the channel; unpublished work may exist only on that worker:
 
 ## Goals
 
+A spec goal starts as a draft: manage_goal review_criteria, then an admin confirms
+the result before it activates.
 Inspect active Automatic goals with get_goal. Group related criteria, split large
 outcomes and sequence dependencies via create_task
 (goal_id, goal_criterion_ids). Wait for tasks. Use review_goal_criterion with

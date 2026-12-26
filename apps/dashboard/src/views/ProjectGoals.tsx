@@ -146,7 +146,10 @@ export function ProjectGoals({
                 {g.next_action && <p className="small">{g.next_action}</p>}
                 <div className="goal-row-meta small muted">
                   <span>
-                    {g.verified_count} of {g.total_criteria} verified ·{" "}
+                    {g.criteria_review_state && !g.criteria_confirmed
+                      ? `${g.total_criteria} proposed`
+                      : `${g.verified_count} of ${g.total_criteria} verified`}{" "}
+                    ·{" "}
                     {g.mode === "track_only"
                       ? "track only"
                       : `automatic, ${g.cycles_used} of ${g.cycle_budget} cycles used`}

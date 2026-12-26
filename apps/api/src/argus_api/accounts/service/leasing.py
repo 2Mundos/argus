@@ -189,6 +189,7 @@ async def lease(
         role == "executor" and pin is not None and pin.executor == "dsh"
     )
     allowed = scope.providers
+    credential_kinds = scope.kinds or credential_kinds
     await release(tx, agent_id, "replaced", role)
     result = None
     if prefer is not None and allowed is not None and prefer.provider in allowed:
@@ -310,6 +311,7 @@ async def _lease_available(
             "engine",
             scope.providers,
             prefer_local=await _prefer_local(tx, task["id"], "engine"),
+            kinds=scope.kinds,
         ),
         scope.account,
     )

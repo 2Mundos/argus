@@ -1958,9 +1958,31 @@ export interface paths {
         put?: never;
         /**
          * Confirm Goal Criteria
-         * @description Admin-only: confirm criteria as trusted operator requirements or withdraw.
+         * @description Admin-only: confirm criteria as trusted operator requirements or withdraw. On a
+         *     spec draft this applies the finished criteria review, with the caller's edits.
          */
         post: operations["confirm_goal_criteria_api_goals__goal_id__confirm_criteria_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/goals/{goal_id}/criteria-review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Review Goal Criteria
+         * @description Start the agent review of a spec draft's criteria: an ordinary read-only task,
+         *     billed to a subscription account, never to a paid API key.
+         */
+        post: operations["review_goal_criteria_api_goals__goal_id__criteria_review_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7294,6 +7316,11 @@ export interface components {
             must_contain?: string[];
         };
         /**
+         * CriteriaReviewState
+         * @enum {string}
+         */
+        CriteriaReviewState: "required" | "running" | "proposed" | "failed" | "superseded" | "confirmed";
+        /**
          * CriterionInput
          * @description One proposed or authored acceptance criterion.
          */
@@ -7316,7 +7343,7 @@ export interface components {
          * CriterionStatus
          * @enum {string}
          */
-        CriterionStatus: "open" | "needs_review" | "verified";
+        CriterionStatus: "proposed" | "open" | "needs_review" | "verified";
         /**
          * CustomConfig
          * @description The non-secret configuration of a `custom` account.
@@ -9060,6 +9087,12 @@ export interface components {
             /** State */
             state: string;
         };
+        /**
+         * ExclusionKind
+         * @description Why a spec item is context rather than a criterion (goals spec 3.1.1).
+         * @enum {string}
+         */
+        ExclusionKind: "non_goal" | "glossary" | "open_question" | "constraint" | "current_state" | "rationale" | "history" | "duplicate" | "outside_checklist" | "prose_section" | "over_limit" | "not_reviewed" | "removed" | "other";
         /** Execution */
         Execution: {
             /** Account Id */
@@ -9643,10 +9676,18 @@ export interface components {
             /** Expected Version */
             expected_version: number;
         };
-        /** GoalConfirmCriteria */
+        /**
+         * GoalConfirmCriteria
+         * @description `criteria` and `excluded_items` replace the review's proposal with the admin's
+         *     edited lists; omit both to accept it as is.
+         */
         GoalConfirmCriteria: {
             /** Confirmed */
             confirmed: boolean;
+            /** Criteria */
+            criteria?: components["schemas"]["ReviewedCriterion"][] | null;
+            /** Excluded Items */
+            excluded_items?: components["schemas"]["GoalExcludedItem"][] | null;
             /** Expected Version */
             expected_version: number;
         };
@@ -9673,6 +9714,43 @@ export interface components {
             source: components["schemas"]["GoalSource"];
             /** Title */
             title: string;
+        };
+        /**
+         * GoalCriteriaReview
+         * @description The latest agent review of a spec goal's criteria and what it proposes.
+         */
+        GoalCriteriaReview: {
+            /** Block Reason */
+            block_reason?: string | null;
+            /** Checked Commit */
+            checked_commit?: string | null;
+            /** Criteria */
+            criteria?: components["schemas"]["ReviewedCriterion"][];
+            /** Error */
+            error?: string | null;
+            /** Excluded Items */
+            excluded_items?: components["schemas"]["GoalExcludedItem"][];
+            /** Finished At */
+            finished_at?: string | null;
+            /**
+             * Requested At
+             * Format: date-time
+             */
+            requested_at: string;
+            /** Requested By */
+            requested_by: string;
+            state: components["schemas"]["CriteriaReviewState"];
+            /** Summary */
+            summary?: string | null;
+            /** Task Id */
+            task_id: string;
+            /** Task State */
+            task_state?: string | null;
+        };
+        /** GoalCriteriaReviewRequest */
+        GoalCriteriaReviewRequest: {
+            /** Expected Version */
+            expected_version: number;
         };
         /** GoalCriterion */
         GoalCriterion: {
@@ -9759,6 +9837,8 @@ export interface components {
             criteria_confirmed_at?: string | null;
             /** Criteria Confirmed By */
             criteria_confirmed_by?: string | null;
+            criteria_review?: components["schemas"]["GoalCriteriaReview"] | null;
+            criteria_review_state?: components["schemas"]["CriteriaReviewState"] | null;
             /** Cycle Budget */
             cycle_budget: number;
             /** Cycles Used */
@@ -9892,6 +9972,19 @@ export interface components {
             task_id?: string | null;
             /** Tested Revision */
             tested_revision?: string | null;
+        };
+        /**
+         * GoalExcludedItem
+         * @description A spec item kept as context, with the reason; an admin can restore it.
+         */
+        GoalExcludedItem: {
+            kind: components["schemas"]["ExclusionKind"];
+            /** Reason */
+            reason: string;
+            /** Source Ref */
+            source_ref?: string | null;
+            /** Text */
+            text: string;
         };
         /** GoalFinalReport */
         GoalFinalReport: {
@@ -10040,11 +10133,18 @@ export interface components {
             commit_sha?: string | null;
             /** Excerpt */
             excerpt?: string | null;
+            /** Excluded Items */
+            excluded_items?: components["schemas"]["GoalExcludedItem"][];
             /** Excluded Sections */
             excluded_sections?: string[];
             kind: components["schemas"]["GoalSourceKind"];
             /** Objective */
             objective?: string | null;
+            /**
+             * Omitted Items
+             * @default 0
+             */
+            omitted_items?: number;
             /** Path */
             path?: string | null;
             /** Ref */
@@ -10071,6 +10171,8 @@ export interface components {
             diff?: string;
             /** Error */
             error?: string | null;
+            /** Excluded Items */
+            excluded_items?: components["schemas"]["GoalExcludedItem"][];
             /** Latest Commit */
             latest_commit?: string | null;
             /** Latest Excerpt */
@@ -10079,6 +10181,11 @@ export interface components {
             latest_excluded_sections?: string[];
             /** Latest Ref */
             latest_ref?: string | null;
+            /**
+             * Omitted Items
+             * @default 0
+             */
+            omitted_items?: number;
             /** Pinned Commit */
             pinned_commit?: string | null;
             /** Proposed Criteria */
@@ -10106,10 +10213,17 @@ export interface components {
             error?: string | null;
             /** Excerpt */
             excerpt?: string | null;
+            /** Excluded Items */
+            excluded_items?: components["schemas"]["GoalExcludedItem"][];
             /** Excluded Sections */
             excluded_sections?: string[];
             /** Ok */
             ok: boolean;
+            /**
+             * Omitted Items
+             * @default 0
+             */
+            omitted_items?: number;
             /** Path */
             path: string;
             /** Proposed Criteria */
@@ -10138,6 +10252,7 @@ export interface components {
             created_at: string;
             /** Criteria Confirmed */
             criteria_confirmed: boolean;
+            criteria_review_state?: components["schemas"]["CriteriaReviewState"] | null;
             /** Cycle Budget */
             cycle_budget: number;
             /** Cycles Used */
@@ -11732,6 +11847,16 @@ export interface components {
          * @enum {string}
          */
         MessageState: "queued" | "delivered" | "answered" | "posted";
+        /**
+         * MetEvidence
+         * @description A file, test or commit that shows a requirement is already satisfied.
+         */
+        MetEvidence: {
+            /** Reference */
+            reference: string;
+            /** Summary */
+            summary: string;
+        };
         /**
          * ModelEndpoint
          * @description One host serving a model (OpenRouter `…/endpoints`), for the routing pickers.
@@ -13941,6 +14066,28 @@ export interface components {
              * @default []
              */
             skipped?: components["schemas"]["SkippedAlternative"][];
+        };
+        /**
+         * ReviewedCriterion
+         * @description A criterion proposed by the review. `met_evidence` marks it already met: it is
+         *     confirmed as `needs_review` with that evidence, never as `verified`.
+         */
+        ReviewedCriterion: {
+            /** Evidence Requirement */
+            evidence_requirement: string;
+            /**
+             * Human Only
+             * @default false
+             */
+            human_only?: boolean;
+            /** Id */
+            id?: string | null;
+            /** Met Evidence */
+            met_evidence?: components["schemas"]["MetEvidence"][];
+            /** Outcome */
+            outcome: string;
+            /** Source Ref */
+            source_ref?: string | null;
         };
         /** Revision */
         Revision: {
@@ -21007,6 +21154,41 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["GoalConfirmCriteria"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    review_goal_criteria_api_goals__goal_id__criteria_review_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                goal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoalCriteriaReviewRequest"];
             };
         };
         responses: {

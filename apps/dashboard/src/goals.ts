@@ -23,6 +23,14 @@ export function budgetExhausted(goal: GoalSummary): boolean {
 export function goalStatus(goal: GoalSummary): { label: string; tone: GoalTone } {
   switch (goal.state) {
     case "draft":
+      switch (goal.criteria_review_state) {
+        case "running":
+          return { label: "Reviewing criteria", tone: "working" };
+        case "proposed":
+          return { label: "Confirm criteria", tone: "attention" };
+        case "failed":
+          return { label: "Review failed", tone: "attention" };
+      }
       return { label: "Draft", tone: "idle" };
     case "completed":
       return { label: "Completed", tone: "ready" };
@@ -48,10 +56,15 @@ export function goalStatus(goal: GoalSummary): { label: string; tone: GoalTone }
   return { label: goal.mode === "automatic" ? "Idle" : "Tracking", tone: "idle" };
 }
 
-/** Goals under way (active or paused), the ones that need a person first. */
+/** Goals under way (active, paused or having their criteria reviewed), the ones that need a person first. */
 export function trayGoals(goals: GoalSummary[]): GoalSummary[] {
   const rank = (goal: GoalSummary) => TONE_ORDER.indexOf(goalStatus(goal).tone);
   return goals
-    .filter((goal) => goal.state === "active" || goal.state === "paused")
+    .filter(
+      (goal) =>
+        goal.state === "active" ||
+        goal.state === "paused" ||
+        ["running", "proposed", "failed"].includes(goal.criteria_review_state ?? ""),
+    )
     .sort((a, b) => rank(a) - rank(b));
 }
