@@ -28,22 +28,22 @@ WHERE source_kind = 'spec' AND (state = 'draft' OR previous_state = 'draft');
 
 -- A draft of a whole file stored the file's first heading as its section, which would
 -- limit the review to it. The text of a chosen section starts with that section's
--- heading and holds no other heading of the same level.
+-- heading and holds no other heading of the same or a higher level.
 UPDATE goal_revisions SET source_json = json_set(source_json, '$.section', NULL)
 WHERE json_array_length(source_json, '$.excluded_sections') = 0
   AND (json_extract(source_json, '$.excerpt') NOT LIKE '#%'
-       OR instr(json_extract(source_json, '$.excerpt'), char(10) || substr(
-            json_extract(source_json, '$.excerpt'), 1,
-            instr(json_extract(source_json, '$.excerpt'), ' '))) > 0)
+       OR EXISTS (SELECT 1 FROM json_each('["# ","## ","### ","#### ","##### ","###### "]') h
+                  WHERE length(h.value) <= instr(json_extract(source_json, '$.excerpt'), ' ')
+                  AND instr(json_extract(source_json, '$.excerpt'), char(10) || h.value) > 0))
   AND goal_id IN (SELECT id FROM goals WHERE source_kind = 'spec'
                   AND (state = 'draft' OR previous_state = 'draft'));
 UPDATE goals SET source_json = json_set(source_json, '$.section', NULL)
 WHERE source_kind = 'spec' AND (state = 'draft' OR previous_state = 'draft')
   AND json_array_length(source_json, '$.excluded_sections') = 0
   AND (json_extract(source_json, '$.excerpt') NOT LIKE '#%'
-       OR instr(json_extract(source_json, '$.excerpt'), char(10) || substr(
-            json_extract(source_json, '$.excerpt'), 1,
-            instr(json_extract(source_json, '$.excerpt'), ' '))) > 0);
+       OR EXISTS (SELECT 1 FROM json_each('["# ","## ","### ","#### ","##### ","###### "]') h
+                  WHERE length(h.value) <= instr(json_extract(source_json, '$.excerpt'), ' ')
+                  AND instr(json_extract(source_json, '$.excerpt'), char(10) || h.value) > 0));
 
 INSERT INTO task_kinds (
     name, description, input_schema, result_schema,

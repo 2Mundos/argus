@@ -536,9 +536,11 @@ def test_migration_0115_sends_spec_drafts_to_review() -> None:
     conn.execute("PRAGMA foreign_keys = OFF")
     source = {"kind": "spec", "section": "1. Why", "excluded_sections": []}
     whole = json.dumps({**source, "excerpt": "# 1. Why\n\nText\n\n# 2. What\n\n- X"})
+    nested = json.dumps({**source, "excerpt": "## 1. Why\n\nText\n\n# 2. What\n\n- X"})
     part = json.dumps({**source, "excerpt": "# 1. Why\n\nText\n\n## 1.1 More\n\n- X"})
     rows = [
         ("whole", "draft", None, "spec", whole),
+        ("nested", "draft", None, "spec", nested),
         ("part", "cancelled", "draft", "spec", part),
         ("active", "active", None, "spec", whole),
         ("text", "draft", None, "text", "{}"),
@@ -563,6 +565,7 @@ def test_migration_0115_sends_spec_drafts_to_review() -> None:
             f" FROM {table} ORDER BY rowid"
         ).fetchall() == [
             ("whole", 0, None),
+            ("nested", 0, None),
             ("part", 0, "1. Why"),
             ("active", 1, "1. Why"),
             ("text", 1, None),
