@@ -534,8 +534,9 @@ def test_migration_0115_sends_spec_drafts_to_review() -> None:
     for migration in load_migrations()[:114]:
         conn.executescript(migration.sql)
     conn.execute("PRAGMA foreign_keys = OFF")
-    whole = json.dumps({"kind": "spec", "section": "1. Why", "excluded_sections": []})
-    part = json.dumps({"kind": "spec", "section": "2", "excluded_sections": ["1"]})
+    source = {"kind": "spec", "section": "1. Why", "excluded_sections": []}
+    whole = json.dumps({**source, "excerpt": "# 1. Why\n\nText\n\n# 2. What\n\n- X"})
+    part = json.dumps({**source, "excerpt": "# 1. Why\n\nText\n\n## 1.1 More\n\n- X"})
     rows = [
         ("whole", "draft", None, "spec", whole),
         ("part", "cancelled", "draft", "spec", part),
@@ -562,7 +563,7 @@ def test_migration_0115_sends_spec_drafts_to_review() -> None:
             f" FROM {table} ORDER BY rowid"
         ).fetchall() == [
             ("whole", 0, None),
-            ("part", 0, "2"),
+            ("part", 0, "1. Why"),
             ("active", 1, "1. Why"),
             ("text", 1, None),
         ]

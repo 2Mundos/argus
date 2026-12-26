@@ -61,25 +61,25 @@ export function GoalReview({ goal, busy, run }: { goal: GoalDetail; busy: boolea
         }
       />
     );
-  if (state === "confirmed" && !goal.criteria_confirmed)
+  if (state === "confirmed" && !goal.criteria_confirmed) {
+    const criteria = (goal.criteria ?? []).map(criterionDraft);
+    const excluded = goal.source.excluded_items ?? [];
+    // Another edit to these lists reloads the form instead of being overwritten.
+    const saved = JSON.stringify([criteria.map(({ key: _, ...c }) => c), excluded]);
     return (
       <ReviewedLists
-        // Another edit to the draft reloads the form instead of being overwritten.
-        key={goal.version}
+        key={saved}
         goal={goal}
-        initial={{
-          criteria: (goal.criteria ?? []).map(criterionDraft),
-          excluded: goal.source.excluded_items ?? [],
-        }}
+        initial={{ criteria, excluded }}
         busy={busy}
         onReviewAgain={start}
-        onConfirm={(criteria, excluded_items) =>
+        onConfirm={(edits, excluded_items) =>
           run("Criteria confirmed.", async () => {
             const edited = await call(
               api.PATCH("/api/goals/{goal_id}", {
                 params: { path: { goal_id: goal.id } },
                 body: {
-                  criteria: criteria.map(({ met_evidence: _, ...c }) => c),
+                  criteria: edits.map(({ met_evidence: _, ...c }) => c),
                   source: { ...goal.source, excluded_items },
                   expected_version: goal.version,
                 },
@@ -90,6 +90,7 @@ export function GoalReview({ goal, busy, run }: { goal: GoalDetail; busy: boolea
         }
       />
     );
+  }
   return (
     <section className="card goal-section" aria-label="Criteria review">
       <h4>Criteria review</h4>
