@@ -3058,6 +3058,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{slug}/merge-queue/checkout-credential": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Checkout Credential */
+        get: operations["get_checkout_credential_api_projects__slug__merge_queue_checkout_credential_get"];
+        /**
+         * Put Checkout Credential
+         * @description Store or replace the read-only token the merge queue checks out with. It is
+         *     bound to the host of the project's repository. Use a token that can only read.
+         */
+        put: operations["put_checkout_credential_api_projects__slug__merge_queue_checkout_credential_put"];
+        post?: never;
+        /**
+         * Delete Checkout Credential
+         * @description Forget the token; the next checkout is anonymous.
+         */
+        delete: operations["delete_checkout_credential_api_projects__slug__merge_queue_checkout_credential_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{slug}/repository": {
         parameters: {
             query?: never;
@@ -6451,6 +6477,28 @@ export interface components {
             /** Id */
             id: string;
             status: components["schemas"]["ItemStatus"];
+        };
+        /**
+         * CheckoutCredential
+         * @description What is stored, never the token.
+         */
+        CheckoutCredential: {
+            /** Configured */
+            configured: boolean;
+            /** Host */
+            host?: string | null;
+            /** Username */
+            username?: string | null;
+        };
+        /** CheckoutCredentialWrite */
+        CheckoutCredentialWrite: {
+            /**
+             * Token
+             * Format: password
+             */
+            token: string;
+            /** Username */
+            username?: string | null;
         };
         /**
          * CheckpointAttestation
@@ -23222,6 +23270,103 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Integration"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_checkout_credential_api_projects__slug__merge_queue_checkout_credential_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CheckoutCredential"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_checkout_credential_api_projects__slug__merge_queue_checkout_credential_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CheckoutCredentialWrite"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CheckoutCredential"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_checkout_credential_api_projects__slug__merge_queue_checkout_credential_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CheckoutCredential"];
                 };
             };
             /** @description Validation Error */

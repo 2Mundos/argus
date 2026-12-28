@@ -62,6 +62,8 @@ from argus_api.integrations.routes import router as integrations_router
 from argus_api.kinds.routes import router as kinds_router
 from argus_api.knowledge.routes import router as knowledge_router
 from argus_api.merge_queue import MergeQueue
+from argus_api.merge_queue_checkout import router as merge_queue_router
+from argus_api.merge_queue_verifier import DockerVerifier
 from argus_api.model_policy import router as models_router
 from argus_api.modeltrace.routes import router as model_trace_router
 from argus_api.onboarding import router as onboarding_router
@@ -196,15 +198,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         if settings.credential_proxy_bind:
             app.state.credential_proxy = CredentialProxy(settings, db, secrets)
         app.state.pr_checker = PrChecker(secrets)
-        app.state.runtime = RuntimeManager(
-            db,
-            CliDocker(
-                hashlib.sha256(str(settings.data_dir.resolve()).encode()).hexdigest()[
-                    :12
-                ]
-            ),
-            settings,
-        )
+        owner = hashlib.sha256(str(settings.data_dir.resolve()).encode()).hexdigest()[
+            :12
+        ]
+        app.state.runtime = RuntimeManager(db, CliDocker(owner), settings)
         app.state.loops = {
             "reaper": LoopStats("reaper", reaper.REAP_INTERVAL_S),
             "reconciler": LoopStats("reconciler", settings.reconcile_interval_s),
@@ -394,6 +391,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                         MergeQueue(
                             db,
                             app.state.pr_checker,
+                            DockerVerifier(CliDocker(owner), app.state.secrets, owner),
                             disk_admits=lambda: (
                                 app.state.disk_guard.snapshot().claim_admission
                                 == "admitted"
@@ -528,6 +526,7 @@ for router in (
     engines_router,
     models_router,
     settings_router,
+    merge_queue_router,
     onboarding_router,
     conversations_router,
     ops_router,

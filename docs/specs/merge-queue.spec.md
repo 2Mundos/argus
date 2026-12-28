@@ -83,11 +83,11 @@ Key `delivery.merge_queue`, scope `project`, admin only:
   own PR.
 - `checks`: 1 to 20, run in order in one container. Each has a unique name and a
   required timeout: a hang is a failure, never a wait. The first failure ends the run.
-- `resources`: required, with no default. The verifier may share a machine with Argus
-  and its workers. `cpus` and `memory_mb` reuse `ContainerSpec`
-  (`apps/api/src/argus_api/fleet/targets.py`). That type has no disk field today;
-  `disk_mb` is added there, or scoped as an explicit workspace quota, in the PR that
-  builds the verifier.
+- `resources`: required, with no default. The verifier shares the node with Argus and its
+  workers. `cpus` and `memory_mb` are limits of each container. `disk_mb` bounds the
+  entry's volume: it is measured every 15 s and an entry over it is an `infra_error`, so
+  writes may pass the limit until the next measurement. It stops a runaway, not a
+  hostile check.
 - The setting lives in Argus, not in the repository, for the reason
   [review policy](review-policy.spec.md) 2 gives: a worker must not be able to edit
   the rules it is checked by.
@@ -159,27 +159,43 @@ queue works with `merge` or `squash`.
 
 ## 3.4 Verifier
 
-The checks run in a new container from the project's verified
-[runtime image](project-runtime.spec.md), with its disposable test services. The
-container is never reused and is not a worker: no model, no agent session, no Argus
-token, no provider account. It has no Docker socket and no privileged mode, so a
-check that starts services through Docker cannot run here.
+The verifier runs on the Argus node, on the Docker daemon that builds the project's
+[runtime image](project-runtime.spec.md) (`merge_queue_verifier.py`). It uses the newest
+`ready` build of the project's current recipe. Without one the entry keeps waiting, says
+so in its `reason`, and does not hold up other projects.
 
-It has two steps:
+The containers are never reused and are not workers: no model, no agent session, no Argus
+token, no provider account. They run as the image's task uid with every capability
+dropped, `no-new-privileges` and a read-only root. They have no Docker socket and no
+privileged mode, so a check that starts services through Docker cannot run here.
 
-1. **Checkout**, with the queue's read-only checkout credential and network access.
-   The project's forge integration defaults to `read_write`
+One entry has one Docker volume, mounted at `/work`, and three containers that use it one
+after the other. Nothing is bind-mounted from the host: Argus may run in a container
+itself. A one-shot root container with only `CAP_CHOWN` and no network first hands the
+volume to the task uid.
+
+1. **Checkout**, with network and the queue's checkout credential. It fetches and merges
+   and runs nothing of the PR's. The project's forge integration defaults to `read_write`
    ([forge integrations](forge-integrations.spec.md) 3.2) and is the token workers
-   receive, so checkout does not use it. The checkout credential is a separate
-   read-only secret, stored like other integration secrets and readable only by the
-   queue loop.
-2. **Checks**, with that token gone. Credentials are stripped from git remote URLs,
-   git config and the environment before any check runs. Checks run code from the
-   PR, so they receive no secret. Outbound network is blocked, including the host,
-   other containers, internal services and the Docker bridge. Installs run offline
-   from this attempt's private copy of the dependency cache (below). A check that
-   needs a secret, such as a paid model evaluation, or a Docker socket, stays on the
-   forge and is not part of the queue's verdict.
+   receive, so checkout does not use it.
+2. **Dependencies**, only for the ecosystems the runtime declares (`uv`, `pnpm`), with
+   network and no credential. It fills a store on the entry's own volume with the commands
+   of the [dependency cache](dependency-cache.spec.md) 3.6, in a copy of the tree. A build
+   backend of the PR can run here **with network**, as it can when a worker prepares the
+   same project. A required ecosystem that fails is an `infra_error`.
+3. **Checks**, with no network at all: no host, no other container, no internal service.
+   Installs run offline from that store. The declared test services start once, before the
+   first check. Checks run code from the PR, so they receive no secret. A check that needs
+   one, such as a paid model evaluation, or a Docker socket, stays on the forge and is not
+   part of the queue's verdict.
+
+**Checkout credential.** `PUT /projects/{slug}/merge-queue/checkout-credential`
+(`{token, username?}`, admin only) stores a read-only forge token in the secret store,
+bound to the host of the project's repository; `GET` says whether one is set and `DELETE`
+removes it. Neither returns the token, no worker route does, and an instance export does
+not carry it. Argus does not check that the token is read-only. It reaches the checkout
+over stdin, so it is in no container argument, environment or file, and it is gone before
+the merge. Without one the checkout is anonymous, which is enough for a public repository.
 
 A command such as `make` reads files the PR can change, as the forge's CI does. A PR
 that changes the check definitions can therefore weaken its own verification. The
@@ -193,9 +209,9 @@ the project's check-definition paths (the `Makefile`, the CI directory, the file
 checks read). Argus cannot know every such path, so this guard is a floor, and an
 operator confirms the list when setting `land`.
 
-Each attempt gets a private read-write copy of the
-[dependency cache](dependency-cache.spec.md) store. The store itself is never
-mounted, so one PR cannot poison another.
+The verifier does not use the workers' dependency store: that store belongs to the worker
+process and Argus cannot read it. Every entry downloads into its own volume, so one PR
+cannot poison another; the cost is a cold download per entry.
 
 ## 3.5 Verdicts
 
@@ -205,7 +221,7 @@ mounted, so one PR cannot poison another.
 | `failed` | a check exited non-zero | yes |
 | `timed_out` | a check passed its timeout | yes |
 | `conflict` | the head does not merge into the base | yes |
-| `infra_error` | no trustworthy result: image, checkout, disk, out of memory, lost container or restart | no |
+| `infra_error` | no trustworthy result: image, checkout, dependencies, test services, disk, out of memory, lost container or restart | no |
 | `cancelled` | new head, closed PR or `mode` changed | no |
 
 `infra_error` is retried once and then shown to an operator. A restart does not use
@@ -229,8 +245,9 @@ untrusted text wherever it is shown to a model.
 One table, `merge_queue_entries`, holds the entries; its `id` is the queue order. The
 queue is one asyncio loop in the Argus process (`merge_queue`,
 [operations](operations.spec.md) 3.3). Git, Docker and forge calls happen outside write
-transactions. After a restart, a container left by an unfinished entry is removed and
-the entry waits again (3.5). Each change records a `merge_queue.entered`,
+transactions. Containers and volumes carry a label of this Argus and are removed after
+every verification, and after a restart that interrupted one; the entry then waits again
+(3.5). Each change records a `merge_queue.entered`,
 `merge_queue.requeued` or `merge_queue.finished` event on the project.
 
 Surfaces: a queue view per project (waiting, running, recent verdicts), the entry on
@@ -315,7 +332,7 @@ PRs no task owns keep today's merge path.
 - The forge pins the head but not the base, so a person's push can land in between.
   The read-back only **detects** that, after the merge: Argus stops the queue, verifies
   the new `base` and tells an operator. `land` therefore detects and halts; it does
-  not prevent, unless open question 2 is resolved. Restricting pushes and merges on
+  not prevent, unless open question 1 is resolved. Restricting pushes and merges on
   `base` keeps this rare.
 - After the queue lands a `pr_merged` task PR, the existing settle path runs:
   `settle_or_wait` / `forge_verdict` see the PR merged on the approved head and
@@ -343,27 +360,25 @@ PRs no task owns keep today's merge path.
 
 # 4. Open Questions
 
-1. Where does the verifier run? A small Argus node may not have room for it next to its
-   workers. A separate Docker target may be needed before `land`.
-2. Is reading the tree back after the merge enough, or must a moved base be impossible?
+1. Is reading the tree back after the merge enough, or must a moved base be impossible?
    Pushing the tested commit would guarantee it, but needs merge detection turned on
    and tested with squashed PRs.
-3. Can Gitea's branch protection restrict who posts a required status? If it cannot,
+2. Can Gitea's branch protection restrict who posts a required status? If it cannot,
    the merge restriction alone must carry the guarantee. This blocks `land`: it must be
    answered before 3.8 is built.
-4. How long are entries and logs kept?
+3. How long are entries and logs kept?
 
-Resolved: Docker-dependent CI jobs cannot run in the verifier (no Docker socket) and
-stay on forge CI; `radar` is the first shadow project. Land v1 does not land PRs
+Resolved: the verifier runs on the Argus node (decided 2026-12-28); shadow shows whether
+the node has room for it. Docker-dependent CI jobs cannot run in the verifier (no Docker
+socket) and stay on forge CI; `radar` is the first shadow project. Land v1 does not land PRs
 that Argus did not create; a permitted person's approval is an `approvers` login
 with an `APPROVED` review of the exact head, and the author may not give it.
 
 # 5. Constraints
 
 - Off by default, with no required external service and no second scheduler.
-- Checks run under CPU, memory, disk and time limits. CPU and memory reuse
-  `ContainerSpec`; disk is added or scoped as 3.1 says. Checks never start while
-  the API disk guard (`apps/api/src/argus_api/disk_guard.py`,
+- Checks run under CPU, memory, disk and time limits (3.1). A verification never starts
+  while the API disk guard (`apps/api/src/argus_api/disk_guard.py`,
   [operations](operations.spec.md) 3.5) has claim admission `refused`.
 - The verifier has no Docker socket and no privileged mode. During checks it has no
   outbound network, including internal services and the Docker bridge.
@@ -376,25 +391,22 @@ with an `APPROVED` review of the exact head, and the author may not give it.
 Suggested order, each its own PR:
 
 1. The setting, the table and the loop, with a fake verifier.
-2. The verifier container and one real project check. This answers open question 1.
+2. The verifier container and one real project check.
 3. The comparison, report and queue view; then run `radar` in shadow.
 4. Revisit this spec with the shadow evidence before any work on 3.8.
 
-The verifier needs a run mode the runtime path does not have: a container that is not
-an agent session. It should reuse the image build and the container limits of
-`fleet/targets.py` rather than add a second Docker path.
+The verifier is a container that is not an agent session. It reuses the project's built
+image and the Docker client of `runtime/docker.py`.
 
 The PR that builds 3.8 also turns off worker merges and merge continuation for a
 project in `land`, and teaches `pr_merged` settlement to accept a queue merge.
 
 ## Open items
 
-Built: step 1 above, `shadow` without a verifier. The setting, the entries and the loop
-exist, and PRs enter, wait and are cancelled. **Nothing is verified yet**: the loop hands
-entries to a `Verifier`, and only the tests have one, so entries stay `waiting`.
+Built: steps 1 and 2 above. With `shadow` on, PRs enter and are verified, and each entry
+gets a verdict. No real project check has run in it yet.
 
-- The verifier container (3.3, 3.4), its checkout credential, the disk limit and the
-  removal of a container left by a restart.
+- A `radar` check run through the verifier on the node (the rest of step 2).
 - The full check logs as files (3.5); an entry keeps a log tail per check today.
 - The comparison and report (3.7).
 - The surfaces of 3.6: queue view, the entry on its task, REST, MCP, and cancel and
@@ -405,8 +417,16 @@ entries to a `Verifier`, and only the tests have one, so entries stay `waiting`.
 ## Verification boundary
 
 - Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_merge_queue.py
-  apps/api/tests/test_settings.py apps/api/tests/test_task_delivery.py`
-- Verified: with a fake verifier and mocked forge responses, which PRs enter, their order,
-  cancellation, the `infra_error` retry, restarts and the setting's validation.
-- Not verified: the rest of 3, and the PR list against a live forge. No project check
-  has run in the runtime image for this purpose, and Gitea's behaviour in open questions 2 and 3 is untested.
+  apps/api/tests/test_merge_queue_verifier.py apps/api/tests/test_settings.py
+  apps/api/tests/test_task_delivery.py`
+- Verified: with a fake verifier, a fake Docker client and mocked forge responses, which
+  PRs enter, their order, cancellation, retries, restarts, the setting's validation, the
+  verdicts, and that the token reaches only the checkout's stdin.
+- Verified against a real daemon in the `docker-integration` CI job
+  (`make test-docker`, `test_merge_queue_docker.py`), with a small image and a local git
+  server: checkout with the token, merge, conflict, no network, no root, timeout, out of
+  memory and cleanup.
+- Not verified: ecosystems and test services in a real container, the disk limit on a real
+  daemon, and the rest of 3 against a live forge. No project check has
+  run in the runtime image for this purpose, and Gitea's behaviour in open questions 1 and
+  2 is untested.

@@ -2,8 +2,8 @@
 
 One loop finds the open pull requests of every project whose `delivery.merge_queue` is
 on, keeps one entry per project, PR and head, and hands them one at a time to a
-`Verifier`. It writes nothing to the forge and decides nothing. No verifier ships yet,
-so in a running Argus entries stay `waiting`; an entry never gets an invented verdict.
+`Verifier` (`merge_queue_verifier.py`). It writes nothing to the forge and decides
+nothing.
 """
 
 import asyncio
@@ -21,6 +21,7 @@ from argus_core.settings import MergeQueueSetting
 from argus_api.db import Database, Tx, ts
 from argus_api.events import record
 from argus_api.ops import LoopStats
+from argus_api.runtime.service import ReadyImage, ready_image
 from argus_api.settings import service as settings_svc
 from argus_api.tasks import delivery
 
@@ -30,6 +31,7 @@ ACTOR = "system:merge-queue"
 MAX_INFRA_RETRIES = 1
 MAX_INTERRUPTIONS = 3  # restarts in a row before an operator looks
 LOG_TAIL_CAP = 4_000  # characters kept per check
+NO_IMAGE = "waiting for the project's runtime image"
 
 Entry = aiosqlite.Row
 
@@ -71,6 +73,7 @@ class Job:
     ref: delivery.PrRef
     head_sha: str
     setting: MergeQueueSetting
+    image: ReadyImage
 
 
 class Verifier(Protocol):
@@ -79,6 +82,10 @@ class Verifier(Protocol):
 
         Enforces each check's timeout, and removes what it started when cancelled.
         An exception is an `infra_error`."""
+        ...
+
+    async def sweep(self) -> None:
+        """Remove what a verification before a restart left behind."""
         ...
 
 
@@ -233,7 +240,8 @@ async def reconcile(
 
 
 async def take_next(tx: Tx) -> Job | None:
-    """Mark the oldest waiting entry running, unless one already is."""
+    """Mark the oldest waiting entry running, unless one already is. An entry whose
+    project has no verified runtime image keeps waiting and does not hold up others."""
     projects = await settings_svc.merge_queues(tx.conn)
     repositories = await delivery.repositories(tx.conn)
     async with tx.conn.execute(
@@ -249,12 +257,22 @@ async def take_next(tx: Tx) -> Job | None:
         ref = delivery.url_ref(entry["pr"], repo) if repo else None
         if setting is None or ref is None:
             continue  # the next reconcile closes it
+        image = await ready_image(tx.conn, entry["project"])
+        if image is None:
+            if entry["reason"] != NO_IMAGE:
+                await tx.conn.execute(
+                    "UPDATE merge_queue_entries SET reason = ? WHERE id = ?",
+                    (NO_IMAGE, entry["id"]),
+                )
+            continue
         await tx.conn.execute(
             "UPDATE merge_queue_entries SET state = 'running', started_at = ?"
             " WHERE id = ?",
             (ts(tx.now), entry["id"]),
         )
-        return Job(entry["id"], entry["project"], ref, entry["head_sha"], setting)
+        return Job(
+            entry["id"], entry["project"], ref, entry["head_sha"], setting, image
+        )
     return None
 
 
@@ -321,6 +339,18 @@ class MergeQueue:
             # Still `running` with nobody on it: the next poll treats it as interrupted.
             log.exception("merge-queue: entry %s result not stored", job.entry_id)
 
+    async def _sweep(self) -> None:
+        """Clean up after a restart; Docker is asked only when an entry was running."""
+        async with (
+            self.db.read() as conn,
+            conn.execute(
+                "SELECT 1 FROM merge_queue_entries WHERE state = 'running'"
+            ) as cur,
+        ):
+            interrupted = await cur.fetchone()
+        if interrupted and self.verifier:
+            await self.verifier.sweep()
+
     async def stop(self) -> None:
         """Cancel the verification in flight and wait until it has cleaned up."""
         if active := self._active():
@@ -330,6 +360,11 @@ class MergeQueue:
 
     async def run(self, interval_s: float, stats: LoopStats | None = None) -> None:
         next_poll = time.monotonic() + interval_s
+        try:
+            await self._sweep()
+        except Exception:
+            # The next verification sweeps again before it starts.
+            log.exception("merge-queue: could not clean up after a restart")
         try:
             while True:
                 left = max(0.0, next_poll - time.monotonic())

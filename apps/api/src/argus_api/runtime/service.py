@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import time
+from dataclasses import dataclass
 from datetime import timedelta
 
 import aiosqlite
@@ -54,6 +55,33 @@ from argus_api.tasks import service as tasks
 from argus_api.tasks.manage import RELEASE_REASON_MAX
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ReadyImage:
+    """A project's verified runtime image, as the merge queue runs it."""
+
+    image_id: str
+    host_id: str
+    run_as: str
+    recipe: Recipe
+
+
+async def ready_image(conn: aiosqlite.Connection, project: str) -> ReadyImage | None:
+    """The newest `ready` build of the project's current recipe, or None."""
+    try:
+        recipe = resolve(project, (await spec_of(conn, project))[0])
+    except RuntimeSpecError:
+        return None
+    async with conn.execute(
+        "SELECT image_id, host_id, run_as FROM runtime_builds"
+        " WHERE project = ? AND recipe_digest = ? AND state = 'ready'"
+        " ORDER BY updated_at DESC LIMIT 1",
+        (project, recipe_digest(recipe)),
+    ) as cur:
+        row = await cur.fetchone()
+    return ReadyImage(*row, recipe) if row else None
+
 
 MAX_ATTEMPTS = 3  # builds interrupted this often are failed, not retried forever
 WORK_SLACK_S = 600  # probes after the build
