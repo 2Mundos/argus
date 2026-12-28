@@ -985,6 +985,46 @@ def test_review_policy_project_wins_and_the_report_is_admin_only(
     assert client.get("/api/projects/demo/review-report").status_code in (401, 403)
 
 
+def test_merge_queue_is_project_only_and_shadow_needs_a_full_setting(
+    client: TestClient,
+) -> None:
+    client.put(
+        "/api/projects/demo", json={"name": "Demo", "description": "d"}, headers=ADMIN
+    )
+    check = {"name": "python", "command": "make test", "timeout_s": 60}
+    full = {
+        "mode": "shadow",
+        "base": "main",
+        "forge_checks": ["python"],
+        "checks": [check],
+        "resources": {"cpus": 1, "memory_mb": 1024, "disk_mb": 1024},
+    }
+
+    def put(value: dict, url: str = "/api/projects/demo/settings"):
+        return client.put(
+            f"{url}/delivery.merge_queue", json={"value": value}, headers=ADMIN
+        )
+
+    assert put(full).status_code == 200
+    assert put({"mode": "off"}).status_code == 200
+    assert put(full, "/api/settings").json()["detail"]["code"] == "scope_not_allowed"
+    for bad, named in (
+        ({"mode": "shadow", "base": "main"}, "forge_checks, checks, resources"),
+        ({**full, "mode": "land"}, "land"),  # not built
+        ({**full, "checks": [check, check]}, "unique"),
+        ({**full, "checks": [{**check, "timeout_s": None}]}, "timeout_s"),
+        ({**full, "base": "--upload-pack=x"}, "base"),
+    ):
+        res = put(bad)
+        assert res.status_code == 422, bad
+        assert named in str(res.json())
+    assert put(full).status_code == 200
+    reset = client.delete(
+        "/api/projects/demo/settings/delivery.merge_queue", headers=ADMIN
+    ).json()
+    assert (reset["source"], reset["value"]["mode"]) == ("default", "off")
+
+
 def test_workspace_recovery_retention_keys(client: TestClient) -> None:
     body = client.get("/api/settings/registry", headers=ADMIN).json()
     by_key = {d["key"]: d for d in body}

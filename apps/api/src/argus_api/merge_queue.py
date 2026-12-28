@@ -1,0 +1,354 @@
+"""The merge queue in shadow mode (docs/specs/merge-queue.spec.md).
+
+One loop finds the open pull requests of every project whose `delivery.merge_queue` is
+on, keeps one entry per project, PR and head, and hands them one at a time to a
+`Verifier`. It writes nothing to the forge and decides nothing. No verifier ships yet,
+so in a running Argus entries stay `waiting`; an entry never gets an invented verdict.
+"""
+
+import asyncio
+import json
+import logging
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
+from enum import StrEnum
+from typing import Protocol
+
+import aiosqlite
+from argus_core.settings import MergeQueueSetting
+
+from argus_api.db import Database, Tx, ts
+from argus_api.events import record
+from argus_api.ops import LoopStats
+from argus_api.settings import service as settings_svc
+from argus_api.tasks import delivery
+
+log = logging.getLogger(__name__)
+
+ACTOR = "system:merge-queue"
+MAX_INFRA_RETRIES = 1
+MAX_INTERRUPTIONS = 3  # restarts in a row before an operator looks
+LOG_TAIL_CAP = 4_000  # characters kept per check
+
+Entry = aiosqlite.Row
+
+
+class Verdict(StrEnum):
+    PASSED = "passed"
+    FAILED = "failed"
+    TIMED_OUT = "timed_out"
+    CONFLICT = "conflict"
+    INFRA_ERROR = "infra_error"
+    CANCELLED = "cancelled"
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    name: str
+    exit_code: int | None  # None: the check passed its timeout or never finished
+    duration_s: float
+    log_tail: str = ""
+
+
+@dataclass(frozen=True)
+class Outcome:
+    verdict: Verdict
+    base_sha: str | None = None
+    tree_sha: str | None = None
+    checks: tuple[CheckResult, ...] = ()
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.verdict is Verdict.PASSED and not (self.base_sha and self.tree_sha):
+            raise ValueError("a passed verdict names the base and tree it tested")
+
+
+@dataclass(frozen=True)
+class Job:
+    entry_id: int
+    project: str
+    ref: delivery.PrRef
+    head_sha: str
+    setting: MergeQueueSetting
+
+
+class Verifier(Protocol):
+    async def verify(self, job: Job) -> Outcome:
+        """Merge the head with the current base and run the checks on the result.
+
+        Enforces each check's timeout, and removes what it started when cancelled.
+        An exception is an `infra_error`."""
+        ...
+
+
+async def _close(
+    tx: Tx, entry: Entry, outcome: Outcome, *, interruptions: int | None = None
+) -> None:
+    checks = [
+        asdict(replace(c, log_tail=c.log_tail[-LOG_TAIL_CAP:])) for c in outcome.checks
+    ]
+    await tx.conn.execute(
+        "UPDATE merge_queue_entries SET state = 'done', verdict = ?, reason = ?,"
+        " base_sha = ?, tree_sha = ?, checks_json = ?,"
+        " interruptions = coalesce(?, interruptions),"
+        " finished_at = ? WHERE id = ?",
+        (
+            outcome.verdict,
+            outcome.reason,
+            outcome.base_sha,
+            outcome.tree_sha,
+            json.dumps(checks),
+            interruptions,
+            ts(tx.now),
+            entry["id"],
+        ),
+    )
+    await _event(
+        tx, entry, "finished", verdict=outcome.verdict.value, reason=outcome.reason
+    )
+
+
+async def _requeue(
+    tx: Tx, entry: Entry, reason: str, *, infra_retries: int, interruptions: int
+) -> None:
+    await tx.conn.execute(
+        "UPDATE merge_queue_entries SET state = 'waiting', reason = ?,"
+        " infra_retries = ?, interruptions = ?, started_at = NULL WHERE id = ?",
+        (reason, infra_retries, interruptions, entry["id"]),
+    )
+    await _event(tx, entry, "requeued", reason=reason)
+
+
+async def _event(tx: Tx, entry: Entry, what: str, **data: str | None) -> None:
+    await record(
+        tx,
+        ACTOR,
+        "project",
+        entry["project"],
+        f"merge_queue.{what}",
+        {
+            "entry_id": entry["id"],
+            "pr": entry["pr"],
+            "head_sha": entry["head_sha"],
+            **data,
+        },
+    )
+
+
+async def _interrupted(tx: Tx, entry: Entry) -> None:
+    """A running entry nobody runs (a restart, or its result could not be stored)
+    starts again without using its infra_error retry."""
+    count = entry["interruptions"] + 1
+    if count > MAX_INTERRUPTIONS:
+        reason = f"verification was interrupted {count} times in a row"
+        await _close(
+            tx, entry, Outcome(Verdict.INFRA_ERROR, reason=reason), interruptions=count
+        )
+    else:
+        await _requeue(
+            tx,
+            entry,
+            "verification was interrupted",
+            infra_retries=entry["infra_retries"],
+            interruptions=count,
+        )
+
+
+async def finish(tx: Tx, entry_id: int, outcome: Outcome) -> None:
+    """Store a verifier's result, unless the entry was cancelled meanwhile."""
+    async with tx.conn.execute(
+        "SELECT * FROM merge_queue_entries WHERE id = ? AND state = 'running'",
+        (entry_id,),
+    ) as cur:
+        entry = await cur.fetchone()
+    if entry is None:
+        return
+    if (
+        outcome.verdict is Verdict.INFRA_ERROR
+        and entry["infra_retries"] < MAX_INFRA_RETRIES
+    ):
+        await _requeue(
+            tx,
+            entry,
+            outcome.reason or "infra_error",
+            infra_retries=entry["infra_retries"] + 1,
+            interruptions=0,
+        )
+    else:
+        await _close(tx, entry, outcome)
+
+
+async def reconcile(
+    tx: Tx, listed: dict[str, list[delivery.OpenPr]], running_id: int | None
+) -> bool:
+    """Bring the entries in line with the settings and the PRs just listed; True while
+    `running_id` is still to be verified. A project whose list could not be read is not
+    in `listed`, and its entries stay."""
+    projects = await settings_svc.merge_queues(tx.conn)
+    # {project: {PR URL: PR}} of the PRs that may be in the queue (3.2).
+    eligible = {
+        project: {
+            pr.ref.url: pr
+            for pr in prs
+            if pr.base_ref == projects[project].base and not pr.draft and not pr.fork
+        }
+        for project, prs in listed.items()
+        if project in projects
+    }
+    async with tx.conn.execute(
+        "SELECT * FROM merge_queue_entries WHERE state != 'done' ORDER BY id"
+    ) as cur:
+        entries = list(await cur.fetchall())
+    for entry in entries:
+        reason = None
+        if entry["project"] not in projects:
+            reason = "the merge queue is off or its setting is invalid"
+        elif (prs := eligible.get(entry["project"])) is not None:
+            pr = prs.get(entry["pr"])
+            if pr is None:
+                reason = "the pull request is closed or no longer eligible"
+            elif pr.head_sha != entry["head_sha"]:
+                reason = "the pull request has a new head"
+        if reason:
+            await _close(tx, entry, Outcome(Verdict.CANCELLED, reason=reason))
+        elif entry["state"] == "running" and entry["id"] != running_id:
+            await _interrupted(tx, entry)
+    for project, prs in eligible.items():
+        for pr in sorted(prs.values(), key=lambda p: p.ref.number):
+            async with tx.conn.execute(
+                "INSERT INTO merge_queue_entries"
+                " (project, pr, pr_number, head_sha, created_at)"
+                " VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING *",
+                (project, pr.ref.url, pr.ref.number, pr.head_sha, ts(tx.now)),
+            ) as cur:
+                added = await cur.fetchone()
+            if added is not None:
+                await _event(tx, added, "entered")
+    async with tx.conn.execute(
+        "SELECT 1 FROM merge_queue_entries WHERE id = ? AND state = 'running'",
+        (running_id,),
+    ) as cur:
+        return await cur.fetchone() is not None
+
+
+async def take_next(tx: Tx) -> Job | None:
+    """Mark the oldest waiting entry running, unless one already is."""
+    projects = await settings_svc.merge_queues(tx.conn)
+    repositories = await delivery.repositories(tx.conn)
+    async with tx.conn.execute(
+        "SELECT * FROM merge_queue_entries WHERE state != 'done'"
+        " ORDER BY state = 'running' DESC, id"
+    ) as cur:
+        entries = list(await cur.fetchall())
+    if entries and entries[0]["state"] == "running":
+        return None
+    for entry in entries:
+        setting = projects.get(entry["project"])
+        repo = repositories.get(entry["project"])
+        ref = delivery.url_ref(entry["pr"], repo) if repo else None
+        if setting is None or ref is None:
+            continue  # the next reconcile closes it
+        await tx.conn.execute(
+            "UPDATE merge_queue_entries SET state = 'running', started_at = ?"
+            " WHERE id = ?",
+            (ts(tx.now), entry["id"]),
+        )
+        return Job(entry["id"], entry["project"], ref, entry["head_sha"], setting)
+    return None
+
+
+class MergeQueue:
+    def __init__(
+        self,
+        db: Database,
+        checker: delivery.PrChecker,
+        verifier: Verifier | None = None,
+        disk_admits: Callable[[], bool] = lambda: True,
+    ) -> None:
+        self.db = db
+        self.checker = checker
+        self.verifier = verifier
+        self.disk_admits = disk_admits
+        self._running: tuple[int, asyncio.Task[None]] | None = None
+
+    def _active(self) -> tuple[int, asyncio.Task[None]] | None:
+        if self._running and self._running[1].done():
+            self._running = None
+        return self._running
+
+    async def poll(self) -> None:
+        """One forge list per project that is on, then the entries follow it."""
+        listed = {}
+        async with self.db.read() as conn:
+            projects = await settings_svc.merge_queues(conn)
+            repositories = await delivery.repositories(conn)
+        for project in projects:
+            # Without a repository no PR is eligible, so its entries are cancelled.
+            prs: list[delivery.OpenPr] | None = []
+            if repo := repositories.get(project):
+                async with self.db.read() as conn:  # not held across projects
+                    prs = await self.checker.list_open(conn, repo)
+            if prs is not None:
+                listed[project] = prs
+        active = self._active()
+        async with self.db.write() as tx:
+            wanted = await reconcile(tx, listed, active[0] if active else None)
+        if active and not wanted:
+            await self.stop()
+
+    async def start_next(self) -> None:
+        if self.verifier is None or self._active() or not self.disk_admits():
+            return
+        async with self.db.write() as tx:
+            job = await take_next(tx)
+        if job:
+            task = asyncio.create_task(self._verify(self.verifier, job))
+            self._running = (job.entry_id, task)
+
+    async def _verify(self, verifier: Verifier, job: Job) -> None:
+        try:
+            outcome = await verifier.verify(job)
+        except Exception as exc:
+            log.exception("merge-queue: verifier failed on entry %s", job.entry_id)
+            outcome = Outcome(
+                Verdict.INFRA_ERROR, reason=f"the verifier failed: {type(exc).__name__}"
+            )
+        try:
+            async with self.db.write() as tx:
+                await finish(tx, job.entry_id, outcome)
+        except Exception:
+            # Still `running` with nobody on it: the next poll treats it as interrupted.
+            log.exception("merge-queue: entry %s result not stored", job.entry_id)
+
+    async def stop(self) -> None:
+        """Cancel the verification in flight and wait until it has cleaned up."""
+        if active := self._active():
+            active[1].cancel()
+            await asyncio.wait({active[1]})
+            self._running = None
+
+    async def run(self, interval_s: float, stats: LoopStats | None = None) -> None:
+        next_poll = time.monotonic() + interval_s
+        try:
+            while True:
+                left = max(0.0, next_poll - time.monotonic())
+                if active := self._active():
+                    # A finished verification lets the next one start before the poll.
+                    await asyncio.wait({active[1]}, timeout=left)
+                else:
+                    await asyncio.sleep(left)
+                started = time.monotonic()
+                try:
+                    if started >= next_poll:
+                        next_poll = started + interval_s
+                        await self.poll()
+                    await self.start_next()
+                    if stats:
+                        stats.record(time.monotonic() - started)
+                except Exception:
+                    log.exception("merge-queue pass failed; trying again next interval")
+                    if stats:
+                        stats.record(time.monotonic() - started, ok=False)
+        finally:
+            await self.stop()

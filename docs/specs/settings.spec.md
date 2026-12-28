@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-26
-updated: 2026-12-17
+updated: 2026-12-28
 ---
 
 # Settings
@@ -544,6 +544,12 @@ Off changes nothing. Turn it on for a project with
 `PUT /api/projects/<slug>/settings/delivery.pr_body_refs_only` and body
 `{"value": true}` (admin token), or the project's Settings tab; `DELETE` on the same
 path returns to the global value. Argus does not set it itself.
+
+## 3.18 Merge queue
+
+Key `delivery.merge_queue`, scope `project` only: a global write is a
+`scope_not_allowed` 422. Its fields, defaults and rules are in
+[merge queue](merge-queue.spec.md) 3.1. A change applies at the queue's next pass.
 
 # 4. Open Questions
 

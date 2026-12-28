@@ -436,6 +436,7 @@ def test_readyz_does_not_block_on_a_held_writer(client: TestClient) -> None:
 
 ALWAYS_ON = {"quota", "routines", "runtime", "merge_supersede", "delivery_dispatch"}
 ALWAYS_ON |= {"review_settle", "workspace_retention", "task_workspace_retention"}
+ALWAYS_ON |= {"merge_queue"}
 
 
 def _supervised(client: TestClient) -> dict[str, dict]:

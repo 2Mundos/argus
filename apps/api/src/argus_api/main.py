@@ -61,6 +61,7 @@ from argus_api.integrations import forge_move
 from argus_api.integrations.routes import router as integrations_router
 from argus_api.kinds.routes import router as kinds_router
 from argus_api.knowledge.routes import router as knowledge_router
+from argus_api.merge_queue import MergeQueue
 from argus_api.model_policy import router as models_router
 from argus_api.modeltrace.routes import router as model_trace_router
 from argus_api.onboarding import router as onboarding_router
@@ -223,7 +224,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 settings.runtime_build_timeout_s + runtime_service.WORK_SLACK_S,
             )
         if settings.merge_supersede_interval_s > 0:
-            for name in ("merge_supersede", "delivery_dispatch", "review_settle"):
+            for name in (
+                "merge_supersede",
+                "delivery_dispatch",
+                "review_settle",
+                "merge_queue",
+            ):
                 supervised[name] = LoopStats(name, settings.merge_supersede_interval_s)
         if settings.workspace_cleanup_enabled:
             supervised["workspace_cleanup"] = LoopStats(
@@ -383,7 +389,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                             supervised["review_settle"],
                         ),
                         supervised["review_settle"],
-                    )
+                    ),
+                    start_loop(
+                        MergeQueue(
+                            db,
+                            app.state.pr_checker,
+                            disk_admits=lambda: (
+                                app.state.disk_guard.snapshot().claim_admission
+                                == "admitted"
+                            ),
+                        ).run(
+                            settings.merge_supersede_interval_s,
+                            supervised["merge_queue"],
+                        ),
+                        supervised["merge_queue"],
+                    ),
                 ]
                 if settings.merge_supersede_interval_s > 0
                 else []

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-12-18
+updated: 2026-12-28
 ---
 
 # Operations Spec
@@ -119,7 +119,7 @@ first pass.
 
 Only these two are in the readiness `loops` map. Every other background loop the
 lifespan starts (`quota`, `routines`, `runtime`, `merge_supersede`,
-`delivery_dispatch`, `review_settle`, `workspace_cleanup`,
+`delivery_dispatch`, `review_settle`, `merge_queue`, `workspace_cleanup`,
 `workspace_cleanup_terminations`, `workspace_retention`,
 `task_workspace_retention`, `disk_guard`) records the same
 `LoopStats` on each pass, success or failure, in a separate `supervised` map. That map

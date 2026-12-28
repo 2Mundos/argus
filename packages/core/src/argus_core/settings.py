@@ -2,9 +2,9 @@
 
 import re
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SettingScope = Literal["global", "project"]
 SettingSource = Literal["project", "global", "default", "env", "file"]
@@ -93,6 +93,54 @@ class ReviewPolicySetting(BaseModel):
         if len(set(names)) != len(names):
             raise ValueError("rule names must be unique")
         return value
+
+
+class MergeQueueCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(pattern=r"^[a-z0-9-]{1,40}$")
+    command: str = Field(min_length=1, max_length=2000, pattern=r"\S")
+    timeout_s: int = Field(ge=1, le=14_400)
+
+
+class MergeQueueResources(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cpus: float = Field(gt=0, le=256)
+    memory_mb: int = Field(ge=256)
+    disk_mb: int = Field(ge=256)
+
+
+_Name = Annotated[str, Field(min_length=1, max_length=200, pattern=r"\S")]
+
+
+class MergeQueueSetting(BaseModel):
+    """Key `delivery.merge_queue` (merge queue spec 3.1). `land` is not built, so it
+    is not a mode yet. `off` keeps an incomplete configuration; `shadow` needs it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["off", "shadow"] = "off"
+    # Reaches git as an argument, so it never starts with `-`.
+    base: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$"
+    )
+    merge_style: Literal["merge", "squash"] | None = None
+    forge_checks: list[_Name] = Field(default_factory=list, max_length=50)
+    approvers: list[_Name] = Field(default_factory=list, max_length=50)
+    checks: list[MergeQueueCheck] = Field(default_factory=list, max_length=20)
+    resources: MergeQueueResources | None = None
+
+    @model_validator(mode="after")
+    def _complete(self) -> Self:
+        names = [c.name for c in self.checks]
+        if len(set(names)) != len(names):
+            raise ValueError("check names must be unique")
+        if self.mode != "off":
+            needed = ("base", "forge_checks", "checks", "resources")
+            if missing := [f for f in needed if not getattr(self, f)]:
+                raise ValueError(f"mode {self.mode} needs {', '.join(missing)}")
+        return self
 
 
 class SettingDefinition(BaseModel):

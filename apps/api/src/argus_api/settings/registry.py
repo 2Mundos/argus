@@ -8,7 +8,11 @@ from argus_core.difficulty import (
     Difficulty,
 )
 from argus_core.execution_chains import ExecutionChains
-from argus_core.settings import IndependentReviewSetting, SettingDefinition
+from argus_core.settings import (
+    IndependentReviewSetting,
+    MergeQueueSetting,
+    SettingDefinition,
+)
 from argus_core.tasks import Deliverable
 
 from argus_api.model_policy import ENGINES as MODEL_POLICY_ENGINES
@@ -275,6 +279,16 @@ REGISTRY: dict[str, SettingDefinition] = {
         description=(
             "Workers merge their own pull request for pr_merged tasks, and those "
             "tasks succeed only once the PR is merged."
+        ),
+    ),
+    "delivery.merge_queue": SettingDefinition(
+        key="delivery.merge_queue",
+        schema=MergeQueueSetting.model_json_schema(),
+        default=MergeQueueSetting().model_dump(mode="json"),
+        scopes=["project"],
+        description=(
+            "Merge queue: shadow queues each open pull request to be verified merged"
+            " with the current base, and changes nothing on the forge."
         ),
     ),
     "delivery.pr_body_refs_only": SettingDefinition(
