@@ -311,7 +311,11 @@ async def test_an_entry_waits_for_the_projects_runtime_image(db: Database) -> No
     ):
         assert tuple(await cur.fetchone() or ()) == (mq.NO_IMAGE,)
     await configure(db, SHADOW)
-    job = await give(q, verifier, PASSED)
+    async with db.write() as tx:
+        job = await mq.take_next(tx)
+        async with tx.conn.execute("SELECT reason FROM merge_queue_entries") as cur:
+            assert tuple(await cur.fetchone() or ()) == (None,)  # no longer waiting
+    assert job is not None
     assert (job.image.image_id, job.image.run_as) == ("sha256:1", "1000:1000")
 
 

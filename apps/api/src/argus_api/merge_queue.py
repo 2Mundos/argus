@@ -266,8 +266,8 @@ async def take_next(tx: Tx) -> Job | None:
                 )
             continue
         await tx.conn.execute(
-            "UPDATE merge_queue_entries SET state = 'running', started_at = ?"
-            " WHERE id = ?",
+            "UPDATE merge_queue_entries SET state = 'running', started_at = ?,"
+            " reason = NULL WHERE id = ?",
             (ts(tx.now), entry["id"]),
         )
         return Job(

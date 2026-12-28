@@ -169,10 +169,10 @@ token, no provider account. They run as the image's task uid with every capabili
 dropped, `no-new-privileges` and a read-only root. They have no Docker socket and no
 privileged mode, so a check that starts services through Docker cannot run here.
 
-One entry has one Docker volume, mounted at `/work`, and three containers that use it one
-after the other. Nothing is bind-mounted from the host: Argus may run in a container
-itself. A one-shot root container with only `CAP_CHOWN` and no network first hands the
-volume to the task uid.
+One entry has two Docker volumes, `/work` and, inside it, `/work/repo` for the merged
+tree, and three containers that use them one after the other. Nothing is bind-mounted
+from the host: Argus may run in a container itself. A one-shot root container with only `CAP_CHOWN` and no network first hands the
+volumes to the task uid.
 
 1. **Checkout**, with network and the queue's checkout credential. It fetches and merges
    and runs nothing of the PR's. The project's forge integration defaults to `read_write`
@@ -182,7 +182,9 @@ volume to the task uid.
    network and no credential. It fills a store on the entry's own volume with the commands
    of the [dependency cache](dependency-cache.spec.md) 3.6, in a copy of the tree. A build
    backend of the PR can run here **with network**, as it can when a worker prepares the
-   same project. A required ecosystem that fails is an `infra_error`.
+   same project. The merged tree is mounted read-only here, so what is tested is what was
+   merged. A required ecosystem that fails is an `infra_error`, also when the PR caused it
+   with a lockfile that does not match its manifest; the entry's `reason` has the output.
 3. **Checks**, with no network at all: no host, no other container, no internal service.
    Installs run offline from that store. The declared test services start once, before the
    first check. Checks run code from the PR, so they receive no secret. A check that needs
@@ -412,6 +414,8 @@ gets a verdict. No real project check has run in it yet.
 - The surfaces of 3.6: queue view, the entry on its task, REST, MCP, and cancel and
   retry by an operator. Until then the events are the only view.
 - A dashboard editor for the setting; it is set through the API or `set_setting`.
+- Deciding from shadow evidence whether an out-of-date lockfile should be `failed`
+  rather than `infra_error` (3.4).
 - Land (3.8), after shadow evidence.
 
 ## Verification boundary

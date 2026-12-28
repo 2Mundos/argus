@@ -70,12 +70,17 @@ class DockerError(Exception):
 
 
 class DockerTimeout(DockerError):
-    pass
+    def __init__(self, message: str, output: str = "") -> None:
+        super().__init__(message)
+        self.output = output  # what the command printed before it was stopped
 
 
 async def _output(
-    proc: asyncio.subprocess.Process, stdin: bytes | None, keep: int | None
-) -> bytes:
+    proc: asyncio.subprocess.Process,
+    stdin: bytes | None,
+    keep: int | None,
+    out: bytearray,
+) -> None:
     async def feed() -> None:
         if proc.stdin is not None:
             with contextlib.suppress(BrokenPipeError, ConnectionResetError):
@@ -83,19 +88,16 @@ async def _output(
                 await proc.stdin.drain()
             proc.stdin.close()
 
-    async def read() -> bytes:
+    async def read() -> None:
         assert proc.stdout is not None
-        out = bytearray()
         while chunk := await proc.stdout.read(65536):
-            out += chunk
+            out.extend(chunk)
             if keep is not None:
                 del out[: max(0, len(out) - keep)]
-        return bytes(out)
 
     # Together: a child that answers while it reads would block on a full pipe.
-    out, _ = await asyncio.gather(read(), feed())
+    await asyncio.gather(read(), feed())
     await proc.wait()
-    return out
 
 
 class CliDocker:
@@ -131,11 +133,13 @@ class CliDocker:
             )
         except OSError as e:
             raise DockerError(f"docker is not available: {e.strerror or e}") from e
+        out = bytearray()
         try:
-            out = await asyncio.wait_for(_output(proc, stdin, keep), timeout_s)
+            await asyncio.wait_for(_output(proc, stdin, keep, out), timeout_s)
         except TimeoutError:
             raise DockerTimeout(
-                f"docker {args[0]} timed out after {timeout_s:.0f}s"
+                f"docker {args[0]} timed out after {timeout_s:.0f}s",
+                out.decode(errors="replace"),
             ) from None
         finally:
             if proc.returncode is None:

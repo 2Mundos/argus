@@ -1,7 +1,7 @@
 """Verifies one merge queue entry in throwaway containers on Argus's Docker daemon
 (docs/specs/merge-queue.spec.md 3.3 to 3.5).
 
-Three containers from the project's runtime image share one volume, one after the other:
+Three containers from the project's runtime image share the entry's volumes, in turn:
 
 1. checkout: network and the read-only checkout credential (over stdin, so it is in no
    argument, environment or file); fetches and merges, runs nothing of the PR's.
@@ -57,7 +57,7 @@ OFFLINE = {"UV_OFFLINE": "1", "UV_FROZEN": "true", "npm_config_offline": "true"}
 CHECKOUT = r"""
 set -u
 IFS= read -r auth || auth=
-mkdir -p /work/home /work/tmp /work/deps /work/services
+mkdir -p /work/home /work/tmp /work/deps /work/services || exit 1
 err=/work/tmp/checkout.err
 fail() { tail -c 1500 "$err"; exit 1; }
 export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
@@ -84,15 +84,18 @@ if ! git -c user.name=argus -c user.email=argus@localhost \
   fail
 fi
 echo "argus-tree=$(git rev-parse 'HEAD^{tree}')"
+rm -f "$err"
 """
 
 # Per ecosystem: fill the store the offline install reads (dependency cache spec 3.6).
-# It works on a copy, so the tree under test stays as merged.
+# It works on a copy; the tree under test is mounted read-only meanwhile.
 SEED = {
     "uv": "uv sync --frozen --all-packages",
     "pnpm": "pnpm fetch",
 }
-_COPY = f"rm -rf {WORK}/seed && cp -a {REPO} {WORK}/seed && cd {WORK}/seed"
+# A build may leave directories it made read-only.
+_CLEAR = f"chmod -R u+rwX {WORK}/seed 2>/dev/null; rm -rf {WORK}/seed"
+_COPY = f"{{ {_CLEAR}; }} && cp -a {REPO} {WORK}/seed && cd {WORK}/seed"
 
 
 class InfraError(Exception):
@@ -117,6 +120,7 @@ class DockerVerifier:
         self.docker = docker
         self.secrets = secrets
         self.label = f"{OWNER_LABEL}={owner}"
+        self.prefix = f"argus-mq-{owner[:12]}"
         self.remote = remote
 
     async def verify(self, job: Job) -> Outcome:
@@ -126,15 +130,16 @@ class DockerVerifier:
             daemon = await self.docker.daemon()
             if daemon.id != job.image.host_id:
                 raise InfraError("the runtime image was built on another Docker daemon")
-            volume = f"argus-mq-{self.label[-12:]}-{job.entry_id}"
-            await self._ok("volume", "create", "--label", self.label, volume)
+            volume = f"{self.prefix}-{job.entry_id}"
+            for name in (volume, f"{volume}-repo"):
+                await self._ok("volume", "create", "--label", self.label, name)
             await self._own(job, volume)
             async with self._container(job, volume, network=True) as box:
                 conflict, base, tree = await self._checkout(job, box)
             if conflict:
                 return Outcome(Verdict.CONFLICT, base_sha=base)
             if job.image.recipe.ecosystems:
-                async with self._container(job, volume, network=True) as box:
+                async with self._container(job, volume, network=True, repo="ro") as box:
                     await self._dependencies(job, box)
             async with self._container(job, volume, network=False) as box:
                 await self._services(job, box)
@@ -164,20 +169,28 @@ class DockerVerifier:
         return out
 
     async def _own(self, job: Job, volume: str) -> None:
-        """A new volume belongs to root; hand its top directory to the task uid. Every
+        """New volumes belong to root; hand their top directories to the task uid. Every
         mount is `nocopy`: otherwise Docker resets an empty volume's owner from the
         image each time a container is created."""
         await self._ok(
             "run", "--rm", "--label", self.label, "--network", "none",
             "--user", "0:0", "--cap-drop=ALL", "--cap-add=CHOWN",
             "--security-opt", "no-new-privileges", "--read-only",
-            "-v", f"{volume}:{WORK}:nocopy", "--entrypoint", "chown",
-            job.image.image_id, job.image.run_as, WORK,
+            *self._mounts(volume, "rw"), "--entrypoint", "chown",
+            job.image.image_id, job.image.run_as, WORK, REPO,
+        )  # fmt: skip
+
+    def _mounts(self, volume: str, repo: str) -> tuple[str, ...]:
+        """The merged tree has its own volume, so that the dependencies step, which can
+        run a PR's build code with network, cannot change what is tested."""
+        return (
+            "-v", f"{volume}:{WORK}:nocopy",
+            "-v", f"{volume}-repo:{REPO}:nocopy,{repo}",
         )  # fmt: skip
 
     @asynccontextmanager
     async def _container(
-        self, job: Job, volume: str, *, network: bool
+        self, job: Job, volume: str, *, network: bool, repo: str = "rw"
     ) -> AsyncGenerator[str]:
         """An idle container the steps are `docker exec`ed in."""
         limits = job.setting.resources
@@ -192,7 +205,7 @@ class DockerVerifier:
             "--tmpfs", "/tmp:rw,exec,nosuid,size=512m",  # noqa: S108 - in the container
             "--pids-limit", "4096", "--cpus", str(limits.cpus),
             "--memory", memory, "--memory-swap", memory,
-            "-v", f"{volume}:{WORK}:nocopy", "-w", WORK,
+            *self._mounts(volume, repo), "-w", WORK,
             *(a for k, v in env.items() for a in ("-e", f"{k}={v}")),
             "--entrypoint", "sleep", job.image.image_id, "infinity",
         )  # fmt: skip
@@ -240,10 +253,12 @@ class DockerVerifier:
             if not step.done():
                 step.cancel()
                 await asyncio.wait({step})
+            if not step.cancelled():
+                step.exception()  # read it: the disk limit may be raised instead
 
     async def _used_mb(self, box: str) -> int:
         try:
-            _, out = await self.docker.run("exec", box, "du", "-sxm", WORK, keep=4096)
+            _, out = await self.docker.run("exec", box, "du", "-sm", WORK, keep=4096)
         except DockerError:
             return 0  # the step itself reports a daemon that is gone
         found = re.search(rf"^(\d+)\s+{WORK}$", out, re.M)
@@ -279,7 +294,7 @@ class DockerVerifier:
             )
             if code != 0 and eco.required:
                 raise InfraError(f"{eco.id} dependencies failed: {out.strip()[-800:]}")
-        await self._exec(job, box, "rm", "-rf", f"{WORK}/seed", timeout_s=300)
+        await self._exec(job, box, "sh", "-c", _CLEAR, timeout_s=300)
 
     async def _services(self, job: Job, box: str) -> None:
         """Start the declared test services once, for every check."""
@@ -306,8 +321,8 @@ class DockerVerifier:
                     '. /work/services.env; exec sh -c "$1"', "check", check.command,
                     timeout_s=check.timeout_s, cwd=REPO,
                 )  # fmt: skip
-            except DockerTimeout:
-                out = f"timed out after {check.timeout_s} s"
+            except DockerTimeout as exc:
+                out = f"{exc.output}\ntimed out after {check.timeout_s} s"
             done.append(
                 CheckResult(check.name, code, round(time.monotonic() - started, 1), out)
             )
@@ -322,9 +337,18 @@ class DockerVerifier:
     async def _trust(self, box: str) -> None:
         """A check that did not pass counts against the PR only when the container is
         still there and nothing in it ran out of memory."""
-        state = await self._ok("inspect", "--format", "{{.State.Running}}", box)
-        if state.strip() != "true":
+        state = await self._ok(
+            "inspect", "--format", "{{.State.Running}} {{.State.OOMKilled}}", box
+        )
+        running, _, oom = state.strip().partition(" ")
+        if oom == "true":
+            raise InfraError("a check ran out of memory (memory_mb)")
+        if running != "true":
             raise InfraError("the container was lost during a check")
-        events = await self._ok("exec", box, "cat", "/sys/fs/cgroup/memory.events")
+        code, events = await self.docker.run(
+            "exec", box, "cat", "/sys/fs/cgroup/memory.events"
+        )
+        if code != 0:  # files left in /tmp are memory and can starve this too
+            raise InfraError("no answer after a check; out of memory (memory_mb)?")
         if re.search(r"^oom_kill [1-9]", events, re.M):
             raise InfraError("a check ran out of memory (memory_mb)")

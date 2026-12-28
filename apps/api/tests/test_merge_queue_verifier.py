@@ -10,7 +10,13 @@ import pytest
 from argus_api import main as _main  # noqa: F401  (loads the packages in order)
 from argus_api import merge_queue_verifier as mv
 from argus_api.merge_queue import Job, Verdict
-from argus_api.runtime.docker import CliDocker, Daemon, DockerError, DockerTimeout
+from argus_api.runtime.docker import (
+    CliDocker,
+    Daemon,
+    DockerError,
+    DockerTimeout,
+    _output,
+)
 from argus_api.runtime.service import ReadyImage
 from argus_api.secrets import MemorySecretStore
 from argus_api.tasks.delivery import PrRef
@@ -38,7 +44,7 @@ class FakeDocker(CliDocker):
         self.calls: list[tuple[tuple[str, ...], bytes | None]] = []
         self.answers: dict[str, Any] = {
             "checkout": (0, f"argus-base={BASE}\nargus-tree={TREE}\n"),
-            "inspect": (0, "true\n"),
+            "inspect": (0, "true false\n"),
             "/sys/fs/cgroup/memory.events": (0, "oom 0\noom_kill 0\n"),
             "-d": (0, f"WARNING: no swap limit\n{BOX}\n"),
             **answers,
@@ -109,6 +115,12 @@ async def test_containers_are_confined_and_the_checks_have_no_network() -> None:
     )
     await verify(docker, job(spec))
     assert docker.boxes() == ["bridge", "bridge", "none"]
+    repo = "argus-mq-test-7-repo:/work/repo:nocopy"
+    assert [
+        next(w for w in a if w.startswith(repo)).removeprefix(repo)
+        for a, _ in docker.calls
+        if "-d" in a
+    ] == [",rw", ",ro", ",rw"]
     for args, _ in docker.calls:
         if args[0] == "run":
             assert {"--cap-drop=ALL", "no-new-privileges", "--read-only"} <= {*args}
@@ -120,14 +132,28 @@ async def test_containers_are_confined_and_the_checks_have_no_network() -> None:
     ("answers", "verdict", "codes"),
     [
         ({"run-one": (3, "boom")}, Verdict.FAILED, [3]),
-        ({"run-two": DockerTimeout("t")}, Verdict.TIMED_OUT, [0, None]),
+        ({"run-two": DockerTimeout("t", "tail")}, Verdict.TIMED_OUT, [0, None]),
         ({"checkout": (mv.CONFLICT, f"argus-base={BASE}\n")}, Verdict.CONFLICT, []),
         ({"checkout": (mv.HEAD_MOVED, "")}, Verdict.INFRA_ERROR, []),
         ({"checkout": (0, "no markers")}, Verdict.INFRA_ERROR, []),
         ({"-d": (125, "no such image")}, Verdict.INFRA_ERROR, []),
         ({"run-one": DockerError("gone")}, Verdict.INFRA_ERROR, []),
         # A check that did not pass, in a container that cannot be trusted.
-        ({"run-one": (137, ""), "inspect": (0, "false")}, Verdict.INFRA_ERROR, []),
+        (
+            {"run-one": (137, ""), "inspect": (0, "false false")},
+            Verdict.INFRA_ERROR,
+            [],
+        ),
+        (
+            {"run-one": (137, ""), "inspect": (0, "true true")},
+            Verdict.INFRA_ERROR,
+            [],
+        ),
+        (
+            {"run-one": (137, ""), "/sys/fs/cgroup/memory.events": (137, "")},
+            Verdict.INFRA_ERROR,
+            [],
+        ),
         (
             {
                 "run-one": (137, ""),
@@ -189,3 +215,10 @@ async def test_docker_run_feeds_stdin_bounds_output_and_kills_on_timeout() -> No
     )
     with pytest.raises(DockerTimeout):
         await sh.run("-c", "exec sleep 600", timeout_s=0.01)
+    # What it printed before the timeout is kept.
+    out = bytearray()
+    printing = await asyncio.create_subprocess_exec(
+        "sh", "-c", "echo hung", stdout=asyncio.subprocess.PIPE
+    )
+    await _output(printing, None, None, out)
+    assert out == b"hung\n"

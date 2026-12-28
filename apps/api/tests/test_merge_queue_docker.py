@@ -14,13 +14,14 @@ from pathlib import Path
 
 import pytest
 from argus_api import main as _main  # noqa: F401  (loads the packages in order)
+from argus_api import merge_queue_verifier as mv
 from argus_api.merge_queue import Job, Outcome, Verdict
 from argus_api.merge_queue_verifier import OWNER_LABEL, DockerVerifier
 from argus_api.runtime.docker import CliDocker
 from argus_api.runtime.service import ReadyImage
 from argus_api.secrets import MemorySecretStore
 from argus_api.tasks.delivery import PrRef
-from argus_core.runtime import RuntimeSpec, resolve
+from argus_core.runtime import ComponentRef, EcosystemRef, RuntimeSpec, resolve
 from argus_core.settings import MergeQueueSetting
 
 pytestmark = pytest.mark.skipif(
@@ -107,6 +108,7 @@ async def verify(
     pr: int = 1,
     timeout_s: int = 60,
     token: str = TOKEN,
+    spec: RuntimeSpec | None = None,
 ) -> Outcome:
     docker = CliDocker(OWNER)
     store = MemorySecretStore(
@@ -134,7 +136,7 @@ async def verify(
         image,
         (await docker.daemon()).id,
         "1000:1000",
-        resolve("demo", RuntimeSpec()),
+        resolve("demo", spec or RuntimeSpec()),
     )
     ref = PrRef("forge.test", "o", "r", pr)
     out = await verifier.verify(Job(1, "demo", ref, forge[str(pr)], setting, ready))
@@ -161,12 +163,32 @@ async def test_checks_see_the_merged_tree_and_no_token_network_or_root(
     assert out.checks[-1].log_tail.strip() == out.tree_sha
 
 
+async def test_the_dependencies_step_cannot_change_the_tree_under_test(
+    image: str, forge: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = "! touch /work/repo/x && mkdir ro && touch ro/f /work/deps/f && chmod 0 ro"
+    monkeypatch.setitem(mv.SEED, "uv", script)
+    spec = RuntimeSpec(
+        components=[ComponentRef(id="python")],
+        ecosystems=[EcosystemRef(id="uv", lockfile="uv.lock")],
+    )
+    out = await verify(
+        image,
+        forge,
+        'test -z "$(git status --porcelain)" && touch x',
+        "test -f /work/deps/f && test ! -e /work/seed",
+        spec=spec,
+    )
+    assert out.verdict is Verdict.PASSED, (out.reason, out.checks)
+
+
 async def test_verdicts_of_a_real_daemon(image: str, forge: dict[str, str]) -> None:
     failed = await verify(image, forge, "echo why; exit 3", "true")
     assert failed.verdict is Verdict.FAILED
     assert [(c.exit_code, c.log_tail) for c in failed.checks] == [(3, "why\n")]
-    slow = await verify(image, forge, "sleep 600", timeout_s=1)
+    slow = await verify(image, forge, "echo hung; sleep 600", timeout_s=3)
     assert slow.verdict is Verdict.TIMED_OUT
+    assert slow.checks[0].log_tail.startswith("hung\n")
     clash = await verify(image, forge, "true", pr=2)
     assert (clash.verdict, clash.base_sha) == (Verdict.CONFLICT, forge["main"])
     denied = await verify(image, forge, "true", token="wrong")
