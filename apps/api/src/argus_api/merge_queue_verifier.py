@@ -164,12 +164,14 @@ class DockerVerifier:
         return out
 
     async def _own(self, job: Job, volume: str) -> None:
-        """A new volume belongs to root; hand its top directory to the task uid."""
+        """A new volume belongs to root; hand its top directory to the task uid. Every
+        mount is `nocopy`: otherwise Docker resets an empty volume's owner from the
+        image each time a container is created."""
         await self._ok(
             "run", "--rm", "--label", self.label, "--network", "none",
             "--user", "0:0", "--cap-drop=ALL", "--cap-add=CHOWN",
             "--security-opt", "no-new-privileges", "--read-only",
-            "-v", f"{volume}:{WORK}", "--entrypoint", "chown",
+            "-v", f"{volume}:{WORK}:nocopy", "--entrypoint", "chown",
             job.image.image_id, job.image.run_as, WORK,
         )  # fmt: skip
 
@@ -190,7 +192,7 @@ class DockerVerifier:
             "--tmpfs", "/tmp:rw,exec,nosuid,size=512m",  # noqa: S108 - in the container
             "--pids-limit", "4096", "--cpus", str(limits.cpus),
             "--memory", memory, "--memory-swap", memory,
-            "-v", f"{volume}:{WORK}", "-w", WORK,
+            "-v", f"{volume}:{WORK}:nocopy", "-w", WORK,
             *(a for k, v in env.items() for a in ("-e", f"{k}={v}")),
             "--entrypoint", "sleep", job.image.image_id, "infinity",
         )  # fmt: skip
