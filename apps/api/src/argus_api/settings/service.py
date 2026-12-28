@@ -1,6 +1,7 @@
 """Settings store: registry, validation, resolution (docs/specs/settings.spec.md)."""
 
 import json
+import logging
 import os
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +29,8 @@ from argus_api.errors import NotFoundError, ValidationFailedError
 from argus_api.events import record
 from argus_api.knowledge import service as knowledge
 from argus_api.settings import registry
+
+log = logging.getLogger(__name__)
 
 GLOBAL = "global"
 MODELS_KEY = "models"
@@ -337,16 +340,23 @@ async def get_review_policy(
 
 
 async def merge_queues(conn: aiosqlite.Connection) -> dict[str, MergeQueueSetting]:
-    """The projects whose merge queue is on, with their setting."""
+    """The projects whose merge queue is on, with their setting. A stored value this
+    version cannot read (after a downgrade, say) turns off that project's queue only."""
     async with conn.execute(
         "SELECT scope, value FROM settings WHERE key = ? ORDER BY scope",
         (MERGE_QUEUE_KEY,),
     ) as cur:
         rows = await cur.fetchall()
-    found = {
-        r["scope"]: MergeQueueSetting.model_validate_json(r["value"]) for r in rows
-    }
-    return {project: s for project, s in found.items() if s.mode != "off"}
+    found = {}
+    for r in rows:
+        try:
+            setting = MergeQueueSetting.model_validate_json(r["value"])
+        except ValidationError:
+            log.warning("invalid %s of project %s", MERGE_QUEUE_KEY, r["scope"])
+            continue
+        if setting.mode != "off":
+            found[r["scope"]] = setting
+    return found
 
 
 async def effective_model_policy(

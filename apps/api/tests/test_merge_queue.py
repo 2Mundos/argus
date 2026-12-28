@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from api_support import insert_project
 from argus_api import main as _main  # noqa: F401  (loads the packages in order)
 from argus_api import merge_queue as mq
 from argus_api import ops
@@ -233,6 +234,46 @@ async def test_a_running_entry_that_is_no_longer_wanted_is_stopped(
     async with db.write() as tx:
         await mq.finish(tx, job.entry_id, PASSED)
     assert (await entries(db))[0][3] == "cancelled"
+
+
+@pytest.mark.parametrize("lost", ["repository", "setting"])
+async def test_a_project_that_lost_its_repository_or_setting_is_closed_alone(
+    db: Database, lost: str
+) -> None:
+    await configure(db, SHADOW)
+    await insert_project(db, "other")
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE projects SET repository_url = 'https://github.com/o/r'"
+            " WHERE slug = 'other'"
+        )
+        await settings_svc.put_setting(
+            tx, Path(), "other", settings_svc.MERGE_QUEUE_KEY, SHADOW, "admin:test"
+        )
+    q = queue(db, Forge(pr(1)))
+    await q.poll()
+    assert [e[2] for e in await entries(db)] == ["waiting", "waiting"]
+    async with db.write() as tx:
+        if lost == "repository":
+            await tx.conn.execute(
+                "UPDATE projects SET repository_url = NULL WHERE slug = 'demo'"
+            )
+        else:  # written by a version that knows more modes
+            await tx.conn.execute(
+                "UPDATE settings SET value = json_set(value, '$.mode', 'land')"
+                " WHERE scope = 'demo' AND key = 'delivery.merge_queue'"
+            )
+    await q.poll()
+    async with (
+        db.read() as conn,
+        conn.execute(
+            "SELECT project, state FROM merge_queue_entries ORDER BY project"
+        ) as cur,
+    ):
+        assert [tuple(r) for r in await cur.fetchall()] == [
+            ("demo", "done"),
+            ("other", "waiting"),
+        ]
 
 
 async def test_nothing_starts_while_the_disk_guard_refuses(db: Database) -> None:

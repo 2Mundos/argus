@@ -136,7 +136,9 @@ prefix. The queue pages until the list ends, keeps a review only when its state 
 Argus finds PRs by polling, with the project's forge integration and the read budgets
 of [task delivery](task-delivery.spec.md) 3.2. The queue loop lists open PRs at most
 once per `merge_supersede_interval_s` (60 s today; 0 turns the loop off) and stays
-inside those budgets. A list that was not read in full changes no entry.
+inside those budgets. A list that was not read in full, or has a malformed
+item, changes no entry. The entries of a project without a repository, or whose setting
+this version cannot read, close as `cancelled`; other projects go on.
 
 An entry is keyed by project, PR and head SHA. A new head cancels the older entry and
 starts again. A cancelled head may enter again, at the end of the queue: a reopened PR,

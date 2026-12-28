@@ -567,6 +567,16 @@ async def test_open_prs_carry_draft_and_fork_or_the_list_is_unknown(
         (True, False),
         (False, True),
     ]
+    whole = listed(3, same)
+    for bad in (
+        "x",
+        {**whole, "number": True},
+        {**whole, "head": {"sha": "short"}},
+        {**whole, "head": None},
+        {**whole, "base": {}},
+    ):
+        pages[1] = [bad]  # skipping it would read as a closed PR
+        assert await checker(handler).list_open(conn, repo) is None, bad
     pages[1] = []
     assert await checker(handler).list_open(conn, repo) is None
 

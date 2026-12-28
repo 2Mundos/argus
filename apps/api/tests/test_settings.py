@@ -1018,6 +1018,11 @@ def test_merge_queue_is_project_only_and_shadow_needs_a_full_setting(
         res = put(bad)
         assert res.status_code == 422, bad
         assert named in str(res.json())
+    assert put(full).status_code == 200
+    reset = client.delete(
+        "/api/projects/demo/settings/delivery.merge_queue", headers=ADMIN
+    ).json()
+    assert (reset["source"], reset["value"]["mode"]) == ("default", "off")
 
 
 def test_workspace_recovery_retention_keys(client: TestClient) -> None:

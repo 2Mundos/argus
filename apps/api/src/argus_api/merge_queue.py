@@ -83,14 +83,15 @@ class Verifier(Protocol):
 
 
 async def _close(
-    tx: Tx, entry: Entry, outcome: Outcome, *, interruptions: int = 0
+    tx: Tx, entry: Entry, outcome: Outcome, *, interruptions: int | None = None
 ) -> None:
     checks = [
         asdict(replace(c, log_tail=c.log_tail[-LOG_TAIL_CAP:])) for c in outcome.checks
     ]
     await tx.conn.execute(
         "UPDATE merge_queue_entries SET state = 'done', verdict = ?, reason = ?,"
-        " base_sha = ?, tree_sha = ?, checks_json = ?, interruptions = ?,"
+        " base_sha = ?, tree_sha = ?, checks_json = ?,"
+        " interruptions = coalesce(?, interruptions),"
         " finished_at = ? WHERE id = ?",
         (
             outcome.verdict,
@@ -180,9 +181,10 @@ async def finish(tx: Tx, entry_id: int, outcome: Outcome) -> None:
 
 async def reconcile(
     tx: Tx, listed: dict[str, list[delivery.OpenPr]], running_id: int | None
-) -> None:
-    """Bring the entries in line with the settings and the PRs just listed. A project
-    whose list could not be read is not in `listed`, and its entries stay."""
+) -> bool:
+    """Bring the entries in line with the settings and the PRs just listed; True while
+    `running_id` is still to be verified. A project whose list could not be read is not
+    in `listed`, and its entries stay."""
     projects = await settings_svc.merge_queues(tx.conn)
     # {project: {PR URL: PR}} of the PRs that may be in the queue (3.2).
     eligible = {
@@ -201,7 +203,7 @@ async def reconcile(
     for entry in entries:
         reason = None
         if entry["project"] not in projects:
-            reason = "the merge queue is off"
+            reason = "the merge queue is off or its setting is invalid"
         elif (prs := eligible.get(entry["project"])) is not None:
             pr = prs.get(entry["pr"])
             if pr is None:
@@ -223,6 +225,11 @@ async def reconcile(
                 added = await cur.fetchone()
             if added is not None:
                 await _event(tx, added, "entered")
+    async with tx.conn.execute(
+        "SELECT 1 FROM merge_queue_entries WHERE id = ? AND state = 'running'",
+        (running_id,),
+    ) as cur:
+        return await cur.fetchone() is not None
 
 
 async def take_next(tx: Tx) -> Job | None:
@@ -276,27 +283,19 @@ class MergeQueue:
         async with self.db.read() as conn:
             projects = await settings_svc.merge_queues(conn)
             repositories = await delivery.repositories(conn)
-            for project in projects:
-                if (repo := repositories.get(project)) is None:
-                    continue
-                prs = await self.checker.list_open(conn, repo)
-                if prs is not None:
-                    listed[project] = prs
+        for project in projects:
+            # Without a repository no PR is eligible, so its entries are cancelled.
+            prs: list[delivery.OpenPr] | None = []
+            if repo := repositories.get(project):
+                async with self.db.read() as conn:  # not held across projects
+                    prs = await self.checker.list_open(conn, repo)
+            if prs is not None:
+                listed[project] = prs
         active = self._active()
         async with self.db.write() as tx:
-            await reconcile(tx, listed, active[0] if active else None)
-        if active:
-            async with (
-                self.db.read() as conn,
-                conn.execute(
-                    "SELECT 1 FROM merge_queue_entries"
-                    " WHERE id = ? AND state = 'running'",
-                    (active[0],),
-                ) as cur,
-            ):
-                wanted = await cur.fetchone()
-            if not wanted:
-                await self.stop()
+            wanted = await reconcile(tx, listed, active[0] if active else None)
+        if active and not wanted:
+            await self.stop()
 
     async def start_next(self) -> None:
         if self.verifier is None or self._active() or not self.disk_admits():

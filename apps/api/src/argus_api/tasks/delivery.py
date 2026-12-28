@@ -155,7 +155,7 @@ class OpenPr:
 
     ref: PrRef
     head_sha: str
-    base_ref: str | None
+    base_ref: str
     draft: bool
     fork: bool  # also when the forge does not prove the head is in this repository
 
@@ -646,7 +646,7 @@ def _repo_id(side: Any) -> int | None:
         return None
     repo = side.get("repo")
     found = side.get("repo_id") or (repo.get("id") if isinstance(repo, dict) else None)
-    return found if isinstance(found, int) and found > 0 else None
+    return found if type(found) is int and found > 0 else None
 
 
 def _created_before(item: Any, since: datetime) -> bool:
@@ -1107,6 +1107,8 @@ class PrChecker:
         found: list[tuple[PrRef, ForgeSnapshot]] = []
         try:
             for item in items:
+                if not isinstance(item, dict) or type(item.get("number")) is not int:
+                    continue
                 # GitHub's list has no `merged` flag, only `merged_at`.
                 if item.get("merged") is None and item.get("merged_at"):
                     item = {**item, "merged": True}
@@ -1124,23 +1126,31 @@ class PrChecker:
     async def list_open(
         self, conn: aiosqlite.Connection, repo: tuple[str, str, str]
     ) -> list[OpenPr] | None:
-        """Every open PR of the repository; None when the list was not read in full,
-        so a missing PR means it is no longer open."""
+        """Every open PR of the repository; None when the list was not read in full or
+        an item is malformed, so a missing PR means it is no longer open."""
         items = await self._list_pulls(conn, repo, "open")
         if items is None:
             return None
         found = []
         for item in items:
-            head, base = item.get("head"), item.get("base")
+            if not isinstance(item, dict):
+                return None  # skipping it would read as closed, here and below
+            number, head, base = (item.get(k) for k in ("number", "head", "base"))
             sha = head.get("sha") if isinstance(head, dict) else None
-            if not isinstance(sha, str) or not _FULL_SHA.fullmatch(sha):
-                return None  # skipping it would read as closed
+            base_ref = base.get("ref") if isinstance(base, dict) else None
+            if (
+                type(number) is not int
+                or not isinstance(sha, str)
+                or not _FULL_SHA.fullmatch(sha)
+                or not isinstance(base_ref, str)
+            ):
+                return None
             head_repo = _repo_id(head)
             found.append(
                 OpenPr(
-                    ref=PrRef(*repo, item["number"]),
+                    ref=PrRef(*repo, number),
                     head_sha=sha.lower(),
-                    base_ref=base.get("ref") if isinstance(base, dict) else None,
+                    base_ref=base_ref,
                     draft=item.get("draft") is True,
                     fork=head_repo is None or head_repo != _repo_id(base),
                 )
@@ -1153,7 +1163,7 @@ class PrChecker:
         repo: tuple[str, str, str],
         state: str,
         since: datetime | None = None,
-    ) -> list[dict[str, Any]] | None:
+    ) -> list[Any] | None:
         """The repository's PRs as the forge lists them, newest first, until the list
         ends or a page reaches one created before `since`. None when a page could not
         be read or LIST_PAGES pages were not enough."""
@@ -1168,7 +1178,7 @@ class PrChecker:
             else f"sort=newest&limit={LIST_CAP}"
         )
         deadline = time.monotonic() + OVERALL_BUDGET_S
-        found: list[dict[str, Any]] = []
+        found: list[Any] = []
         try:
             async with httpx.AsyncClient(
                 transport=self.transport, timeout=TIMEOUT_S, follow_redirects=False
@@ -1186,11 +1196,7 @@ class PrChecker:
                     items = res.json()
                     if not isinstance(items, list):
                         return None
-                    found.extend(
-                        i
-                        for i in items
-                        if isinstance(i, dict) and isinstance(i.get("number"), int)
-                    )
+                    found.extend(items)
                     if len(items) < LIST_CAP or (
                         since is not None and _created_before(items[-1], since)
                     ):
