@@ -526,6 +526,51 @@ async def test_states_are_read_with_the_repository_credential(body, want, conn) 
     assert req.headers["authorization"].startswith("Basic ")
 
 
+@pytest.mark.parametrize(
+    ("repo", "same", "other"),
+    [
+        ((HOST, OWNER, REPO), {"repo_id": 7}, {"repo_id": 8}),
+        (("github.com", "2mundos", "argus"), {"repo": {"id": 7}}, {"repo": None}),
+    ],
+)
+async def test_open_prs_carry_draft_and_fork_or_the_list_is_unknown(
+    repo, same, other, conn
+) -> None:
+    def listed(number: int, head: dict, **extra) -> dict:
+        return open_pr(
+            number=number,
+            head={"sha": HEAD, "ref": "feat", **head},
+            base={"sha": BASE, "ref": "main", **same},
+            **extra,
+        )
+
+    # A full first page, so the second one is needed.
+    pages = [
+        [listed(n, same) for n in range(100, 100 - delivery.LIST_CAP, -1)],
+        [listed(2, same, draft=True), listed(1, other)],
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["state"] == "open"
+        page = pages[int(request.url.params["page"]) - 1]
+        return httpx.Response(200 if page else 502, json=page)
+
+    prs = await checker(handler).list_open(conn, repo)
+    assert prs is not None
+    assert len(prs) == delivery.LIST_CAP + 2
+    assert [(p.ref.number, p.head_sha, p.base_ref) for p in prs[-2:]] == [
+        (2, HEAD, "main"),
+        (1, HEAD, "main"),
+    ]
+    assert [(p.draft, p.fork) for p in prs[-3:]] == [
+        (False, False),
+        (True, False),
+        (False, True),
+    ]
+    pages[1] = []
+    assert await checker(handler).list_open(conn, repo) is None
+
+
 async def test_exact_head_statuses_and_required_gates_unknown_on_403(conn) -> None:
     routes = {
         "/pulls/12": open_pr(),

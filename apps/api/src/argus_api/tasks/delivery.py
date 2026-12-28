@@ -150,6 +150,17 @@ class ForgeSnapshot:
 
 
 @dataclass(frozen=True)
+class OpenPr:
+    """One open PR as the merge queue sees it (merge queue spec 3.2)."""
+
+    ref: PrRef
+    head_sha: str
+    base_ref: str | None
+    draft: bool
+    fork: bool  # also when the forge does not prove the head is in this repository
+
+
+@dataclass(frozen=True)
 class ChangedFiles:
     """The forge's changed paths of one PR at one head (review policy spec 3.2).
     `paths` is None when unknown: the read failed or was partial, the PR has more
@@ -629,6 +640,15 @@ def _head_branch(
     return ref
 
 
+def _repo_id(side: Any) -> int | None:
+    """The repository id of a PR's `head` or `base`: Gitea's `repo_id`, or `repo.id`."""
+    if not isinstance(side, dict):
+        return None
+    repo = side.get("repo")
+    found = side.get("repo_id") or (repo.get("id") if isinstance(repo, dict) else None)
+    return found if isinstance(found, int) and found > 0 else None
+
+
 def _created_before(item: Any, since: datetime) -> bool:
     """A listed PR created before `since`; one without a readable date is not."""
     raw = item.get("created_at") if isinstance(item, dict) else None
@@ -1079,6 +1099,64 @@ class PrChecker:
         by page until the list ends or a page reaches a PR created before `since`, so
         a PR is found however many others are newer. The caller filters by head. None
         when a page could not be read or LIST_PAGES pages did not reach `since`."""
+        items = await self._list_pulls(conn, repo, "all", since)
+        if items is None:
+            return None
+        checked_at = utcnow()
+        github = repository_provider(repo[0]) == "github"
+        found: list[tuple[PrRef, ForgeSnapshot]] = []
+        try:
+            for item in items:
+                # GitHub's list has no `merged` flag, only `merged_at`.
+                if item.get("merged") is None and item.get("merged_at"):
+                    item = {**item, "merged": True}
+                found.append(
+                    (
+                        PrRef(*repo, item["number"]),
+                        self._parse_pr(item, checked_at, github),
+                    )
+                )
+        except (ValueError, AttributeError, TypeError):
+            log.info("pr list unreadable for %s/%s/%s", *repo)
+            return None
+        return found
+
+    async def list_open(
+        self, conn: aiosqlite.Connection, repo: tuple[str, str, str]
+    ) -> list[OpenPr] | None:
+        """Every open PR of the repository; None when the list was not read in full,
+        so a missing PR means it is no longer open."""
+        items = await self._list_pulls(conn, repo, "open")
+        if items is None:
+            return None
+        found = []
+        for item in items:
+            head, base = item.get("head"), item.get("base")
+            sha = head.get("sha") if isinstance(head, dict) else None
+            if not isinstance(sha, str) or not _FULL_SHA.fullmatch(sha):
+                return None  # skipping it would read as closed
+            head_repo = _repo_id(head)
+            found.append(
+                OpenPr(
+                    ref=PrRef(*repo, item["number"]),
+                    head_sha=sha.lower(),
+                    base_ref=base.get("ref") if isinstance(base, dict) else None,
+                    draft=item.get("draft") is True,
+                    fork=head_repo is None or head_repo != _repo_id(base),
+                )
+            )
+        return found
+
+    async def _list_pulls(
+        self,
+        conn: aiosqlite.Connection,
+        repo: tuple[str, str, str],
+        state: str,
+        since: datetime | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """The repository's PRs as the forge lists them, newest first, until the list
+        ends or a page reaches one created before `since`. None when a page could not
+        be read or LIST_PAGES pages were not enough."""
         ref = PrRef(*repo, 0)
         login = await self.login(conn, ref)
         if login is None:
@@ -1089,9 +1167,8 @@ class PrChecker:
             if ref.provider == "github"
             else f"sort=newest&limit={LIST_CAP}"
         )
-        checked_at = utcnow()
         deadline = time.monotonic() + OVERALL_BUDGET_S
-        found: list[tuple[PrRef, ForgeSnapshot]] = []
+        found: list[dict[str, Any]] = []
         try:
             async with httpx.AsyncClient(
                 transport=self.transport, timeout=TIMEOUT_S, follow_redirects=False
@@ -1099,7 +1176,7 @@ class PrChecker:
                 for page in range(1, LIST_PAGES + 1):
                     res = await self._get(
                         client,
-                        f"{base}/pulls?state=all&{order}&page={page}",
+                        f"{base}/pulls?state={state}&{order}&page={page}",
                         headers,
                         basic,
                         deadline,
@@ -1109,23 +1186,14 @@ class PrChecker:
                     items = res.json()
                     if not isinstance(items, list):
                         return None
-                    for item in items:
-                        if not isinstance(item, dict) or not isinstance(
-                            item.get("number"), int
-                        ):
-                            continue
-                        # GitHub's list has no `merged` flag, only `merged_at`.
-                        if item.get("merged") is None and item.get("merged_at"):
-                            item = {**item, "merged": True}
-                        found.append(
-                            (
-                                PrRef(*repo, item["number"]),
-                                self._parse_pr(
-                                    item, checked_at, ref.provider == "github"
-                                ),
-                            )
-                        )
-                    if len(items) < LIST_CAP or _created_before(items[-1], since):
+                    found.extend(
+                        i
+                        for i in items
+                        if isinstance(i, dict) and isinstance(i.get("number"), int)
+                    )
+                    if len(items) < LIST_CAP or (
+                        since is not None and _created_before(items[-1], since)
+                    ):
                         return found
             return None
         except (httpx.HTTPError, ValueError, AttributeError, TypeError):

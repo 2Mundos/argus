@@ -62,6 +62,7 @@ Every spec in this directory with its status, kept in sync by
 | [Structured Logging and Request Correlation Spec](logging.spec.md) | `implemented` |
 | [Login clients](login-clients.spec.md) | `implemented` |
 | [MCP operations](mcp-operations.spec.md) | `implemented` |
+| [Merge queue: verify the merged result, then land it](merge-queue.spec.md) | `partial` |
 | [Model-Facing Evals](model-facing-evals.spec.md) | `implemented` |
 | [Model observability](model-observability.spec.md) | `implemented` |
 | [Preferred models](model-selection.spec.md) | `implemented` |

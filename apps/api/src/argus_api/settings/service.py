@@ -12,13 +12,14 @@ from argus_core.difficulty import as_jsonable, parse_difficulty_executors
 from argus_core.execution_chains import ExecutionChains
 from argus_core.settings import (
     IndependentReviewSetting,
+    MergeQueueSetting,
     ReviewPolicySetting,
     SettingDefinition,
     SettingsResponse,
     SettingValue,
 )
 from jsonschema import Draft202012Validator
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from argus_api import model_policy
 from argus_api.config import is_dsh_enabled
@@ -41,6 +42,12 @@ ACCEPTANCE_KEY = "review.acceptance"
 REVIEW_BEFORE_PR_KEY = "review.before_pr"
 PR_BODY_REFS_ONLY_KEY = "delivery.pr_body_refs_only"
 POLICY_KEY = "review.policy"
+MERGE_QUEUE_KEY = "delivery.merge_queue"
+# Keys whose model checks more than their JSON Schema can say.
+_MODELS: dict[str, type[BaseModel]] = {
+    POLICY_KEY: ReviewPolicySetting,
+    MERGE_QUEUE_KEY: MergeQueueSetting,
+}
 CHAIN_KEYS = frozenset({"execution.chains"})
 
 
@@ -79,9 +86,9 @@ def _normalize(key: str, value: Any) -> Any:
             raise ValidationFailedError(str(exc)) from exc
     if key == REVIEW_KEY:
         return IndependentReviewSetting.model_validate(value).model_dump()
-    if key == POLICY_KEY:
+    if model := _MODELS.get(key):
         try:
-            return ReviewPolicySetting.model_validate(value).model_dump()
+            return model.model_validate(value).model_dump(mode="json")
         except ValidationError as exc:
             raise ValidationFailedError(
                 f"invalid value for {key}",
@@ -327,6 +334,19 @@ async def get_review_policy(
     return ReviewPolicySetting.model_validate(
         (await _setting(conn, Path(), project, POLICY_KEY)).value
     )
+
+
+async def merge_queues(conn: aiosqlite.Connection) -> dict[str, MergeQueueSetting]:
+    """The projects whose merge queue is on, with their setting."""
+    async with conn.execute(
+        "SELECT scope, value FROM settings WHERE key = ? ORDER BY scope",
+        (MERGE_QUEUE_KEY,),
+    ) as cur:
+        rows = await cur.fetchall()
+    found = {
+        r["scope"]: MergeQueueSetting.model_validate_json(r["value"]) for r in rows
+    }
+    return {project: s for project, s in found.items() if s.mode != "off"}
 
 
 async def effective_model_policy(
