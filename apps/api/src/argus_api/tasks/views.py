@@ -14,7 +14,14 @@ from typing import Any, Literal
 import aiosqlite
 from argus_core.goals import TaskGoalLink
 from argus_core.model_trace import ModelsSummary
-from argus_core.tasks import ProgressKind, Review, StallCause, Task, TaskState
+from argus_core.tasks import (
+    Deliverable,
+    ProgressKind,
+    Review,
+    StallCause,
+    Task,
+    TaskState,
+)
 from pydantic import BaseModel, Field
 
 from argus_api.db import Snapshot
@@ -73,6 +80,7 @@ class TaskSummary(Refs):
     state: TaskState
     priority: int
     review: Review
+    deliverable: Deliverable
     # Claims so far: bumped on every claim, restarts at 1 after an operator retry.
     attempt: int
     # Cap on counted failures (worker fail or expiry), not on `attempt`: quota
@@ -233,6 +241,7 @@ LIST_COLUMNS = (
     "state",
     "priority",
     "review",
+    "deliverable",
     "attempt",
     "max_attempts",
     "assignee_agent_id",

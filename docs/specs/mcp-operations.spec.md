@@ -86,7 +86,7 @@ Findings outside the gap list:
 - **Projections:** `view=summary` (the default) or `view=detail`. Summary carries
   ids, title, state, kind, project, age, attempt, version, and references (ids)
   to decisions, artifacts and dependencies. A task summary also keeps the short
-  operational fields the board shows (assignee, lease, block reason, progress
+  operational fields the board shows (deliverable, assignee, lease, block reason, progress
   note). It carries no `spec`, `result`, `input`, `question` or `payload` bodies,
   and no `models`; its free text (`block_reason`, `progress_message`, and an
   inbox row's `question`) is cut to **300 characters** (`SUMMARY_CHARS`), with the

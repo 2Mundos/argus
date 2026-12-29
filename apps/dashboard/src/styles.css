@@ -2539,6 +2539,16 @@ main > section.home > .page-header {
 .task-card .meta-who .model-chip {
   gap: 0.25rem;
 }
+.deliverable-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-self: center;
+  color: var(--muted);
+}
+.deliverable-icon svg {
+  width: 0.8rem;
+  height: 0.8rem;
+}
 .task-card .badge.meta-attempt {
   display: inline-flex;
   align-items: center;

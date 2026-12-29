@@ -16838,6 +16838,7 @@ export interface components {
             created_at: string;
             /** Decision Ids */
             decision_ids: string[];
+            deliverable: components["schemas"]["Deliverable"];
             /** Depends On */
             depends_on: string[];
             /** Id */

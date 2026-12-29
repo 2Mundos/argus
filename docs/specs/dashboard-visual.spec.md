@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-24
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 
 # Dashboard visual design
@@ -37,11 +37,12 @@ focus. It covers every page, because they share one stylesheet
 - **A filled pill is a state.** Project, worker, model, attempt, lease and time are
   plain text. A board card does not repeat a state that its column already names
   (Ready, In review), and shows no progress ring until there is progress.
-- **Board cards are short.** Under its title a card shows project, kind, priority and
-  attempt, then any state or review pill, then one line for worker and models, where a
-  long name is cut and its tooltip has the rest. Last comes what the task did, with a
-  short age ("41s"). The lease is in the task panel, not on the card. All six columns
-  fit at 1440 px with the menu and workers rail open.
+- **Board cards are short.** Under its title a card shows a small neutral icon for
+  its deliverable (the tooltip names it), project, kind, priority and attempt, then
+  any state or review pill, then one line for worker and models, where a long name is
+  cut and its tooltip has the rest. Last comes what the task did, with a short age
+  ("41s"). The lease is in the task panel, not on the card. All six columns fit at
+  1440 px with the menu and workers rail open.
 - **Attention carries the outline.** On Home, "Needs attention" comes before the
   totals. Its outline follows its most severe item: red for critical, amber for
   attention, none otherwise.

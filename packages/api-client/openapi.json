@@ -34297,6 +34297,9 @@
             "title": "Decision Ids",
             "type": "array"
           },
+          "deliverable": {
+            "$ref": "#/components/schemas/Deliverable"
+          },
           "depends_on": {
             "items": {
               "type": "string"
@@ -34497,6 +34500,7 @@
           "state",
           "priority",
           "review",
+          "deliverable",
           "attempt",
           "max_attempts",
           "assignee_agent_id",

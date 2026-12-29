@@ -13,6 +13,7 @@ import {
   type TaskSummary,
 } from "../api";
 import { DateChip } from "../DateChip";
+import { DeliverableIcon } from "../DeliverableIcon";
 import { DELIVERABLES, type Deliverable } from "../deliverables";
 import { reportPage, useLiveData } from "../live";
 import { MARK_STATES, TaskCardMark, TaskSignal } from "../milestones";
@@ -403,6 +404,7 @@ const TaskCard = memo(
           projectChip={false}
         />
         <span className="meta">
+          <DeliverableIcon deliverable={task.deliverable} />
           <ProjectChip project={task.project} />
           {task.kind !== "generic" && <span className="badge badge-plain">{task.kind}</span>}
           {task.priority !== 0 && (
@@ -485,6 +487,7 @@ function cardFields(task: TaskSummary) {
     task.project,
     task.state,
     task.kind,
+    task.deliverable,
     task.priority,
     task.attempt,
     task.assignee_agent_id,

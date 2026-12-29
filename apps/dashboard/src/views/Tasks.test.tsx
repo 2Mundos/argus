@@ -97,6 +97,7 @@ describe("Tasks model chips", () => {
         project: "global",
         state: "claimed",
         kind: "generic",
+        deliverable: "pr_merged",
         priority: 0,
         attempt: 1,
         assignee_agent_id: "a1",
@@ -112,6 +113,7 @@ describe("Tasks model chips", () => {
     render(<Tasks />);
     const card = await screen.findByRole("button", { name: /Ship it/ });
     expect(card.querySelector('[aria-label^="Open worker"]')).not.toBeNull();
+    expect(screen.getByRole("img", { name: "Delivers: A pull request merged" })).toBeTruthy();
     expect(screen.getByText("Commit created").title).toBe("0123456");
     expect(card.querySelectorAll("time")).toHaveLength(1);
     expect(card.querySelector("time")?.textContent).toBe("2h");
