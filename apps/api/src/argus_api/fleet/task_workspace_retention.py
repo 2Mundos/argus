@@ -264,46 +264,87 @@ async def sweep(db: Database) -> dict[str, int]:
 # -- native workers ---------------------------------------------------------------
 
 _NATIVE_TASK = (
-    "SELECT t.state, t.updated_at, t.lease_expires_at, p.repository_url,"
+    "SELECT t.state, t.updated_at, t.lease_expires_at, t.required_capabilities,"
+    " p.repository_url,"
     " EXISTS (SELECT 1 FROM task_lease_grants g JOIN agents a ON a.id = g.agent_id"
-    "  WHERE g.task_id = t.id AND a.role = 'worker' AND a.name = ?1) AS mine,"
+    "  WHERE g.task_id = t.id AND a.role = 'worker' AND (a.name = ?1"
+    "   OR (?2 IS NOT NULL AND json_valid(a.runtime)"
+    "    AND json_extract(a.runtime, '$.node_id') = ?2))) AS mine,"
     " EXISTS (SELECT 1 FROM task_attempts ta WHERE ta.task_id = t.id"
     "  AND ta.checkpoint_state = 'running') AS checkpoint_running,"
+    " EXISTS (SELECT 1 FROM task_attempts ta JOIN agents a ON a.id = ta.agent_id"
+    "  WHERE ta.task_id = t.id AND a.role = 'worker' AND (a.name = ?1"
+    "   OR (?2 IS NOT NULL AND json_valid(a.runtime)"
+    "    AND json_extract(a.runtime, '$.node_id') = ?2))) AS own_attempt,"
     " (SELECT ta.checkpoint_state FROM task_attempts ta JOIN agents a"
-    "  ON a.id = ta.agent_id WHERE ta.task_id = t.id AND a.name = ?1"
+    "  ON a.id = ta.agent_id WHERE ta.task_id = t.id AND a.role = 'worker'"
+    "   AND (a.name = ?1 OR (?2 IS NOT NULL AND json_valid(a.runtime)"
+    "    AND json_extract(a.runtime, '$.node_id') = ?2))"
     "  ORDER BY ta.id DESC LIMIT 1) AS own_checkpoint"
-    " FROM tasks t LEFT JOIN projects p ON p.slug = t.project WHERE t.id = ?2"
+    " FROM tasks t LEFT JOIN projects p ON p.slug = t.project WHERE t.id = ?3"
 )
-# The newest attempt of this worker's name finished saving what it had to save.
+# The newest attempt in scope finished saving what it had to save.
 _PRESERVED = frozenset({"saved", "nothing_to_save"})
 
 
-async def _worker_name(conn: aiosqlite.Connection, agent_id: str) -> str:
+def _node_id(runtime: str | None) -> str | None:
+    if not runtime:
+        return None
+    try:
+        parsed = json.loads(runtime)
+    except (TypeError, ValueError):
+        return None
+    node = parsed.get("node_id") if isinstance(parsed, dict) else None
+    return node.strip() if isinstance(node, str) and node.strip() else None
+
+
+def _needs_checkpoint(raw_caps: str | None) -> bool:
+    """Only `repository:write` tasks run a checkpoint step; fail closed on unreadable
+    capabilities."""
+    if not raw_caps:
+        return True
+    try:
+        caps = json.loads(raw_caps)
+    except (TypeError, ValueError):
+        return True
+    return not isinstance(caps, list) or "repository:write" in caps
+
+
+async def _worker_scope(
+    conn: aiosqlite.Connection, agent_id: str
+) -> tuple[str, str | None]:
     async with conn.execute(
-        "SELECT name, role FROM agents WHERE id = ?", (agent_id,)
+        "SELECT name, role, runtime FROM agents WHERE id = ?", (agent_id,)
     ) as cur:
         row = await cur.fetchone()
     if row is None or row["role"] != "worker":
         raise ForbiddenError("workspace retention is for worker agents")
-    return row["name"]
+    return row["name"], _node_id(row["runtime"])
 
 
 def _verdict(
     task_id: str, row: aiosqlite.Row | None, cutoff: str, days: int
 ) -> WorkspaceRetentionVerdict:
-    # A task of another install, or one no incarnation of this worker ever leased,
+    # A task of another install, or one no worker in this scope ever leased,
     # is not this worker's to judge: it stays.
     if row is None or not row["mine"]:
         return WorkspaceRetentionVerdict(
             task_id=task_id, verdict="unknown", reason="unknown_task"
         )
-    # Caches (spec 3.8.1) follow the terminal state and the finished checkpoint
-    # step, not the TTL: they are judged even when the TTL is off.
+    # Caches (spec 3.8.1) follow the terminal state and finished preservation, not
+    # the TTL: they are judged even when the TTL is off. Read-only tasks never run
+    # a checkpoint step, so they only need an attempt in scope with no failed step.
+    own_cp = row["own_checkpoint"]
+    preserved = (
+        own_cp in _PRESERVED
+        if _needs_checkpoint(row["required_capabilities"])
+        else bool(row["own_attempt"]) and (own_cp is None or own_cp in _PRESERVED)
+    )
     caches = (
         row["state"] in TERMINAL
         and row["lease_expires_at"] is None
         and not row["checkpoint_running"]
-        and row["own_checkpoint"] in _PRESERVED
+        and preserved
     )
     repository_url = row["repository_url"] if caches else None
 
@@ -341,16 +382,16 @@ async def native_verdicts(
     """Which of a native worker's task workspaces have outlived their task by
     `task_workspace.retain_days`, read in one snapshot with the database clock.
 
-    The scope is the worker's name: a native worker registers a new agent on every
-    start, so the tasks any agent of that name leased are its own. Everything else
-    is `unknown` and is never removed."""
+    The scope is the caller's worker name and, when reported, its `node_id`: host-
+    supervised native workers rotate random names across restarts while reusing the
+    same node's instance directories. Everything else is `unknown` and stays."""
     async with db.snapshot() as snap:
         days = int(await settings_service.global_value(snap.conn, DAYS_KEY))
-        name = await _worker_name(snap.conn, agent_id)
+        name, node = await _worker_scope(snap.conn, agent_id)
         cutoff = ts(snap.now - timedelta(days=max(days, 0)))
         items = []
         for task_id in task_ids:
-            async with snap.conn.execute(_NATIVE_TASK, (name, task_id)) as cur:
+            async with snap.conn.execute(_NATIVE_TASK, (name, node, task_id)) as cur:
                 row = await cur.fetchone()
             items.append(_verdict(task_id, row, cutoff, days))
     return WorkspaceRetentionVerdicts(retain_days=max(days, 0), items=items)
@@ -363,10 +404,10 @@ async def native_report(
     workspace, `task.workspace_expiry_deferred` once per reason for one it kept.
     Items for tasks outside the worker's scope are ignored; returns the count kept."""
     async with db.read() as conn:
-        name = await _worker_name(conn, agent_id)
+        name, node = await _worker_scope(conn, agent_id)
         mine = []
         for item in report.items:
-            async with conn.execute(_NATIVE_TASK, (name, item.task_id)) as cur:
+            async with conn.execute(_NATIVE_TASK, (name, node, item.task_id)) as cur:
                 row = await cur.fetchone()
             if row is not None and row["mine"]:
                 mine.append(item)
@@ -384,10 +425,10 @@ async def native_cache_report(
     `task.workspace_caches_reclaimed`, once per distinct result. Items for tasks
     outside the worker's scope are ignored; returns the count kept."""
     async with db.read() as conn:
-        name = await _worker_name(conn, agent_id)
+        name, node = await _worker_scope(conn, agent_id)
         mine = []
         for item in report.items:
-            async with conn.execute(_NATIVE_TASK, (name, item.task_id)) as cur:
+            async with conn.execute(_NATIVE_TASK, (name, node, item.task_id)) as cur:
                 row = await cur.fetchone()
             if row is not None and row["mine"]:
                 mine.append(item)

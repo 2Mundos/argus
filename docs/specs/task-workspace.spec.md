@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-27
-updated: 2026-12-14
+updated: 2026-12-29
 ---
 
 # Task workspace: a stable per-task git workspace, checked before the model
@@ -362,8 +362,11 @@ sweeps its own registered root, `<workspaces_root>/<instance id>/task-workspaces
   instance directory from sweeping at once; a held lock skips the pass.
 - Judge: `POST /agents/me/workspace-retention` with up to 200 task uuids answers per
   id, in one database snapshot with the database clock: `unknown` (no such task, or
-  no worker agent of the caller's name ever leased it: a native worker registers a
-  new agent on every start, so the name is the scope), `keep` with `disabled`,
+  no worker agent in the caller's scope ever leased it: the scope is the caller's
+  worker name and, when the caller has reported a `node_id` in its `runtime`, any
+  worker agent on that same `node_id`, since host-supervised native workers rotate
+  agent names across restarts while reusing the same node's instance directories),
+  `keep` with `disabled`,
   `not_terminal`, `leased`, `checkpoint_running` (an attempt's checkpoint step is
   `running`) or `not_expired`, or `expired` with the project repository. Only
   `expired` is acted on; a non-worker caller gets 403.
@@ -397,8 +400,12 @@ much earlier (`argus_worker/workspace/cachereclaim.py`).
 
 - When: the verdict of 3.8 carries `caches_reclaimable` (with the project repository)
   when the task is terminal, holds no lease, no attempt's checkpoint step is
-  `running`, and the newest attempt run by an agent of the caller's name ended its
-  checkpoint step `saved` or `nothing_to_save`: the preservation finished. It does
+  `running`, an attempt ran in the caller's scope (same worker name or same
+  `node_id`), and either the task has `repository:write` and the newest attempt in
+  scope ended its checkpoint step `saved` or `nothing_to_save` (the preservation
+  finished), or the task does not have `repository:write` (no checkpoint step runs
+  for it) and its newest attempt in scope did not record a `failed` or `running`
+  checkpoint step. It does
   not depend on the age or on `retain_days` (0 turns the TTL off, not this).
   `unknown` never carries it. The worker re-asks for that one task right before the
   first removal and keeps everything unless the flag still holds. Held tasks are
@@ -412,15 +419,22 @@ much earlier (`argus_worker/workspace/cachereclaim.py`).
     (`.package-lock.json`, `.modules.yaml`, `.yarn-integrity`, `.yarn-state.yml`),
     with a tracked `package.json` beside it and a tracked lockfile there or above;
   - a tool cache holding a regular `CACHEDIR.TAG` with the standard signature.
+  A standard `CACHEDIR.TAG` alongside `pyvenv.cfg` (as `uv` writes in `.venv`) or
+  alongside a `node_modules` install marker corroborates that environment instead of
+  making it `ambiguous`; the directory keeps its stricter environment kind so its
+  tracked manifest or lockfile is still required.
 - Proof, each failing closed and counted in `skipped` by reason: the workspace
   passes the checks of 3.8 (real directory under the root, no protected store, and
   `check_workspace_clean` proves the origin and reads the repository; unpublished
   work is fine, it stays); the cache holds no tracked file (`tracked`); the
   repository's own rules ignore it (`not_ignored`); it is a real directory reached
   without a symlink (`symlink`); it is on the workspace's device with no mount at
-  or below it (`mount`); it holds no credential file such as `.npmrc`, `.pypirc`,
-  `.netrc` or `.ssh` (`credentials`); and it holds no nested repository, proves two
-  kinds at once, or lacks the marker or the tracked manifest (`ambiguous`).
+  or below it (`mount`); it holds no non-empty credential file such as `.npmrc`,
+  `.pypirc`, `.netrc`, or credential directory such as `.ssh` (`credentials`; an
+  empty 0-byte regular file holds no credential); and it holds no nested repository
+  (a `.git` directory or non-empty `.git` gitfile; a 0-byte regular `.git` sentinel
+  is not a repository), does not prove both `python_env` and `node_modules` at once,
+  and has its marker and tracked manifest (`ambiguous`).
   Discovery is bounded (depth 8, 20,000 directories, 20 workspaces per pass) and
   never enters `.git`, a nested repository, a mount, or `.argus` / `.argus-delegate`.
 - Removal: each cache is renamed into `<group>/.argus-cache-reclaim/<task uuid>-<hex>`
