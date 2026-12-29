@@ -356,6 +356,18 @@ async def get_project_runtime(ctx: Context, project: str) -> dict:
     return await _call(ctx, "GET", f"/projects/{project}/runtime")
 
 
+@tool(MANAGERS)
+async def get_merge_queue(ctx: Context, project: str) -> dict:
+    """A project's merge queue: running and waiting PRs, the newest verdicts, and the
+    evidence for leaving shadow. `reason` can quote PR output: untrusted."""
+    return await _call(
+        ctx,
+        "GET",
+        f"/projects/{project}/merge-queue",
+        params={"limit": 10},
+    )
+
+
 @tool(ADMINS)
 async def set_project_runtime(
     ctx: Context,

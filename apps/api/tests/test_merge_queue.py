@@ -9,8 +9,10 @@ import pytest
 from api_support import insert_project
 from argus_api import main as _main  # noqa: F401  (loads the packages in order)
 from argus_api import merge_queue as mq
+from argus_api import merge_queue_view as view
 from argus_api import ops
 from argus_api.db import Database
+from argus_api.errors import ConflictError
 from argus_api.settings import service as settings_svc
 from argus_api.tasks.delivery import OpenPr, PrRef
 from argus_core.runtime import RuntimeSpec, recipe_digest, resolve
@@ -18,6 +20,7 @@ from argus_core.runtime import RuntimeSpec, recipe_digest, resolve
 REPO = ("github.com", "o", "r")
 A, B, C = "a" * 40, "b" * 40, "c" * 40
 PASSED = mq.Outcome(mq.Verdict.PASSED, base_sha=B, tree_sha=C)
+FAILED = mq.Outcome(mq.Verdict.FAILED, base_sha=B, tree_sha=C)
 INFRA = mq.Outcome(mq.Verdict.INFRA_ERROR, reason="lost container")
 SHADOW: dict[str, Any] = {
     "mode": "shadow",
@@ -330,6 +333,117 @@ async def test_an_entry_waits_for_the_projects_runtime_image(
         assert tuple(await cur.fetchone() or ()) == (None, 0)  # no longer waiting
     await q.stop()
     assert (job.image.image_id, job.image.run_as) == ("sha256:1", "1000:1000")
+
+
+async def act(db: Database, entry_id: int, do: Any, *args: Any) -> Any:
+    async with db.write() as tx:
+        return await do(tx, await view._row(tx.conn, "demo", entry_id), *args)
+
+
+async def page(
+    db: Database, limit: int = 25, cursor: str | None = None
+) -> view.MergeQueuePage:
+    async with db.read() as conn:
+        return await view.queue_page(conn, "demo", limit, cursor)
+
+
+async def proof(db: Database) -> view.MergeQueueEvidence:
+    found = (await page(db)).evidence
+    assert found is not None
+    return found
+
+
+async def test_an_operators_cancel_holds_until_a_retry(db: Database) -> None:
+    await configure(db, SHADOW)
+    verifier = Verifier()
+    q = queue(db, Forge(pr(1), pr(2)), verifier)
+    await q.poll()
+    await q.start_next()
+    await verifier.jobs.get()
+    for entry_id in (1, 2):  # running, waiting
+        await act(db, entry_id, mq.cancel, "admin:op")
+    await q.poll()
+    assert verifier.cleaned == [1]  # the running one was stopped
+    await q.poll()
+    assert await entries(db) == [(n, A, "done", "cancelled") for n in (1, 2)]
+    assert await act(db, 1, mq.retry, "admin:op") == 3
+    await q.poll()
+    assert (await entries(db))[2:] == [(1, A, "waiting", None)]
+    with pytest.raises(ConflictError):  # already retried
+        await act(db, 1, mq.retry, "admin:op")
+    with pytest.raises(ConflictError):  # already finished
+        await act(db, 2, mq.cancel, "admin:op")
+
+
+async def test_a_retry_keeps_the_old_verdict_and_needs_the_newest_entry(
+    db: Database,
+) -> None:
+    await configure(db, SHADOW)
+    forge, verifier = Forge(pr(1)), Verifier()
+    q = queue(db, forge, verifier)
+    await q.poll()
+    await give(q, verifier, FAILED)
+    await act(db, 1, mq.set_cause, "flaky_test", "slept", "a")
+    await act(db, 1, mq.retry, "a")
+    await give(q, verifier, PASSED)
+    with pytest.raises(ConflictError):  # a passed entry has no cause
+        await act(db, 2, mq.set_cause, "verifier", None, "a")
+    seen = await page(db)
+    assert [(e.id, e.verdict, e.cause, e.retried, e.can_retry) for e in seen.items] == [
+        (2, "passed", None, False, True),
+        (1, "failed", "flaky_test", True, False),
+    ]
+    forge.prs = [pr(1, B)]
+    await q.poll()
+    assert not (await page(db)).items[0].can_retry
+    with pytest.raises(ConflictError):  # head B is in the queue now
+        await act(db, 2, mq.retry, "a")
+    forge.prs = []
+    await q.poll()
+    with pytest.raises(ConflictError):  # closed: the queue cancelled it, not a person
+        await act(db, 3, mq.retry, "a")
+
+
+async def test_evidence_counts_the_current_checks_and_every_cause(
+    db: Database,
+) -> None:
+    await configure(db, SHADOW)
+    verifier, forge = Verifier(), Forge(pr(1), pr(2))
+    q = queue(db, forge, verifier)
+    await q.poll()
+    await give(q, verifier, FAILED)
+    await give(q, verifier, PASSED)
+    seen = await proof(db)
+    assert (seen.verified, seen.rejected, seen.without_cause) == (2, 1, 1)
+    await act(db, 1, mq.set_cause, "verifier", None, "a")
+    seen = await proof(db)
+    assert (seen.without_cause, seen.caused_by_verifier) == (0, 1)
+    await act(db, 1, mq.set_cause, None, None, "a")
+    assert (await proof(db)).without_cause == 1
+
+    # Other checks: the count starts again, the infra_error share does not.
+    checks = [{"name": "python", "command": "make all", "timeout_s": 60}]
+    await configure(db, {**SHADOW, "checks": checks})
+    forge.prs = [pr(n) for n in range(1, 23)]
+    await q.poll()
+    for _ in range(19):
+        await give(q, verifier, PASSED)
+    seen = await proof(db)
+    assert (seen.verified, seen.met) == (19, False)
+    await give(q, verifier, PASSED)
+    seen = await proof(db)
+    assert (seen.verified, seen.infra_window, seen.met) == (20, 22, True)
+    async with db.write() as tx:  # 2 of 22 is over 5%
+        await tx.conn.execute(
+            "UPDATE merge_queue_entries SET verdict = 'infra_error' WHERE id < 3"
+        )
+    seen = await proof(db)
+    assert (seen.infra_errors, seen.met) == (2, False)
+
+    first = await page(db, 20)
+    rest = await page(db, 20, first.next_cursor)
+    assert [e.id for e in (*first.items, *rest.items)] == list(range(22, 0, -1))
+    assert (first.total, rest.has_more) == (22, False)
 
 
 def test_passed_needs_the_tree_it_tested() -> None:

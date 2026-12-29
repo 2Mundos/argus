@@ -66,6 +66,7 @@ from argus_api.merge_queue_checkout import router as merge_queue_router
 from argus_api.merge_queue_logs import CheckLogs
 from argus_api.merge_queue_logs import router as merge_queue_logs_router
 from argus_api.merge_queue_verifier import DockerVerifier
+from argus_api.merge_queue_view import router as merge_queue_view_router
 from argus_api.model_policy import router as models_router
 from argus_api.modeltrace.routes import router as model_trace_router
 from argus_api.onboarding import router as onboarding_router
@@ -535,6 +536,7 @@ for router in (
     settings_router,
     merge_queue_router,
     merge_queue_logs_router,
+    merge_queue_view_router,
     onboarding_router,
     conversations_router,
     ops_router,

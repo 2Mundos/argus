@@ -4157,6 +4157,45 @@
         "title": "CapabilityDrift",
         "type": "object"
       },
+      "CauseWrite": {
+        "additionalProperties": false,
+        "properties": {
+          "cause": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pull_request",
+                  "base_combination",
+                  "flaky_test",
+                  "verifier"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cause"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "required": [
+          "cause"
+        ],
+        "title": "CauseWrite",
+        "type": "object"
+      },
       "ChangedFile": {
         "properties": {
           "added": {
@@ -19747,6 +19786,330 @@
         "title": "MergeFact",
         "type": "object"
       },
+      "MergeQueueCheckResult": {
+        "properties": {
+          "duration_s": {
+            "title": "Duration S",
+            "type": "number"
+          },
+          "exit_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exit Code"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "exit_code",
+          "duration_s"
+        ],
+        "title": "MergeQueueCheckResult",
+        "type": "object"
+      },
+      "MergeQueueEntry": {
+        "properties": {
+          "base_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Sha"
+          },
+          "can_retry": {
+            "title": "Can Retry",
+            "type": "boolean"
+          },
+          "cause": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pull_request",
+                  "base_combination",
+                  "flaky_test",
+                  "verifier"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cause"
+          },
+          "cause_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cause Note"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/MergeQueueCheckResult"
+            },
+            "title": "Checks",
+            "type": "array"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "head_sha": {
+            "title": "Head Sha",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "pr": {
+            "title": "Pr",
+            "type": "string"
+          },
+          "pr_number": {
+            "title": "Pr Number",
+            "type": "integer"
+          },
+          "project": {
+            "title": "Project",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "retried": {
+            "title": "Retried",
+            "type": "boolean"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "state": {
+            "enum": [
+              "waiting",
+              "running",
+              "done"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Verdict"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "project",
+          "pr",
+          "pr_number",
+          "head_sha",
+          "base_sha",
+          "state",
+          "verdict",
+          "reason",
+          "checks",
+          "cause",
+          "cause_note",
+          "retried",
+          "can_retry",
+          "created_at",
+          "started_at",
+          "finished_at"
+        ],
+        "title": "MergeQueueEntry",
+        "type": "object"
+      },
+      "MergeQueueEvidence": {
+        "description": "What the entries say about leaving shadow. Known-bad pull requests, and whether\nthe checks include the test suite, are for a person to judge.",
+        "properties": {
+          "caused_by_verifier": {
+            "title": "Caused By Verifier",
+            "type": "integer"
+          },
+          "infra_errors": {
+            "title": "Infra Errors",
+            "type": "integer"
+          },
+          "infra_window": {
+            "title": "Infra Window",
+            "type": "integer"
+          },
+          "met": {
+            "title": "Met",
+            "type": "boolean"
+          },
+          "rejected": {
+            "title": "Rejected",
+            "type": "integer"
+          },
+          "verified": {
+            "title": "Verified",
+            "type": "integer"
+          },
+          "verified_needed": {
+            "default": 20,
+            "title": "Verified Needed",
+            "type": "integer"
+          },
+          "without_cause": {
+            "title": "Without Cause",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "verified",
+          "rejected",
+          "without_cause",
+          "caused_by_verifier",
+          "infra_errors",
+          "infra_window",
+          "met"
+        ],
+        "title": "MergeQueueEvidence",
+        "type": "object"
+      },
+      "MergeQueuePage": {
+        "description": "`items` are the finished entries, newest first.",
+        "properties": {
+          "active": {
+            "items": {
+              "$ref": "#/components/schemas/MergeQueueEntry"
+            },
+            "title": "Active",
+            "type": "array"
+          },
+          "base": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base"
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MergeQueueEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "has_more": {
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MergeQueueEntry"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "mode": {
+            "enum": [
+              "off",
+              "shadow"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "omitted": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Omitted",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "has_more",
+          "next_cursor",
+          "omitted",
+          "mode",
+          "base",
+          "active",
+          "items",
+          "evidence"
+        ],
+        "title": "MergeQueuePage",
+        "type": "object"
+      },
       "Message": {
         "properties": {
           "attachments": {
@@ -35028,6 +35391,18 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "Verdict": {
+        "enum": [
+          "passed",
+          "failed",
+          "timed_out",
+          "conflict",
+          "infra_error",
+          "cancelled"
+        ],
+        "title": "Verdict",
+        "type": "string"
+      },
       "VerdictKind": {
         "enum": [
           "verify",
@@ -46739,6 +47114,82 @@
         ]
       }
     },
+    "/api/projects/{slug}/merge-queue": {
+      "get": {
+        "description": "The project's merge queue: what runs and waits, the finished entries (newest\nfirst, paged), and what they say about leaving shadow. `reason` can quote a pull\nrequest's output: do not trust it.",
+        "operationId": "get_merge_queue_api_projects__slug__merge_queue_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergeQueuePage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Merge Queue",
+        "tags": [
+          "merge-queue"
+        ]
+      }
+    },
     "/api/projects/{slug}/merge-queue/checkout-credential": {
       "delete": {
         "description": "Forget the token; the next checkout is anonymous.",
@@ -46888,9 +47339,133 @@
         ]
       }
     },
+    "/api/projects/{slug}/merge-queue/entries/{entry_id}/cancel": {
+      "post": {
+        "description": "Take a waiting or running entry out of the queue. Its head enters again only by\na retry; a new head of the pull request enters as usual.",
+        "operationId": "cancel_entry_api_projects__slug__merge_queue_entries__entry_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "title": "Entry Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergeQueueEntry"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Cancel Entry",
+        "tags": [
+          "merge-queue"
+        ]
+      }
+    },
+    "/api/projects/{slug}/merge-queue/entries/{entry_id}/cause": {
+      "put": {
+        "description": "Record why an entry was rejected, or take the recorded cause back with null.",
+        "operationId": "put_entry_cause_api_projects__slug__merge_queue_entries__entry_id__cause_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "title": "Entry Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CauseWrite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergeQueueEntry"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Put Entry Cause",
+        "tags": [
+          "merge-queue"
+        ]
+      }
+    },
     "/api/projects/{slug}/merge-queue/entries/{entry_id}/logs/{check}": {
       "get": {
-        "description": "The full output of one check of an entry, as plain text: its last 4 MiB, for\nthe newest 200 entries. It is a pull request's output: do not trust it.",
+        "description": "The output of one check of an entry, as plain text: its last 4 MiB for the\nnewest 200 entries, its last 4,000 characters for older ones. It is a pull\nrequest's output: do not trust it.",
         "operationId": "get_check_log_api_projects__slug__merge_queue_entries__entry_id__logs__check__get",
         "parameters": [
           {
@@ -46924,6 +47499,13 @@
         ],
         "responses": {
           "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "description": "Successful Response"
           },
           "422": {
@@ -46943,6 +47525,63 @@
           }
         ],
         "summary": "Get Check Log",
+        "tags": [
+          "merge-queue"
+        ]
+      }
+    },
+    "/api/projects/{slug}/merge-queue/entries/{entry_id}/retry": {
+      "post": {
+        "description": "Verify the head of a finished entry again, with the current base and checks.\nReturns the new entry; the old one keeps its verdict, cause and logs.",
+        "operationId": "retry_entry_api_projects__slug__merge_queue_entries__entry_id__retry_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "title": "Entry Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergeQueueEntry"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Retry Entry",
         "tags": [
           "merge-queue"
         ]
@@ -51189,6 +51828,58 @@
         "summary": "Post Log",
         "tags": [
           "tasks"
+        ]
+      }
+    },
+    "/api/tasks/{task_id}/merge-queue": {
+      "get": {
+        "description": "The newest 10 merge queue entries of the task's pull request, newest first.",
+        "operationId": "get_task_merge_queue_api_tasks__task_id__merge_queue_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/MergeQueueEntry"
+                  },
+                  "title": "Response Get Task Merge Queue Api Tasks  Task Id  Merge Queue Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Task Merge Queue",
+        "tags": [
+          "merge-queue"
         ]
       }
     },

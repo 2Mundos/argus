@@ -1,5 +1,6 @@
 """Typed settings with per-project overrides (docs/specs/settings.spec.md)."""
 
+import json
 import os
 import sqlite3
 from collections.abc import Generator
@@ -1089,7 +1090,8 @@ def test_a_check_log_is_read_by_an_admin_through_its_own_project(
         conn.execute(
             "INSERT INTO merge_queue_entries"
             " (id, project, pr, pr_number, head_sha, created_at)"
-            " VALUES (3, 'demo', 'https://github.com/o/r/pull/1', 1, 'a', 'now')"
+            " VALUES (3, 'demo', 'https://github.com/o/r/pull/1', 1, 'a',"
+            " '2026-12-29T12:00:00Z')"
         )
     log = tmp_path / "merge-queue-logs" / "3" / "tests.log"
     log.parent.mkdir(parents=True)
@@ -1102,3 +1104,41 @@ def test_a_check_log_is_read_by_an_admin_through_its_own_project(
         assert client.get(url.format(slug, check), headers=ADMIN).status_code == 404
     worker = bearer(agent_token(client, "worker"))
     assert client.get(url.format("demo", "tests"), headers=worker).status_code == 403
+    log.unlink()  # an older entry: the tail in its row is what is left
+    tail = [{"name": "tests", "exit_code": 1, "duration_s": 2.0, "log_tail": "tail"}]
+    with sqlite3.connect(tmp_path / "argus.db") as conn:
+        conn.execute(
+            "UPDATE merge_queue_entries SET state = 'done', verdict = 'failed',"
+            " checks_json = ?",
+            (json.dumps(tail),),
+        )
+    assert client.get(url.format("demo", "tests"), headers=ADMIN).text == "tail"
+
+    # The queue page and an operator's actions, over HTTP.
+    base = "/api/projects/demo/merge-queue"
+    page = client.get(base, headers=ADMIN).json()
+    assert (page["mode"], page["evidence"], page["active"]) == ("off", None, [])
+    assert "log_tail" not in page["items"][0]["checks"][0]
+    assert client.get(base, headers=worker).status_code == 403
+    entry = f"{base}/entries/3"
+    cause = {"cause": "pull_request", "note": "real bug"}
+    assert client.put(f"{entry}/cause", json=cause, headers=worker).status_code == 403
+    done = client.put(f"{entry}/cause", json=cause, headers=ADMIN).json()
+    assert (done["cause"], done["cause_note"]) == ("pull_request", "real bug")
+    # The entry on the task that reported the pull request.
+    task = {"title": "t", "spec": "s", "project": "demo"}
+    task_id = client.post("/api/tasks", json=task, headers=ADMIN).json()["id"]
+    of_task = f"/api/tasks/{task_id}/merge-queue"
+    assert client.get(of_task, headers=ADMIN).json() == []
+    with sqlite3.connect(tmp_path / "argus.db") as conn:
+        conn.execute(
+            "UPDATE projects SET repository_url = 'https://github.com/o/r'"
+            " WHERE slug = 'demo'"
+        )
+        conn.execute(
+            "UPDATE tasks SET progress_message = 'https://github.com/o/r/pull/1'"
+        )
+    assert [e["id"] for e in client.get(of_task, headers=ADMIN).json()] == [3]
+    for verb in ("cancel", "retry"):  # finished, and the queue is off
+        assert client.post(f"{entry}/{verb}", headers=worker).status_code == 403
+        assert client.post(f"{entry}/{verb}", headers=ADMIN).status_code == 409

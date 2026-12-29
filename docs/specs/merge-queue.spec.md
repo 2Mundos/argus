@@ -243,8 +243,9 @@ run. The queue does not retry on its own after that.
 
 Each entry keeps the exit code, duration and a bounded log tail per check. The full log
 of each check is a file of the queue entry, `merge-queue-logs/<entry>/<check>.log` in the
-data directory: its last 4 MiB, for the newest 200 entries of the node. A retry replaces
-the logs of the attempt before it, and a log that cannot be written does not change the
+data directory: its last 4 MiB, for the newest 200 entries of the node; the route
+returns the tail for older ones. The `infra_error` retry replaces the logs of the attempt
+before it, and a log that cannot be written does not change the
 verdict. An admin reads one at
 `GET /api/projects/{slug}/merge-queue/entries/{entry_id}/logs/{check}`; the entry's
 id is in its events. An instance export does not carry the logs. They are not rows in
@@ -262,9 +263,27 @@ every verification, and after a restart that interrupted one; the entry then wai
 (3.5). Each change records a `merge_queue.entered`,
 `merge_queue.requeued` or `merge_queue.finished` event on the project.
 
-Surfaces: a queue view per project (waiting, running, recent verdicts), the entry on
-the task it belongs to, REST, and a read-only MCP tool. An operator can cancel or
-retry an entry.
+Surfaces, all from `merge_queue_view.py`:
+
+- **Queue view:** the project's Merge queue tab (`#projects/<slug>/merge-queue`) shows the
+  running and waiting entries, the finished ones with each check, its log and its cause,
+  and the evidence of 3.7. A task shows the newest entry of its pull request.
+- **REST:** `GET /api/projects/{slug}/merge-queue` (managers; finished entries are paged),
+  `GET /api/tasks/{task_id}/merge-queue`, and for an admin `POST .../entries/{id}/cancel`,
+  `POST .../entries/{id}/retry` and `PUT .../entries/{id}/cause`.
+- **MCP:** `get_merge_queue` (managers) reads the same page with the newest 10 finished
+  entries. Acting on an entry is an admin's, not the orchestrator's.
+
+**Cancel** takes a waiting or running entry out; a running verification stops at the next
+poll. That head enters again only by a retry, while a new head enters as usual. An entry
+the queue cancelled by itself enters again when its PR is eligible.
+
+**Retry** verifies the head of a finished entry again as a new entry at the end of the
+queue. The old entry keeps its verdict, cause and logs, so a retry never removes evidence.
+Only the newest entry of a PR can be retried, and only while the queue is on.
+
+Each action is an event with the operator as its actor (`merge_queue.finished`,
+`merge_queue.entered` or `merge_queue.cause_set`).
 
 ## 3.7 Shadow evidence
 
@@ -277,7 +296,9 @@ runner failed, at least one of them on a full disk, against 1 of 7 on another
 
 An operator records a cause for every `failed`, `timed_out` and `conflict` entry: the
 PR, a bad combination with the base, a flaky test, or the verifier. The queue view (3.6)
-shows the causes, the run times and the share of `infra_error`.
+shows the causes, the run times and the share of `infra_error`. An entry stores a digest of
+the `checks` it ran, so changing a command, a timeout or the list starts the count of
+verified entries again.
 
 This does not measure what the queue misses on ordinary PRs. The known-bad PRs below
 cover the kinds of fault they contain. In `land`, the nightly full run on `base` (3.8)
@@ -407,13 +428,12 @@ project in `land`, and teaches `pr_merged` settlement to accept a queue merge.
 
 ## Open items
 
-Built: steps 1 and 2 above. With `shadow` on, PRs enter and are verified, and each entry
+Built: steps 1 to 3 above. With `shadow` on, PRs enter and are verified, and each entry
 gets a verdict. `radar` runs in shadow since 2026-12-29, with its test suite among the
 checks.
 
-- Recording the cause of a rejection, and the known-bad PRs (3.7).
-- The surfaces of 3.6: queue view, the entry on its task, REST, MCP, and cancel and
-  retry by an operator. Until then the events are the only view.
+- The known-bad PRs, opened on purpose on `radar` (3.7).
+- The result of the `forge_checks` next to the verdict in the queue view (3.1).
 - A dashboard editor for the setting; it is set through the API or `set_setting`.
 - Deciding from shadow evidence whether an out-of-date lockfile should be `failed`
   rather than `infra_error` (3.4).

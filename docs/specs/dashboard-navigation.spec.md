@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-04
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 
 # Dashboard navigation
@@ -52,10 +52,10 @@ the page. On a phone the everyday pages are tabs at the bottom of the screen.
   the number of those tasks that are blocked. Global shows its knowledge
   page count. Repository and Git author controls live inside the project.
   The list opens a project at `#projects/<slug>` and its tabs at
-  `#projects/<slug>/<tab>` (Overview, Specs, Goals, Tasks, Graph, Settings, Task
-  defaults: [project specs](project-specs.spec.md),
+  `#projects/<slug>/<tab>` (Overview, Specs, Goals, Tasks, Graph, Merge queue,
+  Settings, Task defaults: [project specs](project-specs.spec.md),
   [goals](goals.spec.md), [task defaults](task-defaults.spec.md) 3.7,
-  [task graph](task-graph.spec.md) 3.2). Specs open at
+  [task graph](task-graph.spec.md) 3.2, [merge queue](merge-queue.spec.md) 3.6). Specs open at
   `#projects/<slug>/specs` (with a selected preview at `?path=<repository-path>`).
   Goals open at
   `#projects/<slug>/goals` (with detail at `#projects/<slug>/goals/<id>` and new

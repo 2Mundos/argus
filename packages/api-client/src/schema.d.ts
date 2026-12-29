@@ -3058,6 +3058,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{slug}/merge-queue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Merge Queue
+         * @description The project's merge queue: what runs and waits, the finished entries (newest
+         *     first, paged), and what they say about leaving shadow. `reason` can quote a pull
+         *     request's output: do not trust it.
+         */
+        get: operations["get_merge_queue_api_projects__slug__merge_queue_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{slug}/merge-queue/checkout-credential": {
         parameters: {
             query?: never;
@@ -3084,6 +3106,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{slug}/merge-queue/entries/{entry_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Entry
+         * @description Take a waiting or running entry out of the queue. Its head enters again only by
+         *     a retry; a new head of the pull request enters as usual.
+         */
+        post: operations["cancel_entry_api_projects__slug__merge_queue_entries__entry_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{slug}/merge-queue/entries/{entry_id}/cause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Entry Cause
+         * @description Record why an entry was rejected, or take the recorded cause back with null.
+         */
+        put: operations["put_entry_cause_api_projects__slug__merge_queue_entries__entry_id__cause_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{slug}/merge-queue/entries/{entry_id}/logs/{check}": {
         parameters: {
             query?: never;
@@ -3093,12 +3156,34 @@ export interface paths {
         };
         /**
          * Get Check Log
-         * @description The full output of one check of an entry, as plain text: its last 4 MiB, for
-         *     the newest 200 entries. It is a pull request's output: do not trust it.
+         * @description The output of one check of an entry, as plain text: its last 4 MiB for the
+         *     newest 200 entries, its last 4,000 characters for older ones. It is a pull
+         *     request's output: do not trust it.
          */
         get: operations["get_check_log_api_projects__slug__merge_queue_entries__entry_id__logs__check__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{slug}/merge-queue/entries/{entry_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Retry Entry
+         * @description Verify the head of a finished entry again, with the current base and checks.
+         *     Returns the new entry; the old one keeps its verdict, cause and logs.
+         */
+        post: operations["retry_entry_api_projects__slug__merge_queue_entries__entry_id__retry_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4387,6 +4472,26 @@ export interface paths {
          *     per attempt. Fenced like progress: a stale attempt is 409 `stale_attempt`.
          */
         post: operations["post_log_api_tasks__task_id__log_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tasks/{task_id}/merge-queue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Task Merge Queue
+         * @description The newest 10 merge queue entries of the task's pull request, newest first.
+         */
+        get: operations["get_task_merge_queue_api_tasks__task_id__merge_queue_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -6244,6 +6349,13 @@ export interface components {
             missing: string[];
             /** Provider */
             provider: string;
+        };
+        /** CauseWrite */
+        CauseWrite: {
+            /** Cause */
+            cause: ("pull_request" | "base_combination" | "flaky_test" | "verifier") | null;
+            /** Note */
+            note?: string | null;
         };
         /** ChangedFile */
         ChangedFile: {
@@ -11868,6 +11980,109 @@ export interface components {
             /** @default unknown */
             source?: components["schemas"]["FactOrigin"];
         };
+        /** MergeQueueCheckResult */
+        MergeQueueCheckResult: {
+            /** Duration S */
+            duration_s: number;
+            /** Exit Code */
+            exit_code: number | null;
+            /** Name */
+            name: string;
+        };
+        /** MergeQueueEntry */
+        MergeQueueEntry: {
+            /** Base Sha */
+            base_sha: string | null;
+            /** Can Retry */
+            can_retry: boolean;
+            /** Cause */
+            cause: ("pull_request" | "base_combination" | "flaky_test" | "verifier") | null;
+            /** Cause Note */
+            cause_note: string | null;
+            /** Checks */
+            checks: components["schemas"]["MergeQueueCheckResult"][];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Finished At */
+            finished_at: string | null;
+            /** Head Sha */
+            head_sha: string;
+            /** Id */
+            id: number;
+            /** Pr */
+            pr: string;
+            /** Pr Number */
+            pr_number: number;
+            /** Project */
+            project: string;
+            /** Reason */
+            reason: string | null;
+            /** Retried */
+            retried: boolean;
+            /** Started At */
+            started_at: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "waiting" | "running" | "done";
+            verdict: components["schemas"]["Verdict"] | null;
+        };
+        /**
+         * MergeQueueEvidence
+         * @description What the entries say about leaving shadow. Known-bad pull requests, and whether
+         *     the checks include the test suite, are for a person to judge.
+         */
+        MergeQueueEvidence: {
+            /** Caused By Verifier */
+            caused_by_verifier: number;
+            /** Infra Errors */
+            infra_errors: number;
+            /** Infra Window */
+            infra_window: number;
+            /** Met */
+            met: boolean;
+            /** Rejected */
+            rejected: number;
+            /** Verified */
+            verified: number;
+            /**
+             * Verified Needed
+             * @default 20
+             */
+            verified_needed?: number;
+            /** Without Cause */
+            without_cause: number;
+        };
+        /**
+         * MergeQueuePage
+         * @description `items` are the finished entries, newest first.
+         */
+        MergeQueuePage: {
+            /** Active */
+            active: components["schemas"]["MergeQueueEntry"][];
+            /** Base */
+            base: string | null;
+            evidence: components["schemas"]["MergeQueueEvidence"] | null;
+            /** Has More */
+            has_more: boolean;
+            /** Items */
+            items: components["schemas"]["MergeQueueEntry"][];
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow";
+            /** Next Cursor */
+            next_cursor: string | null;
+            /** Omitted */
+            omitted: string[];
+            /** Total */
+            total: number;
+        };
         /** Message */
         Message: {
             /** Attachments */
@@ -17009,6 +17224,11 @@ export interface components {
             /** Error Type */
             type: string;
         };
+        /**
+         * Verdict
+         * @enum {string}
+         */
+        Verdict: "passed" | "failed" | "timed_out" | "conflict" | "infra_error" | "cancelled";
         /**
          * VerdictKind
          * @enum {string}
@@ -23304,6 +23524,40 @@ export interface operations {
             };
         };
     };
+    get_merge_queue_api_projects__slug__merge_queue_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string | null;
+            };
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeQueuePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_checkout_credential_api_projects__slug__merge_queue_checkout_credential_get: {
         parameters: {
             query?: never;
@@ -23401,6 +23655,74 @@ export interface operations {
             };
         };
     };
+    cancel_entry_api_projects__slug__merge_queue_entries__entry_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+                entry_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeQueueEntry"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_entry_cause_api_projects__slug__merge_queue_entries__entry_id__cause_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+                entry_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CauseWrite"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeQueueEntry"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_check_log_api_projects__slug__merge_queue_entries__entry_id__logs__check__get: {
         parameters: {
             query?: never;
@@ -23419,7 +23741,41 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retry_entry_api_projects__slug__merge_queue_entries__entry_id__retry_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+                entry_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeQueueEntry"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -25847,6 +26203,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LogAccepted"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_task_merge_queue_api_tasks__task_id__merge_queue_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeQueueEntry"][];
                 };
             };
             /** @description Validation Error */

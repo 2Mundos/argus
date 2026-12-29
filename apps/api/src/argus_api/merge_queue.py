@@ -3,22 +3,24 @@
 One loop finds the open pull requests of every project whose `delivery.merge_queue` is
 on, keeps one entry per project, PR and head, and hands them one at a time to a
 `Verifier` (`merge_queue_verifier.py`). It writes nothing to the forge and decides
-nothing.
+nothing. `merge_queue_view.py` reads the entries and lets an operator act on them.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
-from typing import Protocol
+from typing import Literal, Protocol
 
 import aiosqlite
 from argus_core.settings import MergeQueueSetting
 
 from argus_api.db import Database, Tx, ts
+from argus_api.errors import ConflictError
 from argus_api.events import record
 from argus_api.ops import LoopStats
 from argus_api.runtime.service import ReadyImage, ready_image
@@ -34,6 +36,7 @@ LOG_TAIL_CAP = 4_000  # characters kept per check
 NO_IMAGE = "waiting for the project's runtime image"
 
 Entry = aiosqlite.Row
+Cause = Literal["pull_request", "base_combination", "flaky_test", "verifier"]
 
 
 class Verdict(StrEnum):
@@ -43,6 +46,9 @@ class Verdict(StrEnum):
     CONFLICT = "conflict"
     INFRA_ERROR = "infra_error"
     CANCELLED = "cancelled"
+
+
+REJECTED = (Verdict.FAILED, Verdict.TIMED_OUT, Verdict.CONFLICT)
 
 
 @dataclass(frozen=True)
@@ -132,10 +138,12 @@ async def _requeue(
     await _event(tx, entry, "requeued", reason=reason)
 
 
-async def _event(tx: Tx, entry: Entry, what: str, **data: str | None) -> None:
+async def _event(
+    tx: Tx, entry: Entry, what: str, *, actor: str = ACTOR, **data: str | None
+) -> None:
     await record(
         tx,
-        ACTOR,
+        actor,
         "project",
         entry["project"],
         f"merge_queue.{what}",
@@ -165,6 +173,77 @@ async def _interrupted(tx: Tx, entry: Entry) -> None:
             infra_retries=entry["infra_retries"],
             interruptions=count,
         )
+
+
+def checks_digest(setting: MergeQueueSetting) -> str:
+    """Identifies what an entry was checked with, commands and timeouts included."""
+    checks = json.dumps([c.model_dump() for c in setting.checks], sort_keys=True)
+    return hashlib.sha256(checks.encode()).hexdigest()[:16]
+
+
+async def cancel(tx: Tx, entry: Entry, actor: str) -> None:
+    """Take an entry out of the queue until an operator retries it. The loop stops a
+    running verification at its next poll."""
+    if entry["state"] == "done":
+        raise ConflictError("this entry is already finished")
+    await tx.conn.execute(
+        "UPDATE merge_queue_entries SET state = 'done', verdict = 'cancelled',"
+        " reason = 'cancelled by an operator', cancelled_by = ?, finished_at = ?"
+        " WHERE id = ?",
+        (actor, ts(tx.now), entry["id"]),
+    )
+    await _event(tx, entry, "finished", actor=actor, verdict=Verdict.CANCELLED.value)
+
+
+async def retry(tx: Tx, entry: Entry, actor: str) -> int:
+    """Verify the entry's head again as a new entry, at the end of the queue."""
+    if entry["state"] != "done" or entry["retried_by"]:
+        raise ConflictError("this entry is still in the queue or was already retried")
+    if entry["verdict"] == Verdict.CANCELLED and not entry["cancelled_by"]:
+        raise ConflictError(
+            "the queue cancelled this entry; the pull request enters again by itself"
+            " when it is eligible"
+        )
+    if entry["project"] not in await settings_svc.merge_queues(tx.conn):
+        raise ConflictError("the merge queue of this project is off")
+    async with tx.conn.execute(
+        "SELECT 1 FROM merge_queue_entries WHERE project = ? AND pr = ? AND id > ?",
+        (entry["project"], entry["pr"], entry["id"]),
+    ) as cur:
+        if await cur.fetchone():
+            raise ConflictError("this pull request has a newer entry")
+    await tx.conn.execute(
+        "UPDATE merge_queue_entries SET retried_by = ? WHERE id = ?",
+        (actor, entry["id"]),
+    )
+    async with tx.conn.execute(
+        "INSERT INTO merge_queue_entries (project, pr, pr_number, head_sha, created_at)"
+        " VALUES (?, ?, ?, ?, ?) RETURNING *",
+        (
+            entry["project"],
+            entry["pr"],
+            entry["pr_number"],
+            entry["head_sha"],
+            ts(tx.now),
+        ),
+    ) as cur:
+        added = await cur.fetchone()
+    assert added is not None
+    await _event(tx, added, "entered", actor=actor)
+    return added["id"]
+
+
+async def set_cause(
+    tx: Tx, entry: Entry, cause: Cause | None, note: str | None, actor: str
+) -> None:
+    """Record why an entry was rejected; None takes the cause back."""
+    if entry["verdict"] not in REJECTED:
+        raise ConflictError("only a failed, timed out or conflicting entry has a cause")
+    await tx.conn.execute(
+        "UPDATE merge_queue_entries SET cause = ?, cause_note = ? WHERE id = ?",
+        (cause, note if cause else None, entry["id"]),
+    )
+    await _event(tx, entry, "cause_set", actor=actor, cause=cause)
 
 
 async def finish(tx: Tx, entry_id: int, outcome: Outcome) -> None:
@@ -273,8 +352,8 @@ async def take_next(tx: Tx, images: Mapping[str, ReadyImage]) -> Job | None:
             continue
         await tx.conn.execute(
             "UPDATE merge_queue_entries SET state = 'running', started_at = ?,"
-            " reason = NULL WHERE id = ?",
-            (ts(tx.now), entry["id"]),
+            " reason = NULL, checks_digest = ? WHERE id = ?",
+            (ts(tx.now), checks_digest(setting), entry["id"]),
         )
         return Job(
             entry["id"], entry["project"], ref, entry["head_sha"], setting, image

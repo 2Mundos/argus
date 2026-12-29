@@ -20,6 +20,7 @@ import { Activity } from "./Activity";
 import { AttemptStrip } from "./AttemptStrip";
 import { BudgetBlockAction } from "./BudgetBlockAction";
 import { EventList } from "./EventList";
+import { TaskMergeQueue } from "./MergeQueue";
 import { RepositoryBlockAction } from "./RepositoryBlockAction";
 import { TaskContinuation } from "./TaskContinuation";
 import { TaskCostTile } from "./TaskCost";
@@ -529,6 +530,7 @@ export function TaskDetail({
             />
           )}
           {task.kind !== "code_review" && <TaskReviews taskId={taskId} />}
+          {task.kind !== "code_review" && <TaskMergeQueue taskId={taskId} project={task.project} />}
           {task.delivery_process && (
             <details className="task-process" open={task.state !== "succeeded"}>
               <summary>Delivery process</summary>
