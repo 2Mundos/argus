@@ -90,6 +90,9 @@ def _normalize(key: str, value: Any) -> Any:
     if key == REVIEW_KEY:
         return IndependentReviewSetting.model_validate(value).model_dump()
     if model := _MODELS.get(key):
+        if key == MERGE_QUEUE_KEY and value.get("mode") == "land":
+            # Nothing asks the queue to merge yet (merge queue spec 6).
+            raise ValidationFailedError("delivery.merge_queue: land is not available")
         try:
             return model.model_validate(value).model_dump(mode="json")
         except ValidationError as exc:

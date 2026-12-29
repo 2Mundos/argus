@@ -79,6 +79,7 @@ export type ProjectSpecsResponse = components["schemas"]["ProjectSpecsResponse"]
 export type GoalSpecCompareResponse = components["schemas"]["GoalSpecCompareResponse"];
 export type MergeQueueEntry = components["schemas"]["MergeQueueEntry"];
 export type MergeQueueEvidence = components["schemas"]["MergeQueueEvidence"];
+export type MergeQueueHalt = components["schemas"]["MergeQueueHalt"];
 export type TaskGoalLink = components["schemas"]["TaskGoalLink"];
 
 const TOKEN_KEY = "argus.token";

@@ -10,6 +10,7 @@ from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from argus_api import merge_queue as mq
+from argus_api import merge_queue_land as land
 from argus_api.access import require_task_readable
 from argus_api.db import Tx
 from argus_api.deps import AdminDep, CallerDep, DbDep, ManagerDep
@@ -61,6 +62,8 @@ class MergeQueueEntry(BaseModel):
     cause_note: str | None
     retried: bool  # a later entry verifies this head again
     can_retry: bool
+    task_id: str | None  # the task that asked for the merge
+    landed_sha: str | None  # the commit the queue merged
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
@@ -82,11 +85,22 @@ class MergeQueueEvidence(BaseModel):
     met: bool
 
 
+class MergeQueueHalt(BaseModel):
+    """Why the queue merges nothing until an admin resumes it."""
+
+    entry_id: int
+    reason: str
+    halted_at: datetime
+
+
 class MergeQueuePage(PageInfo):
     """`items` are the finished entries, newest first."""
 
-    mode: Literal["off", "shadow"]  # `off` also when the stored setting is invalid
+    mode: Literal[
+        "off", "shadow", "land"
+    ]  # `off` also when the stored setting is invalid
     base: str | None
+    halt: MergeQueueHalt | None
     active: list[MergeQueueEntry]  # running, then waiting in queue order
     items: list[MergeQueueEntry]
     evidence: MergeQueueEvidence | None  # None while the queue is off
@@ -176,11 +190,17 @@ async def queue_page(
         (project,),
     ) as cur:
         total = await cur.fetchone()
+    async with conn.execute(
+        "SELECT entry_id, reason, halted_at FROM merge_queue_halts WHERE project = ?",
+        (project,),
+    ) as cur:
+        halt = await cur.fetchone()
     has_more = len(rows) > limit
     rows = rows[:limit]
     return MergeQueuePage(
         mode=setting.mode if setting else "off",
         base=setting.base if setting else None,
+        halt=MergeQueueHalt.model_validate(dict(halt)) if halt else None,
         active=active,
         items=[_entry(r, on=on) for r in rows],
         evidence=await evidence(conn, project, mq.checks_digest(setting))
@@ -264,6 +284,14 @@ async def retry_entry(
     async with db.write() as tx:
         added = await mq.retry(tx, await _row(tx.conn, slug, entry_id), caller.actor)
         return await _read(tx, slug, added)
+
+
+@router.post("/projects/{slug}/merge-queue/resume", status_code=204)
+async def resume_merge_queue(slug: str, db: DbDep, caller: AdminDep) -> None:
+    """Let a halted queue merge again. Look at why it halted first."""
+    async with db.write() as tx:
+        await knowledge.get_project(tx.conn, slug)
+        await land.resume(tx, slug, caller.actor)
 
 
 @router.put("/projects/{slug}/merge-queue/entries/{entry_id}/cause")

@@ -4883,72 +4883,6 @@
         "title": "ChecklistReport",
         "type": "object"
       },
-      "CheckoutCredential": {
-        "description": "What is stored, never the token.",
-        "properties": {
-          "configured": {
-            "title": "Configured",
-            "type": "boolean"
-          },
-          "host": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Host"
-          },
-          "username": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Username"
-          }
-        },
-        "required": [
-          "configured"
-        ],
-        "title": "CheckoutCredential",
-        "type": "object"
-      },
-      "CheckoutCredentialWrite": {
-        "additionalProperties": false,
-        "properties": {
-          "token": {
-            "format": "password",
-            "maxLength": 4096,
-            "minLength": 1,
-            "title": "Token",
-            "type": "string",
-            "writeOnly": true
-          },
-          "username": {
-            "anyOf": [
-              {
-                "pattern": "^[^\\s:]{1,200}$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Username"
-          }
-        },
-        "required": [
-          "token"
-        ],
-        "title": "CheckoutCredentialWrite",
-        "type": "object"
-      },
       "CheckpointAttestation": {
         "description": "Admin attestation that one ended attempt left no unpublished work.",
         "properties": {
@@ -19893,6 +19827,17 @@
             "title": "Id",
             "type": "integer"
           },
+          "landed_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Landed Sha"
+          },
           "pr": {
             "title": "Pr",
             "type": "string"
@@ -19941,6 +19886,17 @@
             "title": "State",
             "type": "string"
           },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
           "verdict": {
             "anyOf": [
               {
@@ -19967,6 +19923,8 @@
           "cause_note",
           "retried",
           "can_retry",
+          "task_id",
+          "landed_sha",
           "created_at",
           "started_at",
           "finished_at"
@@ -20023,6 +19981,31 @@
         "title": "MergeQueueEvidence",
         "type": "object"
       },
+      "MergeQueueHalt": {
+        "description": "Why the queue merges nothing until an admin resumes it.",
+        "properties": {
+          "entry_id": {
+            "title": "Entry Id",
+            "type": "integer"
+          },
+          "halted_at": {
+            "format": "date-time",
+            "title": "Halted At",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry_id",
+          "reason",
+          "halted_at"
+        ],
+        "title": "MergeQueueHalt",
+        "type": "object"
+      },
       "MergeQueuePage": {
         "description": "`items` are the finished entries, newest first.",
         "properties": {
@@ -20054,6 +20037,16 @@
               }
             ]
           },
+          "halt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MergeQueueHalt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "has_more": {
             "title": "Has More",
             "type": "boolean"
@@ -20068,7 +20061,8 @@
           "mode": {
             "enum": [
               "off",
-              "shadow"
+              "shadow",
+              "land"
             ],
             "title": "Mode",
             "type": "string"
@@ -20103,6 +20097,7 @@
           "omitted",
           "mode",
           "base",
+          "halt",
           "active",
           "items",
           "evidence"
@@ -24714,6 +24709,72 @@
           "truncated"
         ],
         "title": "Queue",
+        "type": "object"
+      },
+      "QueueCredential": {
+        "description": "What is stored, never the token.",
+        "properties": {
+          "configured": {
+            "title": "Configured",
+            "type": "boolean"
+          },
+          "host": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host"
+          },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          }
+        },
+        "required": [
+          "configured"
+        ],
+        "title": "QueueCredential",
+        "type": "object"
+      },
+      "QueueCredentialWrite": {
+        "additionalProperties": false,
+        "properties": {
+          "token": {
+            "format": "password",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Token",
+            "type": "string",
+            "writeOnly": true
+          },
+          "username": {
+            "anyOf": [
+              {
+                "pattern": "^[^\\s:]{1,200}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "title": "QueueCredentialWrite",
         "type": "object"
       },
       "QueueDecision": {
@@ -47215,7 +47276,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CheckoutCredential"
+                  "$ref": "#/components/schemas/QueueCredential"
                 }
               }
             },
@@ -47260,7 +47321,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CheckoutCredential"
+                  "$ref": "#/components/schemas/QueueCredential"
                 }
               }
             },
@@ -47305,7 +47366,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CheckoutCredentialWrite"
+                "$ref": "#/components/schemas/QueueCredentialWrite"
               }
             }
           },
@@ -47316,7 +47377,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CheckoutCredential"
+                  "$ref": "#/components/schemas/QueueCredential"
                 }
               }
             },
@@ -47587,6 +47648,196 @@
           }
         ],
         "summary": "Retry Entry",
+        "tags": [
+          "merge-queue"
+        ]
+      }
+    },
+    "/api/projects/{slug}/merge-queue/landing-credential": {
+      "delete": {
+        "description": "Forget the token; the queue can no longer merge.",
+        "operationId": "delete_landing_credential_api_projects__slug__merge_queue_landing_credential_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueCredential"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Delete Landing Credential",
+        "tags": [
+          "merge-queue"
+        ]
+      },
+      "get": {
+        "operationId": "get_landing_credential_api_projects__slug__merge_queue_landing_credential_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueCredential"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Landing Credential",
+        "tags": [
+          "merge-queue"
+        ]
+      },
+      "put": {
+        "description": "Store or replace the token the merge queue merges and posts its status with,\nbound to the host of the project's repository. Use one made only for the queue, not\nthe token of the project's forge integration.",
+        "operationId": "put_landing_credential_api_projects__slug__merge_queue_landing_credential_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueCredentialWrite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueCredential"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Put Landing Credential",
+        "tags": [
+          "merge-queue"
+        ]
+      }
+    },
+    "/api/projects/{slug}/merge-queue/resume": {
+      "post": {
+        "description": "Let a halted queue merge again. Look at why it halted first.",
+        "operationId": "resume_merge_queue_api_projects__slug__merge_queue_resume_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Resume Merge Queue",
         "tags": [
           "merge-queue"
         ]

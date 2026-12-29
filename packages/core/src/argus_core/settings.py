@@ -115,12 +115,12 @@ _Name = Annotated[str, Field(min_length=1, max_length=200, pattern=r"\S")]
 
 
 class MergeQueueSetting(BaseModel):
-    """Key `delivery.merge_queue` (merge queue spec 3.1). `land` is not built, so it
-    is not a mode yet. `off` keeps an incomplete configuration; `shadow` needs it."""
+    """Key `delivery.merge_queue` (merge queue spec 3.1). `off` keeps an incomplete
+    configuration; the other modes need it. A write of `land` is still refused."""
 
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["off", "shadow"] = "off"
+    mode: Literal["off", "shadow", "land"] = "off"
     # Reaches git as an argument, so it never starts with `-`.
     base: str | None = Field(
         default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$"
@@ -138,6 +138,8 @@ class MergeQueueSetting(BaseModel):
             raise ValueError("check names must be unique")
         if self.mode != "off":
             needed = ("base", "forge_checks", "checks", "resources")
+            if self.mode == "land":
+                needed += ("merge_style",)
             if missing := [f for f in needed if not getattr(self, f)]:
                 raise ValueError(f"mode {self.mode} needs {', '.join(missing)}")
         return self

@@ -62,7 +62,9 @@ from argus_api.integrations.routes import router as integrations_router
 from argus_api.kinds.routes import router as kinds_router
 from argus_api.knowledge.routes import router as knowledge_router
 from argus_api.merge_queue import MergeQueue
-from argus_api.merge_queue_checkout import router as merge_queue_router
+from argus_api.merge_queue_credentials import router as merge_queue_router
+from argus_api.merge_queue_forge import LandingForge
+from argus_api.merge_queue_land import Lander
 from argus_api.merge_queue_logs import CheckLogs
 from argus_api.merge_queue_logs import router as merge_queue_logs_router
 from argus_api.merge_queue_verifier import DockerVerifier
@@ -404,6 +406,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                                 app.state.disk_guard.snapshot().claim_admission
                                 == "admitted"
                             ),
+                            lander=Lander(db, LandingForge(app.state.secrets)),
                         ).run(
                             settings.merge_supersede_interval_s,
                             supervised["merge_queue"],

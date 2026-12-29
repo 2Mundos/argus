@@ -734,6 +734,21 @@ def validate_spec_path(path: str) -> tuple[str | None, str | None]:
     return normalized, None
 
 
+def forge_client(
+    ref: PrRef, login: tuple[str, str]
+) -> tuple[str, dict[str, str] | None, httpx.BasicAuth | None]:
+    """(API URL of `ref`'s repository, headers, auth) for (username, token)."""
+    github = ref.provider == "github"
+    base = (
+        f"https://api.github.com/repos/{ref.owner}/{ref.repo}"
+        if github
+        else f"https://{ref.host}/api/v1/repos/{ref.owner}/{ref.repo}"
+    )
+    headers = {"Authorization": f"Bearer {login[1]}"} if github else None
+    basic = None if github else httpx.BasicAuth(*login)
+    return base, headers, basic
+
+
 class PrChecker:
     """Reads one PR and its exact-head checks from its forge. Concurrent reads of
     the same PR share one request and a result is reused for CACHE_S seconds."""
@@ -821,7 +836,7 @@ class PrChecker:
         login = await self.login(conn, ref)
         if login is None:
             return unknown
-        base, headers, basic = self._client(ref, login)
+        base, headers, basic = forge_client(ref, login)
         deadline = time.monotonic() + OVERALL_BUDGET_S
         github = ref.provider == "github"
         paths: list[str] = []
@@ -884,7 +899,7 @@ class PrChecker:
         login = await self.login(conn, ref)
         if login is None:
             return None
-        base, headers, basic = self._client(ref, login)
+        base, headers, basic = forge_client(ref, login)
         deadline = time.monotonic() + OVERALL_BUDGET_S
         try:
             async with httpx.AsyncClient(
@@ -936,19 +951,6 @@ class PrChecker:
             if value and isinstance(value.get("token"), str):
                 return str(config.get("username") or ""), value["token"]
         return None
-
-    def _client(
-        self, ref: PrRef, login: tuple[str, str]
-    ) -> tuple[str, dict[str, str] | None, httpx.BasicAuth | None]:
-        github = ref.provider == "github"
-        base = (
-            f"https://api.github.com/repos/{ref.owner}/{ref.repo}"
-            if github
-            else f"https://{ref.host}/api/v1/repos/{ref.owner}/{ref.repo}"
-        )
-        headers = {"Authorization": f"Bearer {login[1]}"} if github else None
-        basic = None if github else httpx.BasicAuth(*login)
-        return base, headers, basic
 
     async def _get(
         self,
@@ -1014,7 +1016,7 @@ class PrChecker:
             return ForgeSnapshot(
                 pr_state=PrState.UNKNOWN, merged_at=None, checked_at=checked_at
             )
-        base, headers, basic = self._client(ref, login)
+        base, headers, basic = forge_client(ref, login)
         deadline = time.monotonic() + OVERALL_BUDGET_S
         partial: list[str] = []
         try:
@@ -1171,7 +1173,7 @@ class PrChecker:
         login = await self.login(conn, ref)
         if login is None:
             return None
-        base, headers, basic = self._client(ref, login)
+        base, headers, basic = forge_client(ref, login)
         order = (
             f"sort=created&direction=desc&per_page={LIST_CAP}"
             if ref.provider == "github"
@@ -1220,7 +1222,7 @@ class PrChecker:
         login = await self.login(conn, ref)
         if login is None:
             return None
-        base, headers, basic = self._client(ref, login)
+        base, headers, basic = forge_client(ref, login)
         try:
             async with httpx.AsyncClient(
                 transport=self.transport, timeout=TIMEOUT_S, follow_redirects=False

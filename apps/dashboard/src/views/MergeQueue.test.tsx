@@ -36,6 +36,8 @@ const entry = (id: number, over: Partial<MergeQueueEntry> = {}): MergeQueueEntry
   cause_note: null,
   retried: false,
   can_retry: false,
+  task_id: null,
+  landed_sha: null,
   created_at: "2026-12-29T12:00:00Z",
   started_at: "2026-12-29T12:00:00Z",
   finished_at: "2026-12-29T12:03:44Z",
@@ -52,6 +54,7 @@ beforeEach(() => {
   page = {
     mode: "shadow",
     base: "main",
+    halt: null,
     active: [entry(4, { state: "waiting", verdict: null, finished_at: null, started_at: null })],
     items: [
       entry(3, {
@@ -102,6 +105,22 @@ const mount = () =>
   );
 const row = async (n: number) =>
   within(await screen.findByRole("listitem", { name: `Pull request ${n}` }));
+
+it("shows what the queue merged, and a halt until an admin resumes it", async () => {
+  page.mode = "land";
+  page.halt = {
+    entry_id: 3,
+    reason: "#3 was merged on another base than the one tested",
+    halted_at: "2026-12-29T12:00:00Z",
+  };
+  page.items = [entry(3, { task_id: "t", landed_sha: "f".repeat(40) })];
+  mount();
+  expect((await row(3)).getByText("fffffffff")).toBeTruthy();
+  const halted = within(screen.getByRole("region", { name: "Halted" }));
+  expect(halted.getByText(/merged on another base/)).toBeTruthy();
+  await userEvent.click(halted.getByRole("button", { name: "Resume merging" }));
+  expect(writes.map(([what]) => what)).toEqual(["POST resume"]);
+});
 
 it("cancels a waiting entry and verifies a rejected one again", async () => {
   mount();

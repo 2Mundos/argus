@@ -1,9 +1,10 @@
-"""The merge queue in shadow mode (docs/specs/merge-queue.spec.md).
+"""The merge queue's entries and loop (docs/specs/merge-queue.spec.md).
 
 One loop finds the open pull requests of every project whose `delivery.merge_queue` is
 on, keeps one entry per project, PR and head, and hands them one at a time to a
-`Verifier` (`merge_queue_verifier.py`). It writes nothing to the forge and decides
-nothing. `merge_queue_view.py` reads the entries and lets an operator act on them.
+`Verifier` (`merge_queue_verifier.py`). In shadow it writes nothing to the forge and
+decides nothing; in land a `Lander` (`merge_queue_land.py`) concludes a verification.
+`merge_queue_view.py` reads the entries and lets an operator act on them.
 """
 
 import asyncio
@@ -35,6 +36,7 @@ MAX_INFRA_RETRIES = 1
 MAX_INTERRUPTIONS = 3  # restarts in a row before an operator looks
 LOG_TAIL_CAP = 4_000  # characters kept per check
 NO_IMAGE = "waiting for the project's runtime image"
+HALTED = "the merge queue is halted; an admin resumes it"
 
 Entry = aiosqlite.Row
 Cause = Literal["pull_request", "base_combination", "flaky_test", "verifier"]
@@ -101,12 +103,47 @@ class Verifier(Protocol):
         ...
 
 
+class Concluder(Protocol):
+    async def conclude(self, job: Job, outcome: Outcome) -> None:
+        """Store the outcome of an entry in land, and merge its PR if that was asked."""
+        ...
+
+    async def settle(self, entry_id: int) -> None:
+        """Finish a landing whose merge call may have been sent before a restart."""
+        ...
+
+
+def _checks_json(outcome: Outcome) -> str:
+    return json.dumps(
+        [
+            asdict(replace(c, log_tail=c.log_tail[-LOG_TAIL_CAP:]))
+            for c in outcome.checks
+        ]
+    )
+
+
+async def store_result(tx: Tx, entry_id: int, outcome: Outcome) -> None:
+    """Keep what a passed entry tested while it is being merged."""
+    await tx.conn.execute(
+        "UPDATE merge_queue_entries SET base_sha = ?, tree_sha = ?, checks_json = ?"
+        " WHERE id = ?",
+        (outcome.base_sha, outcome.tree_sha, _checks_json(outcome), entry_id),
+    )
+
+
+async def close_stored(tx: Tx, entry: Entry, reason: str | None) -> None:
+    """Close a passed entry whose result `store_result` kept."""
+    await tx.conn.execute(
+        "UPDATE merge_queue_entries SET state = 'done', verdict = 'passed',"
+        " reason = ?, finished_at = ? WHERE id = ?",
+        (reason, ts(tx.now), entry["id"]),
+    )
+    await _event(tx, entry, "finished", verdict=Verdict.PASSED.value, reason=reason)
+
+
 async def _close(
     tx: Tx, entry: Entry, outcome: Outcome, *, interruptions: int | None = None
 ) -> None:
-    checks = [
-        asdict(replace(c, log_tail=c.log_tail[-LOG_TAIL_CAP:])) for c in outcome.checks
-    ]
     await tx.conn.execute(
         "UPDATE merge_queue_entries SET state = 'done', verdict = ?, reason = ?,"
         " base_sha = ?, tree_sha = ?, checks_json = ?,"
@@ -117,7 +154,7 @@ async def _close(
             outcome.reason,
             outcome.base_sha,
             outcome.tree_sha,
-            json.dumps(checks),
+            _checks_json(outcome),
             interruptions,
             ts(tx.now),
             entry["id"],
@@ -187,6 +224,8 @@ async def cancel(tx: Tx, entry: Entry, actor: str) -> None:
     running verification at its next poll."""
     if entry["state"] == "done":
         raise ConflictError("this entry is already finished")
+    if entry["landing_base"]:
+        raise ConflictError("this entry is being merged")
     await tx.conn.execute(
         "UPDATE merge_queue_entries SET state = 'done', verdict = 'cancelled',"
         " reason = 'cancelled by an operator', cancelled_by = ?, finished_at = ?"
@@ -218,13 +257,15 @@ async def retry(tx: Tx, entry: Entry, actor: str) -> int:
         (actor, entry["id"]),
     )
     async with tx.conn.execute(
-        "INSERT INTO merge_queue_entries (project, pr, pr_number, head_sha, created_at)"
-        " VALUES (?, ?, ?, ?, ?) RETURNING *",
+        "INSERT INTO merge_queue_entries"
+        " (project, pr, pr_number, head_sha, task_id, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?) RETURNING *",
         (
             entry["project"],
             entry["pr"],
             entry["pr_number"],
             entry["head_sha"],
+            entry["task_id"],
             ts(tx.now),
         ),
     ) as cur:
@@ -275,8 +316,8 @@ async def landing_bases(
     conn: aiosqlite.Connection, repo: tuple[str, str, str]
 ) -> frozenset[str]:
     """The branches of `repo` only the queue may move (3.8), whichever project lands on
-    it. It reads the stored value, not the model: `land` is not a mode yet, and one
-    this version cannot read must still protect its base."""
+    it. It reads the stored value, not the model: one this version cannot read must
+    still protect its base."""
     async with conn.execute(
         "SELECT scope, json_extract(value, '$.base') AS base FROM settings"
         " WHERE key = ? AND json_extract(value, '$.mode') = 'land'",
@@ -287,6 +328,24 @@ async def landing_bases(
         return frozenset()
     repositories = await delivery.repositories(conn)
     return frozenset(b for p, b in landing.items() if repositories.get(p) == repo)
+
+
+async def halts(conn: aiosqlite.Connection) -> set[str]:
+    """The projects whose queue lands nothing until an admin resumes it."""
+    async with conn.execute("SELECT project FROM merge_queue_halts") as cur:
+        return {r["project"] for r in await cur.fetchall()}
+
+
+async def _land_by_task(conn: aiosqlite.Connection, project: str) -> set[str]:
+    """The PRs of live `pr_merged` tasks: in land they enter when their merge is asked
+    for, not on sight (3.2)."""
+    async with conn.execute(
+        "SELECT json_extract(delivery_forge, '$.pr') AS pr FROM tasks"
+        " WHERE project = ? AND deliverable = 'pr_merged' AND delivery_forge IS NOT NULL"
+        " AND state NOT IN ('succeeded', 'failed', 'cancelled')",
+        (project,),
+    ) as cur:
+        return {r["pr"] for r in await cur.fetchall()}
 
 
 async def reconcile(
@@ -315,6 +374,8 @@ async def reconcile(
     ) as cur:
         entries = list(await cur.fetchall())
     for entry in entries:
+        if entry["landing_base"]:
+            continue  # its PR may be closed because the queue merged it
         reason = None
         if entry["project"] not in projects:
             reason = "the merge queue is off or its setting is invalid"
@@ -330,8 +391,19 @@ async def reconcile(
             await _close(tx, entry, Outcome(Verdict.CANCELLED, reason=reason))
         elif entry["state"] == "running" and entry["id"] != running_id:
             await _interrupted(tx, entry)
+    # Requests end with `land`; the entries go on as in shadow.
+    landing = [p for p, s in projects.items() if s.mode == "land"]
+    await tx.conn.execute(
+        "UPDATE merge_queue_entries SET task_id = NULL WHERE state != 'done'"
+        " AND task_id IS NOT NULL AND landing_base IS NULL"
+        " AND project NOT IN (SELECT value FROM json_each(?))",
+        (json.dumps(landing),),
+    )
     for project, prs in eligible.items():
+        later = await _land_by_task(tx.conn, project) if project in landing else set()
         for pr in sorted(prs.values(), key=lambda p: p.ref.number):
+            if pr.ref.url in later:
+                continue
             async with tx.conn.execute(
                 "INSERT INTO merge_queue_entries"
                 " (project, pr, pr_number, head_sha, created_at)"
@@ -354,6 +426,7 @@ async def take_next(tx: Tx, images: Mapping[str, ReadyImage]) -> Job | None:
     others."""
     projects = await settings_svc.merge_queues(tx.conn)
     repositories = await delivery.repositories(tx.conn)
+    halted = await halts(tx.conn)
     async with tx.conn.execute(
         "SELECT * FROM merge_queue_entries WHERE state != 'done'"
         " ORDER BY state = 'running' DESC, id"
@@ -368,11 +441,16 @@ async def take_next(tx: Tx, images: Mapping[str, ReadyImage]) -> Job | None:
         if setting is None or ref is None:
             continue  # the next reconcile closes it
         image = images.get(entry["project"])
-        if image is None:
-            if entry["reason"] != NO_IMAGE:
+        hold = None
+        if entry["task_id"] and entry["project"] in halted:
+            hold = HALTED
+        elif image is None:
+            hold = NO_IMAGE
+        if hold or image is None:
+            if entry["reason"] != hold:
                 await tx.conn.execute(
                     "UPDATE merge_queue_entries SET reason = ? WHERE id = ?",
-                    (NO_IMAGE, entry["id"]),
+                    (hold, entry["id"]),
                 )
             continue
         await tx.conn.execute(
@@ -393,11 +471,13 @@ class MergeQueue:
         checker: delivery.PrChecker,
         verifier: Verifier | None = None,
         disk_admits: Callable[[], bool] = lambda: True,
+        lander: Concluder | None = None,
     ) -> None:
         self.db = db
         self.checker = checker
         self.verifier = verifier
         self.disk_admits = disk_admits
+        self.lander = lander
         self._running: tuple[int, asyncio.Task[None]] | None = None
 
     def _active(self) -> tuple[int, asyncio.Task[None]] | None:
@@ -428,6 +508,29 @@ class MergeQueue:
             wanted = await reconcile(tx, listed, running_id, keep_running=keep)
         if active and not wanted:
             await self.stop()
+        elif active is None:
+            await self._settle_landing()
+
+    async def _settle_landing(self) -> None:
+        """Take up a landing that a restart, or a forge that did not answer, left open.
+        It holds the queue until the forge says what happened."""
+        async with (
+            self.db.read() as conn,
+            conn.execute(
+                "SELECT id FROM merge_queue_entries WHERE state = 'running'"
+                " AND landing_base IS NOT NULL"
+            ) as cur,
+        ):
+            row = await cur.fetchone()
+        if row and self.lander:
+            task = asyncio.create_task(self._settle(self.lander, row["id"]))
+            self._running = (row["id"], task)
+
+    async def _settle(self, lander: Concluder, entry_id: int) -> None:
+        try:
+            await lander.settle(entry_id)
+        except Exception:
+            log.exception("merge-queue: could not settle entry %s", entry_id)
 
     async def _outlives_its_pr(
         self, entry_id: int, listed: dict[str, list[delivery.OpenPr]]
@@ -494,8 +597,11 @@ class MergeQueue:
                 Verdict.INFRA_ERROR, reason=f"the verifier failed: {type(exc).__name__}"
             )
         try:
-            async with self.db.write() as tx:
-                await finish(tx, job.entry_id, outcome)
+            if job.setting.mode == "land" and self.lander:
+                await self.lander.conclude(job, outcome)
+            else:
+                async with self.db.write() as tx:
+                    await finish(tx, job.entry_id, outcome)
         except Exception:
             # Still `running` with nobody on it: the next poll treats it as interrupted.
             log.exception("merge-queue: entry %s result not stored", job.entry_id)

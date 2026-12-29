@@ -57,6 +57,7 @@ HISTORY_TABLES = (
     "goal_cycle_dispatches",
     "goal_usage",
     "merge_queue_entries",
+    "merge_queue_halts",
 )
 
 # Tier `bytes`: bulky rows, exported only with `bytes: true`.

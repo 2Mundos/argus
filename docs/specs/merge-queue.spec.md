@@ -367,17 +367,22 @@ accepts the task or leaves it for acceptance, as today. The queue never accepts 
   be `tree_sha`. `rebase` is excluded: for a multi-commit PR the rebase tip's first parent
   is the previous replayed commit, not `base_sha`, so the read-back cannot bind the landed
   commit to the tested base.
-- If the merge call times out or its outcome is unknown, Argus reads the PR and
-  `base` back before any retry. A merged PR whose read-back matches is treated as
-  landed. A still-open PR at the same head may be retried once. Any other result
-  halts the queue.
+- Argus stores that it is about to merge before it calls the forge, and reads the PR and
+  `base` back after every call, whatever the call answered. So a timeout or a restart never
+  merges twice. A merged PR whose read-back matches has landed; one that does not match
+  halts the queue. A PR still open at the same head and base is sent once more, then halts
+  it. One that was closed or got a new head leaves the queue: nothing was merged.
+- While the forge does not answer the read-back, the entry stays and each poll asks again.
+  The node verifies nothing else until it knows.
 - The forge pins the head but not the base, so a person's push can land in between.
   The read-back only **detects** that, after the merge, and halts the queue. Detecting is
   enough (decided 2026-12-29): only people can cause it, and restricting pushes and merges
   on `base` keeps it rare.
 
-**Halting.** A halted queue goes on verifying and lands nothing. The halt is stored with
-its reason, survives a restart, is an inbox item and shows on the queue view. An admin resumes it there or through REST. Argus never resumes by itself.
+**Halting.** A halted queue lands nothing. Entries whose merge was asked for wait at their
+place; the others are still verified. The halt is stored with its reason, survives a
+restart, is an inbox item and shows on the queue view. An admin resumes it there or with
+`POST /projects/{slug}/merge-queue/resume`. Argus never resumes by itself.
 
 **Stopping.** Setting `mode` back to `shadow` ends landing: the mode is read again right
 before each merge call, so only a call already sent can still land. Open requests end, and
@@ -396,7 +401,8 @@ enforced. While `land` is on, for this project or another one with the same repo
 
 **The landing credential** is a forge token of its own, apart from every project
 integration a worker can receive and from the checkout token (3.4). An admin stores and
-rotates it per project, like the checkout token; only the queue loop reads it. It may
+rotates it per project, like the checkout token, with
+`PUT /projects/{slug}/merge-queue/landing-credential`; only the queue loop reads it. It may
 belong to the same forge account as the workers' token, because the proxy, not the
 account, keeps workers from merging.
 
@@ -466,7 +472,7 @@ image and the Docker client of `runtime/docker.py`.
 
 ## Open items
 
-Built: steps 1 to 3 above. With `shadow` on, PRs enter and are verified, and each entry
+Built: steps 1 to 4 above. With `shadow` on, PRs enter and are verified, and each entry
 gets a verdict. `radar` runs in shadow since 2026-12-29, with its test suite among the
 checks. On 2026-12-29 it rejected the four known-bad PRs of 3.7, each for the right reason.
 The credential proxy rule of 3.8 is built too, and has no effect until `land` exists.
@@ -481,16 +487,21 @@ verification had not finished.
 - A dashboard editor for the setting; it is set through the API or `set_setting`.
 - Deciding from shadow evidence whether an out-of-date lockfile should be `failed`
   rather than `infra_error` (3.4).
-- Land (3.8): steps 4 to 6 of section 6.
+- Land (3.8): steps 5 and 6 of section 6. Step 4 is built, and nothing asks it to merge:
+  the setting refuses `land`, and no route or tool makes a request yet.
 
 ## Verification boundary
 
 - Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_merge_queue.py
+  apps/api/tests/test_merge_queue_land.py
   apps/api/tests/test_merge_queue_verifier.py apps/api/tests/test_settings.py
   apps/api/tests/test_task_delivery.py`
 - Verified: with a fake verifier, a fake Docker client and mocked forge responses, which
   PRs enter, their order, cancellation, retries, restarts, the setting's validation, the
   verdicts, and that the token reaches only the checkout's stdin.
+- Verified with a fake Gitea behind the real client: what lands and what does not, a merge
+  call that is lost, refused or raced by a push, a restart in the middle of one, halt and
+  resume, the review and approver rules, and the shape of GitHub's answers.
 - Verified against a real daemon in the `docker-integration` CI job
   (`make test-docker`, `test_merge_queue_docker.py`), with a small image and a local git
   server: checkout with the token, merge, conflict, no network, no root, timeout, out of
@@ -498,5 +509,4 @@ verification had not finished.
 - Verified on the live node with `radar` on Gitea (2026-12-29, two PRs): the private
   checkout, an offline `uv` install, lint, format, migrations on the test PostgreSQL,
   cancellation on a new head, and cleanup.
-- Not verified: a project's test suite, `pnpm`, the disk limit on a real daemon, and
-  landing (3.8).
+- Not verified: `pnpm`, the disk limit on a real daemon, and landing on a live forge (3.8).
