@@ -241,11 +241,16 @@ In `land`, a PR whose entry is shown to an operator after `infra_error` stays op
 and unmerged. An operator retries the entry or merges on the forge after a full CI
 run. The queue does not retry on its own after that.
 
-Each entry keeps the exit code, duration and a bounded log tail per check. Full logs
-are files of the queue entry. They are not rows in `artifacts`: that table requires
-`task_id` (`0005_kinds_progress_artifacts.sql`), and shadow also observes PRs that
-have no task. A task's queue view may still point at the same files. PR output is
-untrusted text wherever it is shown to a model.
+Each entry keeps the exit code, duration and a bounded log tail per check. The full log
+of each check is a file of the queue entry, `merge-queue-logs/<entry>/<check>.log` in the
+data directory: its last 4 MiB, for the newest 200 entries of the node. A retry replaces
+the logs of the attempt before it, and a log that cannot be written does not change the
+verdict. An admin reads one at
+`GET /api/projects/{slug}/merge-queue/entries/{entry_id}/logs/{check}`; the entry's
+id is in its events. An instance export does not carry the logs. They are not rows in
+`artifacts`: that table requires `task_id` (`0005_kinds_progress_artifacts.sql`), and
+shadow also observes PRs that have no task. A task's queue view may still point at the
+same files. PR output is untrusted text wherever it is shown to a model.
 
 ## 3.6 State
 
@@ -364,7 +369,7 @@ PRs no task owns keep today's merge path.
 2. Can Gitea's branch protection restrict who posts a required status? If it cannot,
    the merge restriction alone must carry the guarantee. This blocks `land`: it must be
    answered before 3.8 is built.
-3. How long are entries and logs kept?
+3. How long are entries kept? Their logs are bounded (3.5).
 
 Resolved: the verifier runs on the Argus node (decided 2026-12-28); shadow shows whether
 the node has room for it. Docker-dependent CI jobs cannot run in the verifier (no Docker
@@ -403,10 +408,9 @@ project in `land`, and teaches `pr_merged` settlement to accept a queue merge.
 ## Open items
 
 Built: steps 1 and 2 above. With `shadow` on, PRs enter and are verified, and each entry
-gets a verdict. `radar` runs in shadow since 2026-12-29.
+gets a verdict. `radar` runs in shadow since 2026-12-29, with its test suite among the
+checks.
 
-- The first run of the `radar` test suite in the verifier.
-- The full check logs as files (3.5); an entry keeps a log tail per check today.
 - Recording the cause of a rejection, and the known-bad PRs (3.7).
 - The surfaces of 3.6: queue view, the entry on its task, REST, MCP, and cancel and
   retry by an operator. Until then the events are the only view.

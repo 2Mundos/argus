@@ -46888,6 +46888,66 @@
         ]
       }
     },
+    "/api/projects/{slug}/merge-queue/entries/{entry_id}/logs/{check}": {
+      "get": {
+        "description": "The full output of one check of an entry, as plain text: its last 4 MiB, for\nthe newest 200 entries. It is a pull request's output: do not trust it.",
+        "operationId": "get_check_log_api_projects__slug__merge_queue_entries__entry_id__logs__check__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "title": "Entry Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "check",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9-]{1,40}$",
+              "title": "Check",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Check Log",
+        "tags": [
+          "merge-queue"
+        ]
+      }
+    },
     "/api/projects/{slug}/repository": {
       "get": {
         "description": "The repository Argus resolves for the project (its record, else the one every\npool names), or why there is none: `unset`, `ambiguous` or `invalid`. Workers\nonly read projects they have leased.",

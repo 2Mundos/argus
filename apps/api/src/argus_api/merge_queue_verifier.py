@@ -24,6 +24,7 @@ from argus_core.runtime import contract_services, declaration
 
 from argus_api.merge_queue import LOG_TAIL_CAP, CheckResult, Job, Outcome, Verdict
 from argus_api.merge_queue_checkout import basic_auth
+from argus_api.merge_queue_logs import LOG_CAP, CheckLogs
 from argus_api.runtime.docker import CliDocker, DockerError, DockerTimeout
 from argus_api.runtime.service import ReadyImage
 from argus_api.secrets import SecretStore
@@ -116,17 +117,25 @@ def _marker(output: str, name: str) -> str | None:
 
 class DockerVerifier:
     def __init__(
-        self, docker: CliDocker, secrets: SecretStore, owner: str, *, remote=remote_url
+        self,
+        docker: CliDocker,
+        secrets: SecretStore,
+        owner: str,
+        logs: CheckLogs,
+        *,
+        remote=remote_url,
     ) -> None:
         self.docker = docker
         self.secrets = secrets
         self.label = f"{OWNER_LABEL}={owner}"
         self.prefix = f"argus-mq-{owner[:12]}"
+        self.logs = logs
         self.remote = remote
 
     async def verify(self, job: Job) -> Outcome:
         base = tree = None
         try:
+            await self.logs.start(job.entry_id)
             await self.sweep()
             daemon = await self.docker.daemon()
             if daemon.id != job.image.host_id:
@@ -234,6 +243,7 @@ class DockerVerifier:
         timeout_s: float,
         stdin: bytes | None = None,
         cwd: str = WORK,
+        keep: int = 4 * LOG_TAIL_CAP,
     ) -> tuple[int, str]:
         """Run one step, and stop it when the volume passes `disk_mb`. Writes may pass
         the limit until the next measurement."""
@@ -249,7 +259,7 @@ class DockerVerifier:
                 *argv,
                 timeout_s=timeout_s,
                 stdin=stdin,
-                keep=4 * LOG_TAIL_CAP,
+                keep=keep,
             )
         )
         try:
@@ -327,10 +337,11 @@ class DockerVerifier:
                 code, out = await self._exec(
                     job, box, "sh", "-c",
                     '. /work/services.env; exec sh -c "$1"', "check", check.command,
-                    timeout_s=check.timeout_s, cwd=REPO,
+                    timeout_s=check.timeout_s, cwd=REPO, keep=LOG_CAP,
                 )  # fmt: skip
             except DockerTimeout as exc:
                 out = f"{exc.output}\ntimed out after {check.timeout_s} s"
+            await self.logs.write(job.entry_id, check.name, out)
             done.append(
                 CheckResult(check.name, code, round(time.monotonic() - started, 1), out)
             )
