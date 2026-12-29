@@ -203,6 +203,16 @@ async def test_verdicts(
     assert [c.exit_code for c in out.checks] == codes
 
 
+async def test_a_conflict_names_its_files_whatever_they_are_called() -> None:
+    fake = f"argus-base={'e' * 40}"
+    out = f"argus-base={BASE}\nargus-conflicts=22\n" + "".join(
+        f"argus-conflict={name}\n" for name in ("a.py", fake)
+    )
+    clash = await verify(FakeDocker(checkout=(mv.CONFLICT, out)))
+    assert clash.base_sha == BASE
+    assert clash.reason == f"conflicts with main in a.py, {fake} and 20 more"
+
+
 async def test_an_image_of_another_daemon_is_an_infra_error() -> None:
     assert (await verify(FakeDocker(), job(host="x"))).verdict is Verdict.INFRA_ERROR
 

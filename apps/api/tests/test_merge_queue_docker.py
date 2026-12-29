@@ -201,6 +201,7 @@ async def test_verdicts_of_a_real_daemon(image: str, forge: dict[str, str]) -> N
     assert slow.checks[0].log_tail.startswith("hung\n")
     clash = await verify(image, forge, "true", pr=2)
     assert (clash.verdict, clash.base_sha) == (Verdict.CONFLICT, forge["main"])
+    assert clash.reason == "conflicts with main in a.txt"
     denied = await verify(image, forge, "true", token="wrong")
     assert denied.verdict is Verdict.INFRA_ERROR
     # /tmp is memory: more than memory_mb of it runs the container out of memory.

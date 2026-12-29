@@ -157,7 +157,8 @@ queue works with `merge` or `squash`.
 
 - The PR branch is never rebased or pushed to, so an approval of its exact head stays
   valid.
-- A merge conflict ends the entry as `conflict` without running a check.
+- A merge conflict ends the entry as `conflict` without running a check. The reason names
+  the files that conflict, at most 20 of them.
 
 ## 3.4 Verifier
 
@@ -387,16 +388,16 @@ PRs no task owns keep today's merge path.
 1. Is reading the tree back after the merge enough, or must a moved base be impossible?
    Pushing the tested commit would guarantee it, but needs merge detection turned on
    and tested with squashed PRs.
-2. Can Gitea's branch protection restrict who posts a required status? If it cannot,
-   the merge restriction alone must carry the guarantee. This blocks `land`: it must be
-   answered before 3.8 is built.
-3. How long are entries kept? Their logs are bounded (3.5).
+2. How long are entries kept? Their logs are bounded (3.5).
 
 Resolved: the verifier runs on the Argus node (decided 2026-12-28); shadow shows whether
 the node has room for it. Docker-dependent CI jobs cannot run in the verifier (no Docker
 socket) and stay on forge CI; `radar` is the first shadow project. Land v1 does not land PRs
 that Argus did not create. Shadow is judged by the queue's own runs, not by agreement
-with the forge's CI (decided 2026-12-29, 3.7). A permitted person's approval is an
+with the forge's CI (decided 2026-12-29, 3.7). Gitea cannot restrict who posts a required
+status (read in the 28.5.0 source, 2026-12-29): anyone who can write code may post one, and
+branch protection matches it by name only. The merge restriction alone carries the guarantee
+there, so `land` needs workers on a forge account that can neither merge nor push to `base`. A permitted person's approval is an
 `approvers` login with an `APPROVED` review of the exact head, and the author may not give it.
 
 # 5. Constraints
@@ -430,9 +431,10 @@ project in `land`, and teaches `pr_merged` settlement to accept a queue merge.
 
 Built: steps 1 to 3 above. With `shadow` on, PRs enter and are verified, and each entry
 gets a verdict. `radar` runs in shadow since 2026-12-29, with its test suite among the
-checks.
+checks. On 2026-12-29 it rejected the four known-bad PRs of 3.7, each for the right reason.
 
-- The known-bad PRs, opened on purpose on `radar` (3.7).
+- A forge account for the `radar` workers that cannot merge or push to `master`; they use
+  one that can. `land` needs it (section 4).
 - The result of the `forge_checks` next to the verdict in the queue view (3.1).
 - A dashboard editor for the setting; it is set through the API or `set_setting`.
 - Deciding from shadow evidence whether an out-of-date lockfile should be `failed`

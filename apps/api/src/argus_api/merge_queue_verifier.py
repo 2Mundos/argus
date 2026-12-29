@@ -82,8 +82,12 @@ git checkout -q --detach "refs/remotes/origin/$3" 2>"$err" || fail
 echo "argus-base=$(git rev-parse HEAD)"
 if ! git -c user.name=argus -c user.email=argus@localhost \
   merge -q --no-edit --no-ff "$5" >"$err" 2>&1; then
-  [ -n "$(git ls-files -u)" ] && exit 10
-  fail
+  [ -n "$(git ls-files -u)" ] || fail
+  # Bounded, so that the base printed above stays in the output that is kept.
+  git diff --name-only --diff-filter=U >"$err"
+  echo "argus-conflicts=$(wc -l <"$err")"
+  head -n 20 "$err" | cut -c1-200 | sed 's/^/argus-conflict=/'
+  exit 10
 fi
 echo "argus-tree=$(git rev-parse 'HEAD^{tree}')"
 rm -f "$err"
@@ -113,6 +117,15 @@ def remote_url(ref: PrRef) -> tuple[str, str]:
 def _marker(output: str, name: str) -> str | None:
     found = re.search(rf"^argus-{name}=([0-9a-f]{{40,64}})$", output, re.M)
     return found[1] if found else None
+
+
+def _conflict_reason(output: str, base: str) -> str:
+    """The files that conflict. Their names are the pull request's: untrusted text."""
+    files = re.findall(r"^argus-conflict=(.+)$", output, re.M)
+    total = re.search(r"^argus-conflicts= *([0-9]+)$", output, re.M)
+    more = int(total[1]) - len(files) if total else 0
+    listed = ", ".join(files) + (f" and {more} more" if more > 0 else "")
+    return f"conflicts with {base} in {listed}" if files else f"conflicts with {base}"
 
 
 class DockerVerifier:
@@ -147,7 +160,7 @@ class DockerVerifier:
             async with self._container(job, volume, network=True) as box:
                 conflict, base, tree = await self._checkout(job, box)
             if conflict:
-                return Outcome(Verdict.CONFLICT, base_sha=base)
+                return Outcome(Verdict.CONFLICT, base_sha=base, reason=conflict)
             if job.image.recipe.ecosystems:
                 async with self._container(job, volume, network=True, repo="ro") as box:
                     await self._dependencies(job, box)
@@ -284,8 +297,8 @@ class DockerVerifier:
 
     async def _checkout(
         self, job: Job, box: str
-    ) -> tuple[bool, str | None, str | None]:
-        """(conflict, base SHA, tree SHA)."""
+    ) -> tuple[str | None, str | None, str | None]:
+        """(why it conflicts, base SHA, tree SHA)."""
         url, host = self.remote(job.ref)
         auth = basic_auth(self.secrets, job.project, job.ref.host) or ""
         assert job.setting.base is not None
@@ -296,12 +309,12 @@ class DockerVerifier:
         )  # fmt: skip
         base, tree = _marker(out, "base"), _marker(out, "tree")
         if code == CONFLICT and base:
-            return True, base, None
+            return _conflict_reason(out, job.setting.base), base, None
         if code == HEAD_MOVED:
             raise InfraError("the pull request's head moved before the checkout")
         if code != 0 or not (base and tree):
             raise InfraError(f"checkout failed: {out.strip()[-800:]}")
-        return False, base, tree
+        return None, base, tree
 
     async def _dependencies(self, job: Job, box: str) -> None:
         for eco in job.image.recipe.ecosystems:
