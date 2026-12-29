@@ -2,6 +2,8 @@
 (docs/specs/merge-queue.spec.md 3.2, 3.5, 3.6)."""
 
 import asyncio
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +16,8 @@ from argus_api import ops
 from argus_api.db import Database
 from argus_api.errors import ConflictError
 from argus_api.settings import service as settings_svc
-from argus_api.tasks.delivery import OpenPr, PrRef
+from argus_api.tasks.delivery import ForgeSnapshot, OpenPr, PrRef
+from argus_core.delivery import PrState
 from argus_core.runtime import RuntimeSpec, recipe_digest, resolve
 
 REPO = ("github.com", "o", "r")
@@ -41,10 +44,16 @@ class Forge:
 
     def __init__(self, *prs: OpenPr) -> None:
         self.prs: list[OpenPr] | None = list(prs)
+        # PR 1, once it is no longer listed.
+        self.closed = ForgeSnapshot(PrState.CLOSED, None, head_sha=A, base_ref="main")
 
     async def list_open(self, _conn, repo) -> list[OpenPr] | None:
         assert repo == REPO
         return self.prs
+
+    async def snapshot(self, _conn, ref: PrRef, *, fresh: bool) -> ForgeSnapshot:
+        assert fresh and ref == PrRef(*REPO, 1)
+        return self.closed
 
 
 class Verifier:
@@ -255,6 +264,48 @@ async def test_a_running_entry_that_is_no_longer_wanted_is_stopped(
     async with db.write() as tx:
         await mq.finish(tx, job.entry_id, PASSED)
     assert (await entries(db))[0][3] == "cancelled"
+
+
+LATER, EARLIER = datetime(2100, 1, 1, tzinfo=UTC), datetime(2000, 1, 1, tzinfo=UTC)
+MERGED = ForgeSnapshot(PrState.MERGED, LATER, head_sha=A, base_ref="main")
+
+
+@pytest.mark.parametrize(
+    ("closed", "kept"),
+    [
+        (MERGED, True),
+        (ForgeSnapshot(PrState.UNKNOWN, None), True),
+        (replace(MERGED, merged_at=EARLIER), False),
+        (replace(MERGED, head_sha=B), False),
+        (replace(MERGED, base_ref="release"), False),
+        (replace(MERGED, pr_state=PrState.CLOSED, merged_at=None), False),
+    ],
+)
+async def test_a_pr_merged_while_it_runs_still_gets_its_verdict(
+    db: Database, closed: ForgeSnapshot, kept: bool
+) -> None:
+    await configure(db, SHADOW)
+    forge = Forge(pr(1), pr(2))
+    verifier = Verifier()
+    q = queue(db, forge, verifier)
+    await q.poll()
+    await q.start_next()
+    _, result = await verifier.jobs.get()
+    # Both are gone from the list; PR 2 only waited, so it is cancelled.
+    forge.prs, forge.closed = [], closed
+    await q.poll()
+    assert (await entries(db))[1] == (2, A, "done", "cancelled")
+    if not kept:
+        assert (await entries(db))[0] == (1, A, "done", "cancelled")
+        return
+    assert q._running
+    result.set_result(PASSED)
+    await q._running[1]
+    await q.poll()
+    assert await entries(db) == [
+        (1, A, "done", "passed"),
+        (2, A, "done", "cancelled"),
+    ]
 
 
 @pytest.mark.parametrize("lost", ["repository", "setting"])

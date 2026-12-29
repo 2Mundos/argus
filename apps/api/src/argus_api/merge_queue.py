@@ -17,6 +17,7 @@ from enum import StrEnum
 from typing import Literal, Protocol
 
 import aiosqlite
+from argus_core.delivery import PrState
 from argus_core.settings import MergeQueueSetting
 
 from argus_api.db import Database, Tx, ts
@@ -271,11 +272,15 @@ async def finish(tx: Tx, entry_id: int, outcome: Outcome) -> None:
 
 
 async def reconcile(
-    tx: Tx, listed: dict[str, list[delivery.OpenPr]], running_id: int | None
+    tx: Tx,
+    listed: dict[str, list[delivery.OpenPr]],
+    running_id: int | None,
+    *,
+    keep_running: bool = False,
 ) -> bool:
     """Bring the entries in line with the settings and the PRs just listed; True while
     `running_id` is still to be verified. A project whose list could not be read is not
-    in `listed`, and its entries stay."""
+    in `listed`, and its entries stay. `keep_running` is `_outlives_its_pr`."""
     projects = await settings_svc.merge_queues(tx.conn)
     # {project: {PR URL: PR}} of the PRs that may be in the queue (3.2).
     eligible = {
@@ -297,7 +302,9 @@ async def reconcile(
             reason = "the merge queue is off or its setting is invalid"
         elif (prs := eligible.get(entry["project"])) is not None:
             pr = prs.get(entry["pr"])
-            if pr is None:
+            if pr is None and keep_running and entry["id"] == running_id:
+                pass
+            elif pr is None:
                 reason = "the pull request is closed or no longer eligible"
             elif pr.head_sha != entry["head_sha"]:
                 reason = "the pull request has a new head"
@@ -395,10 +402,46 @@ class MergeQueue:
             if prs is not None:
                 listed[project] = prs
         active = self._active()
+        running_id = active[0] if active else None
+        keep = running_id is not None and await self._outlives_its_pr(
+            running_id, listed
+        )
         async with self.db.write() as tx:
-            wanted = await reconcile(tx, listed, active[0] if active else None)
+            wanted = await reconcile(tx, listed, running_id, keep_running=keep)
         if active and not wanted:
             await self.stop()
+
+    async def _outlives_its_pr(
+        self, entry_id: int, listed: dict[str, list[delivery.OpenPr]]
+    ) -> bool:
+        """Whether the running entry goes on although its PR is no longer open: in
+        shadow, when that head was merged after the entry started, so its verdict still
+        says what the queue would have done. An unread PR does not end it either."""
+        async with self.db.read() as conn:
+            async with conn.execute(
+                "SELECT * FROM merge_queue_entries WHERE id = ?", (entry_id,)
+            ) as cur:
+                entry = await cur.fetchone()
+            if entry is None or entry["project"] not in listed:
+                return False  # nothing to decide: reconcile leaves it
+            if any(pr.ref.url == entry["pr"] for pr in listed[entry["project"]]):
+                return False  # still open: its facts decide
+            setting = (await settings_svc.merge_queues(conn)).get(entry["project"])
+            repo = (await delivery.repositories(conn)).get(entry["project"])
+            ref = delivery.url_ref(entry["pr"], repo) if repo else None
+            if setting is None or setting.mode != "shadow" or ref is None:
+                return False
+            snap = await self.checker.snapshot(conn, ref, fresh=True)
+        if snap.pr_state is PrState.UNKNOWN:
+            return True
+        return (
+            snap.pr_state is PrState.MERGED
+            and snap.head_sha == entry["head_sha"]
+            and snap.base_ref == setting.base
+            and snap.merged_at is not None
+            # Merged before it started, its base already has the change.
+            and ts(snap.merged_at) >= entry["started_at"]
+        )
 
     async def start_next(self) -> None:
         if self.verifier is None or self._active() or not self.disk_admits():
