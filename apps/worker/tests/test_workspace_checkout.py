@@ -36,7 +36,6 @@ from argus_worker.workspace.checkout import (
     probe_task_branch,
     review_head_published,
     task_branch,
-    task_workspace_container_path,
     task_workspace_path,
 )
 from argus_worker.workspace.git import default_git
@@ -159,10 +158,6 @@ class TestTaskWorkspacePaths:
     def test_keys_path_and_branch_by_canonical_task_id(self) -> None:
         tid = "0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e"
         assert task_workspace_path("/g", tid) == f"/g/{TASK_WORKSPACES_DIR}/{tid}"
-        assert (
-            task_workspace_container_path(tid)
-            == f"/workspace/agent/task-workspaces/{tid}"
-        )
         assert task_branch(tid) == "argus/task-0f1e2d3c"
         for bad in ["../escape", "t1", tid.upper(), f"{tid}/..", ""]:
             with pytest.raises(ValueError, match="canonical lowercase UUID"):
@@ -186,7 +181,6 @@ class TestPrepareTaskWorkspace:
         r = await prepare(group, tid)
         assert r == WorkspaceReady(
             path=os.path.join(group, TASK_WORKSPACES_DIR, tid),
-            container_path=f"/workspace/agent/task-workspaces/{tid}",
             branch=f"argus/task-{tid[:8]}",
             created=True,
         )

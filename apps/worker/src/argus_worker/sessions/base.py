@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from argus_core.accounts import AccountLease
 from argus_core.quota import QuotaHit
@@ -80,6 +80,15 @@ class Reporter(Protocol):
     ) -> AccountLease: ...
 
 
+@dataclass(frozen=True)
+class PromptContext:
+    """What the attempt's preparation adds to the task prompt: lines Argus wrote, and
+    knowledge pages, which are untrusted data like the task's own text."""
+
+    lines: tuple[str, ...] = ()
+    knowledge: tuple[dict[str, Any], ...] = ()
+
+
 @dataclass
 class SessionContext:
     """What the loop hands a session once the container is up (phase 3c; additive).
@@ -98,6 +107,7 @@ class SessionContext:
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     repo_writable: bool = False
     git_bridge_dir: str | None = None
+    prompt: PromptContext = field(default_factory=PromptContext)
 
 
 @dataclass

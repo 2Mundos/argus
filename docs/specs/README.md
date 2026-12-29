@@ -53,7 +53,7 @@ Every spec in this directory with its status, kept in sync by
 | [Instance export and import](instance-export.spec.md) | `implemented` |
 | [Integrations: MCP connections and Kubernetes clusters](integrations.spec.md) | `partial` |
 | [Internal Orchestrator](internal-orchestrator.spec.md) | `implemented` |
-| [Knowledge Spec](knowledge.spec.md) | `partial` |
+| [Knowledge Spec](knowledge.spec.md) | `implemented` |
 | [Language validation](language-validation.spec.md) | `implemented` |
 | [Launcher](launcher.spec.md) | `implemented` |
 | [Live work](live-work.spec.md) | `implemented` |
@@ -80,7 +80,7 @@ Every spec in this directory with its status, kept in sync by
 | [Project code availability](project-code-availability.spec.md) | `implemented` |
 | [Project runtime images](project-runtime.spec.md) | `implemented` |
 | [Project specs browser](project-specs.spec.md) | `implemented` |
-| [Prompt-data isolation (task spec, knowledge, child tasks)](prompt-data-isolation.spec.md) | `partial` |
+| [Prompt-data isolation (task spec, knowledge, child tasks)](prompt-data-isolation.spec.md) | `implemented` |
 | [Session resume: resume the same native conversation after an interruption](quota-resume.spec.md) | `partial` |
 | [Releases](releases.spec.md) | `implemented` |
 | [Review finding verification: structured findings, checked before they cost a round](review-finding-verification.spec.md) | `implemented` |

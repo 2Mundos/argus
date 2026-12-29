@@ -62,6 +62,7 @@ from argus_worker.runner import (
 from argus_worker.runtime import ProjectRuntimeResolver
 from argus_worker.sessions.base import (
     Directive,
+    PromptContext,
     Receipt,
     Session,
     SessionContext,
@@ -969,6 +970,7 @@ class Worker:
                 engines_dir=s.engines_dir,
                 repo_writable=repo_writable,
                 git_bridge_dir=git_bridge_dir,
+                prompt=getattr(self.hooks, "prompt_context", PromptContext()),
             )
         )
         cur = Attempt(

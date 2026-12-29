@@ -34,7 +34,6 @@ from argus_worker.workspace.inputs import (
     materialize_task_inputs,
     parse_input_ref,
     task_input_lines,
-    task_inputs_container_path,
     task_inputs_path,
     unsafe_input_name,
 )
@@ -267,7 +266,6 @@ class TestPathsAndReferences:
     def test_keys_directory_by_canonical_task_id(self) -> None:
         tid = str(uuid.uuid4())
         assert task_inputs_path("/g", tid) == f"/g/{TASK_INPUTS_DIR}/{tid}"
-        assert task_inputs_container_path(tid) == f"/workspace/agent/task-inputs/{tid}"
         for bad in ("../x", tid.upper(), "t1", f"{tid}/.."):
             with pytest.raises(ValueError):
                 task_inputs_path("/g", bad)
@@ -363,9 +361,7 @@ class TestMaterializeTaskInputs:
         assert inp.state == "verified"
         assert inp.required is True
         assert inp.reused is False
-        assert (
-            inp.container_path == f"/workspace/agent/task-inputs/{tid}/recovered.patch"
-        )
+        assert inp.path == f"{g}/task-inputs/{tid}/recovered.patch"
 
         manifest_raw = (d / INPUT_MANIFEST).read_text(encoding="utf-8")
         manifest = json.loads(manifest_raw)
@@ -669,7 +665,7 @@ class TestMaterializeTaskInputs:
         assert good_entry.state == "verified"
         assert InputReceipt(bad["id"], "failed", reason="invalid") in receipts
         assert not Path(g, "escape.txt").exists()
-        prompt = "\n".join(task_input_lines(tid, res.inputs))
+        prompt = "\n".join(task_input_lines(res.inputs))
         if name != "manifest.json":
             assert name not in prompt
         assert (
@@ -1031,7 +1027,7 @@ class TestMaterializeTaskInputs:
         assert res == InputsOk([], manifest=None)
         assert receipts == []
         assert not Path(g, TASK_INPUTS_DIR).exists()
-        assert task_input_lines(str(uuid.uuid4()), []) == []
+        assert task_input_lines([]) == []
 
     async def test_keeps_content_host_paths_and_tokens_out_of_errors_and_receipts(
         self, tmp_path: Path, fake: FakeInputsArgus
@@ -1062,12 +1058,12 @@ class TestPromptBlock:
             fake, g, tid, required=RequiredInput(item["id"], item["sha256"])
         )
         assert isinstance(res, InputsOk)
-        text = "\n".join(task_input_lines(tid, res.inputs))
+        text = "\n".join(task_input_lines(res.inputs))
         assert (
-            f"- /workspace/agent/task-inputs/{tid}/recovered.patch · "
+            f"- {g}/task-inputs/{tid}/recovered.patch · "
             f"{len(data)} bytes · sha256 {item['sha256']} · required"
         ) in text
-        assert f"node /workspace/agent/task-inputs/{tid}/verify-inputs.mjs" in text
+        assert f"node {g}/task-inputs/{tid}/verify-inputs.mjs" in text
         assert "Read these files in place" in text
         assert "Do not re-download" in text
         assert "git apply --check" in text
@@ -1079,7 +1075,6 @@ class TestPromptBlock:
         assert "café" not in text
         assert "diff --git" not in text
         assert fake.base not in text
-        assert g not in text
 
 
 class TestVerifierAndConsumedRelay:
