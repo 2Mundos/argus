@@ -27,14 +27,13 @@ class CheckLogs:
         self.root = root
 
     def path(self, entry_id: int, check: str) -> Path:
-        candidate = self.root / str(entry_id) / f"{check}.log"
-        root_resolved = self.root.resolve(strict=False)
-        candidate_resolved = candidate.resolve(strict=False)
-        try:
-            candidate_resolved.relative_to(root_resolved)
-        except ValueError as exc:
-            raise ValueError("invalid log path") from exc
-        return candidate_resolved
+        return self.root / str(entry_id) / f"{check}.log"
+
+    def find(self, entry_id: int, check: str) -> Path | None:
+        """The kept log, picked from the entry's files: `check` comes from a request
+        and is never part of a path."""
+        kept = (self.root / str(entry_id)).glob("*.log")
+        return next((p for p in kept if p.stem == check), None)
 
     async def start(self, entry_id: int) -> None:
         """Drop the logs of an earlier attempt, and those of old entries."""
@@ -80,15 +79,13 @@ async def get_check_log(
     async with db.read() as conn:
         found = await (
             await conn.execute(
-                "SELECT 1 FROM merge_queue_entries WHERE id = ? AND project = ?",
+                "SELECT id FROM merge_queue_entries WHERE id = ? AND project = ?",
                 (entry_id, slug),
             )
         ).fetchone()
-    try:
-        path = CheckLogs(settings.merge_queue_logs_dir).path(entry_id, check)
-    except ValueError:
-        raise NotFoundError("no log is kept for this check of this entry")
-    if found is None or not path.is_file():
+    logs = CheckLogs(settings.merge_queue_logs_dir)
+    path = logs.find(found["id"], check) if found else None
+    if path is None:
         raise NotFoundError("no log is kept for this check of this entry")
     return FileResponse(
         path,
