@@ -126,7 +126,7 @@ therefore does not use `merge_gate_status` as its approval.
   permitted person's forge approval of that exact head (below). A waiver is not
   approval. A `human`-tier head never enters: after independent review approves
   that exact head, a person merges it. `pr_green` task PRs and PRs no task owns do
-  not enter; they keep today's path (forge CI, and a worker or a person merges).
+  not enter; they keep today's path (forge CI, and a person merges).
 
 A permitted person's forge approval is read with a dedicated paginated review list,
 not the existing reader in `tasks/delivery.py`. That reader counts every review
@@ -337,7 +337,16 @@ PRs. Worker merges stop: `delivery.auto_merge` (`settings/registry.py`),
 continuation stops: `delivery_dispatch.dispatch_merge` does not requeue a worker to
 merge ([pre-merge independent review](pre-merge-independent-review.spec.md) 3.6,
 [task delivery process](task-delivery-process.spec.md)). `pr_green` task PRs and
-PRs no task owns keep today's merge path.
+PRs no task owns stay outside the queue, and a person merges them.
+
+Those rules live in Argus's own tools, and a worker can call the forge without them. The
+[credential proxy](credential-proxy.spec.md) is where it is enforced: workers never hold
+the forge token, so a request the proxy refuses cannot be made. While `land` is on, a
+worker's lease on that repository may read, push to branches other than `base`, and make
+only the API writes that delivery needs (pull requests, comments, statuses). A merge, a
+push that updates or deletes `base`, a file written to `base` through the API and a change
+to branch protection are refused. `land` refuses to turn on while a worker could receive
+the project's forge token itself instead of a proxy lease.
 
 - On `passed`, Argus reads the forge again. The PR must still be open at `head_sha`
   with its approval (3.2), and `base` must still be at `base_sha`. If the base moved,
@@ -397,7 +406,8 @@ that Argus did not create. Shadow is judged by the queue's own runs, not by agre
 with the forge's CI (decided 2026-12-29, 3.7). Gitea cannot restrict who posts a required
 status (read in the 28.5.0 source, 2026-12-29): anyone who can write code may post one, and
 branch protection matches it by name only. The merge restriction alone carries the guarantee
-there, so `land` needs workers on a forge account that can neither merge nor push to `base`. A permitted person's approval is an
+there. `radar`'s workers use an owner's account, which may merge, and keep it (decided
+2026-12-29): the credential proxy refuses their merges instead (3.8). A permitted person's approval is an
 `approvers` login with an `APPROVED` review of the exact head, and the author may not give it.
 
 # 5. Constraints
@@ -433,8 +443,8 @@ Built: steps 1 to 3 above. With `shadow` on, PRs enter and are verified, and eac
 gets a verdict. `radar` runs in shadow since 2026-12-29, with its test suite among the
 checks. On 2026-12-29 it rejected the four known-bad PRs of 3.7, each for the right reason.
 
-- A forge account for the `radar` workers that cannot merge or push to `master`; they use
-  one that can. `land` needs it (section 4).
+- The credential proxy rule that refuses a worker's merge or push to `base` (3.8). `land`
+  needs it; today the proxy limits a worker to its repository, not to an operation.
 - The result of the `forge_checks` next to the verdict in the queue view (3.1).
 - A dashboard editor for the setting; it is set through the API or `set_setting`.
 - Deciding from shadow evidence whether an out-of-date lockfile should be `failed`
