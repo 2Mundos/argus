@@ -71,7 +71,6 @@ class RecordingMcp:
         self.limits: list[tuple[str, ...] | None] = []
         self.revoked: list[tuple[str, int | None]] = []
         self.renewed = 0
-        self.sessions: list[dict[str, McpServerEntry]] = []
         self._refuse = refuse
 
     async def open(
@@ -95,18 +94,6 @@ class RecordingMcp:
 
     def revoke(self, task_id: str, attempt: int | None = None) -> None:
         self.revoked.append((task_id, attempt))
-
-    @property
-    def session_mcp(self) -> "RecordingSessionMcp":
-        return RecordingSessionMcp(self.sessions)
-
-
-class RecordingSessionMcp:
-    def __init__(self, log: list[dict[str, McpServerEntry]]) -> None:
-        self._log = log
-
-    async def set(self, servers: dict[str, McpServerEntry]) -> None:
-        self._log.append(dict(servers))
 
 
 class IntegrationArgus:
@@ -164,7 +151,9 @@ class IntegrationArgus:
                 },
             )
         if path == "/accounts/lease":
-            return httpx.Response(200, json=lease_json(body["role"]))
+            return httpx.Response(
+                200, json=lease_json(body["role"], provider=self.provider)
+            )
         if path in ("/accounts/release", "/agents/me/leave"):
             return httpx.Response(204)
         if path == "/tasks/claim":
@@ -264,21 +253,16 @@ def setup_worker(
     runner = ContainerRunner(
         docker, settings.instance_id, forbidden_values=[BOOTSTRAP, AGENT_TOKEN]
     )
-    transports = IntegrationTransports(
-        transport=route,
-        mcp=mcp,
-        session_mcp=mcp.session_mcp if mcp else None,
-    )
+    transports = IntegrationTransports(transport=route, mcp=mcp)
     hooks = NativeAttemptHooks(
         client,
         group_dir=group,
         transports=transports,
-        runtime_providers=[api.provider],
     )
     worker = Worker(
         settings,
         client,
-        ScriptedFactory([session], [api.provider]),
+        ScriptedFactory([session], ["anthropic", "openai"]),
         runner,
         hooks=hooks,
     )
@@ -313,9 +297,12 @@ class TestTaskIntegrationsThroughWorkerLoop:
         await worker.run()
 
         assert len(seen_kubeconfig) == 1
-        assert seen_kubeconfig[0].startswith(
-            f"/workspace/agent/{TASK_INTEGRATIONS_DIR}/{TASK}/"
+        assert f"kubectl --kubeconfig {seen_kubeconfig[0]} " in "\n".join(
+            session_ref["s"].ctx.prompt.lines
         )
+        # The route listens on the Docker host.
+        assert "host.docker.internal:host-gateway" in " ".join(docker.run_args())
+        assert seen_kubeconfig[0].startswith(f"{root}/")
         assert not root.exists()
         assert (TASK, 1) in route.revoked
         assert TOKEN not in " ".join(docker.run_args())
@@ -437,7 +424,7 @@ class TestTaskIntegrationsThroughWorkerLoop:
 
         async def check_and_revoke() -> None:
             assert mcp.tokens == [f"{TOKEN}-v1"]
-            assert mcp.sessions[-1] == {
+            assert holder["s"].ctx.mcp_servers() == {
                 "argus-integration-staging": McpServerEntry("http", GRANT)
             }
             assert "KUBECONFIG" not in holder["s"].env
@@ -446,7 +433,7 @@ class TestTaskIntegrationsThroughWorkerLoop:
             api.readiness = "revoked"
             await holder["w"].beat()
             assert (TASK, None) in mcp.revoked
-            assert mcp.sessions[-1] == {}
+            assert holder["s"].ctx.mcp_servers() == {}
 
         session = ScriptedSession([Call(check_and_revoke), done()])
         holder["s"] = session

@@ -13,6 +13,7 @@ from datetime import datetime
 from argus_core.accounts import AccountLease
 from argus_core.quota import sanitize_notice
 
+from argus_worker.integrations.types import McpServerEntry
 from argus_worker.sessions import wiring
 from argus_worker.sessions.base import SessionContext
 from argus_worker.sessions.engine import (
@@ -26,9 +27,10 @@ from argus_worker.sessions.engine import (
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.failures import claude_quota, derive_claude, json_objects
 from argus_worker.sessions.usage import parse_usage
-from argus_worker.sessions.wiring import Wiring
+from argus_worker.sessions.wiring import HOME, Wiring
 
 MANAGED_SETTINGS = "/etc/claude-code/managed-settings.json"
+MCP_CONFIG = f"{HOME}/.argus-mcp.json"
 GUARD_DIR = "/usr/local/lib/argus"
 GUARD_FILES = ("command_guard.py", "repeat_guard.py", "commit_attribution.py")
 # What decides where Claude Code sends its API calls. A repository's settings `env` beats
@@ -162,6 +164,7 @@ class ClaudeEngine:
 
     def __init__(self) -> None:
         self._env: Mapping[str, str] = {}
+        self._mcp = False
 
     def wiring(self, lease: AccountLease, ctx: SessionContext) -> Wiring:
         return wiring.claude(lease, ctx.proxy)
@@ -171,8 +174,17 @@ class ClaudeEngine:
         if env.get("ARGUS_COMMAND_GUARD", "").lower() not in ("0", "off"):
             await require_guards(ctx)
 
+    async def mcp(
+        self, ctx: SessionContext, servers: Mapping[str, McpServerEntry]
+    ) -> None:
+        entries = {k: {"type": v.type, "url": v.url} for k, v in servers.items()}
+        await ctx.exec.write_file(MCP_CONFIG, json.dumps({"mcpServers": entries}))
+        self._mcp = bool(servers)
+
     def command(self, run: Run) -> Command:
         argv = base_argv(self._env)
+        if self._mcp:
+            argv += ["--mcp-config", MCP_CONFIG]
         if run.model:
             argv += ["--model", run.model]
         if run.effort:

@@ -12,10 +12,10 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from argus_core.accounts import (
     AccountKind,
@@ -37,6 +37,8 @@ from pydantic import ValidationError
 
 from argus_worker.api_client import ArgusError, Role
 from argus_worker.delivery import allows_noop, delivery_contract_lines
+from argus_worker.integrations.install import integration_mcp_hosts
+from argus_worker.integrations.types import McpServerEntry
 from argus_worker.runner import DockerError
 from argus_worker.sessions.base import (
     Directive,
@@ -278,6 +280,17 @@ class Engine(Protocol):
     def parse(self, result: ExecResult, now: datetime) -> Outcome: ...
 
     async def close(self) -> None: ...
+
+
+@runtime_checkable
+class McpEngine(Protocol):
+    """An engine that takes integration MCP servers (Claude Code and Codex)."""
+
+    async def mcp(
+        self, ctx: SessionContext, servers: Mapping[str, McpServerEntry]
+    ) -> None:
+        """Make `servers` the session's integration MCP servers from the next turn."""
+        ...
 
 
 def task_env(task: ClaimedTask) -> dict[str, str]:
@@ -705,6 +718,7 @@ class EngineSession:
         self._noop_guided = 0
         # The live log lines of the turns; the live log relay takes them (hooks.py).
         self.live = LiveLines()
+        self._mcp: dict[str, McpServerEntry] = {}  # what the container's config holds
         # Harness model-observability reports in the shape ModelTraceRelay posts. Each
         # execution is one engine session of the attempt; a lease swap resumes it.
         self.model_reports: list[dict[str, Any]] = []
@@ -957,7 +971,24 @@ class EngineSession:
             await ctx.exec.write_file(f.path, f.content, f.mode)
         self.env = {**task_env(self.task), **w.env}
         await self.engine.prepare(ctx, self.env)
+        self._mcp = {}
         self._start_harness(lease)
+
+    async def _sync_mcp(self, ctx: SessionContext, engine: Engine) -> None:
+        servers = dict(ctx.mcp_servers())
+        if servers == self._mcp:
+            return
+        if not isinstance(engine, McpEngine):
+            raise EngineError(
+                ENVIRONMENT,
+                f"env_integration_unsupported: {engine.name} takes no MCP servers",
+            )
+        await engine.mcp(ctx, servers)
+        for name in ("NO_PROXY", "no_proxy"):
+            hosts = [h for h in self.env.get(name, "").split(",") if h]
+            hosts += [h for h in integration_mcp_hosts(servers) if h not in hosts]
+            self.env[name] = ",".join(hosts)
+        self._mcp = servers
 
     def _task_prompt(self) -> str:
         return build_prompt(
@@ -993,6 +1024,7 @@ class EngineSession:
         try:
             assert self.engine is not None
             engine_name = self.engine.name
+            await self._sync_mcp(ctx, self.engine)
             cmd = self.engine.command(
                 Run(
                     prompt,

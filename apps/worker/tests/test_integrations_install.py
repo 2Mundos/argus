@@ -26,7 +26,6 @@ from argus_worker.integrations.install import (
     render_kubeconfig,
     sweep_task_integrations,
     task_integrations_path,
-    with_integration_servers,
 )
 from argus_worker.integrations.route import (
     KubernetesRoute,
@@ -237,8 +236,9 @@ class FakeSessionMcp:
 
 def host_path(group_dir: Path, container_path: str | None) -> Path:
     assert container_path is not None
-    rel = os.path.relpath(container_path, "/workspace/agent")
-    return group_dir / rel
+    path = Path(container_path)
+    assert path.is_relative_to(group_dir)
+    return path
 
 
 async def do_install(
@@ -272,7 +272,7 @@ class TestInstallTaskIntegrations:
         inst = got.installed
         assert inst.kubeconfig is not None
         assert re.fullmatch(
-            rf"/workspace/agent/{TASK_INTEGRATIONS_DIR}/{TASK}/1-[0-9a-f-]{{36}}/kubeconfig",
+            rf"{re.escape(str(tmp_path))}/{TASK_INTEGRATIONS_DIR}/{TASK}/1-[0-9a-f-]{{36}}/kubeconfig",
             inst.kubeconfig,
         )
         file = host_path(tmp_path, inst.kubeconfig)
@@ -585,24 +585,6 @@ class TestRecheckAndMcpIntegrations:
     async def test_mcp_install_recheck_and_codex_constraints(
         self, tmp_path: Path
     ) -> None:
-        assert with_integration_servers(
-            {
-                "argus": {"type": "http", "url": "http://argus/mcp"},
-                "argus-integration-old": {
-                    "type": "sse",
-                    "url": "http://broker/mcp/old",
-                },
-            },
-            {
-                "argus-integration-radar": McpServerEntry(
-                    "http", "http://broker/mcp/new"
-                )
-            },
-        ) == {
-            "argus": {"type": "http", "url": "http://argus/mcp"},
-            "argus-integration-radar": {"type": "http", "url": "http://broker/mcp/new"},
-        }
-
         mcp_row = {"kind": "mcp", "integration_id": "mcp-0", "name": "radar"}
         argus = FakeIntegrationsSource(
             [

@@ -11,6 +11,7 @@ import json
 import logging
 import os
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -44,11 +45,13 @@ from argus_worker.integrations.install import (
     InstalledIntegrations,
     IntegrationTransports,
     install_task_integrations,
+    integration_lines,
     recheck_task_integrations,
     remove_task_integrations,
     sweep_task_integrations,
 )
 from argus_worker.integrations.install import ClientSource as ClientIntegrationsSource
+from argus_worker.integrations.types import McpServerEntry, SessionServers
 from argus_worker.integrations.types import Refused as IntegrationRefused
 from argus_worker.loop import Refusal
 from argus_worker.relays._common import (
@@ -294,7 +297,6 @@ class NativeAttemptHooks:
         git: GitRunner = default_git,
         docker_run: DockerRun | None = None,
         transports: IntegrationTransports | None = None,
-        runtime_providers: list[str] | None = None,
         pool_git_identity_env: Mapping[str, str] | None = None,
         pool_command_guard: str | None = None,
         git_proxy_url: str | None = None,
@@ -323,8 +325,10 @@ class NativeAttemptHooks:
             git=git,
         )
         self.docker_run = docker_run
-        self.transports = transports or IntegrationTransports()
-        self.runtime_providers = list(runtime_providers or [])
+        self._session_mcp = SessionServers()
+        self.transports = replace(
+            transports or IntegrationTransports(), session_mcp=self._session_mcp
+        )
         self.pool_identity = pool_git_identity(pool_git_identity_env or {})
         self.pool_command_guard = pool_command_guard
         self.git_proxy_url = git_proxy_url
@@ -500,7 +504,10 @@ class NativeAttemptHooks:
             self._installed = inst.installed
 
         self.prompt_context = PromptContext(
-            lines=tuple(task_input_lines(inp.inputs)),
+            lines=(
+                *task_input_lines(inp.inputs),
+                *(integration_lines(self._installed) if self._installed else ()),
+            ),
             knowledge=await self._knowledge(task),
         )
         await self._sync_process_file(task)
@@ -532,6 +539,13 @@ class NativeAttemptHooks:
             pages.append(page)
         return tuple(pages)
 
+    def bind_leases(self, leases: Mapping[Role, AccountLease]) -> None:
+        """The attempt's leases, before `before_start`: integrations depend on them."""
+        self._leases = dict(leases)
+
+    def mcp_servers(self) -> Mapping[str, McpServerEntry]:
+        return self._session_mcp.servers
+
     def _providers(self, task: ClaimedTask) -> tuple[str | None, str | None]:
         engine_provider: str | None = None
         executor_provider: str | None = None
@@ -539,8 +553,10 @@ class NativeAttemptHooks:
             engine_provider = task.execution.harness.selector.provider
             if task.execution.executor is not None:
                 executor_provider = task.execution.executor.selector.provider
-        elif len(self.runtime_providers) == 1:
-            engine_provider = self.runtime_providers[0]
+        if engine := self._leases.get("engine"):
+            engine_provider = engine.provider
+        if executor := self._leases.get("executor"):
+            executor_provider = executor.provider
         return engine_provider, executor_provider
 
     async def _sync_process_file(self, task: ClaimedTask) -> None:

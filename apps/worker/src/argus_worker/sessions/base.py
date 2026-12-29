@@ -7,7 +7,7 @@ the loop tests drive.
 """
 
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,6 +17,7 @@ from argus_core.accounts import AccountLease
 from argus_core.quota import QuotaHit
 from argus_core.tasks import ClaimedTask, TaskResult
 
+from argus_worker.integrations.types import McpServerEntry
 from argus_worker.sessions.exec import Exec
 from argus_worker.sessions.wiring import ProxySettings
 
@@ -108,6 +109,9 @@ class SessionContext:
     repo_writable: bool = False
     git_bridge_dir: str | None = None
     prompt: PromptContext = field(default_factory=PromptContext)
+    # The attempt's integration MCP servers now: a rotation replaces them mid-attempt.
+    # Their URLs are grants, so they go in files, never in argv or env.
+    mcp_servers: Callable[[], Mapping[str, McpServerEntry]] = dict
 
 
 @dataclass

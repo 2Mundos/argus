@@ -12,12 +12,15 @@ import asyncio
 import json
 import posixpath
 import re
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
 from argus_core.accounts import AccountLease
 from argus_core.quota import QuotaHit, auth_expired_output, sanitize_notice
 
+from argus_worker.integrations.install import MCP_SERVER_PREFIX
+from argus_worker.integrations.types import McpServerEntry
 from argus_worker.runner import DockerProcess
 from argus_worker.sessions import wiring
 from argus_worker.sessions.base import SessionContext
@@ -46,6 +49,7 @@ GUARD_TIMEOUT_S = 10
 GUARD_MATCHER = "Bash"  # Codex names its shell tool "Bash" for hook matchers
 HOOKS_PATH = f"{HOME}/.codex/hooks.json"
 CONFIG_PATH = f"{HOME}/.codex/config.toml"
+MCP_TABLE = re.compile(rf'\s*\[mcp_servers\."?{re.escape(MCP_SERVER_PREFIX)}')
 HASH = re.compile(r"sha256:[0-9a-f]{64}")
 AUTH_REJECTED = re.compile(r"unexpected status (?:401|403)\b|\b401 Unauthorized", re.I)
 
@@ -110,6 +114,28 @@ def sandbox_config_toml(
             f'writable_roots = ["{_toml_str(safe)}"]',
         ]
     return "\n".join(lines) + "\n"
+
+
+def with_mcp_servers(config: str, servers: Mapping[str, McpServerEntry]) -> str:
+    """`config` with its `argus-integration-*` MCP servers replaced by `servers`. Every
+    other table stays, the hook trust Codex wrote included."""
+    kept: list[str] = []
+    ours = False
+    for line in config.splitlines():
+        if line.lstrip().startswith("["):
+            ours = bool(MCP_TABLE.match(line))
+        if not ours:
+            kept.append(line)
+    for name, entry in servers.items():
+        kept += [
+            "",
+            f'[mcp_servers."{_toml_str(name)}"]',
+            f'url = "{_toml_str(entry.url)}"',
+            # `codex exec` has nobody to approve a call, and refuses those that would
+            # ask. The broker enforces the integration's tool policy.
+            'default_tools_approval_mode = "approve"',
+        ]
+    return "\n".join(kept).rstrip() + "\n"
 
 
 def hooks_json() -> str:
@@ -334,6 +360,14 @@ class CodexEngine:
     async def prepare(self, ctx: SessionContext, env: dict[str, str]) -> None:
         await require_bwrap(ctx)
         await establish_hook_trust(ctx, env, ctx.workdir)
+
+    async def mcp(
+        self, ctx: SessionContext, servers: Mapping[str, McpServerEntry]
+    ) -> None:
+        read = await ctx.exec.run(["cat", CONFIG_PATH])
+        if read.code != 0:
+            raise EngineError(ENVIRONMENT, f"worker_env: {CONFIG_PATH} is unreadable")
+        await ctx.exec.write_file(CONFIG_PATH, with_mcp_servers(read.stdout, servers))
 
     def command(self, run: Run) -> Command:
         sandbox = "workspace-write" if run.repo_writable else "read-only"

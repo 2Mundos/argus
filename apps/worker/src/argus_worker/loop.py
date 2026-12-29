@@ -638,6 +638,8 @@ class Worker:
             return
         task = task.model_copy(update={"engine_lease": None, "executor_lease": None})
         hooks = self.hooks
+        if bind_leases := getattr(hooks, "bind_leases", None):
+            bind_leases(leases)
         if hooks is None:
             await self._run_container(
                 claim, task, leases, image=image, runtime_selection=runtime_selection
@@ -843,7 +845,9 @@ class Worker:
             seccomp_profile=s.seccomp_profile,
             apparmor_profile=s.apparmor_profile,
             codex_bwrap=s.codex_bwrap and is_codex,
-            host_gateway=needs_host_gateway(leases["engine"], leases.get("executor")),
+            # The Kubernetes route and the MCP broker listen on the Docker host.
+            host_gateway=bool(task.integrations)
+            or needs_host_gateway(leases["engine"], leases.get("executor")),
         )
         expected = await self.dirs.validate_mounts(spec, root)
         if expected is None:
@@ -971,6 +975,7 @@ class Worker:
                 repo_writable=repo_writable,
                 git_bridge_dir=git_bridge_dir,
                 prompt=getattr(self.hooks, "prompt_context", PromptContext()),
+                mcp_servers=getattr(self.hooks, "mcp_servers", dict),
             )
         )
         cur = Attempt(

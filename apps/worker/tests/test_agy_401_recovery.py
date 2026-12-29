@@ -478,7 +478,6 @@ async def test_agy_delegated_executor_first_401_refreshes_rearms_and_second_fail
     hooks = NativeAttemptHooks(
         client,
         group_dir=str(group_dir),
-        runtime_providers=["anthropic"],
         sleep=factory._sleep,
         relay_interval_s=0.01,
     )
