@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-21
-updated: 2026-12-24
+updated: 2026-12-29
 ---
 
 # Custom OpenAI-compatible accounts
@@ -28,7 +28,7 @@ Make an OpenAI-compatible endpoint (presets: OpenRouter,
   API key. The key is the account's only secret and lives in the SOPS store as
   `{"api_key": …}` like every other account. `base_url`, `label` and the settings
   below are plain configuration, stored in `accounts.config` (JSON).
-- **Per account and per role**: `engine` (the NanoClaw harness) and `executor` (the
+- **Per account and per role**: `engine` (the harness) and `executor` (the
   code executor) each carry a free-text `model` and, for `label = openrouter`,
   `routing_options` (`order`, `only`, `quantizations`, `allow_fallbacks`).
 - **Role availability**: a role with no `model` is unavailable on that account, and
@@ -86,7 +86,7 @@ Make an OpenAI-compatible endpoint (presets: OpenRouter,
   request and that the provider-neutral transcript has no field for. Gemini 3 puts its
   thought signature in the tool call's `extra_content.google.thought_signature` and
   rejects a tool result that does not return it. The built-in orchestrator keeps it on
-  the transcript `ToolCall` and re-sends it; the NanoClaw bridge carries it through the
+  the transcript `ToolCall` and re-sends it; the harness bridge carries it through the
   Anthropic `tool_use.id` (the client echoes that id on the tool_result) and decodes it
   before the upstream call. Unknown metadata is passed through unchanged. A delegated
   CLI driven by `argus-delegate` (Codex, OpenCode) builds its own tool round trips, so
@@ -108,8 +108,8 @@ Make an OpenAI-compatible endpoint (presets: OpenRouter,
     reach it as `executor_settings` in the pinned task context or as the JSON in
     `ARGUS_ACCOUNT_SETTINGS`; neither holds a secret. The key is read only from the
     environment variable `ARGUS_ACCOUNT_API_KEY`, never from argv, a file or the report.
-    In managed NanoClaw sessions this variable holds only the gateway sentinel
-    described below, never the provider key. Standalone delegate callers retain
+    In a worker's session this variable holds only the lease's opaque proxy token,
+    never the provider key. Standalone delegate callers retain
     the existing explicit-key environment interface.
     - **OpenCode** gets `base_url`, `model` and the `provider` block through an inline
       config in `OPENCODE_CONFIG_CONTENT` (an `@ai-sdk/openai-compatible` provider
@@ -126,29 +126,16 @@ Make an OpenAI-compatible endpoint (presets: OpenRouter,
     - The report names `model` and `model_source` (`cli`, `account`, `policy`,
       `native_default`), plus `account_label` and `account_base_url` (no credentials by
       the URL rule).
-  - **NanoClaw harness**: see [custom harness](custom-harness.spec.md). The engine
-    lease uses a host loopback bridge (Anthropic Messages → OpenAI Chat Completions);
-    the API key never enters the container. The channel copies lease `settings` into
-    `engine_settings` / `executor_settings` on the pinned model-policy context.
-    The custom engine mapping remains `harnessEnvOnly`; the executor lease is separate.
-  - **Managed OpenCode executor (OpenRouter only)**: an explicit `custom` executor
-    lease with label `openrouter`, base URL exactly `https://openrouter.ai/api/v1`
-    and a configured executor model becomes two generic OneCLI secrets, scoped to
-    `openrouter.ai` at `/api/v1/models` and `/api/v1/chat/completions`. No wildcard,
-    other host, redirect, local bridge or Anthropic credential is authorized.
-    Reconciliation retains these alongside other leased secrets and unassigns them
-    when the executor is released. The host reads only assignment metadata and
-    requires the exact group-specific names, generic types, both paths and selective
-    mode before supplying a non-secret sentinel plus probe settings. It scrubs
-    ambient custom keys and stale sentinels. The task policy provides the actual
-    role model and routing block. OpenCode's existing inline provider config is
-    reused, not replaced; no key is copied to an agent environment, file or log.
-    The delegate rejects this sentinel with another endpoint or another executor.
-    The preflight session now probes this custom OpenCode lane using the same
-    sentinel, proxy and CA (`GET /api/v1/models`); 78, 79 and 127 block as usual.
-    Native/local OpenCode routes keep their existing probe behavior. Managed
-    custom executor endpoints other than OpenRouter remain unsupported, fail closed,
-    and do not receive a sentinel. No live provider run is implied by a metadata probe.
+- **Harness**: see [custom harness](custom-harness.spec.md). The engine lease uses a
+    loopback bridge (Anthropic Messages → OpenAI Chat Completions) in the session
+    container; the API key never enters it. The worker copies lease `settings` into
+    `engine_settings` / `executor_settings` on the pinned model-policy context; the
+    executor lease is separate.
+- **OpenCode executor in a worker**: an explicit `custom` executor lease gives the
+    container the account's non-secret settings with `base_url` set to the credential
+    proxy's `/proxy/custom/<lease_id>` route and the opaque lease token as
+    `ARGUS_ACCOUNT_API_KEY` ([credential proxy](credential-proxy.spec.md)). No key is
+    copied to an environment, file or log, and the token stops working with the lease.
   - **Claude Code** cannot call an OpenAI-compatible URL directly; the bridge is the
     only supported harness path for `custom` engine accounts.
 
@@ -169,7 +156,7 @@ Make an OpenAI-compatible endpoint (presets: OpenRouter,
   `quota.py`: custom pattern and `quota_notice_from_response`.
 - Migration `0027_account_config.sql` adds `accounts.config`.
 - `apps/api/src/argus_api/accounts/custom.py`: probe and endpoints proxy; routes in
-  `accounts/routes.py`; lease `settings` in `accounts/service.py`; test transport via
+  `accounts/routes.py`; lease `settings` in `accounts/service/`; test transport via
   `app.state.custom_transport`.
 - Dashboard: the custom account form (OpenRouter and Google OpenAI-compatible presets) and
   the model and host on the attempt.
@@ -177,7 +164,7 @@ Make an OpenAI-compatible endpoint (presets: OpenRouter,
   `applySettingsEnv`, Codex `-c` args), tests in `argus-delegate.test.mjs`.
 - Built-in orchestrator: `models/openai_compat.py` and `transcript.py` keep
   provider tool metadata (`extra_content`) across the steps of a turn.
-- NanoClaw bridge: `engines/anthropic-openai-bridge.mjs` encodes the signature in
+- Harness bridge: `engines/anthropic-openai-bridge.mjs` encodes the signature in
   `tool_use.id` and restores it on the next request.
 - Tests: `packages/core/tests/test_custom_accounts.py`,
   `apps/api/tests/test_custom_accounts.py` (in-process fake provider),
@@ -196,34 +183,7 @@ Make an OpenAI-compatible endpoint (presets: OpenRouter,
   or credit reads from either; leasing the account into a real worker; the dashboard in
   a real browser; any production node.
 
-The managed OpenCode lane additionally has channel, assignment, delegate and
-preflight tests in `argus-accounts.test.ts`, `argus-opencode-stub.test.ts`,
-`argus-repo-preflight.test.ts` and `engines/argus-delegate.test.mjs`.
-`ARGUS_NANOCLAW_STATE=<isolated-directory> ARGUS_NANOCLAW_ENGINES=1 integrations/nanoclaw/provision.sh check`
-builds and tests the pinned host without deployment. Rollout requires the updated
-API schema, rebuilt NanoClaw host and agent image, fresh sessions, a valid existing
-custom account with an executor model, free executor lease capacity and the scoped
-OneCLI assignment. None of those live mutations is part of local verification.
-
-Offline runtime verification (OpenCode 1.18.27, no external network or live
-credential): from the repository root, create an empty writable scratch directory
-and run the installed agent image with this checkout mounted read-only:
-
-```bash
-mkdir -p "$TMPDIR/opencode-smoke"
-docker run --rm --network none --entrypoint node -e TMPDIR=/smoke \
-  -v "$PWD:/repo:ro" -v "$TMPDIR/opencode-smoke:/smoke" \
-  argus-nanoclaw-agent:da636a6 \
-  /repo/packages/worker-tools/engines/opencode-custom-smoke.mjs
-```
-
-The reproducible dummy gateway serves the exact OpenRouter host through a local
-CONNECT proxy and a trusted test CA; TLS verification stays enabled. It accepts
-only the two scoped paths and replaces the public sentinel with a public dummy
-value in memory. The smoke verifies the delegate's metadata auth probe, OpenCode's
-actual wire model and routing block, the installed `read` tool and its real
-`fixture-ok` result, and that the dummy provider value is absent from artifacts.
-No permission, hook, sandbox or preflight setting is disabled. This proves
-OpenCode's runtime/config/tool/proxy compatibility, not a live Argus lease, real
-OneCLI injection or OpenRouter model availability. Managed authorization is
-covered separately by the assignment and channel tests.
+`packages/worker-tools/engines/opencode-custom-smoke.mjs` checks OpenCode offline against a
+dummy OpenRouter gateway (wire model, routing block, a real tool call, no key in the
+artifacts). It last ran with OpenCode 1.18.27 in the retired NanoClaw agent image; it proves
+OpenCode's compatibility, not a live lease or OpenRouter's model availability.

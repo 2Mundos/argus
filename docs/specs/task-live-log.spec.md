@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-21
-updated: 2026-12-20
+updated: 2026-12-29
 ---
 
 # Task live log
@@ -19,9 +19,9 @@ life for the no-signal indicator of [progress milestones](progress-milestones.sp
 - Not a full transcript, an archive or a search index: a ring of recent lines.
 - Not a replacement for the artifacts a worker uploads or for `get_instance_logs`
   (container output of a pool instance).
-- No write tool over MCP; the producers are the NanoClaw channel and
+- No write tool over MCP; the producers are the worker and
   `argus-delegate`. The delegate has no token: it writes to a relay file and the
-  NanoClaw channel, which holds the token, posts it (3.7).
+  worker, which holds the token, posts it (3.7).
 - Redaction is best effort; it does not make it safe to print secrets.
 
 # 3. Decisions Made
@@ -171,18 +171,18 @@ run. URL schemes are bounded to 16 characters; names, URL users and passwords ar
   success path, which has no live capture and rests on the binary's names. Unknown or
   differently shaped events are ignored, not guessed.
 - The batches are appended as JSON lines `{v, task_id, attempt, at, lines}` to
-  `argus-task-log.jsonl` in the agent group directory (beside the model-policy
+  `argus-task-log.jsonl` in the attempt's group directory (beside the model-policy
   snapshot, no new mount). The file is capped at 8 MiB per run, counting what it
   already holds; the delegate opens it `O_NOFOLLOW|O_NONBLOCK` and writes only to a
   regular file with one link. A relay failure is silent and never fails or slows the run. The token is never in that environment;
   environment values whose names contain `KEY`, `TOKEN`, `SECRET` or `PASSWORD` (8+
   characters) are masked as exact secrets.
-- The directory is writable by the container, so the channel never follows a link:
+- The directory is writable by the container, so the worker never follows a link:
   at task start it unlinks the file and creates it exclusively (`O_EXCL|O_NOFOLLOW`,
   parent checked to be a real directory), and reads it with `O_NOFOLLOW`, refusing
   anything but a regular file with one link (the relay stops). A record over 4 MiB
   without a newline is skipped.
-- The channel (`integrations/nanoclaw/argus.ts`) recreates the file at task start, polls
+- The worker (`apps/worker/src/argus_worker/loop.py`) recreates the file at task start, polls
   it every 2 s, keeps only records of its current task and attempt, and posts one batch
   per poll with `source: "delegate"` (<= 200 lines, 60 KiB). `409` `stale_attempt`,
   `not_assignee`, `not_claimed` or `401` stop the relay; other `409`, `413`, `422` drop
@@ -219,11 +219,11 @@ run. URL schemes are bounded to 16 characters; names, URL users and passwords ar
   are redacted best effort before they are written (with the 3.2 patterns and
   secret-looking environment values) and appended as JSON lines `{v, task_id, attempt, at,
   lines}` to `argus-harness-log.jsonl` beside the model-policy snapshot (same
-  directory and safety rules as 3.7: the channel creates it exclusively, the harness
+  directory and safety rules as 3.7: the worker creates it exclusively, the harness
   opens it `O_NOFOLLOW` and writes only to a regular file with one link, 8 MiB cap,
   silent on failure, never failing the turn). Outside a pinned task context nothing is
   written.
-- The channel recreates that file at task start, polls it with the same cadence and
+- The worker recreates that file at task start, polls it with the same cadence and
   batching as 3.7, and posts with `source: "worker"`. Before COMPLETE/FAIL/ASK it
   drains the harness file together with the delegate file. The Codex hooks are
   installed by `patch-harness-usage.py` next to the usage hooks. Harness engines other
@@ -290,10 +290,11 @@ One PR for the API side: this spec and its index link; migration `0028`;
 `events.py`, `Database.write` and the SSE stream; `output_at` in the task views; MCP
 `get_task_log` and the catalog in [MCP operations](mcp-operations.spec.md); the
 dashboard panel and no-signal change; regenerated `openapi.json` and `schema.d.ts`;
-tests for each. The `argus-delegate`/NanoClaw client is a separate change.
+tests for each. 
 
 ## Verification boundary
 
 - Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_log.py`; `make test` also runs `apps/dashboard/src/taskLog.test.ts` and `apps/dashboard/src/views/TaskLog.test.tsx`.
 - Verified: unit and fake-API level, plus dashboard tests under jsdom.
-- Not verified: the live panel in a real browser, logs from real harness CLIs, and production. The `argus-delegate`/NanoClaw client is out of scope and has no check here.
+- Not verified: the live panel in a real browser, logs from real harness CLIs, and production. The worker's relay is tested in
+  `apps/worker/tests/sessions/test_livelog.py`.

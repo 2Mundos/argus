@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2026-12-14
+updated: 2026-12-29
 ---
 
 # Storage usage: disk use by worker, task and cache family
@@ -11,8 +11,8 @@ updated: 2026-12-14
 Workspaces fill the disk. Before this spec an operator could see free space
 (`argus_disk_free_bytes`) and the bytes that
 [workspace cleanup](workspace-cleanup.spec.md) freed, but not where the space
-went. This spec adds read-only telemetry. It measures the NanoClaw instances
-roots and the native worker workspaces roots of local pools, and it breaks the
+went. This spec adds read-only telemetry. It measures the workers' workspaces
+roots of local pools, and it breaks the
 allocated bytes down by worker, by task and by family (`.venv`,
 `node_modules`, Git, other caches and the rest). It shows the result next to
 capacity and free space on the existing operator surfaces.
@@ -34,8 +34,7 @@ writes or opens a file for reading, and it does not feed any cleanup decision.
 
 ## 3.1 What is measured
 
-The roots are `nanoclaw.instances_root` of every `nanoclaw` pool and
-`worker.workspaces_root` of every `worker` pool whose target is `docker` and
+The roots are `worker.workspaces_root` of every `worker` pool whose target is `docker` and
 shares the API's filesystem (the same probe workspace cleanup uses). Pools that
 share a root are measured once and reported together (`pools`). Any other pool
 is reported with `status: skipped` and reason `remote_target`.
@@ -45,8 +44,7 @@ Inside a root:
 - each top-level directory whose name matches `[a-z0-9][a-z0-9-]{0,63}` is a
   **worker** (an instance id or a native worker folder);
 - a directory named by a UUID directly under a `task-workspaces` directory of a
-  worker (`<worker>/task-workspaces/<task>` for native workers,
-  `<worker>/groups/<group>/task-workspaces/<task>` for NanoClaw) is a **task**;
+  worker (`<worker>/task-workspaces/<task>`) is a **task**;
 - every other top-level entry (tombstones, stray files, odd names) is sized
   into `unrecognized_bytes` and never named.
 

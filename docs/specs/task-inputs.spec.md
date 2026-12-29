@@ -1,7 +1,7 @@
 ---
-status: implemented
+status: partial
 created: 2026-10-30
-updated: 2026-12-16
+updated: 2026-12-29
 ---
 
 # Task inputs: hand bytes to a later attempt through `argus-worker`
@@ -31,9 +31,7 @@ This spec closes the loop end to end:
 The scope is `attach` (REST and MCP), a read-only inputs view and a receipt
 endpoint in the API, `apps/worker/src/argus_worker/workspace/inputs.py` wired
 into the attempt preflight (`hooks.py`), the `task-inputs` capability, and one
-operator-side upload helper (`scripts/attach_artifact.py`). The retired
-NanoClaw channel delivery (`integrations/nanoclaw/argus-inputs.ts`,
-`scripts/task-input-e2e.sh`) has been removed.
+operator-side upload helper (`scripts/attach_artifact.py`). 
 
 # 2. Non-Goals
 
@@ -199,7 +197,7 @@ tasks without `repository:write`).
 
 ## 3.5 What the model sees
 
-The prompt gets a `Task inputs` block of trusted lines built from verified data
+**Not wired yet** (Open items). The prompt gets a `Task inputs` block of trusted lines built from verified data
 only: the container path, size and SHA-256 of each materialized input, the
 verifier command, and the rules: read these files in place; do not re-download or
 fetch them from anywhere else; run the verifier before applying anything from
@@ -277,10 +275,18 @@ What the repository tests prove, and what they do not:
   planted links and directories, and verifier/consumed receipt reporting.
 - Not proven there: a Docker task container reading the mounted directory as
   its non-root user. That needs a Docker host and is an operator-run step
-  ([task-inputs smoke](../runbooks/2026-10-30.task-inputs-smoke.ref.md)); the
-  result of that step is recorded separately and this spec does not claim it.
+  that has no
+  recorded result.
 
 # 4. Open Questions
+
+## Open items
+
+- **The prompt never names the inputs (3.5).** `task_input_lines` in
+  `workspace/inputs.py` builds the block, but nothing calls it outside the tests, so the
+  files are delivered and verified and the agent is not told about them.
+- **The heartbeat does not declare the feature (3.8).** `features` is `["steer"]`; only
+  the pool's `task-inputs` capability gates the claim.
 
 - Whether `consumed` should also be reachable by a model that cannot run Node.
   The agent image has Node today.

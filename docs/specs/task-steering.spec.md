@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-23
-updated: 2026-12-24
+updated: 2026-12-29
 ---
 
 # Task steering
@@ -24,13 +24,13 @@ In scope:
   cancelled, expired, unknown), stored per attempt.
 - Delivery through the existing heartbeat, with an acknowledgement, so no new
   connection or loop is needed on the worker.
-- The NanoClaw channel (`integrations/nanoclaw/argus.ts`) injecting a steer into the
+- The worker (`apps/worker/src/argus_worker/loop.py`) injecting a steer into the
   session with `onInbound`.
 - A composer in the dashboard (task view and the worker panel) and an MCP tool for
   orchestrators.
 
 Related: [worker lifecycle](worker-lifecycle.spec.md) (heartbeat, leases, the
-NanoClaw channel), [prompt-data isolation](prompt-data-isolation.spec.md) (what the
+worker), [prompt-data isolation](prompt-data-isolation.spec.md) (what the
 agent treats as instructions), [live work](live-work.spec.md), [task
 edit](task-edit.spec.md).
 
@@ -47,7 +47,7 @@ edit](task-edit.spec.md).
   other field, and does not survive the attempt (3.4). Lasting changes go through
   [task edit](task-edit.spec.md) or a decision answer.
 - **No steering by workers.** Only managers (orchestrator or admin scope) send steers.
-- Workers other than the NanoClaw channel (3.6) and the native worker (3.10) may ignore
+- Workers other than the worker (3.6) and the native worker (3.10) may ignore
   steers (3.5 makes that visible).
 
 # 3. Decisions Made
@@ -71,8 +71,7 @@ edit](task-edit.spec.md).
 
 - Manager token. Only a `pending` steer can be cancelled (`409 not_pending`
   otherwise); it becomes `cancelled` and is never delivered. Answer `204`.
-- This covers a typo or a change of mind until the steer is delivered: before the next
-  heartbeat for a NanoClaw agent, until a turn takes it for a native worker (3.10).
+- This covers a typo or a change of mind until the steer is delivered: until a turn takes it (3.10).
   Once delivered, a steer cannot be taken back (send another one).
 
 ## 3.3 Storage and states
@@ -101,7 +100,7 @@ edit](task-edit.spec.md).
   close pending steers. Each attempt-ending transition closes the attempt's
   `pending` steers with `closed_at = tx.now`: `expired` when the steer was never
   dispatched, `unknown` when it was dispatched and not acknowledged (the
-  channel may have injected it). A steer never carries over to the next
+  worker may have injected it). A steer never carries over to the next
   attempt: the next attempt starts from the task as it is, and the operator
   re-steers or edits the task if the instruction should last. Answer and
   quota-clear wakes use internal steers that bypass the manager cap and rate
@@ -123,8 +122,7 @@ edit](task-edit.spec.md).
 - `HeartbeatResponse` gains `steers: [{id, task_id, attempt, message, actor,
   created_at}]`: the `pending` steers for the leases **renewed in this heartbeat**,
   oldest first. A rejected lease gets none.
-- `HeartbeatRequest` gains `steer_acks: [str]`: ids the worker has injected (NanoClaw) or
-  the agent has been given (native worker, 3.10). In the
+- `HeartbeatRequest` gains `steer_acks: [str]`: ids the agent has been given (3.10). In the
   heartbeat transaction, each id that is `pending`, belongs to this agent and to a
   lease it holds becomes `delivered` with `delivered_at = tx.now` and records
   `task.steer_delivered`. Unknown, foreign or already-closed ids are ignored, so a
@@ -132,7 +130,7 @@ edit](task-edit.spec.md).
 - A steer stays in `steers` on every heartbeat until acknowledged, so a lost
   response or a crashed injection is retried. The worker de-duplicates by `id`.
   Re-delivery within an attempt stops at `unknown`: while the session is alive, a
-  dispatched but unacknowledged steer is returned again (a lost ack; the channel
+  dispatched but unacknowledged steer is returned again (a lost ack; the worker
   dedupes by id and does not inject it twice); once its session dies it becomes
   `unknown` (3.3) and is not returned again.
 - `dispatched_at` is written in the heartbeat transaction that first returns the
@@ -145,19 +143,18 @@ edit](task-edit.spec.md).
 ## 3.5 Who accepts steers
 
 - `AgentRuntime` gains `features: [str]`, reported on heartbeat like the rest of
-  `runtime` and stored in the existing `agents.runtime` JSON (no column). The NanoClaw
-  channel reports `["steer"]`.
+  `runtime` and stored in the existing `agents.runtime` JSON (no column). The
+  worker reports `["steer"]`.
 - 3.1 refuses a steer when the assignee's last reported `features` lacks `steer`
   (`409 steer_unsupported`). The agent view exposes `runtime.features`, and the
   dashboard disables the composer with that reason.
-- A worker that never reports `features` (older NanoClaw releases, the echo worker)
+- A worker that never reports `features` (the echo worker)
   is unaffected: it is never sent a steer.
 
-## 3.6 The NanoClaw channel
+## 3.6 The worker
 
 - On each heartbeat answer, for every steer whose `task_id` and `attempt` match the
-  task in flight and whose `id` it has not injected yet, the channel injects it with
-  `setupCfg.onInbound(PLATFORM_ID, null, …)`, message id `argus-steer-<id>`. It then
+  task in flight and whose `id` it has not injected yet, the worker queues it in the session. Once a turn takes it, the worker
   adds the id to the next heartbeat's `steer_acks` (3.4: `unknown` is never
   re-injected). A steer for any other task or
   attempt is acknowledged without injection (the server expires it anyway when the
@@ -167,9 +164,8 @@ edit](task-edit.spec.md).
   only: that many operator steers sent to the previous attempt were never
   confirmed, may or may not have been applied, and are not repeated; the agent
   checks the work and asks if the direction matters. The text is never re-sent.
-- **Acknowledge after injection.** The id is acknowledged only once `onInbound`
-  resolves; a failure is logged and retried on the next heartbeat.
-- **Text the agent sees.** A fixed trusted header written by the channel, then the
+
+- **Text the agent sees.** A fixed trusted header written by the worker, then the
   operator's text in a length-framed block, as in
   [prompt-data isolation](prompt-data-isolation.spec.md) decision 2, so the message
   cannot forge Argus markers or close the frame:
@@ -186,12 +182,11 @@ edit](task-edit.spec.md).
   Unlike the task spec, the steer **is** an instruction: only managers can write it
   (3.1), and it is never derived from task data or worker output. It still cannot
   override the trusted rules outside the frame.
-- **When the agent reads it.** NanoClaw writes the message to the session's
-  `inbound.db`. If the agent is between turns, it wakes as for any inbound message.
-  If it is mid-turn, the steer is read when the runner next takes input. While the
+- **When the agent reads it.** If the agent is between turns, the steer starts one. If it is
+  mid-turn, the steer is read by the next turn (3.10). While the
   agent waits on a long `argus-delegate` call, that is when the delegate returns
   (2, 4).
-- A steer is **not** a reply: the channel's `deliver` and directive parsing are
+- A steer is **not** a reply: the worker's `deliver` and directive parsing are
   unchanged, and the agent's next message is handled as usual.
 
 ## 3.7 Events and live view
@@ -268,7 +263,7 @@ session.
   stdin is closed after the prompt). A follow-up could let the agent stop the
   delegate and resume it with the steer appended, where the executor supports a
   resume.
-- **Latency.** If 30 s proves too slow, the channel could long-poll a
+- **Latency.** If 30 s proves too slow, the worker could long-poll a
   `GET /api/agents/me/steers?wait=` endpoint, or heartbeat at once after a
   `task.steered` event. Both add a request path; not done until needed.
 - **Carry-over.** Whether a steer should optionally persist into the next attempt
@@ -308,9 +303,9 @@ transition, expiry on each attempt-ending path, the limits, the
 `steer_unsupported` refusal, heartbeat ack idempotency, and that a rejected lease
 receives no steers.
 
-**NanoClaw channel:** report `features: ["steer"]`; inject steers from the
+**worker:** report `features: ["steer"]`; inject steers from the
 heartbeat answer with the framed text; acknowledge after injection; de-duplicate
-by id; tests in `argus.test.ts` for framing (a forged end marker stays inside the
+by id; tests in `apps/worker/tests/test_loop.py` for framing (a forged end marker stays inside the
 frame), de-duplication, ack-after-success and the foreign-attempt case.
 
 **Unknown outcomes** (3.3, 3.4, 3.6; implemented): migration `0057_steer_unknown.sql`;
@@ -318,14 +313,13 @@ frame), de-duplication, ack-after-success and the foreign-attempt case.
 leases only; `close_attempt` in the single leave-`claimed` path of
 `tasks/service.py` (and `close_task` on retry) closing `pending` steers as `expired`
 or `unknown` and counting them on `task_attempts`; `steer_unknown` on the claim and
-on `TaskAttempt`; regenerated client; the dashboard label; the channel's warning
+on `TaskAttempt`; regenerated client; the dashboard label; the worker's warning
 line. Tests cover a lost heartbeat answer, a lost ack, every exit from `claimed`, a
 delayed ack, the previous-attempt count (not older attempts, not other tasks, across
-a retry), REST/MCP/OpenAPI, the upgrade, and the installed channel end to end
-(`scripts/steer-unknown-e2e.sh`).
+a retry), REST/MCP/OpenAPI, and the upgrade.
 
 ## Verification boundary
 
-- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_steers.py`; `make test` also runs `integrations/nanoclaw/argus-steer-unknown.e2e.test.ts` and the dashboard steer tests (`TaskSteers.test.tsx`, `TaskDetailSteer.test.tsx`).
-- Verified: unit and fake-API level, plus channel tests with a scripted Argus. `scripts/steer-unknown-e2e.sh` exists for the installed-channel end-to-end case; it is not part of the commands above.
-- Not verified: delivery to real harness CLIs and a live NanoClaw install (unless `scripts/steer-unknown-e2e.sh` is run), the dashboard in a real browser, and production.
+- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_steers.py`; `make test` also runs the dashboard steer tests (`TaskSteers.test.tsx`, `TaskDetailSteer.test.tsx`).
+- Verified: unit and fake-API level,  plus worker tests with a scripted Argus.
+- Not verified: delivery to real harness CLIs, the dashboard in a real browser, and production.

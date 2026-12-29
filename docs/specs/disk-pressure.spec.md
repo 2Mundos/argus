@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 
 # Disk pressure: bounded safe reclamation on native workers
@@ -31,9 +31,8 @@ a deletion rule or a scheduler.
 - No change of defaults or live thresholds. It is off unless
   `ARGUS_DISK_PRESSURE` is set; the TTL sweep and the cache quota behave as
   before.
-- NanoClaw instances are not covered: their workspaces live on the host, and
-  [workspace cleanup](workspace-cleanup.spec.md) 3.7 already has its own
-  low-disk mode for terminated instances.
+- Terminated instances are not covered: [workspace cleanup](workspace-cleanup.spec.md) 3.7
+  has its own low-disk mode for them.
 
 # 3. Decisions Made
 

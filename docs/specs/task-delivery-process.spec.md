@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-29
-updated: 2026-12-03
+updated: 2026-12-29
 ---
 
 # Task delivery process
@@ -204,7 +204,7 @@ transaction) and returns it as `delivery_process`.
 ## 3.8 One worker-facing contract
 
 The projection is rendered as the same lines everywhere (`processLines` in
-`packages/worker-tools/argus-task.mjs`, `argus-delivery-process.ts` and
+`packages/worker-tools/argus-task.mjs`, `apps/worker/src/argus_worker/delivery.py` and
 `apps/dashboard/src/deliveryProcess.ts`):
 every step as `required, <status>`, `(current)` or `skipped: <reason>`, then
 `Next action: <action> (<actor>) ...`.
@@ -212,7 +212,7 @@ every step as `required, <status>`, `(current)` or `skipped: <reason>`, then
 - The task prompt prints them after the deliverable line, from the claim.
 - `argus-task --help` prints them for the attempt, and `argus-task process` prints the
   projection and its next action as JSON, so a worker finds the next required action
-  from the help alone. The projection is the stored one: the channel passes the claim's
+  from the help alone. The projection is the stored one: the worker passes the claim's
   copy in `ARGUS_DELIVERY_PROCESS` and rewrites the current stored document (read from
   `GET /api/tasks/{id}/process`) to `argus-task-process.json` in the bridge directory on
   every heartbeat; the helper prefers that file to the claim copy and never re-derives
@@ -256,9 +256,9 @@ Otherwise the run is refused with exactly one reason, recorded as
 `wrong_pr`, `head_moved`, `pr_not_open`, `review_not_pending`, `checks_failed` or
 `not_handoff_step`. The task stays claimed and its run ends the way it does today.
 
-The NanoClaw channel posts `run-ended` when it confirms that the attempt's session
+The worker posts `run-ended` when it confirms that the attempt's session
 container exited without a reply, before it reports `session_lost`. When the server
-hands the task off, the channel ends the attempt without a fail; a refusal, an
+hands the task off, the worker ends the attempt without a fail; a refusal, an
 older server or an error falls through to the fail report.
 Leases, heartbeats and activity renewal are unchanged.
 
@@ -305,10 +305,10 @@ None.
 - `apps/api/src/argus_api/db/migrations/0097_task_delivery_process.sql`
 - `apps/api/src/argus_api/db/migrations/0100_task_delivery_forge.sql`,
   `tasks/transitions.py`, `tasks/views.py`, `tasks/merge_resume.py`,
-  `tasks/review_settle.py`, `tasks/pr_binding.py`, `tasks/independent_review.py`
+  `tasks/review_settle.py`, `tasks/pr_binding.py`, `tasks/independent_review/`
 - `apps/api/src/argus_api/db/migrations/0098_task_delivery_dispatch.sql`, `tasks/delivery_dispatch.py`, `argus_core/delivery_dispatch.py`
 - `apps/dashboard/src/views/TaskDetail.tsx`, `apps/dashboard/src/deliveryProcess.ts`
-- `packages/worker-tools/argus-task.mjs`, `argus-delivery-process.ts`, `argus.ts`
+- `packages/worker-tools/argus-task.mjs`, `apps/worker/src/argus_worker/delivery.py`, `apps/worker/src/argus_worker/loop.py`
 - Tests: `packages/core/tests/test_delivery_process.py`,
   `apps/api/tests/test_task_delivery_process.py`, `apps/api/tests/test_task_delivery.py`,
   `packages/core/tests/test_delivery_handoff.py`, `apps/api/tests/test_delivery_handoff.py`,

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-29
-updated: 2026-10-29
+updated: 2026-12-29
 ---
 
 # Task changes
@@ -26,7 +26,7 @@ In scope:
 - The snapshot format and how it is computed in the container.
 - `PUT /api/tasks/{id}/changes`, storage, the transient `task.changes` event and
   `GET /api/tasks/{id}/changes`.
-- The NanoClaw relay, the dashboard panel and an MCP read tool.
+- The worker relay, the dashboard panel and an MCP read tool.
 
 Related: [task workspace](task-workspace.spec.md) (the path and branch), [task live
 log](task-live-log.spec.md) (whose fencing, redaction and relay this reuses), [worker
@@ -98,11 +98,10 @@ read scope](worker-read-scope.spec.md).
 - Every git call runs with `GIT_OPTIONAL_LOCKS=0` and `-c core.fsmonitor=false`,
   and a 10 s timeout. A failure or timeout skips the snapshot and is never an error
   of the run.
-- The snapshot is written whole to `argus-task-changes.json` in the agent group
-  directory (beside `argus-task-log.jsonl`), by write-to-temp then rename. The token
+- The snapshot is written whole to `argus-task-changes.json` in the attempt's group directory (beside `argus-task-log.jsonl`), by write-to-temp then rename. The token
   is never in that environment.
-- The channel (`integrations/nanoclaw/argus-changes-relay.ts`, started by
-  `argus.ts` with the live log relay) reads the file with the live log's rules (task
+- The worker (`apps/worker/src/argus_worker/relays/changes.py`, started by
+  `apps/worker/src/argus_worker/loop.py` with the live log relay) reads the file with the live log's rules (task
   live log 3.7): `O_NOFOLLOW`, a regular file with one link, at most 1 MiB, removed
   and recreated at task start. It checks `v`, `task_id` and `attempt` against the
   claimed task, rebuilds the body field by field (the file is untrusted), and puts it
@@ -178,7 +177,7 @@ read scope](worker-read-scope.spec.md).
 
 - **Agents that do not delegate.** Snapshots come from `argus-delegate`. An engine
   that edits the workspace itself (no executor) produces none until a delegate runs.
-  A harness hook like `overlays/harness-usage.ts` could call the same producer after
+  A harness hook like `apps/worker/src/argus_worker/sessions/usage.py` could call the same producer after
   each harness turn.
 - **Untracked contents.** Showing new files' contents needs either `add -N` (writes
   the index the worker uses) or reading files directly, which is a second redaction
@@ -202,8 +201,8 @@ read scope](worker-read-scope.spec.md).
   regenerated `openapi.json` and `schema.d.ts`; tests for fencing, limits,
   redaction, retention.
 - Worker: `engines/changes.mjs` and its call from `argus-delegate.mjs`, shipped in the
-  engines and tools layers; `argus-changes-relay.ts` and its wiring in `argus.ts`,
-  installed by `install.sh`; tests with a workspace that sets a malicious
+  engines and tools layers; `apps/worker/src/argus_worker/relays/changes.py` and its wiring in `apps/worker/src/argus_worker/loop.py`,
+   tests with a workspace that sets a malicious
   `diff.external`, `textconv`, `core.pager` and `core.fsmonitor`, proving none of
   them runs.
 - Dashboard: `views/TaskChanges.tsx` and pure helpers in `taskChanges.ts`; the panel
@@ -216,7 +215,7 @@ read scope](worker-read-scope.spec.md).
 
 - Commands:
   - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_changes.py`
-  - `integrations/nanoclaw/argus-changes-relay.test.ts` covers the channel relay; it runs through `integrations/nanoclaw/provision.sh check` in a NanoClaw checkout.
+  - `apps/worker/tests/test_relays_changes.py` covers the worker relay.
   - `pnpm --filter @argus/dashboard test` runs the dashboard suite (`apps/dashboard/src/taskChanges.test.ts`, `apps/dashboard/src/views/TaskChanges.test.tsx`).
 - Verified: unit and fake-API level (fencing, size limits, REST permissions, relay) with fixtures.
 - Not verified: snapshots from real workers running real harness CLIs, the dashboard in a real browser, and any production node.

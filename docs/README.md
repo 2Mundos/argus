@@ -21,8 +21,10 @@ fails otherwise (`scripts/validate_docs.py`).
 | [`research/`](research) | Investigations and comparisons |
 | [`runbooks/`](runbooks) | Operational procedures |
 | [`reports/`](reports) | Point-in-time review and QA receipts |
+| [`evidence/`](evidence) | Screenshots a spec or report refers to |
 | [`postmortems/`](postmortems) | Systematic bug retrospectives and guardrails |
 | [`releases/`](releases) | Release notes, one per version |
+| [`templates/`](templates) | Spec and postmortem templates |
 
 ## Core principle
 
@@ -66,34 +68,31 @@ why you are here.
 - [Specs index](specs/README.md) — every spec with its status
   (`implemented`, `partial`, `draft`, `deferred`, `superseded`)
 - [Dashboard live data performance](specs/dashboard-performance.spec.md) — scoped refreshes, task deltas and card rendering
-
 - [Lightweight single-node](specs/single-node.spec.md) — the core principle:
   one process, SQLite + Litestream, no required services
 - [Worker lifecycle and task coordination](specs/worker-lifecycle.spec.md) —
   tasks, leases, agents, provisioning, accounts, decisions, outputs
 - [Operations](specs/operations.spec.md) — health, readiness, Prometheus metrics,
   and the System widgets
-- [Structured logging and request correlation](specs/logging.spec.md) — partial:
-  stdlib-only `text`/`json` logging, `contextvars` correlation, `X-Request-ID`,
-  proxy/DB/claim diagnostics, and worker attempt spans
+- [Structured logging and request correlation](specs/logging.spec.md) — stdlib-only
+  `text`/`json` logging, `contextvars` correlation, `X-Request-ID`, proxy/DB/claim
+  diagnostics, and worker attempt spans
 - [Worker launch and node capabilities](specs/worker-launch.spec.md) —
   request a worker from the dashboard or MCP; Argus reports what the node can run
 - [Native worker runtime and NanoClaw retirement](specs/native-worker.spec.md) —
-  host-native Python 3.12 worker (`apps/worker/`) replacing NanoClaw and OneCLI
+  the host-native Python 3.12 worker (`apps/worker/`), and how it replaced NanoClaw and OneCLI
 - [Host worker supervisor and multi-worker scaling](specs/host-worker-supervisor.spec.md) —
   host-side `argus-worker supervisor`, host-managed `worker` pool instances,
   `argus worker scale` / `logs`, and dashboard/MCP scaling
-- [Credential proxy (replacing OneCLI)](specs/credential-proxy.spec.md) — draft
-  design for the lease-scoped credential proxy replacing OneCLI 1.42 and PostgreSQL
+- [Credential proxy](specs/credential-proxy.spec.md) — the lease-scoped proxy inside
+  Argus that adds credentials to a worker's requests; it replaced OneCLI and PostgreSQL
 - [Project runtime images](specs/project-runtime.spec.md) — per-project agent
   images, build cache, probes, disposable PostgreSQL/Valkey, and worker contract
-- [Execution route implementation handoff](2026-11-17.execution-routes-handoff.ref.md) — preserved prototype assessment and remaining dependency-ordered implementation.
-- [Execution chains](specs/execution-chains.spec.md) — partial typed contract and implementation
-  decomposition for ordered complete paired/single-layer alternatives per difficulty;
-  runtime and Setup are not implemented
+- [Execution chains](specs/execution-chains.spec.md) — ordered complete paired or
+  single-layer alternatives per difficulty, configured in Setup
 - [Engines, executors and the local model](specs/engines.spec.md) —
   who runs the worker loop vs. who gets delegated work; real readiness; local routing
-- [Local Strata harness](specs/local-harness.spec.md) — NanoClaw failover to the
+- [Local Strata harness](specs/local-harness.spec.md) — worker failover to the
   node's Anthropic-compatible model when cloud accounts are unavailable; one
   endpoint per runtime (API vs worker containers), per-account health, and the
   admin editor and test for local accounts
@@ -104,21 +103,22 @@ why you are here.
 - [Claude accounts](specs/claude-accounts.spec.md) — import, generate with a
   dedicated login, or renew an Anthropic credential as an Argus account
 - [Cursor accounts](specs/cursor-accounts.spec.md) — import a login or API key
-  for the delegated Cursor CLI; executor lease and OneCLI path-scoped injection
-- [Copilot accounts](specs/copilot-accounts.spec.md) — import a GitHub Copilot token for
-  the delegated Copilot CLI; executor lease, sentinel env and OneCLI injection
+  for the delegated Cursor CLI; executor lease and path-scoped proxy injection
+- [Copilot accounts](specs/copilot-accounts.spec.md) — deferred: tokens can be stored
+  and deleted, but no worker runs Copilot and they are never leased
 - [Google (Antigravity) accounts](specs/google-accounts.spec.md) — import a Gemini API
-  key or Google OAuth login for the delegated Antigravity CLI (`agy`); executor lease,
-  sentinel env/stub and OneCLI injection
+  key or Google OAuth login for the Antigravity CLI (`agy`), delivered through the
+  credential proxy
 - [Muse accounts](specs/muse-accounts.spec.md) — import a Meta API key or muse
   login for the Muse harness and delegated CLI (`muse`); engine and executor leases,
-  sentinel env and OneCLI injection
+  delivered through the credential proxy
 - [Custom accounts](specs/custom-accounts.spec.md) — an OpenAI-compatible endpoint
   (OpenRouter first) as an account: model and routing per role, probe, 402/429 failover
-- [Custom harness](specs/custom-harness.spec.md) — NanoClaw Claude Code on a custom
+- [Custom harness](specs/custom-harness.spec.md) — Claude Code on a custom
   engine account via a loopback Anthropic→OpenAI bridge; executor stays independent
-- [Knowledge](specs/knowledge.spec.md) — projects (repository, Projects page, stats)
-  and a versioned wiki shared by agents and people, delivered with every claim
+- [Knowledge](specs/knowledge.spec.md) — partial: projects (repository, Projects page,
+  stats) and a versioned wiki shared by agents and people, sent with every claim; the
+  worker prompt does not include it yet
 - [Home](specs/home.spec.md) — the default dashboard tab: what needs attention,
   complete totals for every core state, recent activity, and health
 - [Command palette](specs/command-palette.spec.md) — Ctrl+K search over pages, projects,
@@ -135,18 +135,18 @@ why you are here.
 - [Agent hygiene](specs/agent-hygiene.spec.md) — lost/gone identities by pool and
   heartbeat age, bounded opt-in archiving, and the lost-holding-claims and
   lost-spike alerts
-- [Agent resource hygiene](specs/agent-resource-hygiene.spec.md) — session
-  containers: harness children get a higher OOM score, and CPU-count defaults
-  follow the container's CPU quota
+- [Agent resource hygiene](specs/agent-resource-hygiene.spec.md) — partial: OOM score
+  and CPU-count shims for harness children, in the image but not enabled by the worker
 - [Failure classes](specs/failure-classes.spec.md) — one class per failure reason
-  picks the retry (block, backoff, requeue, hand to a human), and a channel
+  picks the retry (block, backoff, requeue, hand to a human), and a worker
   preflight blocks environment problems before any model work
 - [Fleet health](specs/fleet-health.spec.md) — the Fleet tab: pool liveness, queue
   and run time, success rate, failures by reason, with `no data` when unknown
   Screenshot: [2026-10-20.fleet-health.screenshot.png](evidence/2026-10-20.fleet-health.screenshot.png)
-- [OneCLI cleanup](specs/onecli-cleanup.spec.md) — *(superseded by [credential proxy](specs/credential-proxy.spec.md))* former deletion loop for OneCLI entries of terminated NanoClaw instances
+- [OneCLI cleanup](specs/onecli-cleanup.spec.md) — superseded by the
+  [credential proxy](specs/credential-proxy.spec.md)
 - [Workspace cleanup](specs/workspace-cleanup.spec.md) — opt-in, dry-run-first
-  deletion of terminated NanoClaw instance directories after their unpublished git
+  deletion of terminated worker instance directories after their unpublished git
   work is archived and verified
 - [Storage usage](specs/storage-usage.spec.md) — read-only, bounded disk usage
   by worker, task and cache family, with capacity and reclaim estimates
@@ -165,7 +165,7 @@ why you are here.
   preservation of a task's unpublished work and its restore by the next attempt,
   or a typed `env_checkpoint_*` block
 - [Task workspace recovery](specs/task-workspace-recovery.spec.md) — bounded
-  node-local preserve and restore of a task workspace across NanoClaw instances
+  node-local preserve and restore of a task workspace across worker instances
 - [Task finalization](specs/task-finalization.spec.md) — which step an attempt is in
   (executing, checkpoint follow-up, unknown), fenced worker report, no implied
   preservation
@@ -175,39 +175,35 @@ why you are here.
 - [Gitea helper for workers](specs/gitea-helper.spec.md) — `argus-gitea-api`
   command matrix, exit codes, security model, and the review-findings gate
 - [GitHub repositories](specs/github-repositories.spec.md) — github.com forge
-  credentials, OneCLI injection for github.com, and `argus-github-api`
+  credentials, proxy injection for github.com, and `argus-github-api`
 - [Progress milestones](specs/progress-milestones.spec.md) — structured progress
   signals (commit, PR, CI, gate) on task cards and a no-signal indicator
 - [Task helpers](specs/task-helpers.spec.md) — `argus-task`: token-free waits on CI
   and reviews that a steer interrupts, PR readiness, CI failure digest, and one-call
   delivery; a `waiting` milestone; `attach` stores a worker's report or delegate
   output as a task artifact
-- [Stall visibility](specs/stall-visibility.spec.md) — fail a vanished session
-  (`session_lost`), flag quiet claimed tasks in the inbox and worker rail, and
-  explain late lease/agent expiry and the likely stall cause
+- [Stall visibility](specs/stall-visibility.spec.md) — partial: fail a vanished session
+  (`session_lost`), flag quiet claimed tasks in the inbox and worker rail, and explain
+  late lease/agent expiry; the worker does not send every observation yet
 - [Task live log](specs/task-live-log.spec.md) — a redacted ring of an attempt's
   output, streamed as `task.log`; the Live panel and MCP `get_task_log`
 - [Task changes](specs/task-changes.spec.md) — a bounded, redacted diff of the task
   workspace, computed in the container and shown in a Changes panel beside Live
 - [Task cost and budget](specs/task-cost.spec.md) — estimated spend per task and
   attempt, live; an optional `budget_usd` steers the attempt to wrap up and blocks new attempts
-- [Questions from a native worker](specs/worker-questions.spec.md) — partly built: how an agent
-  asks for a decision or for help, and waits for the answer in the same session.
+- [Questions from a native worker](specs/worker-questions.spec.md) — how an agent
+  asks for a decision or for help, and waits for the answer in the same session
 - [Task steering](specs/task-steering.spec.md) — a manager sends a message to the
-  attempt in flight; delivered on heartbeat, injected into the NanoClaw session as a
-  framed operator instruction; expires with the attempt, or ends `unknown` when it
-  was dispatched and never acknowledged
-- [Quota resume](specs/quota-resume.spec.md) — a quota pause keeps the Claude session
-  id; the next claim on the same node and engine sends one framed message or falls
-  back to a fresh session; resume (opt-in, `ARGUS_QUOTA_RESUME=1`) seeds the new
-  session's runner continuation; real two-account run not done
-- [Session continuity](specs/session-continuity.spec.md) — `ask` and `quota`
-  pauses hold the claimed attempt and session in place; a new attempt starts only
-  when the process ends or is replaced; resume stays opt-in
-  (`ARGUS_QUOTA_RESUME`) and real-provider verification is not done
-- [Single-layer experiment](specs/single-layer-experiment.spec.md) — superseded P7 A/B;
-  its host arm and assignment tool are removed, replaced by single-layer routes in
-  [execution chains](specs/execution-chains.spec.md); no result exists
+  attempt in flight; delivered on heartbeat into the session as a framed operator
+  instruction; expires with the attempt, or ends `unknown` when it was dispatched and
+  never acknowledged
+- [Quota resume](specs/quota-resume.spec.md) — partial: the API records the session of a
+  quota pause and offers it to the next claim; the worker does not use the offer yet
+- [Session continuity](specs/session-continuity.spec.md) — partial: `ask` and `quota`
+  pauses hold the claimed attempt and session in place; native resume after a dead
+  process is not built in the worker
+- [Single-layer experiment](specs/single-layer-experiment.spec.md) — superseded by
+  single-layer routes in [execution chains](specs/execution-chains.spec.md); never run
 - [Account usage](specs/account-usage.spec.md) — tokens spent and quota left per
   provider account: reported usage, Codex quota probe, Cursor pools, charts
 - [Cost view](specs/cost-view.spec.md) — the Cost tab: tokens and estimated cost
@@ -219,9 +215,9 @@ why you are here.
   fake world; cases from real failures, controls, baselines; not in CI
 - [MCP operations](specs/mcp-operations.spec.md) — inbox and fleet journeys over
   MCP with compact, paged responses; REST/MCP coverage audit
-- [Task inputs](specs/task-inputs.spec.md) — byte-exact upload of shared
-  attachments, the inputs view and receipts, materialization by the NanoClaw
-  channel, required inputs and `env_input_*` blocks
+- [Task inputs](specs/task-inputs.spec.md) — partial: byte-exact upload of shared
+  attachments, the inputs view and receipts, required inputs and `env_input_*` blocks;
+  the worker prompt does not list them yet
 - [Task resumability preflight](specs/task-resumability-preflight.spec.md) —
   read-only assessment of task/attempt/lease state, WIP and attachment
   availability before answer/requeue/release; metadata and receipts are not
@@ -247,14 +243,14 @@ why you are here.
 - [Codex hook trust](specs/codex-hook-trust.spec.md) — no hook-trust bypass in the
   native Codex provider; the guard and memory hooks are trusted before the first
   thread, or the query is refused
-- [Pool editor](specs/pool-editor.spec.md) — separate host and NanoClaw agent image fields with verified
+- [Pool editor](specs/pool-editor.spec.md) — image fields with verified
   choices, version-checked saves, field-level errors
 - [Pool delete](specs/pool-delete.spec.md) — admin DELETE with name confirmation; refuses
   system pools and any still-live instance
 - [Login clients](specs/login-clients.spec.md) — the pinned Claude and Codex
   clients are downloaded on first sign-in into the data volume, checksum-verified
-- [Local workers](specs/local-workers.spec.md) — `argus worker setup`: published
-  NanoClaw host and agent images, the OneCLI gateway, a ready worker template
+- [Local workers](specs/local-workers.spec.md) — `argus worker setup`: the published
+  agent image, the host `argus-worker` and a ready `worker` pool
 - [Launcher](specs/launcher.spec.md) — `argus`: one-line install, `argus up`, and
   `argus update` with a backup first and automatic rollback
 - [Desktop tray](specs/tray.spec.md) — automatic with `argus up`, with service controls,
@@ -279,24 +275,23 @@ why you are here.
 - [Task discovery and prerequisite evidence](specs/task-discovery.spec.md) —
   bounded task text search with citations, and a read-only view of whether
   dependencies are forge-merged or artifact-verified (distinct from `succeeded`)
-- [Task continuation](specs/task-continuation.spec.md) — one typed contract per task:
-  phase, artifacts with provenance, checklist evidence, effective decisions, gaps;
-  contract first, narrative as history
-- [Prompt-data isolation](specs/prompt-data-isolation.spec.md) — task spec,
-  acceptance, and knowledge bodies as length-framed untrusted DATA; immutable
-  `prompt_trust`; worker child tasks await approval
+- [Task continuation](specs/task-continuation.spec.md) — partial: one typed contract per
+  task (phase, artifacts with provenance, checklist evidence, effective decisions,
+  gaps); the worker prompt does not carry it yet
+- [Prompt-data isolation](specs/prompt-data-isolation.spec.md) — partial: immutable
+  `prompt_trust`, and worker child tasks await approval; the worker prompt does not
+  frame task text as untrusted data yet
 - [Codex worker sandbox profile (candidate)](specs/codex-sandbox-profile.spec.md) —
-  default-on AppArmor/seccomp candidates so Codex's Bubblewrap can run in a
-  worker (`off` escape hatch); [provenance](../packages/worker-tools/security/PROVENANCE.md)
+  partial: AppArmor/seccomp candidates so Codex's Bubblewrap can run in a worker;
+  [provenance](../packages/worker-tools/security/PROVENANCE.md)
   and [runbook](../packages/worker-tools/security/RUNBOOK.md)
 - [Browser-helper validation assets](specs/browser-helper-validation.spec.md) —
   opt-in check of a sandbox-ON Chromium in a hardened container with a candidate
   seccomp profile; validation only, no approval, no runtime wiring
 - [Security hardening (2026-10-20 medium/low)](specs/security-hardening.spec.md) —
   response headers and CSP, docs off by default, sessionStorage tokens, pod and
-  container hardening, OneCLI URL rules, task/artifact caps, agent token expiry;
+  container hardening, task/artifact caps, agent token expiry;
   reporting a vulnerability: [SECURITY.md](../SECURITY.md)
-
 - [Settings](specs/settings.spec.md) — typed global settings with per-project
   overrides; model preferences move there; optional review by a different model
   before a code task succeeds
@@ -312,7 +307,7 @@ why you are here.
 - [Merge queue](specs/merge-queue.spec.md) — partly built: verify each PR merged with the
   current base in a clean container, prove it in shadow mode, and only then land the
   tested tree
-- [Review policy](specs/review-policy.spec.md) — draft: review tiers (`skip`,
+- [Review policy](specs/review-policy.spec.md) — review tiers (`skip`,
   `standard`, `human`) by changed path, observed before enforced, with a review report
 - [Review finding verification](specs/review-finding-verification.spec.md) — implemented:
   structured findings, implementer disputes, repeats, and a verifier that starts in
@@ -324,7 +319,7 @@ why you are here.
 - [Forge integrations](specs/forge-integrations.spec.md) — Gitea and GitHub tokens
   are a per-project `forge` integration bound to the repository's host, delivered to
   every repository-backed attempt; Accounts are inference-only
-- [Goals](specs/goals.spec.md) — draft for project goals with spec-linked criteria,
+- [Goals](specs/goals.spec.md) — project goals with spec-linked criteria,
   visual progress, evidence and bounded automatic continuation
 - [Project specs browser](specs/project-specs.spec.md) — browse a project's
   repository Markdown specs, with cached status, and turn one into an active goal
@@ -334,8 +329,8 @@ why you are here.
   orchestrator as a system pool; chat with it (including file attachments) is the
   main page; spend cap; skill improvements
 - [Built-in orchestrator runtime](specs/builtin-orchestrator.spec.md) — the internal
-  orchestrator as an in-process loop on an API-key, custom or local account: no Docker,
-  image or OneCLI; same REST/MCP contract, per-step spend, task update notices, local
+  orchestrator as an in-process loop on an API-key, custom or local account: no Docker
+  or image; same REST/MCP contract, per-step spend, task update notices, local
   model detection
 - [Changed-only checks](specs/changed-only-checks.spec.md) — the pre-push hook runs
   only the checks the changed files can affect
@@ -350,6 +345,12 @@ why you are here.
   checkout, seeded from a pruned read-only copy of the preview database
 - [Onboarding](specs/onboarding.spec.md) — a wizard from a fresh install to an account,
   a first worker and optionally the internal orchestrator; Home becomes Dashboard
+- [Preferred models](specs/model-selection.spec.md) — which model each role prefers
+- [Task difficulty, executor routing and escalation](specs/task-difficulty.spec.md) — trivial tasks prefer
+  the local Strata account and Cursor `composer-2.5`; the executor chain and escalation follow the level.
+- [Task models](specs/task-models.spec.md) — pin a queued task's harness engine/model
+  and executor/model; narrows its leases, no fallback chain; read-only route
+  diagnostic (3.5)
 
 ### Drafts
 
@@ -361,15 +362,7 @@ why you are here.
   interrupted and tokens wasted (baseline numbers, root causes), and eight ordered
   proposals: claim reserves the account, owned workspace, one task per session,
   resumable attempts, progress-based liveness, failure classes, single-layer run;
-  P1, P3, P6 and P8 shipped, P2/P5 partly (P5 recovery latency now readable on Fleet)
-- [Quota resume research](research/2026-10-29.quota-resume.research.md) — credential
-  swap is a container recreate today; session validity and Codex resume left open;
-  spec-update plan folding into P4
-- [Quota resume spike](research/2026-11-02.quota-resume-spike.research.md) — a new
-  NanoClaw session whose runner continuation is seeded resumes the Claude Code
-  session, against a fake API; a seed with a missing transcript loses the first message
-- [Harness stderr tail research](research/2026-10-29.harness-stderr-tail.research.md) —
-  the NanoClaw hook drops container stderr today (only `docker logs` stdout is kept)
+  P1, P3, P6 and P8 shipped, P2, P4 and P5 partly (P5 recovery latency now readable on Fleet)
 - [Verification boundary](drafts/2026-10-29.verification-boundary.draft.md) — a
   spec subsection stating what was verified, at which level and versions
 - [Replay engine](drafts/2026-10-31.replay-engine.draft.md) — a dev-only worker
@@ -380,56 +373,45 @@ why you are here.
   classify failures only from evidence the work cannot write; two unanchored
   classifiers found (network class, Codex quota text)
 - [Engine transcript replay](drafts/2026-11-04.engine-transcript-replay.draft.md) —
-  recorded raw engine output replayed through the channel's parsers, no model
+  recorded raw engine output replayed through the worker's parsers, no model
 - [Postmortems](drafts/2026-11-04.postmortems.draft.md) — a dated record of why a
   bug escaped the process, ending in the guardrails added
 - [Project review recommendations](drafts/2026-11-06.project-review-recommendations.draft.md) —
   ordered work to restore Python test collection, automate operational evidence,
   validate the Codex sandbox, and strengthen documentation navigation and checks
 - [Premises review](drafts/2026-11-11.premises-review.draft.md) — which premises
-- [Serving account evidence](drafts/2026-12-11.serving-account-evidence.draft.md) — which account and model served a finished attempt; superseded by the model observability spec.
-  hold in the preview data, and an ordered list: run the single-layer A/B, then yield before features
+  hold in the preview data, and an ordered list: yield before features
+- [Serving account evidence](drafts/2026-12-11.serving-account-evidence.draft.md) —
+  superseded by [model observability](specs/model-observability.spec.md)
 - [Tool description rules](drafts/2026-11-04.tool-description-rules.draft.md) —
-  writing rules for MCP tool text and a per-role token difference on every change
+  superseded by [model-facing evals](specs/model-facing-evals.spec.md)
 - [DeepSeek Harness as an engine](drafts/2026-11-04.dsh-engine.draft.md) — `dsh`
   headless as an off-by-default executor for custom and local accounts; ACP later
 
 ### Runbooks
 
-- [NanoClaw worker template: setting up a node](runbooks/2026-10-16.nanoclaw-worker-setup.ref.md) —
-  user-owned artifacts, the isolation runtime, environment
-- [Native worker, Phase 4](runbooks/2026-12-09.native-worker-phase4.ref.md) —
-  install, local image, routing Claude and Codex Mode A, smoke, reading the gate
+- [Native worker](runbooks/2026-12-09.native-worker-phase4.ref.md) —
+  install, local image, routing and smoke
 - [Workspace cleanup](runbooks/2026-10-24.workspace-cleanup.ref.md) — enabling it,
   dry run first, the archive root, restore and reason codes
-- [Task inputs smoke](runbooks/2026-10-30.task-inputs-smoke.ref.md) — operator-run
-  Docker session check of materialized inputs; not yet run
-- [Session quota smoke](runbooks/2026-10-30.session-quota-smoke.ref.md) — operator-run
-  Docker check that NanoClaw sessions carry pool `--cpus`/`--memory`; ASSIST
-  procedure when no daemon is available; not yet run
-- [OOM evidence smoke](runbooks/2026-10-31.oom-smoke.ref.md) — disposable
-  `--memory 64m` probe, `OOMKilled`/`ExitCode` via the channel's reader, `docker kill`
-  negative control; not yet run
-- [Single-layer experiment](runbooks/2026-11-04.single-layer-experiment.ref.md) —
-  historical P7 A/B procedure; never run, and the arm it drives has been removed
-- [OneCLI policy bridge failure](runbooks/2026-11-11.onecli-policy-bridge.ref.md) —
-  tasks blocked `env_repository_unreachable` with `rearm_exhausted`: detect P2028 on the host,
-  restart `onecli`, unblock the tasks
 - [Public proxy tunnel going stale after a host restart](runbooks/2026-11-17.public-proxy-tunnel.ref.md) —
   a public dashboard URL that times out after a host restart while the local
   `/healthz` is fine: stop the stale `sshd-session` listeners on the VPS, confirm
   the public URL, and set `ClientAliveInterval` / `ClientAliveCountMax` as a
   prevention note
-- [Execution chains never admitting work after Setup saves chains](runbooks/2026-11-18.execution-chains-no-worker.ref.md) —
-  tasks of configured difficulties stay `ready` and `POST /api/tasks/claim`
-  keeps returning `204` after chains are saved in Setup: a worker admits a route
-  only when its pool `capabilities` declare `execution-chains-v1` plus the
-  adapter `nanoclaw:harness`/`nanoclaw:executor` capability IDs; PATCH the pool
-  `capabilities` and recycle idle instances one at a time (see the runbook)
+- [Execution chains never admitting work](runbooks/2026-11-18.execution-chains-no-worker.ref.md) —
+  tasks stay `ready` and claims return `204` after chains are saved in Setup
 - [Independent review gate failures and manual acceptance](runbooks/2026-11-18.independent-review-gate.ref.md) —
   a parent stuck `in_review` under `review.independent`: reviewer `401 token_expired`,
   `422` result shape, `no_review_head`; read-only diagnosis, switching the project
   override, and answering the manual review decision
+- [Model policy operation](runbooks/2026-10-17.model-selection.ref.md)
+- [Project agent images](runbooks/2026-10-17.project-agent-images.ref.md) —
+  base × tools × project layers, building and pointing a pool at one
+- [Validating Claude and Codex as executors](runbooks/2026-10-21.executor-layer-validation.ref.md) —
+  procedure, not yet run
+- [Cursor executor fleet smoke](runbooks/2026-10-18.cursor-fleet-smoke.ref.md) —
+  completed parent verification of delegated `composer-2.5` (2026-10-18)
 
 ### Reports
 
@@ -476,9 +458,16 @@ why you are here.
 
 ### Research
 
+- [Quota resume research](research/2026-10-29.quota-resume.research.md) — credential
+  swap is a container recreate today; session validity and Codex resume left open;
+  spec-update plan folding into P4
+- [Quota resume spike](research/2026-11-02.quota-resume-spike.research.md) — a new
+  NanoClaw session whose runner continuation is seeded resumes the Claude Code
+  session, against a fake API; a seed with a missing transcript loses the first message
+- [Harness stderr tail research](research/2026-10-29.harness-stderr-tail.research.md) —
+  the NanoClaw hook drops container stderr today (only `docker logs` stdout is kept)
 - [NanoClaw integration spike](research/2026-10-14.nanoclaw-integration.research.md) —
   channels, credentials, drivers
-
 - [Task workspace ownership visibility](research/2026-10-29.workspace-ownership.research.md) —
   task detail view: owner, location kind, changes/checkpoint availability (draft §4)
 - [Focused task detail view](research/2026-10-29.task-detail-view.research.md) —
@@ -492,22 +481,6 @@ why you are here.
   Claude/Codex hook registration, Codex pin, failure class, event, setting, rule list
 - [Bounded startup and recovery](research/2026-10-29.bounded-recovery.research.md) —
   start throttle location, one-resume rule, unknown outcome audit (draft bounded-recovery)
-
-- [Preferred models](specs/model-selection.spec.md)
-- [Task difficulty, executor routing and escalation](specs/task-difficulty.spec.md) — trivial tasks prefer
-  the local Strata account and Cursor `composer-2.5`; the executor chain and escalation follow the level.
-- [Task models](specs/task-models.spec.md) — pin a queued task's harness engine/model
-  and executor/model; narrows its leases, no fallback chain; read-only route
-  diagnostic (3.5)
-- [Model policy operation](runbooks/2026-10-17.model-selection.ref.md)
-- [Project agent images](runbooks/2026-10-17.project-agent-images.ref.md) —
-  base × tools × project layers, building and pointing a pool at one
-- [Validating Claude and Codex as executors](runbooks/2026-10-21.executor-layer-validation.ref.md) —
-  procedure, not yet run
-- [Reply fencing activation](runbooks/2026-10-24.reply-fencing-activation.ref.md) —
-  containment and manual activation of the cross-task reply fence
-- [Cursor executor fleet smoke](runbooks/2026-10-18.cursor-fleet-smoke.ref.md) —
-  completed parent verification of delegated `composer-2.5` (2026-10-18)
 
 ### Postmortems
 

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-18
-updated: 2026-12-09
+updated: 2026-12-29
 ---
 
 # Account usage
@@ -413,7 +413,7 @@ account lease and must preserve the document structure and JSON value types.
   (`argus-model-policy.json`) carries `executor_account_id`, the delegate POSTs
   directly. Otherwise it appends the same body (plus `task_id`, `attempt`,
   `account_id`, `role: "executor"`) as one JSON line to `argus-usage.jsonl` in
-  the agent group's mounted directory for the NanoClaw host to post (§3.9). The
+  the attempt's mounted directory for the worker to post (§3.9). The
   body is `{task_id, model, engine, role, measurement, input_tokens,
   output_tokens, cached_input_tokens, cost_usd, run_key, reason?}`, where
   `engine` is the executor CLI that ran. Credentials stay only in the
@@ -444,10 +444,10 @@ account lease and must preserve the document structure and JSON value types.
   `executor_account_provider`. The delegate always acts as role `executor`;
   `engine_account_id` is for a harness-side reporter.
 
-## 3.9 NanoClaw host relay (engine and executor)
+## 3.9 Worker relay (engine and executor)
 
 Agent containers hold no Argus token. Both roles append **untrusted** usage
-records to `argus-usage.jsonl` (same path in the group mount; 4 MiB cap per
+records to `argus-usage.jsonl` (same path in the attempt's mount; 4 MiB cap per
 file, further records dropped):
 
 - **Executor** (`engines/usage.mjs` via `argus-delegate.mjs`): one record per
@@ -455,8 +455,7 @@ file, further records dropped):
   `parseUsage`, `run_key` as in §3.8. When a direct POST is skipped
   (`usage_report.reason=no_api_env`), the relay line is still written when
   possible.
-- **Engine** (`overlays/harness-usage.ts`, patched into the agent runner's
-  `claude.ts` and `codex.ts` when present): one record per harness turn that
+- **Engine** (`apps/worker/src/argus_worker/sessions/usage.py`): one record per harness turn that
   spent tokens or explicitly failed to measure, `source: "harness"`,
   `role: "engine"`, `run_key` `h1:<task>:<attempt>:<engine>:<query>:<seq>`.
 
@@ -464,7 +463,7 @@ Each line is `{v:1, kind:"usage", source, role, task_id, attempt, account_id,
 payload}` where `account_id` in the file is the reporter's view; the host
 **never** trusts it for billing.
 
-On the host, `argus-usage-relay.ts` (installed into the NanoClaw channel) tails
+On the host, `apps/worker/src/argus_worker/relays/usage.py` tails
 the file for the claimed task:
 
 - Validates envelope, `task_id`, `attempt`, `role` and rebuilds the POST body
@@ -484,7 +483,7 @@ the file for the claimed task:
   through the same checks and post queue as the spool file. Its `run_key` is
   `n1:<task id>:<attempt>:engine:<turn>`, so a turn is posted once.
 - Provisional records (§3.8) have their own relay,
-  `argus-provisional-usage-relay.ts`, read with the shared fenced reader of
+  `apps/worker/src/argus_worker/relays/provisional_usage.py`, read with the shared fenced reader of
   [progress milestones](progress-milestones.spec.md) 3.3. It checks the task
   and attempt against the claim (other tasks are ignored), the account
   against the executor account the host holds, the `run_key` (`r1:<task
@@ -580,7 +579,7 @@ usage row of the same run, `null` when none ([spec](model-observability.spec.md)
   `0053_attempt_usage.sql` (rebuilds `account_usage`: nullable `account_id`,
   `attempt` backfilled from `task_attempts`, the `a1:` unique index). Core
   models in `argus_core.accounts`.
-- `accounts/service.py` (ingest, quota upsert, aggregation),
+- `accounts/service/` (ingest, quota upsert, aggregation),
   `accounts/quota_probe.py` (the probe and its loop), `accounts/quota_readers.py`
   (the Claude, Cursor and OpenRouter requests and parsers), routes, and the MCP tools
   `list_accounts` and `refresh_account_quota`.
@@ -588,11 +587,10 @@ usage row of the same run, `null` when none ([spec](model-observability.spec.md)
   has a snapshot.
 - Dashboard `views/Accounts.tsx`, plus `charts.tsx`, `providerIcons.tsx` and
   `usage.ts` (pure helpers, unit-tested).
-- NanoClaw side: `engines/usage.mjs`, `argus-delegate.mjs` (§3.8),
-  `argus-usage-relay.ts`, `overlays/harness-usage.ts`, `patch-harness-usage.py`,
-  wired by `install.sh` and the context keys pinned by `argus.ts` (§3.9).
+- Worker side: `engines/usage.mjs`, `argus-delegate.mjs` (§3.8), and in `apps/worker`
+  `relays/usage.py`, `sessions/usage.py` and the context keys pinned by `hooks.py` (§3.9).
 - Follow-ups:
-  - NanoClaw executors report Cursor pool exhaustion.
+    - Executors report Cursor pool exhaustion.
 
 ## Verification boundary
 
@@ -605,7 +603,5 @@ usage row of the same run, `null` when none ([spec](model-observability.spec.md)
   dashboard pieces run under jsdom.
 - Not verified: reads of the real Codex, Claude, Cursor (dashboard and Admin API;
   no Enterprise admin key exists in the account registry) and OpenRouter quota
-  endpoints and their current response shapes; the NanoClaw usage relays
-  (`integrations/nanoclaw/argus-usage-relay.test.ts` and `argus-provisional-usage-relay.test.ts` run
-  only inside a provisioned NanoClaw checkout, not by `make test`); the dashboard in a
+  endpoints and their current response shapes; the dashboard in a
   real browser; any production node.

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-21
-updated: 2026-12-08
+updated: 2026-12-29
 ---
 
 # Pre-merge independent review workflow
@@ -133,7 +133,7 @@ not itself a `code_review` child), `deliverable.check_complete` does not require
   reviewer or blocking gate reason.
 - `ClaimedTask` carries `independent_review_required`,
   `independent_review_approved_pr`, and `independent_review_approved_head`;
-  `readiness.decide_merge` and `argus-merge-auth.ts` (`taskMayMerge`) deny merge
+  `readiness.decide_merge` and `apps/worker/src/argus_worker/delivery.py` (`taskMayMerge`) deny merge
   when `independent_review_required` is true and no approval exists, while keeping
   all existing grants (`auto_merge`, `allow_merge`, `repository:write`,
   `prompt_trust`) unchanged.
@@ -318,7 +318,7 @@ sending the parent back for a full attempt.
 A reviewer's reply that a domain `422 validation_failed` refuses with a bounded `details`
 list is never lost: `result.data` failing the kind's schema (a finding without
 `description`, say), a finding id repeated within one result, or an artifact the reply
-lists but never uploaded. `details` holds at most 20 strings of 300 characters. The channel
+lists but never uploaded. `details` holds at most 20 strings of 300 characters. The worker
 stores the raw rejected reply as the artifact `rejected-result-attempt-N.txt` (at most
 64 KiB), shows the reviewer the reasons in its session and lets it deliver once more in the
 same attempt.
@@ -384,8 +384,8 @@ None.
   verification](review-finding-verification.spec.md)). `review_rounds.py` backs 3.8.
 - `packages/core/src/argus_core/tasks.py`, `delivery.py`: `ClaimedTask.independent_review_*`
   and `IndependentReviewSummary`.
-- `integrations/nanoclaw/argus-merge-auth.ts`, `gitea-api.mjs`, `argus-task.mjs`,
-  `argus.ts`, `patch-merge-auth-env.py`, `install.sh`.
+- `apps/worker/src/argus_worker/delivery.py`, `gitea-api.mjs`, `argus-task.mjs`,
+  `apps/worker/src/argus_worker/loop.py`.
 - Dashboard: `apps/dashboard/src/views/Tasks.tsx` (`hide_review_children`, review
   badge), `TaskReviews.tsx` (rounds), `api.ts`.
 - Regenerated `packages/api-client/openapi.json` and
@@ -397,7 +397,7 @@ None.
 
 - Commands:
   - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_review_fix.py apps/api/tests/test_pre_merge_independent_review.py apps/api/tests/test_review_settle.py apps/api/tests/test_merge_resume.py apps/api/tests/test_review_executor_ran.py apps/api/tests/test_review_policy.py apps/api/tests/test_review_finding_verification.py apps/api/tests/test_review_rounds_api.py apps/api/tests/test_delivery_dispatch.py apps/api/tests/test_delivery_ladder.py apps/api/tests/test_execution_routes.py apps/api/tests/test_settings.py apps/api/tests/test_task_deliverable.py apps/api/tests/test_task_readiness.py`
-  - `node --test packages/worker-tools/argus-task-merge.test.mjs integrations/nanoclaw/argus-merge-auth-env.test.mjs`
+  - `node --test packages/worker-tools/argus-task-merge.test.mjs`
   - `uv run ruff check` / `ruff format --check` / `uv run ty check`
   - `python3 scripts/check_specs.py && python3 scripts/validate_docs.py && python3 scripts/validate_language.py && python3 scripts/check_paths.py`
 - Verified: deterministic end-to-end pre-merge workflow against in-memory SQLite

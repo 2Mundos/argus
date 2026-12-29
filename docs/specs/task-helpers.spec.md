@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-02
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 
 # Task helpers (`argus-task`)
@@ -23,7 +23,7 @@ one call and returns a short, decided answer. Goals:
 - **Show waiting** on the dashboard, so a waiting task reads as waiting, not quiet.
 
 In scope: the `argus-task` CLI and its four commands, a file channel between the helper
-and the NanoClaw host (`.git/argus/` in the task workspace), the `waiting` progress
+and the worker (`.git/argus/` in the task workspace), the `waiting` progress
 milestone, and the task prompt line that points agents at the helper.
 
 Related: [Gitea helper](gitea-helper.spec.md), [GitHub
@@ -40,12 +40,12 @@ visibility](stall-visibility.spec.md), [task steering](task-steering.spec.md),
 - **No REST or MCP surface.** `pr-ready` and `ci-digest` are worker-only here (4).
 - **No approve, conflict resolution or merge outside a grant.** `pr-ready` and `wait` only
   report; `deliver` stops on a rebase conflict. Only `merge` (3.11) can merge, and only for
-  an attempt the channel issued a merge authorization for.
+  an attempt the worker issued a merge authorization for.
 - **No waiting on tasks.** A claimed task's dependencies have all `succeeded`
   ([task dependencies](task-dependencies.spec.md) 3.1), so there is nothing to wait for.
 - **No enforcement.** Agents are told to prefer the helper; nothing blocks the old way.
 - **No new credentials, service, table or loop in Argus.** The helper uses the existing
-  forge clients through the OneCLI proxy and never holds a token.
+  forge clients through the credential proxy and never holds a token.
 - **No format-specific CI parsers** in this version (3.5).
 
 # 3. Decisions Made
@@ -155,7 +155,7 @@ argus-task wait merge --pr N
 
 ## 3.4 The `.git/argus/` file channel
 
-The helper cannot reach Argus: the agent token stays on the NanoClaw host. The host and
+The helper cannot reach Argus: the agent token stays with the worker process on the host. The host and
 the helper talk through two files in `<task workspace>/.git/argus/` instead. Inside `.git`
 nothing can be committed, so no exclude rule is needed; the helper finds the directory
 with `git rev-parse --absolute-git-dir`, and outside a repository it runs without it.
@@ -376,7 +376,7 @@ to its repository, the repository section gains one line: prefer `argus-task` to
 and re-polling the forge helper, the four commands, exit codes 10, 11 and 12, and the
 shell timeout. Images built before this change have no `argus-task`, so the line says to
 check `command -v argus-task` first. The delivery-end sentence depends on the grant: a task
-the channel may authorize to merge (`taskMayMerge`) is told to finish with `argus-task merge
+the worker may authorize to merge (`taskMayMerge`) is told to finish with `argus-task merge
 --pr N` (exit 10 means run it again) and to complete only once the forge shows the PR merged;
 any other task is told `wait merge` only observes and never merges.
 
@@ -392,14 +392,12 @@ a worker's file as an artifact of the attempt it runs, with no orchestrator and 
 credential in the container. Before this, a worker's report or an `argus-delegate --out`
 file reached Argus only if the orchestrator read it from the worker, which it cannot.
 
-**Transport.** The container's agent group directory (the directory of
-`ARGUS_TASK_LOG_FILE`, `/workspace/agent`) is the file bridge the host channel already
-tails. `attach` reads the status file `argus-task-attach-status.json` (the channel offers
+**Transport.** The attempt's group directory (`ARGUS_TASK_BRIDGE_DIR`) is the file bridge the worker already tails. `attach` reads the status file `argus-task-attach-status.json` (the worker offers
 capability `artifact-attach`, protocol 1, for the claimed task and attempt, with its size
 limit), copies the file into `argus-task-attach-spool/<nonce>` while hashing the copy,
 appends one request line to `argus-task-attach.jsonl`, and polls
-`argus-task-attach-receipts.jsonl`. The channel
-(`integrations/nanoclaw/argus-attach-relay.ts`, started at claim, stopped when the attempt
+`argus-task-attach-receipts.jsonl`. The worker
+(`apps/worker/src/argus_worker/relays/attach.py`, started at claim, stopped when the attempt
 ends) opens only `spool/<nonce>` (never a path the worker names, no links, one hard link),
 hashes what it read, uploads with the host's token through the lease-holder upload,
 reads the artifact back and calls the server-side verify, and only then appends the
@@ -424,7 +422,7 @@ for engines whose sandbox lets the worker write under the group directory (the c
 `/tmp` and the workspace mount); for Codex read-only the narrowest fix is a Codex
 `workspace-write` profile whose only writable root is the attach spool, not yet built.
 
-**Receipt.** One JSON line, built by the channel from values it holds:
+**Receipt.** One JSON line, built by the worker from values it holds:
 `{stored, task_id, attempt, artifact_id, name, role, bytes, sha256, duplicate, renamed,
 request_id}`. `attach` prints it only after checking that task, attempt, request, size
 and SHA-256 are those of the file it sent. A failure prints no stdout and an
@@ -456,18 +454,18 @@ through `artifactName` (letters, digits, `.`, `_`, `-`, at most 200 characters).
 (`ARGUS_TASK_ATTACH_ROOTS`, else `ARGUS_DELEGATE_ROOTS`, else `/workspace`, so sibling
 directories and delegate `--out` directories are included); the final component is not a
 link, the real path is under a root and is not one of the bridge's files. The size limit is
-25 MiB, below the API's `ARGUS_ARTIFACT_MAX_BYTES` because the channel holds the bytes to
+25 MiB, below the API's `ARGUS_ARTIFACT_MAX_BYTES` because the worker holds the bytes to
 upload; the status file carries it. The file is hashed while it is copied and re-checked
 (size and mtime of the open handle) afterwards: a file that changed is `file_changed`, and
-the channel hashes the spooled copy again. At most 50 requests per attempt.
+the worker hashes the spooled copy again. At most 50 requests per attempt.
 
-**Ownership.** The channel serves a request only for the task and attempt it claimed and
+**Ownership.** The worker serves a request only for the task and attempt it claimed and
 only while that claim is current. Another task, another attempt, a late request after the
 attempt ended or completed, a malformed field or a wrong protocol gets an error receipt
 with its code and uploads nothing. A request whose `request_id` or `nonce` is not well
 formed is ignored.
 
-**Missing support.** The status file is absent when the channel predates this feature, no
+**Missing support.** The status file is absent when the worker predates this feature, no
 attempt is active, or the bridge files are not writable. `attach` then exits 1 with
 `prerequisite_missing` naming `artifact-attach` and the file it looked for, stores
 nothing and says not to ask the orchestrator to read worker-local files. It never reports
@@ -489,11 +487,11 @@ merge|squash|rebase] [--interval S] [--max S]` is the one step that merges, in o
 **Authorization.** An owner-authored `input.delivery.deny_merge: true` vetoes
 both grant paths, including conflicts (G7 regression;
 [authoring and containment](task-deliverable.spec.md#331-explicit-task-merge-denial)).
-The channel clears inherited authorization and forwards an explicit denial;
-worker-set grant flags cannot override that denial in the helper. Before any forge request it verifies the channel's per-attempt merge
+The worker clears inherited authorization and forwards an explicit denial;
+worker-set grant flags cannot override that denial in the helper. Before any forge request it verifies the worker's per-attempt merge
 authorization (`ARGUS_MERGE_AUTH_KEY`, `_TASK`, `_ATTEMPT` and the HMAC `ARGUS_MERGE_AUTHORIZED`,
 [GitHub repositories](github-repositories.spec.md) 3.4), the check `argus-github-api merge`
-makes. The channel mints it only for a task that may merge (`taskMayMerge`): `auto_merge` with
+makes. The worker mints it only for a task that may merge (`taskMayMerge`): `auto_merge` with
 deliverable `pr_merged`, or an orchestrator-authored `delivery.allow_merge`, plus
 `repository:write`. A missing, bare, forged, stale or other-attempt token ends the call with an
 error and no request; a `pr_open` or `pr_green` task, a read-only task and a worker-authored
@@ -558,9 +556,8 @@ completed from the container.
 limit of 200 000 bytes, tag limits), spool `argus-task-knowledge-spool/<nonce>`, requests
 `argus-task-knowledge.jsonl`, receipts `argus-task-knowledge-receipts.jsonl`. The body is
 the spooled file (from `--body-file`, under the allowed roots as for `attach`, or stdin);
-title, summary, tags, reason and project ride in the request line. The host (NanoClaw:
-`argus-knowledge-relay.ts` on the shared `argus-spool-relay.ts`; native worker:
-`relays/knowledge.py` on `relays/spool.py`) checks task, attempt, field bounds, UTF-8 and
+title, summary, tags, reason and project ride in the request line. The worker
+(`relays/knowledge.py` on the shared `relays/spool.py`) checks task, attempt, field bounds, UTF-8 and
 the SHA-256 of the spooled copy, then calls `POST /knowledge/pages` with the worker's own
 credentials, `sources: [{type: task, ref: <task id>}]`, `project` defaulting to the task's
 project and `reason` defaulting to a line naming the task. The write policy applies
@@ -577,10 +574,8 @@ same receipt and writes one page; at most 20 requests per attempt. A retryable A
 does not use up the allowance. No relaxation of the gate: a page written by another agent
 or before the claim does not count, and the refusal names this command.
 
-**Engines.** Every engine reaches it through `argus-task` on `PATH`; both hosts serve the
-bridge, so the native Python worker and NanoClaw behave alike. The `knowledge` deliverable
-rule in the task prompt (`argus.ts` and `delivery.py`) and the NanoClaw `KNOWLEDGE_GUIDANCE`
-name the command. No API, schema or MCP tool change: orchestrators keep `write_knowledge`.
+**Engines.** Every engine reaches it through `argus-task` on `PATH`. The `knowledge`
+deliverable rule in the task prompt (`delivery.py`) names the command. No API, schema or MCP tool change: orchestrators keep `write_knowledge`.
 
 ## 3.13 `commit` and bridged `deliver`: guarded git writes under read-only `.git`
 
@@ -746,8 +741,7 @@ for: name them from `.githooks/pre-push`.
   fallback, the pending exit and adoption, the wait cap, a forged receipt, an ended attempt,
   each file refusal, usage errors, missing support, stale, cross-task, late and malformed
   requests, a spool symlink and bytes that differ from the request, and every example in
-  `--help`. `tests/test_attach_packaging.py` pins the install, the image paths, the shared
-  file names and roles, and the guidance wording.
+  `--help`. 
 
 # 6. Implementation Consequences
 
@@ -758,29 +752,25 @@ for: name them from `.githooks/pre-push`.
   image, and the Radar project layer; the CI tools-layer smoke checks the binary.
 - `ProgressKind.WAITING` and its validation in `argus_core.tasks`; the OpenAPI client is
   regenerated; the dashboard renders it (`milestones.tsx`); MCP `report_progress` lists it.
-- NanoClaw channel: `argus-task-signals.ts` (marker, record reader, repost timing), called
-  from `deliverSteers` and the heartbeat in `argus.ts`; installed by `install.sh`.
-- `attach` (3.10): `argus-attach-relay.ts` (installed by `install.sh`), `startAttachRelay`
-  and `storeAttachment` in `argus.ts`, and `ATTACH_GUIDANCE` in the task prompt. No Argus
+- worker: `apps/worker/src/argus_worker/relays/task_signals.py` (marker, record reader, repost timing), wired in `hooks.py`.
+- `attach` (3.10): `apps/worker/src/argus_worker/relays/attach.py` wired in `hooks.py`. No Argus
   API, schema, MCP tool or tool-description change.
-- `knowledge write` (3.12): `argus-knowledge-relay.ts` and `argus-spool-relay.ts` (shared with
-  `argus-attach-relay.ts`, installed by `install.sh`), `startKnowledgeRelay` and `storeKnowledge`
-  in `argus.ts`; `relays/knowledge.py` and `relays/spool.py` wired in `hooks.py`;
-  `ArgusClient.write_knowledge`. Tests: `argus-task-knowledge.test.mjs`, `argus.test.ts`,
+- `knowledge write` (3.12): `apps/worker/src/argus_worker/relays/knowledge.py` and `apps/worker/src/argus_worker/relays/spool.py` (shared with
+  `relays/attach.py`), wired in `hooks.py`;
+  `ArgusClient.write_knowledge`. Tests: `argus-task-knowledge.test.mjs`, `apps/worker/tests/test_loop.py`,
   `test_relays_knowledge.py`, `test_task_deliverable.py`.
 - `claude-managed-settings.json` sets the Claude cap; `argus-delegate` drops it for
   other executors (`waitCapEnv`).
 - The repository section of the task prompt (3.9).
-- **Merged code is not a live rollout.** Running containers keep their image, and the
-  host channel changes with the next `install.sh`. Rollout is an image rebuild and a
-  channel install, a canary on one worker (`argus-task --help` lists `merge`, `pr-ready` and
+- **Merged code is not a live rollout.** Running containers keep their image. Rollout is an image
+  rebuild and a worker update, a canary on one worker (`argus-task --help` lists `merge`, `pr-ready` and
   `ci-digest` against an open PR, a `wait ci` that a steer interrupts, the `waiting`
   milestone on the task card), then recreating the remaining workers. Roll back by
   redeploying the previous image.
 
 ## Verification boundary
 
-- Commands: `make test` (runs `packages/worker-tools/argus-task.test.mjs`, `argus-task-merge.test.mjs`, `argus-task-attach.test.mjs` and `argus-task-signals.test.ts`); `uv run pytest -q -p no:cacheprovider integrations/nanoclaw/tests/test_attach_packaging.py`.
+- Command: `make test` (runs `packages/worker-tools/argus-task.test.mjs`, `argus-task-merge.test.mjs`, `argus-task-attach.test.mjs` and `apps/worker/tests/test_relays_task_signals.py`).
 - Verified: unit and fixture level with a fake forge, an injected clock and a fake store; the attach CLI runs against the real bridge with a fake store.
 - Verified for the repository hook (3.14): the direct path in `argus-task.test.mjs` on real
   temporary repositories (parity with what `git push` gives the same hook, failure, timeout,

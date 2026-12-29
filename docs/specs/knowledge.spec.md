@@ -1,7 +1,7 @@
 ---
-status: implemented
+status: partial
 created: 2026-10-14
-updated: 2026-12-14
+updated: 2026-12-29
 ---
 
 # Knowledge Spec
@@ -73,8 +73,8 @@ account and gets a task-scoped lease. The claim response carries it as
 `project_repository` (resolved in the same write transaction as the claim, from the
 project record else the one URL every pool allowlist agrees on; null when unknown
 and for `global`), so an edit reaches the next claim without restarting a worker or
-editing a pool. The channel prefers it over its pool map and scopes it to the task:
-it is the whole OneCLI allowlist for that task and is added to the helpers'
+editing a pool. The worker prefers it over its pool map and scopes it to the task:
+it is the whole repository allowlist for that task and is added to the helpers'
 `ARGUS_REPOSITORIES_JSON` only until the task releases its repository.
 **Automatic bootstrap.** Migration 0071 copies each existing project's URL from
 pool allowlists when every pool that names it agrees; new projects inherit on create
@@ -188,7 +188,7 @@ sources.
   `global`. Pages are pinned on the task (`TaskCreate.knowledge`) or on its kind
   (`TaskKind.default_knowledge`, e.g. the deploy runbook for every `deploy`
   task); kind pins merge with the task's own. References only, so the claim
-  stays small and the agent decides what to read. When the NanoClaw channel
+  stays small and the agent decides what to read. When the worker
   inlines page bodies into the worker prompt, they are untrusted DATA inside a
   length-framed JSON block ([prompt-data isolation](prompt-data-isolation.spec.md)),
   never trusted instructions.
@@ -201,7 +201,7 @@ sources.
 - MCP tools (`search_knowledge`, `get_knowledge_page`, `write_knowledge`) map
   onto these when the MCP endpoint lands.
 - **Workers in containers** hold no Argus credential. They write a page with
-  `argus-task knowledge write`, which the host (NanoClaw channel or native worker)
+  `argus-task knowledge write`, which the host (worker or native worker)
   turns into `POST /api/knowledge/pages` with the worker's own credentials, so the
   author is `agent:<id>` and the write policy applies as for any agent
   ([task helpers 3.12](task-helpers.spec.md)).
@@ -215,6 +215,12 @@ and the dashboard and rank after fresh pages, but are never hidden: omission
 would read as "nothing is known".
 
 # 4. Open Questions
+
+## Open items
+
+- **The worker does not pass the references on.** The claim returns `knowledge_refs`, but
+  `argus-worker` neither names them in the prompt nor inlines page bodies, so pinned pages
+  do not reach the agent. The renderer went with the NanoClaw channel.
 
 1. Page types and templates (runbook, decision record) once usage shows a need.
 

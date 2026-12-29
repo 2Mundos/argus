@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-26
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 
 # Settings
@@ -95,7 +95,7 @@ and a one-line description shown in the dashboard. The registry is served by
   engine, a chain replaces the global chain for that engine; anything not named is
   inherited. It is stored in `settings` and validated with the same rules.
 - The effective policy for a task is resolved at claim for the task's project and
-  sent in the claim payload (`model_policy`, `model_policy_revision`). The channel
+  sent in the claim payload (`model_policy`, `model_policy_revision`). The worker
   uses it instead of the host file and copies it to the workspace, so
   `argus-delegate` and the attempt evidence see the project's revision. The revision
   is computed over the effective (merged) policy.
@@ -155,7 +155,7 @@ different model**, with `different_provider` shown as "…from a different provi
 - **Result envelope.** The child's spec gives the exact COMPLETE shape: `data` with
   exactly `verdict`, `findings` and `head_sha`, given as the worker's
   final reply (the native worker has no `send_message` tool). A `code_review` completion whose `data` is absent but that carries those
-  keys at the top level (the channel forwards them as `envelope`) has them moved into
+  keys at the top level (the worker forwards them as `envelope`) has them moved into
   `data` and records `review.result_normalised`; no other kind takes an envelope, and a
   missing key is never invented. A `data` that fails the schema is a 422 whose details
   name the offending or missing keys and the expected keys.
@@ -324,18 +324,15 @@ Delivery has two layers. The global value is passed to each pool container at
 start as `ARGUS_GIT_AUTHOR_NAME`/`ARGUS_GIT_AUTHOR_EMAIL`; this pinned value is
 the fallback. At claim, the response carries `git_identity` (`{name, email}`):
 the effective project-over-global value for that task's project only, or `null`
-when neither scope is set. The NanoClaw worker puts it in its own process
-environment as those same two variables for the duration of that task, so the
-session container it spawns inherits it and it wins over the pool's pinned
-value, then restores the pool's value when the task ends. Nothing is written to
+when neither scope is set. The worker passes it to that task's session
+container as those same two variables, where it wins over the pool's pinned value. Nothing is written to
 git config, a file or the image, and another project's task never sees it. A
 task without an identity (`null`) leaves the pool value in force; if that is
 unset too, the worker's git refuses to commit or push
 ([worker lifecycle](worker-lifecycle.spec.md)). Changing a project override
 does not touch the global value or any other project, and resetting it
 (`DELETE`) restores inheritance. A change reaches tasks claimed after it; a
-running task keeps the identity it was claimed with. Other engines and runtimes
-that do not run the NanoClaw worker get no task-scoped identity and use only
+running task keeps the identity it was claimed with. Runtimes that do not run `argus-worker` get no task-scoped identity and use only
 their own pinned value.
 
 The Settings tab has a Git author card (global value, or the project override
@@ -352,7 +349,7 @@ Key `command_guard.enabled`, scopes `global` and `project`, boolean, default
 `true`. On keeps the Claude Code `PreToolUse` [command guard](command-guard.spec.md)
 active; off disables it for new attempts. A project value takes precedence over
 the global one. The claim carries the effective value as `command_guard_enabled`;
-the NanoClaw channel sets `ARGUS_COMMAND_GUARD=off` for that attempt when it is
+the worker sets `ARGUS_COMMAND_GUARD=off` for that attempt when it is
 false, so a change applies to attempts claimed afterwards.
 
 ## 3.10 Auto-merge
@@ -418,7 +415,7 @@ from the forge's name, from missing comments, from a workspace file or from task
 text; a project without a configured agentic review is simply `false`.
 
 The claim carries the effective value as `forge_agentic_review_required`. The
-NanoClaw channel turns it into the attempt's trusted policy, `ARGUS_FORGE_REVIEW=
+worker turns it into the attempt's trusted policy, `ARGUS_FORGE_REVIEW=
 required|off` in the worker host environment (forwarded to session shells like the
 git identity), and words the repository part of the task prompt from it:
 
@@ -464,8 +461,8 @@ review (3.5) gets no pull request until its reviewer approves the pushed head, s
 reviewer never reads code that is already open for merge.
 
 - **Claim.** The claim carries the value as `review_before_pr` for a code task whose
-  independent review is required, and for its `code_review` child. The NanoClaw
-  channel sets `ARGUS_REVIEW_BEFORE_PR=on|off` for the attempt and tells the worker
+  independent review is required, and for its `code_review` child. The
+  worker sets `ARGUS_REVIEW_BEFORE_PR=on|off` for the attempt and tells the worker
   not to open a PR itself.
 - **Deliver.** `argus-task deliver` still runs the pre-push checks and pushes
   `HEAD:refs/heads/<branch>`; a failing check pushes nothing. It does not open a PR
@@ -506,7 +503,7 @@ to the next prune or hourly sweep.
 Key `task_workspace.retain_days` (integer 0-365, default 7), scope `global` only: a
 project override is a `scope_not_allowed` 422. It is the number of days after a task is
 terminal before its live workspace is removed by [task workspace](task-workspace.spec.md)
-3.8, on nanoclaw instances and on native workers; 0 keeps every workspace. It is
+3.8; 0 keeps every workspace. It is
 separate from the preservation keys in 3.15. A change applies to the next hourly
 sweep.
 
@@ -535,8 +532,8 @@ and "close the loop" do not match. One matcher per language
   generated body (the result summary) matches, it opens nothing and blocks with
   `pr_open_failed` and the keyword in the detail.
 - At COMPLETE Argus reads no forge PR body. Where the worker reported one as
-  `data.pr_body` (NanoClaw), a match sends a non-fatal notice; the merge is the
-  human's. NanoClaw's "Closes #<n>" briefing and advisory
+  `data.pr_body`, a match sends a non-fatal notice; the merge is the
+  human's. The worker's "Closes #<n>" briefing and advisory
   ([task deliverable](task-deliverable.spec.md), Issue linkage) are replaced by "Refs #<n>"
   while the setting is on. PR titles and commit messages are not scanned.
 
@@ -578,10 +575,10 @@ Key `delivery.merge_queue`, scope `project` only: a global write is a
 
 # 6. Implementation Consequences
 
-- Migration `NNNN_settings.sql`: `settings` table.
+- Migration `0051_settings.sql`: `settings` table.
 - `settings` module: registry, validation, resolution; REST routes and MCP tools.
-- Claim payload gains `model_policy` and `model_policy_revision`; the NanoClaw
-  channel prefers them over `ARGUS_MODEL_POLICY_PATH`, which stays as a fallback for
+- Claim payload gains `model_policy` and `model_policy_revision`; the
+  worker prefers them over `ARGUS_MODEL_POLICY_PATH`, which stays as a fallback for
   older APIs.
 - Kind `code_review` registered with its result schema; completion path checks the
   setting and creates the review child; reviewer selection reads the effective

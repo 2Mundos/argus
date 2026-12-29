@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 
 # Worker Lifecycle and Task Coordination Spec
@@ -249,7 +249,7 @@ Large outputs are never stored in `result`; it holds artifact references (3.12).
   behaves exactly like the expiry it pre-empts, but keeps the worker's text as
   `error`. Once the reaper (or another claim) moved the task on, the fail gets
   the usual `409` (`not_claimed`, `not_assignee`, `stale_attempt`). The fail
-  event carries `reason` (`worker_fail` by default; the channel also sends
+  event carries `reason` (`worker_fail` by default; the worker also sends
   `channel_error` or `provider_failure` for failures it detects itself, and
   `quota` for a provider limit with no account left and `account_unavailable` for
   a lease or apply error that is not a limit; neither counts as a failure: see
@@ -679,7 +679,7 @@ as a managed pool of size 1 uses the same model: see
   (task, attempt) instead.
 - **Merge and review decisions on the task read.** `GET /api/tasks/{id}` carries
   three facts that decide whether the task can finish, so they are visible before
-  something fails. They are DECISIONS (what the channel and the gate will do), not
+  something fails. They are DECISIONS (what the worker and the gate will do), not
   hints:
   - `merge`: `authorized` and `may_merge` (authorized and `repository:write`, as
     `taskMayMerge`), with the inputs that decided it: `deliverable`, the effective
@@ -971,7 +971,7 @@ inbox. Chat notifications are a later, optional integration (single-node 3.5).
 | --- | --- | --- |
 | Progress notes | "tests written, fixing 2 failures" | `POST /tasks/{id}/progress` with a message and optional percent. Latest note on the task row, history in `events` (`task.progress`), shown live on the dashboard. A progress post is a worker write (3.3) and also renews the lease. Rate-limited per task (one per 10 s, `429` otherwise). |
 | Container log tail | last bytes of agent stdout/stderr | Bounded attempt-level artifact `stderr-tail` (3.12.1). Live streaming via `Target.logs` is unchanged and applies only while the container exists; the stored tail does not replace it. |
-| Artifacts | files, diffs, reports, transcripts | `POST /tasks/{id}/artifacts?attempt=&name=` with the raw body, by the lease holder, before completing; a completion that lists no id in `result.artifacts` gets the attempt's uploads ([task deliverable 3.4](task-deliverable.spec.md)). A worker without Argus credentials stores a report or delegate output with `argus-task attach`, which the channel uploads and verifies on its behalf and returns as a receipt ([task helpers 3.10](task-helpers.spec.md)). Stored under `/data/artifacts/tasks/<task_id>/<attempt>/<name>`, immutable, with size (`ARGUS_ARTIFACT_MAX_BYTES`, default 100 MB) and SHA-256 recorded. Bytes are staged to a temporary file outside the write transaction; a short transaction then checks the lease, records the row, and renames the file into place (single-node 3.4). |
+| Artifacts | files, diffs, reports, transcripts | `POST /tasks/{id}/artifacts?attempt=&name=` with the raw body, by the lease holder, before completing; a completion that lists no id in `result.artifacts` gets the attempt's uploads ([task deliverable 3.4](task-deliverable.spec.md)). A worker without Argus credentials stores a report or delegate output with `argus-task attach`, which the worker uploads and verifies on its behalf and returns as a receipt ([task helpers 3.10](task-helpers.spec.md)). Stored under `/data/artifacts/tasks/<task_id>/<attempt>/<name>`, immutable, with size (`ARGUS_ARTIFACT_MAX_BYTES`, default 100 MB) and SHA-256 recorded. Bytes are staged to a temporary file outside the write transaction; a short transaction then checks the lease, records the row, and renames the file into place (single-node 3.4). |
 | Attachments | orchestrator input or evidence | `POST /tasks/{id}/attachments` by an orchestrator or admin, no lease, task-level (attempt 0) ([MCP operations 3.2](mcp-operations.spec.md)). Readable by managers only unless attached with `worker_readable=true`; then any worker holding a lease grant on the task can list, read and verify it, list it in `GET /tasks/{id}/inputs` and post receipts (`POST /tasks/{id}/inputs/{artifact_id}/receipt`, attempt-fenced like progress). Never accepted in `result.artifacts`. A worker that materializes inputs advertises the `task-inputs` capability and feature ([task inputs](task-inputs.spec.md)). |
 
 ### 3.12.1 Stderr tail
@@ -1006,9 +1006,7 @@ inbox. Chat notifications are a later, optional integration (single-node 3.5).
   `error.slice(0, 2000)` on fail) are unchanged and out of scope.
 - **Redaction** runs before the cap, as today.
 - **Provider API error.** A generic failure notice ("The agent run failed") that
-  no quota pattern explains names the newest `api_error` that the group's Claude
-  transcripts (`data/v2-sessions/<group>/.claude-shared/projects/*/*.jsonl`, last
-  64 KiB of each) recorded since the claim: `(api: Claude API error <status>
+  no quota pattern explains names the newest `api_error` that the session's Claude transcripts (last 64 KiB of each) recorded since the claim: `(api: Claude API error <status>
   (<type>))`, in place of the `(log: …)` cause. Only the HTTP status and the
   provider's error type token are read, never message text. Without such a
   record the log cause applies as before. The internal orchestrator's chat

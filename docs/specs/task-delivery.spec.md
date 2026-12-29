@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-24
-updated: 2026-12-09
+updated: 2026-12-29
 ---
 
 # Task delivery
@@ -27,7 +27,7 @@ evidence call an orchestrator uses when working an inbox `review` row
   ([task continuation](task-continuation.spec.md) 3.1, 3.5). The projection itself
   changes no state; the one explicit writer is the reconciler of 3.7, which only
   closes a superseded merge question. Delivery and CI stay the
-  NanoClaw worker's job; Argus observes. The one place the projection gates
+  worker's job; Argus observes. The one place the projection gates
   anything is accepting a task whose [deliverable](task-deliverable.spec.md) is
   `pr_green` or `pr_merged`: the accept reads it first and is refused short of
   that level. The projection itself still decides nothing.
@@ -66,7 +66,7 @@ events, and the continuation's artifacts. **Only structured evidence binds:**
 
 The proof of a repository is the project's own `repository_url`
 ([knowledge](knowledge.spec.md) 3.1), else the pools' explicit
-`nanoclaw.repositories` map (project -> HTTPS owner/repository). A project that
+`worker.repositories` map (project -> HTTPS owner/repository). A project that
 pools disagree on, and has no record of its own, has none.
 Argus tasks are never assumed to live in Radar's repository. Restricting URLs to
 that allowlist also means the credential is never sent to a host from task text.
@@ -277,8 +277,7 @@ recorded for the worker and the review to settle.
 
 # 6. Implementation Consequences
 
-`decisions.merge_supersede` and its loop in `main.py` (3.7), the NanoClaw
-`close_evidence` phase rule, `argus_core.delivery` models (additive fields), `argus_api.tasks.delivery` (parser,
+`decisions.merge_supersede` and its loop in `main.py` (3.7), the `close_evidence` phase rule, `argus_core.delivery` models (additive fields), `argus_api.tasks.delivery` (parser,
 checker fetching PR + exact-head statuses/checks/optional protection/reviews,
 accept offer, checklist/authorization assembly), the REST route, the MCP tool
 description, `PrChecker` in app state, the dashboard `delivery.tsx` (show head,

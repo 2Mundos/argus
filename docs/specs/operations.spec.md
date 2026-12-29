@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-14
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 
 # Operations Spec
@@ -203,7 +203,7 @@ otherwise Argus refuses to start with a message that names the bad setting.
 - **Shed rule (Decision, changes the draft).** While claims are paused and free is
   still below refuse, shed at most one writer per `SHED_AFTER_S` period, the first
   `SHED_AFTER_S` after the pause. Shed is per container, which is per instance
-  (one agent per NanoClaw instance). The victim container is stopped and its
+  (one agent per worker instance). The victim container is stopped and its
   attempt ends `env_disk_full` (class `environment`): the task is `ready` again
   with `failures` unchanged, like a release, and an unshared account lease ends with
   it. The `disk.shed` event records the ranking basis. The other paused sessions
@@ -250,7 +250,7 @@ and resumes, as below; shed is under the band table.
 
 **Decision:** the API process owns the guard loop. Single node; it is one more
 asyncio task with a `LoopStats` record next to the cleanup loop (not registered in
-the readiness `loops` map). The NanoClaw host needs no loop. Measurement runs off
+the readiness `loops` map). The workers need no loop. Measurement runs off
 the event loop (`asyncio.to_thread`) and never while holding the DB writer; the
 claim path reads only the in-memory snapshot.
 
@@ -416,8 +416,7 @@ the `io` controller, and a busybox image (pulled by the test daemon, or
   survivor still frozen (no writes); resume above the resume edge with a real
   unpause, the pause cleared and progress again; and warn hysteresis with a
   second episode.
-- **Not covered by the run:** production thresholds on a real host disk; real
-  NanoClaw sessions (busybox stand-ins carry its labels); the systemd cgroup
+- **Not covered by the run:** production thresholds on a real host disk; real worker sessions (busybox stand-ins carry its labels); the systemd cgroup
   driver path (cgroupfs is used); the failed-measurement pause and stale
   snapshot; adoption after an API restart; remote daemons and Kubernetes.
 - **Unverified.** No real-runtime run has completed; CI runs only the unit tests
@@ -482,9 +481,8 @@ while paused; the API process owns the loop; the two draft changes (resume gated
 - CI gains manual jobs for the real-Docker and real-Kubernetes (kind) integration
   tests; the production image builds `sops` for both amd64 and arm64.
 - Quality CI builds `deploy/Dockerfile.api`, loads it, and smokes `/healthz`,
-  `/readyz`, and `/data/admin-token`; it also builds `deploy/nanoclaw-host` and
-  `examples/echo-worker`. The NanoClaw agent image stays a host build
-  (`provision.sh`). Operator quick-start: `deploy/compose.yaml` (README).
+  `/readyz`, and `/data/admin-token`; it also builds
+  `examples/echo-worker` and the worker agent image (`deploy/worker-agent`). Operator quick-start: `deploy/compose.yaml` (README).
 
 ## Verification boundary
 

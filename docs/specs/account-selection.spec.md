@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 
 # Global account selection
@@ -80,12 +80,12 @@ secret isolation, or sandbox/TLS restrictions.
 - **Pool and worker provider lists are retired.** Legacy pool/worker provider
   lists (`ARGUS_ACCOUNT_PROVIDERS`, `ARGUS_EXECUTOR_PROVIDERS`, and the retired
   NanoClaw equivalents) no longer exist in the schema, REST/MCP, or launcher.
-- **Engine, executor and model policy follow the leased account.** The channel
+- **Engine, executor and model policy follow the leased account.** The worker
   selects the harness from the engine account's provider. The executor lease is
   the best usable account for a delegated CLI across all runtime-supported
   providers; native providers share the engine's account, while a custom executor
   always requires its own issued executor lease and role-scoped secrets, even
-  beside a custom engine. The channel asks with `reuse_held` for native accounts: if
+  beside a custom engine. The worker asks with `reuse_held` for native accounts: if
   the best executor is the account the worker already holds as its engine (even
   at `max_leases`), Argus returns that engine lease unchanged, no second row and
   no extra slot, so a lower-priority executor (say Codex 0 beside a full Claude
@@ -119,30 +119,12 @@ secret isolation, or sandbox/TLS restrictions.
   Codex is no longer primary and Claude no longer the fixed executor; the
   executor is advisory and named only when it differs from the engine.
 
-- **Claude subscription auth across Claude Code's tool boundary.** Claude Code
-  removes `CLAUDE_CODE_OAUTH_TOKEN` from the environment of every process its
-  Bash tool starts (verified on 2.1.296 against a local mock API: the CLI itself
-  authenticates with it, its tool subprocess sees it `absent`, while
-  `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`, proxy and CA variables stay). So
-  `argus-delegate claude` run from the primary's Bash tool saw no credential and
-  exited 78 even though the gateway serves the account. Fix, with no real token
-  anywhere in the worker: the trusted host, which holds OneCLI's container config
-  for the agent group, writes a read-only stub
-  `/home/node/.config/argus/claude-gateway.json` (`version`, `provider`,
-  `variable`, `sentinel`, `proxy` as `host:port` without credentials, `ca`) **only
-  when OneCLI issued a `CLAUDE_CODE_OAUTH_TOKEN` sentinel for that group** (an
-  Anthropic account is assigned), the value passes the sentinel rule (opaque, no
-  whitespace, ≤256 chars; a `sk-ant-…` or >120-char value must name itself a
-  placeholder), a proxy and CA path are present and the API is not redirected
-  (`ANTHROPIC_BASE_URL`/`ANTHROPIC_UNIX_SOCKET`). `argus-delegate claude`, only
-  when it has no credential variable of its own, restores the variable for its
-  `claude` child after checking the stub (regular, small, not other-writable,
-  exact keys), the sentinel rule, that its `HTTPS_PROXY` is the recorded gateway
-  address, and that a CA file exists; any doubt leaves the environment as is and
-  the run fails `auth_missing` with a `gateway_stub` reason code. `authStatus`
-  stays strict, the stub path is fixed, nothing else is exported, the report gets
-  `auth_source: gateway_sentinel`, and no executor, model, sandbox or TLS setting
-  changes. No assignment, no stub.
+- **Claude subscription auth across Claude Code's tool boundary.** Claude Code removes
+  `CLAUDE_CODE_OAUTH_TOKEN` from the environment of every process its Bash tool starts, so
+  `argus-delegate claude` run from there sees no credential of its own. A paired Claude
+  executor therefore authenticates with its own executor lease, delivered to the delegate
+  separately from the harness's environment ([native worker](native-worker.spec.md) 3.15);
+  no real token reaches the container.
 
 - **Credential rotation.** An agent may update a credential only while it holds
   that account lease **and** the live claim named by the `task_id` and `attempt`
@@ -183,9 +165,9 @@ secret isolation, or sandbox/TLS restrictions.
     fenced on owner and attempt (an expired lease is accepted, as for `fail`); a
     repeat or a stale report is refused (409) and changes nothing, so it is
     idempotent. The same fence now guards `POST /accounts/{id}/exhausted` with
-    `task_id`/`attempt`. The pattern set is mirrored in
-    `integrations/nanoclaw/argus-accounts.ts` and both are tested against
-    `packages/core/tests/fixtures/quota-notices.json`.
+    `task_id`/`attempt`. The pattern set lives in
+    `packages/core/src/argus_core/quota.py`, which the API and the worker share, and is
+    tested against `packages/core/tests/fixtures/quota-notices.json`.
   - *Awaiting quota / pause in place.* `blocked` with `block_reason=awaiting_quota`
     remains for non-`steer` workers and for claim-time parking when nobody can
     lease (rows with the old `no_account` value are still read the same way).
@@ -194,7 +176,7 @@ secret isolation, or sandbox/TLS restrictions.
     read. `recover()` (reaper), a new or re-enabled account and a secrets reload
     clear `awaiting_quota` back to `ready` and wake `pause_reason = 'quota'`
     claims with an internal resume steer. A `ready` task nobody can lease for is
-    also marked: the channel calls `POST /accounts/awaiting-quota` (capabilities,
+    also marked: the worker calls `POST /accounts/awaiting-quota` (capabilities,
     runtime providers) when its lease fails with `no_account`; the endpoint
     refuses (409 `account_available`) while any account is usable, and only
     blocks tasks that worker could claim. A harness pin does not narrow this: a
@@ -209,7 +191,7 @@ secret isolation, or sandbox/TLS restrictions.
     nobody can serve now (no free slot and no idle agent holding a fitting lease)
     is parked as `awaiting_quota` by the claim, without bumping `attempt`; one an
     idle holder elsewhere can serve stays `ready` for it. A `FAIL` with reason
-    `quota` (the channel's "no usable provider account" give-back) parks the task
+    `quota` (the worker's "no usable provider account" give-back) parks the task
     the same way instead of requeueing it, so it no longer bounces between agents
     that cannot lease. Waking (`tasks.wake_waiting`) runs when a lease is released
     (task done, agent lost or recycled, explicit release; not when a lease is only
@@ -231,41 +213,18 @@ secret isolation, or sandbox/TLS restrictions.
     claim whose runtime adds a provider no live agent declared before wakes the
     waiting tasks (bounded as above) before choosing. With no declarations at all
     (older workers) every provider counts, as before.
-  - *Channel.* When a run ends, the channel treats as exhaustion: a quota notice,
-    a structured `providerFailure` `{provider:"claude", kind:"rate_limit",
-    resets_at?}` (anthropic account; fixed reason, never raw text), or the generic
-    "The agent run failed" notice plus a `Rate limit [..] (resets ..)` or
-    `You've hit your session|usage|weekly limit · resets ..` line in the agent log
-    tail. The log is read through the optional `agentLogTail` hook of the channel
-    config; the NanoClaw host does not provide it (the channel has no handle on
-    the agent's log, and the runner already emits the structured field), so it
-    gets the notice and structured cases.
-    Next to the `rate_limit` branch, a structured `providerFailure
-    {provider:"claude", kind:"auth_expired"}` on an `anthropic` account, mapped
-    from `assistant.error === "authentication_failed"`, records
-    `account.auth_rejected` for that account. It does not exhaust the account (no
-    cooldown); the reason is fixed, never raw text. Live emission of that SDK
-    value is unverified (see the Claude accounts spec, §3).
-  - *Runner.* The NanoClaw agent runner, as `install.sh` patches it, turns a
-    failed Claude turn whose result is exactly one
-    `^You('|’)ve hit your (session|usage|weekly) limit · resets .+$` line, or
-    that the SDK marked `rate_limit`, into that structured `providerFailure`
-    (`resets_at` only for a UTC clock time) with the generic notice text; no
-    other upstream text reaches the channel. The pinned runner has no
-    `providerFailure` plumbing; the patch adds the content field, the classifier
-    and the notice carrying it, so the signal does not depend on add-codex. The patch asserts its anchors in
-    NanoClaw's code, so upstream drift stops the install. On exhaustion it reports the account,
-    leases the next one, recycles the runtime and resends the task on the same
-    attempt, and it does not report a failure. If Argus itself recognised a
-    quota notice on `/fail` and switched the account, the channel drops its stale
-    account and recycles when it re-leases.
+- *Worker.* When a turn fails, `sessions/failures.py` reads the harness's own structured
+    output and treats as exhaustion only a recognised quota notice or a rate limit the CLI
+    marked as such (with `resets_at` only for a UTC clock time); the reason is bounded and
+    redacted. An expired login records `account.auth_rejected` for that account and is not a
+    quota cooldown.
   - *Codex usage limit.* The Codex app-server answers a spent plan with a
     structured error (`codexErrorInfo` `usageLimitExceeded`, `usage_limit_exceeded`)
     and the text `You've hit your usage limit. Upgrade to Plus … or try again at
     <date>.` (ASCII `'` or typographic `’`, optionally `Error:`-prefixed). It is a
-    quota like Claude's: the runner overlay `codex-usage-limit.ts` turns it into
+    quota like Claude's: `apps/worker/src/argus_worker/sessions/failures.py` turns it into
     `providerFailure {provider:"codex", kind:"rate_limit", notice?, reset_text?}`,
-    the channel and `argus_core.quota` classify the plain text and structured
+    the worker and `argus_core.quota` classify the plain text and structured
     JSON the same way (one shared fixture), and the *engine* account of that
     provider is exhausted, never the executor's.
   - *Reset provenance.* The reset is the provider's text. A time is kept only
@@ -282,7 +241,7 @@ secret isolation, or sandbox/TLS restrictions.
     `runtime_switch_failed` and `implementation`; only the first two rotate and
     only `implementation`/network failures follow the normal attempt policy.
     `network_unavailable` needs the notice itself to start with a network
-    error, after the runner's prefix, the channel's `<step> failed:` and a
+    error, after the runner's prefix, the worker's `<step> failed:` and a
     JavaScript error name; the same words later in the text (the work's own
     "Tests timed out", a log excerpt) are `implementation`.
   - *One eligibility rule.* `accounts/eligibility.py` `engine_pool` is the only
@@ -295,21 +254,19 @@ secret isolation, or sandbox/TLS restrictions.
     claim gate, like a disabled one.
   - *Safe boundary.* Rotation happens only with the old runtime stopped before
     the new writer: the switch is a lease bound to the live claim, never made in
-    `/exhausted` or `/fail`: the channel leases at the next claim, recycles the
-    runtime (confirmed exit), applies the account, and only then resends the task
+    `/exhausted` or `/fail`: the worker leases again, confirms the old session's exit, applies the account, and only then continues the task
     (`failures` unchanged), reporting `POST /engines/selected` with
     `task_id`/`attempt` to close the trail (`apply: applied`). If the
-    runtime cannot be stopped the channel posts `POST /tasks/{id}/fail`
+    runtime cannot be stopped the worker posts `POST /tasks/{id}/fail`
     `reason=runtime_switch_failed` (not a quota notice, so the old account's
     text is not re-judged against the new lease): Argus releases the engine
     lease, records `account.switch_failed`, and blocks the task with
     `block_reason=runtime_switch_failed` and `failover.apply=failed`. No
     attempt is spent, nothing is lost: the claim, checkout and WIP stay, and the
-    channel recycles before it claims again.
+    worker recycles before it claims again.
   - *Already exhausted.* A claim by an agent whose engine lease sits on an
     exhausted (reset ahead) or disabled account is refused `409
-    lease_account_unusable`; the channel drops that account, re-leases and
-    recycles the runtime, so a live runtime cannot keep accepting tasks on a
+    lease_account_unusable`; the worker drops that account and leases again, so a live session cannot keep accepting tasks on a
     spent credential.
   - *Trail.* Each switch is one `Failover` (task, attempt): `from_account`,
     `to_account`, `reason` (sanitized), `reason_code`, `reset_status`,
@@ -322,7 +279,7 @@ secret isolation, or sandbox/TLS restrictions.
     `exhausted_until`; an `exhausted` account past its reset is recovered on lease,
     never demoted. There is no priority editing.
   - *Visibility.* Every switch logs `account_failover {from,to,reason,task_id,
-    attempt}` on the API and the channel and records an `account.failover` event
+    attempt}` on the API and the worker and records an `account.failover` event
     (subject: the task; data `from`, `to`, `reason`, `attempt`). The Task view
     adds `serving_account` (id, name, provider; kept after the lease is released, see [model observability](model-observability.spec.md) 3.8), `failover` (`from_account`,
     `to_account`, `reason`, `at`, `attempt`) and `refill_at`, all derived from
@@ -331,16 +288,16 @@ secret isolation, or sandbox/TLS restrictions.
   - *Exclusivity.* Unchanged and tested under concurrency: one lease per agent
     and role, a task is claimed by one agent, and `max_leases` holds.
 - **Who reports exhaustion.** `POST /accounts/{id}/exhausted` takes the **agent
-  token of the engine that holds the lease**: the NanoClaw channel runs in the
+  token of the engine that holds the lease**: the worker runs in the
   host, registered as an agent, and reports with its own token (it also matches
   the lease holder, `not_leased` otherwise). Admin tokens get 403 and an unknown,
   revoked or ended agent's token gets 401 by design; a channel whose agent was
   ended (lost, left, re-registered) must re-register for a fresh token. Nothing in `authenticate` expires a live
   agent's token, so a 401 here means a stale registration, not a bug.
-- **Claude's own wording counts.** The channel and the API (`quota.py`, same
+- **Claude's own wording counts.** The worker and the API (`quota.py`, same
   shared fixture) recognise, for `anthropic` accounts, `Rate limit […]`,
   `Out of credits`, `Usage limit reached` and `You've hit your [session|usage|weekly ]limit`
-  (straight or curly apostrophe), and the channel a structured
+  (straight or curly apostrophe), and the worker a structured
   `{provider:"claude", kind:"rate_limit", resets_at?}`. The reset is
   `(resets <ISO>)` or `resets 2am (UTC)` / `resets 11:50pm (UTC)` (the next such
   UTC clock time, strictly after now: the transaction time on the API, an
@@ -393,7 +350,7 @@ Single-node spec applies: no new service, no migration (3.6 derives its Task
 fields from accounts, leases and events; the lease row's
 `providers` column is kept and now records the runtime capability list). No
 network calls inside a write transaction. Credentials are returned only in the
-lease response, are written only to the OneCLI vault, and never to logs, events,
+lease response or used by the credential proxy, and never written to logs, events,
 the model-policy snapshot or `argus-delegate` output.
 
 # 6. Implementation Consequences
@@ -406,16 +363,8 @@ the model-policy snapshot or `argus-delegate` output.
   `exhausted`, `earliest_reset`), `engines/router.py` and `routes.py`, `config.py`,
   `fleet/runtimes.py`, `fleet/templates.py`, `mcp_server.py`; OpenAPI and client
   types regenerated.
-- Rollout of the Claude sentinel stub needs two layers: the NanoClaw **host**
-  (`install.sh` adds `argus-claude-stub.ts` and wraps `onecli.ts`; rebuild and
-  restart the host) and the **agent image** (`argus-delegate.mjs`, via
-  `engines/install-engines.sh` and any project layer built on it). Running
-  containers keep their old mounts and delegate: recreate them.
-- `integrations/nanoclaw`: `argus.ts` (global leases, idle rebalance, held
-  accounts to the model policy), `argus-accounts.ts` (`runtimeProviders`),
-  `engines/` (policy context, delegate identity), `provision.sh`, README. Recreate
-  worker instances (and re-run `install.sh`) to pick the change up; no deployment
-  is part of this change.
+- `apps/worker`: `loop.py` (global leases, idle rebalance), `hooks.py` (policy context) and
+  `sessions/failures.py` (quota and auth classification).
 - Quota failover (3.6): `packages/core` `quota.py` (patterns), `tasks.py`
   (`Action.REQUEUE`, `ready → blocked`, `refill_at`, `serving_account`,
   `failover`), `accounts.py` (`AwaitingQuotaRequest/Result`); `apps/api`
@@ -423,15 +372,6 @@ the model-policy snapshot or `argus-delegate` output.
   `tasks/service.py` (`pause_for_quota`, `await_quota_ready`, `block`),
   `accounts/eligibility.py`, `tasks/routes.py`,
   `accounts/routes.py`; dashboard `failover.tsx`; OpenAPI and client regenerated.
-- Rollout: the channel change (`argus.ts`, `argus-accounts.ts`) needs the NanoClaw
-  **host rebuilt and restarted** (it loads the channel) and Argus upgraded first
-  (the channel calls `/accounts/awaiting-quota`; an older Argus answers 404, which
-  the channel logs and ignores). Provide `agentLogTail` from the host to enable the
-  log-derived case.
-- Claude quota block in the runner: `integrations/nanoclaw/overlays/claude-rate-limit.ts`
-  and `patch-claude-rate-limit.py` (run by `install.sh`). It lives in the agent
-  image: rerun `provision.sh` (README, "Updating an installed copy") and recreate
-  the worker instances.
 
 ## Verification boundary
 
@@ -443,6 +383,4 @@ the model-policy snapshot or `argus-delegate` output.
   and a fake clock, and the HTTP routes through a test client. They also match the
   quota patterns against recorded notice fixtures.
 - Not verified: leasing and failover against real Claude, Codex or other harness
-  CLIs and real quota notices; the NanoClaw channel and host changes
-  (`integrations/nanoclaw`), the Claude sentinel stub and the runner quota block
-  (no test in the commands above covers them); any deployed or production node.
+  CLIs and real quota notices; any deployed or production node.

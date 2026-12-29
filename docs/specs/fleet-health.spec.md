@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-11-14
+updated: 2026-12-29
 ---
 
 # Fleet health
@@ -95,7 +95,7 @@ and per task.
   after a vanished session is *observed* until the task is claimed again. Cohort:
   `task.fail` events in the window with `data.reason = session_lost` (failure class
   `session` only; `stalled` / `lease_expired` / other reasons are out). There is
-  **no death timestamp** in events: the channel fails after up to 90 s of a seen
+  **no death timestamp** in events: the worker fails after up to 90 s of a seen
   container being gone ([stall visibility](stall-visibility.spec.md) 3.1), and the
   fail's `at` is `observed_lost_at`. Fail and requeue are the same event when
   `data.to = ready` (latency fail→ready is always 0 by construction); recovery

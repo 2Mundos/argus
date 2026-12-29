@@ -1,7 +1,7 @@
 ---
-status: implemented
+status: partial
 created: 2026-11-01
-updated: 2026-12-03
+updated: 2026-12-29
 ---
 
 # Session resume: resume the same native conversation after an interruption
@@ -21,11 +21,11 @@ instead of a cold start. When that is not possible the claim behaves exactly as
 before. Pause-in-place needs no native-session handoff because the container
 stays up.
 
-The scope is `task_attempts.native_session` (migration `0066`),
+The API side is built: `task_attempts.native_session` (migration `0066`),
 `argus_api/tasks/quota_resume.py`, the `native_session` field of the `/fail` and
-`/exhausted` reports, `quota_resume` on the claim response, `POST
-/tasks/{id}/quota-resume`, the channel files `argus-quota-resume.ts` and
-`argus.ts`, and the spike scripts under `integrations/nanoclaw/scripts/`.
+`/exhausted` reports, `quota_resume` on the claim response and `POST
+/tasks/{id}/quota-resume`. The worker side is not (Open items), so today every attempt
+starts a new conversation.
 
 # 2. Non-Goals
 
@@ -54,15 +54,15 @@ took it. Both are null for attempts that ended any other way.
 
 ## 3.2 A quota pause or a confirmed session exit records it
 
-The channel reports `native_session` (`session_id`: 8-64 characters of
+The worker reports `native_session` (`session_id`: 8-64 characters of
 `[A-Za-z0-9_-]`, plus `engine`) on `/fail` and `/exhausted`. Argus keeps it when it
 itself classifies the report as a quota pause (in `fail_task` right after
 `pause_for_quota`, and in `exhausted` when no next account exists, `cause=quota`),
 and on `/fail` with reason `session_lost` (a confirmed container exit, `cause=
-session_lost`). The channel's heartbeat-reported session is kept for the other
+session_lost`). The worker's heartbeat-reported session is kept for the other
 eligible causes when the attempt ends that way (session continuity 3.4). A
 `worker_fail`, `context_overflow`, `env_oom`, `stalled` or `timeout` end keeps
-nothing, whatever the channel sent. The first write wins. The node is the caller's agent id,
+nothing, whatever the worker sent. The first write wins. The node is the caller's agent id,
 never a body field.
 
 ## 3.3 The claim offer
@@ -75,37 +75,23 @@ previous attempt is offered. The attempt counter and failure count are unchanged
 
 ## 3.4 Resume or fall back
 
-The channel decides in this order, and the first match is the fallback reason:
+The worker decides in this order, and the first match is the fallback reason:
 `other_node`, `other_engine`, `engine_unsupported` (only `anthropic` can resume),
 `not_available` (resume is off, 3.9), `unreadable` (the transcript is gone, empty,
-over 12 MiB, or older than 14 days by its first entry — the same caps the pinned
-runner uses to drop a continuation before logging `Resuming agent session`). A
-fallback is today's fresh session with the checkpoint restored.
+over 12 MiB, or older than 14 days by its first entry). A fallback is today's fresh
+session with the checkpoint restored.
 
-To resume, the channel makes the attempt's NanoClaw session start from the native
-id before its container exists. It resolves the attempt's per-thread session
-(`argus:<task>:<attempt>`), which creates the session row and its `outbound.db`, and
-writes the agent runner's continuation (`session_state`, key `continuation:claude`)
-to the offered id. At its first poll the runner resumes that Claude Code session
-from the group's `.claude-shared` transcripts, which every session of the group
-shares. The write happens only when the continuation is empty, there is no legacy
-`sdk_session_id`, and the session has not run (no `messages_out`, no
-`processing_ack`). Writing the same id again is a no-op that succeeds, so a retry
-is idempotent. Any other state, an unexpected table layout, a wiring that is not
-per-thread or a non-SQLite mailbox writes nothing and gives `resume_failed`.
-
-`resumed` is reported only when the transcript passes those runner resume checks
-and the continuation seed then succeeds. A seed alone is not a resume: the runner
-clears a missing, oversized or too-old transcript and starts fresh (4.1, 4.3), so
-those paths are `unreadable` / `resume_failed` and never `resumed`. A fresh
-conversation is never reported as a resume by the channel.
+To resume, the worker starts the attempt's Claude Code session from the offered id with
+that session's transcript in place. `resumed` is reported only when the transcript
+passes those checks and the session starts from it; any doubt is `resume_failed`. A
+fresh conversation is never reported as a resume. **Not built** (Open items).
 
 ## 3.5 One message, once
 
-On a resume the channel posts `POST /tasks/{id}/quota-resume` with the outcome
+On a resume the worker posts `POST /tasks/{id}/quota-resume` with the outcome
 (`resumed` or `fallback` plus a reason). The call is lease-fenced, marks the
 session used and records `task.quota_resume` once; it answers `{first: true}` only
-the first time. The channel sends the framed message only on `first: true`. The
+the first time. The worker sends the framed message only on `first: true`. The
 message uses the task-steering framing ([task steering](task-steering.spec.md)
 `renderSteer`), followed by the current task text, as one inbound message. The
 wording follows the offer's `cause`: "Your previous account hit a usage limit and
@@ -119,92 +105,52 @@ fallback also consumes the session.
 
 | Engine | Decision |
 | --- | --- |
-| Claude (`anthropic`) | Records, offers, and resumes by seeding the runner's continuation (3.4) when `ARGUS_QUOTA_RESUME=1`, after any eligible cause (3.1). |
+| Claude (`anthropic`) | Can record, be offered and resume, after any eligible cause (3.1), when `ARGUS_QUOTA_RESUME=1`. |
 | Codex | Unsupported. Nothing shows a thread resumes under another ChatGPT account. |
-| Cursor, Copilot, custom, local | Unsupported. The channel sends no session. |
+| Cursor, Copilot, custom, local | Unsupported. The worker sends no session. |
 
 ## 3.7 Observing the session id
 
-NanoClaw's own session id is not given to the channel (a chat `session_ref` is the
-thread). The Claude Code session id is visible on the host as the transcript
-filename `<id>.jsonl` under `.claude-shared/projects/<project>/` of the group's
-session directory. The channel takes it only when exactly one non-empty transcript
-was written since the claim; zero or several mean no session is recorded.
+The Claude Code session id is the transcript filename `<id>.jsonl` under the Claude
+home's `projects/<project>/`. The worker takes it only when exactly one non-empty
+transcript was written since the claim; zero or several mean no session is recorded.
 
 ## 3.8 Way back
 
-Not resuming is today's behaviour, so every failure mode degrades to it. Unsetting
-`ARGUS_QUOTA_RESUME` turns resume off at the next host start. There is nothing
-to undo: an offered session is used once or ignored, and a seeded session is an
-ordinary attempt session, closed like any other.
+Not resuming is today's behaviour, so every failure mode degrades to it. There is
+nothing to undo: an offered session is used once or ignored.
 
 ## 3.9 Opt-in
 
-Resume is off unless the host process sees `ARGUS_QUOTA_RESUME=1`; any other value
-is off. Off, every offer falls back with `not_available`, and recording and
-offering still happen. It stays opt-in until the operator procedure (Verification
-boundary, level 3) has passed on a disposable node.
+Resume is off unless the worker sees `ARGUS_QUOTA_RESUME=1`; any other value is off.
+Off, every offer falls back with `not_available`. It stays opt-in until the operator
+procedure (Verification boundary, level 3) has passed on a disposable node.
 
 # 4. Open Questions
 
+## Open items
+
+- **The worker side.** Observing and sending the session id (3.2, 3.7), the resume or
+  fallback decision (3.4), the one message (3.5) and the `ARGUS_QUOTA_RESUME` switch
+  (3.9) existed only in the removed NanoClaw worker. `argus-worker` sends no
+  `native_session` and never answers an offer.
+
 ## 4.1 Proven
 
-At the NanoClaw pin `8fbacc9`, with Claude Code 2.1.296 and the runner's
-claude-agent-sdk 0.3.296, against a local fake Messages API
-([spike](../research/2026-11-02.quota-resume-spike.research.md)):
-
-- `claude --resume <id>` keeps the id and resends the earlier turns. A fresh run does
-  not. An unknown id fails before any request, with an error that the runner's stale
-  session check matches.
-- The pinned runner, started on a new session directory whose `outbound.db` was
-  seeded by the shipped `seedClaudeContinuation`, logs `Resuming agent session
-  <id>`, keeps the id, and sends the first session's turns. An unseeded session
-  starts fresh. The seed is idempotent for the same id and refuses another one.
-- A seed whose transcript is gone is cleared by the runner.
+With Claude Code 2.1.296 against a local fake Messages API
+([spike](../research/2026-11-02.quota-resume-spike.research.md)): `claude --resume <id>`
+keeps the id and resends the earlier turns, a fresh run does not, and an unknown id
+fails before any request. The spike's seeding of a NanoClaw session no longer applies.
 
 ## 4.2 Not proven
 
-- **Real accounts.** The spike used a fake API and a placeholder key. Whether
-  Anthropic accepts a resumed conversation under a different account's credentials
-  has not been run (level 3).
-- **The production path end to end.** No real NanoClaw host has run `resolveSession`,
-  the seed and a container start together. The pieces were tested separately:
-  the channel with mocks, the runner outside a container.
-- **Validity cutoff.** The only check is that the transcript exists and is not
-  empty. The provider's retention of a conversation is unknown.
-- **Resume after `session_lost`.** The transcript outlives the container that wrote
-  it, and the seed and resume path is the same one proven for a quota pause, but
-  resuming a conversation whose session died (OOM, crash, host restart) has not
-  been run against a real provider or a disposable node. The opt-in gate (3.9) is
-  unchanged.
-- **A next account never recycles a live claim.** When the exhausted report names
-  a replacement account on an execution chain, Argus ends the attempt and the next
-  claim starts a new session, which may be offered a native session under 3.2
-  ([session continuity](session-continuity.spec.md) 3.5). The legacy mid-attempt
-  recycle and task-text re-send are gone. Across nodes a resume is unsupported
-  (see [task checkpoint](task-checkpoint.spec.md)).
+- **Real accounts.** Whether Anthropic accepts a resumed conversation under a different
+  account's credentials has not been run (level 3).
+- **Validity cutoff.** The provider's retention of a conversation is unknown.
+- **Resume after `session_lost`.** Resuming a conversation whose session died (OOM,
+  crash, host restart) has not been run against a real provider.
+- **Across nodes** a resume is unsupported (see [task checkpoint](task-checkpoint.spec.md)).
 - **Codex with another account.** Unverified, so unsupported (3.6).
-
-## 4.3 Risks
-
-- **Rotation after the report (closed for the known caps).** The channel applies the
-  runner's 12 MiB / 14-day caps before seeding and before reporting `resumed`, so a
-  transcript the runner would rotate is `unreadable`, not `resumed`. A custom
-  `CLAUDE_TRANSCRIPT_ROTATE_*` inside the container that is stricter than those
-  defaults is still unobserved on the host.
-- **Transcript gone at start.** If the transcript disappears between the check and the
-  container start, the runner clears the continuation, and that first batch, which
-  is the task message, is acknowledged without a model call. The attempt then waits
-  like any failed run (the "Not done yet" timeout in the NanoClaw README). The window
-  is the seconds between the seed and the first poll; Argus may already have recorded
-  `resumed` for that race.
-- **Note lost, resume kept.** If the seed succeeds but the take answers `first:
-  false` or fails, the session resumes without the note, and the task text arrives
-  as usual.
-- **Private layout.** The seed writes NanoClaw's container-owned mailbox, and only
-  before any container has run. It depends on the runner's `session_state` layout and
-  per-thread wiring; any change gives `resume_failed`. Re-check on every NanoClaw
-  pin bump (the spike script fails if the runner's mailbox paths move).
 
 # 5. Constraints
 
@@ -213,7 +159,7 @@ claude-agent-sdk 0.3.296, against a local fake Messages API
 - Writes use `Database.write()` and `tx.now`; no network call in a transaction.
 - The session id is not a secret, but it is recorded only with a node and engine,
   and the report validates its shape.
-- The channel adds no new required service.
+- The worker adds no new required service.
 
 # 6. Implementation Consequences
 
@@ -221,27 +167,19 @@ claude-agent-sdk 0.3.296, against a local fake Messages API
   `argus_core.tasks`; `make openapi` regenerates the contract.
 - Entry points: REST only. Routines and the orchestrator do not need it; an MCP
   tool would add nothing, because the claim is the only reader.
-- The channel's seed is `seedClaudeContinuation` (`argus-quota-resume.ts`) and the
-  host wiring `resumeClaudeSessionFromEnv` (`argus.ts`), installed only by
-  `quotaResumeFromEnv`. The draft is superseded by this spec.
+- The worker side is not built (Open items).
 
 ## Verification boundary
 
 1. **Fake and unit (done).** `uv run pytest apps/api/tests/test_account_failover.py`
    (record on a quota pause and on a confirmed session exit, counters, offer,
    take-once, lease fence, fallback consumes).
-   Vitest `argus-quota-resume.test.ts` (decision, seed, host wiring, gate) and
-   `argus-accounts.test.ts` (the channel flow: seed, note once, crash and re-claim,
-   stale lease, every fallback, `resume_failed`), inside a NanoClaw checkout via
-   `provision.sh check`.
-2. **Disposable runtime (done).** `integrations/nanoclaw/scripts/quota-resume-spike.sh`
-   runs the real `claude` CLI and a scratch copy of the pinned runner against
-   `scripts/fake-anthropic.mjs` in a temp dir, with no credentials (4.1). It prints
-   ids, booleans and counts only.
-3. **Real two accounts (not done).** The operator runs it, on a disposable node:
+2. **Disposable runtime (done, 2026-11-02).** The [spike](../research/2026-11-02.quota-resume-spike.research.md)
+   ran the real `claude` CLI against a fake Messages API, with no credentials (4.1).
+3. **Real two accounts (not done; needs the worker side first).** The operator runs it, on a disposable node:
    1. Use a disposable node and a test repository, with two disposable Claude
       accounts A and B in the pool, A preferred, and `ARGUS_QUOTA_RESUME=1` in the
-      pool's `env`. Credentials stay in the gateway; nothing is pasted into chat or
+      pool's `env`. Credentials stay in Argus; nothing is pasted into chat or
       logs.
    2. Create a task that asks the agent to remember a random marker and reply,
       then wait for a second message.

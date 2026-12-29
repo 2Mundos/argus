@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-30
-updated: 2026-12-22
+updated: 2026-12-29
 ---
 
 # Internal Orchestrator
@@ -227,7 +227,7 @@ Getting a first account, worker and orchestrator is the
   A notice already queued is not duplicated; once that notice is claimed, the next
   such decision queues another. Audience `human` does not wake it. If Updates
   already holds 20 queued messages, the decision still opens and the notice is
-  skipped. The channel frames that `system` message as a server notice.
+  skipped. The worker frames that `system` message as a server notice.
 - **Inbox sweep.** Not everything the inbox shows is a decision, and a decision can
   open while the orchestrator is off or Updates is full. Each time the orchestrator
   starts a chat long-poll, Argus queues one notice (`source: sweep`, a row count,
@@ -281,7 +281,7 @@ Getting a first account, worker and orchestrator is the
 
 ## 3.7 Spend
 
-- The channel reports token usage per turn, as attempts do
+- The worker reports token usage per turn, as attempts do
   ([task cost](task-cost.spec.md)); Argus prices it with the same price table and
   unpriced-model handling, attributed to the conversation (or Updates), never to a
   project's task costs.

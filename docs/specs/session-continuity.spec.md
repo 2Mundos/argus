@@ -1,7 +1,7 @@
 ---
-status: implemented
+status: partial
 created: 2026-11-30
-updated: 2026-12-24
+updated: 2026-12-29
 ---
 
 # Session continuity: one attempt stays one session
@@ -10,7 +10,7 @@ updated: 2026-12-24
 
 Today a task attempt ends on a provider quota notice, an `ASK` or `ASSIST`, or a
 mid-attempt account switch. The next claim bumps `attempt`, starts a new
-NanoClaw session (`argus:<task>:<attempt>`), and rebuilds context from the
+session (`argus:<task>:<attempt>`), and rebuilds context from the
 [continuation](task-continuation.spec.md) contract, the
 [checkpoint](task-checkpoint.spec.md), and, in two narrow cases, a Claude
 session id ([quota resume](quota-resume.spec.md)). Live context is discarded
@@ -76,7 +76,7 @@ with a live attempt. Implementing this rewrites the matching sections of
 
 `attempt` increments only when a new worker process is claimed. It stays the
 write fence: a stale holder still gets `409 stale_attempt`. Pausing in place
-does not increment `attempt`, does not close the NanoClaw session, and does not
+does not increment `attempt`, does not close the session, and does not
 change the thread id.
 
 The session id for the claim remains `argus:<task>:<attempt>`. Because the
@@ -176,16 +176,13 @@ server inside the clearing transaction. They bypass `ManagerDep`, the 10-pending
 manager cap, and the 1/s steer rate limit so a busy steer queue can never block
 waking a paused attempt.
 
-**Channel keep-open contract:**
+**Worker keep-open contract:**
 
 `POST /tasks/{id}/ask`, `POST /accounts/{id}/exhausted`, and quota-classified
 `POST /tasks/{id}/fail` return `paused: true` and `pause_reason` when the claim
-stays held in place. On `paused: true`, the NanoClaw channel stays inside
-`runTask` (does not call `finishTask()`, does not close the session container,
-does not record a final harness outcome, and keeps heartbeating to receive the
+stays held in place. On `paused: true`, the worker keeps the attempt open (does not close the session container, does not record a final harness outcome, and keeps heartbeating to receive the
 resume steer). A repeated `ASK`/`ASSIST` while the claim is paused answers
-`409 already_paused`; the channel treats it exactly like `paused: true` and stays
-inside `runTask`. The channel ends a paused attempt locally only when Argus ended the
+`409 already_paused`; the worker treats it exactly like `paused: true`. The worker ends a paused attempt locally only when Argus ended the
 claim (heartbeat lease rejection, release, expiry) or the session is confirmed gone;
 any other `409` code that means the claim is lost (`stale_attempt`, `not_assignee`,
 `not_claimed`) still ends it, and `already_answered` still gets its nudge.
@@ -220,9 +217,10 @@ attempt and is eligible for native resume under 3.4.
 
 ## 3.4 Resume after a dead or replaced process
 
-To support resume even when the server ends an attempt (agent `lost`, operator
-release/terminate, `stalled`, `timeout`) without the channel calling `/fail`,
-the NanoClaw channel reports the observed `native_session` (`{session_id,
+**The worker half of this section is not built** (Open items). To support resume even when
+the server ends an attempt (agent `lost`, operator
+release/terminate, `stalled`, `timeout`) without the worker calling `/fail`,
+the worker reports the observed `native_session` (`{session_id,
 engine}`) proactively on heartbeat per lease once the attempt's single non-empty
 transcript file appears, in addition to `/fail`, `/complete`, `/block`, and
 `/exhausted`. The server stores it on `task_attempts.native_session` (first
@@ -243,14 +241,14 @@ when all of these hold:
   existing 12 MiB / 14-day readability caps ([quota resume](quota-resume.spec.md)
   3.4).
 
-When offered and accepted, the channel seeds that session before container start
+When offered and accepted, the worker seeds that session before container start
 and sends one framed resume message whose lead sentence matches the widened
 `cause` (`session_lost`, `agent_ended`, `released`, `review_rejected`, `quota`,
 `auth_expired`). Anything else starts a fresh session on the restored checkpoint
 and the continuation contract.
 
-The offer stays opt-in (`ARGUS_QUOTA_RESUME=1`) until this spec is implemented
-and real-provider verification passes.
+The offer stays opt-in (`ARGUS_QUOTA_RESUME=1`) until the worker half is built and
+real-provider verification passes.
 
 ## 3.5 Fleet changes wait for a claim boundary
 
@@ -258,8 +256,7 @@ Account rebalance (`REBALANCE_MS`), harness-model selection, and project- or
 pool-image updates apply only when the agent holds no claim (most already
 evaluate at claim time; this spec makes it an invariant). A live claim is never
 recycled, never re-sent the full task text, and never switched to another
-account in place. The legacy mid-attempt account-switch `recycleRuntime` and
-`MAX_RESENDS` replay loop in `handleFailure` is removed.
+account in place.
 
 Because a paused claim is still a claimed task, scale-down, `drain`, and
 `recycle` without `requeue: true` wait until the attempt finishes (or an
@@ -297,7 +294,14 @@ remains running.
 
 # 4. Open Questions
 
-None. Which engines can seed a native transcript is a runtime constraint (3.7),
+## Open items
+
+- **Native resume (3.4).** `argus-worker` reports no `native_session` and starts no
+  session from an offered one ([quota resume](quota-resume.spec.md) Open items), so an
+  attempt after a dead or replaced process starts fresh on the restored checkpoint.
+  Pause in place (3.1, 3.2) is built.
+
+Which engines can seed a native transcript is a runtime constraint (3.7),
 not an open product choice.
 
 # 5. Constraints
@@ -338,7 +342,7 @@ not an open product choice.
     continuation + Clarifications, clears the pause, shifts `timeout_at`, and
     writes an internal answer steer; attempt-ending transitions with an open
     `QUESTION` move the task to `blocked` instead of `ready`.
-  - `accounts/service.py`: `accounts.recover` (plus admin re-enable and secrets
+  - `accounts/service/`: `accounts.recover` (plus admin re-enable and secrets
     reload) clears `pause_reason = 'quota'` for claims waiting on the recovered
     `pause_account_id`, shifts `timeout_at`, and writes an internal quota-clear
     steer.
@@ -354,12 +358,9 @@ not an open product choice.
   link to the open decision for `ask`) on the claimed task next to the
   blocked-reason line, and reflect paused claims on the worker rail. Clearing
   uses existing answer, release, and terminate actions.
-- **NanoClaw channel & `argus-delegate`:** Stay inside `runTask` on `paused:
-  true` responses; report `native_session` on heartbeat and `/complete` /
-  `/block`; widen `argus-quota-resume.ts` cause wording; remove the legacy
-  mid-attempt account-switch `recycleRuntime` + `MAX_RESENDS` loop; enforce
-  no concurrent second executor process and no mid-attempt executor/model switch
-  in `argus-delegate`.
+- **Worker and `argus-delegate`:** keep the attempt open on `paused: true`; no
+  concurrent second executor process and no mid-attempt executor/model switch in
+  `argus-delegate`. Reporting `native_session` is not built (Open items).
 - **Living specs:** On implementation, rewrite the matching sections of the
   specs listed in section 1 so they match this contract.
 

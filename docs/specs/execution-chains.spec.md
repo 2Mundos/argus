@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-17
-updated: 2026-12-23
+updated: 2026-12-29
 ---
 
 # Execution chains
@@ -17,13 +17,13 @@ never the Cartesian product of independent harness and executor rankings.
 This is the owning contract for replacing the legacy routing described in
 [task difficulty](task-difficulty.spec.md), [settings](settings.spec.md) and
 [task models](task-models.spec.md). The opt-in policy now runs through settings,
-atomic claim admission, durable traversal, NanoClaw model application and the
+atomic claim admission, durable traversal, worker model application and the
 Setup editor. Unconfigured difficulties retain the legacy path unchanged.
 No existing account, capacity, model server or live setting is migrated.
 
 Scope: typed policy, global/project inheritance, capability validation, account
 reservation, claim fencing, persisted fallback, REST/MCP, Setup, diagnostics,
-NanoClaw prompts and model selection. A local direct route is one instance of
+worker prompts and model selection. A local direct route is one instance of
 this model, not a special difficulty rule. A paid fallback exists only if the
 operator explicitly includes an alternative that uses it.
 
@@ -172,7 +172,7 @@ or executor-only and disables an executor option with its reason.
 
 “Target” is a required adapter conformance test, **not a claim of shipped chain
 support or model tool-use quality**. The current empty-executor path is generic
-in `argus.ts`; the separate A/B experiment explicitly supports only Claude on
+in `apps/worker/src/argus_worker/loop.py`; the separate A/B experiment explicitly supports only Claude on
 Anthropic. Its eligibility must not be reused to silently exclude local direct
 routes or to claim all providers are verified. Do not enable its env flags.
 
@@ -251,7 +251,7 @@ authorization, installed CLI readiness or successful model tool calling.
 
 A shared API service resolves the route for claim, lease, availability, waking,
 quota/failure handling and read-only diagnostics. No second resolver lives in
-MCP, the browser or the channel. Resolve restrictions and capability support
+MCP, the browser or the worker. Resolve restrictions and capability support
 before reserving anything. Evaluate alternatives in configured order starting
 at the persisted cursor; do not rank accounts outside their exact selectors.
 
@@ -295,11 +295,11 @@ Account credentials/endpoints stay exclusively in existing lease delivery.
 
 The generation and task/attempt/agent fence apply to lease, model-selection and
 transition reports. Stale or duplicate reports cannot release a newer tuple or
-advance twice. Before starting execution the channel acknowledges that exact
+advance twice. Before starting execution the worker acknowledges that exact
 contract/generation (`action: "applied"`), which still refuses with `409`
 `execution_lease_missing` if the tuple is no longer owned. A channel without
 support must refuse it, not run legacy. When credential application fails on a
-claimed execution-chain tuple, the channel never issues a blanket
+claimed execution-chain tuple, the worker never issues a blanket
 `/accounts/release`; it preserves the reserved tuple for the fenced
 `action: "advance"` (naming `failed_role` and classified `reason`, e.g.
 `auth_expired` for expired/rejected credentials), and falls back to a sanitized
@@ -310,8 +310,7 @@ only any still-active lease of that exact tuple, increments generation, and
 fails the attempt with transient reason `execution_lease_missing` rather than
 leaving the task claimed.
 
-The advance may carry `detail`: the underlying error the channel saw (for example
-`OneCLI GET /agents failed: 401 error`), redacted and at most 300 characters.
+The advance may carry `detail`: the underlying error the worker saw, redacted and at most 300 characters.
 It never selects a route. The server puts it in the requeue/pause progress
 message, in the `error`/`detail` of the route event and in the `/fail` error
 text, so an operator sees the cause behind a generic `provider_unavailable`.
@@ -487,10 +486,8 @@ it; Setup renders from it.
 
 Sources: claude-code 2.1.296 (`--effort`, per-model support functions), Claude
 Agent SDK 0.3.296 (`EffortLevel`), codex-cli 0.162.1 (bundled model catalogue
-`supported_reasoning_levels`), the NanoClaw agent-runner's `normalizeCodexEffort`
-(none, minimal, low, medium, high, xhigh), copilot 1.0.105 (`--reasoning-effort`),
-agy 1.5.12 (`--effort` and `agy models`), cursor-agent 2026.10.16 and the pinned NanoClaw host, whose `container_configs`
-row has an `effort` column written to `container.json`. All from help text,
+`supported_reasoning_levels`), copilot 1.0.105 (`--reasoning-effort`),
+agy 1.5.12 (`--effort` and `agy models`), cursor-agent 2026.10.16. All from help text,
 type definitions and static inspection; no inference was run.
 
 Model rules match the canonical model ID (lowercase, trailing `-YYYYMMDD`
@@ -549,8 +546,8 @@ capabilities and conformance tests. They are not implicit behavior in version 1.
 # 6. Implementation Consequences
 
 This exceeds a safe local-only patch: current engine admission lives in
-`tasks/engine.py` and `accounts/service.py`, executor acquisition happens later
-in the NanoClaw channel, and `model-policy.mjs` selects models independently.
+`tasks/engine.py` and `accounts/service/`, executor acquisition happens later
+in the worker, and `model-policy.mjs` selects models independently.
 These boundaries must change coherently; shipping one new dropdown first would
 promise strictness the runtime cannot deliver.
 
@@ -573,7 +570,7 @@ Publication and live activation are separate from their local verification.
    project inheritance/reset, env locks, task-pin bypass, provider restrictions,
    account deletion/role changes, diagnostics redaction and no network writes.
    Expose capability/preview data before allowing execution admission.
-3. **Atomic reservation.** Extend `accounts/service.py`, `tasks/engine.py`,
+3. **Atomic reservation.** Extend `accounts/service/`, `tasks/engine.py`,
    `tasks/claim.py`, and attempt snapshots. Add a savepoint-safe tuple selection
    path; retain legacy code when no explicit chain applies. Test competing claims,
    full second account rollback, held-engine mismatch, native reuse, custom
@@ -588,16 +585,11 @@ Publication and live activation are separate from their local verification.
    wake, post-start quota, ordinary failure, guard denial and difficulty
    escalation. Extend reaper/waking and manager retry/unblock reset together.
    All state transitions use the slice-2 resolver and slice-3 tuple path.
-5. **NanoClaw execution and model selection.** Extend
-   `integrations/nanoclaw/{argus.ts,argus-accounts.ts,model-policy.mjs,argus-delegate.mjs}`.
-   Use the exact execution snapshot, never `executorFirst` or account-ranked
-   model selection on this path. Extend `argus-accounts.test.ts`, `argus.test.ts`,
-   `argus-models.test.mjs` and the delegate tests: mixed paired→single and
-   single→paired transitions, local direct without executor calls/probes, native
-   direct adapters, custom bridge model, OpenCode/custom separate scoped lease,
-   restart/stop handoff, fixed model after ordinary retry, and old-worker refusal.
-   Keep experiment code and flags untouched; add conformance fixtures for every
-   advertised capability before exposing it as supported.
+5. **Worker execution and model selection.** `apps/worker` (`loop.py`, `sessions/paired.py`)
+   and `argus-delegate.mjs` use the exact execution snapshot, never account-ranked model
+   selection on this path: mixed paired→single and single→paired transitions, local direct
+   without executor calls or probes, custom bridge model, OpenCode/custom separate scoped
+   lease, restart/stop handoff, fixed model after ordinary retry, and old-worker refusal.
 6. **Dashboard editing and evidence.** Extend
    `apps/dashboard/src/{settings.ts,models.ts,views/Settings.tsx,views/ModelPreferences.tsx}`;
    create `views/ExecutionChains.tsx` and its existing-style component tests.
@@ -609,7 +601,7 @@ Publication and live activation are separate from their local verification.
    screenshots; do not require preview credentials.
 7. **Compatibility and acceptance gate.** Regenerate clients with `make openapi`;
    extend legacy routing/pins/quota/security tests instead of rewriting shipped
-   migrations. Run core/API tests plus provisioned NanoClaw integration tests,
+   migrations. Run core, API and worker tests,
    `make format`, `make lint`, `make typecheck`, `make check`, and `make build`.
    If MCP descriptions/schema change, record `make tool-tokens` before/after.
    Update affected living specs to implemented only after evidence. Keep live
@@ -631,16 +623,14 @@ Publication and live activation are separate from their local verification.
   stale/duplicate transitions cannot release or advance a newer selection.
   Reset increments generation rather than deleting its identity. Failed stops
   block and retain explicit tuple capacity until confirmed stop or reaping.
-- NanoClaw consumes the reserved leases without account ranking, fixes harness
-  and delegate models from the snapshot, refuses unsupported contracts and stops
-  before advancing. Single mode performs no executor lease/probe. The independent
-  single-layer experiment remains disabled/unmodified in behavior.
+- The worker consumes the reserved leases without account ranking, fixes harness and
+  delegate models from the snapshot, refuses unsupported contracts and stops before
+  advancing. Single mode performs no executor lease or probe.
 - Workers declare `execution-chains-v1` plus each installed adapter capability ID
   from `GET /api/engines` in their existing capabilities registration/claim. These
   declarations are operator/runtime evidence, not inferred from account presence
   or model/recycle callbacks. An old installation with no such declaration stays
-  legacy-only. Do not declare an adapter whose CLI is not installed. The native worker
-  proves Agy and Muse in its agent image before it declares them
+  legacy-only. Do not declare an adapter whose CLI is not installed. The worker proves Agy and Muse in its agent image before it declares them
   ([native worker](native-worker.spec.md) 3.14).
 - Setup Settings exposes all four difficulties at global/project scope. Ordered
   cards edit whole alternatives; scoped Save never materializes inherited lists.
@@ -649,20 +639,17 @@ Publication and live activation are separate from their local verification.
 - Local tests use disposable databases, memory secrets, fake workers, fake CLIs
   and a fixture browser API. They cover all four difficulties, both mixed-mode
   orders across database reopen, exact tuple rollback/reuse/capacity, generation
-  fencing, reset, model freezing, pins/locks and no-executor calls. Repository,
-  provisioned NanoClaw and delegate suites must be green for publication.
-- Effort (3.8): core, settings, snapshot and fallback tests, delegate argv tests
-  and NanoClaw container-config tests check the configured level and the exact
+  fencing, reset, model freezing, pins/locks and no-executor calls.
+- Effort (3.8): core, settings, snapshot and fallback tests and delegate argv tests check the configured level and the exact
   constructed invocation. Whether a provider honours a level is not verified.
 - Real-provider inference, installed production CLI readiness, gateway grants,
   deployment and live activation remain separately authorized operator work.
   No local test proves endpoint reachability or model tool-use quality. No live
   account, setting, model, service, image or capacity is changed here.
 
-## Copilot entries end with NanoClaw
+## Copilot entries
 
 A chain entry whose harness or executor uses `copilot` saves, and the settings
-response adds a `warnings` line naming the difficulty, entry and role
-(`difficulties/hard/pair/executor: copilot ends with NanoClaw (Phase 6)`).
-The dashboard editor shows it. It is a warning, not a validation error
-([native-worker 3.6](native-worker.spec.md)).
+response adds a `warnings` line naming the difficulty, entry and role. The dashboard
+editor shows it. It is a warning, not a validation error: no worker runs Copilot
+([Copilot accounts](copilot-accounts.spec.md)).

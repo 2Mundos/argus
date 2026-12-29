@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-23
-updated: 2026-12-17
+updated: 2026-12-29
 ---
 
 # Project runtime images
@@ -9,8 +9,8 @@ updated: 2026-12-17
 # 1. Purpose and Scope
 
 Each **project** may declare what its tasks need in the **agent/executor image**
-(the NanoClaw session container), distinct from the **host** image that runs the
-worker loop. Argus turns that declaration into a derived image on the node's
+(the session container), distinct from the **host** process that runs the worker
+loop. Argus turns that declaration into a derived image on the node's
 Docker daemon, probes it as the task uid with session hardening, and only then
 lets the worker start model or implementation work.
 
@@ -19,8 +19,8 @@ In scope:
 - An **approved catalogue** of component ids (`python`, `psql`, `valkey`, …);
   projects reference ids and optional version pins, never Dockerfile text.
 - **Per-project recipes** rendered only by Argus (`render_dockerfile`), built
-  on top of the worker's reported **base image** (tools layer on NanoClaw, or
-  the standalone `argus-worker-agent` image of [native worker](native-worker.spec.md)),
+  on top of the worker's reported **base image** (the `argus-worker-agent` image of [native
+  worker](native-worker.spec.md)),
   tagged under a configurable repository (default `argus-project-runtime`).
 - **Build cache and deduplication** keyed by project, recipe digest, Docker host
   id, and `run_as` uid; states `preparing` → `building` → `verifying` → `ready`
@@ -33,9 +33,8 @@ In scope:
 - **Disposable test services** (PostgreSQL, Valkey) per task via
   `argus-test-services` inside the project image; URLs injected through declared
   env templates, segregated data dirs per task.
-- **REST** (`/runtime/*`, `/projects/{slug}/runtime`), **MCP** tools, the
-  **NanoClaw** `argus.ts` worker path (`ensureRuntime`, `verifyRuntimeUsed`), and
-  the **native worker** `apps/worker/src/argus_worker/runtime.py` path
+- **REST** (`/runtime/*`, `/projects/{slug}/runtime`), **MCP** tools, and the
+  worker's `apps/worker/src/argus_worker/runtime.py`
   (`ProjectRuntimeResolver.prepare`, `verify_used`).
 - **Observability**: requirement, `build_key`, selected image ref/id, tool probe
   output, service contract, explicit **gaps** for catalogue entries marked
@@ -50,9 +49,6 @@ unrelated project images are not bloated with Chromium or pnpm layers.
 
 # 2. Non-Goals
 
-- Replacing NanoClaw's three-layer manual scripts as the only way to build
-  images on a developer laptop; Argus automates the **same layering** for tasks
-  dispatched through it, using the worker-reported base ref.
 - A central image registry or catalogue service; images are local to the daemon
   that built them.
 - Arbitrary `Dockerfile` or shell from task specs, project pages, or worker
@@ -113,10 +109,9 @@ unrelated project images are not bloated with Chromium or pnpm layers.
   `SCHEMA = 3`) provisions Debian Chromium (`chromium`, `fonts-liberation`,
   `fonts-noto-color-emoji`, `libnss3-tools` via `apt-get install --no-install-recommends`)
   only when none of `chromium`, `chromium-browser`, or `google-chrome` is already
-  present in `${BASE}`. Native derived images built from `argus-worker-agent`
-  (which stays lean without a base browser) receive Chromium cleanly without
-  dropping delivery tools, while NanoClaw base images keep their preinstalled
-  browser untouched and unrelated projects that do not declare `chromium` receive
+  present in `${BASE}`. Images derived from `argus-worker-agent`
+  (which stays lean without a browser) receive Chromium without dropping delivery tools, a
+  base with a preinstalled browser keeps it, and unrelated projects that do not declare `chromium` receive
   no Chromium layer. When declared, the recipe verifies `"$bin" --version` at
   build time, ensures `/usr/bin/chromium` resolves, and sets
   `AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium`,
@@ -180,11 +175,8 @@ unrelated project images are not bloated with Chromium or pnpm layers.
   `ARGUS_CODEX_TURN_TIMEOUT_MS` when configured; no checkout, PAT, or `.env` in
   the build context. Probe and smoke containers use `--user`, `--cap-drop=ALL`,
   `no-new-privileges`, read-only root with `/tmp` tmpfs where tests require it.
-- **NanoClaw integration.** Optional `RuntimeHooks` on `ArgusConfig`: `host`,
-  `apply`, `usedImage`, `cleanup`. `ensureRuntime` runs before account/model
-  work; `apply` switches the agent-group image only at task start after
-  confirming no active session on another image; `cleanup` is per task. Host
-  image and agent image remain separate layers.
+- **Worker integration.** `ProjectRuntimeResolver.prepare` resolves the image before any
+  container or model turn starts, and `verify_used` checks the image the container ran.
 
 ### 3.7 Integration contract (task continuation and other workers)
 
@@ -229,7 +221,7 @@ are declared but not yet running locally.
   or Docker inside a write transaction.
 - Workers still check out source via repository leases; images never embed repos.
 - MCP forwards to REST with the caller's token; no extra business logic in MCP.
-- Preserves global account priority, `prompt_trust`, model policy, and OneCLI
+- Preserves global account priority, `prompt_trust`, model policy, and credential
   paths; no executor allowlists added by this spec.
 
 # 6. Implementation Consequences
@@ -244,7 +236,7 @@ are declared but not yet running locally.
 - `argus_api.fleet.capabilities.runtime_check`: readiness at pool start.
 - `argus_api.config`: `project_runtime`, `runtime_image_repo`,
   `runtime_build_timeout_s`.
-- `integrations/nanoclaw/argus.ts`: `RuntimeHooks`, `ensureRuntime`,
+- `apps/worker/src/argus_worker/loop.py`: `RuntimeHooks`, `ensureRuntime`,
   `verifyRuntimeUsed`, `holdRuntime`.
 - `apps/worker/src/argus_worker/runtime.py`: `ProjectRuntimeResolver` wired in
   `cli.py` and `loop.py` (`prepare` before leases/preflight, container launch on
@@ -272,5 +264,5 @@ are declared but not yet running locally.
   - `uv run pytest -q -p no:cacheprovider packages/core/tests/test_runtime.py packages/core/tests/test_test_services.py apps/api/tests/test_project_runtime.py apps/api/tests/test_project_runtime_api.py apps/api/tests/test_mcp.py apps/worker/tests/test_project_runtime.py`
   - `deploy/worker-agent/engines/probe-argus-delivery.sh --from-base argus-worker-agent:ci` (run in GitHub Actions `worker-agent` job; builds and probes both Argus declarations, preinstalled-browser preservation, negative missing-browser/missing-`gitleaks` detection, and sandbox-ON headless Chromium in the isolated browser-helper container).
   - `make test-docker` runs the real-Docker integration tests (needs a Docker daemon); `apps/api/tests/test_runtime_docker.py` also needs `ARGUS_DOCKER_TESTS=1` and `ARGUS_RUNTIME_TEST_BASE=<local tools-layer agent image>`.
-- Verified: unit and fake-API level (recipe rendering, conditional Chromium provisioning, build gate, REST routes, MCP tools, test-service lifecycle, native/NanoClaw pool regressions) in the pytest commands above; real-Docker derived Argus builds and probes run in CI (`worker-agent` job).
+- Verified: unit and fake-API level (recipe rendering, conditional Chromium provisioning, build gate, REST routes, MCP tools, test-service lifecycle, pool regressions) in the pytest commands above; real-Docker derived Argus builds and probes run in CI (`worker-agent` job).
 - Not verified: opt-in `test_runtime_docker.py` against a local daemon outside CI, arm64 live Chromium execution on host runners, and any deployed or production node.

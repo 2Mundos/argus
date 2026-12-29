@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-08
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -341,20 +341,8 @@ upstream NanoClaw checkout:
   `"worker"` on final retirement.
 - Decouple execution capability prefixes (`worker:*` / runtime-neutral) from
   `nanoclaw:*` while supporting both during Phases 3–5.
-- **Coexistence on one host (opt-in).** `argus worker setup --native --keep-nanoclaw`
-  sets `ARGUS_WORKER_MODE=coexist`: the launcher prepares both runtimes for the
-  installed version (native agent image and venv; NanoClaw images, checkout and the
-  OneCLI gateway, reused and checked before anything changes), restarts Argus once
-  with both the NanoClaw settings and the Credential Proxy, registers the `native`
-  pool at 0 replicas and starts one `argus-worker`. Mounts (`nanoclaw/`,
-  `workspaces/`, `workspace-recovery/`), ports (gateway 10254/10255, proxy 10256)
-  and settings do not overlap. `up`, `update` (with rollback) and `restore` keep
-  both; `status` prints both blocks; `migrate` in this mode leaves the gateway
-  running. Nothing is routed to the worker until an execution chain entry says
-  `"runtime": "worker"`; `argus worker setup --nanoclaw -y` goes back to NanoClaw only (worker
-  stopped, gateway kept) and `--native` without `--keep-nanoclaw` stays the
-  native-only switch that removes the gateway. The pilot and rollback steps are in
-  the [Phase 4 runbook](../runbooks/2026-12-09.native-worker-phase4.ref.md).
+- **Coexistence on one host.** During Phases 4 and 5 `argus worker setup --native
+  --keep-nanoclaw` ran both runtimes side by side. Phase 6 removed the mode and the flags.
 - Entry points: initial host setup is host-launcher-only (`argus worker setup`),
   while scaling, launch, drain, and termination of an existing supervised
   `worker` pool work across CLI (`argus worker scale <N> [--force]`), REST
@@ -668,7 +656,7 @@ functional until Phase 6:
      `ARGUS_ONECLI_CLEANUP_*`, and `argus_core.fleet.onecli_url_ok`, keeping
      self-contained `argus worker remove --purge` cleanup, and marked
      [onecli-cleanup.spec.md](onecli-cleanup.spec.md) `superseded`.
-   - **4/4 (this PR):** closed `native-worker.spec.md`,
+   - **4/4:** closed `native-worker.spec.md`,
      [credential-proxy.spec.md](credential-proxy.spec.md), and the remaining §6
      specs with honest verification boundaries.
    *Owner waiver (2026-12-15, Pedro):* the Phase 6 start condition (one release
@@ -806,7 +794,7 @@ after merge on a host that has the profile loaded.
   - `apps/dashboard/src/{pools.ts,guided.ts,catalogFixture.ts,views/PoolEditor.tsx,views/Onboarding.tsx,views/TaskWorkspacePreservations.tsx}`
   - `deploy/argus`, `.github/workflows/{quality.yaml,release.yaml}`, `Makefile`,
     `scripts/{path_policy.json,check_tests.py}`
-  - New SQLite migration `apps/api/src/argus_api/db/migrations/NNNN_retire_nanoclaw.sql`
+  - New SQLite migration `apps/api/src/argus_api/db/migrations/0108_retire_nanoclaw.sql`
     (Phase 6)
 - **Removed surfaces (Phase 6):**
   - `integrations/nanoclaw/` (342 files, ~105k LOC)

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-12-12
+updated: 2026-12-29
 ---
 
 # Task finalization
@@ -9,7 +9,7 @@ updated: 2026-12-12
 # 1. Purpose and Scope
 
 An agent's execution ending is not the end of the work around it. After the
-attempt's `/complete`, `/fail` or `/block`, the NanoClaw channel may still save a
+attempt's `/complete`, `/fail` or `/block`, the worker may still save a
 checkpoint of the workspace. Argus showed none of this: a task looked "done" the
 moment the agent exited, and a follow-up that failed or died with its worker was
 invisible, so a missing checkpoint was discovered only when the next attempt
@@ -43,13 +43,12 @@ ended attempt whose worker never reported one.
 
 Audit of [worker lifecycle](worker-lifecycle.spec.md), [checkpoint](task-checkpoint.spec.md),
 [delivery](task-delivery.spec.md), [workspace](task-workspace.spec.md) and the
-channel's claim loop (`integrations/nanoclaw/argus.ts`):
+worker's claim loop (`apps/worker/src/argus_worker/loop.py`):
 
-- **Execution** is the claim: the session runs under a lease until the channel
+- **Execution** is the claim: the session runs under a lease until the worker
   posts `/complete`, `/fail` or `/block`, or Argus ends the claim (expiry, release,
   cancel). Argus changes the task state in that same call.
-- **Checkpoint** is the only follow-up step after the agent. The claim loop runs
-  `runTask`, then in `finally` closes the session, relays input receipts and calls
+- **Checkpoint** is the only follow-up step after the agent. The claim loop runs the attempt, then always closes the session, relays input receipts and calls
   `checkpointAfterAttempt`. It runs after every prepared `repository:write`
   attempt, including completed attempts and hosts without `ARGUS_CHECKPOINT_DIR`.
   The native worker runs the same step after the attempt
@@ -70,7 +69,7 @@ channel's claim loop (`integrations/nanoclaw/argus.ts`):
   verified). Unprepared or workspace-less attempts report nothing, so a blocked
   claim never emits a false `nothing_to_save`. The step is best effort and never
   changes the outcome (checkpoint 3.3). Every other task, engine or runtime has
-  no checkpoint step; the channel is the only code that has one.
+  no checkpoint step; the worker is the only code that has one.
 - **Delivery** is not a step after exit. The agent pushes and opens the PR during
   execution; Argus only reads the forge on request, and merged is not accepted
   (delivery 2, 3.4). It has no start or end that Argus could time, so it is not
@@ -110,14 +109,14 @@ Rows from before the migration have none of these and read as no finalization.
 
 `POST /api/tasks/{id}/attempts/{attempt}/checkpoint`, agent credentials only, body
 `{state, detail?}` with `state` in `running | saved | nothing_to_save | failed`.
-The channel sends `running` before it saves and the outcome after.
+The worker sends `running` before it saves and the outcome after.
 
 - The latest `task_attempts` row of that attempt must exist (404) and belong to the
   caller's agent id (409 `not_attempt_holder`). The task's current state, attempt
   and lease are deliberately not checked, but no `tasks` column is written.
 - The claim must have ended (409 `claim_open`): a follow-up cannot start while the
   attempt still runs.
-  The channel runs the checkpoint step when `runTask` returns, so it must not return
+  The worker runs the checkpoint step when the attempt returns, so it must not return
   while the server still holds the claim paused in place (`ask` or `quota`); otherwise
   the report is refused `claim_open` and the attempt can later end by `lease_expired`
   with no checkpoint step.
@@ -141,7 +140,7 @@ only, body `{reason, owner_agent_id?, override_failed?}` (required non-blank
 `reason`, optional `owner_agent_id` to disambiguate across retry generations,
 `override_failed` default false). Recovers a single
 ended attempt whose worker exited without recording a checkpoint state (for
-example, attempts completed before the channel proved `nothing_to_save` whose
+example, attempts completed before the worker proved `nothing_to_save` whose
 instance has since been replaced):
 
 - Refuses non-admin callers (403), blank reasons (422) and unknown tasks or
@@ -233,9 +232,9 @@ sentence is shown for a null `finalization`, and none claims delivery.
   `attest_checkpoint_nothing_to_save` (admin-only scope, hidden from workers and
   non-admin agent tokens) forwards to the admin attestation route. The dashboard
   reads only.
-- Engines: the step belongs to the NanoClaw channel, so Claude, Codex, Cursor,
+- Engines: the step belongs to the worker, so Claude, Codex, Cursor,
   Copilot, custom and local tasks run through it get it equally; a runtime that
-  does not use the channel reports nothing and shows `checkpoint: null`.
+  does not use the worker reports nothing and shows `checkpoint: null`.
 - Way back: a report or attestation cannot be undone; a later attempt carries its
   own record.
 
@@ -261,7 +260,7 @@ sentence is shown for a null `finalization`, and none claims delivery.
   `finalization`; routes in `tasks/routes.py`; MCP tool
   `attest_checkpoint_nothing_to_save` in `mcp_server.py`; models in
   `packages/core`; `make openapi`.
-- `integrations/nanoclaw/argus-workspace.ts` and `argus.ts`:
+- `apps/worker/src/argus_worker/workspace/checkout.py` and `apps/worker/src/argus_worker/loop.py`:
   `checkWorkspaceClean` proves a prepared workspace holds no unpublished commits
   or uncommitted changes; `checkpointAfterAttempt` reports `running` and the
   outcome after every prepared `repository:write` attempt, including completed
@@ -270,8 +269,8 @@ sentence is shown for a null `finalization`, and none claims delivery.
 - Dashboard Activity panel and its test.
 - Tests: `apps/api/tests/test_task_finalization.py` (fencing, ordering,
   idempotence, admin attestation and audit, derivation, durations, migration);
-  `apps/api/tests/test_mcp.py` (admin MCP attestation and scope); channel tests
-  in `argus-workspace.test.ts` and `argus-accounts.test.ts`; the dashboard test.
+  `apps/api/tests/test_mcp.py` (admin MCP attestation and scope); worker tests
+  in `apps/worker/tests/test_workspace_checkout.py` and `argus-accounts.test.ts`; the dashboard test.
 
 ## Verification boundary
 

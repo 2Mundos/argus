@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-31
-updated: 2026-10-31
+updated: 2026-12-29
 ---
 
 # Task resumability preflight
@@ -35,8 +35,8 @@ opens a second transport.
   and a TOCTOU-safe transaction; this preflight alone does not prevent a race
   between assessment and the next write.
 - No new transport: reuse the task-inputs attachment store,
-  `GET /tasks/{id}/inputs`, `GET /artifacts/{id}/content`, and NanoClaw
-  `materializeTaskInputs`. Local paths are not assumed portable.
+  `GET /tasks/{id}/inputs`, `GET /artifacts/{id}/content`, and the worker's
+  input materialization (`workspace/inputs.py`). Local paths are not assumed portable.
 - No new table or migration.
 - Argus does not drive Git or forges; remote branch/PR/commit artifacts are not
   re-read here.
@@ -180,8 +180,7 @@ manager/worker view — never a managers-only fact for a worker):
 - the current availability from 3.4;
 - `required: bool` — `true` only when `continuation.wip.ref` is
   `attachment:<artifact id>:<sha256>` naming this input; otherwise `false`;
-- the supported consumer path: `task_inputs_materializer` (NanoClaw
-  `materializeTaskInputs`, which needs the `task-inputs` capability — check the
+- the supported consumer path: `task_inputs_materializer` (the worker's `workspace/inputs.py`, which needs the `task-inputs` capability — check the
   task's `required_capabilities` and report `capability_not_required` /
   `capability_unknown` when it does not advertise it) or `none`.
 
@@ -297,7 +296,6 @@ exactly as before.
 - `apps/api/src/argus_api/tasks/routes.py`: `GET /{task_id}/resumability`.
 - `apps/api/src/argus_api/mcp_server.py`: `task_resumability_preflight`.
 - Tests: `apps/api/tests/test_resumability_preflight.py`,
-  `integrations/nanoclaw/argus-resumability.test.ts`,
   fixture `packages/worker-tools/fixtures/resumability/availability.json`
   (regenerated with `ARGUS_UPDATE_FIXTURES=1`; CI fails if stale).
 - `make openapi` regenerates the client schema.
@@ -306,14 +304,11 @@ exactly as before.
 
 - Commands: `uv run pytest -q -p no:cacheprovider
   apps/api/tests/test_resumability_preflight.py`;
-  `./apps/dashboard/node_modules/.bin/vitest run
-  integrations/nanoclaw/argus-resumability.test.ts --root .`;
   `python3 scripts/validate_docs.py`.
 - Verified: read-only assessment against real SQLite and the local artifact
   store; access boundaries; redaction; availability classes for shared
   attachments; receipt-vs-current distinction; WIP classes; staleness;
-  response caps; NanoClaw `materializeTaskInputs` byte-count and SHA-256
-  confirmation of an `available` claim against a real local HTTP stand-in.
+  response caps.
 - Not verified: a real Docker session container reading the mounted directory as
   its non-root user; a real forge read of branch/PR/commit state. Those remain
   operator-run or out of scope for this preflight.

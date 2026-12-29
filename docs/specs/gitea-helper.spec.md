@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-25
-updated: 2026-11-15
+updated: 2026-12-29
 ---
 
 # Gitea helper for workers (`argus-gitea-api`)
@@ -52,7 +52,7 @@ fields stay next to them. `--pr` is an alias of `--number`.
 | Reviews | `pr-review-list`, `pr-review-get`, `pr-review-comments`, `pr-review-create` | `pr-review-get` includes inline comments. `pr-review-comments` collects the inline threads of every review. `pr-review-create` takes `COMMENT` or `REQUEST_CHANGES`, `commit_id` defaults to the PR head, and `--comments-file` holds JSON inline comments. |
 | Statuses | `statuses --sha S` | Paginated statuses plus `combined_state`. |
 | Actions | `run-list`, `run-get`, `job-list`, `job-logs`, `artifact-list`, `artifact-download` | `run-list --branch/--head-sha/--status/--event`. `job-logs` prints text, or saves raw bytes with `--out` (default 20 MiB). `artifact-download --out` is required (default 200 MiB). |
-| Merge | `merge --number N --sha S [--merge-method merge\|squash\|rebase]` | Gated: refused `policy_denied` without the channel-issued merge authorization (HMAC of `merge:TASK:ATTEMPT`, same as `argus-github-api`). Reads the PR and refuses `conflict`, sending nothing, when it is not open or its head is not `S`. Then sends `POST /pulls/N/merge` with `{Do, head_commit_id: S}` (branch deletion is left to the server default) and prints the PR read back, which must be merged with a `merge_commit_sha` (else `bad_response`). |
+| Merge | `merge --number N --sha S [--merge-method merge\|squash\|rebase]` | Gated: refused `policy_denied` without the worker-issued merge authorization (HMAC of `merge:TASK:ATTEMPT`, same as `argus-github-api`). Reads the PR and refuses `conflict`, sending nothing, when it is not open or its head is not `S`. Then sends `POST /pulls/N/merge` with `{Do, head_commit_id: S}` (branch deletion is left to the server default) and prints the PR read back, which must be merged with a `merge_commit_sha` (else `bad_response`). |
 | Review gate | `review-findings --pr N [--author LOGIN]` | See 3.4. |
 
 `argus-gitea-api --help` and `<command> --help` list every option.
@@ -127,8 +127,8 @@ matches the head, or the matching comment has no count, `finding_count` is `null
 
 ## 3.5 Security model
 
-- No credentials. Every request goes through the OneCLI HTTPS proxy (Undici
-  `ProxyAgent`), which adds auth for the exact repository paths. Without the proxy the
+- No credentials. Every request goes through the [credential proxy](credential-proxy.spec.md)
+  (Undici `ProxyAgent`), which adds auth for the exact repository paths. Without the proxy the
   helper fails closed (exit 13). Plain HTTP is refused.
 - The repository must be an exact entry of `ARGUS_REPOSITORIES_JSON`, normalized to
   `https://host/owner/repo` (no credentials, query, or extra segments).
@@ -163,10 +163,9 @@ matches the head, or the matching comment has no count, `finding_count` is `null
 
 # 5. Constraints
 
-- One file plus its `.d.mts`, only `undici`, Node 22. `install.sh`,
-  `engines/Dockerfile.tools-layer`, `apply-tools-layer.sh`, `build-project-image.sh`, and
+- One file plus its `.d.mts`, only `undici`, Node 22. `engines/Dockerfile.tools-layer`, `apply-tools-layer.sh`, `build-project-image.sh`, and
   the project Dockerfiles copy the file unchanged, and that copy is idempotent.
-- Existing callers (`argus-delegate` CI probe, continuation observer) use `GiteaApi`,
+- Existing callers (`argus-delegate` CI probe) use `GiteaApi`,
   `request`, `getPullRequest`, `updatePullRequest`, `getRepository`, and
   `createGatewayFetch`. Their public return shapes stay backward compatible:
   `updatePullRequest` returns the PR object (not `{pull, reconciled}`);
@@ -176,31 +175,19 @@ matches the head, or the matching comment has no count, `finding_count` is `null
 - Tests (`packages/worker-tools/gitea-api.test.mjs`, fixtures in
   `packages/worker-tools/fixtures/gitea-api/`) are offline and use a mocked fetch or a
   local proxy. They run in `pnpm test`.
-- Installer acceptance is
-  `integrations/nanoclaw/tests/test_gitea_api_install.py`, collected by `uv run pytest`.
-  The shared script `deploy/worker-agent/engines/install-gitea-api.sh` is what `install.sh`,
-  `engines/install-engines.sh`, and `engines/apply-tools-layer.sh` call to place
-  `gitea-api.mjs`. The pytest **executes that script** (and the real `install.sh` against
-  a disposable NanoClaw stub with isolated `HOME` and fake `docker`/`podman` stubs) twice
-  into isolated temporary roots — it does not re-implement copy semantics in Python.
-  After each pass it asserts byte-identical `argus-gitea-api`, `--help` exit 0, and
-  missing OneCLI proxy → exit 13. It also guards script drift: those callers must still
-  invoke `install-gitea-api.sh`, and the Dockerfiles / `patch-engines-dockerfile.py` must
-  still contain the `install -m` / `COPY --chmod` lines that place the binary at
-  `/usr/local/bin/argus-gitea-api`. Candidate image build/probe still needs docker/podman
-  (ASSIST when absent); this offline gate is not a live image smoke.
+- `deploy/worker-agent/engines/install-gitea-api.sh` is the one script that places
+  `gitea-api.mjs` (`apply-tools-layer.sh`); the `tools-layer` job of `quality.yaml` builds
+  the layer and smokes the binary.
 
 # 6. Implementation Consequences
 
-- `renderTask` lists the commands for workers. Images built before this change keep the
-  old six commands and ignore unknown options, so a worker checks `argus-gitea-api --help`
-  on its image before it relies on a new command.
+- The task prompt names the helper. A worker checks `argus-gitea-api --help` on its image
+  before it relies on a new command.
 - **Merged code is not a live rollout.** Running agent containers keep the helper their
   image was built with. Rollout is an operator step:
-  1. Rebuild the agent or project image (`provision.sh`, `build-project-image.sh`, or the
-     tools layer) and confirm `cmp` of the installed `/usr/local/bin/argus-gitea-api`
-     against the source. The installer pytest above is the offline gate that the copy
-     steps stay wired; image rebuild remains the live delivery step.
+  1. Rebuild the agent or project image (`deploy/worker-agent/build.sh`, `build-project-image.sh`, or
+     the tools layer) and confirm `cmp` of the installed `/usr/local/bin/argus-gitea-api`
+      against the source.
   2. Canary on one worker: run `argus-gitea-api --help`, then read-only `repo-get`,
      `issue-list --limit 1`, and `review-findings --pr <open PR>`. Check the exit codes and
      that there is no credential in stdout or stderr.
@@ -209,8 +196,7 @@ matches the head, or the matching comment has no count, `finding_count` is `null
 ## Verification boundary
 
 - Commands:
-  - `uv run pytest -q -p no:cacheprovider integrations/nanoclaw/tests/test_gitea_api_install.py`
   - `pnpm test` runs `packages/worker-tools/gitea-api.test.mjs` among others.
   - `make test` runs the whole Python and Node suite.
-- Verified: fixture level only: `gitea-api.test.mjs` uses a mocked fetch or a local proxy with recorded fixtures, and the installer pytest runs the real `install.sh` against a disposable NanoClaw stub with fake `docker`/`podman`.
+- Verified: fixture level only: `gitea-api.test.mjs` uses a mocked fetch or a local proxy with recorded fixtures.
 - Not verified: the helper against a real Gitea server and real credentials; the rollout in the spec (rebuilt agent image, recreated workers) on a real node; production.

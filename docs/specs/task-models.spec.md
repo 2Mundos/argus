@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-21
-updated: 2026-11-27
+updated: 2026-12-29
 ---
 
 # Task models
@@ -23,7 +23,7 @@ yield to the other allowed providers when they cannot (3.2). The executor pin is
 unchanged and stays strict.
 
 Scope: the task fields (REST, MCP, dashboard), the lease narrowing they imply,
-the harness model the NanoClaw channel configures at claim, and the model
+the harness model the worker configures at claim, and the model
 `argus-delegate` runs.
 
 Explicit complete per-difficulty routing is owned by
@@ -104,9 +104,9 @@ the attempt snapshot keeps them.
   rules are unchanged.
 - **Executor.** An executor pin narrows the executor lease to its provider. The
   executor stays outside the claim gate, as today ([account
-  selection](account-selection.spec.md) 3): the channel asks for that provider
+  selection](account-selection.spec.md) 3): the worker asks for that provider
   only (`runtime_providers: [provider]`), reusing a held native engine account of
-  it. Custom engines are the exception: the channel requests `reuse_held: false`
+  it. Custom engines are the exception: the worker requests `reuse_held: false`
   and retains a separately issued executor lease, even for the same provider.
   A custom harness bridge alone never authorizes OpenCode. With `max_leases=1`,
   using the same custom account for both roles conflicts; use a different engine
@@ -123,11 +123,11 @@ An executor pin is a fixed choice, like `--model`: no fallback chain, the same
 model on every attempt, failures and review rejections included. A harness pin
 is the same while its provider is served, and a preference otherwise.
 
-- **Harness.** While the engine lease is on the pinned provider the channel
+- **Harness.** While the engine lease is on the pinned provider the worker
   configures `harness_model.model` instead of the policy chain; the attempt
   artifact reports `policy_map: task`. When the lease fell back to another
   provider (3.2) the pinned model is **dropped for that attempt** and the
-  channel uses the default policy model of the harness map for the leased
+  worker uses the default policy model of the harness map for the leased
   engine provider (`policy_map: policy`); it never uses a different explicit
   user-chosen model. The pin stays stored, so a later attempt returns to it once
   its provider is usable again.
@@ -249,13 +249,13 @@ blocked-task edit ([task edit](task-edit.spec.md) 3.4).
 1. This spec, its index link, pointers in task edit and model selection.
 2. Core models and validation; the migration; create, edit, claim gate, wake,
    snapshot and lease narrowing in the API; MCP `create_task`/`edit_task`.
-3. NanoClaw: harness override at claim, the pin in the policy snapshot,
+3. Worker: harness override at claim, the pin in the policy snapshot,
    preferred executor, `argus-delegate` precedence.
 4. Dashboard: engine/executor and model selects on the create and edit forms,
    shown on the detail.
 5. Tests on every layer.
 6. Harness account (3.4): the column, validation, claim gate, wake, lease and
-   failover narrowing, the channel's re-lease on an unfit held account, MCP and
+   failover narrowing, the worker's re-lease on an unfit held account, MCP and
    REST arguments, and an account select on the dashboard create and edit forms.
 8. Route diagnostic (3.5): `tasks/route.py`, the REST route and MCP
    `get_task_route`; blocked-task route edits in `argus_core.task_edit`. Tests:
@@ -265,8 +265,7 @@ blocked-task edit ([task edit](task-edit.spec.md) 3.4).
 7. Pin preference (3.2-3.4): `tasks.service` `engine_restriction` and the
    account `_narrowed`, `_pinned_account` and `_only` become a preference that
    falls back when the pinned provider or account has no usable account; the
-   `task.model_switched` event and snapshot field; NanoClaw `heldAccountFits`
-   and the harness model choice (pin kept only on the pinned provider, policy
+   `task.model_switched` event and snapshot field; the worker's harness model choice (pin kept only on the pinned provider, policy
    default otherwise); `argus-delegate` report; dashboard task detail. Tests:
    fallback on exhausted, disabled and offline, pin kept on any usable account,
    `awaiting_quota` only when all allowed providers are spent, the event on

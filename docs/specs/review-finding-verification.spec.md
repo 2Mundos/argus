@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-24
-updated: 2026-11-24
+updated: 2026-12-29
 ---
 
 # Review finding verification: structured findings, checked before they cost a round
@@ -154,7 +154,7 @@ in `enforce`.
 
 - Migration `0091_review_finding_verification.sql`: the `code_review`
   result schema (finding object, `repeat_of`) and the new `review_verification` kind.
-- `apps/api/src/argus_api/tasks/independent_review.py`: the reviewer's spec text, the
+- `apps/api/src/argus_api/tasks/independent_review/`: the reviewer's spec text, the
   `verify_findings` field, spawning and completing the verifier, holding the verdict
   in `enforce`, and `_findings_text` with ids, responses and repeats; `tasks/review_report.py` serves the
   review report.

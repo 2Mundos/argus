@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-04
-updated: 2026-12-24
+updated: 2026-12-29
 ---
 
 # Built-in Orchestrator Runtime
@@ -484,7 +484,7 @@ stateDiagram-v2
   ([internal orchestrator](internal-orchestrator.spec.md) 3.7).
 - **Reply.** Exactly one `POST /api/agents/me/chat/{conversation_id}` per turn,
   with `turn_id`, `usage: null` (it was reported per step), and `title` from a
-  leading `TITLE:` line under the channel's rule (`splitChatTitle`: the shared
+  leading `TITLE:` line under the worker's rule (`splitChatTitle`: the shared
   fixture, 3.5).
   - Before posting, every occurrence of the leased credential's secret in the text
     is replaced by `[redacted]`. The server's own redaction still runs.
@@ -645,7 +645,7 @@ model server already running on the node.
   credential. The ring holds 500 lines.
 - **Events.** Existing events only: `chat.turn`, `chat.message`, account
   `exhausted` and `auth_rejected`, and `pool.scaled`. A failover writes the same
-  agent-level `account_failover` log line as the channel.
+  agent-level `account_failover` log line as the worker.
 - **Status.** The chat header keeps its states (`Registered`, `Starting`,
   `Stale`, …) from pool, instance and agent evidence. It adds the runtime name.
 
@@ -801,7 +801,7 @@ ship with the runtime that reads them.
   `orchestrator_unavailable`, and `task_origin` reading the turn header.
 - `settings/registry.py`: `orchestrator.runtime`. `settings` routes call
   resolution when it is written while enabled.
-- `accounts/service.py`: the kind filter in the ranking.
+- `accounts/service/`: the kind filter in the ranking.
 - `accounts/routes.py` and a new `accounts/local_detect.py`: the detect route.
 - `conversations/routes.py` and `conversations/service.py`: the usage route,
   cached tokens in `record_usage`, and task update notices called from the task

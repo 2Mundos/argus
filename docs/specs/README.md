@@ -15,14 +15,14 @@ Every spec in this directory with its status, kept in sync by
 | [Global account selection](account-selection.spec.md) | `implemented` |
 | [Account usage](account-usage.spec.md) | `implemented` |
 | [Agent hygiene: lost/gone aggregates, bounded archiving and alerts](agent-hygiene.spec.md) | `implemented` |
-| [Agent container resource hygiene: OOM priority and CPU count](agent-resource-hygiene.spec.md) | `implemented` |
+| [Agent container resource hygiene: OOM priority and CPU count](agent-resource-hygiene.spec.md) | `partial` |
 | [Browser-helper validation assets (isolated Chromium)](browser-helper-validation.spec.md) | `partial` |
 | [Built-in Orchestrator Runtime](builtin-orchestrator.spec.md) | `implemented` |
 | [Changed-only checks](changed-only-checks.spec.md) | `implemented` |
 | [Claude accounts: import, dedicated login, renewal](claude-accounts.spec.md) | `implemented` |
 | [Codex accounts: import, dedicated login, engine selection](codex-accounts.spec.md) | `implemented` |
 | [Codex hook trust](codex-hook-trust.spec.md) | `partial` |
-| [Codex worker sandbox profile (default on; profiles candidate)](codex-sandbox-profile.spec.md) | `partial` |
+| [Codex worker sandbox profile (profiles candidate)](codex-sandbox-profile.spec.md) | `partial` |
 | [Command guard](command-guard.spec.md) | `implemented` |
 | [Command palette and shortcuts](command-palette.spec.md) | `implemented` |
 | [Copilot accounts: import, executor lease, delegated CLI](copilot-accounts.spec.md) | `deferred` |
@@ -30,7 +30,7 @@ Every spec in this directory with its status, kept in sync by
 | [Credential proxy (replacing OneCLI)](credential-proxy.spec.md) | `implemented` |
 | [Cursor accounts: import, executor lease, delegated CLI](cursor-accounts.spec.md) | `implemented` |
 | [Custom OpenAI-compatible accounts](custom-accounts.spec.md) | `implemented` |
-| [Custom OpenAI-compatible harness (NanoClaw engine)](custom-harness.spec.md) | `implemented` |
+| [Custom OpenAI-compatible harness](custom-harness.spec.md) | `implemented` |
 | [Dashboard action feedback](dashboard-actions.spec.md) | `implemented` |
 | [Dashboard navigation](dashboard-navigation.spec.md) | `implemented` |
 | [Dashboard live data performance](dashboard-performance.spec.md) | `implemented` |
@@ -53,11 +53,11 @@ Every spec in this directory with its status, kept in sync by
 | [Instance export and import](instance-export.spec.md) | `implemented` |
 | [Integrations: MCP connections and Kubernetes clusters](integrations.spec.md) | `partial` |
 | [Internal Orchestrator](internal-orchestrator.spec.md) | `implemented` |
-| [Knowledge Spec](knowledge.spec.md) | `implemented` |
+| [Knowledge Spec](knowledge.spec.md) | `partial` |
 | [Language validation](language-validation.spec.md) | `implemented` |
 | [Launcher](launcher.spec.md) | `implemented` |
 | [Live work](live-work.spec.md) | `implemented` |
-| [Local Strata harness (NanoClaw failover)](local-harness.spec.md) | `implemented` |
+| [Local Strata harness (failover)](local-harness.spec.md) | `implemented` |
 | [Local workers](local-workers.spec.md) | `implemented` |
 | [Structured Logging and Request Correlation Spec](logging.spec.md) | `implemented` |
 | [Login clients](login-clients.spec.md) | `implemented` |
@@ -80,23 +80,23 @@ Every spec in this directory with its status, kept in sync by
 | [Project code availability](project-code-availability.spec.md) | `implemented` |
 | [Project runtime images](project-runtime.spec.md) | `implemented` |
 | [Project specs browser](project-specs.spec.md) | `implemented` |
-| [Prompt-data isolation (task spec, knowledge, child tasks)](prompt-data-isolation.spec.md) | `implemented` |
-| [Session resume: resume the same native conversation after an interruption](quota-resume.spec.md) | `implemented` |
+| [Prompt-data isolation (task spec, knowledge, child tasks)](prompt-data-isolation.spec.md) | `partial` |
+| [Session resume: resume the same native conversation after an interruption](quota-resume.spec.md) | `partial` |
 | [Releases](releases.spec.md) | `implemented` |
 | [Review finding verification: structured findings, checked before they cost a round](review-finding-verification.spec.md) | `implemented` |
 | [Review policy: review tiers by changed path, observed before enforced](review-policy.spec.md) | `implemented` |
 | [Routines](routines.spec.md) | `implemented` |
 | [Security hardening (2026-10-20 review, medium/low)](security-hardening.spec.md) | `implemented` |
-| [Session continuity: one attempt stays one session](session-continuity.spec.md) | `implemented` |
+| [Session continuity: one attempt stays one session](session-continuity.spec.md) | `partial` |
 | [Settings](settings.spec.md) | `implemented` |
 | [Single-layer experiment: the Claude harness codes without the delegate hop](single-layer-experiment.spec.md) | `superseded` |
 | [Lightweight Single-Node Spec](single-node.spec.md) | `implemented` |
-| [Stall visibility](stall-visibility.spec.md) | `implemented` |
+| [Stall visibility](stall-visibility.spec.md) | `partial` |
 | [Storage usage: disk use by worker, task and cache family](storage-usage.spec.md) | `partial` |
 | [Task archive](task-archive.spec.md) | `implemented` |
 | [Task changes](task-changes.spec.md) | `implemented` |
 | [Task checkpoint: keep a task's unpublished work across attempts and workers](task-checkpoint.spec.md) | `implemented` |
-| [Task continuation](task-continuation.spec.md) | `implemented` |
+| [Task continuation](task-continuation.spec.md) | `partial` |
 | [Task cost and budget](task-cost.spec.md) | `implemented` |
 | [Task defaults](task-defaults.spec.md) | `implemented` |
 | [Task deliverable](task-deliverable.spec.md) | `implemented` |
@@ -110,7 +110,7 @@ Every spec in this directory with its status, kept in sync by
 | [Task finalization](task-finalization.spec.md) | `implemented` |
 | [Task graph](task-graph.spec.md) | `implemented` |
 | [Task helpers (`argus-task`)](task-helpers.spec.md) | `implemented` |
-| [Task inputs: hand bytes to a later attempt through `argus-worker`](task-inputs.spec.md) | `implemented` |
+| [Task inputs: hand bytes to a later attempt through `argus-worker`](task-inputs.spec.md) | `partial` |
 | [Task live log](task-live-log.spec.md) | `implemented` |
 | [Task models](task-models.spec.md) | `implemented` |
 | [Task resumability preflight](task-resumability-preflight.spec.md) | `implemented` |

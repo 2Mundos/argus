@@ -1,15 +1,14 @@
 ---
-status: implemented
+status: partial
 created: 2026-11-01
-updated: 2026-11-01
+updated: 2026-12-29
 ---
 
 # Agent container resource hygiene: OOM priority and CPU count
 
 # 1. Purpose and Scope
 
-Agent session containers run NanoClaw's harness (Claude Code or Codex) and the
-commands it starts inside one cgroup. Two failures follow when that container has
+Agent session containers run a harness (such as Claude Code or Codex) and the commands it starts inside one cgroup. Two failures follow when that container has
 a memory or CPU quota:
 
 1. **The wrong process dies on OOM.** With no swap, the kernel kills the largest
@@ -22,8 +21,7 @@ a memory or CPU quota:
 This spec defines the two container-side behaviours:
 
 - **OOM priority.** Shell commands the harness runs get `oom_score_adj=500`, so a
-  runaway command is the kernel's first victim. The harness and the NanoClaw agent
-  runner keep their score.
+  runaway command is the kernel's first victim. The harness keeps its score.
 - **CPU count.** When a session container has a CPU quota, CPU-count defaults
   report the quota instead of the host.
 
@@ -33,13 +31,13 @@ classification is unchanged.
 
 Out of scope: autoscaling pools by memory pressure, per-task resource budgets,
 and changing pool requests. Where the quota comes from is set by
-[worker launch](worker-launch.spec.md) (`CONTAINER_CPU_LIMIT` and
-`CONTAINER_MEMORY_LIMIT`), not here.
+[worker launch](worker-launch.spec.md) (`ARGUS_WORKER_CPUS` and
+`ARGUS_WORKER_MEMORY`), not here.
 
 # 2. Non-Goals
 
-- No change to the harness or the NanoClaw agent runner's own priority. They stay
-  at `oom_score_adj=0`, so the agent survives a command it started and can report
+- No change to the harness's own priority. It stays at `oom_score_adj=0`, so the agent
+  survives a command it started and can report
   the kill.
 - No capability is added to any container. Raising `oom_score_adj` needs none;
   lowering it would, and this spec never lowers it.
@@ -60,8 +58,7 @@ and changing pool requests. Where the quota comes from is set by
 - **Raise-only.** The shim reads `/proc/self/oom_score_adj` and writes `500` only
   when the current value is lower. It never writes a lower value and never fails
   the command: a read or write error is a silent no-op.
-- The harness process and the NanoClaw agent runner are not shell children of the
-  shim and keep `0`.
+- The harness process is not a shell child of the shim and keeps `0`.
 - Whether Claude Code and Codex shells honour `BASH_ENV` and `CLAUDE_ENV_FILE` is
   **unverified** until a live session shows it (see section 4).
 
@@ -85,15 +82,11 @@ and changing pool requests. Where the quota comes from is set by
 
 ## 3.3 Delivery
 
-- The install-time patch `integrations/nanoclaw/patch-agent-resource-hygiene.py`
-  edits NanoClaw's `container-runner.ts` so session containers get `BASH_ENV` and
-  `CLAUDE_ENV_FILE`, both naming `argus-oom-priority.sh` in the tools layer
-  (`/usr/local/lib/argus`). That shim sources `argus-cpu-count.sh`, which reads the
-  quota inside the container and adds the preload and `sitecustomize` paths only
-  when there is one; the patch sets neither `NODE_OPTIONS` nor `PYTHONPATH`. It follows the
-  idempotent "ensure this exact text" pattern of the other `patch-*.py` files and
-  stops the install if the upstream shape changed.
-- The patch is wired into `install.sh` after `patch-no-session-ceiling.py`.
+- The worker starts the session with `BASH_ENV` and `CLAUDE_ENV_FILE`, both naming
+  `argus-oom-priority.sh` in the tools layer (`/usr/local/lib/argus`). That shim sources
+  `argus-cpu-count.sh`, which reads the quota inside the container and adds the preload
+  and `sitecustomize` paths only when there is one; the worker sets neither
+  `NODE_OPTIONS` nor `PYTHONPATH`. **Not wired yet** (Open items).
 
 ## 3.4 Classification (unchanged)
 
@@ -103,6 +96,14 @@ and changing pool requests. Where the quota comes from is set by
   no new fact and no new class. Host-wide kills are not classified.
 
 # 4. Open Questions
+
+## Open items
+
+- **The shims are not active.** The agent image carries them
+  (`deploy/worker-agent/Dockerfile`), but nothing in `apps/worker` sets `BASH_ENV` or
+  `CLAUDE_ENV_FILE`; the NanoClaw patch that did was removed. No command gets the higher
+  OOM score or the quota-aware CPU count.
+- The shims have no tests in the repository; theirs were removed with NanoClaw.
 
 - Do Claude Code and Codex shells read `BASH_ENV` and `CLAUDE_ENV_FILE`? Unverified.
   Until a live session confirms it, OOM priority may not apply; the failure mode
@@ -125,27 +126,20 @@ and changing pool requests. Where the quota comes from is set by
 
 # 6. Implementation Consequences
 
-- New files under `integrations/nanoclaw/`: `argus-oom-priority.sh`,
-  `argus-cpu-count.sh`, `argus-cpu-count.cjs` (Node preload),
-  `argus-cpu-count-sitecustomize.py` (installed as `pycpu/sitecustomize.py`),
-  `patch-agent-resource-hygiene.py`, and their tests. The shims are copied into the
-  agent image by the tools layer (`Dockerfile.tools-layer`), not into the NanoClaw
-  checkout.
-- `install.sh` runs the new patch after `patch-no-session-ceiling.py`.
-- Tests: the score rule (raise only, never lower, no-op on error), the CPU count
-  from `cpu.max` and from the fallback variable, no-quota no-op, set-only-if-unset,
-  the `NODE_OPTIONS` append and its log line, the sitecustomize override, and the
-  patch's idempotence and upstream-shape guard.
+- `deploy/worker-agent/engines/`: `argus-oom-priority.sh`, `argus-cpu-count.sh`,
+  `argus-cpu-count.cjs` (Node preload) and `argus-cpu-count-sitecustomize.py` (installed
+  as `pycpu/sitecustomize.py`), copied into the agent image by
+  `deploy/worker-agent/Dockerfile` and `Dockerfile.tools-layer`.
+- Tests to restore with the wiring: the score rule (raise only, never lower, no-op on
+  error), the CPU count from `cpu.max` and from the fallback variable, no-quota no-op,
+  set-only-if-unset, the `NODE_OPTIONS` append and its log line, and the sitecustomize
+  override.
 - [Docs README](../README.md) links this spec.
 
 ## Verification boundary
 
-- Commands:
-  - `uv run pytest -q -p no:cacheprovider integrations/nanoclaw/tests/test_agent_resource_hygiene_shims.py integrations/nanoclaw/tests/test_patch_agent_resource_hygiene.py`
-  - `make test` runs the whole Python and Node suite.
-- Verified: fixture level only. The shims run as shell and Node processes against
-  fake `cpu.max` and `oom_score_adj` files, and the patch runs against copies of the
-  NanoClaw sources, including its idempotence and upstream-shape guard.
+- Verified: only that the image carries the shim files (the `tools-layer` job of
+  `quality.yaml`).
 - Not verified: the live check in section 4 (a disposable container with
   `--memory 512m --cpus 2`) has not been run; whether Claude Code and Codex shells read
   `BASH_ENV` and `CLAUDE_ENV_FILE`; `oom_score_adj` writes under the AppArmor profile;
