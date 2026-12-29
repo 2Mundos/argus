@@ -53,6 +53,10 @@ class Verifier:
         )
         self.cleaned: list[int] = []
         self.sweeps = 0
+        self.image_gone = False
+
+    async def has_image(self, _image: object) -> bool:
+        return not self.image_gone
 
     async def sweep(self) -> None:
         self.sweeps += 1
@@ -298,9 +302,14 @@ async def test_nothing_starts_while_the_disk_guard_refuses(db: Database) -> None
     assert await entries(db) == [(1, A, "waiting", None)]
 
 
-async def test_an_entry_waits_for_the_projects_runtime_image(db: Database) -> None:
-    await configure(db, SHADOW, image=False)
+@pytest.mark.parametrize("built", [False, True])
+async def test_an_entry_waits_for_the_projects_runtime_image(
+    db: Database, built: bool
+) -> None:
+    """Never built, or recorded as ready but removed from the daemon since."""
+    await configure(db, SHADOW, image=built)
     verifier = Verifier()
+    verifier.image_gone = built
     q = queue(db, Forge(pr(1)), verifier)
     await q.poll()
     await q.start_next()
@@ -311,11 +320,15 @@ async def test_an_entry_waits_for_the_projects_runtime_image(db: Database) -> No
     ):
         assert tuple(await cur.fetchone() or ()) == (mq.NO_IMAGE,)
     await configure(db, SHADOW)
-    async with db.write() as tx:
-        job = await mq.take_next(tx)
-        async with tx.conn.execute("SELECT reason FROM merge_queue_entries") as cur:
-            assert tuple(await cur.fetchone() or ()) == (None,)  # no longer waiting
-    assert job is not None
+    verifier.image_gone = False
+    await q.start_next()
+    job, _ = await verifier.jobs.get()
+    async with (
+        db.read() as conn,
+        conn.execute("SELECT reason, infra_retries FROM merge_queue_entries") as cur,
+    ):
+        assert tuple(await cur.fetchone() or ()) == (None, 0)  # no longer waiting
+    await q.stop()
     assert (job.image.image_id, job.image.run_as) == ("sha256:1", "1000:1000")
 
 

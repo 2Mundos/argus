@@ -10,7 +10,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from typing import Protocol
@@ -82,6 +82,11 @@ class Verifier(Protocol):
 
         Enforces each check's timeout, and removes what it started when cancelled.
         An exception is an `infra_error`."""
+        ...
+
+    async def has_image(self, image: ReadyImage) -> bool:
+        """Whether the image is still there to run: a `ready` build is only a record,
+        and a cleanup of the daemon can have removed what it names."""
         ...
 
     async def sweep(self) -> None:
@@ -239,9 +244,10 @@ async def reconcile(
         return await cur.fetchone() is not None
 
 
-async def take_next(tx: Tx) -> Job | None:
+async def take_next(tx: Tx, images: Mapping[str, ReadyImage]) -> Job | None:
     """Mark the oldest waiting entry running, unless one already is. An entry whose
-    project has no verified runtime image keeps waiting and does not hold up others."""
+    project has no runtime image in `images` keeps waiting and does not hold up
+    others."""
     projects = await settings_svc.merge_queues(tx.conn)
     repositories = await delivery.repositories(tx.conn)
     async with tx.conn.execute(
@@ -257,7 +263,7 @@ async def take_next(tx: Tx) -> Job | None:
         ref = delivery.url_ref(entry["pr"], repo) if repo else None
         if setting is None or ref is None:
             continue  # the next reconcile closes it
-        image = await ready_image(tx.conn, entry["project"])
+        image = images.get(entry["project"])
         if image is None:
             if entry["reason"] != NO_IMAGE:
                 await tx.conn.execute(
@@ -318,11 +324,26 @@ class MergeQueue:
     async def start_next(self) -> None:
         if self.verifier is None or self._active() or not self.disk_admits():
             return
+        images = await self._images(self.verifier)
         async with self.db.write() as tx:
-            job = await take_next(tx)
+            job = await take_next(tx, images)
         if job:
             task = asyncio.create_task(self._verify(self.verifier, job))
             self._running = (job.entry_id, task)
+
+    async def _images(self, verifier: Verifier) -> dict[str, ReadyImage]:
+        """The runtime image of each project with a waiting entry, if it can be run."""
+        found = {}
+        async with self.db.read() as conn:
+            async with conn.execute(
+                "SELECT DISTINCT project FROM merge_queue_entries"
+                " WHERE state = 'waiting'"
+            ) as cur:
+                projects = [r["project"] for r in await cur.fetchall()]
+            for project in projects:
+                if image := await ready_image(conn, project):
+                    found[project] = image
+        return {p: i for p, i in found.items() if await verifier.has_image(i)}
 
     async def _verify(self, verifier: Verifier, job: Job) -> None:
         try:

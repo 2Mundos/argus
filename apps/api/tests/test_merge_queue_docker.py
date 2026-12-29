@@ -8,6 +8,7 @@ import os
 import subprocess
 import threading
 from collections.abc import Generator
+from dataclasses import replace
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -138,6 +139,8 @@ async def verify(
         "1000:1000",
         resolve("demo", spec or RuntimeSpec()),
     )
+    assert await verifier.has_image(ready)
+    assert not await verifier.has_image(replace(ready, image_id="sha256:" + "0" * 64))
     ref = PrRef("forge.test", "o", "r", pr)
     out = await verifier.verify(Job(1, "demo", ref, forge[str(pr)], setting, ready))
     left = ["--filter", f"label={OWNER_LABEL}={OWNER}"]
