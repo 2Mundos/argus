@@ -17,6 +17,7 @@ import pytest
 from argus_api import main as _main  # noqa: F401  (loads the packages in order)
 from argus_api import merge_queue_verifier as mv
 from argus_api.merge_queue import Job, Outcome, Verdict
+from argus_api.merge_queue_logs import CheckLogs
 from argus_api.merge_queue_verifier import OWNER_LABEL, DockerVerifier
 from argus_api.runtime.docker import CliDocker
 from argus_api.runtime.service import ReadyImage
@@ -98,6 +99,7 @@ def forge(tmp_path_factory: pytest.TempPathFactory) -> Generator[dict[str, str]]
         "1": git("rev-parse", "pr1"),
         "2": git("rev-parse", "pr2"),
         "main": git("rev-parse", "main"),
+        "logs": str(root / "logs"),
     }
     server.shutdown()
 
@@ -119,6 +121,7 @@ async def verify(
         docker,
         store,
         OWNER,
+        CheckLogs(Path(forge["logs"])),
         remote=lambda _: (f"{forge['host']}/o/r.git", forge["host"]),
     )
     setting = MergeQueueSetting.model_validate(
@@ -159,11 +162,15 @@ async def test_checks_see_the_merged_tree_and_no_token_network_or_root(
         f"! grep -r '{TOKEN}\\|Authorization' /work && ! env | grep -i auth",
         'test "$(ls /sys/class/net)" = lo && test "$(id -u)" = 1000',
         "! touch /etc/x && ! ls /var/run/docker.sock",
+        "seq 20000",
         "git rev-parse 'HEAD^{tree}'",
     )
     assert out.verdict is Verdict.PASSED, (out.reason, out.checks)
     assert out.base_sha == forge["main"]
     assert out.checks[-1].log_tail.strip() == out.tree_sha
+    # The whole output, not the tail an entry keeps.
+    seq = CheckLogs(Path(forge["logs"])).path(1, "c4").read_text().split()
+    assert seq == [str(n) for n in range(1, 20001)]
 
 
 async def test_the_dependencies_step_cannot_change_the_tree_under_test(

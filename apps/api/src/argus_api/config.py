@@ -177,6 +177,10 @@ class Settings:
     def artifacts_dir(self) -> Path:
         return self.data_dir / "artifacts"
 
+    @property
+    def merge_queue_logs_dir(self) -> Path:
+        return self.data_dir / "merge-queue-logs"
+
     @classmethod
     def from_env(cls) -> "Settings":
         settings = cls(

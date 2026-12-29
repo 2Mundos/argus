@@ -3084,6 +3084,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{slug}/merge-queue/entries/{entry_id}/logs/{check}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Check Log
+         * @description The full output of one check of an entry, as plain text: its last 4 MiB, for
+         *     the newest 200 entries. It is a pull request's output: do not trust it.
+         */
+        get: operations["get_check_log_api_projects__slug__merge_queue_entries__entry_id__logs__check__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{slug}/repository": {
         parameters: {
             query?: never;
@@ -23368,6 +23389,37 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CheckoutCredential"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_check_log_api_projects__slug__merge_queue_entries__entry_id__logs__check__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+                entry_id: number;
+                check: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

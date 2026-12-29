@@ -1,6 +1,7 @@
 """Typed settings with per-project overrides (docs/specs/settings.spec.md)."""
 
 import os
+import sqlite3
 from collections.abc import Generator
 from pathlib import Path
 
@@ -1076,3 +1077,28 @@ def test_merge_queue_checkout_credential_is_write_only(client: TestClient) -> No
     assert client.get(url, headers=worker).status_code == 403
     assert client.delete(url, headers=ADMIN).json()["configured"] is False
     assert store.names() == set()
+
+
+def test_a_check_log_is_read_by_an_admin_through_its_own_project(
+    client: TestClient, tmp_path: Path
+) -> None:
+    for slug in ("demo", "other"):
+        body = {"name": slug, "description": "d"}
+        client.put(f"/api/projects/{slug}", json=body, headers=ADMIN)
+    with sqlite3.connect(tmp_path / "argus.db") as conn:
+        conn.execute(
+            "INSERT INTO merge_queue_entries"
+            " (id, project, pr, pr_number, head_sha, created_at)"
+            " VALUES (3, 'demo', 'https://github.com/o/r/pull/1', 1, 'a', 'now')"
+        )
+    log = tmp_path / "merge-queue-logs" / "3" / "tests.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("<b>79 failed</b>")
+    url = "/api/projects/{}/merge-queue/entries/3/logs/{}"
+    got = client.get(url.format("demo", "tests"), headers=ADMIN)
+    assert got.text == "<b>79 failed</b>"
+    assert got.headers["content-type"].startswith("text/plain")
+    for slug, check in (("other", "tests"), ("demo", "lint")):
+        assert client.get(url.format(slug, check), headers=ADMIN).status_code == 404
+    worker = bearer(agent_token(client, "worker"))
+    assert client.get(url.format("demo", "tests"), headers=worker).status_code == 403

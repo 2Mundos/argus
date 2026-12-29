@@ -101,6 +101,7 @@ NEVER_FILES = (
     "tmp",
     "backups",
     "artifacts/.staging",
+    "merge-queue-logs",
 )
 
 EXPORTED_TABLES = (*CONFIG_TABLES, *HISTORY_TABLES, *BYTES_TABLES)

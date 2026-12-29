@@ -4,12 +4,14 @@
 import asyncio
 import base64
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
 from argus_api import main as _main  # noqa: F401  (loads the packages in order)
 from argus_api import merge_queue_verifier as mv
 from argus_api.merge_queue import Job, Verdict
+from argus_api.merge_queue_logs import KEEP_ENTRIES, CheckLogs
 from argus_api.runtime.docker import (
     CliDocker,
     Daemon,
@@ -88,9 +90,38 @@ def job(spec: RuntimeSpec | None = None, host: str = "host") -> Job:
     return Job(7, "demo", PrRef("github.com", "o", "r", 12), HEAD, setting, image)
 
 
+LOGS = CheckLogs(Path("logs"))
+
+
+@pytest.fixture(autouse=True)
+def _in_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+
+
 async def verify(docker: FakeDocker, the_job: Job | None = None):
     store = MemorySecretStore(SECRET)
-    return await mv.DockerVerifier(docker, store, "test").verify(the_job or job())
+    verifier = mv.DockerVerifier(docker, store, "test", LOGS)
+    return await verifier.verify(the_job or job())
+
+
+async def test_each_check_keeps_its_full_log_until_the_entry_is_old() -> None:
+    full = "first line\n" + "x" * 50_000
+    await LOGS.write(7, "earlier-attempt", "old")
+    failed = await verify(FakeDocker(**{"run-one": (1, full)}))
+    assert failed.verdict is Verdict.FAILED
+    assert [p.name for p in LOGS.root.rglob("*.log")] == ["one.log"]
+    assert LOGS.path(7, "one").read_text() == full
+    await verify(FakeDocker(**{"run-one": DockerTimeout("t", "partial")}))
+    assert LOGS.path(7, "one").read_text() == "partial\ntimed out after 60 s"
+    await LOGS.start(6 + KEEP_ENTRIES)
+    assert LOGS.path(7, "one").exists()
+    await LOGS.start(7 + KEEP_ENTRIES)
+    assert not LOGS.path(7, "one").exists()
+
+
+async def test_a_log_that_cannot_be_written_keeps_the_verdict() -> None:
+    LOGS.root.write_text("not a directory")
+    assert (await verify(FakeDocker())).verdict is Verdict.PASSED
 
 
 async def test_the_token_reaches_only_the_checkouts_stdin() -> None:
@@ -188,7 +219,7 @@ async def test_a_removed_or_foreign_image_is_not_there(
     host: str, inspect: Answer, there: bool
 ) -> None:
     verifier = mv.DockerVerifier(
-        FakeDocker(inspect=inspect), MemorySecretStore({}), "test"
+        FakeDocker(inspect=inspect), MemorySecretStore({}), "test", LOGS
     )
     assert await verifier.has_image(job(host=host).image) is there
 
