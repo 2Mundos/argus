@@ -7,7 +7,7 @@ import logging
 import ssl
 import stat
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -792,6 +792,37 @@ async def test_other_repository_is_refused_without_a_credential(
     assert (status, b"repo_scope_denied" in body) == (403, True)
     assert up.seen.heads == []
     await client.close()
+
+
+async def test_a_guarded_base_is_refused_and_other_branches_relayed(
+    upstream, make_rig
+) -> None:
+    up = await upstream("github.com")
+    grant = forge_grant("github", "github.com")
+    assert grant.scope.forge is not None
+    forge = replace(grant.scope.forge, guarded=frozenset({"main"}))
+    grant = replace(grant, scope=replace(grant.scope, forge=forge))
+    rig = await make_rig(
+        FakeResolver(grant), upstream_opener({"github.com": up}, up.ca)
+    )
+
+    async def push(branch: str) -> tuple[int, bytes, bytes]:
+        line = f"{'0' * 40} {'a' * 40} refs/heads/{branch}\0 report-status\n".encode()
+        data = b"%04x%b0000PACK-bytes" % (len(line) + 4, line)
+        client = await connect(rig, "github.com", trust=rig.ca)
+        status, _, body = await client.request(
+            f"POST /acme/widget.git/git-receive-pack HTTP/1.1\r\nHost: github.com\r\n"
+            f"Content-Length: {len(data)}\r\n\r\n".encode()
+            + data
+        )
+        await client.close()
+        return status, body, data
+
+    status, body, _ = await push("main")
+    assert (status, b"merge_queue_only" in body) == (403, True)
+    assert up.seen.heads == []
+    status, _, sent = await push("feat/x")
+    assert (status, up.seen.bodies) == (200, [sent])
 
 
 async def test_revoked_lease_fails_closed_on_the_next_request(

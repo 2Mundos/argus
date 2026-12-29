@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-08
-updated: 2026-12-16
+updated: 2026-12-29
 ---
 
 # Credential proxy (replacing OneCLI)
@@ -256,6 +256,13 @@ Forge requests are matched after normalization, never on the raw path:
 - Allow only the smart-HTTP endpoints (`info/refs`, `git-upload-pack`,
   `git-receive-pack`) plus the exact repository API prefix
   (`/repos/<owner>/<repo>/`).
+- On a repository whose merge queue is on `land` ([merge queue](merge-queue.spec.md) 3.8)
+  the operation is checked too, in `proxy/merge_guard.py` for both modes. API writes are an
+  allowlist by method and path. A `git-receive-pack` body is read up to the end of its ref
+  updates (64 KB at most) before anything goes upstream; the pack after them still
+  streams. A refusal is `403 merge_queue_only`, which git prints as an HTTP 403; a push
+  that cannot be read, a compressed one included, is `400 bad_request`. A settings change
+  evicts the cached repository leases, so the rule applies from the next request.
 - Git LFS hosts are not credential targets; LFS objects are out of scope until
   a project needs them.
 - A Gitea served over plain `http://` is reached through Mode A

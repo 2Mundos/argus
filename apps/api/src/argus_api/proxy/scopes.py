@@ -16,6 +16,8 @@ from urllib.parse import unquote, urlsplit
 from argus_core.custom_accounts import PROVIDER as CUSTOM_PROVIDER
 from argus_core.custom_accounts import check_base_url
 
+from argus_api.proxy.merge_guard import MERGE_QUEUE_ONLY, api_allowed
+
 # Cursor and Google material within this margin of expiry is refused (specs
 # cursor-accounts and google-accounts).
 EXPIRY_MARGIN = timedelta(minutes=5)
@@ -41,10 +43,12 @@ _SMART_HTTP = frozenset({"info/refs", "git-upload-pack", "git-receive-pack"})
 
 @dataclass(frozen=True)
 class Allow:
-    """Inject the lease's credential. `path` is the normalized path to forward."""
+    """Inject the lease's credential. `path` is the normalized path to forward. With
+    `guarded` branches, the request must also pass `merge_guard.guard`."""
 
     host: str
     path: str
+    guarded: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -74,6 +78,8 @@ class ForgeTarget:
     owner: str
     repo: str
     fold_case: bool = True
+    # Base branches only the merge queue may move (merge queue spec 3.8).
+    guarded: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -209,7 +215,7 @@ def _path_allowed(path: str, rules: tuple[str, ...]) -> bool:
     return False
 
 
-def _forge(target: ForgeTarget, host: str, path: str) -> Decision:
+def _forge(target: ForgeTarget, host: str, method: str, path: str) -> Decision:
     git_host = host == target.host
     api_prefix = ""
     if target.provider == "github":
@@ -237,7 +243,7 @@ def _forge(target: ForgeTarget, host: str, path: str) -> Decision:
         and same(segments[0], segments[1])
         and "/".join(segments[2:]) in _SMART_HTTP
     ):
-        return Allow(host, path)
+        return Allow(host, path, target.guarded)
     if api_host:
         base = api_prefix.split("/")[1:] if api_prefix else []
         n = len(base)
@@ -247,7 +253,10 @@ def _forge(target: ForgeTarget, host: str, path: str) -> Decision:
             and segments[n] == "repos"
             and same(segments[n + 1], segments[n + 2])
         ):
-            return Allow(host, path)
+            suffix = "".join(f"/{s}" for s in segments[n + 3 :])
+            if target.guarded and not api_allowed(method, suffix):
+                return Deny(403, MERGE_QUEUE_ONLY)
+            return Allow(host, path, target.guarded)
     return Deny(403, REPO_SCOPE_DENIED)
 
 
@@ -255,10 +264,7 @@ def decide(spec: ScopeSpec, host: str, method: str, raw_path: str) -> Decision:
     """May a lease of `spec` have its credential injected on this request?
 
     `host` is the request authority; `raw_path` the request path without query.
-    The method carries no rule in spec 3.3 (a repository lease's smart-HTTP and
-    API calls use several); it is part of the signature so a rule can be added
-    without touching the handlers."""
-    del method
+    The method matters only on a repository whose merge queue lands."""
     if spec.provider == "local":
         return PassThrough()
     if spec.forge is not None:
@@ -275,7 +281,7 @@ def decide(spec: ScopeSpec, host: str, method: str, raw_path: str) -> Decision:
             if authority in forge_hosts_allowed:
                 return Deny(400, PATH_REJECTED)
             return PassThrough()
-        return _forge(spec.forge, authority, path)
+        return _forge(spec.forge, authority, method, path)
     if spec.provider == CUSTOM_PROVIDER:
         if not spec.base_url:
             return PassThrough()

@@ -27,6 +27,7 @@ from urllib.parse import quote, urlsplit
 from argus_core.custom_accounts import PROVIDER as CUSTOM_PROVIDER
 from pydantic import ValidationError
 
+from argus_api.proxy.merge_guard import GuardRefused, guard
 from argus_api.proxy.resolver import (
     LEASE_INACTIVE,
     LeaseGrant,
@@ -478,6 +479,19 @@ class ReverseProxy:
             raise _refuse(403, PATH_SCOPE_DENIED)
         assert isinstance(decision, Allow)
         length, chunked = _request_framing(request)
+        push = None
+        if decision.guarded:
+            try:
+                push = await guard(
+                    decision.guarded,
+                    decision.path,
+                    request.headers,
+                    reader,
+                    chunked,
+                    length,
+                )
+            except GuardRefused as exc:
+                raise _refuse(exc.status, exc.code) from exc
         target = quote(decision.path, safe="/:@!$&'()*+,;=-._~")
         if query:
             target += "?" + query
@@ -489,7 +503,9 @@ class ReverseProxy:
             if (request.header("expect") or "").lower() == "100-continue":
                 writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
                 await writer.drain()
-            if chunked:
+            if push is not None:
+                await push.relay(upstream_writer)
+            elif chunked:
                 await _copy_chunked(reader, upstream_writer)
             elif length:
                 await _copy_exact(reader, upstream_writer, length)

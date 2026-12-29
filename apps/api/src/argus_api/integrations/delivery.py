@@ -529,9 +529,18 @@ async def repository_credential(
     """The project's forge credential for the attempt `agent_id` holds (forge
     integrations spec 3.4): no selection, the project's repository is the grant.
     Inside the write, so it serializes with rotate and revoke."""
-    row, (host, _owner, _repo), config, stored = await _prepare_forge_delivery(
+    from argus_api.merge_queue import landing_bases
+
+    row, repository, config, stored = await _prepare_forge_delivery(
         tx, task_id, body, agent_id, store, store_available=store_available
     )
+    if await landing_bases(tx.conn, repository):
+        raise ConflictError(
+            "the merge queue is the only merger of this repository: its forge token"
+            " is only used through the credential proxy",
+            code="merge_queue_only",
+        )
+    host = repository[0]
     await record(
         tx,
         actor,
