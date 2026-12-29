@@ -9,6 +9,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import argus_worker.loop as loop_module
+import httpx2 as httpx
 import pytest
 from argus_core.accounts import AccountKind, AccountLease, LeaseRole, ProxyDelivery
 from argus_core.custom_accounts import LeaseSettings
@@ -23,8 +25,8 @@ from argus_core.tasks import ClaimedTask
 from argus_worker.config import WorkerSettings
 from argus_worker.hooks import NativeAttemptHooks
 from argus_worker.loop import Worker
-from argus_worker.runner import ContainerRunner, check_env
-from argus_worker.sessions.base import Directive, ScriptedSession, SessionContext
+from argus_worker.runner import ContainerRunner, DockerError, check_env
+from argus_worker.sessions.base import Call, Directive, ScriptedSession, SessionContext
 from argus_worker.sessions.engine import build_prompt
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.paired import (
@@ -603,20 +605,23 @@ async def test_worker_loop_drives_native_codex_with_bwrap_and_no_secret_leak() -
 
 
 EXECUTION = "POST /tasks/{id}/execution"
+APPLIED = f"{EXECUTION} applied"
+CLAIM_KEY = "POST /tasks/claim"
 PAUSED = {"paused": True, "pause_reason": "quota"}
+
+
+def _chain_task() -> dict[str, Any]:
+    sel = _selection("claude", "anthropic", "claude-opus-5-6")
+    return task_json(
+        execution=sel.model_dump(mode="json"), engine_lease=lease_json("engine")
+    )
 
 
 def _chain_quota(*replies: Any) -> tuple[FakeArgus, ScriptedSession, Worker, list[str]]:
     """A chain task whose session hits its quota; `replies` answer its route reports.
     `events` holds the reports, completion, failure and container removal in order."""
-    sel = _selection("claude", "anthropic", "claude-opus-5-6")
     fake = FakeArgus()
-    fake.on(
-        "POST /tasks/claim",
-        task_json(
-            execution=sel.model_dump(mode="json"), engine_lease=lease_json("engine")
-        ),
-    )
+    fake.on(CLAIM_KEY, _chain_task())
     fake.on(EXECUTION, *replies)
     session = ScriptedSession(
         [Directive("quota", "limit"), Directive("complete", "after quota")]
@@ -676,6 +681,90 @@ async def test_chain_quota_that_must_advance_stops_the_session_first(
     assert session.leases == []
     if tail:
         assert fake.bodies("POST /tasks/{id}/fail")[0]["reason"] == "session_lost"
+
+
+class _StuckDocker(StubDocker):
+    """A daemon that stops answering once `dead` is set: the container keeps running."""
+
+    dead = False
+
+    async def run(self, *args: str, **kw: Any):
+        if self.dead:
+            raise DockerError("the daemon does not answer")
+        return await super().run(*args, **kw)
+
+
+@pytest.mark.parametrize("failure", ["quota", "provider_failure"])
+async def test_a_chain_never_advances_while_its_container_may_still_run(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    monkeypatch.setattr(loop_module, "SESSION_GONE_LIMIT_S", 0)
+    docker = _StuckDocker()
+
+    def dies() -> None:
+        docker.dead = True
+
+    last = (
+        Directive("quota", "limit")
+        if failure == "quota"
+        else Directive("fail", "upstream is broken", reason=failure)
+    )
+    fake = FakeArgus()
+    fake.on(CLAIM_KEY, _chain_task())
+    fake.on(EXECUTION, err(422, "stop_required"))
+    worker, _, _ = make_worker(fake, [ScriptedSession([Call(dies), last])], docker)
+
+    await worker.run()
+
+    assert docker.running_ids  # it was never stopped
+    assert not [b for b in fake.bodies(EXECUTION) if b["stopped"]]
+    [failed] = fake.bodies("POST /tasks/{id}/fail")
+    assert failed["reason"] == "channel_error"
+    assert "could not be confirmed gone" in failed["error"]
+
+
+@pytest.mark.parametrize(
+    ("reply", "advanced"),
+    [
+        (err(409, "execution_lease_missing"), True),
+        (err(409, "execution_generation_mismatch"), False),
+        (err(409, "stale_attempt"), False),
+    ],
+)
+async def test_a_chain_starts_only_once_argus_accepts_its_tuple(
+    reply: httpx.Response, advanced: bool
+) -> None:
+    fake = FakeArgus()
+    fake.on(CLAIM_KEY, _chain_task())
+    fake.on(APPLIED, reply)
+    session = ScriptedSession([Directive("complete", "never")])
+    worker, docker, _ = make_worker(fake, [session])
+
+    await worker.run()
+
+    assert "run" not in docker.verbs() and not session.started
+    reports = fake.bodies(EXECUTION)
+    assert [(r["action"], r["stopped"], r["reason"]) for r in reports] == (
+        [("advance", True, "provider_unavailable")] if advanced else []
+    )
+
+
+async def test_a_chain_acknowledges_its_tuple_before_the_container_starts() -> None:
+    fake = FakeArgus()
+    fake.on(CLAIM_KEY, _chain_task())
+    # A server error is not an answer: it is asked again.
+    fake.on(APPLIED, err(503, "unavailable"), {})
+    worker, docker, _ = make_worker(
+        fake, [ScriptedSession([Directive("complete", "done")])]
+    )
+    ran: list[bool] = []
+    fake.hooks[APPLIED] = lambda: ran.append("run" in docker.verbs())
+
+    await worker.run()
+
+    assert ran == [False, False]
+    assert fake.bodies(APPLIED)[-1]["generation"] == 1
+    assert "POST /tasks/{id}/complete" in fake.seen()
 
 
 # -- the executor, from its lease to its CLI (native-worker 3.15) --

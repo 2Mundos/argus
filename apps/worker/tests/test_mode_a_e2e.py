@@ -29,7 +29,14 @@ from argus_worker.delivery import FORGE_TOKEN_VARS
 from argus_worker.hooks import NativeAttemptHooks
 from argus_worker.loop import Worker
 from argus_worker.proxy_ca import ProxyCa
-from argus_worker.runner import ContainerRunner, ContainerSpec, Mount, SubprocessDocker
+from argus_worker.runner import (
+    _INSPECT_FORMAT,
+    INSTANCE_LABEL,
+    ContainerRunner,
+    ContainerSpec,
+    Mount,
+    SubprocessDocker,
+)
 from argus_worker.sessions.claude import GUARD_FILES, MANAGED_SETTINGS
 from argus_worker.sessions.codex import GUARD_SCRIPT, HOOKS_PATH
 from argus_worker.sessions.paired import NativeSessionFactory
@@ -803,6 +810,7 @@ class _LocalExecDocker:
         self.exec_envs: list[dict[str, str]] = []
         self._base_env: dict[str, str] = {}
         self._wait_done = asyncio.Event()
+        self._container: tuple[str, str] | None = None  # its name and instance label
 
     def _remap(self, text: str) -> str:
         return (
@@ -876,13 +884,23 @@ class _LocalExecDocker:
                     i += 1
             self._base_env = env
             self.container_envs.append(dict(env))
+            label = next(a for a in args if a.startswith(f"{INSTANCE_LABEL}="))
+            self._container = (args[args.index("--name") + 1], label.partition("=")[2])
             return 0, "cid-local\n", ""
         if verb == "wait":
             await self._wait_done.wait()
             return 0, "0\n", ""
         if verb in ("kill", "rm"):
             self._wait_done.set()
+            if verb == "rm":
+                self._container = None
             return 0, "", ""
+        if verb == "inspect" and _INSPECT_FORMAT in args:
+            if self._container is None:
+                return 1, "", f"Error: No such container: {args[-1]}"
+            name, label = self._container
+            running = str(not self._wait_done.is_set()).lower()
+            return 0, f"cid-local|/{name}|{label}|{running}\n", ""
         if verb == "inspect":
             return 0, "false\n", ""
         if verb == "exec":

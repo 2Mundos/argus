@@ -163,7 +163,9 @@ unrelated project images are not bloated with Chromium or pnpm layers.
   launch](worker-launch.spec.md)). The claim gate above is unchanged.
 - **Used image.** After the session starts, `POST /runtime/used` compares the
   container's image id to the selected id; mismatch → `409 runtime_image_mismatch`
-  and hold. Labels and config are not trusted.
+  and hold. Labels and config are not trusted. The worker compares the two itself first:
+  a wrong image, or a report Argus refuses, stops the container; an unanswered report
+  lets only the selected image run on.
 - **Hold.** `POST /runtime/hold` when the worker cannot apply the image or
   environment; sets `runtime_failed` without spending an attempt.
 - **Test services.** `argus-test-services` (stdlib Python in the image) reads a

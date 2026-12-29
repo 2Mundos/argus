@@ -239,8 +239,10 @@ directly with `apps/api`:
   while the session is up. A `paused` answer keeps the container and the claim's
   leases, and the session continues on them after the resume steer
   ([session continuity](session-continuity.spec.md) 3.2). `stop_required` means the
-  route advances: the worker stops the session, then reports again with
-  `stopped: true`. If that second report is answered with a pause, no session is left
+  route advances: the worker stops the session, waits until Docker shows its
+  container is not running, then reports again with `stopped: true`. A container it cannot
+  confirm gone never advances the route: the attempt fails as `channel_error`. A route
+  that advances after a provider failure follows the same rule. If that second report is answered with a pause, no session is left
   to resume and the attempt fails as `session_lost`, after the 90 s check of [failure
   classes](failure-classes.spec.md) 3.2. An expired login never pauses, so
   its session is stopped at once.
@@ -303,8 +305,9 @@ upstream NanoClaw checkout:
   of `argus-worker-agent`: `apps/worker/src/argus_worker/runtime.py`
   (`ProjectRuntimeResolver`, wired in `cli.py` and `loop.py`) calls
   `/runtime/prepare` before leases/workspace preflight, runs the task container on
-  `selection.image.ref`, confirms the running container image id via
-  `/runtime/used` (stopping immediately on mismatch), and holds on local Docker
+  `selection.image.ref`, compares the running container's image id with the selected one itself and
+  reports it via `/runtime/used` (stopping immediately on a mismatch, a lost claim or a
+  refusal; only a matching image runs on when Argus does not answer), and holds on local Docker
   errors via `/runtime/hold`. Project-specific tools such as `pnpm 10.0.0` live in
   the project runtime layer so unrelated project images are not bloated.
 
