@@ -1,6 +1,7 @@
 import type { ProjectSpecStatus } from "./api";
 
 const LABEL: Record<ProjectSpecStatus, string> = {
+  active: "active",
   implemented: "implemented",
   partial: "partial",
   draft: "draft",
@@ -11,6 +12,7 @@ const LABEL: Record<ProjectSpecStatus, string> = {
 
 /** One path each, 24 viewBox. */
 const ICON: Record<ProjectSpecStatus, string> = {
+  active: "M12 6a6 6 0 1 0 0 12 6 6 0 0 0 0-12Z",
   implemented: "M9.5 16.2 5.3 12l-1.4 1.4 5.6 5.6 11-11-1.4-1.4Z",
   partial: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm0 2a8 8 0 0 1 0 16V4Z",
   draft:

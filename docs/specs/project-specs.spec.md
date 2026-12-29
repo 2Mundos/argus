@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-22
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 
 # Project specs browser
@@ -85,24 +85,27 @@ reconstructable, so instance export never includes it
 Only paths ending in `.spec.md` or `.draft.md` are status documents.
 Ordinary Markdown has no status. After a cache miss the listing reads those
 blobs with limited concurrency, the existing per-file 256 KiB cap, and an
-aggregate decoded-byte budget (16 MiB). Each successful read is parsed with the same
-canonical frontmatter rules as `scripts/check_specs.py`: `status` is
-`implemented`, `partial`, `draft`, `deferred` or `superseded`, and
-`created` / `updated` are `YYYY-MM-DD`. Missing or invalid frontmatter on a
-status document is `unknown`. A file skipped or unreadable under the size
-or aggregate budget is also `unknown`, and the response then reports
-`statuses_complete: false` so the dashboard can warn that indexing was
-partial.
+aggregate decoded-byte budget (16 MiB). The status comes from
+the frontmatter `status` field alone: `active`, `implemented`, `partial`,
+`draft`, `deferred` or `superseded`. Missing frontmatter or any other value
+on a status document is `unknown`. `created` / `updated` are `YYYY-MM-DD`;
+a missing or invalid date is reported as absent and does not change the
+status. This is more lenient than `scripts/check_specs.py`, which governs
+only Argus's own specs: it requires both dates and rejects `active`. A file
+skipped or unreadable under the size or aggregate budget is also `unknown`,
+and the response then reports `statuses_complete: false` so the dashboard can
+warn that indexing was partial.
 
 Status meanings in the UI:
 
+- `active`: a living spec in force; it makes no claim about how much is built.
 - `implemented`: main does what the spec says.
 - `partial`: some of it is not built yet.
 - `draft`: proposed or agreed, not built.
 - `deferred`: parked; not planned for now.
 - `superseded`: replaced by another spec.
-- `unknown`: the file looks like a spec or draft but its frontmatter could
-  not be read or is not canonical.
+- `unknown`: the file looks like a spec or draft but its status is
+  missing, unrecognized or could not be read.
 
 Valid leading YAML frontmatter is stripped before Markdown preview and
 criterion extraction so the metadata is not rendered as body text. The

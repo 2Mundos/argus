@@ -590,6 +590,19 @@ def test_spec_frontmatter_parser_and_preview_strips_header() -> None:
     missing = spec_frontmatter("docs/specs/payments.spec.md", "# No header\n")
     assert missing.status is not None and missing.status.value == "unknown"
 
+    no_updated = spec_frontmatter(
+        "docs/specs/payments.spec.md",
+        "---\nstatus: active\ncreated: 2026-12-01\n---\n# Payments\n",
+    )
+    assert no_updated.status is not None and no_updated.status.value == "active"
+    assert (no_updated.created, no_updated.updated) == ("2026-12-01", None)
+
+    foreign = spec_frontmatter(
+        "docs/specs/payments.spec.md",
+        "---\nstatus: closed\ncreated: 2026-12-01\nupdated: 2026-12-22\n---\n",
+    )
+    assert foreign.status is not None and foreign.status.value == "unknown"
+
     ordinary = spec_frontmatter("README.md", text)
     assert ordinary.status is None
     assert ordinary.body.startswith("# Payments")

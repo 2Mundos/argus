@@ -394,8 +394,9 @@ class GoalSpecPreviewRequest(BaseModel):
 
 
 class ProjectSpecStatus(StrEnum):
-    """Canonical spec/draft frontmatter status, plus `unknown` when it cannot be read."""
+    """Spec/draft frontmatter status, plus `unknown` when it cannot be read."""
 
+    ACTIVE = "active"
     IMPLEMENTED = "implemented"
     PARTIAL = "partial"
     DRAFT = "draft"

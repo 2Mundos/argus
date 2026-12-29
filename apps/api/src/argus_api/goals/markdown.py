@@ -142,7 +142,6 @@ _FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 _SPEC_STATUSES = frozenset(
     s.value for s in ProjectSpecStatus if s is not ProjectSpecStatus.UNKNOWN
 )
-_FRONTMATTER_FIELDS = ("status", "created", "updated")
 
 
 @dataclass(frozen=True)
@@ -171,10 +170,7 @@ def is_status_document(path: str) -> bool:
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str] | None, str, bool]:
-    """Split a leading YAML fence. Returns (meta, body, had_frontmatter).
-
-    The parser is dependency-free and matches `scripts/check_specs.py`.
-    """
+    """Split a leading YAML fence. Returns (meta, body, had_frontmatter)."""
     match = _FRONTMATTER.match(text)
     if not match:
         return None, text, False
@@ -201,28 +197,12 @@ def spec_frontmatter(path: str, text: str) -> SpecFrontmatter:
     created = _frontmatter_date(meta.get("created") if meta else None)
     updated = _frontmatter_date(meta.get("updated") if meta else None)
     status_raw = meta.get("status") if meta else None
-    valid = (
-        meta is not None
-        and all(field in meta for field in _FRONTMATTER_FIELDS)
-        and status_raw in _SPEC_STATUSES
-        and created is not None
-        and updated is not None
+    status = (
+        ProjectSpecStatus(status_raw)
+        if status_raw in _SPEC_STATUSES
+        else ProjectSpecStatus.UNKNOWN
     )
-    if not valid:
-        return SpecFrontmatter(
-            ProjectSpecStatus.UNKNOWN,
-            created,
-            updated,
-            body if had else text,
-            had,
-        )
-    return SpecFrontmatter(
-        ProjectSpecStatus(status_raw),
-        created,
-        updated,
-        body,
-        True,
-    )
+    return SpecFrontmatter(status, created, updated, body, had)
 
 
 def body_first_line(text: str, body: str) -> int:
