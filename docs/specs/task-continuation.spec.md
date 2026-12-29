@@ -289,3 +289,11 @@ and offers no write action.
   `workspace/recovery.py` (WIP observation).
 - Tests: `apps/api/tests/test_task_continuation.py` (real services and SQLite). Not
   exercised: real Git, forges, providers or browsers.
+
+## Verification boundary
+
+- Command: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_continuation.py`
+  (regenerates the claim fixtures in `packages/worker-tools/fixtures/continuation/`).
+- Verified: the API contract, with real services and SQLite.
+- Not verified: the contract in a worker prompt, which is not built (Open items); real Git,
+  forges, providers or browsers; real inference; any production node.
