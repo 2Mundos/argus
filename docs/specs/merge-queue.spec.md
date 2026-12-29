@@ -340,13 +340,15 @@ merge ([pre-merge independent review](pre-merge-independent-review.spec.md) 3.6,
 PRs no task owns stay outside the queue, and a person merges them.
 
 Those rules live in Argus's own tools, and a worker can call the forge without them. The
-[credential proxy](credential-proxy.spec.md) is where it is enforced: workers never hold
-the forge token, so a request the proxy refuses cannot be made. While `land` is on, a
-worker's lease on that repository may read, push to branches other than `base`, and make
-only the API writes that delivery needs (pull requests, comments, statuses). A merge, a
-push that updates or deletes `base`, a file written to `base` through the API and a change
-to branch protection are refused. `land` refuses to turn on while a worker could receive
-the project's forge token itself instead of a proxy lease.
+[credential proxy](credential-proxy.spec.md) (3.3) is where it is enforced. While `land`
+is on, for this project or another one with the same repository:
+
+- a worker's lease may read, push to branches other than `base`, and make only the API
+  writes the worker tools need: pull requests, reviews, issues, labels and comments.
+- everything else is refused: a merge, a push that updates or deletes `base`, a tag, a file
+  written through the API, a change to branch protection. So is a commit status, which
+  could stand in for one of the `forge_checks`.
+- the raw forge token is not delivered to a worker, only a proxy lease.
 
 - On `passed`, Argus reads the forge again. The PR must still be open at `head_sha`
   with its approval (3.2), and `base` must still be at `base_sha`. If the base moved,
@@ -442,9 +444,8 @@ project in `land`, and teaches `pr_merged` settlement to accept a queue merge.
 Built: steps 1 to 3 above. With `shadow` on, PRs enter and are verified, and each entry
 gets a verdict. `radar` runs in shadow since 2026-12-29, with its test suite among the
 checks. On 2026-12-29 it rejected the four known-bad PRs of 3.7, each for the right reason.
+The credential proxy rule of 3.8 is built too, and has no effect until `land` exists.
 
-- The credential proxy rule that refuses a worker's merge or push to `base` (3.8). `land`
-  needs it; today the proxy limits a worker to its repository, not to an operation.
 - The result of the `forge_checks` next to the verdict in the queue view (3.1).
 - A dashboard editor for the setting; it is set through the API or `set_setting`.
 - Deciding from shadow evidence whether an out-of-date lockfile should be `failed`

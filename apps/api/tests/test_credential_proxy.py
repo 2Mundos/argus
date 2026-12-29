@@ -17,6 +17,7 @@ import pytest
 from api_support import insert_agent
 from argus_api.config import Settings, parse_proxy_bind
 from argus_api.db import Database, ts
+from argus_api.errors import ConflictError
 from argus_api.events import Event, EventBus, record
 from argus_api.main import app
 from argus_api.ops import LoopStats
@@ -1026,6 +1027,41 @@ async def test_repository_lease_resolves_from_forge_integration_and_ends_with_cl
     assert decide(
         grant.scope, "github.com", "GET", "/other/repo.git/info/refs"
     ) == Deny(403, "repo_scope_denied")
+
+    # Another project lands on the same repository: its base is guarded at once.
+    merge = ("api.github.com", "PUT", "/repos/acme/widget/pulls/7/merge")
+    assert isinstance(decide(grant.scope, *merge), Allow)
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "INSERT INTO projects (slug, name, description, repository_url, created_at, updated_at)"
+            " VALUES ('twin', 'Twin', '', 'https://github.com/acme/widget', ?, ?)",
+            (ts(NOW), ts(NOW)),
+        )
+        await tx.conn.execute(
+            "INSERT INTO settings (scope, key, value, updated_at, updated_by)"
+            " VALUES ('twin', 'delivery.merge_queue', ?, ?, 'x')",
+            ('{"mode": "land", "base": "main"}', ts(NOW)),
+        )
+    resolver.apply_event(
+        event("settings.changed", "twin:x", scope="twin", key="delivery.merge_queue")
+    )
+    guarded = await resolver.resolve(leased.lease_id, now=NOW)
+    assert guarded.scope.forge is not None
+    assert guarded.scope.forge.guarded == {"main"}
+    assert decide(guarded.scope, *merge) == Deny(403, "merge_queue_only")
+    # Nor does the worker get the token itself, which would go around the proxy.
+    async with db.write() as tx:
+        with pytest.raises(ConflictError) as raw:
+            await int_delivery.repository_credential(
+                tx,
+                task.id,
+                DeliveryRequest(attempt=task.attempt),
+                AGENT,
+                f"agent:{AGENT}",
+                store,
+                store_available=True,
+            )
+    assert raw.value.code == "merge_queue_only"
 
     # Ending the claim releases the repository lease and stops the proxy grant.
     async with db.write() as tx:

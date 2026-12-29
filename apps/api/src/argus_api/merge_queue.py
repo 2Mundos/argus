@@ -270,6 +270,24 @@ async def finish(tx: Tx, entry_id: int, outcome: Outcome) -> None:
         await _close(tx, entry, outcome)
 
 
+async def landing_bases(
+    conn: aiosqlite.Connection, repo: tuple[str, str, str]
+) -> frozenset[str]:
+    """The branches of `repo` only the queue may move (3.8), whichever project lands on
+    it. It reads the stored value, not the model: `land` is not a mode yet, and one
+    this version cannot read must still protect its base."""
+    async with conn.execute(
+        "SELECT scope, json_extract(value, '$.base') AS base FROM settings"
+        " WHERE key = ? AND json_extract(value, '$.mode') = 'land'",
+        (settings_svc.MERGE_QUEUE_KEY,),
+    ) as cur:
+        landing = {r["scope"]: str(r["base"]) for r in await cur.fetchall()}
+    if not landing:
+        return frozenset()
+    repositories = await delivery.repositories(conn)
+    return frozenset(b for p, b in landing.items() if repositories.get(p) == repo)
+
+
 async def reconcile(
     tx: Tx, listed: dict[str, list[delivery.OpenPr]], running_id: int | None
 ) -> bool:

@@ -28,6 +28,7 @@ from urllib.parse import quote, urlsplit
 from argus_core.custom_accounts import PROVIDER as CUSTOM_PROVIDER
 
 from argus_api.proxy.ca import LeafIssuer, ProxyCA
+from argus_api.proxy.merge_guard import GuardRefused, guard
 from argus_api.proxy.resolver import (
     LEASE_INACTIVE,
     LeaseGrant,
@@ -669,6 +670,14 @@ class ConnectHandler:
             chunked, length = _framing(request.headers)
         except _BadMessage:
             return await refuse(400, "Bad Request", "bad_request")
+        push = None
+        if allow.guarded:
+            try:
+                push = await guard(
+                    allow.guarded, allow.path, request.headers, reader, chunked, length
+                )
+            except GuardRefused as exc:
+                return await refuse(exc.status, _REASONS[exc.status], exc.code)
         try:
             up_reader, up_writer = await asyncio.wait_for(
                 self._open_upstream(host, port), UPSTREAM_CONNECT_TIMEOUT_S
@@ -703,7 +712,10 @@ class ConnectHandler:
 
         async def _send_body() -> None:
             try:
-                await _relay_body(reader, up_writer, chunked, length)
+                if push is not None:
+                    await push.relay(up_writer)
+                else:
+                    await _relay_body(reader, up_writer, chunked, length)
             except BaseException:
                 # Unblock `_relay_response` if client body framing fails or disconnects.
                 with contextlib.suppress(Exception):

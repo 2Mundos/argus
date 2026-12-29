@@ -33,6 +33,7 @@ from argus_api.events import Event, EventBus, OverflowedError
 from argus_api.proxy.cursor_exchange import CursorExchanger, ExchangeError
 from argus_api.proxy.scopes import ForgeTarget, ScopeSpec, hosts_for, is_fresh
 from argus_api.secrets import SecretStore, ref_name
+from argus_api.settings.service import MERGE_QUEUE_KEY
 
 log = logging.getLogger(__name__)
 
@@ -228,6 +229,10 @@ class LeaseResolver:
 
     def apply_event(self, event: Event) -> None:
         """Evict what a lease-ending event touches (published after the commit)."""
+        if event.kind == "settings.changed":
+            if event.data.get("key") == MERGE_QUEUE_KEY:
+                self.evict_where(role="repository")
+            return
         lease_id = event.data.get("lease_id")
         if isinstance(lease_id, str):
             self.evict(lease_id)
@@ -404,6 +409,7 @@ class LeaseResolver:
         caps = json.loads(row["required_capabilities"])
         if "repository:write" in caps and row["access"] != "read_write":
             raise ProxyAuthError(CREDENTIAL_UNAVAILABLE)
+        from argus_api.merge_queue import landing_bases
         from argus_api.tasks.delivery import parse_repository
 
         parsed = parse_repository(row["repository_url"] or "")
@@ -438,7 +444,13 @@ class LeaseResolver:
             scope=ScopeSpec(
                 role="repository",
                 provider=provider,
-                forge=ForgeTarget(provider, host, owner, repo),
+                forge=ForgeTarget(
+                    provider,
+                    host,
+                    owner,
+                    repo,
+                    guarded=await landing_bases(conn, parsed),
+                ),
             ),
             credential=UpstreamCredential(
                 "bearer",
