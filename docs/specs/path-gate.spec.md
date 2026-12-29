@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-18
-updated: 2026-12-21
+updated: 2026-12-29
 ---
 
 # Path and type gate
@@ -70,7 +70,7 @@ only way to add an unusual file.
   `.githooks/pre-push`) runs either way.
 - CI job `path-gate`: the PR check against the base sha, and `--all` on every run.
 - Models are told in `AGENTS.md` and the worker prompt's delivery-path sentence
-  (`integrations/nanoclaw/argus.ts`): scratch text, PR bodies and logs go under
+  (`apps/worker/src/argus_worker/loop.py`): scratch text, PR bodies and logs go under
   `/tmp`; commit only files the task is about.
 
 # 4. Open Questions
@@ -87,7 +87,7 @@ only way to add an unusual file.
 
 - `scripts/check_paths.py`, `scripts/path_policy.json`, `scripts/check_changed.py`,
   `Makefile` (`lint`), `.github/workflows/quality.yaml`,
-  `packages/worker-tools/argus-task.mjs`, `integrations/nanoclaw/argus.ts`.
+  `packages/worker-tools/argus-task.mjs`, `apps/worker/src/argus_worker/loop.py`.
 - Tests: `scripts/test_check_paths.py`, `scripts/test_check_changed.py`,
   `packages/worker-tools/argus-task.test.mjs`.
 

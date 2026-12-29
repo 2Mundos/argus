@@ -1,7 +1,7 @@
 ---
-status: implemented
+status: partial
 created: 2026-10-23
-updated: 2026-12-03
+updated: 2026-12-29
 ---
 
 # Task continuation
@@ -19,7 +19,7 @@ work that exists, re-asks settled questions, re-opens merged work and treats a
 bare "B" or an empty `acceptance` as authority or as "all gates met".
 
 This spec adds **one compact, typed continuation contract per task**, held in
-SQLite, shared by REST, MCP, the claim and the NanoClaw channel:
+SQLite, shared by REST, MCP, the claim and the worker:
 
 - the attempt's **phase** (implement, resume, reconcile, qa, close_evidence);
 - known **artifacts** (branch, PR, commit) with provenance and observation time;
@@ -110,11 +110,10 @@ one (`422 input_ref_forbidden`).
 
 ## 3.3 Preflight and reconciliation
 
-Before delegating, the runtime may observe the live system (for NanoClaw, the
-optional `observe` hook of the channel: PR state and head, tool/credential/
-service readiness) and report it with `POST /observations`. The observation is
-made outside any Argus transaction; Argus only stores it. The response carries
-the updated contract, which the channel renders. A recorded merge that is no
+A worker may observe the live system (PR state and head, tool, credential or service
+readiness) and report it with `POST /observations`. The observation is
+made outside any Argus transaction; Argus only stores it. The response carries the
+updated contract. A recorded merge that is no
 longer a merge, or a head that moved, becomes a bounded `reconciliation` entry
 (phase `reconcile`) instead of a silent overwrite; an advance (open -> merged)
 is progress, and the first time it is recorded for a claimed task Argus steers the
@@ -125,8 +124,8 @@ state never changes. With no observer, no network or a failed report, the record
 contract stands and unknown stays unknown. Reconciliation is settled by an
 explicit orchestrator update. Argus never creates branches or PRs for the worker.
 
-For NanoClaw the `wip` claim is derived from git, not from an earlier agent's prose: after
-the task workspace is prepared, the channel reports whether the task branch exists there and
+The `wip` claim is derived from git, not from an earlier agent's prose: after
+the task workspace is prepared, the worker reports whether the task branch exists there and
 which commits only the workspace holds ([task workspace](task-workspace.spec.md) 3.6).
 
 Separately, the read-only
@@ -139,7 +138,7 @@ the way runtimes report live forge and environment facts.
 
 ## 3.4 Rendering: contract first, narrative as history
 
-`renderTask` splits the spec at `## Clarifications`. Inside the untrusted data
+Not built in the worker (Open items). The renderer splits the spec at `## Clarifications`. Inside the untrusted data
 frame it sends `spec` (original, capped at 30 000 characters), `acceptance`,
 `effective_contract` (bounded: 12 artifacts, 12 newest non-superseded decisions,
 each text cut at 600 characters) and `history` (the newest 3 000 characters of
@@ -187,7 +186,7 @@ only when all are `yes`.
 orchestrator audience regardless of the audience sent, is recorded as an
 `assistance` decision, and never settles a goal question. Asking a *decision*
 question that already has an effective answer is 409 `already_answered` carrying
-that answer; the channel relays it to the worker and the task stays claimed.
+that answer; the worker relays it to the agent and the task stays claimed.
 Changing a settled decision is the orchestrator's act (`supersede_decisions`).
 
 ## 3.7 Legacy tasks
@@ -200,18 +199,15 @@ that have no id); nothing parses them.
 
 ## 3.8 Reply directives
 
-`parseReply` keeps its start-of-message rule. The new accepted forms are the
-upper-case `ASSIST: [resource:] text` and the scoped
-`ASK|FAIL|COMPLETE|ASSIST on|for [task] <task-id>:` where the id is exactly the
-task in flight. Any other mention of ask/fail/complete, another task id, lower
-case, or text not at the start stays progress. `PROGRESS on <task-id>:` is the
-scoped form of a progress note. A plain progress reply may lead with `NN%`; the
-channel sends that as the note's optional `percent` (worker lifecycle 3.12).
+A session asks by ending its turn with one JSON question object, and completes with the
+result object; `apps/worker/src/argus_worker/sessions/engine.py` (`QUESTION_RULES`,
+`parse_question`) owns the format ([questions from a worker](worker-questions.spec.md)).
+Any other text is progress.
 
 ### Reply fencing
 
 The agent session can outlive a claim (a release, an operator reassignment), so
-output of an earlier task can arrive while the next is claimed. The channel never
+output of an earlier task can arrive while the next is claimed. The worker never
 attributes a reply to "whatever is claimed now" by default:
 
 - Each claim is an immutable `{id, attempt, scopeRequired}`; progress timers and
@@ -225,12 +221,7 @@ attributes a reply to "whatever is claimed now" by default:
 - A completion whose checklist ids are not the claim's is not sent; the agent is
   told the valid ids. The server rejects the same case (3.5).
 
-The executable contract for two tasks alternating on one worker (A asks, B is claimed
-and completes, A returns as attempt 2) is
-`integrations/nanoclaw/argus-claim-isolation.test.ts`: each prompt names only its own
-task, replies on any other thread write nothing, attached files are stored only under
-the claim in flight (an identical file of another task or attempt is not deduplicated
-away), and foreign checklist ids are never sent. On the server,
+The server test
 `test_a_requeued_task_keeps_its_own_checklist_after_another_task` in
 `apps/api/tests/test_task_continuation.py` holds that A's attempt 2 keeps exactly A's
 checklist and that B's ids fail closed with `checklist_mismatch`.
@@ -261,10 +252,15 @@ and offers no write action.
 
 # 4. Open Questions
 
-- Richer default observation (branch heads, commit presence) beyond PR state/SHA
-  refresh; the channel already runs a scoped read-only Gitea client on the host
-  after the repository lease (`argus-continuation-observe.ts`), overridable via
-  `ArgusConfig.observe`.
+## Open items
+
+- **The worker prompt does not carry the contract.** `build_prompt`
+  (`apps/worker/src/argus_worker/sessions/engine.py`) uses only the checklist ids. Phase,
+  objective, artifacts, decisions and interruption (3.4) reach the agent only if it reads
+  the task; the renderer went with the NanoClaw channel.
+- **The worker observes no PR state.** It reports only the git WIP, and only on workspace
+  recovery (`workspace/recovery.py`).
+
 - Whether `done` items reported by a worker should require orchestrator
   verification before dependents are promoted.
 
@@ -289,19 +285,15 @@ and offers no write action.
 - Routes `GET/PATCH /tasks/{id}/continuation`, `POST /tasks/{id}/observations`;
   MCP `get_task_continuation`, `report_observations`, `update_task_continuation`,
   `ask_question(category, resource)`, `complete_task(checklist)`.
-- `integrations/nanoclaw/argus.ts`: contract types, `renderTask`, `parseReply`,
-  `ASSIST`, preflight with default Gitea observer (`argus-continuation-observe.ts`,
-  override via `ArgusConfig.observe`), checklist in `COMPLETE`.
-- Tests: `apps/api/tests/test_task_continuation.py` (real services and SQLite,
-  regenerates the claims in `packages/worker-tools/fixtures/continuation/`) and
-  `integrations/nanoclaw/argus-continuation.test.ts` (renders those claims through
-  the real channel against a scripted Argus). Not exercised: real Git, Gitea,
-  providers or browsers.
+- `apps/worker`: `sessions/engine.py` (checklist ids in the prompt, reply directives) and
+  `workspace/recovery.py` (WIP observation).
+- Tests: `apps/api/tests/test_task_continuation.py` (real services and SQLite). Not
+  exercised: real Git, forges, providers or browsers.
 
 ## Verification boundary
 
-- Commands:
-  - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_continuation.py` (regenerates the claim fixtures in `packages/worker-tools/fixtures/continuation/`).
-  - `integrations/nanoclaw/provision.sh check` runs `argus-continuation.test.ts`, `argus-continuation-observe.test.ts` and `argus-claim-isolation.test.ts` in a NanoClaw checkout.
-- Verified: fixture level. The API tests use real services and SQLite; the channel tests render the recorded claims against a scripted Argus.
-- Not verified: real Git, Gitea, providers or browsers (as 3.5 states), real harness CLIs following the prompt rules, real inference, and any production node.
+- Command: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_continuation.py`
+  (regenerates the claim fixtures in `packages/worker-tools/fixtures/continuation/`).
+- Verified: the API contract, with real services and SQLite.
+- Not verified: the contract in a worker prompt, which is not built (Open items); real Git,
+  forges, providers or browsers; real inference; any production node.

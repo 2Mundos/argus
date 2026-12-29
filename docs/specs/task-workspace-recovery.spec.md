@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-28
-updated: 2026-12-24
+updated: 2026-12-29
 ---
 
 # Task workspace recovery: node-local preservation across worker instances
@@ -30,10 +30,8 @@ so the API resolves their attempts to the `worker` pools' single recovery store
 (distinct stores across `worker` pools are refused) and finds the source
 workspace under `<worker.workspaces_root>/<instance>/task-workspaces/<task>`;
 `source_instance_id` is then that directory name (`native` from the launcher).
-Retention sweeps the `worker` pools' stores. The retired NanoClaw TypeScript
-channel (`integrations/nanoclaw/argus-workspace-recovery.ts`) has been removed;
-the archive format (`format: 1`) is unchanged, so existing preservations
-created before NanoClaw retirement remain readable and restorable.
+Retention sweeps the `worker` pools' stores. Preservations made by the retired
+NanoClaw worker (`format: 1`) remain readable and restorable.
 
 # 2. Non-Goals
 

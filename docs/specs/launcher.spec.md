@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-03
-updated: 2026-12-24
+updated: 2026-12-29
 ---
 
 # Launcher
@@ -148,11 +148,8 @@ preset admin token applies. The file is never waited for.
 Argus is down from step 5 until the new version is ready; that window is the
 cost of a lossless rollback.
 
-With workers, an update repoints the pools it keeps (`nanoclaw.install_dir`,
-`nanoclaw.agent_image`, `image`; never `env`) and never prunes a checkout a pool references or a running container still mounts.
-Once the new version is ready, pruning leftover checkouts is best-effort: one that
-cannot be removed (for example, owned by root) is reported with its path and owner,
-and the update still succeeds.
+With workers, an update also installs the matching `argus-worker` and worker images
+([native worker](native-worker.spec.md) 3.6).
 
 ## 3.5 Backups live in the volume
 
@@ -242,13 +239,13 @@ without `-y` it refuses). It removes, in this order:
    container as `argus down` does.
 3. The images the launcher pulled, by exact reference: Argus and the worker
    images at the configured and previous versions (from `argus.prev` and the
-   backup names), and the pinned gateway images. An image another container
+   backup names). An image another container
    still uses is left and reported; nothing is pruned.
-4. The worker checkouts under `$ARGUS_DATA_HOME/nanoclaw` and native
+4. Leftover checkouts of older installs under `$ARGUS_DATA_HOME/nanoclaw` and the workers'
    workspaces under `$ARGUS_DATA_HOME/workspaces`.
 5. Unless `--keep-data`: the Argus volume (database, artifacts and the backups
-   inside it), the gateway volumes, and `$ARGUS_HOME` (config, age key,
-   `onecli.env`, `worker.*`). The confirmation names the volume and says that its backups
+   inside it), leftover `argus-onecli*` volumes, and `$ARGUS_HOME` (config, age key,
+   `worker.*`). The confirmation names the volume and says that its backups
    and the age key go with it, so `argus backup` cannot save them; copying a
    backup and the key out comes first.
 6. The installed launcher and `argus.prev`, last.
@@ -358,13 +355,9 @@ runs it.
   the lock is held, backup pruning, `uninstall` with and without
   `--keep-data` (only named objects removed, an image still in use left,
   refused without a terminal and `-y`),
-  `argus worker setup --native`, `status`, and `remove` (Credential Proxy bind and advertise on Engine, refusal on Docker Desktop,
+  `argus worker setup`, `status`, and `remove` (Credential Proxy bind and advertise on Engine, refusal on Docker Desktop,
   no OneCLI/PostgreSQL containers or volumes, `argus-worker` from `PATH`,
-  `--purge` cleaning leftover `argus-onecli*`), `--native --keep-nanoclaw`
-  (both runtimes' settings, mounts and images at the version with the gateway never
-  stopped or recreated, one worker across `up`, update to the next version, a failed
-  update rolled back with both, refusals and a failed native start that keep
-  NanoClaw, and the way back with `worker setup`), and the first-run worker question
+  `--purge` cleaning leftover `argus-onecli*`), and the first-run worker question
   (asked once; `--workers`, `--no-workers`, no terminal). `install.sh` runs against the same
   fakes: the newest release by default, `ARGUS_VERSION` when set, over HTTPS,
   with the Docker fallback when the fetch fails; `tray --url` with no usable

@@ -1,7 +1,7 @@
 ---
 status: superseded
 created: 2026-11-04
-updated: 2026-11-18
+updated: 2026-12-29
 ---
 
 # Single-layer experiment: the Claude harness codes without the delegate hop
@@ -32,7 +32,7 @@ The scope:
   `scripts/test_single_layer_ab.py`, and the fixtures under
   `scripts/fixtures/single-layer-ab/`.
 - The operator procedure, in the
-  [single-layer experiment runbook](../runbooks/2026-11-04.single-layer-experiment.ref.md).
+  single-layer experiment runbook (removed).
 
 # 2. Non-Goals
 

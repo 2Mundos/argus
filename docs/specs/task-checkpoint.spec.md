@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-29
-updated: 2026-12-13
+updated: 2026-12-29
 ---
 
 # Task checkpoint: keep a task's unpublished work across attempts and workers
@@ -14,18 +14,16 @@ local commits, staged and unstaged changes, untracked files. A later attempt tha
 runs in another worker instance has a different group directory and would start
 empty. This spec covers P4 of
 [worker efficiency](../drafts/2026-10-24.worker-efficiency.draft.md) for the
-workspace: the NanoClaw channel saves that work to a node-local, hash-verified
+workspace: the worker saves that work to a node-local, hash-verified
 checkpoint and restores it into the next attempt's workspace before any model
 starts, or blocks the task with a typed reason. A host path or a continuation note
 is not a transfer; only a checkpoint that passes validation is.
 
 A checkpoint reaches another instance only if both read the same store directory
-with the same node id. Under the `nanoclaw` runtime Argus mounts no shared store
-into host containers, so in practice a checkpoint serves retries on the instance
-that wrote it (see 3.8).
+with the same node id (see 3.8).
 
-The scope is `integrations/nanoclaw/argus-checkpoint.ts`, its calls in
-`runTask` and the claim loop, and the `env_checkpoint_*` block reasons.
+The scope is `apps/worker/src/argus_worker/workspace/checkpoint.py`, its calls in
+the claim loop, and the `env_checkpoint_*` block reasons.
 
 # 2. Non-Goals
 
@@ -38,7 +36,7 @@ The scope is `integrations/nanoclaw/argus-checkpoint.ts`, its calls in
   from session continuity ([account selection](account-selection.spec.md)).
 - No fetch or push, and no git host credential in the checkpoint module. The one
   network read, the published head that supersession needs (3.3), is the
-  channel's forge API call through the gateway, made before the checkpoint
+  worker's forge API call through the gateway, made before the checkpoint
   module runs.
 - No cleanup of live workspaces, no deploy, no operation on live instances.
 - No encryption at rest beyond file permissions (3.6).
@@ -49,13 +47,11 @@ The scope is `integrations/nanoclaw/argus-checkpoint.ts`, its calls in
 
 The store is a directory on the node, set by `ARGUS_CHECKPOINT_DIR` (or the
 `checkpointRoot` option). Unset means checkpoints are off: nothing is saved or
-restored. Neither `install.sh` nor `provision.sh` sets it; a pool's `env` can. The
-host launcher sets it for a native worker to `<Argus home>/checkpoints` (mode `0700`)
+restored. The host launcher sets it for a native worker to `<Argus home>/checkpoints` (mode `0700`)
 and records it as the `worker` pool's `checkpoint_dir`
 ([native worker](native-worker.spec.md) 3.3); `argus-worker` saves and restores with
 the same layout and calls (`argus_worker.workspace.checkpoint`).
-Set `ARGUS_NODE_ID` with it: the hostname of a host container is its container id,
-which changes when the container is recreated. The store root and each task
+ The store root and each task
 directory must be real directories owned by the worker user with no group or
 other access; a symlink or a wider mode is `env_checkpoint_invalid`.
 
@@ -104,7 +100,7 @@ is rewritten.
 
 ## 3.3 Save
 
-After an attempt that did not complete, and after its session closed, the channel
+After an attempt that did not complete, and after its session closed, the worker
 checkpoints the workspace if the task has `repository:write`. A clean workspace or
 a missing one saves nothing. Saving is best effort: a failure is logged and never
 changes the attempt's outcome. A `failed` step on an attempt whose structured completion
@@ -133,12 +129,12 @@ A clean workspace by itself supersedes nothing: it cannot tell work that was
 published from work that was lost. A checkpoint is superseded only with a
 publication proof, `supersedeCheckpoints` with `published: {repositoryUrl,
 taskId, branch, nodeId?, sha}`, where `sha` is the full commit id of the task
-branch's head on the forge. The channel reads it with the forge API (`GET
+branch's head on the forge. The worker reads it with the forge API (`GET
 branches/<task branch>`, the scoped client the repository lease already
 authorizes) after the session ends and before the repository lease is released,
 and only when the task has a checkpoint directory. The workspace's own
 `refs/remotes/origin/*` is not a proof: the worker writes it. When the attempt
-then saves nothing because the workspace is clean, the channel passes the proof;
+then saves nothing because the workspace is clean, the worker passes the proof;
 without one, nothing is removed. Supersession is best effort: its result is
 logged and never changes the attempt's outcome or its checkpoint report.
 
@@ -179,7 +175,7 @@ so a retry claimed right after an expiry can find the store still empty. The cla
 waits for the prior row to turn `saved` (up to 70 s, [task workspace](task-workspace.spec.md)
 3.7) and re-runs this restore once when it does.
 
-For attempt 2 or later, before the workspace step, the channel restores the newest
+For attempt 2 or later, before the workspace step, the worker restores the newest
 valid checkpoint of the task into `<group>/task-workspaces/<task id>`:
 
 - No checkpoint: nothing happens, the workspace step creates a fresh workspace,
@@ -275,7 +271,7 @@ posts the reference, the commit, that record and its digest to the admin attest 
 API cannot read the bytes): the route also requires its own forge observation that the PR
 merged as that commit, and replaces the `saved` state only then.
 
-`resolveStaleCheckpoint` has no caller in the channel yet: running it and posting its
+`resolveStaleCheckpoint` has no caller in the worker yet: running it and posting its
 evidence is a manual operator step, so the spec's status stays as is until a command wires it.
 
 ## 3.4.2 Superseding an older checkpoint by a newer one
@@ -321,7 +317,7 @@ tree, replaced by a newer checkpoint at published commit 8702cd5d) unblocks; tas
 (an older checkpoint with a commit on its task branch that is not in the published commit)
 stays `env_checkpoint_conflict`, correctly, because its row is the only copy of that commit.
 
-Like resolution, the transition has no caller in the channel yet; running it is a manual
+Like resolution, the transition has no caller in the worker yet; running it is a manual
 operator step.
 
 ## 3.5 Concurrency and leases
@@ -388,7 +384,7 @@ contract and not the verification.
 
 ## 3.8 Verified capabilities and limits
 
-Verified by `argus-checkpoint.test.ts`, with real git, disposable fixtures and two
+Verified by `apps/worker/tests/test_workspace_checkpoint.py`, with real git, disposable fixtures and two
 group directories sharing only the store: commits, staged, unstaged (including
 binary) and untracked work restore with identical hashes and task identity;
 unborn branches, including a whole-tree staged checkpoint captured in a repository with
@@ -428,19 +424,15 @@ checkpoints intact and `contained_attempts == [1]`; staged and untracked work co
 is contained; a draft edited or dropped before the commit, an omitted staged or untracked
 file, a stash, a local commit rebased away, an older checkpoint claiming a later attempt, a
 row of another node, a receipt for another task, node or checkpoint, and damaged older bytes
-are refused and stay `env_workspace_prior_unavailable`. `argus-accounts.test.ts` verifies that a `/complete` refused by the
-API (409) still saves a checkpoint, since the attempt is marked complete only
-after the API accepts it.
+are refused and stay `env_workspace_prior_unavailable`.
 
 Not verified and not promised: lease renewal for an operation longer than the
-TTL; transfer between nodes or hosts; a store shared between `nanoclaw` host
-containers (none is mounted); resuming an engine session; restore after the store
+TTL; transfer between nodes or hosts; resuming an engine session; restore after the store
 disk is lost. The checkpoint reference is logged but not yet reported to Argus as
-a `wip` observation. The channel's read of the published head is not covered by
+a `wip` observation. The worker's read of the published head is not covered by
 an adapter test.
 
-Known limit: containment is native only (the TypeScript channel lists no
-`containedAttempts`), judged only against the restored (newest) checkpoint's head, and needs
+Known limit: containment is judged only against the restored (newest) checkpoint's head, and needs
 every changed byte committed unchanged; any edit before the commit still needs publication,
 resolution (3.4.1) or supersession (3.4.2).
 
@@ -463,31 +455,29 @@ task's checkpoint directory in the store unblocks it.
 - Should a clean save whose head equals the published commit supersede older checkpoints
   automatically (3.4.2), instead of the operator step? A supersession chain must reach the
   restored checkpoint; a later checkpoint with different bytes and no record breaks it.
-- Should the store be a shared mount for `nanoclaw` host containers, with a
-  stable `ARGUS_NODE_ID` per node, so a retry on another instance can restore?
 
 # 5. Constraints
 
 - Single node ([single-node](single-node.spec.md)): local filesystem only, no new
   service, no schema change.
 - No network call and no credential in the checkpoint module; the published head
-  is read by the channel through the gateway (3.3).
+  is read by the worker through the gateway (3.3).
 - Never delete or overwrite work in a live workspace.
 - English only, no secrets in the repository.
 
 # 6. Implementation Consequences
 
-- `integrations/nanoclaw/argus-checkpoint.ts`: `checkpointTaskWorkspace`,
+- `apps/worker/src/argus_worker/workspace/checkpoint.py`: `checkpointTaskWorkspace`,
   `restoreTaskWorkspace`, `RestoreProof`, `supersedeCheckpoints`, `resolveStaleCheckpoint`,
   `supersedeOlderCheckpoint`, `checkpointRef`, `parseCheckpointRef`, `isSensitive`,
-  with `argus-checkpoint.test.ts`. `argus-workspace.ts` exports `defaultGit` and
+  with `apps/worker/tests/test_workspace_checkpoint.py`. `apps/worker/src/argus_worker/workspace/checkout.py` exports `defaultGit` and
   `hasCredentials`.
-- `integrations/nanoclaw/argus.ts`: `workspacePreflight` restores before preparing
+- `apps/worker/src/argus_worker/loop.py`: `workspacePreflight` restores before preparing
   the workspace; the claim loop calls `checkpointAfterAttempt` after the session
   closes and, on a clean save with a proof, `supersedeCheckpoints`; the published
   head is read before the repository lease is released; options `checkpointRoot`
   and `publishedHead`. `gitea-api.d.mts` declares `getBranch`.
-- `install.sh` copies the module and test; `provision.sh check` runs the test.
+
 - `packages/core/src/argus_core/tasks.py`: five reasons join `ENV_BLOCK_REASONS`;
   the dashboard inbox labels them; [failure classes](failure-classes.spec.md) 3.3
   lists them.
@@ -495,7 +485,7 @@ task's checkpoint directory in the store unblocks it.
 ## Verification boundary
 
 - Commands:
-  - `integrations/nanoclaw/provision.sh check` runs `argus-checkpoint.test.ts` and `argus-accounts.test.ts` in a NanoClaw checkout.
+  - `uv run pytest -q -p no:cacheprovider apps/worker/tests/test_workspace_checkpoint.py`
   - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_resumability_preflight.py apps/api/tests/test_task_finalization.py`
-- Verified: fixture level. `argus-checkpoint.test.ts` uses real git with disposable fixtures and two group directories sharing only the store (see 3.8); the API tests use an in-memory database.
+- Verified: fixture level. `apps/worker/tests/test_workspace_checkpoint.py` uses real git with disposable fixtures and two group directories sharing only the store (see 3.8); the API tests use an in-memory database.
 - Not verified: checkpoint and restore across real nodes with real harness CLIs, the real store at production size, and any production node.

@@ -11,25 +11,23 @@ updated: 2026-12-29
 A task on a project with a configured repository used to get a checkout only when
 it listed `repository:write`. Workers on other tasks saw an empty workspace. This
 spec covers the workspace half of P2 in
-[worker efficiency](../drafts/2026-10-24.worker-efficiency.draft.md). The NanoClaw
-channel gives each such task one git workspace at a fixed path, keyed by task id,
+[worker efficiency](../drafts/2026-10-24.worker-efficiency.draft.md). The
+worker gives each such task one git workspace at a fixed path, keyed by task id,
 and checks it in code before any model starts ([project code
-availability](project-code-availability.spec.md) decides when the channel
+availability](project-code-availability.spec.md) decides when the worker
 prepares it). A broken workspace blocks the task with a typed environment reason,
-as the channel preflight in [failure classes](failure-classes.spec.md) 3.3 already
+as the worker preflight in [failure classes](failure-classes.spec.md) 3.3 already
 does for the repository.
 
-The scope is the NanoClaw channel (`integrations/nanoclaw/argus-workspace.ts` and
-its call in `runTask`) and the new block reasons in Argus. The native worker uses
-the same path, branch, validation and fences, but also fills an empty workspace
-from the forge and starts the engine in it
+The scope is the worker (`apps/worker/src/argus_worker/workspace/checkout.py` and
+its call in the claim loop) and the new block reasons in Argus. The worker also fills an empty workspace from the forge and starts the
+engine in it
 ([native worker](native-worker.spec.md) 3.1).
 
 # 2. Non-Goals
 
-- No fetch, clone or push on the NanoClaw host, and no credential on the host
-  side. The host only runs `git init` and `git remote add`. The worker fetches and pushes
-  inside the session container, through the OneCLI gateway.
+- No credential on the host side: the worker's first fetch and the agent's fetches and
+  pushes go through the credential proxy.
 - No repair. An existing workspace is never reset, cleaned, re-pointed, and is
   deleted only by the TTL in 3.8 or by instance cleanup. Whatever it holds is the task's work in progress.
   The one exception is a native worker reclaiming proven, ignored dependency and tool
@@ -50,11 +48,8 @@ from the forge and starts the engine in it
 
 ## 3.1 Location, key, branch and isolation
 
-- Host path: `<agent group dir>/task-workspaces/<task id>`. The agent group
-  dir is `groups/<folder>` under the NanoClaw working directory, which is the
-  instance directory `<instances_root>/<instance id>`. The session container
-  mounts the group dir at `/workspace/agent`, so the worker sees
-  `/workspace/agent/task-workspaces/<task id>`.
+- Host path: `<workspaces_root>/<instance>/task-workspaces/<task id>`. The session container
+  mounts it at the same path.
 - The key is the task id, not the attempt. Every attempt of a task on the same
   instance gets the same path. The id must be a canonical lowercase UUID (Argus
   task ids are uuid4); anything else is refused, so no id can name a path
@@ -62,10 +57,7 @@ from the forge and starts the engine in it
 - Branch: `argus/task-<first 8 hex of the task id>`.
 - Origin is the task's normalized repository URL (`task.repository_url`, set by
   the repository preflight). A URL with userinfo is refused before anything is
-  written, so a credential never reaches `.git/config`. The preflight may change a
-  GitHub task's URL to GitHub's verified letter-case spelling
-  ([GitHub repositories](github-repositories.spec.md) 3.3); an existing origin is
-  never rewritten to follow it.
+  written, so a credential never reaches `.git/config`.  An existing origin is never rewritten.
 - The workspaces root and every workspace are created with mode `0700`. The
   session container runs as the host's uid, so the worker can use them.
 - Host git is hardened against a `.git` the worker controls: inherited `GIT_*`
@@ -79,19 +71,19 @@ from the forge and starts the engine in it
 
 ## 3.2 Lifecycle
 
-1. The channel claims the task, takes the leases and runs the repository
+1. The worker claims the task, takes the leases and runs the repository
    preflight (failure classes 3.3).
-2. When the task's project has a configured repository, the channel prepares the
+2. When the task's project has a configured repository, the worker prepares the
    workspace after preflight. Tasks on `global` or projects without a repository
    skip this step.
-3. First attempt: the channel builds the workspace in a hidden temporary
+3. First attempt: the worker builds the workspace in a hidden temporary
    directory (`.tmp-<task id>-*`) under the root. It runs `git init` with HEAD
    on the task branch (unborn, no commits) and adds `origin`, then renames the
    directory into place. A workspace is therefore either absent or complete.
    When a concurrent prepare of the same task wins the rename, the loser
    removes only its own temporary directory and validates the winner's.
 4. Later attempts: the workspace exists. Validation (3.4) runs read-only first;
-   on failure nothing changes. When validation passes, the channel may set
+   on failure nothing changes. When validation passes, the worker may set
    `core.hooksPath` to `/usr/local/lib/argus/git-hooks` if it is missing or
    wrong (worker-facing config only; host git still disables hooks). A
    concurrent first prepare that loses the rename runs the same adoption step
@@ -101,7 +93,7 @@ from the forge and starts the engine in it
    carries: `Workspace: <container path>, branch <branch>, remote origin <url>;
    run git fetch and work in this directory; do not create another checkout.`
    It adds that the directory may hold work from an earlier attempt, to keep.
-6. On a failure the channel calls `POST /tasks/{id}/block` with the reason and
+6. On a failure the worker calls `POST /tasks/{id}/block` with the reason and
    the redacted error, finishes the task and releases the repository lease, as
    for the other preflight checks. No model session starts and no attempt is
    spent.
@@ -124,7 +116,7 @@ from the forge and starts the engine in it
 
 Validation reads only and never writes. A failed prepare leaves the workspace
 tree unchanged (including `.git/config`). After validation succeeds on an
-existing workspace, the channel may update `core.hooksPath` when needed (3.2
+existing workspace, the worker may update `core.hooksPath` when needed (3.2
 step 4). In order: the workspace is a real directory
 (not a symlink) whose real path is directly under the real workspaces root;
 `.git` is a real directory and `git rev-parse --absolute-git-dir` names it;
@@ -150,7 +142,7 @@ Every reason is in `ENV_BLOCK_REASONS`: the task is **blocked**, never
 
 | Reason | When |
 | --- | --- |
-| `env_workspace_unconfigured` | The agent group dir is unknown, or the task has no repository URL |
+| `env_workspace_unconfigured` | The attempt's group directory is unknown, or the task has no repository URL |
 | `env_workspace_permission` | Creating or reading the workspace fails with `EACCES`, `EPERM` or `EROFS` |
 | `env_workspace_invalid` | Not a directory, a symlink, resolves outside the root, not a git repository, or a malformed task id |
 | `env_workspace_remote_mismatch` | Origin missing, different or set more than once, or a URL with credentials. The error names both URLs (without credentials) and, for GitHub, that letter case alone may differ |
@@ -197,7 +189,7 @@ and its status.
 
 ## 3.6 The continuation's WIP claim comes from git
 
-After the workspace is prepared, the channel probes the task branch (exists? which
+After the workspace is prepared, the worker probes the task branch (exists? which
 commits are on no remote-tracking ref?) and reports the result with
 `POST /tasks/{id}/observations` as the contract's `wip` when the contract already holds a `wip`
 claim or the probe finds unpublished commits. A missing branch is stated as missing; a branch
@@ -218,7 +210,7 @@ reported: `running`, `saved`, `nothing_to_save`, `failed`, or null for nothing r
 and `completed` (the attempt's completion was accepted; an older server omits it, read as
 false). No path, no checkpoint reference.
 
-For a task with `repository:write`, `runTask` checks this list after the checkpoint restore
+For a task with `repository:write`, the worker checks this list after the checkpoint restore
 and before `prepareTaskWorkspace`, whether the workspace is missing, restored or already
 present (`fencePriorWorkspaces`, read-only): an older local checkout cannot contain work a
 later claim on another instance left (A, B, A), and the fence applies to attempt 1 of a
@@ -251,11 +243,11 @@ ended, unreported attempt whose owner is no longer live
 ([task finalization](task-finalization.spec.md) 3.3.1). An attempt released early (a quota
 requeue, a timeout) can be claimed again before its worker's checkpoint report lands, because
 the report needs the claim to have ended first. When every unproven row has no step or a
-`running` one, the channel reads the rows again (`GET /tasks/{id}/prior-workspaces?attempt=N`,
+`running` one, the worker reads the rows again (`GET /tasks/{id}/prior-workspaces?attempt=N`,
 35 times, `priorRecheckMs` apart: 70 s, past the 10-40 s an old worker takes to save after
 its claim ended) and fences on the fresh rows; only a step still unreported after that
 blocks. The wait ends at once when no unproven row is still unreported or `running`. When a
-re-read shows a foreign row newly `saved`, the channel re-runs the checkpoint restore
+re-read shows a foreign row newly `saved`, the worker re-runs the checkpoint restore
 ([task checkpoint](task-checkpoint.spec.md) 3.4) with the same options, then fences with its
 proof: a restore that succeeds resumes the prior work, one that fails returns its own
 refusal (conflict, invalid, unavailable) and replaces nothing. The restore is not re-run
@@ -303,14 +295,14 @@ never writes, so concurrent attempts and stale leases cannot overwrite anything.
 
 A `code_review` attempt reviews a PR head the forge already holds, so that commit is
 published even after a squash merge deletes the branch. When the task input names `pr` and a
-full `head_sha`, the channel's clean check counts commits reachable from that head as
+full `head_sha`, the worker's clean check counts commits reachable from that head as
 published only if `git ls-remote origin refs/pull/<n>/head` shows the head itself, or a
 descendant this workspace holds. An unreachable forge, a different head or a commit
 beyond it (a reviewer's own) is no evidence and stays `unpublished_commits`, so the
 fence keeps refusing.
 
 A review whose earlier attempt ended on another instance needs no checkpoint either, when
-its head is published: on attempt > 1 the channel runs `git ls-remote` for the task
+its head is published: on attempt > 1 the worker runs `git ls-remote` for the task
 branch and `refs/pull/<n>/head`, and if both equal the full `head_sha` of the input
 there is nothing the other instance can hold that the forge lacks, so unproven prior
 rows (`failed`, `running`, not reported) no longer block. A branch or PR head that is
@@ -325,10 +317,9 @@ Decided by Pedro Moraes on 2026-12-03. The global admin setting
 [settings](settings.spec.md) 3.16) is the number of days a workspace may outlive its
 task's terminal state (`succeeded`, `failed`, `cancelled`). The loop
 `task_workspace_retention` (`fleet/task_workspace_retention.py`, hourly, actor
-`system:task-workspace-retention`) reads it at the start of each pass and walks every
-nanoclaw pool's `instances_root` for
-`<instance id>/groups/<folder>/task-workspaces/<task uuid>`. A symlink on that path is
-skipped, and only that one directory is ever deleted.
+`system:task-workspace-retention`) reads it at the start of each pass. The worker lists its
+own workspaces between claims and removes the ones Argus answers for. A symlink on the path
+is skipped, and only that one directory is ever deleted.
 
 - The clock is the time the task has been terminal: `tasks.updated_at` older than
   `now - retain_days`, the rule `archive_matching` and `workspace_recovery.retain_days`
@@ -448,8 +439,7 @@ much earlier (`argus_worker/workspace/cachereclaim.py`).
   `dry_run`, `kept`, `unreadable`, `remove_failed`), allocated `bytes`, up to 64
   `paths` and the `skipped` counts, once per distinct result, for tasks in the
   caller's scope only.
-- Not covered: NanoClaw instances (their workspaces are on the host) and caches
-  outside task workspaces; the [dependency cache](dependency-cache.spec.md) is
+- Not covered: caches outside task workspaces; the [dependency cache](dependency-cache.spec.md) is
   separate.
 
 ## 3.9 Byte quota, executor probe and P4
@@ -494,14 +484,14 @@ None. The executor probe and P4 remain with failure classes and task checkpoint 
 
 # 6. Implementation Consequences
 
-- `integrations/nanoclaw/argus-workspace.ts`: `taskWorkspacePath`,
+- `apps/worker/src/argus_worker/workspace/checkout.py`: `taskWorkspacePath`,
   `taskWorkspaceContainerPath`, `taskBranch`, `maxWorkspacesFromEnv` and
-  `prepareTaskWorkspace`, with `argus-workspace.test.ts` (real git, no network).
-- `integrations/nanoclaw/argus.ts`: `runTask` runs the workspace step after the
+  `prepareTaskWorkspace`, with `apps/worker/tests/test_workspace_checkout.py` (real git, no network).
+- `apps/worker/src/argus_worker/loop.py`: runs the workspace step after the
   repository preflight and before the continuation preflight. The new
   `workspaceRoot` option defaults to `argusGroupDir`. The prompt gains the
   `Workspace:` line.
-- `install.sh` copies the module and its test; `provision.sh check` runs the test.
+
 - `packages/core/src/argus_core/tasks.py`: the six reasons join
   `ENV_BLOCK_REASONS`. The dashboard inbox has a label for each.
 - [Failure classes](failure-classes.spec.md) 3.3 lists the workspace check.
@@ -519,6 +509,6 @@ None. The executor probe and P4 remain with failure classes and task checkpoint 
 
 ## Verification boundary
 
-- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_project_repository.py`; `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_workspace_retention.py apps/api/tests/test_settings.py`; `uv run pytest -q -p no:cacheprovider apps/worker/tests/test_workspace_retention.py apps/worker/tests/test_workspace_cachereclaim.py apps/worker/tests/test_loop_hooks.py apps/worker/tests/test_real_api.py`; `make test` also runs `integrations/nanoclaw/argus-workspace.test.ts` (real git, no network) and `argus-task-signals.test.ts`.
+- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_project_repository.py`; `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_workspace_retention.py apps/api/tests/test_settings.py`; `uv run pytest -q -p no:cacheprovider apps/worker/tests/test_workspace_retention.py apps/worker/tests/test_workspace_cachereclaim.py apps/worker/tests/test_loop_hooks.py apps/worker/tests/test_real_api.py`; `make test` also runs `apps/worker/tests/test_workspace_checkout.py` (real git, no network) and `apps/worker/tests/test_relays_task_signals.py`.
 - Verified: unit and fixture level; the workspace preparation, the native TTL sweep and the cache reclaim run against real git on local temporary repositories, with a fake database clock and an injected mount table.
 - Not verified: remote forges and real clones over the network, a full worker image on a disposable node, a real bind mount inside a workspace, caches made by real package manager installs (the fixtures write their markers), real harness CLIs, and production.

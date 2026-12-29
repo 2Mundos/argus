@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-21
-updated: 2026-11-19
+updated: 2026-12-29
 ---
 
 # Task difficulty, executor routing and the hard tier
@@ -17,7 +17,6 @@ services at once) as `hard` and run their Claude harness and executor on Opus.
 Scope: the task `difficulty` field (four levels, replacing `complexity`), its
 inferred default, the executor chain per level, escalation, the lease ranking for
 the engine role, and the model-policy maps that pin the models.
-
 
 Explicit complete per-difficulty routing is owned by
 [execution chains](execution-chains.spec.md). Those opt-in lists own both layers
@@ -52,7 +51,7 @@ explicit list, or when task model/account pins choose the whole legacy pin path.
 - **Legacy `complexity`.** Responses still carry `complexity` (`trivial` |
   `standard` | `hard`) as a read-only computed field (`simple` reads `trivial`),
   and `create_task` still accepts `complexity` as a deprecated alias of
-  `difficulty`, so existing orchestrators and the NanoClaw JS keep working.
+  `difficulty`, so existing orchestrators and the delegate keep working.
 - **Set on create, editable.** `POST /tasks` and MCP `create_task` take
   `difficulty` (and `difficulty_source`, so an orchestrator can mark a guess
   `inferred`). It is editable under the [task edit](task-edit.spec.md) rules
@@ -75,7 +74,7 @@ explicit list, or when task model/account pins choose the whole legacy pin path.
   ([settings](settings.spec.md)) or `ARGUS_DIFFICULTY_EXECUTORS` (env wins), a
   JSON object of difficulty → ordered list of `claude` | `codex` | `opencode` |
   `agent` | `agy`. An **empty list** (or the sole sentinel `none`) means **no delegated
-  executor**: NanoClaw (the harness) does the work itself — no executor lease,
+  executor**: the harness does the work itself — no executor lease,
   no mandatory `argus-delegate`. That pairs with `trivial`'s **soft** preference
   for the `local` account: `{"trivial": []}` means “harness does everything”,
   not “local only”; a cloud harness may still win when local cannot serve.
@@ -126,7 +125,7 @@ explicit list, or when task model/account pins choose the whole legacy pin path.
 - **Hard models.** The policy has two optional maps, `hard_harness` and
   `hard_implementation` (engine → ordered nonempty chain, the same shape as the
   others). Default: `{"claude": ["claude-opus-5-5"]}` in both. For a `hard` task
-  the channel selects the harness model from `hard_harness` and `argus-delegate`
+  the worker selects the harness model from `hard_harness` and `argus-delegate`
   selects the delegated model from `hard_implementation`, each only when the map
   has a chain for that engine; otherwise the normal `harness` / `implementation`
   chain applies, so Codex keeps `gpt-6-luna` / `gpt-6.1-sol`. Adding
@@ -167,14 +166,15 @@ explicit list, or when task model/account pins choose the whole legacy pin path.
 - `packages/core`: `Difficulty`, `DifficultySource`, `escalated`, `classify`, `fallback_tier(provider, prefer_local)`,
   `TaskCreate`/`Task`/`TaskChanges` fields, the model-policy `trivial`,
   `hard_harness` and `hard_implementation` maps.
-- `apps/api`: migration, create/edit, `accounts/service.py` ranking, model policy
+- `apps/api`: migration, create/edit, `accounts/service/` ranking, model policy
   validation and revision, MCP `create_task`, OpenAPI.
-- `integrations/nanoclaw`: `model-policy.mjs`, defaults and fixture, `argus.ts`
-  workspace context (`complexity`, derived), `argus-delegate`, harness instructions.
+- `packages/worker-tools/engines`: `model-policy.mjs`, defaults and fixture,
+  `argus-delegate`; `apps/worker/src/argus_worker/hooks.py`: the pinned context
+  (`complexity`, derived).
 - Dashboard: difficulty select on the task form, badge and source on the detail, one row per engine layer, API client.
 
 ## Verification boundary
 
-- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_difficulty.py apps/api/tests/test_difficulty_routing.py`; `make test` also runs `integrations/nanoclaw/argus-models.test.mjs`.
+- Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_difficulty.py apps/api/tests/test_difficulty_routing.py`; `make test` also runs `packages/worker-tools/engines/model-policy.test.mjs`.
 - Verified: unit and fake-API level; routing is checked against fixture policies, not a live model.
-- Not verified: real inference with the chosen models, the NanoClaw `argus-delegate` and harness-instruction changes on a live install, the dashboard in a real browser, and production.
+- Not verified: real inference with the chosen models, `argus-delegate` on a live install, the dashboard in a real browser, and production.

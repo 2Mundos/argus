@@ -1,21 +1,20 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-12-09
+updated: 2026-12-29
 ---
 
-# Local Strata harness (NanoClaw failover)
+# Local Strata harness (failover)
 
 # 1. Purpose and Scope
 
-When every cloud model account is exhausted or disabled, **NanoClaw** (the
-harness) keeps working against the node's **local** model (Strata on loopback):
-its Anthropic-compatible provider talks to Strata, and **Cursor** (`agent`) is
-the preferred delegated executor. The same `local` account may also be leased as
+When every cloud model account is exhausted or disabled, the worker keeps working against
+the node's **local** model (Strata on loopback): Claude Code runs as the Anthropic Messages
+client pointed at Strata. The same `local` account may also be leased as
 an **executor**; coding work on that model goes through **OpenCode** (OpenAI-
 compatible), never through `argus-delegate claude`. Scope: the `local` account
 provider, its endpoints per runtime, its health, the admin test and editor, lease
-ranking, engine catalogue, NanoClaw env (`ANTHROPIC_BASE_URL` allowlist), OpenCode
+ranking, engine catalogue, harness env (`ANTHROPIC_BASE_URL` allowlist), OpenCode
 lease settings, and the existing `local` engine for router delegations.
 
 One account is reached from two places that do not share a network: worker
@@ -54,7 +53,7 @@ account one endpoint per runtime.
   these fields ([built-in orchestrator](builtin-orchestrator.spec.md) 3.11). The
   built-in orchestrator may also lease a `local` account as its engine.
 - **One endpoint per runtime.** The *worker* runtime is any agent in a container
-  (NanoClaw workers, a NanoClaw orchestrator, OpenCode). The *API* runtime is the
+  (workers, OpenCode). The *API* runtime is the
   Argus process: the built-in orchestrator (an agent of a pool whose `runtime` is
   `builtin`), the health probe and the admin test. The worker endpoint is
   `base_url`. The API endpoint, first match wins:
@@ -70,8 +69,7 @@ account one endpoint per runtime.
   the runtime that holds it: `settings.base_url` and `credential.base_url` are the
   API endpoint for a built-in agent and `base_url` for every other agent. Every
   lease credential carries only `base_url`, `auth_token`, `model` and
-  `context_tokens`, the keys a NanoClaw already deployed accepts, so workers need
-  no update.
+  `context_tokens`, so the API-only keys never reach a worker.
 - **Health per account.** The reaper probes each local account from the API
   runtime every `ARGUS_LOCAL_HEALTH_INTERVAL_S` (default 30 s, the first probe one
   interval after start): `GET {API endpoint}/v1/models` with the account's
@@ -169,33 +167,27 @@ account one endpoint per runtime.
   turn id, so an admin can match a reply to the account and the log line.
 - **Lease ranking.** `fallback_tier`: every non-`local` account sorts before
   `local` (inverted for `trivial` tasks, see [task difficulty](task-difficulty.spec.md)), then `priority`, load, and deterministic ties (account selection spec).
-- **Harness is NanoClaw.** The worker loop is NanoClaw. For a `local` engine
-  lease its provider stays `claude` only as the Anthropic Messages client pointed
-  at Strata (`ANTHROPIC_BASE_URL`); that is not “Claude Code is the harness”.
-  Default executor preference: `agent` (Cursor).
 - **Custom / local models as executor → OpenCode.** An OpenAI-compatible model
   (`local` or `custom`) used for delegated coding is reached with
   `argus-delegate opencode` and lease `settings`, not with `argus-delegate
   claude`. A `local` account may be leased for the `executor` role. The lease
   carries `settings` `{base_url, label: "local", model}` from the credential (no
-  secret). NanoClaw passes those as `executor_settings` on the pinned
+  secret). The worker passes those as `executor_settings` on the pinned
   model-policy context; OpenCode applies them as `OPENCODE_CONFIG_CONTENT` (same
   path as [custom accounts](custom-accounts.spec.md)). The public placeholder
   `auth_token` is exposed only as `ARGUS_ACCOUNT_API_KEY` for OpenCode's
   `{env:…}` reference. A task may pin `executor_model: {executor: opencode,
   model}` ([task models](task-models.spec.md)); that pin leases the `local`
-  provider for the executor role. Default acquisition still prefers Cursor.
+  provider for the executor role.
 - **Container → host.** Strata listens on `127.0.0.1:8080` on the host only (not
   on the LAN). Worker credentials use `http://host.docker.internal:8080` (pool
   `extra_hosts: host.docker.internal:host-gateway`). That name resolves only inside
   the container, to the Docker bridge gateway IP, which cannot reach a service
   bound only on loopback. While a `local` engine **or** executor lease is active,
-  the NanoClaw host process starts a small TCP listener on the `docker0` address
+  the worker process starts a small TCP listener on the `docker0` address
   (bridge gateway only), forwarding to `127.0.0.1` on the same port
-  (`argus-local-forward.ts`). If `docker0` is absent (no Docker bridge), the
-  forwarder is skipped and the operator must publish Strata on the bridge
-  address themselves (e.g. `socat` `TCP-LISTEN:8080,bind=<bridge-ip>,fork` →
-  `127.0.0.1:8080`). No OneCLI proxy and no cloud secret for `api.anthropic.com`
+  (`apps/worker/src/argus_worker/sessions/bridge.py`). A forwarder that cannot start fails the attempt as an
+  environment failure. No credential proxy and no cloud secret for `api.anthropic.com`
   on this path; `NO_PROXY` includes the local API host so Anthropic traffic does
   not traverse the egress proxy. An API on the host reaches the same server at
   `127.0.0.1` on that port (the derived API endpoint above), so neither runtime
@@ -206,9 +198,7 @@ account one endpoint per runtime.
   `localhost`, `::1`, `host.docker.internal`). Any other redirect is rejected;
   redirect plus any cloud credential (`ANTHROPIC_API_KEY`,
   `CLAUDE_CODE_OAUTH_TOKEN`, or non-placeholder `ANTHROPIC_AUTH_TOKEN`) is
-  rejected. Local harness mode drops the Claude gateway credential stub and cloud
-  sentinel env from the container config. (A custom harness keeps the stub for its
-  `claude` executor, see [custom harness](custom-harness.spec.md).)
+  rejected.
 - **Observability.** `POST /engines/selected` records `provider: local`; task
   views already show `serving_account` and milestones from existing fields.
 - **Per-task provider restriction.** A task may carry `account_providers`: a
@@ -236,35 +226,15 @@ account one endpoint per runtime.
   - *Surfaces.* The dashboard task form, MCP `create_task` and the API client show
     and accept the field; OpenAPI and client types are regenerated.
 
-- **NanoClaw orchestrates; OpenCode (or Cursor) executes.** Two runs on the 64k
-  window (db39c512 attempt 77/80, ec7bbb45 attempt 54) died with "prompt leaves
-  no room to answer in the context (65536)": NanoClaw's agent loop on Strata had
-  read specs, drafts, `AGENTS.md`, `git show` diffs and test files into its own
-  context (40+ shell calls, one read-only Cursor delegate). So:
-  - *Prompt.* On a local engine lease the task message adds the local harness
-    rules: orchestrate only, no bulk reads into the harness context, delegate all
-    investigation, implementation, gates and review to the leased executor
-    (default `argus-delegate agent` / Cursor; `--read-only` for investigation;
-    or `opencode` when that executor is leased or pinned), read only the
-    delegate's JSON report line, cap any shell output. A mid-task switch to the
-    local account re-renders the resent task with these rules.
+- **Harness orchestrates; OpenCode (or Cursor) executes.** A small local context window is
+  exhausted by bulk reads, so a chain should pair the local harness with an executor.
+  - *Prompt.* When the task's chain entry or pin names an executor, the prompt tells the
+    harness to do investigation, coding and review through `argus-delegate <executor>`.
+    A lease that merely came with an executor account changes nothing.
   - *No `argus-delegate claude` on a local/custom model.* The local engine env
     carries `ARGUS_LOCAL_HARNESS=1`; `argus-delegate claude` refuses there
     (`auth_missing`, reason `local_harness_engine_only`) because it would inherit
-    `ANTHROPIC_BASE_URL` and treat Claude Code as the client of the custom/local
-    model. For those models the coding executor is OpenCode (or Cursor on a
-    separate account). `agent`, `codex` and `opencode` are unaffected.
-  - *Cursor first (unless the difficulty chain is empty).* The executor lease on
-    a local engine lease asks for `runtime_providers: ["cursor"]` first (falling
-    back to any provider on `no_account`), so the preferred `agent` has its Cursor
-    stub even when a cloud Anthropic account outranks Cursor. An empty/`none`
-    difficulty executor chain ([task difficulty](task-difficulty.spec.md)) skips
-    the executor lease: NanoClaw does the work on the local model and the prompt
-    does not require `argus-delegate`. An `executor_model` pin of `opencode`
-    leases `local` for the executor role. Otherwise the prompt names the CLI
-    leased (`agent`, `codex`, `opencode`; `claude` is never recommended on a local
-    engine), or states that delegation is blocked. Same Cursor-first default on a
-    custom engine lease ([custom harness](custom-harness.spec.md)).
+    `ANTHROPIC_BASE_URL`. `agent`, `codex` and `opencode` are unaffected.
   - *Safety net: compaction sized to the window.* The local credential may name
     `context_tokens` (an integer, 4096 to 4 000 000; per account). When absent,
     `POST /accounts/lease` fills it from the local model probe's `n_ctx`; when
@@ -320,7 +290,7 @@ account one endpoint per runtime.
   `role_accepts` for engine and executor, `local_lease_settings`,
   `local_api_endpoint`, `LOCAL_WORKER_KEYS`, the local view, test and update
   models, `ExecutorModel` / `EXECUTOR_PROVIDERS` for `opencode` → `local`.
-- `apps/api`: `accounts/service.py` ranking, `_settings` for local,
+- `apps/api`: `accounts/service/` ranking, `_settings` for local,
   `sync_local_health` per account; `accounts/local_health.py` (endpoints,
   discovery, failure classes, test, editor, lease delivery); the reaper's probe
   in `main.py`; the local routes; MCP `update_local_account` and
@@ -334,20 +304,17 @@ account one endpoint per runtime.
   failure, refused, changed or missing models, the `orchestrator.model`
   override), the test's separate statuses and SSRF and redirect refusals, the
   editor's validation and reset, sanitized turn replies, and the dashboard dialog.
-- `integrations/nanoclaw`: `argus-accounts.ts` (`local` mapping, `harnessEnvOnly`,
-  `preferredExecutorForLease`, `executorFirst`), `argus-local-harness.ts`,
-  `argus-local-forward.ts` (engine or executor lease), `anthropic-redirect.mjs`,
-  `argus-delegate.mjs` guard and OpenCode settings, `argus.ts` harness/settings
-  sync (under NanoClaw `DATA_DIR`), `install.sh` OneCLI wrap.
-- Native worker (`apps/worker`): `sessions/bridge.py` (`BridgeClaudeEngine("local")`
+- `packages/worker-tools/engines`: `anthropic-redirect.mjs`, `argus-delegate.mjs` guard and
+  OpenCode settings.
+- `apps/worker`: `sessions/bridge.py` (`BridgeClaudeEngine("local")`
   + `LocalForward`), `sessions/wiring.py` (`local`, `opencode`, `dsh`), and
   `sessions/paired.py` (`executor_wiring`) drive local leases without API secrets.
 
 ## Verification boundary
 
 - Commands:
-  - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_local_health.py apps/api/tests/test_local_context.py apps/api/tests/test_local_harness_routing.py packages/core/tests/test_local_accounts.py integrations/nanoclaw/tests/test_nanoclaw_js.py`
+  - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_local_health.py apps/api/tests/test_local_context.py apps/api/tests/test_local_harness_routing.py  packages/core/tests/test_local_accounts.py apps/worker/tests/sessions/test_bridge.py`
   - `pnpm --dir apps/dashboard test` (includes `views/LocalEndpoints.test.tsx` and `views/LocalAccount.test.tsx`)
   - `make test` runs the whole Python and Node suite.
 - Verified: unit and fake-API level only: endpoint discovery, health, failure classes and lease delivery against fake local endpoints; the redirect allowlist and OpenAI bridge through `node --test`; the dialog in jsdom tests.
-- Not verified: a real local inference server (Ollama, llama.cpp or similar) and real inference or tool calls; the OpenCode harness and the NanoClaw channel files (`argus-local-forward.ts`, `argus-local-harness.ts`) on a real node, whose vitest suites run only through `integrations/nanoclaw/provision.sh check` against a NanoClaw checkout; production.
+- Not verified: a real local inference server (Ollama, llama.cpp or similar) and real inference or tool calls; the forwarder on a real node; production.

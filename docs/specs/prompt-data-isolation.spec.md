@@ -1,7 +1,7 @@
 ---
-status: implemented
+status: partial
 created: 2026-10-21
-updated: 2026-10-31
+updated: 2026-12-29
 ---
 
 # Prompt-data isolation (task spec, knowledge, child tasks)
@@ -14,8 +14,8 @@ knowledge page body must not redirect a worker (or a child task it creates).
 
 In scope:
 
-- How `renderTask` in `integrations/nanoclaw/argus.ts` builds the inbound
-  message for a claimed task.
+- How the worker builds the prompt of a claimed task (`build_prompt` in
+  `apps/worker/src/argus_worker/sessions/engine.py`).
 - Immutable `prompt_trust` on tasks and forced approval for worker-created
   subtasks.
 - Regression tests that fail on the prior raw-embedding behaviour.
@@ -63,6 +63,15 @@ Related: [worker lifecycle](worker-lifecycle.spec.md), [knowledge](knowledge.spe
 
 # 4. Open Questions
 
+## Open items
+
+- **The native worker does not frame task text (decisions 1-3).** `build_prompt` puts
+  the task's title, spec and acceptance in the prompt as plain text, next to the trusted
+  lines. The length-framed block and its preamble existed only in the removed NanoClaw
+  channel. The merge rule in `delivery.py` still tells the agent to "see the untrusted
+  task data block", which no longer exists. Decisions 4-6 (`prompt_trust`, forced
+  approval, the knowledge write policy) are built.
+
 - Whether orchestrator answers appended into `spec` via clarifications should
   move to a separate field; today they remain inside untrusted `spec` (safe
   under decision 1).
@@ -72,24 +81,19 @@ Related: [worker lifecycle](worker-lifecycle.spec.md), [knowledge](knowledge.spe
 - Single-node ([single-node](single-node.spec.md)): one SQLite column, no new
   service.
 - Spec first: behaviour changes land with this document and tests.
-- Negentropy: framing helpers live next to `renderTask`; no parallel prompt
-  builder.
+- Negentropy: framing helpers live next to `build_prompt`; no parallel prompt builder.
 
 # 6. Implementation Consequences
 
 - Migration `0025_prompt_trust.sql`; `PromptTrust` on `Task`; create path sets
   trust and forces worker approval.
-- `renderTask` + `frameUntrustedTaskData` / `parseFramedUntrustedTaskData` in
-  `integrations/nanoclaw/argus.ts`; negative tests in `argus.test.ts` and
-  `apps/api/tests/test_tasks_service.py` / `test_knowledge.py`.
-- Claim payload includes `prompt_trust` for the channel; missing values on older
-  servers are treated as `orchestrator` for the label only — content is still
-  framed as untrusted data.
+- Claim payload includes `prompt_trust`; a missing value on an older server is treated as
+  `orchestrator`.
 
 ## Verification boundary
 
 - Commands:
   - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_tasks_service.py apps/api/tests/test_knowledge.py`
-  - `integrations/nanoclaw/argus.test.ts` has the channel-side negative tests; it runs through `integrations/nanoclaw/provision.sh check` in a NanoClaw checkout.
-- Verified: unit and fixture level. The API tests check that stored task and knowledge text is framed as untrusted data, and the channel tests check the same framing in the rendered prompt.
-- Not verified: how real models (Claude, Codex or others) treat the framed content, including injection attempts against real inference; any deployed or production node.
+- Verified: unit level for `prompt_trust`, forced approval and the knowledge write policy.
+- Not verified: how real models treat framed content, including injection attempts; any
+  production node.

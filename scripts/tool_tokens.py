@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""First-turn token cost of the MCP tool text, per role (docs/drafts/2026-11-04.tool-description-rules.draft.md).
+"""First-turn token cost of the MCP tool text, per role (docs/specs/model-facing-evals.spec.md).
 
     scripts/tool_tokens.py [--base REF] [--json]
 

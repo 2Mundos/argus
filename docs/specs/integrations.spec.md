@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-12
-updated: 2026-12-09
+updated: 2026-12-29
 ---
 
 # Integrations: MCP connections and Kubernetes clusters
@@ -168,8 +168,8 @@ CA bundle appears as a `sha256:` digest), `.rotated`, `.revoked`, and `.deleted`
 subject and the acting admin as actor; no secret exists to include). Opt-in and
 delivery record task events (3.6).
 
-Two worker routes are left out of the generated API contract: only a NanoClaw
-channel calls them, with a worker token (`403` for admin and orchestrator tokens):
+Two worker routes are left out of the generated API contract: only a
+worker calls them, with a worker token (`403` for admin and orchestrator tokens):
 
 - `GET /api/tasks/{id}/integrations/status?attempt=N`: non-secret; each selected
   integration's id, `kind`, name, namespace (Kubernetes), `tool_policy` (MCP),
@@ -294,7 +294,7 @@ checks in order:
 2. The worker's leased engine account runs a supported harness for the
    integration's kind — Kubernetes: the Claude harness (`anthropic`, `local`,
    `custom`) or Codex (`openai`); MCP: the same engines (Codex takes Streamable
-   HTTP servers only, enforced by the channel, 3.6) — and its leased
+   HTTP servers only, enforced by the worker, 3.6) — and its leased
    executor, if any, is Claude (`anthropic`);
    otherwise `409 integration_engine_unsupported`.
 3. Readiness: `revoked` (`409 integration_revoked`), `expired` (`409
@@ -314,8 +314,8 @@ route reports the same readiness except the store-version check: rotate writes t
 store inside its transaction, so a status read may see the new token beside the old
 row, and only delivery decides.
 
-**Installation.** Before the session starts, after the task inputs, the NanoClaw
-channel reads the status and fetches every selected credential, then writes the
+**Installation.** Before the session starts, after the task inputs, the
+worker reads the status and fetches every selected credential, then writes the
 kubeconfig (Kubernetes) and opens broker grants in the session's MCP config (MCP,
 see MCP broker). Any failure blocks the task before a model runs, with no attempt spent ([failure
 classes](failure-classes.spec.md) 3.3):
@@ -328,11 +328,11 @@ classes](failure-classes.spec.md) 3.3):
 | `env_integration_route_unavailable` | the worker has no Kubernetes route or MCP broker, or cannot reach a cluster or MCP server (see Route, MCP broker) |
 | `env_integration_gateway_intercepts` | through the route, a cluster's TLS handshake does not verify against its CA or name its host; an MCP server's certificate does not verify against the public roots |
 
-The channel writes one kubeconfig per attempt to
+The worker writes one kubeconfig per attempt to
 `<group>/task-integrations/<task>/<attempt>-<random>/kubeconfig` (in the container,
 `/workspace/agent/task-integrations/…`): directories `0700`, the file `0600`. Each
 directory is opened with `O_NOFOLLOW` and must be a real, private directory owned
-by the channel; the file is written to an exclusive sibling, fsynced and renamed
+by the worker; the file is written to an exclusive sibling, fsynced and renamed
 into place. It holds one context per integration, named after it and pinned to its
 namespace, with the token as a bearer token and the attempt's route as its
 `proxy-url` (see Route). TLS verifies `certificate-authority-data`
@@ -346,16 +346,16 @@ and not to print or copy the file. The worker image ships a pinned kubectl whose
 download is SHA-256 verified and probed with `kubectl version --client`
 ([engines](engines.spec.md)).
 
-**Recheck, revocation and expiry.** On each heartbeat the channel reads the status
+**Recheck, revocation and expiry.** On each heartbeat the worker reads the status
 again. An integration that is no longer `ready` removes the attempt's kubeconfig at
 once and revokes its route and MCP grants; a new `secret_version` or
 `config_version` replaces them with a fresh delivery and fresh grants, after the
 route and MCP probes pass again (a failing probe removes them). A recheck that keeps
 them renews the MCP grants. Revocation and expiry therefore take effect within one
-heartbeat interval, and sooner for routes and MCP calls, which ask Argus on each use. The channel removes the
+heartbeat interval, and sooner for routes and MCP calls, which ask Argus on each use. The worker removes the
 attempt directory when the attempt ends, on every path (done, failed, blocked,
 cancelled, lost lease, crash of the session), so attempts never share a file.
-Before its first claim, the channel empties the group's integrations directory and
+Before its first claim, the worker empties the group's integrations directory and
 removes the session's `argus-integration-*` MCP servers, so nothing a previous
 (crashed) process left behind outlives it.
 Deleting the local file does not revoke anything upstream: a token a session
@@ -374,7 +374,7 @@ service-account token there too.
 
 A task's selections are all-or-nothing: one undeliverable selection blocks the
 attempt and installs none, so a Codex worker whose task selects both a Kubernetes
-and an MCP integration gets neither (the MCP credential fetch refuses). The channel
+and an MCP integration gets neither (the MCP credential fetch refuses). The worker
 refuses as soon as the leased executor is not Claude, even if the task would not
 have delegated.
 
@@ -385,43 +385,31 @@ prevention, not a boundary; a file-read tool or an encoded command can still rea
 the token. Confinement to the namespace rests on the token's RBAC (3.3), not on the
 kubeconfig.
 
-**Route.** A worker session reaches the network through its OneCLI gateway
-(`HTTPS_PROXY`), and OneCLI v1.42.0 intercepts every authenticated CONNECT
-(`apps/gateway/src/gateway.rs` `handle_connect` sets `intercept = true` whenever an
-agent token is present); only an unauthenticated CONNECT is spliced, for any host.
-Through the gateway, the cluster's CA does not verify the gateway's certificate,
-kubectl fails with x509, and had it not, the gateway would read the bearer token.
-`NO_PROXY`, `insecure-skip-tls-verify`, the gateway's CA in the kubeconfig and the
-anonymous tunnel each give up what the integration promises, so none is used.
-
-Kubernetes traffic therefore does not use the gateway. The NanoClaw channel runs
-its own CONNECT broker (`argus-integrations-route.ts`) that never terminates TLS:
+**Route.** A worker session reaches the network through the [credential
+proxy](credential-proxy.spec.md) (`HTTPS_PROXY`), which intercepts TLS for the hosts it
+injects into. Kubernetes traffic must not depend on it: kubectl has to verify the cluster's
+own CA, and nothing on the way may read the bearer token. So the worker runs its own
+CONNECT broker (`apps/worker/src/argus_worker/integrations/route.py`) that never terminates
+TLS:
 
 - **Listener.** It binds one IPv4 address that sessions reach the host on, at
-  `ARGUS_INTEGRATION_ROUTE_PORT` or a free port. Where that address comes from
-  depends on the topology:
-  - *Sandbox* (sessions on the host's own inner daemon): the host's `docker0`
-    address. Without one, no listener opens.
-  - *Socket* (sessions on the outer daemon): `ARGUS_INTEGRATION_ROUTE_BIND`, which
-    the guided factory copies into a `nanoclaw-socket` pool's env from the
-    operator's `ARGUS_NANOCLAW_INTEGRATION_ROUTE_BIND`. Its value is an IPv4
-    literal or `if:<interface>`. It is checked when the listener opens, against the
-    host's own interfaces, and must name exactly one assigned, non-internal IPv4
-    address. A wildcard, loopback, link-local, multicast, reserved or IPv6 address,
-    a hostname, an unknown interface, an interface with several addresses, or an
-    address the host does not hold is refused with
-    `env_integration_route_unavailable` and a fixed message, and no listener opens.
-    When the variable is set it is the only source: there is no `docker0` fallback.
-    Argus refuses an invalid value at startup. It also refuses a pool write that
-    puts another value in pool env or puts the key on any other kind of pool, and
-    a `create_worker` request whose advanced env names the route or MCP broker
-    keys.
+  `ARGUS_INTEGRATION_ROUTE_PORT` or a free port. By default that is the host's
+  `docker0` address; without one, no listener opens. The operator can name another in the
+  worker's environment with `ARGUS_INTEGRATION_ROUTE_BIND`: an IPv4 literal or
+  `if:<interface>`, checked when the listener opens against the host's own interfaces. It
+  must name exactly one assigned, non-internal IPv4 address. A wildcard, loopback,
+  link-local, multicast, reserved or IPv6 address, a hostname, an unknown interface, an
+  interface with several addresses, or an address the host does not hold is refused with
+  `env_integration_route_unavailable` and a fixed message, and no listener opens. When the
+  variable is set it is the only source: there is no `docker0` fallback. Argus refuses a
+  pool write that puts the key in pool env, and a `create_worker` request whose advanced
+  env names the route or MCP broker keys.
 
   The address the listener bound is the one written into `proxy-url`. The session's
   environment does not change: each cluster in the attempt's kubeconfig carries its
   own `proxy-url`, which kubectl uses for that cluster only, so `HTTPS_PROXY` and
-  `NO_PROXY` are unchanged and every other host still goes through the gateway.
-- **Grants.** For each selected integration the channel opens a grant bound to the
+  `NO_PROXY` are unchanged and every other host still goes through the proxy.
+- **Grants.** For each selected integration the worker opens a grant bound to the
   task, the attempt, the integration and the API server's exact `host:port`. The
   grant is 32 random bytes sent as the `proxy-url` password; the broker keeps only
   its SHA-256. The host is resolved once, at grant time: an address that is
@@ -435,7 +423,7 @@ its own CONNECT broker (`argus-integrations-route.ts`) that never terminates TLS
   heartbeat. Answers are `407` (no or unknown
   grant), `403` (another `host:port`, or authorization refused or failed), `405`
   (not CONNECT), `502` (the dial failed), else `200` and a byte splice. A worker's
-  environment or flags cannot authorize anything: only the channel mints grants,
+  environment or flags cannot authorize anything: only the worker mints grants,
   from the API's status and delivery for the attempt it holds.
 - **Fencing and lifetime.** Opening grants for an attempt revokes every earlier grant
   of its task, so an old attempt's grants stop working. Revocation, expiry, a
@@ -443,7 +431,7 @@ its own CONNECT broker (`argus-integrations-route.ts`) that never terminates TLS
   their open tunnels; a tunnel also closes after 15 minutes, and kubectl reconnects
   through a fresh authorization. Lease TTL and heartbeat are unchanged.
 
-Before writing a kubeconfig, and again before a rotation replaces one, the channel
+Before writing a kubeconfig, and again before a rotation replaces one, the worker
 proves the route: a CONNECT through the listener with the grant, then a TLS
 handshake only, verified against the integration's `ca_data` (the bundled public
 roots when null, never the process's extra CAs) with hostname checking. No token
@@ -464,40 +452,30 @@ network it listens on, so a grant is a capability: whoever holds the attempt's
 kubeconfig can open tunnels to those clusters only, and only while the attempt holds
 its lease. The broker sees only TLS ciphertext.
 
-In socket mode, sessions run on the outer daemon, where the host's `docker0` is not
-reachable. The route works there only if the operator puts the host and its sessions
-on a dedicated Docker network and names the host's address on it in
-`ARGUS_NANOCLAW_INTEGRATION_ROUTE_BIND`. Argus cannot check from its side that the
-sessions are on that network; this is an operator requirement. A host firewall must
-let the sessions' network reach the port (see the
-[worker setup runbook](../runbooks/2026-10-16.nanoclaw-worker-setup.ref.md)).
+When the operator sets the bind, the sessions' network must reach that address and a host
+firewall must let it reach the port; Argus cannot check that from its side.
 
 **MCP broker.** An MCP token never enters a session: no environment variable, file,
-prompt, task text, log or artifact holds it. The channel keeps it in the memory of
-its MCP broker (`argus-integrations-mcp.ts`), a plain-HTTP listener, at
+prompt, task text, log or artifact holds it. The worker keeps it in the memory of
+its MCP broker (`apps/worker/src/argus_worker/integrations/mcp.py`), a plain-HTTP listener, at
 `ARGUS_INTEGRATION_MCP_PORT` or a free port, and gives the
 session a server URL instead. Without `ARGUS_INTEGRATION_ROUTE_BIND` it listens on
-the host's `docker0` address and its grant URLs name `host.docker.internal`. With
-the bind set (the socket-mode topology, where sessions run on the outer daemon) it
-listens at that address instead, with no `docker0` fallback, and the grant URLs name
+the host's `docker0` address and its grant URLs name `host.docker.internal`. With the bind set it listens at that address instead, with no `docker0` fallback, and the grant URLs name
 the bind address literally. An invalid bind fails closed with
 `env_integration_route_unavailable` and no listener, exactly as the Kubernetes route:
 
-- **Grants.** For each selected MCP integration the channel opens a grant bound to
+- **Grants.** For each selected MCP integration the worker opens a grant bound to
   the task, the attempt and the integration: 32 random bytes in the path of
   `http://<broker-host>:<port>/mcp/<grant>`, where `<broker-host>` is
   `host.docker.internal` without the bind and the bind address with it. The broker keeps only its SHA-256.
-  The session's MCP config (NanoClaw's `mcp_servers` for the worker's group) gets one
+  The session's MCP config gets one
   server named `argus-integration-<name>` per grant, of type `http` (Streamable HTTP)
-  or `sse` (legacy HTTP+SSE), whichever the probe found; the channel replaces only
+  or `sse` (legacy HTTP+SSE), whichever the probe found; the worker replaces only
   servers with that prefix. The prompt names the server and its tools, never the URL.
-- **Direct route.** The session reaches the grant URL directly, never through the
-  OneCLI gateway: when NanoClaw builds a session's environment, the host hook
-  (`argus-local-harness.ts`) adds the host of every `argus-integration-*` server in
-  the group's `mcp_servers` to `NO_PROXY` and `no_proxy`, keeping the entries
-  already there. Without this, Codex (codex-cli 0.162.1, measured) sends the
-  plain-HTTP grant request to `HTTP_PROXY`: the gateway sees the grant URL and the
-  call fails with `502`.
+- **Direct route.** The session must reach the grant URL directly, never through the
+  credential proxy. Without the broker's host in `NO_PROXY`, Codex (codex-cli 0.162.1,
+  measured) sends the plain-HTTP grant request to `HTTP_PROXY` and the call fails with
+  `502`.
 - **Forwarding.** A grant forwards only to its integration's URL, or, for HTTP+SSE,
   to the same-origin endpoint the server announced (the broker rewrites the
   `endpoint` event to a path under the grant). The host is resolved once at grant
@@ -524,14 +502,14 @@ the bind address literally. An invalid bind fails closed with
   title, description and schemas and each page's set of names. A later answer that
   differs blocks the grant for the rest of the attempt: that request gets the
   error, every other open request and stream is cut, and later requests are `404`;
-  the channel logs the integration and reason. A rotation or edit opens a new grant
+  the worker logs the integration and reason. A rotation or edit opens a new grant
   under the same URL and pins afresh. Annotation changes do not block.
 - **Lifetime.** A grant lives 15 minutes from its last renewal, never past the
   credential's `expires_at`; each heartbeat recheck that keeps the integration
   renews it, so a channel that stops rechecking loses MCP access within that time.
   Opening grants for an attempt drops every other attempt's grants of the task.
   Revocation, expiry, an edit or rotation that is not ready, a lost lease, the end of
-  the attempt and a restart of the channel drop the grants and remove the session's
+  the attempt and a restart of the worker drop the grants and remove the session's
   `argus-integration-*` servers. A rotation or a ready edit keeps the URL and
   transport and sends the new token from the next request; a server that changes
   transport fails closed. A response stream closes after an hour at most.
@@ -556,7 +534,7 @@ if the tools are missing or every call fails, stop and reply `FAIL:`.
 
 **Limits of the broker.** A grant URL is a capability for its attempt: whoever on
 the bridge holds it can call the allowed tools while the attempt holds its lease. It
-is stored in NanoClaw's container config for the group while the attempt runs.
+is stored in the session's MCP config while the attempt runs.
 What an allowed tool does is the server's; the broker cannot tell a read from a
 write, so `read_only` rests on the admin's allowlist (3.2). Revoking in Argus does
 not revoke the token at the server.
@@ -616,6 +594,11 @@ project's active integrations, none chosen by default, and sends the choice as
 
 ## Open items
 
+- **MCP integrations do not reach a worker session.** `argus-worker` starts the broker
+  but passes no session MCP config (`IntegrationTransports.session_mcp` is never set in
+  `cli.py`), so an attempt with an MCP integration blocks with
+  `env_integration_route_unavailable`. Nothing calls `integration_mcp_hosts` either, so
+  the broker's host is not in the session's `NO_PROXY` (3.6, Direct route).
 - A real Codex model turn calling an integration tool. The installed Codex provider
   and codex-cli 0.162.1 consume the session's Streamable HTTP server and complete an
   authenticated call through the broker (`make integrations-acceptance` with
@@ -627,17 +610,13 @@ project's active integrations, none chosen by default, and sends the choice as
   configuration and only a Claude executor receives `KUBECONFIG`); those are decided
   boundaries, not open work. No Claude-engine session has been measured either; it
   gets the same `NO_PROXY` entries.
-- Verify both routes on an installed socket host: a sibling session container on the
-  dedicated network running kubectl and an MCP call through them against the fake
-  services with a private CA. The acceptance run binds the MCP broker at a dedicated
-  host address as socket mode does, but calls it from the host, not from a sibling
-  container; that needs a container daemon.
+- Verify both routes from a real session container: kubectl and an MCP call against the fake
+  services with a private CA. The acceptance run calls the broker from the host.
 - Verify the route live on a worker against a real cluster, after the operator
   enables it there.
-- Verify the MCP broker live on a worker, after the operator enables it: that the
-  real OneCLI gateway's log holds no grant URL or credential, and that NanoClaw
-  applies `mcp_servers` to a session spawned after preflight. The direct route is
-  measured only against a recording stand-in for the gateway. Delegated runs are out
+- Verify the MCP broker live on a worker, after the operator enables it: that the credential proxy's log holds no grant URL or credential, and that the
+  session applies the MCP config. The direct route is measured only against a recording
+  stand-in for the proxy. Delegated runs are out
   of scope for that check: they inherit no MCP servers by construction (3.6 engine
   matrix).
 - Verify authentication and tool scope live against the MCP server an operator
@@ -660,9 +639,9 @@ project's active integrations, none chosen by default, and sends the choice as
   `make openapi`.
 - Dashboard: `views/Integrations.tsx`, the Setup tab in `App.tsx`,
   `views/TaskIntegrations.tsx` in the task detail.
-- NanoClaw: `argus-integrations.ts` (install, recheck, cleanup, prompt hint) and
-  `argus-integrations-route.ts` (the Kubernetes route broker and probe) and
-  `argus-integrations-mcp.ts` (the MCP broker and probe), wired in `argus.ts` with
+- Worker: `apps/worker/src/argus_worker/integrations/install.py` (install, recheck, cleanup, prompt hint) and
+  `apps/worker/src/argus_worker/integrations/route.py` (the Kubernetes route broker and probe) and
+  `apps/worker/src/argus_worker/integrations/mcp.py` (the MCP broker and probe), wired in `apps/worker/src/argus_worker/loop.py` with
   the session's `mcp_servers`; `engines/argus-delegate.mjs` scopes `KUBECONFIG`;
   `engines/install-kubectl.sh` in the tools layer; the `task-integrations` heartbeat
   feature; the command guard's `kubeconfig_secret` rule.
@@ -706,7 +685,7 @@ project's active integrations, none chosen by default, and sends the choice as
   `openai` with revoked, stale-attempt and secret-free checks, non-Claude executors refused for both kinds), every readiness
   refusal (`tools_unknown` included), the MCP credential shape, the version race,
   config-edit fencing and the secret-free audit event.
-- MCP broker: vitest `argus-integrations-mcp.test.ts` runs the broker against fake
+- MCP broker: `apps/worker/tests/test_integrations_mcp.py` runs the broker against fake
   HTTPS MCP servers on loopback (a test CA, an impostor CA, a fake token) over
   Streamable HTTP with JSON and SSE answers and legacy HTTP+SSE: discovery, list
   filtering, allowed and denied calls (batches included), denied methods, dropped
@@ -719,7 +698,7 @@ project's active integrations, none chosen by default, and sends the choice as
   an invalid or wildcard `ARGUS_INTEGRATION_ROUTE_BIND` and a missing bridge
   without the bind fail closed with `env_integration_route_unavailable` and no
   listener; a set bind reaches the probe stage instead of failing at the bind.
-- Channel: vitest `argus-integrations.test.ts` (paths, permissions, symlinks, atomic
+- Worker: `apps/worker/tests/test_integrations_install.py` (paths, permissions, symlinks, atomic
   writes, rendering with a `proxy-url` per cluster, the engine allowlist
   (`local`/`custom`/`openai` install; missing, Cursor and non-Claude executors
   refused before fetching; an MCP credential the API refuses for the engine
@@ -733,66 +712,44 @@ project's active integrations, none chosen by default, and sends the choice as
   hostname mismatch, no bridge, bad port, cluster down; `ARGUS_INTEGRATION_ROUTE_BIND`
 accepted and refused forms, failing closed with no listener and no `docker0`
 fallback, and a listener bound only at that address with it in `proxy-url`) and
-  `argus-integrations-channel.test.ts` (preflight blocks for both route reasons and a
+  `apps/worker/tests/test_integrations_channel.py` (preflight blocks for both route reasons and a
   missing route or MCP broker, re-granting on rotation, revocation on completion,
   revocation and lease loss, cleanup on every path, delegate passthrough, the MCP
   server in the session config with neither token nor URL in the prompt or logs),
   the `integrationLines` prompt stating delegated runs do not inherit MCP servers
   with no grant URL or token in the rendered text, plus
   `node --test packages/worker-tools/engines/argus-delegate.test.mjs` (no executor
-  spawn carries MCP configuration) and `tests/test_command_guard.py`.
+  spawn carries MCP configuration).
 - End to end: `ARGUS_TEST_KUBECTL=<kubectl> uv run pytest
-  apps/api/tests/test_integration_kubectl_e2e.py` runs the API, the channel module and
+  apps/api/tests/test_integration_kubectl_e2e.py` runs the API, the worker module and
   a real kubectl against a local fake Kubernetes API over TLS with a test CA and a
   fake token: allowed reads in the namespace, forbidden other namespaces and writes,
   a request without the token rejected, cross-project refusal, expiry and revocation
   removing the file. Through an intercepting gateway fixture (another CA) kubectl
-  fails with x509 and the gateway never reads the bearer. Through the channel's
+  fails with x509 and the gateway never reads the bearer. Through the worker's
   broker, authorized by the real API, kubectl succeeds while a relay in front of the
   cluster sees ciphertext only; a `--server` override, a stale attempt, revocation,
   a CA mismatch and a hostname mismatch are refused. Skipped without a kubectl or
   a dedicated non-loopback IPv4; test servers never bind a wildcard.
-- Socket topology: `test_settings.py` (the `ARGUS_NANOCLAW_INTEGRATION_ROUTE_BIND`
-  rules) and `test_templates.py` (injected into socket pools only, refused in
-  advanced env and in pool edits that move or misplace it).
+- Bind policy: `test_templates.py` (the route keys refused in advanced env and pool env).
 - MCP end to end: `uv run pytest apps/api/tests/test_integration_mcp_e2e.py` runs
-  the API, the channel and its broker (bound at a dedicated host address, grant URLs
+  the API, the worker and its broker (bound at a dedicated host address, grant URLs
   naming it) against a fake Streamable HTTP MCP server over TLS with a private CA and
   a fake token, with every proxy variable pointing at a recording stand-in for the
   gateway. Under `anthropic` and `openai`: without the broker in `NO_PROXY` the call
   reaches the gateway, which sees the grant URL (the negative control); with the
-  `NO_PROXY` the session hook produces it goes direct (installed, the built OneCLI
-  hook runs over NanoClaw's own container config; from source, its helper), `tools/list` shows only the
+  `NO_PROXY` the session hook produces it goes direct (from source, its helper), `tools/list` shows only the
   allowlisted tool, the allowed call carries the bearer upstream, a tool outside the
   allowlist and a resources method get `-32003` and never reach the server, a guessed
   grant is `404`, and expiry, a stale attempt and revocation refuse and remove the
-  session server. With `ARGUS_ACCEPTANCE_CODEX_RUNNER` (and bun), the installed Codex
-  provider drives codex-cli through the same session (`tests/e2e/installed-codex-mcp-e2e.ts`).
+  session server.
   No token or grant URL appears in the session file, receipt or output, and the
   gateway sees no request naming the broker.
-- Installed-worker acceptance: `make integrations-acceptance ARGS="--nanoclaw DIR
-  [--codex-runner DIR/container/agent-runner] [--out F]"` runs both end-to-end
-  modules with the channel, route and broker loaded from an installed NanoClaw's
-  built `dist/` (proof `installed-client`; without `--nanoclaw`, `source-only`) and
-  writes a receipt: status (`blocked`, exit 3, when a core test was skipped), both
-  checkouts' head and dirty state, `ARGUS_IMAGE_DIGEST`, module hashes (the
-  channel, route, broker and session hook), tool
-  versions, per-test outcomes (failure text with grant paths and proxy credentials
-  redacted), the Codex receipt and the live checks still pending.
-  Measured 2026-11-28: 17 passed in installed mode with codex-cli 0.162.1 on a
-  NanoClaw checkout with this change built.
-- Native worker acceptance: `make integrations-acceptance ARGS="--worker [DIR] [--out F]"`
-  runs the same two end-to-end modules, unchanged, against the Python channel
-  (`argus_worker.integrations`) in process, with no NanoClaw checkout, node or bun.
-  Without `DIR` the channel loads from `apps/worker` (proof `source-only`); with the
-  `site-packages` (or venv) of an installed `uv tool install ./apps/worker` it loads
-  from there (proof `installed-client`, `argus_worker` must resolve outside
-  `apps/worker`). The receipt keeps its format and adds `target: worker`, the
-  `argus_worker` origin and its module hashes. `--worker` excludes `--nanoclaw` and
-  `--codex-runner`. Skipped natively, with the reason in the receipt: the installed
-  Codex provider consuming the session (`installed-codex-mcp-e2e.ts`) needs bun and a
-  NanoClaw runner, so Codex consumption stays NanoClaw-only until a worker image
-  Codex run covers it.
-- No real MCP server, Kubernetes cluster, credential, gateway, sibling session
-  container or model run is exercised by these checks; the one real MCP client is
-  codex-cli in the opt-in Codex mode.
+- Worker acceptance: `make integrations-acceptance ARGS="--worker [DIR] [--out F]"` runs
+  the two end-to-end modules against `argus_worker.integrations` in process. Without `DIR`
+  the worker loads from `apps/worker` (proof `source-only`); with the `site-packages` (or
+  venv) of an installed `uv tool install ./apps/worker` it loads from there (proof
+  `installed-client`). It writes a receipt: status (`blocked`, exit 3, when a core test was
+  skipped), head and dirty state, module hashes, tool versions, per-test outcomes with grant
+  paths and proxy credentials redacted, and the live checks still pending.
+- No real MCP server, Kubernetes cluster, credential, gateway, sibling session container or model run is exercised by these checks.

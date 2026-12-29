@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 
 # Claude accounts: import, dedicated login, renewal
@@ -182,4 +182,4 @@ let the operator **renew** an existing one without recreating it:
   starting the real client.
 - Not verified: a live `claude setup-token` login against Anthropic and any client
   version other than the recorded one; leasing and applying a renewed token in a real
-  worker through the OneCLI vault; the dashboard in a real browser; any production node.
+  worker; the dashboard in a real browser; any production node.

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-26
-updated: 2026-12-23
+updated: 2026-12-29
 ---
 
 # Routines
@@ -248,7 +248,7 @@ routine cancels the open question.
 
 # 6. Implementation Consequences
 
-- Migration `NNNN_routines.sql`: `routines` table and an index on
+- Migration `0062_routines.sql`: `routines` table and an index on
   `(enabled, next_run_at)`; a unique index on finding tasks' `(routine, key)` lookup
   path (or a small `routine_findings` table).
 - `routines` module: validation, slot computation, the loop started from

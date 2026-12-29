@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-19
-updated: 2026-12-24
+updated: 2026-12-29
 ---
 
 # Live work
@@ -17,15 +17,14 @@ Argus already has:
    attempt as a feed. It updates from the live event stream.
 2. **Agent drawer.** Opened from the Agents tab or from a task's assignee, it shows
    the agent (state, heartbeat, runtime, capabilities, instance), the task it
-   holds with the same activity, and that task's live log (NanoClaw/delegate
-   stream). When it holds no task but runs on a pool instance, the container
+   holds with the same activity, and that task's live log (harness and delegate
+   output). When it holds no task but runs on a pool instance, the container
    output tail is shown instead.
 
 The sources are:
 
 - Progress notes (`task.progress` events, [worker lifecycle](worker-lifecycle.spec.md)),
-  at most one per task every 10 s. They are the agent's own account of its work;
-  NanoClaw sends the agent's plain replies as notes.
+  at most one per task every 10 s. They are the agent's own account of its work.
 - `GET /api/instances/{id}/logs`, read live from the target and never stored
   ([MCP operations](mcp-operations.spec.md) 3.3).
 - A new `assignee` filter on `GET /api/tasks` (and MCP `list_tasks`) to find the
@@ -40,9 +39,8 @@ The sources are:
 - No log streaming (follow) endpoint: the drawer re-reads the tail.
 - No logs for agents without an instance (workers started outside a pool); the
   drawer says so.
-- No change to what NanoClaw logs. At its default level the worker container shows
-  NanoClaw's lifecycle lines (claims, sessions, warnings), not the agent's own
-  output.
+- No change to what the worker logs: lifecycle lines (claims, sessions, warnings), not the
+  agent's own output.
 
 # 3. Decisions Made
 
@@ -81,13 +79,13 @@ The sources are:
   and the activity of 3.1.
 - Live stream: when the agent holds a claimed task, the same **Live** panel as
   the task view ([task live log](task-live-log.spec.md) 3.6) for that attempt —
-  that is the NanoClaw/delegate output, not container stdout.
+  that is the harness and delegate output, not container stdout.
 - Container output (fallback): when the agent holds no task but has an
   `instance_id`, the last 200 lines of `GET /api/instances/{id}/logs`, re-read
   every few seconds while the drawer/panel is open and not paused, kept scrolled
   to the end unless the reader scrolled up. A failure (target unreachable, not
   permitted) shows its message in place and keeps retrying. Closing stops the
-  reads. At NanoClaw's default level this is lifecycle lines only (claims,
+  reads. This is lifecycle lines only (claims,
   sessions, warnings), not the agent's own stream.
 
 ## 3.3 `assignee` filter
@@ -175,7 +173,7 @@ The sources are:
 
 # 4. Open Questions
 
-- Whether NanoClaw should send a progress note when the agent starts a tool or a
+- Whether the worker should send a progress note when the agent starts a tool or a
   delegated executor, so the feed shows activity between replies. Decide after
   watching real runs with this view.
 - Whether the log panel should offer a larger tail. (A download of the visible

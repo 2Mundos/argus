@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 
 # Task deliverable
@@ -81,7 +81,7 @@ a routine template save and an edit, which share the rules) is refused with
 
 - `repository:write` is not among the task's required capabilities, after the
   kind's and the [task defaults](task-defaults.spec.md): `deliverable_capability`;
-- the task's project has no proven repository (the pools' `nanoclaw.repositories`
+- the task's project has no proven repository (the pools' `worker.repositories`
   map, [delivery](task-delivery.spec.md) 3.1): `deliverable_repository`.
 
 Each error names the deliverable and what is missing, and the setting a value came
@@ -106,7 +106,7 @@ historical tasks are not migrated. Omitted denial, `deny_merge: false`, and lega
 Explicit denial vetoes both global/project `delivery.auto_merge` with `pr_merged`
 and `allow_merge: true`; conflicts resolve to denial. The task read's merge
 decision exposes `deny_merge`, reports no grant, and the effective worker contract
-and trusted guidance name the denial. The channel never issues a merge token for
+and trusted guidance name the denial. The worker never issues a merge token for
 it, clears inherited grants, and the normal merge helper refuses the denial before
 any forge request, even if grant environment flags are also present. Environment
 flags are never an owner authoring surface. Existing CI, exact-head review,
@@ -155,11 +155,11 @@ names its id, so a native worker on a new attempt attaches the report again.
 artifact passes the gate when `result.data.head_sha` is the full pushed head: Argus
 opens the PR after the approval. Without that head it is `deliverable_missing`.
 
-The NanoClaw channel returns `deliverable_missing` to the worker in the same
+The worker returns `deliverable_missing` to the worker in the same
 attempt, keeping its claim, so the worker can report the missing evidence and
 complete again. It never turns this correctable refusal into a `channel_error`
 failure. An existing or merged PR must be reported, not replaced with a new PR.
-In every execution mode the channel records a PR URL of exactly the task's
+In every execution mode the worker records a PR URL of exactly the task's
 repository named in a reply as `pr_opened` before forwarding the completion
 ([progress milestones](progress-milestones.spec.md) 3.3).
 
@@ -184,7 +184,7 @@ first and the forge is not read.
   status, a body that is not a list, or 10 full pages without reaching the task's
   creation) binds nothing and the advice says the search could not be completed.
   Repository identities compare case-insensitively everywhere (Argus stores them
-  lowercase); the NanoClaw channel and the delegate's milestone tracker match a PR
+  lowercase); the worker and the delegate's milestone tracker match a PR
   URL in the owner's own casing (`2Mundos`) to the claim's lowercase repository.
 - **Attributable.** A candidate counts when it is readable (not `unknown`, with a
   head), not `closed`, and either its head branch is the task's branch
@@ -210,7 +210,7 @@ first and the forge is not read.
 **Auto-merge.** When the effective `delivery.auto_merge`
 ([settings](settings.spec.md) 3.10) is on for the task's project, a `pr_merged`
 task is **authorized** to merge itself (and is not required to merge by the
-setting alone). Both NanoClaw and native worker contracts tell a worker authorized
+setting alone). The worker contract tells a worker authorized
 only by `delivery.auto_merge` (`<source>`) that merge is authorized, not required,
 that the task is accepted only once the forge shows the PR merged, and that if the
 task's own instructions say the worker must not merge (a human or orchestrator
@@ -319,8 +319,7 @@ otherwise it waits `awaiting_forge` and is rechecked (settings spec 3.5).
 When a task names a tracker issue (`#<n>` in its title, spec or acceptance), the
 worker briefing requires a standalone `Closes #<n>` line in the PR body. Gitea
 and GitHub close an issue on merge only for that form; prose such as "reported
-in #1345" links and closes nothing. At COMPLETE the nanoclaw channel checks a PR
-body the worker reports as `data.pr_body` (no network call; Argus holds no PR
+in #1345" links and closes nothing. At COMPLETE the worker checks a PR body the agent reports as `data.pr_body` (no network call; Argus holds no PR
 body) and, when the line is missing, sends a non-fatal advisory naming the
 issue. The completion is never rejected for it.
 
@@ -423,7 +422,7 @@ its latest event into `failed`.
   (else `409 task_not_failed`, so `succeeded`, `cancelled` and live states are
   untouched); the named attempt and failure event are the current ones (else `409
   stale_failure`); that failure is `deliverable_missing`, meaning a `channel_error`
-  fail whose error carries the channel's fixed refusal text `(422
+  fail whose error carries the worker's fixed refusal text `(422
   deliverable_missing)` ([failure classes](failure-classes.spec.md) 3.1; any other
   failure is `409 failure_not_deliverable_missing`); the PR is bound (3.7) at
   `head_sha` (else `409 pr_not_bound`, or `409 pr_stale_head` when it is bound to
@@ -489,15 +488,15 @@ audit record.
   reconciliation are orchestrator operations with no dashboard control (the
   reconciled task's review decision shows as any other). **Drafts and routines**
   use `TaskCreate`'s field.
-- **Engines**: the gates are server-side and engine independent. The NanoClaw
-  channel states the deliverable, and whether merging is allowed, in the trusted
+- **Engines**: the gates are server-side and engine independent. The
+  worker states the deliverable, and whether merging is allowed, in the trusted
   part of the prompt, so Claude, Codex, Cursor, Copilot, custom and local
-  workers all see the same rule. A runtime that does not use the channel is
+  workers all see the same rule. A runtime that does not use the worker is
   still held to the completion gate. The binding (3.7) and the reconciliation
   (3.8) are server-side too and serve every engine's tasks alike; the
-  historical `deliverable_missing` failure text comes from older NanoClaw
-  channels, so a task of a runtime that does not use it is not eligible and is
-  retried. Current channels return that refusal to the worker within its claim
+  historical `deliverable_missing` failure text comes from the retired NanoClaw
+  worker, so a task of another runtime is not eligible and is retried. `argus-worker`
+  returns that refusal to the worker within its claim
   (3.4), for every engine.
 - **Way back**: the deliverable can be edited (3.6); a refused completion
   leaves the claim open; a rejected review returns the task to ready; a failed
@@ -585,8 +584,8 @@ succeeded task is terminal.
   an implementation kind a `pr_open`)?
 - `pr_green` on a PR whose repository reports no checks stays unverified
   forever; lowering the deliverable (3.6) is the way out today.
-- The `deliverable_missing` failure is recognized by the channel's fixed error
-  text. A typed failure reason sent by the channel would be exact; it needs a
+- The `deliverable_missing` failure is recognized by the worker's fixed error
+  text. A typed failure reason sent by the worker would be exact; it needs a
   channel change and a [failure classes](failure-classes.spec.md) row.
 
 # 5. Constraints
@@ -622,7 +621,7 @@ succeeded task is terminal.
   transition; `delivery.ForgeSnapshot.merge_sha` carries the merge commit.
 - `argus_core.task_edit` (editable fields), MCP `create_task`/`edit_task`
   text, regenerated `openapi.json`/`schema.d.ts`, dashboard forms and facts,
-  the NanoClaw prompt line, [task delivery](task-delivery.spec.md) and
+  the worker prompt line, [task delivery](task-delivery.spec.md) and
   [task edit](task-edit.spec.md).
 - Tests: creation rules per level (and drafts, routines, edit), the completion
   gate per level, the pending path, the accept gate (met, unmet, unverified,

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 
 # Progress milestones
@@ -98,9 +98,9 @@ Any other kind, or `data` that does not match its kind, is `422 validation_faile
   (override: `ARGUS_MILESTONE_RELAY_FILE`), appended by `milestones.mjs`, capped at 256
   KiB. One line per milestone: `{v: 1, task_id, attempt, run_key, kind, data, message,
   at}`; no token, no network. `waiting_input` is not written.
-- **Host relay** (`argus-milestone-relay.ts`, in the NanoClaw channel, started after the
+- **Host relay** (`apps/worker/src/argus_worker/relays/milestones.py`, in the worker, started after the
   executor preflight and stopped with the attempt, with a bounded final drain). It reads
-  the file with the shared fenced reader (`argus-fenced-relay.ts`): a symlink or
+  the file with the shared fenced reader (`apps/worker/src/argus_worker/relays/fenced.py`): a symlink or
   non-regular file stops the relay; at most 256 KiB are read per poll; a partial last
   line waits for its newline; a line over 8 KiB is dropped; a shrunk or replaced file is
   read again from the top. Every record is checked against what the host knows: task and
@@ -111,7 +111,7 @@ Any other kind, or `data` that does not match its kind, is `422 validation_faile
   credential-like is posted. The host builds the message itself. A rejected record is
   dropped with a reason code in the log. Valid records go to `POST
   /api/tasks/{id}/progress` with the host's token, once per (task, attempt, kind, data)
-  from a bounded seen set, so a replayed file and the channel's own `pr_opened` do not
+  from a bounded seen set, so a replayed file and the worker's own `pr_opened` do not
   post twice. A network error, `408`, `425`, `429` and `5xx` back off (2-30 s) and keep
   the record; `401` or `409` `stale_attempt`, `not_assignee`, `not_claimed` stop the
   relay; any other `4xx` drops that record. The pending queue holds 200 records.
@@ -123,7 +123,7 @@ Any other kind, or `data` that does not match its kind, is `422 validation_faile
   `progress.pr_rejected` event (`attempt`, `reason`, `data`) and stores neither the
   milestone nor a PR artifact. A PR the forge cannot show, one of another repository, and
   any PR of a project with no repository configured are recorded as before (an outage
-  must not drop a real PR). The NanoClaw channel relays a PR URL once per attempt and
+  must not drop a real PR). The worker relays a PR URL once per attempt and
   cannot tell such a rejection from a recorded milestone, so when a COMPLETE is refused
   `deliverable_missing` it forgets the URLs it relayed: the next reply naming the PR
   posts `pr_opened` again and Argus verifies it again.
@@ -133,7 +133,7 @@ Any other kind, or `data` that does not match its kind, is `422 validation_faile
   emitter writes no `ci_*` milestone; it never invents one. All executors (`claude`,
   `codex`, `opencode`, `agent`, `copilot`) share this path.
 - Failures of a sink never fail the delegation.
-- In every execution mode the NanoClaw channel also emits `pr_opened` itself.
+- In every execution mode the worker also emits `pr_opened` itself.
   A PR URL of the task's repository, named in a reply, is posted once per attempt
   before handling the reply, and a claim-lost answer abandons the attempt. Host,
   owner and repository compare case-insensitively here and in the emitter's
@@ -151,9 +151,7 @@ Any other kind, or `data` that does not match its kind, is `422 validation_faile
   reports a new percentage. A succeeded task card always shows 100% as a checkmark,
   whatever percentage was last reported.
 - Workers are asked to send a rough percentage with progress when they can: the MCP
-  `report_progress` description and the NanoClaw reply instructions both say so. The
-  channel reads a leading `NN%` in a plain progress reply as its `percent`
-  ([task continuation](task-continuation.spec.md) 3.8).
+  `report_progress` description says so.
 - **No signal.** For a `claimed` task, when now minus `progress_at` exceeds
   `NO_SIGNAL_MINUTES` (default 10, overridable with `VITE_NO_SIGNAL_MINUTES`), the card
   says "no signal for N min" and the stale note is shown as the last known one, not as
@@ -213,5 +211,5 @@ for each; regenerated `openapi.json` and `schema.d.ts`.
   - `node --test packages/worker-tools/engines/milestones.test.mjs`
   - `make test` runs the whole Python and Node suite.
 - Verified: unit and fake-API level only: the milestone API and model against an in-memory database, `milestones.mjs` through `node --test`, and the dashboard card and activity in jsdom tests.
-- Deterministic protocol evidence for `looping`: `tests/test_repeat_guard.py` runs the real hook and checks one record with the right identity; `argus-milestone-relay.test.ts` feeds it to the relay (one post at 8; stale, later-attempt, other-task, wrong-run-key and malformed lines post nothing). This is not proof of what a model sees; see the repeat-call draft.
-- Not verified: milestones reported by a real worker through `argus-delegate` on a real harness CLI; the NanoClaw relay (`argus-milestone-relay.ts`), whose vitest suite runs only through `integrations/nanoclaw/provision.sh check` against a NanoClaw checkout; the dashboard in a real browser; production.
+- Deterministic protocol evidence for `looping`: `apps/worker/tests/test_relays_milestones.py` feeds a record to the relay (one post at 8; stale, later-attempt, other-task, wrong-run-key and malformed lines post nothing). This is not proof of what a model sees; see the repeat-call draft.
+- Not verified: milestones reported by a real worker through `argus-delegate` on a real harness CLI; the dashboard in a real browser; production.

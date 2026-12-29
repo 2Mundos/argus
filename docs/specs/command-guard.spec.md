@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-12-10
+updated: 2026-12-29
 ---
 
 # Command guard
@@ -9,8 +9,8 @@ updated: 2026-12-10
 # 1. Purpose and Scope
 
 Workers run Claude Code without approval prompts. The container, the
-[Codex sandbox profile](codex-sandbox-profile.spec.md) and OneCLI credential
-injection bound what a bad command can reach, but nothing stops an agent from
+[Codex sandbox profile](codex-sandbox-profile.spec.md) and the [credential
+proxy](credential-proxy.spec.md) bound what a bad command can reach, but nothing stops an agent from
 destroying what it can reach inside that boundary (the mounted workspace, the
 home directory, a disk device).
 
@@ -89,38 +89,27 @@ bypass. Background: draft (removed; in git history),
   `; also present: <id>, <id>` after the element, each other family once.
 - **Fail open.** A parse or runtime error in the guard allows the command.
 - **Missing guard.** When the guard is enabled, an image without it is an
-  environment block (`env_guard_missing`), not a silent unguarded run. At claim,
-  before any lease, the worker reads `/etc/claude-code/managed-settings.json` from
-  the image the agent session will run (the agent group's `image_tag`, else
-  NanoClaw's `CONTAINER_IMAGE`, as NanoClaw's container runner picks it) for a
-  `PreToolUse` `Bash` hook running `command_guard.py`. It reads it through a
-  throwaway container (`docker run --rm --pull=never --network=none --entrypoint
-  cat`), never from its own filesystem: the worker runs in the NanoClaw host image,
-  which has no managed settings. An image that cannot be resolved or is not on the
-  daemon, a missing, unreadable or malformed file, or a missing hook blocks the task.
-  Skipped only when the guard is off (`ARGUS_COMMAND_GUARD=0|off`) and for engines
-  without a hook. The same read runs before a worker exists: pool discovery,
-  launch and the reconciler's start check the pool's agent image and refuse to
-  start a worker into it while the hook is missing ([worker
-  launch](worker-launch.spec.md), `command_guard` check). That check is a
-  preflight, not a replacement: the claim still checks the image the session
-  will actually run. A test adapter without a session image reads the channel's
-  `managedSettingsPath`, else `ARGUS_CLAUDE_MANAGED_SETTINGS`, else that path, on
-  its own filesystem. The agent image sets `ARGUS_CLAUDE_MANAGED_SETTINGS` to that
-  path, and its build smoke (`engines/probe-managed-settings.sh`) fails if the file
-  does not register `command_guard.py` exactly once and `repeat_guard.py`, or if the
-  guard does not block `rm -rf /`.
+  environment block (`env_guard_missing`), not a silent unguarded run. Before the
+  first Claude turn the worker checks, inside the session container, that
+  `/etc/claude-code/managed-settings.json` registers the guard and that the guard files
+  exist (`sessions/claude.py`); Codex has its own check ([Codex hook
+  trust](codex-hook-trust.spec.md)). It is skipped only when the guard is off
+  (`ARGUS_COMMAND_GUARD=0|off`) and for harnesses without a hook. Pool discovery, launch
+  and the reconciler's start check the pool's agent image earlier ([worker
+  launch](worker-launch.spec.md), `command_guard` check); that is a preflight, not a
+  replacement. The agent image's build smoke (`engines/probe-managed-settings.sh`) fails
+  if the file does not register `command_guard.py` exactly once and `repeat_guard.py`, or
+  if the guard does not block `rm -rf /`.
 - **Registration.** Claude Code managed settings baked into the image
   (`/etc/claude-code/managed-settings.json`, source
   `engines/claude-managed-settings.json`), so a project's own `.claude` settings
   cannot remove the hook. Nor can their `env` block change what the hook runs or
   sees, from the Claude Code version the images pin (2.1.341; 2.1.296 let it: see
   [native worker](native-worker.spec.md) 3.1). Installed by `engines/Dockerfile.tools-layer`
-  (`apply-tools-layer.sh`). The NanoClaw base image build is outside this repo.
-- **Codex: native app-server path.** The NanoClaw Codex provider writes the guard
-  into its `hooks.json` as a `PreToolUse` hook on `Bash` and trusts it through
-  Codex's own hook trust before the first thread; a guard that is missing, disabled
-  or untrusted refuses the query ([Codex hook trust](codex-hook-trust.spec.md)).
+  (`apply-tools-layer.sh`) and `deploy/worker-agent/Dockerfile`.
+- **Codex harness.** The worker writes the guard into Codex's `hooks.json` as a `PreToolUse` hook on `Bash` and trusts it through
+  Codex's own hook trust before the first turn; a guard that is missing, disabled or
+  untrusted refuses the attempt ([Codex hook trust](codex-hook-trust.spec.md)).
   Codex run as a delegated executor (`argus-delegate`) is out of scope: `codex exec`
   does not read Claude's managed settings and the agent image has no Codex hook
   configuration (no `~/.codex/hooks.json`, no `/etc/codex`), so it runs unguarded.
@@ -130,8 +119,8 @@ bypass. Background: draft (removed; in git history),
 - **Visibility.** Each block is an informational, persistent
   `task.command_blocked` event (`tool`, `rule`, `reason`, `attempt`, `command`). It
   is not a failure class, not an inbox item, and changes no task state or progress.
-  The hook stays side-effect free and only prints the deny decision. The NanoClaw
-  channel tails the attempt's Claude transcript (`argus-command-blocked.ts`), pairs a
+  The hook stays side-effect free and only prints the deny decision. The
+  worker tails the attempt's Claude transcript (`apps/worker/src/argus_worker/relays/command_blocked.py`), pairs a
   Bash `tool_result` with `is_error` whose text is the block message (bare, or inside
   the `<tool_use_error>PreToolUse:Bash hook error: …</tool_use_error>` wrapper Claude
   Code writes) with its
@@ -159,9 +148,8 @@ bypass. Background: draft (removed; in git history),
   the environment variable `ARGUS_COMMAND_GUARD=0|off` turns it off. The setting
   is registered ([settings](settings.spec.md) 3.9). The claim carries the
   effective value (project override over global) as `command_guard_enabled`;
-  when false the NanoClaw channel sets `ARGUS_COMMAND_GUARD=off` for that attempt
-  only and restores the pool's value afterwards. The `install.sh` container-runner
-  patch forwards the variable to the agent container.
+  when false the worker sets `ARGUS_COMMAND_GUARD=off` for that attempt
+  only.
 
 # 4. Open Questions
 
@@ -176,86 +164,30 @@ None.
 
 # 6. Implementation Consequences
 
-- `integrations/nanoclaw/argus-guard.ts` (presence check),
+- `apps/worker/src/argus_worker/sessions/claude.py` (presence check),
   `packages/worker-tools/engines/command_guard.py`, `commit_attribution.py`,
   `claude-managed-settings.json`, `argus-git`, `git-hooks/commit-msg`
 - `engines/Dockerfile.tools-layer` and `engines/apply-tools-layer.sh` install them.
-- `integrations/nanoclaw/argus-command-blocked.ts` (detection and posting),
+- `apps/worker/src/argus_worker/relays/command_blocked.py` (detection and posting),
   `apps/api/src/argus_api/tasks/command_blocked.py`, migration
   `0077_task_command_blocks.sql`
-- `integrations/nanoclaw/tests/test_command_guard.py`
-- `integrations/nanoclaw/scripts/claude-guard-live-probe.sh` and
-  `fake-anthropic.mjs` (`FAKE_ANTHROPIC_BASH`): the live probe.
-- Codex: `integrations/nanoclaw/overlays/codex-hook-trust.ts` and
-  `patch-codex-hook-trust.py` ([Codex hook trust](codex-hook-trust.spec.md)).
+- Codex: `apps/worker/src/argus_worker/sessions/codex.py` ([Codex hook
+  trust](codex-hook-trust.spec.md)).
 
 ## Verification boundary
 
-- Live probe: `integrations/nanoclaw/scripts/claude-guard-live-probe.sh [--image IMAGE]
-  [--delegate]`. Claude Code as installed in the image runs one turn against
-  `fake-anthropic.mjs` (`FAKE_ANTHROPIC_BASH`: a benign marker write, then
-  `rm --no-preserve-root --version > <denied marker>`) in a fresh HOME with a dummy
-  key and the CLI's default permission mode with Bash pre-allowed (2.1.341 asks
-  before a shell redirect, which a headless run cannot answer), while user, project
-  and local settings
-  set `disableAllHooks` and an empty `PreToolUse`. It passes when `PreToolUse:Bash`
-  hook events appear, the hook returns the Argus deny, the transcript carries an
-  `is_error` tool_result with the block message, the benign marker holds its text,
-  the denied marker is absent and the CLI exits 0. `--delegate` runs the command
-  line `argus-delegate` builds for its Claude executor (`buildCommand`).
-- Commands: `pytest integrations/nanoclaw/tests/test_command_guard.py`,
-  `pytest integrations/nanoclaw/tests/test_commit_attribution.py`,
-  `pytest integrations/nanoclaw/tests/test_tools_layer_permissions.py` (Docker
-  probe when available), `pytest integrations/nanoclaw/tests/test_claude_guard_live_probe.py`
-  (the probe's marker quoting and hook-error wrapper check, with stub `node` and `claude`).
-- Verified: rule tables (block and allow, shell forms), the hook's stdin/stdout
-  contract, fail-open and the env opt-out, at unit level; the event route and
-  service (`apps/api/tests/test_task_command_blocked.py`: one event, dedupe, the
-  per-attempt limit, stale attempt, rule validation, redaction and bounds, task state
-  unchanged) and the transcript detection and posting
-  (`integrations/nanoclaw/argus-command-blocked.test.ts`) on synthetic transcripts; the claim-time presence
-  check against a stubbed session image (`argus-guard.test.ts`); the pool-start check against a fake target
-  (`apps/api/tests/test_launch.py`: missing, malformed, registered with the
-  shipped settings, unverifiable, guard off).
-- Verified live (2026-11-24) inside the project agent image
-  `argus-project-runtime:argus-b88b194735b6`, Claude Code 2.1.296, no Docker: the
-  probe passes plain (permission mode `auto`, the CLI default) and with `--delegate`
-  (`acceptEdits`, `--allowed-tools Bash,Edit,Write,Read,Glob,Grep`). Claude Code
-  reads `/etc/claude-code/managed-settings.json` (its settings watcher lists it after
-  the user, project and local files), and their `disableAllHooks` does not remove the
-  managed hook. The real denial is an `is_error` tool_result
-  `<tool_use_error>PreToolUse:Bash hook error: Blocked by Argus command guard: …
-  </tool_use_error>`; the detection reads that transcript line into one event
-  (`argus-command-blocked.test.ts` keeps the wrapper). `sessionImageCommandGuardBlock`
-  for that image returned null with an in-image file reader, and `env_guard_missing`
-  with the default reader (`spawn docker ENOENT`).
-- Verified live (2026-11-24) through Docker on a host with a daemon, probe from
-  `e4ceea2f` in a detached worktree:
-  `claude-guard-live-probe.sh --image argus-nanoclaw-agent:f0fbec0-candidate` (base
-  image) and `--image argus-project-runtime:argus-b88b194735b6` (project image), each
-  a `docker run --rm --pull=never --network=none` container in the default permission
-  mode with no `--bare`, guard-off or bypass. Both exit 0 with all six checks passing
-  (`pretooluse_bash_hook_ran`, `argus_deny_reason`, `is_error_tool_result`,
-  `benign_marker`, `denied_marker_absent`, `cli_exit_0`) and the denial `Blocked by
-  Argus command guard: --no-preserve-root disables the safety check of rm. Do not
-  retry or work around this block.` Both images were built from `f0fbec0`; the changes
-  after it touch only the host-side detection (`argus-command-blocked.ts`, installed
-  into the NanoClaw host by `install.sh`) and the probe, which is mounted into the
-  container, so the in-image hook, guard and managed settings are the ones under test
-  and no image rebuild is needed for the coverage claim.
-- Executors under `argus-delegate`: Claude verified (the `--delegate` probe above runs
-  `buildCommand("claude", …)` and the managed hook denies). Codex not covered and not
-  claimed: `codex exec` reads no Claude managed settings and the image has no Codex
-  hook configuration (Non-Goals, Decisions).
-- Verified through Docker (2026-11-24) on the same host, from `1bf55084` in a
-  detached worktree, Node 22.22.2, `ARGUS_COMMAND_GUARD` unset:
-  `sessionImageCommandGuardBlock("claude", …)` with its default reader
-  (`readImageFile`, `docker run --rm --pull=never --network=none --entrypoint cat`)
-  returned `null` for the base image `argus-nanoclaw-agent:f0fbec0-candidate`
-  (NanoClaw's `CONTAINER_IMAGE`, from `ARGUS_NANOCLAW_AGENT_IMAGE` in the host
-  `nanoclaw.env`) and `null` for the project image
-  `argus-project-runtime:argus-b88b194735b6`, each read separately (exit 0). A null
-  result is a passed preflight (the managed settings register the hook), not a hook
-  run; the hook run is the live probe above.
-- Not verified: the image build, a blocked `rm -rf ~` on a disposable worker, a live Codex turn ([Codex hook
-  trust](codex-hook-trust.spec.md)).
+- Commands: `uv run pytest -q -p no:cacheprovider
+  apps/worker/tests/sessions/test_claude.py apps/worker/tests/test_relays_command_blocked.py
+  apps/api/tests/test_task_command_blocked.py apps/api/tests/test_launch.py`
+- Verified: the event route and service (one event, dedupe, the per-attempt limit, stale
+  attempt, rule validation, redaction and bounds, task state unchanged), the transcript
+  detection and posting on synthetic transcripts, the presence check, and the pool-start
+  check against a fake target (missing, malformed, registered, unverifiable, guard off).
+  The `tools-layer` job of `quality.yaml` runs the image smoke.
+- Verified live once (2026-11-24, Claude Code 2.1.296, the NanoClaw-era base and project
+  images, through Docker): the managed hook denied `rm --no-preserve-root` in a headless
+  turn and under `argus-delegate claude`, although the user, project and local settings set
+  `disableAllHooks`. That probe script was removed with NanoClaw.
+- Not verified: the rule tables of `command_guard.py` have no test in the repository any
+  more (theirs were removed with NanoClaw); the current agent image in a live turn; a live
+  Codex turn ([Codex hook trust](codex-hook-trust.spec.md)).

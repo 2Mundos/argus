@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-09
-updated: 2026-12-15
+updated: 2026-12-29
 ---
 
 # Structured Logging and Request Correlation Spec
@@ -46,7 +46,7 @@ Current gaps in the codebase:
 
 | Surface | Decision |
 | --- | --- |
-| **Entry points** | Covers REST API, MCP (`/mcp`), credential proxy, supervised background loops, built-in orchestrator (`orchestrator_builtin`), and native worker (`apps/worker`). Legacy NanoClaw (`integrations/nanoclaw/`) is out of scope while retiring under [native worker](native-worker.spec.md). |
+| **Entry points** | Covers REST API, MCP (`/mcp`), credential proxy, supervised background loops, built-in orchestrator (`orchestrator_builtin`), and native worker (`apps/worker`). |
 | **Engines** | Applies uniformly to Claude, Codex, Cursor, Copilot, Google (`agy`), Muse, custom, and local through `apps/worker`'s session adapters and relays. Raw engine stdout/stderr transcripts stay in [task live log](task-live-log.spec.md) and artifacts, never operational logs. |
 | **Contracts** | **No REST, MCP, dashboard, or OpenAPI contract changes.** `X-Request-ID` is an HTTP header only; no request/response JSON shapes change. The dashboard does not ship browser logs. |
 | **Operator control** | Controlled by `ARGUS_LOG_LEVEL` and `ARGUS_LOG_FORMAT` on the API and host-launched native worker (`deploy/argus` / `$ARGUS_HOME/worker.env`); no persisted state to roll back. |

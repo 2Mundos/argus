@@ -1,12 +1,8 @@
 # argus-worker
 
-Host-native Argus worker supervisor ([native worker spec](../../docs/specs/native-worker.spec.md),
-phases 3b–3c). It registers with Argus, claims one task at a time, runs the task agent
+Host-native Argus worker ([native worker spec](../../docs/specs/native-worker.spec.md)). It registers with Argus, claims one task at a time, runs the task agent
 in a locked-down Docker container and reports the outcome over the existing REST
 API. It imports nothing from `argus_api`; the wire models come from `argus-core`.
-
-Workspaces, checkpoints, relays and delivery (3d), and the launcher, dashboard
-and engines catalog (3e) are not part of this phase.
 
 ## Modules
 
@@ -18,7 +14,11 @@ and engines catalog (3e) are not part of this phase.
 | `proxy_ca.py` | fetches the credential proxy CA, stores it 0644, and builds the read-only mount |
 | `harness_probe.py`, `muse_shell_probe.py` | before registration: which of the Agy and Muse harnesses the agent image can run ([spec](../../docs/specs/native-worker.spec.md) 3.14) |
 | `attempt_dirs.py` | an attempt's scratch and cache directories, launch records, quarantine |
-| `loop.py` | the supervisor: attempt fencing, pause and resume, failover hooks |
+| `loop.py`, `hooks.py`, `delivery.py` | the claim loop: attempt fencing, pause and resume, failover, per-attempt hooks, delivery contract |
+| `supervisor.py` | `argus-worker supervisor`: runs and scales the workers of a host ([spec](../../docs/specs/host-worker-supervisor.spec.md)) |
+| `workspace/` | task checkout, checkpoint, recovery, inputs, retention |
+| `relays/` | live log, changes, usage, milestones, attachments, git bridge, stderr tail |
+| `integrations/` | MCP broker and Kubernetes route |
 | `sessions/base.py` | the `Session` protocol and `ScriptedSession`, a deterministic fake |
 | `sessions/claude.py`, `codex.py`, `bridge.py`, `cursor.py`, `agy.py`, `muse.py`, `paired.py` | engine adapters, Credential Proxy wiring (`wiring.py`), recorded-transcript failure/usage parsers (`failures.py`, `usage.py`), and opt-in `dsh` executor |
 
@@ -26,11 +26,11 @@ and engines catalog (3e) are not part of this phase.
 
 ```bash
 uv tool install ./apps/worker   # puts `argus-worker` on PATH
-argus worker setup --native     # runs it; see the Phase 4 runbook
+argus worker setup              # runs it; see the runbook
 ```
 
 Steps and the local agent image build:
-[native worker Phase 4 runbook](../../docs/runbooks/2026-12-09.native-worker-phase4.ref.md).
+[native worker runbook](../../docs/runbooks/2026-12-09.native-worker-phase4.ref.md).
 
 ## Configuration
 

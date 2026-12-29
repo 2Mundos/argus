@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-24
-updated: 2026-11-24
+updated: 2026-12-29
 ---
 
 # Forge integrations: repository credentials per project
@@ -30,8 +30,7 @@ from the account pool.
 
 # 2. Non-Goals
 
-- No change to what a worker can do with repository access: the OneCLI secrets,
-  the GitHub spelling alias, the preflight, `argus-gitea-api`,
+- No change to what a worker can do with repository access: the preflight, `argus-gitea-api`,
   `argus-github-api`, `repository:write` and [project code
   availability](project-code-availability.spec.md) keep their behaviour. Only
   where the token comes from changes.
@@ -68,7 +67,7 @@ rules of [integrations](integrations.spec.md) 3.1, with:
   `read_only`.
 
 Create requires that the project has a repository (its `repository_url`, else its
-entry in a pool's `nanoclaw.repositories` map, as [project code
+entry in a pool's `worker.repositories` map, as [project code
 availability](project-code-availability.spec.md) resolves it), else `422
 project_repository_missing`, and that `host` is that repository's host, else
 `422 forge_host_mismatch`. A second active forge integration in the project is
@@ -127,20 +126,17 @@ It runs in one write transaction and checks, in order:
    not block work until someone presses Validate.
 6. `secret_version`, when given, matches the row (`409 integration_changed`).
 
-There is no engine check: OneCLI injects repository access for every engine and
+There is no engine check: the credential proxy injects repository access for every engine and
 executor (Claude, Codex, Cursor, Copilot, Google, custom, local, dsh), as today.
 The response is `{integration_id, provider, host, username?, token,
 secret_version, config_version, access}`. Success records
 `task.integration_delivered` as integrations 3.6 does; errors carry fixed text.
 
-The NanoClaw channel calls this route where it requested the `repository` lease
-and applies the OneCLI secrets from its answer unchanged ([GitHub
+The attempt reaches the forge through the [credential proxy](credential-proxy.spec.md)
+3.3, which adds the credential on the wire ([GitHub
 repositories](github-repositories.spec.md) 3.3). Any error blocks the task before
 a model runs with `env_repository_unavailable` and an `error` naming the cause
-(for example `no forge integration for github.com in project argus`). Release
-still unassigns every repository secret when the task ends. The reconciled set of
-[worker lifecycle](worker-lifecycle.spec.md) is the engine and executor leases
-plus the attempt's repository credential.
+(for example `no forge integration for github.com in project argus`). The attempt's repository access ends with the task.
 
 A running attempt keeps the token it was given; rotation and revocation take
 effect at the next attempt. As for every integration, removing access in Argus
@@ -239,30 +235,23 @@ tile's mention of them, and shows the moved accounts of 3.6.
 - `apps/dashboard`: forge form and row in Integrations; repository access line in
   task detail; Accounts without forge providers, with the moved-accounts list;
   `accountProviders.ts` and `usage.ts` without forge exceptions.
-- `integrations/nanoclaw`: `argus-accounts.ts` and `argus.ts` request the
-  repository credential from the new route; the reconciled lease set.
+- `apps/worker`: requests the attempt's repository access (`loop.py`, `hooks.py`).
 - Specs that follow it: [integrations](integrations.spec.md) (three kinds, the
   selection exception), [GitHub repositories](github-repositories.spec.md),
   [worker lifecycle](worker-lifecycle.spec.md) repository credentials, [account
   selection](account-selection.spec.md) eligibility, [project code
   availability](project-code-availability.spec.md) and [failure
   classes](failure-classes.spec.md) (credential wording).
-- Rollout: deploy the API and the NanoClaw channel together (an old channel asks
-  for a `repository` lease that no longer exists and blocks with
-  `env_repository_unavailable`); check Integrations for every repository-backed
-  project after the first start.
 
 ## Verification boundary
 
 - Commands:
   - `uv run pytest -q apps/api/tests/test_forge_integrations.py apps/api/tests/test_task_delivery.py apps/api/tests/test_accounts.py`
   - `pnpm --filter dashboard exec vitest run src/views/Integrations.test.tsx src/views/TaskIntegrations.test.tsx src/views/Accounts.test.tsx src/views/AccountActions.test.tsx`
-  - `integrations/nanoclaw/provision.sh check` (the channel's vitest list, including
-    `argus-accounts.test.ts`).
 - Verified: create rules, validation against a fake forge, delivery binding and
   refusals, forge ids refused as selections, PR reads not crossing hosts, the
   start-up move (copy, re-run, unmatched project, accounts disabled, leases
-  released), the account refusals, the channel's route call and its blocks, and
+  released), the account refusals, the worker's route call and its blocks, and
   the dashboard forms, all with fakes.
 - Not verified: a real Gitea or GitHub token, the start-up move on the preview
   install's data, a worker attempt through the new route on a real node, the

@@ -1,88 +1,23 @@
 # Runbook — prove the Codex internal sandbox with the candidate policies
 
-> **WIP / CANDIDATE.** Per-worker opt-in **is implemented** (step 7), but the policies **have not been
-> loaded or tested at runtime** and **nothing here authorizes deploy or activation**. Turn the pool on only after
-> `ALL-AS-EXPECTED` from step 3 on the image that will be used. **Current state:** the probe with the v1 (enforce) profile failed the
-> positive check (`bwrap: Failed to make / slave`, kernel: `flags="rw, silent, rslave"`); the v2 profile fixes the rule but
-> **has still not been loaded or tested**. Nothing has passed at runtime. Contract: [spec](../../../docs/specs/codex-sandbox-profile.spec.md).
+> **CANDIDATE.** The worker applies these policies ([spec](../../../docs/specs/codex-sandbox-profile.spec.md)),
+> but they **have not passed a runtime test**. The v1 profile failed the positive check
+> (`bwrap: Failed to make / slave`, kernel: `flags="rw, silent, rslave"`); v2 fixes the rule
+> and has no recorded probe. Rely on it only after `ALL-AS-EXPECTED` from step 3 on the image
+> that will be used.
 
-The operator runs this (needs sudo; the agent session does not have it: `sudo -n` →
-"interactive authentication is required"). **Nothing below was run by the agent except the
-unified runner's offline / deterministic steps** (and the pure unit tests). Steps that need
-root/Docker remain pending. Measured on this worker (2026-11-29): uid 1000, CapEff
-`0000000000000000`, NoNewPrivs 1, Seccomp 2, apparmor `docker-default (enforce)`, no
-`bwrap`, no `docker`, no `apparmor_parser`, `unshare -U` denied, codex-cli 0.162.1, image
-digest unknown → unified acceptance **BLOCKED** (exit 3) for the runtime layer; offline
-deterministic receipt names its check ids (including `isolation-rule-agreement`,
-`provider-source` pending without `--runner-root`, `profiles-match-provenance`) and
-leaves runtime rows `pending` / `null`. Live runtime layer remains BLOCKED; profile
-v2 has never been loaded. On a non-offline run with `codex` + `bun` present,
-`hook-trust-e2e` (local-runtime) can still pass without proving the profile or
-installed provider; a denial failure there is a **`failed`** receipt. That receipt
-does **not** authorize deploy or activation.
+The operator runs this; steps 1, 4 and 6 need root. The last receipt (2026-11-29) is in
+[the report](../../../docs/reports/2026-11-29.codex-security-acceptance.ref.md): offline checks only,
+runtime layer blocked.
 
-Run from the Argus repo root (or `packages/worker-tools/security/` for the detail scripts).
-Image example: `argus-nanoclaw-agent:radar-74b160e-deadline7200`. No `--privileged`, no
-`SYS_ADMIN`, no global sysctl, no `unconfined`, no Docker restart.
+Run from the Argus repo root (or `packages/worker-tools/security/` for the detail scripts). No
+`--privileged`, no `SYS_ADMIN`, no global sysctl, no `unconfined`, no Docker restart.
 
-## 0. Unified acceptance runner (single entry point)
+## 0. Unified acceptance runner
 
-One command wraps the offline profile checks, the sandbox probe, the worktree
-`hook-trust-e2e` (local-runtime), and the installed-provider + trusted-hook proof.
-Prefer this over running the pieces by hand.
-
-```bash
-# Deterministic layer only (CI-safe; does not prove runtime safety):
-make codex-security-acceptance ARGS="--offline --out /tmp/codex-security-acceptance.json"
-
-# Full operator run (after privileged prerequisites below). Never pass the live /app:
-# --image is a docker reference; --image-digest is the pinned sha256 (not interchangeable).
-make codex-security-acceptance ARGS="--runner-root /path/to/nanoclaw/container/agent-runner \
-  --image argus-nanoclaw-agent:radar-74b160e-deadline7200 \
-  --image-digest sha256:<64-hex> --out /tmp/codex-security-acceptance.json"
-```
-
-**Checks scheduled by this runner:**
-
-| id | layer | when it runs | failure meaning |
-| --- | --- | --- | --- |
-| deterministic suite | deterministic | always (some rows `pending` without tools / `--runner-root`) | unit/offline only |
-| `hook-trust-e2e` | local-runtime | non-offline **and** `codex` + `bun` on PATH | denial / pass failure → **`failed` receipt**, not a warning; proves the worktree guard against a real `codex app-server`, **not** the installed provider and **not** the profile |
-| `sandbox-probe` | runtime | non-offline, measured isolation, docker, `--image` + `--image-digest` | profile / probe failure |
-| `installed-provider-e2e` | runtime | non-offline, measured isolation, `--runner-root` + digest | installed provider proof failure |
-
-`--offline`, or missing `codex`/`bun`, leaves `hook-trust-e2e` `pending` with the
-operator action to install those tools and re-run without `--offline`.
-
-**Operator sequence for a live (non-offline) pass:**
-
-1. Install and load AppArmor profile v2 on the Docker host (step 1).
-2. Prepare a disposable workspace (step 2) and confirm `docker` / `bwrap` / `apparmor_parser`
-   are on PATH inside the measured environment that will run the acceptance process
-   (typically the profiled agent / probe path, not an unconfined laptop shell claiming flags).
-3. Either let `acceptance.py` drive `scripts/probe.sh` via docker, or run step 3 manually
-   until `ALL-AS-EXPECTED`. The runner schedules the sandbox probe only when **both**
-   `--image REF` and `--image-digest sha256:…` are given and docker is present; before
-   `docker run` it observes
-   `docker image inspect --format '{{json .RepoDigests}}' REF` and requires the digest
-   to appear there. A provenance mismatch is `failed` (probe not run), never a pass.
-   Missing `--image` leaves the probe `pending` with that operator action.
-4. Re-run `make codex-security-acceptance` with `--runner-root` (installed
-   `container/agent-runner`, never `/app`), `--image REF`, and `--image-digest sha256:…`.
-5. Keep step 0 offline checks green in CI (`--offline`); they never claim runtime safety.
-   Deterministic checks also include `provider-source` (no hook/sandbox bypass strings;
-   needs `--runner-root`) and `profiles-match-provenance` (profile file sha256 vs
-   `PROVENANCE.md`); a mismatch is `failed`.
-6. On any host with `codex` and `bun`, a non-offline run also executes `hook-trust-e2e`
-   (`bun tests/e2e/codex-hook-trust-e2e.ts`). Treat a denial failure there as a
-   **`failed` receipt**, not a soft warning; it is local-runtime evidence only.
-
-Receipt shape: `status` is `passed` | `failed` | `blocked`; runtime fields
-(`sandboxProbe`, `installedProviderE2e`, `hookTrustE2e`) are `null` when not executed,
-else `{status, detail}`; `pending` names the live checks that did not run and the
-operator action for each. Exit: 0 passed, 1 failed, 2 usage, 3 blocked.
-
-Detail scripts below remain the authoritative procedure for each piece the runner shells out to.
+`make codex-security-acceptance` (`acceptance.py`) **does not run today**: it still looks for the
+removed `integrations/nanoclaw` and exits 2, also with `--offline`. Until it is ported to the
+native worker, use steps 1 to 3 and the offline checks at the end.
 
 ## 1. Install and load the profile (root)
 ```bash
@@ -105,7 +40,7 @@ sudo aa-status | grep -n argus-codex-worker       # "enforce"; if it shows under
 ```bash
 export PROBE=$(mktemp -d "${TMPDIR:-$HOME/.hermes/cache/scratch}/argus-codex-probe.XXXXXX")
 mkdir -p "$PROBE/ws" "$PROBE/other" && chmod 0777 "$PROBE/ws" "$PROBE/other"
-export IMG=argus-nanoclaw-agent:radar-74b160e-deadline7200
+export IMG=<the worker agent image, for example argus-worker-agent:dev>
 ```
 
 ## 3. Run the probe (disposable container, no network, caps ALL dropped, no-new-privileges)
@@ -166,75 +101,28 @@ docker ps -a --format '{{.Names}}' | xargs -r docker inspect --format '{{.Name}}
 sudo apparmor_parser -R /etc/apparmor.d/argus-codex-worker && sudo rm /etc/apparmor.d/argus-codex-worker
 ```
 
-## 7. Per-pool profile — only after step 3 (default on)
+## 7. How the worker applies it
 
-`ARGUS_CODEX_SANDBOX_PROFILE` in the pool `env` (nothing global). **Default on:** missing/blank =
-`codex-bwrap`. Values: `codex-bwrap` | `off` (escape hatch). Applies only to the **agent** container of the
-native **`codex`** provider; gateways/auxiliaries, other providers and delegated Codex (`argus-delegate`)
-do not get it. `nanoclaw-sandbox` (internal daemon) **requires** `off` (on is refused).
+`argus worker setup` writes `ARGUS_WORKER_CODEX_BWRAP=1` and `ARGUS_WORKER_SECCOMP` when the
+installed release's seccomp file validates; otherwise the reason is in
+`$ARGUS_HOME/worker.codex-refusal` and Codex stays refused. `ARGUS_WORKER_APPARMOR` names the
+AppArmor profile (default `argus-codex-worker`). Only containers of the Codex harness get them. A
+profile that is not loaded fails the container start; there is no fallback, and the worker does
+not check that a loaded profile enforces, so check it yourself:
 
-**a) Install the artifacts in the checkout (no root, idempotent; what `provision.sh` already runs):**
 ```bash
-integrations/nanoclaw/install.sh /path/to/nanoclaw-checkout    # copies the driver and seccomp JSON to <checkout>/security/
-(cd /path/to/nanoclaw-checkout && pnpm run build)               # the host runs dist/
+sudo aa-status | grep -n argus-codex-worker          # loaded, under "enforce"
+docker info --format '{{json .SecurityOptions}}'     # necessary, not sufficient
 ```
 
-**b) Preflight (the code does this itself; these are the manual equivalents):**
+**Do not** use arbitrary `security_opt`, `unconfined`, `--privileged` or `SYS_ADMIN`.
+
+## 8. Codex hook trust
+
+Independent of the profile; see the [spec](../../../docs/specs/codex-hook-trust.spec.md).
+
+## Offline checks
+
 ```bash
-sudo aa-status | grep -n argus-codex-worker                        # profile loaded, under "enforce"
-docker info --format '{{json .SecurityOptions}}'                   # name=apparmor and name=seccomp… (necessary, NOT sufficient)
-jq -e '.defaultAction=="SCMP_ACT_ERRNO"' /path/to/nanoclaw-checkout/security/argus-codex-worker.seccomp.json
-```
-`docker info` only says AppArmor exists; it does not prove the profile is loaded or in enforce. So before each
-`docker create` of an opted-in agent (30 s cache per image), the driver runs **one disposable container on the same daemon** with the
-agent image and flags, `--network none --read-only --pull=never`, no mounts, no env, no credentials, and reads
-`/proc/self/attr/current` and `/proc/self/status`. It requires `argus-codex-worker (enforce)`, `NoNewPrivs: 1`, `Seccomp: 2` and zeroed
-`CapEff`; `complain`, `unconfined`, another profile, unloaded profile (runc `change_onexec … label not found`) or probe failure
-**refuse** the spawn (denied, no fallback). Limit: proves state at probe time, not across the session. An existing session
-container is adopted only if `docker inspect` (only `SecurityOpt`, `CapDrop`, `CapAdd`, `Privileged`,
-`AppArmorProfile`, `Init`) shows exactly the profile, seccomp identical to the installed JSON and `cap-drop ALL`; otherwise it is refused and
-**not touched**. Without root the profile cannot be loaded; in that case **do not turn it on**.
-
-**c) Set on explicitly (optional — already the default) or turn a pool off:**
-```bash
-# explicit on (redundant with the default):
-curl -fsS -X PATCH "$ARGUS_URL/api/pools/<pool>" -H "Authorization: Bearer $ARGUS_ADMIN_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"expected_version":"<pool.version>","env":{"ARGUS_CODEX_SANDBOX_PROFILE":"codex-bwrap"}}'
-# off (architectures that cannot enforce, e.g. inner Docker):
-curl -fsS -X PATCH "$ARGUS_URL/api/pools/<pool>" -H "Authorization: Bearer $ARGUS_ADMIN_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"expected_version":"<pool.version>","env":{"ARGUS_CODEX_SANDBOX_PROFILE":"off"}}'
-```
-Unknown value (`true`, `unconfined`, `CODEX-BWRAP`…): the host refuses to start (`entrypoint.sh`, exit 78) and,
-if spawn is reached, the spawn is denied. There is no fallback to `unconfined`.
-
-**d) Remove the key from env:** `"env":{"ARGUS_CODEX_SANDBOX_PROFILE":null}` on the same `PATCH`; new hosts
-return to **default on** (`codex-bwrap`). Already-created agent containers only change when recreated.
-Unload AppArmor (step 6) only after no dependent container remains.
-
-**Do not:** arbitrary `security_opt`, `unconfined`, `--privileged`, `SYS_ADMIN`, enable outside the Codex provider,
-or recycle live workers as part of this.
-
-## 8. Codex hook trust (no bypass)
-
-The engines overlay removes Codex's hook-trust bypass and trusts only the guard and memory hooks
-([spec](../../../docs/specs/codex-hook-trust.spec.md)). It is independent of the profile above.
-The unified runner (step 0) schedules the installed-provider e2e for this proof when isolation
-measures clean; until then it stays `pending` / `blocked`.
-
-- **Activate:** reapply the engines overlay (`provision.sh` with `ARGUS_NANOCLAW_ENGINES=1`, or
-  `engines/install-engines.sh <checkout>`), rebuild the agent image if it lacks
-  `/usr/local/lib/argus/command_guard.py`, then recreate the agent containers. A live Codex turn is
-  unverified: run one disposable task first. A refusal is logged by the runner as `Codex hook trust: …`.
-- **Check:** `grep -E -- '--dangerously-bypass-hook-trust|bypass_hook_trust'
-  <checkout>/container/agent-runner/src/providers/codex-app-server.ts` prints nothing.
-- **Roll back:** revert the change, then reinstall the engines the same way and recreate the agent
-  containers. Do not hand-edit the installed provider.
-
-## Offline-only detail (also under step 0 `--offline`)
-```bash
-cd packages/worker-tools/security
-scripts/validate-offline.sh
-scripts/verify-install.sh /path/to/nanoclaw-git-checkout   # disposable fixture: install.sh twice + tsc + driver tests
+packages/worker-tools/security/scripts/validate-offline.sh
 ```

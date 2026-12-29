@@ -23,4 +23,4 @@ deploy/worker-agent/engines/probe-argus-delivery.sh --from-base argus-worker-age
 `build.sh` stages a flat context from `packages/worker-tools/` and the install scripts
 in `deploy/worker-agent/engines/` (pins: `deploy/worker-agent/engines/engine-pins.sh`), then runs
 `docker build`. The launcher expects the tag `<registry>/argus-worker-agent:<ARGUS_VERSION>`
-(see the [Phase 4 runbook](../../docs/runbooks/2026-12-09.native-worker-phase4.ref.md)). CI (`worker-agent` job in `.github/workflows/quality.yaml`) builds and probes it.
+(see the [native worker runbook](../../docs/runbooks/2026-12-09.native-worker-phase4.ref.md)). CI (`worker-agent` job in `.github/workflows/quality.yaml`) builds and probes it.

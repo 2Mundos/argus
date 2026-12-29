@@ -18,19 +18,12 @@ or the network. Design: [engine transcript replay](../../../../docs/drafts/2026-
 | `agy/failure-auth` | Real pinned `agy 1.6.1` stream-json and stderr capture against a local mock Gemini 401 `UNAUTHENTICATED` response. |
 
 The three Claude failures come from disposable runs of the candidate image, not Argus
-task attempts. `transcripts.test.ts` replays every committed case. A case without
+task attempts. `scripts/test_derive_transcript.py` replays every committed case. A case without
 `events.jsonl` derives from zero events and must have `stderr.txt`.
 
-**No Copilot recordings are committed.** `copilot/success` and `copilot/auth-rejected`
-are listed as not recorded in `transcripts.test.ts`, which fails if either directory
-appears without being removed from that list. The Copilot route is implemented but
-gated: `integrations/nanoclaw/argus-copilot-stub.ts` gives the worker its sentinel token
-and injects the Copilot endpoints only when every Copilot generic secret is assigned to
-the agent group, and `argus-delegate copilot` otherwise exits 78 (`auth_missing`).
-Whether an account is assigned in any given deployment is not verified by this
-repository. The only Copilot evidence here is `fixtures/copilot-cli/probe-1.0.105.json`,
-a probe of CLI 1.0.105 failure signals, not a transcript. Obtaining real Copilot
-recordings is tracked by task cfc28599.
+**No Copilot recordings are committed**, and no worker runs Copilot. The only evidence here is
+`fixtures/copilot-cli/probe-1.0.105.json`, a probe of CLI 1.0.105 failure signals, not a
+transcript.
 
 Still to record: Claude session limit, Codex usage limit and success, Copilot success
 and auth-rejected (see above), and the custom and local bridge errors (OpenRouter
@@ -112,10 +105,8 @@ they must come from real engine output, not hand-written strings.
 - **Text engines:** for `copilot` the recorder writes `stdout.txt` and never parses a
   line as JSON.
 - **expected.json** is drafted by `scripts/derive_transcript.py`, which uses the
-  `argus_worker` parsers (`--derive worker`, the default; claude, codex, cursor,
-  agy, including `sessionTail.failure`). `--derive nanoclaw` uses
-  `transcripts-derive.ts` (needs `bun`); it is the only path for `copilot`,
-  which has no Python port.
+  `argus_worker` parsers (claude, codex, cursor,
+  agy, including `sessionTail.failure`).
 - **Review:** a person checks the redaction and the expected values before
   committing.
 

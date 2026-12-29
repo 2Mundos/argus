@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-05
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 
 # Test hygiene checks
@@ -38,10 +38,8 @@ Scanned: `apps/api`, `packages/core`, `scripts`. Each hit names its rule:
 
 ## 3.2 TS/JS rules (line scan)
 
-Scanned: `*.test.ts`, `*.test.tsx`, `*.test.mjs` under `integrations/nanoclaw` and
-`apps/dashboard/src`: fixed-delay `setTimeout(resolve, N)` waits (a zero delay is
-fine) and `timeout:` / `retry:` options. `argus-test-until.ts` is the one
-sanctioned wait helper.
+Scanned: `*.test.ts`, `*.test.tsx`, `*.test.mjs` under `apps/dashboard/src` (`scripts/check_tests.py`): fixed-delay `setTimeout(resolve, N)` waits (a zero delay is
+fine) and `timeout:` / `retry:` options. 
 
 ## 3.3 Exceptions
 

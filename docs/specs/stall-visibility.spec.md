@@ -1,7 +1,7 @@
 ---
-status: implemented
+status: partial
 created: 2026-10-24
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 
 # Stall visibility
@@ -13,7 +13,7 @@ container has exited, or that has gone silent for hours, keeps its lease alive
 through heartbeats and never appears in the inbox. This spec makes those stalls
 visible and explainable:
 
-1. The NanoClaw channel fails an attempt when its session container vanishes
+1. The worker fails an attempt when its session container vanishes
    without a reply (`session_lost`).
 2. Argus flags a claimed task that has had no signal for 20 minutes as quiet
    (inbox row, worker rail, `task.quiet` event). Quiet never expires the task.
@@ -28,8 +28,7 @@ visible and explainable:
 
 # 2. Non-Goals
 
-- No absolute session ceiling: NanoClaw's stays removed
-  ([worker lifecycle](worker-lifecycle.spec.md) 3.8). Only silence ends an attempt
+- No absolute session ceiling ([worker lifecycle](worker-lifecycle.spec.md) 3.8). Only silence ends an attempt
   (3.6), never how long it has run.
 - No change to lease TTL, heartbeat interval, attempt timeout, or `lost` rules.
 - No new rule for paused claims here: a claim paused in place
@@ -44,30 +43,16 @@ visible and explainable:
 
 ## 3.1 Session-lost fail-fast (channel)
 
-While a claimed task is injected (`sessionCarriesTask`), each heartbeat tick
-lists the group's session containers. Once a container has been seen, if none
-remain for 90 s and no reply has arrived, and the channel is not mid-recycle or
-mid-resend, the channel:
-
-- inspects the last known container for its exit code and takes the last 40 log
-  lines (at most 2 KiB, redacted like the live log);
-- `POST /tasks/{id}/fail` with `reason: "session_lost"` and an error naming the
-  container, exit code and a short log excerpt (repeated on each heartbeat while
-  a transient error keeps the lease held, never after a `409`; Argus applies the automatic resume rule
-  of [failure classes](failure-classes.spec.md) 3.2);
-- finishes the task (same cleanup as any other fail).
-
+The worker watches its one container: `docker wait` or the engine session tells it that
+the session ended, and each heartbeat inspects the container. When it stays gone for 90 s
+(`SESSION_GONE_S`) with no reply, the worker fails the task with reason `session_lost`
+and an error naming the exit code and a short redacted log excerpt, under the rule of
+[failure classes](failure-classes.spec.md) 3.2. Argus applies the automatic resume rule.
 A quiet container that is still running is never failed this way.
-
-The native worker watches its one container instead of a group listing: `docker wait`
-or the engine session tells it that the session ended, and it reports `session_lost`
-under the rule of [failure classes](failure-classes.spec.md) 3.2.
 
 ## 3.2 Activity and quiet (control plane)
 
-- Each heartbeat lease may carry optional `activity_at` (ISO UTC). The channel
-  sets it to the newest of: the NanoClaw session heartbeat file mtime, the
-  delegate log relay's last line, the last progress it sent. The server clamps
+- Each heartbeat lease may carry optional `activity_at` (ISO UTC). The server clamps
   it to `<= tx.now` and never moves it backwards. A newer `activity_at`, a
   progress post, or a live-log post clears `quiet_at`.
 - Columns `tasks.activity_at` and `tasks.quiet_at` (nullable). Migration `0045`.
@@ -152,15 +137,14 @@ Incident (2026-10): hosts kept heartbeating while their instance directories had
 been deleted, so sessions never started and each claim sat quiet until
 `stalled` spent an attempt.
 
-- Channel: `RuntimeHooks.workspaceState()` (optional) stats the Argus agent group
-  directory on the host: a directory is `ok`, `ENOENT` is `missing`, any other
+- Worker (not built, see Open items): stat the attempt's group directory on the host: a directory is `ok`, `ENOENT` is `missing`, any other
   error, or no answer within 5 s, is `unknown`. While a task is claimed, each
   heartbeat lease carries an optional `observation`:
   `{workspace: ok|missing|unknown, session: running|gone|unknown,
   delegate: active|silent|unknown}`. `session` is what the 3.1 watch saw
   (`unknown` when listing fails, before the first container, or mid-recycle).
   `delegate` is `active` when the newest `activity_at` source (3.2) is under
-  5 min old, `silent` when older, `unknown` when no source answered. The native worker
+  5 min old, `silent` when older, `unknown` when no source answered. The worker
   sends `session` only, from `docker inspect` of its container (`unknown` when Docker
   does not answer within 5 s); the other two stay `unknown`.
 - Server: each part is a closed enum (`422` otherwise); unknown keys are
@@ -176,9 +160,9 @@ been deleted, so sessions never started and each claim sat quiet until
   `observation_at`; inbox quiet rows carry `stall_cause`; a `stalled` expiry
   error, or any expiry with a known cause, ends with `stall cause: <cause>`.
 - `env_workspace_missing` (class `environment`, [failure classes](failure-classes.spec.md)
-  3.3): when the channel sees `workspace: missing` for 90 s (the 3.1 grace) while
-  the task is injected and no recycle or resend is in progress, it blocks the
-  attempt with that reason and an error naming the probed directory (not its
+  3.3): when a worker reports `workspace: missing` for 90 s (the 3.1 grace) while
+  the task is injected and no recycle or resend is in progress, the
+  attempt is blocked with that reason and an error naming the probed directory (not its
   path). No attempt is spent; the continuation and WIP are kept; the task shows
   in the inbox. It never stops or recycles a session, and never acts while the
   delegate is `active`.
@@ -190,6 +174,13 @@ been deleted, so sessions never started and each claim sat quiet until
   delegate is never touched.
 
 # 4. Open Questions
+
+## Open items
+
+- **The worker sends no `activity_at`.** Its live-log and progress posts are the only
+  signals of 3.2, so a delegate that prints nothing reads as quiet.
+- **The worker sends no `workspace` or `delegate` observation.** `stall_cause` can only be
+  `session_gone` or `unknown`, and `env_workspace_missing` (3.7) is never reported.
 
 - Should a final `failed` task with `reason=session_lost` also land in the inbox
   for a short window, or is Fleet enough? Fleet now reports dead-session recovery
@@ -209,11 +200,10 @@ been deleted, so sessions never started and each claim sat quiet until
   and [MCP operations](mcp-operations.spec.md) 3.2.
 - Migration `0045` (3.2) and `0050` (3.7); heartbeat, reaper, expiry, inbox, agent views, fleet
   classifier; `make openapi`.
-- NanoClaw channel watchdog + `activity_at` on heartbeat; dashboard Inbox and
+- The worker's container watch and `session` observation (`loop.py`); dashboard Inbox and
   WorkersSidebar; tests for each layer.
-- 3.7: `LeaseObservation` on the heartbeat, `stall_cause` in events, inbox and
-  errors, `env_workspace_missing`, the channel workspace probe and its test
-  (`argus-stall-causes.test.ts`).
+- 3.7: `LeaseObservation` on the heartbeat, `stall_cause` in events, inbox and errors, and
+  the `env_workspace_missing` reason.
 - Single-task read (`TaskRead`) exposes the quiet fields on `GET /api/tasks/{id}`;
   the dashboard Activity panel renders the same stall sentence as the Inbox quiet
   row. No migration: all fields are derived from `tasks.quiet_at`,
@@ -224,7 +214,7 @@ been deleted, so sessions never started and each claim sat quiet until
 
 - Commands:
   - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_stall_visibility.py apps/api/tests/test_stall_causes.py apps/api/tests/test_task_read_stall.py`
-  - `integrations/nanoclaw/argus-stall-causes.test.ts` covers the channel workspace probe; it runs through `integrations/nanoclaw/provision.sh check` in a NanoClaw checkout.
+- `uv run pytest -q -p no:cacheprovider apps/worker/tests/test_loop.py`
   - `pnpm --filter @argus/dashboard test` runs the dashboard suite.
-- Verified: unit and fixture level. The API tests derive stall state from stored timestamps with a fake clock; the channel test uses a fake Docker/probe.
+- Verified: unit and fixture level. The API tests derive stall state from stored timestamps with a fake clock; the worker tests use a fake Docker.
 - Not verified: stall causes against real stalled harness CLIs or a real Docker daemon, the dashboard in a real browser, and any production node.

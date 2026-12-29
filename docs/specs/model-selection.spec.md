@@ -1,14 +1,14 @@
 ---
 status: implemented
 created: 2026-10-17
-updated: 2026-11-18
+updated: 2026-12-29
 ---
 
 # Preferred models
 
 # 1. Purpose and Scope
 
-Separate NanoClaw harness models from delegated implementation models. A JSON
+Separate harness models from delegated implementation models. A JSON
 policy chooses ordered model chains per provider/executor, with immutable
 content-derived revisions and attempt evidence. No deployment is performed.
 
@@ -48,9 +48,7 @@ account and reports `model` with `model_source` (`cli`, `account`, `policy`,
 the harness chain and sits between `--model` and the account model for the
 pinned executor, also with no chain.
 
-At each claim, the channel applies the harness selection before injecting work,
-using the existing NanoClaw model setting, killing stale session containers when
-it changes. Task failures advance the harness chain (bounded at the last model);
+At each claim, the worker applies the harness selection before the first turn. Task failures advance the harness chain (bounded at the last model);
 review rejection also advances it. Questions/account exhaustion alone do not.
 The harness chain used is the one of the engine the leased account selected
 (global account priority, [account selection](account-selection.spec.md)); a
@@ -89,8 +87,7 @@ token), `set_model_policy` and `reset_model_policy` (admin only; `PUT`/`DELETE`)
 naming the problem (`invalid model chain: implementation.codex`) and otherwise
 atomically writes `data/model-policy.json`. `DELETE /api/models` (admin) removes it,
 restoring the defaults. Precedence is `ARGUS_MODEL_POLICY`, then the file, then the
-defaults; when the env var is set it wins and the response says so. The NanoClaw
-host reads the file named by `ARGUS_MODEL_POLICY_PATH`. The API checks the shape of
+defaults; when the env var is set it wins and the response says so. The API checks the shape of
 a model ID only, never its availability. The revision is computed identically by
 the API and `model-policy.mjs`; `model-policy.fixture.json` is read by both test
 suites. The Settings tab edits chains through these routes (and through
@@ -110,9 +107,7 @@ Fallback runs may see partial workspace edits, so callers must review the diff.
 
 # 6. Implementation Consequences
 
-Install the shared policy module into both host and agent image, rebuild both
-through the existing provisioning flow, and recreate instances to change pool
-env. Attempt artifacts remain available through existing task artifact APIs.
+The policy module ships in the agent image. Attempt artifacts remain available through existing task artifact APIs.
 See [operator instructions](../runbooks/2026-10-17.model-selection.ref.md).
 
 ## Verification boundary
@@ -120,7 +115,7 @@ See [operator instructions](../runbooks/2026-10-17.model-selection.ref.md).
 - Commands:
   - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_model_policy.py`
   - `pnpm --dir apps/dashboard test` (includes `views/ModelPreferences.test.tsx`)
-  - `node --test integrations/nanoclaw/argus-models.test.mjs packages/worker-tools/engines/model-policy.test.mjs`
+  - `node --test packages/worker-tools/engines/model-policy.test.mjs`
   - `make test` runs the whole Python and Node suite.
 - Verified: unit and fixture level only: the policy service and routes against an in-memory database, and `model-policy.mjs` against the shared `model-policy.fixture.json`.
-- Not verified: model selection by real harness CLIs and real inference; the provisioning flow and recreated instances in [operator instructions](../runbooks/2026-10-17.model-selection.ref.md) on a real node; production.
+- Not verified: model selection by real harness CLIs and real inference; the steps in [operator instructions](../runbooks/2026-10-17.model-selection.ref.md) on a real node; production.

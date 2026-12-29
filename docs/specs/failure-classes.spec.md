@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-10-24
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 
 # Failure classes
@@ -16,7 +16,7 @@ said the task cannot be done is asked again twice. Production data (2026-10-16
 to 2026-10-24, [worker efficiency](../drafts/2026-10-24.worker-efficiency.draft.md)
 P6 and the preflight half of P2): about 20 failures reported "no checkout in
 /workspace" and were retried into the same empty workspace, and an outer `catch`
-in the NanoClaw channel (since retired, [native worker](native-worker.spec.md))
+in the worker (since retired, [native worker](native-worker.spec.md))
 reported every error after the account step as "repository credential
 unavailable".
 
@@ -143,10 +143,8 @@ class (`by_class`).
   with `failures` and `attempt` unchanged, and the cursor moves to the next
   alternative. With no alternative left the task blocks as
   `execution_chain_exhausted` (not failed) until an account is marked available.
-- **An agy 401 is not an expired login.** NanoClaw's `agy` provider (Google
-  accounts) reports a 401 as `providerFailure {provider: "agy", kind: "auth_expired"}`.
-  The vault copy of the Google token may only be stale, so it is no evidence against
-  the account. The native worker (`_recover_agy_auth` in `sessions/engine.py`) forces
+- **An agy 401 is not an expired login.** The Google token
+  in use may only be stale, so a 401 is no evidence against the account. The worker (`_recover_agy_auth` in `sessions/engine.py`) forces
   one credential refresh and sends the turn again
   ([Google accounts](google-accounts.spec.md), "Mid-lease credential refresh"). When
   that does not yield a usable credential, the attempt ends with the fixed text
@@ -345,7 +343,7 @@ no attempt is spent.
 | The project's forge credential is leased for the attempt, and the lease is for this repository (3.3.1) | `env_repository_unavailable` |
 | The repository answers a read through the credential proxy (3.3.1) | `env_repository_unreachable` |
 | For a task with `repository:write`, the forge does not refuse a push (3.3.1) | `env_repository_unavailable` |
-| The task workspace has a place: the agent group dir is known and the task has a repository URL | `env_workspace_unconfigured` |
+| The task workspace has a place: the attempt's group directory is known and the task has a repository URL | `env_workspace_unconfigured` |
 | The task workspace can be created and read (no `EACCES`, `EPERM` or `EROFS`) | `env_workspace_permission` |
 | The task workspace is a real directory under the workspaces root and a git repository | `env_workspace_invalid` |
 | Its `origin` is the task's repository URL, without credentials (a GitHub owner and repository may differ in letter case only) | `env_workspace_remote_mismatch` |
@@ -408,7 +406,7 @@ container or model starts for its steps:
   task it proves push permission on the repository, not on one branch: branch protection
   still answers at the push.
 
-- `env_workspace_missing` is reserved for an agent group directory that stays
+- `env_workspace_missing` is reserved for an attempt group directory that stays
   missing for 90 s while the task is claimed ([stall visibility](stall-visibility.spec.md)
   3.7). The native worker sends no workspace observation, so nothing blocks with it
   (Open items).
@@ -437,13 +435,12 @@ container or model starts for its steps:
 runs: the native worker probes no executor before the session. It runs the delegate's own
 pre-run gates (credential present for that executor, CLI installed: `--version`), then asks
 the provider once whether it accepts the credential: one authenticated `GET .../models`
-(a metadata list, no prompt, no model run), sent through the gateway proxy the environment
-names (`HTTPS_PROXY`, CONNECT, the gateway's CA; a `NO_PROXY` host goes direct), 10 s
+(a metadata list, no prompt, no model run), sent through the credential proxy the environment
+names (`HTTPS_PROXY`, CONNECT, the proxy's CA; a `NO_PROXY` host goes direct), 10 s
 limit, no redirect followed, body discarded unread. An HTTPS request travels in TLS inside
 the CONNECT tunnel; it never dials the provider itself, where only the placeholder would
 reach it. The proxy URL's userinfo goes to the proxy as Basic `Proxy-Authorization` on the
-CONNECT (and on a proxied plain-HTTP GET): the gateway injects only into an authenticated
-CONNECT and splices an anonymous one, whose provider then sees the placeholder and answers
+CONNECT (and on a proxied plain-HTTP GET): the proxy injects only into an authenticated CONNECT and splices an anonymous one, whose provider then sees the placeholder and answers
 401. The credential goes only into that request's header; it is never printed, logged or
 reported, and no `auth.json` is read. It exits 0 (proceed), 78 (no credentials), 79 (the
 provider answered 401 or 403), 127 (not installed) or 124 (timeout).
@@ -452,13 +449,13 @@ Per executor (audit; the delegate's `providerRequest` is the code):
 
 | Executor | Probe | Provider request | Without a request |
 | --- | --- | --- | --- |
-| `claude` | probed; the Claude stub restores the gateway sentinel | `GET api.anthropic.com/v1/models` with the env credential (API key, or the sentinel as a bearer token) | a `.credentials.json` login is not read: unproven; a redirected `ANTHROPIC_BASE_URL` (local harness) is unproven and gets no key |
+| `claude` | probed; the proxy token stands in for the credential | `GET api.anthropic.com/v1/models` with the env credential (API key, or the sentinel as a bearer token) | a `.credentials.json` login is not read: unproven; a redirected `ANTHROPIC_BASE_URL` (local harness) is unproven and gets no key |
 | `codex` | probed; the Codex stub | `GET api.openai.com/v1/models` with `OPENAI_API_KEY` when it is in the env | a ChatGPT login lives only in `auth.json` (never read) and is served from another host: unproven |
-| `agent` (Cursor) | probed; the Cursor stub | none | unproven: the gateway injects only on `/agent.v1.*` and `/aiserver.v1.*`, so there is no read-only call that is safe to make |
-| `copilot` | probed; the gateway contribution sets the sentinel for the agent group | `GET api.individual.githubcopilot.com/models`, a path the vault injects on, with the sentinel | none |
-| `agy` (Antigravity) | probed; the gateway contribution sets the `GEMINI_API_KEY` sentinel (API key mode) or mounts the `antigravity-oauth-token` stub (OAuth mode) | API key mode: `GET generativelanguage.googleapis.com/v1beta/models` (`x-goog-api-key`); OAuth mode: `GET www.googleapis.com/oauth2/v2/userinfo` (`Authorization: Bearer`) | none |
-| `opencode` | probed for an explicitly leased custom/OpenRouter executor; scoped sentinel and settings from the gateway contribution | `GET openrouter.ai/api/v1/models` | native `auth.json`, attached-server and local routes are not probed |
-| other custom account routes (on `codex`, `dsh`) | not probed | with settings and credential in the delegate env: `GET <base_url>/models` | no managed executor gateway contribution |
+| `agent` (Cursor) | probed; the Cursor stub | none | unproven: the proxy injects only on `/agent.v1.*` and `/aiserver.v1.*`, so there is no read-only call that is safe to make |
+| `copilot` | never leased: no worker runs Copilot | `GET api.individual.githubcopilot.com/models`, a path the vault injects on, with the sentinel | none |
+| `agy` (Antigravity) | probed; the proxy contribution sets the `GEMINI_API_KEY` sentinel (API key mode) or mounts the `antigravity-oauth-token` stub (OAuth mode) | API key mode: `GET generativelanguage.googleapis.com/v1beta/models` (`x-goog-api-key`); OAuth mode: `GET www.googleapis.com/oauth2/v2/userinfo` (`Authorization: Bearer`) | none |
+| `opencode` | probed for an explicitly leased custom/OpenRouter executor; scoped sentinel and settings from the proxy contribution | `GET openrouter.ai/api/v1/models` | native `auth.json`, attached-server and local routes are not probed |
+| other custom account routes (on `codex`, `dsh`) | not probed | with settings and credential in the delegate env: `GET <base_url>/models` | no managed executor proxy contribution |
 | local account (on `opencode`) | not probed | as above; the server ignores the token, so it sends the run's placeholder | same reason as custom |
 
 Native and local OpenCode routes make no request, because a probe there would report as
@@ -468,12 +465,11 @@ missing a credential that is available only to the worker. See
 **Evidence matrix.** Each route has one of three statuses, kept in code as
 `PROBE_EVIDENCE` (`packages/worker-tools/engines/argus-delegate.mjs`) and printed,
 without reading any credential or making any request, by `argus-delegate --probe-matrix`:
-`proven` (a 401, 403 or 2xx was observed from the real gateway), `mocked-only` (the
+`proven` (a 401, 403 or 2xx was observed from the real provider through the proxy), `mocked-only` (the
 request and its classification are tested against mocks and local sockets only) and
 `unprobed` (no request is made, so passing says nothing about the credential).
-**No route is `proven`**: no probe session has been measured against the real
-gateway. One worker-side transport receipt exists (below); it is from a worker's own
-gateway lease, not from a probe session, so it does not change a status.
+**No route is `proven`**: no probe session has been measured against a real provider. One worker-side transport receipt exists (below); it is from a worker's own
+proxy lease, not from a probe session, so it does not change a status.
 
 | Route | Status |
 | --- | --- |
@@ -486,30 +482,30 @@ A probe report carries `evidence`: `mocked-only` when the provider answered 2xx,
 The fail-open default is unchanged.
 
 **Transport acceptance.** `argus-delegate EXECUTOR --transport-check [--result-file F]` is
-the operator-run check that the probe's request really travels through the gateway. It
+the operator-run check that the probe's request really travels through the proxy. It
 runs the same pre-run gates and sends the executor's one `providerRequest` (same host,
 path and header), then writes one receipt: `target` (host and path), `route`
 (`connect` or `direct`), `connect_authenticated`, `connect_status`, `tls_gateway_ca`,
 `ca_source`, `http_status`, `outcome`, `reason` and `duration_ms`. The receipt holds no
 header, credential, sentinel, proxy userinfo or body; a denial body is read only to look
-for the gateway's own error code (at most 4 KiB, never copied). Nothing is sent before
+for the proxy's own error code (at most 4 KiB, never copied). Nothing is sent before
 the tunnel and its TLS are checked:
 
 | Outcome | Exit | Meaning |
 | --- | --- | --- |
-| `provider_accepted` | 0 | Authenticated CONNECT answered 200, the TLS certificate chains to the gateway-only CA, and the provider answered 2xx. |
-| `provider_rejected` | 79 | Same tunnel and TLS, and the provider answered 401 or 403 with no gateway error code: a genuine rejection of the injected credential. |
-| `connect_unauthenticated` | 69 | The proxy URL has no userinfo, so the CONNECT would be anonymous and the gateway would not inject. Nothing is sent. |
+| `provider_accepted` | 0 | Authenticated CONNECT answered 200, the TLS certificate chains to the proxy-only CA, and the provider answered 2xx. |
+| `provider_rejected` | 79 | Same tunnel and TLS, and the provider answered 401 or 403 with no proxy error code: a genuine rejection of the injected credential. |
+| `connect_unauthenticated` | 69 | The proxy URL has no userinfo, so the CONNECT would be anonymous and the proxy would not inject. Nothing is sent. |
 | `not_tunneled` | 69 | No proxy, or the host is in `NO_PROXY`: the request would go direct with the placeholder. Nothing is sent. |
 | `connect_refused` | 69 | The proxy answered the CONNECT with a status other than 200 (`reason` names it). |
-| `tls_not_gateway` | 69 | The handshake, verified against the gateway CA alone, failed on the chain or the host name (`reason` is the verification code), so the TLS did not end at the gateway. The request is not sent. |
-| `gateway_denied` | 69 | A 401 or 403 that carries the gateway's own `access_restricted` or `app_not_connected` code: the agent has no grant for that host, not a provider rejection. |
-| `inconclusive` | 75 | No safe request, no gateway-only CA (`NODE_EXTRA_CA_CERTS`, or an `SSL_CERT_FILE` holding exactly one certificate), a status other than 2xx, 401 or 403, a timeout or a network error. |
+| `tls_not_gateway` | 69 | The handshake, verified against the proxy CA alone, failed on the chain or the host name (`reason` is the verification code), so the TLS did not end at the proxy. The request is not sent. |
+| `gateway_denied` | 69 | A 401 or 403 that carries the proxy's own `access_restricted` or `app_not_connected` code: the agent has no grant for that host, not a provider rejection. |
+| `inconclusive` | 75 | No safe request, no proxy-only CA (`NODE_EXTRA_CA_CERTS`, or an `SSL_CERT_FILE` holding exactly one certificate), a status other than 2xx, 401 or 403, a timeout or a network error. |
 | `inconclusive` (`probe_gate`) | the gate's code | A pre-run gate failed (78 no credential, 127 no CLI); the receipt carries the gate's report and nothing is sent. |
 
-Measured receipt (2026-11-28, worker `eos`, its own gateway lease, not a probe
+Measured receipt (2026-11-28, worker `eos`, its own proxy lease, not a probe
 session): `claude --transport-check` gave `route: "connect"`, `connect_authenticated:
-true`, `connect_status: 200`, `tls_gateway_ca: true`, `http_status: 200`,
+true`, `connect_status: 200`, `tls_proxy_ca: true`, `http_status: 200`,
 `outcome: "provider_accepted"`, exit 0. The same worker's `codex --transport-check` gave
 `inconclusive` (`probe_gate`, no credential), exit 78. Every other outcome is shown
 only against local sockets (mocks).
@@ -534,10 +530,10 @@ provider accepted a read of its model list with that credential at that moment.
 | --- | --- | --- |
 | `argus-delegate --auth-probe` exit 0 with `provider: "accepted"` | The credential gate and CLI check pass, and the provider answered 2xx to a model-list request carrying the credential. | That the account has quota, that the chosen model is allowed, or that a run works: no model was called. |
 | Exit 0 with `provider: "unproven"` | The credential gate and CLI check pass. | That the provider accepts the credential (a revoked one passes when no request was possible or the provider answered otherwise). |
-| Exit 79 | The provider answered 401 or 403 to the model-list request. | Why: a revoked or expired credential, or a gateway that did not inject for that host and path. The text names both. |
+| Exit 79 | The provider answered 401 or 403 to the model-list request. | Why: a revoked or expired credential, or a proxy that did not inject for that host and path. The text names both. |
 | Exit 124, 64, other, or a probe error | Nothing. | Whether the credential or the CLI is usable. |
 | Exit 78 / 127 | No credential was visible to the executor where it ran, or its CLI is missing. | Which side is at fault (lease not applied, stub not mounted, image); the text names both. |
-| Offline tests (mocked provider status, local sockets) | The delegate's status mapping, request shape and fail-open paths. | Any real provider, gateway injection, TLS through the gateway, or image. |
+| Offline tests (mocked provider status, local sockets) | The delegate's status mapping, request shape and fail-open paths. | Any real provider, proxy injection, TLS through the proxy, or image. |
 
 ## 3.4 The worker's own environment blocks
 
@@ -668,8 +664,7 @@ provider's limit line in the log tail, has no caller.
   `FAILURE_CLASS` as `environment` and in Fleet `REASONS`, but not in
   `ENV_BLOCK_REASONS`: a worker cannot send it as a block; `PoolHealth.oom_streak`;
   `Task.oom_kill`; the worker's `runner.wait()` reads the exit state and `Name`, and
-  the fail carries the fact. The operator smoke is the
-  [OOM smoke](../runbooks/2026-10-31.oom-smoke.ref.md) runbook.
+  the fail carries the fact.
 
 ## Verification boundary
 
@@ -722,19 +717,18 @@ provider's limit line in the log tail, has no caller.
   HTTPS GET in TLS inside a CONNECT tunnel to an unresolvable host, trusting only the
   `SSL_CERT_FILE` CA, and through it 200 exit 0 and 401 exit 79).
   `--transport-check` in `argus-delegate.test.mjs` (MOCK, local sockets and a local CA:
-  accepted, rejected, gateway denial and an unexpected status through an authenticated
+  accepted, rejected, proxy denial and an unexpected status through an authenticated
   tunnel; an anonymous proxy, a direct route and `NO_PROXY` send nothing; a refused
-  CONNECT and a certificate from another CA send no request; no gateway CA, a two-certificate
+  CONNECT and a certificate from another CA send no request; no proxy CA, a two-certificate
   bundle, a timeout and a refused connection are inconclusive; the CLI exits 79, 0 and 69
   with a receipt that holds no secret). The one real receipt is listed in 3.3.1.
-  Not verified in a probe session: a real provider's answer, the gateway injecting on the probed host and path (a gateway
-  that does not would answer 401 and block), TLS through the real gateway CA, and a real
+  Not verified in a probe session: a real provider's answer, the proxy injecting on the probed host and path (a proxy
+  that does not would answer 401 and block), TLS through the real proxy CA, and a real
   image's delegate.
 - Not verified: real Docker sessions dying, a real worker host lost mid-claim, the
   text a real revoked Claude, Codex or Muse login prints,
   whether Docker sets `OOMKilled` when a non-init process of the session is
-  killed (the [OOM smoke](../runbooks/2026-10-31.oom-smoke.ref.md) checks the
-  init case on a disposable container), and any deployed node.
+  killed (unmeasured), and any deployed node.
 - Accepted as is: the server trusts a `session_lost` from the lease holder (the
   worker's 90 s check is the confirmation; a fenced worker can only spend its
   own attempt), and the rule's reads are separate `LIMIT 1` seeks rather than

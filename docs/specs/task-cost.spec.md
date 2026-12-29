@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-29
-updated: 2026-12-24
+updated: 2026-12-29
 ---
 
 # Task cost and budget
@@ -158,8 +158,7 @@ figure, which its final row replaces.
   run_key, revision, model, engine, input_tokens, output_tokens,
   cached_input_tokens}`, `204`. The caller holds a lease on the account (`403`
   otherwise) and the task's claim at that attempt (`409 not_claimed`,
-  `not_assignee`, `stale_attempt`, `lease_expired`). `run_key` is `r1:`. Only the
-  NanoClaw host posts it (account usage 3.9); the container holds no token.
+  `not_assignee`, `stale_attempt`, `lease_expired`). `run_key` is `r1:`. Only the worker posts it (account usage 3.9); the container holds no token.
 - **Idempotent upsert.** A revision at or below the stored one is a no-op, so a
   duplicate, a replay and a late, out-of-order record add nothing. A run whose
   final `measured` row exists ignores any provisional record. The same `run_key`

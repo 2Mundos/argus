@@ -64,7 +64,7 @@ Findings outside the gap list:
 - No mandatory LLM summaries. Summaries are projections of stored fields.
 - No "accept all" or "answer all" call. A batch takes an explicit answer for
   each id.
-- No Git, PR or CI management. NanoClaw/worker runtimes own checkout,
+- No Git, PR or CI management. Worker runtimes own checkout,
   delegation, gates, PR and CI. Argus tracks references and state.
 - No new authority. A tool never grants what REST denies: no Production access,
   no budget or attempt expansion, no product decisions.
@@ -449,8 +449,7 @@ read-only; none changes task lifecycle, leases or review.
   `agent_id`, `source_instance_id`, `preserved_at`, `has_wip`, `branch`. Preserve
   returns `task_id`, `preservation_id`, `attempt`, `source_instance_id` and
   `has_wip`. Neither returns file bytes. Errors are the REST ones: `403` without
-  the scope, `404` for an unknown task, `422` when the task has no nanoclaw pool
-  or its pool has no `workspace_recovery_dir`. There is no restore or verify tool.
+  the scope, `404` for an unknown task, `422` when the task has no worker pool or its pool has no `workspace_recovery_dir`. There is no restore or verify tool.
 - **`patch_routine_template(project, routines, set, append_to_spec?, dry_run?,
   expected_version?)`** (admin scope only; REST `PATCH
   /api/projects/{project}/routines`). `routines` is a list of slugs or `"all"`
@@ -598,7 +597,7 @@ both.
   is `unknown`. Heartbeats prove a live process, not a working model (home spec).
   The result also carries `capability_drift` (fleet-wide): each provider with an
   `available` account for which no pool that is wanted (`desired_replicas` > 0) or
-  running carries any execution capability (`nanoclaw:{role}:{adapter}:{provider}`),
+  running carries any execution capability (`worker:{role}:{adapter}:{provider}`),
   with the account names and the `missing` capability ids. Such an account can be
   leased and no worker can use it; fix it by adding a capability to a pool or scaling a
   pool that has it. Empty when nothing drifted.
@@ -703,8 +702,7 @@ both.
   `scripts/tool_tokens.py` (31,200 orchestrator, 11,000 worker).
 - The server `instructions` name the inbox journey and the fleet journey. They
   also give the fallback when a tool is missing: say which tool is missing and
-  stop; do not script REST around it. The same text goes to
-  `integrations/nanoclaw/README.md` for orchestrator setup.
+  stop; do not script REST around it.
 - **Orchestrator skill.** The orchestrator's playbook (what it can, must and
   must not do with these tools) is one file in the open Agent Skills format,
   `apps/api/src/argus_api/skills/argus-orchestrator/SKILL.md`, linked from

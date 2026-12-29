@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-24
-updated: 2026-11-24
+updated: 2026-12-29
 ---
 
 # Review policy: review tiers by changed path, observed before enforced
@@ -165,7 +165,7 @@ the rules that set it, in both modes.
   and the report query.
 - `apps/api/src/argus_api/tasks/delivery.py` (`PrChecker`): the PR files read with its
   caps.
-- `apps/api/src/argus_api/tasks/independent_review.py`: evaluate in `spawn_reviewer`;
+- `apps/api/src/argus_api/tasks/independent_review/`: evaluate in `spawn_reviewer`;
   `review.policy_skipped` in `reviewed_approval_of` and `merge_gate_status`; the
   `human` gate where an approved parent would settle or resume the merge; the claim's
   approval fields (`ClaimedTask`) read a skip like an approval.

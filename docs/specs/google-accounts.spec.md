@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-19
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 
 # Google (Antigravity) accounts: import, harness and executor lease, delegated CLI
@@ -17,8 +17,8 @@ lease roles.
 
 Make a Google Antigravity credential (either a Gemini API key or an imported
 Google OAuth subscription login) a normal Argus **account**, validate its shape
-on create and replace, and deliver it to both the NanoClaw **harness** (`agy acp`,
-supporting single-layer and paired execution chains) and the **delegated**
+on create and replace, and deliver it to both the **harness** (`agy`, in single-layer and paired execution
+chains) and the **delegated**
 Antigravity CLI (`argus-delegate agy`):
 
 - **Import**: the operator stores either `{"api_key": …}` (`kind: "api_key"`)
@@ -52,12 +52,11 @@ Antigravity CLI (`argus-delegate agy`):
   when that account's credential is rejected (the lease block).
 - **Lease**: the `engine` lease role may select a `google` account (harness), and
   the `executor` lease role may select one next to the engine's account.
-- **Delivery**: the NanoClaw channel (trusted host) writes the credential into
-  the OneCLI vault using generic path-scoped secrets. The worker holds only a
-  **non-secret sentinel** (native worker: `apps/worker/src/argus_worker/sessions/agy.py`
-  writes the sentinel files and uses the native credential proxy's CONNECT mode, see [credential proxy](credential-proxy.spec.md) §3.2; `paired.py` forwards sentinel env for `argus-delegate agy`), and the gateway injects the real credential on the
-  wire for the hosts and paths `agy` authenticates against (§3, delivery). The
-  real key or OAuth token never enters the container, image, checkout or a log.
+- **Delivery**: the session container holds only a **non-secret sentinel**, and the
+  [credential proxy](credential-proxy.spec.md) (§3.2, CONNECT mode) injects the real
+  credential on the wire for the hosts and paths `agy` authenticates against (§3,
+  delivery). The real key or OAuth token never enters the container, image, checkout or a
+  log.
 - **Selection**: both engine and executor leases pick the best usable account across
   all runtime-supported providers by priority
   ([global account selection](account-selection.spec.md)); a Google account is
@@ -69,10 +68,10 @@ Antigravity CLI (`argus-delegate agy`):
 - Reading host `~/.gemini/antigravity-cli`, the OS keyring, `gcloud` ADC, live
   Argus secrets or `.env` from agents. Import is something the operator does,
   naming the credential; Argus never looks in those places.
-- Refreshing Google OAuth access tokens inside the NanoClaw channel or worker
+- Refreshing Google OAuth access tokens inside the worker or worker
   container; refresh runs only in the Argus control plane (which owns the SOPS
   store) before leasing and via its periodic background pass when the Credential
-  Proxy is enabled, never in workers. The channel still rejects expired or
+  Proxy is enabled, never in workers. The worker still rejects expired or
   near-expired tokens at apply time (five-minute margin, matching Cursor).
 - Reading Google/Antigravity quota from an undocumented endpoint: quota stays
   `unknown` with `no_provider_source`, never `0`.
@@ -201,99 +200,39 @@ Antigravity CLI (`argus-delegate agy`):
   Tested deterministically with fake tokens and an injected token endpoint
   (`apps/api/tests/test_google_accounts.py`). The historical 401 of task 62c4b502
   is not proven to be this mechanism.
-  - **NanoClaw caller.** The lease apply writes the token into the three vault
-    secrets (`argus-<identifier>-google-userinfo`, `-google-cloudcode-daily`,
-    `-google-cloudcode`) once. While a task holds the lease, `GoogleCredentialRefresher`
-    (`argus-accounts.ts`) keeps one timer per role (engine, executor): 8 minutes
-    before the delivered token expires it calls the refresh endpoint, then updates
-    the same three secrets in place (`refreshGoogleSecrets`; no assignment changes)
-    and arms the next cycle from the new expiry (40 minutes when the credential
-    states none). `503 credential_refresh_unavailable` and a failed vault write
-    are retried every 65 s, at most four times and only before the old expiry.
-    Any other `409` (`not_leased`, a stale attempt), a missing claim, the end
-    of the attempt, a lease release or an engine switch stops the timer; a refresh
-    that finishes after the stop writes nothing. `409 credential_refresh_rejected`
-    is permanent: no retry, and the attempt fails once (an execution-chain task
-    advances with `auth_expired`, any other task is failed as `provider_failure`
-    with the account named); the server already recorded `account.auth_rejected`,
-    so the channel reports nothing more.
-  - **A 401 that still happens.** agy prints its 401 as an assistant message
-    (`⚠ UNAUTHENTICATED ... Expected OAuth 2 access token`); the overlay turns
-    that exact shape into the error `agy_auth_expired` and the runner sends the
-    failure notice with `providerFailure {provider: "agy", kind: "auth_expired"}`.
-    Once per attempt the channel forces a refresh (`force: true`), re-applies and
-    sends the turn again. A second 401, a `503` or a lost lease fails the attempt
-    with a fixed reason ("Antigravity (agy) rejected the Google credential and the
-    refreshed one") and a class that is not an exhaustion, so the account stays
-    available to other tasks: `POST /tasks/{id}/fail` with `provider_failure`, or,
-    on an execution route, an `advance` with reason `provider_protocol` (never
-    `auth_expired`, which blocks the account for everyone), so requeue or failover
-    runs. A 401 alone is never `auth_rejected`: the vault copy may only be stale.
+- **A 401 that still happens.** The proxy resolves the token per request, so a rotation
+    needs nothing from the worker. When `agy` still reports a 401 (a failed run, or its
+    `UNAUTHENTICATED` text as the answer), the worker forces one refresh per attempt
+    (`force: true`) and sends the turn again. A second 401 or a refused refresh fails the
+    attempt with the account named. A 401 is never an exhaustion.
   - No token, refresh token or authorization value is logged or reported; the
     logs carry the role, the account name, the HTTP status and the error code.
-  - The native worker path needs none of this: the credential proxy resolves the
-    token per request ([credential proxy](credential-proxy.spec.md)).
-  - Open questions: the orchestrator (chat) lease has no task claim, so the
-    endpoint refuses it and no timer runs for it; a turn there that outlives its
-    token fails with the provider's own text until the next lease. Fixing it needs
-    a server change (a refresh scoped to the orchestrator lease). No existing
-    failure kind means "fail over or requeue without blocking the account": the
-    non-chain `provider_failure` carries it today. Not covered offline: a live
-    Google refresh and a live agy 401, which need separately authorized live
-    verification.
+- Not covered offline: a live Google refresh and a live agy 401, which need separately
+    authorized live verification.
 - **Harness and executor provider**: `google` joins `anthropic`, `openai` and `muse`
   in `ENGINE_PROVIDERS` (never in `EXECUTOR_ONLY`); both the `engine` and `executor`
   lease roles may return it. The `agy` harness and executor both run on the `google`
   provider ([task models](task-models.spec.md) 3.1,
   [execution chains](execution-chains.spec.md) 3.2).
-- **Harness runtime** (`integrations/nanoclaw/overlays/agy-provider.ts`,
-  `integrations/nanoclaw/overlays/agy-host.ts`):
-  - The runner drives `agy acp --dangerously-skip-permissions --disable-telemetry --gemini-dir <dataDir>`
-    over stdio JSON-RPC (ACP v1) with an explicit model (never the CLI's default).
-  - A per-group writable host mount (`v2-sessions/<group>/.agy-shared` →
-    `/home/node/.agy-data`) persists Antigravity session databases across container
-    respawns while leaving `HOME` (`/home/node`) untouched for git, ssh and other tools.
-  - Before spawning `agy acp`, the provider stages auth inside `<dataDir>/antigravity-cli/`
-    from the gateway-supplied sentinel and fails closed if neither mode is present:
-    API key mode (`GEMINI_API_KEY === AGY_SENTINEL_API_KEY`) writes `settings.json`
-    (`{"modelProvider":"gemini"}`) and removes any stale `antigravity-oauth-token`;
-    OAuth mode copies the read-only sentinel stub (`ARGUS_AGY_OAUTH_STUB` or
-    `/home/node/.gemini/antigravity-cli/antigravity-oauth-token`) into
-    `<dataDir>/antigravity-cli/antigravity-oauth-token` (`0600`), clears
-    `modelProvider` in `settings.json`, and scrubs `GEMINI_API_KEY` from the child env.
-  - Model and reasoning effort are applied on the opened session via ACP
-    `session/set_config_option` (`configId: "model"`, then `configId: "thought_level"`
-    when `effort` is set). Stored continuations resume via `session/load`; an unknown
-    session (`-32002`) falls back to `session/new`. Runner instructions and startup
-    memory are appended via `_meta.antigravity.systemPrompt.append` on new sessions.
+- **Harness runtime** (`apps/worker/src/argus_worker/sessions/agy.py`): each turn runs
+  `agy --output-format stream-json --dangerously-skip-permissions
+  --disable-slash-commands` with the prompt on stdin and `--model` / `--effort` when the
+  alternative names them; API key mode adds `--settings '{"modelProvider":"gemini"}'`. A
+  later turn of the same attempt continues with `--conversation <id>`.
   - Default model in `model-policy.defaults.json`: `gemini-4-neon` for `harness` and
     `implementation`, so a worker switching to `agy` never keeps a previous engine's
     model.
-- **Delivery** (`integrations/nanoclaw/argus-accounts.ts`,
-  `integrations/nanoclaw/argus-agy-stub.ts`): generic OneCLI secrets per agent
-  group, distinct per auth mode, with no broad host wildcards:
-  - **API key mode**: `argus-<group>-google-gemini` on host
-    `generativelanguage.googleapis.com`, path `/v1beta/models*`, injecting
-    header `x-goog-api-key: {value}`. The trusted host gives the worker the
-    non-secret sentinel `GEMINI_API_KEY` and strips any OAuth stub.
-  - **OAuth subscription mode**: three generic secrets with header
-    `Authorization: Bearer {value}`:
-    - `argus-<group>-google-userinfo` on `www.googleapis.com`, path
-      `/oauth2/v2/userinfo`
-    - `argus-<group>-google-cloudcode-daily` on
-      `daily-cloudcode-pa.googleapis.com`, path `/v1internal*`
-    - `argus-<group>-google-cloudcode` on `cloudcode-pa.googleapis.com`, path
-      `/v1internal*`
-    The trusted host mounts a read-only sentinel stub at
-    `/home/node/.gemini/antigravity-cli/antigravity-oauth-token` (fake
-    `access_token`, fake `refresh_token`, far-future `expiry` `2099-01-01T00:00:00Z`
-    so the CLI never attempts a refresh inside the container) and strips
-    `GEMINI_API_KEY`.
-  - In selective mode `reconcileSecretAssignments` keeps only the secrets of
-    currently held leases, so switching between API-key and OAuth `google`
-    accounts unassigns the previous mode's secrets cleanly.
+- **Delivery** ([credential proxy](credential-proxy.spec.md) §3.2, §3.3), distinct per auth
+  mode, with no broad host wildcards:
+  - **API key mode**: `x-goog-api-key` on host `generativelanguage.googleapis.com`, path
+    `/v1beta/models*`. The container gets the non-secret sentinel `GEMINI_API_KEY`.
+  - **OAuth subscription mode**: `Authorization: Bearer` on `www.googleapis.com`
+    (`/oauth2/v2/userinfo`), `daily-cloudcode-pa.googleapis.com` and
+    `cloudcode-pa.googleapis.com` (`/v1internal*`). The container gets a sentinel
+    `~/.gemini/antigravity-cli/antigravity-oauth-token` (fake tokens, `expiry`
+    `2099-01-01T00:00:00Z`, so the CLI never attempts a refresh there).
 - **Child runtime** (`argus-delegate agy`):
-  - `authStatus` accepts only the gateway sentinel `GEMINI_API_KEY` (API key
+  - `authStatus` accepts only the proxy sentinel `GEMINI_API_KEY` (API key
     mode) or a present `antigravity-oauth-token` stub (OAuth mode). Missing
     both exits `78` with `{"blocked":"auth_missing"}`.
   - `prepareAgyEnv` creates a per-run private `HOME` (`0700`) under
@@ -315,7 +254,7 @@ Antigravity CLI (`argus-delegate agy`):
       forwarded when set.
   - **Auth probe** (`argus-delegate agy --auth-probe`): runs credential-presence
     and `agy --version` checks, then makes one read-only metadata request
-    through the gateway: `GET https://generativelanguage.googleapis.com/v1beta/models`
+    through the proxy: `GET https://generativelanguage.googleapis.com/v1beta/models`
     (`x-goog-api-key`) in API key mode, or
     `GET https://www.googleapis.com/oauth2/v2/userinfo` (`Authorization: Bearer`)
     in OAuth mode.
@@ -350,25 +289,16 @@ Antigravity CLI (`argus-delegate agy`):
     `AGY_ERROR` stderr JSON or `result.error` (`Eligibility check failed:
     UNAUTHENTICATED (code 401)` / `Error 401, Message: API key not valid`) and
     queues `account.auth_rejected` to the host with a fixed reason.
-  - `QUOTA_NOTICES` (`packages/core/src/argus_core/quota.py` and
-    `integrations/nanoclaw/argus-accounts.ts`) classifies Google `HTTP 402` /
+  - `QUOTA_NOTICES` (`packages/core/src/argus_core/quota.py`) classifies Google `HTTP 402` /
     `HTTP 429` / `RESOURCE_EXHAUSTED` (including `"prepayment credits are
     depleted"` and `"exhausted your capacity"`) as `quota_exhausted`.
-  - **Agy quota notice.** A spent plan ends the turn normally: agy's assistant
-    message is `Individual quota reached. Please upgrade your subscription to
-    increase your limits. Resets in 74h28m41s.` (in the Agy transcript the runner
-    later quotes it in `<undelivered_text>`). The overlay recognises the whole short
-    single-line message (a model that merely mentions quotas never matches), also
-    when it was followed by an empty final message, and fails the turn with
-    `agy_quota_exhausted: <notice, 200 characters>`; the runner sends
-    `providerFailure {provider: "agy", kind: "rate_limit", notice}`, which exhausts
-    the held `google` account (`quota_exhausted`, source `structured`) and advances
-    the route through the usual quota path. A notice line in the agent log tail is
-    the fallback (`classifyLogTail`); the host also reads it on every heartbeat of a claim
-    that holds a `google` account, so a turn that ended with no failure notice (the
-    reply only reached the log) still exhausts the account and moves the attempt on. The native worker's `agy.py` reads the same
-    notice as the final `response`, as `result.error`, or as an empty response after
-    an `agent_response` step carried it. A 401 is never an exhaustion.
+- **Agy quota notice.** A spent plan ends the turn normally: agy's assistant message is
+    `Individual quota reached. Please upgrade your subscription to increase your limits.
+    Resets in 74h28m41s.` `sessions/agy.py` recognises only the whole short single-line
+    message (a model that merely mentions quotas never matches), as the final `response`,
+    as `result.error`, or as an empty response after an `agent_response` step carried it.
+    It exhausts the held `google` account and advances the route through the usual quota
+    path. A 401 is never an exhaustion.
   - **Relative reset.** `Resets in 74h28m41s` (any of `d`, `h`, `m`, `s`, each
     once) is read as now plus the duration: `until` with reset status `stated`. A
     zero or over 30-day duration, or any other wording, stays `ambiguous` with the
@@ -379,7 +309,7 @@ Antigravity CLI (`argus-delegate agy`):
   per-account quota endpoint is polled; a `google` account reads `unknown` with
   reason `no_provider_source`, never `0`.
 - **Engine catalogue** (public API): Antigravity (`id: "antigravity"`,
-  `harness: "nanoclaw provider agy"`, `executor: "agy"`, `account_provider: "google"`)
+  `harness: "worker agy"`, `executor: "agy"`, `account_provider: "google"`)
   has both layers (`harness` and `executor`, deprecated `role: code_executor`),
   default-on in the agent image via `install-agy.sh` (pinned `1.6.1` tarball,
   SHA-512 verified for both `x64` and `arm64`).
@@ -394,7 +324,7 @@ Antigravity CLI (`argus-delegate agy`):
 
 - Admin scope for import and credential replace. Workers lease only; the
   container never sees a real API key, OAuth access token or refresh token.
-- Lease apply runs on the NanoClaw host, not in the worker container.
+- The credential is injected by the API's credential proxy, never in the worker container.
 - No credential value in a response, listing, event, log, error, or delegate
   report.
 - No network call inside a write transaction.
@@ -410,27 +340,20 @@ Antigravity CLI (`argus-delegate agy`):
   Credential Proxy OAuth refresh (`refresh_pass`, `run`); `config.py`
   (`ARGUS_GOOGLE_REFRESH_INTERVAL_S`, `ARGUS_AGY_BIN`); `main.py`
   (`google_login` manager and `google_refresh` supervised loop);
-  auth-rejection reason in `accounts/service.py`; `antigravity` entry in
+  auth-rejection reason in `accounts/service/`; `antigravity` entry in
   `engines/catalog.py` and `engines/image_tools.py`; regenerated OpenAPI
   client (`make openapi`).
-- `integrations/nanoclaw`: `argus-accounts.ts` (API key + OAuth mappings, `engine: "agy"`),
-  `argus-agy-stub.ts` (sentinel env / OAuth stub mount), `install.sh` (`onecli.ts`
-  hook and `CODEX_ENV_ALLOWLIST`), `argus.ts` (`PIN_PROVIDERS`, `renderTask`),
-  `overlays/agy-provider.ts`, `overlays/agy-provider.test.ts`, `overlays/agy-host.ts`,
-  `patch-claude-rate-limit.py` (the `auth_expired` failure notice of an agy 401),
-  `GoogleCredentialRefresher` and `refreshGoogleSecrets` in `argus-accounts.ts`,
-  (ACP harness provider and per-group state mount), `provision.sh`,
-  `engines/install-agy.sh` (SHA-512 pinned `1.6.1` installer),
-  `engines/patch-engines-dockerfile.py`, `engines/install-engines.sh`,
-  `engines/smoke.sh`, `engines/argus-delegate.mjs`, `engines/livelog.mjs`,
-  `engines/usage.mjs`, `engines/model-policy.mjs`, `engines/model-policy.defaults.json`,
-  `transcripts-derive.ts`, and recorded stream fixture `engines/fixtures/agy-stream.jsonl`.
+- `apps/worker`: `sessions/agy.py`, `sessions/failures.py`, `sessions/wiring.py` and
+  `refresh_google_lease` in `sessions/engine.py`.
+- `packages/worker-tools/engines`: `argus-delegate.mjs`, `livelog.mjs`, `usage.mjs`,
+  `model-policy.mjs`, `model-policy.defaults.json`; `deploy/worker-agent/engines`:
+  `install-agy.sh` (SHA-512 pinned `1.6.1` installer).
 - Dashboard: `accountProviders.ts` (`GOOGLE_PROVIDER`, `googleCredentialNotice`),
   `providerIcons.tsx` (`google` mark, `agy`/`antigravity`/`google`/`gemini`
   mapping), `AccountDialogs.tsx` (add and replace dialogs), `AccountPin.tsx`,
   `GoogleAccount.tsx`, `GoogleSignIn.tsx`.
-- **Acceptance (automated)**: `make check`; channel/stub/delegate/parser/installer
-  unit tests with fake credentials, the recorded `agy 1.5.12` stream fixture,
+- **Acceptance (automated)**: `make check`; session, delegate and parser unit tests with
+  fake credentials, the recorded `agy 1.5.12` stream fixture,
   and the `agy 1.6.1` transcript recordings (`transcripts/agy/{success-stream,failure-auth}`;
   no live Google call in CI).
 - **Acceptance (fleet)**: parent-run `argus-delegate agy --read-only` with an
@@ -444,19 +367,12 @@ Antigravity CLI (`argus-delegate agy`):
   - `node --test packages/worker-tools/engines/argus-delegate.test.mjs packages/worker-tools/engines/usage.test.mjs packages/worker-tools/engines/livelog.test.mjs`
   - `pnpm --filter @argus/dashboard exec vitest run src/views/AccountsGoogle.test.tsx src/views/Accounts.test.tsx src/views/GoogleSignIn.test.tsx`
   - `make check`
-- Verified: unit, fake-API, fake-ACP, and offline real-binary proxy/ACP probe level
-  against `agy 1.5.12` (verified `x-goog-api-key` on `generativelanguage.googleapis.com`,
-  sentinel `antigravity-oauth-token` on `www.googleapis.com` and
-  `daily-cloudcode-pa.googleapis.com`, `stream-json` usage/error output, and
-  `agy acp --gemini-dir` `initialize`, `session/new`, `session/load` (`-32002` miss),
-  and `session/set_config_option` for `model` and `thought_level`).
-- Verified (fake clock, fake vault and fake API): the refresh `PATCH`es the three
-  secrets before the old expiry once per cycle and stops on release; a 401 turn
-  gets one forced refresh and one retry, a second 401 fails the attempt with no
-  `auth_rejected` report; `409 credential_refresh_rejected` does not retry;
-  `503` retries are bounded; `not_leased` stops the timer; no fake token appears
-  in logs, progress or failures (`argus-accounts.test.ts`,
-  `overlays/agy-provider.test.ts`).
-- Not verified: a live paid Gemini API or Google OAuth subscription call or live
-  `agy acp` harness turn; an agent Docker image build running `install-agy.sh` and
-  `smoke.sh`; a real OneCLI gateway swap in a live worker container; any production node.
+- Verified: unit and fake-API level, and an offline real-binary proxy probe against
+  `agy 1.5.12` (`x-goog-api-key` on `generativelanguage.googleapis.com`, the sentinel
+  token on `www.googleapis.com` and `daily-cloudcode-pa.googleapis.com`, `stream-json`
+  usage and error output).
+- Verified (fake API): a 401 turn gets one forced refresh and one retry, and a second 401
+  fails the attempt (`apps/worker/tests/test_agy_401_recovery.py`).
+- Not verified: a live paid Gemini API or Google OAuth subscription call; an agent image
+  build running `install-agy.sh`; the credential swap in a live worker container; any
+  production node.

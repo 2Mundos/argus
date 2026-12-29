@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-12-24
+updated: 2026-12-29
 ---
 
 # Project code availability
@@ -15,14 +15,14 @@ capabilities arrive in a container with an empty `/workspace/group` and no git
 tree, even when the project's repository is configured.
 
 **Project code availability** is automatic: any task whose **project** has a
-repository URL (its `repository_url`, else the pool's `nanoclaw.repositories` map,
+repository URL (its `repository_url`, else the pool's `worker.repositories` map,
 resolved by Argus at claim) gets that repository
 prepared before the model runs, without the orchestrator naming a capability.
 Push, forge mutation, checkpoints, and deliverable rules that need write evidence
 stay gated on `repository:write` and on branch/pr deliverables ([task
 deliverable](task-deliverable.spec.md)).
 
-In scope: when the channel takes a lease, which preflight runs, workspace
+In scope: when the worker takes a lease, which preflight runs, workspace
 preparation, prompt lines, and how this relates to existing repository and
 workspace specs.
 
@@ -37,7 +37,7 @@ workspace specs.
   workspace](task-workspace.spec.md) non-goals stand).
 - No read-only **forge API** credential separate from the project's [forge
   integration](forge-integrations.spec.md): the same per-attempt credential and
-  OneCLI path apply; preflight distinguishes read vs write.
+  proxy path apply; preflight distinguishes read vs write.
 - Tasks on **`global`** never get automatic read access, even if the pool map
   lists a repository for `global` (that project is for knowledge and settings;
   the API refuses task creation on `global`). Projects with no configured
@@ -88,10 +88,8 @@ checkpoint resume.
 - Public repositories without a token: allow anonymous read preflight or always
   require the lease (current decision: always lease when the project is
   configured, same as write tasks).
-- Model-free `git fetch` of the default branch into the workspace before the
-  first model message (so read tasks never depend on the model to populate the
-  tree).
-- OneCLI path restrictions for read tasks (block `git-receive-pack`, mutating
+
+- Proxy path restrictions for read tasks (block `git-receive-pack`, mutating
   REST) when preflight used `--access read`.
 
 # 5. Constraints
@@ -104,9 +102,9 @@ checkpoint resume.
 
 - `packages/worker-tools/gitea-api.mjs` (and GitHub helper): `repo-preflight
   --access read|write`.
-- `integrations/nanoclaw/argus-repo-preflight.ts`: pass `--access`, assert read or
+- `apps/worker/src/argus_worker/workspace/preflight.py`: pass `--access`, assert read or
   write verdicts.
-- `integrations/nanoclaw/argus.ts`: repository preflight and workspace prepare for
+- `apps/worker/src/argus_worker/loop.py`: repository preflight and workspace prepare for
   all project-repository tasks; read-only prompt lines.
 - [Task workspace](task-workspace.spec.md) 3.2, [worker
   lifecycle](worker-lifecycle.spec.md) repository section, [failure
@@ -116,13 +114,11 @@ checkpoint resume.
 
 ## Verification boundary
 
-- Verified by unit and channel tests with fake forge responses.
+- Verified by unit and worker tests with fake forge responses.
 - Not verified: every production pool configuration and live forge.
 - **Read enforcement** is preflight mode, prompt, completion/deliverable gates, and
-  worker discipline today; the same OneCLI git and REST paths remain available
-  when the account token can write. A gateway read-only scope is an open hardening
+  worker discipline today; the same git and REST paths remain available
+  when the token can write. A read-only proxy scope is an open hardening
   step, not part of this change.
-- **Tree contents** on a first attempt: the host prepares an empty workspace with
-  `origin` set; the worker session runs `git fetch` (trusted prompt) before work,
-  as for existing `repository:write` tasks. A model-free fetch before injection is
-  deferred (open question below).
+- **Tree contents** on a first attempt: the worker fetches the repository into an empty
+  workspace before the first turn ([native worker](native-worker.spec.md) 3.1).

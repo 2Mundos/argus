@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-27
-updated: 2026-11-24
+updated: 2026-12-29
 ---
 
 # GitHub repositories
@@ -10,13 +10,13 @@ updated: 2026-11-24
 
 GitHub is the second repository provider beside Gitea, with the same model: the
 project's [forge integration](forge-integrations.spec.md), delivered per attempt,
-credentials injected by the OneCLI proxy and never seen by the worker, and a
+credentials injected by the [credential proxy](credential-proxy.spec.md) and never seen by
+the worker, and a
 credential-free helper, `argus-github-api`, with the full command matrix of the
 [Gitea helper](gitea-helper.spec.md).
 
-In scope: the `github` forge credential, provider choice per repository, OneCLI
-injection for github.com, `argus-github-api`, the task prompt, the host-side
-preflight and continuation observer, the `argus-delegate` CI probe, and delivery
+In scope: the `github` forge credential, provider choice per repository, injection
+for github.com, `argus-github-api`, the task prompt, the host-side preflight, the `argus-delegate` CI probe, and delivery
 PR-state reads ([task delivery](task-delivery.spec.md)).
 
 # 2. Non-Goals
@@ -40,8 +40,7 @@ A repository on host `github.com` is a `github` repository; every other host is
 `gitea`. The rule lives in one function per language (`repository_provider` in
 `argus_core.accounts`, `repositoryProvider` in `github-api.mjs`) and nothing else
 decides it. A forge integration is bound to its repository's host ([forge
-integrations](forge-integrations.spec.md) 3.2), and the NanoClaw host refuses a
-credential whose provider is not its repository's, so a GitHub task never receives
+integrations](forge-integrations.spec.md) 3.2), and the proxy scopes a credential to its own host and repository, so a GitHub task never receives
 a Gitea token and the reverse.
 
 ## 3.2 Credential
@@ -55,46 +54,18 @@ read, Metadata read. The dashboard's forge form shows one token field for it.
 
 ## 3.3 Injection
 
-The host writes the same two OneCLI `generic` secrets as for Gitea, with GitHub's
-hosts and formats:
+The [credential proxy](credential-proxy.spec.md) 3.3 injects the same two scopes as for
+Gitea, with GitHub's hosts and formats:
 
-| Secret | Host | Path | Header |
+| Scope | Host | Path | Header |
 | --- | --- | --- | --- |
-| `…-repository-rest` | `api.github.com` | `/repos/{owner}/{repo}/*` | `Authorization: Bearer <token>` |
-| `…-repository-git` | `github.com` | `/{owner}/{repo}.git/*` | `Authorization: Basic base64(x-access-token:<token>)` |
+| REST | `api.github.com` | `/repos/{owner}/{repo}/*` | `Authorization: Bearer <token>` |
+| Git | `github.com` | `/{owner}/{repo}.git/*` | `Authorization: Basic base64(x-access-token:<token>)` |
 
 The REST host differs from the clone host, so the REST rule cannot match a Git path and
-the reverse.
-
-GitHub owner and repository names are case-insensitive, but OneCLI path patterns are
-not: a repository configured as `2mundos/argus` that GitHub spells `2Mundos/argus`
-would get no credential on a remote or API call written the other way. So a lease covers
-at most two exact spellings of the one repository, never a wildcard or a case fold:
-
-1. **Bootstrap.** The host applies the two secrets for the configured spelling and runs
-   the preflight through them ([failure classes](failure-classes.spec.md) 3.3.1). The
-   helper's verdict carries GitHub's own `full_name` and `clone_url` as text only.
-2. **Verify.** The host accepts that spelling only when `clone_url` is exactly
-   `https://github.com/{owner}/{repo}.git` (no userinfo, port, query, fragment or extra
-   path; the host as written), `full_name` is exactly its `{owner}/{repo}`, and both
-   differ from the configured repository in letter case only. Anything else is
-   `rejected` and the configured spelling stays the only one.
-3. **Adopt.** Only after the probe proved an authenticated credential (write access or a
-   private repository; a public answer proves nothing) does the host re-apply the lease
-   with the verified spelling as primary (`…-repository-rest`, `…-repository-git`) and
-   the configured one as alias (`…-repository-rest-alias`, `…-repository-git-alias`),
-   the same values and formats, then confirm all four are assigned with exact scopes.
-   A failed re-apply or an unconfirmed scope fails the preflight closed. The task's
-   `repository_url` becomes the verified spelling. The evidence event records the
-   decision in closed values (`canonical`: `not_reported`, `rejected`, `same`,
-   `unproven`, `verified`, `adopted`, `adopt_failed`), never the URL text.
-
-The alias secrets are assigned, reconciled and revoked with the primary ones: a lease
-applied without an alias unassigns any earlier alias, release unassigns all four, and
-the assignment check reports an assigned alias nobody expects as a scope mismatch. Gitea
-repositories have no alias. Everything else (allowlist check before applying, reconcile of the full
-lease set, unassign on release, no token in the task, env, prompt or logs) is the Gitea
-behaviour of [worker lifecycle](worker-lifecycle.spec.md).
+the reverse. Owner and repository names are compared case-insensitively, as GitHub does,
+so any spelling of the one repository works and no other repository matches. The token is
+never in the task, env, prompt or logs, and access ends with the attempt.
 
 ## 3.4 `argus-github-api`
 
@@ -126,22 +97,14 @@ Where GitHub differs, the helper adapts and the difference is visible in `--help
 (default `merge`) merges through `GitHubApi.mergePullRequest`. It runs only when the
 Argus channel issued an authorization for the running attempt. When the claim
 authorizes a merge (deliverable `pr_merged` with `auto_merge`, or `allow_merge` from an
-orchestrator-origin task) and the task has `repository:write`, the channel sets four
+orchestrator-origin task) and the task has `repository:write`, the worker sets four
 variables in its environment at the start of the attempt: `ARGUS_MERGE_AUTH_KEY` (a random
 per-attempt key), `ARGUS_MERGE_AUTH_TASK`, `ARGUS_MERGE_AUTH_ATTEMPT`, and
 `ARGUS_MERGE_AUTHORIZED`, the lowercase hex HMAC-SHA256 of `merge:<task>:<attempt>` under the
 key. It clears all four (and any preset values) for every other task and when the attempt
-ends. It is minted by `scopeMergeAuthorization` in `argus-merge-auth.ts` at the start of each
-attempt, from `taskMayMerge`, so every attempt has a new key and a new token. It reaches the
-session through the host process environment: a session is a separate container whose
-environment is built from the `contributedEnv` allowlist of `container-runner.ts`, which
-`install.sh` patches (`patch-merge-auth-env.py`, also applied to a runner patched before these
-names existed). The Codex provider filters the session environment again through
-`CODEX_ENV_ALLOWLIST` in `codex-app-server.ts` (`buildCodexProcessEnv`), so `install.sh` adds the
-same four names to that list. The list carries no provider key: the CLI authenticates from the
-gateway's sentinel `CODEX_HOME/auth.json` ([Codex accounts](codex-accounts.spec.md)). Both allowlists must carry all four names; the runner deletes the
-four from any prepopulated contribution or gateway env before forwarding the host values, so a
-name unset on the host leaves none and an attempt for which `taskMayMerge` is false carries none.
+ends. It is minted by `delivery.py` in `apps/worker` at the start of each attempt, from the claim's merge
+grant, so every attempt has a new key and a new token, and an attempt without the grant
+carries none. It reaches the agent through the session's environment.
 A `pr_green` attempt does not qualify through `auto_merge` alone, but a trusted
 `input.delivery.allow_merge === true` can authorize it with `repository:write`. The command
 recomputes the token and compares it in constant time. Without
@@ -174,10 +137,9 @@ have the command.
 ## 3.5 Callers pick the client by host
 
 `github-api.mjs` exports `repositoryClient(url, allowlist, fetch?)`, which returns a
-`GitHubApi` or a `GiteaApi` per 3.1. The continuation observer and the
-`argus-delegate` CI probe use it. The host preflight does not: the host has no OneCLI
-proxy, so it runs `argus-github-api repo-preflight` (or the Gitea helper, by host) in
-an ephemeral session container ([failure classes](failure-classes.spec.md) 3.3.1). Both clients expose `ciStatuses(sha)`: Gitea
+`GitHubApi` or a `GiteaApi` per 3.1. The `argus-delegate` CI probe uses it. The worker's preflight does
+not: it runs plain git through the proxy ([failure classes](failure-classes.spec.md)
+3.3.1). Both clients expose `ciStatuses(sha)`: Gitea
 returns its statuses as before; GitHub returns statuses plus check runs mapped to
 `{id, context, state}`, so `milestones.mjs` reduces either without knowing the forge.
 
@@ -195,7 +157,7 @@ holds.
 
 # 4. Open Questions
 
-1. The OneCLI egress proxy must reach the signed storage hosts of 3.4 for `job-logs` and
+1. The egress proxy must reach the signed storage hosts of 3.4 for `job-logs` and
    `artifact-download`; verify on the first canary.
 2. Fine-grained PAT permission names change over time; confirm the list in 3.2 against
    GitHub's settings page when the first token is created.
@@ -208,29 +170,25 @@ holds.
 - `gitea-api.mjs` changes are hooks only (product name, header and paging hooks, a
   redirect policy method, the reported-spelling hook of 3.3, the `main` options); its
   output for Gitea is unchanged and its tests stay green unmodified.
-- Tests are offline: `github-api.test.mjs` with a mocked fetch, the installer pytest
-  for both binaries, API tests for validation, leasing and delivery reads.
+- Tests are offline: `github-api.test.mjs` with a mocked fetch, API tests for validation, leasing and delivery reads.
 
 # 6. Implementation Consequences
 
 - `packages/core`: `REPOSITORY_PROVIDERS`, `repository_provider`, `role_accepts`.
 - `apps/api`: `PrChecker` per provider; the credential itself is a forge integration.
 - `apps/dashboard`: the forge form's token-only variant for github.com.
-- `integrations/nanoclaw`: `github-api.mjs` (+ `.d.mts`, tests),
-  `normalizeRepositoryUrl` (provider, REST host and path), `applyRepositoryLease`
-  (with the alias of 3.3), `verifiedCanonicalRepositoryUrl`,
-  repository credential request, preflight, observer, prompt, `argus-delegate` probe, install
-  script, tools layer, engines patcher, Radar layer, CI tools-layer smoke.
+- `packages/worker-tools`: `github-api.mjs` (+ `.d.mts`, tests) and the `argus-delegate`
+  probe; `apps/worker/src/argus_worker/workspace/repository.py` and `preflight.py`; the
+  tools layer and its CI smoke.
 - Rollout is the Gitea helper's: rebuild the agent image or tools layer, canary
   `argus-github-api --help`, `repo-get`, `status --pr N` on one worker, then recreate the
-  rest. Point the `argus` project's repository at `https://github.com/2Mundos/argus`
-  and add its forge integration.
+  rest.
 
 ## Verification boundary
 
 - Commands:
-  - `uv run pytest -q -p no:cacheprovider integrations/nanoclaw/tests/test_gitea_api_install.py apps/api/tests/test_project_repository.py`
+    - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_project_repository.py`
   - `pnpm test` runs `packages/worker-tools/github-api.test.mjs` among others.
   - `make test` runs the whole Python and Node suite.
-- Verified: fixture and fake-API level only: `github-api.test.mjs` with a mocked fetch, the installer pytest for the helper binaries, and API tests for repository validation and leasing.
+- Verified: fixture and fake-API level only: `github-api.test.mjs` with a mocked fetch, and API tests for repository validation and leasing.
 - Not verified: calls to the real GitHub API with a real token; the worker rollout in the spec (recreated instances, a `github.com` forge integration) on a real node; the dashboard form in a real browser; production.

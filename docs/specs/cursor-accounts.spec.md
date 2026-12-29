@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-17
-updated: 2026-12-09
+updated: 2026-12-29
 ---
 
 # Cursor accounts: import, executor lease, delegated CLI
@@ -24,22 +24,16 @@ on create and replace, and deliver it to the **delegated** Cursor CLI
 - **Lease**: the `executor` lease role selects a `cursor` account next to the
   engine's account (for example Codex or Claude). Cursor is never an `engine`
   lease and never replaces the primary harness.
-- **Delivery**: the NanoClaw channel (trusted host) writes the credential into
-  the OneCLI vault. API keys are exchanged for a short-lived access token on the
-  host only (`POST https://api2.cursor.sh/auth/exchange_user_api_key`): by the
-  channel for OneCLI, and by the credential proxy resolver in `apps/api` for
-  native workers ([credential proxy](credential-proxy.spec.md) §3.4). The
-  worker never performs that exchange. OAuth logins use the exchanged or imported
-  `accessToken` on the host; `refreshToken` stays in Argus, is never sent to
-  OneCLI or the container, and is **not** refreshed automatically by the channel
-  (operators renew in Argus when access nears expiry).
-  The worker holds a **non-secret sentinel** only (the native credential proxy's CONNECT mode can swap it instead of the gateway, see [credential proxy](credential-proxy.spec.md) §3.2): a stub `auth.json` with a
-  fake JWT-shaped `accessToken` and a placeholder `refreshToken` (never a real
-  provider token). The gateway injects the real bearer token only for
-  `api2.cursor.sh` on paths `/agent.v1.*` and `/aiserver.v1.*` (generic
-  secrets, one per path family). **`CURSOR_API_KEY` is never set in the worker**
-  (the native CLI would call `/auth/exchange_user_api_key` locally). Other hosts
-  and paths are forwarded untouched.
+- **Delivery**: the session container holds a **non-secret sentinel** only: a stub
+  `auth.json` with a fake JWT-shaped `accessToken` and a placeholder `refreshToken`. The
+  [credential proxy](credential-proxy.spec.md) (§3.2, CONNECT mode) injects the real
+  bearer token on the wire, only for `api2.cursor.sh` on paths `/agent.v1.*` and
+  `/aiserver.v1.*`. API keys are exchanged for a short-lived access token in the API
+  process only (`POST https://api2.cursor.sh/auth/exchange_user_api_key`,
+  `proxy/cursor_exchange.py`). The `refreshToken` of an OAuth login stays in Argus and is
+  **not** refreshed automatically (operators renew in Argus when access nears expiry).
+  **`CURSOR_API_KEY` is never set in the container** (the CLI would call the exchange
+  itself).
 - **Executor selection**: the executor lease is the best usable account across
   all runtime-supported providers by priority
   ([global account selection](account-selection.spec.md)); a Cursor account is
@@ -50,9 +44,8 @@ on create and replace, and deliver it to the **delegated** Cursor CLI
 
 - Reading host `~/.config/cursor`, live Argus secrets, or `.env` from agents.
 - Mounting a full imported auth JSON into the worker (no raw credential mount).
-- Refreshing OAuth access tokens inside the channel or worker; expired or
-  near-expired access tokens are rejected at apply time (five-minute margin,
-  matching the shipped CLI).
+- Refreshing OAuth access tokens; the proxy rejects expired or near-expired ones
+  (five-minute margin, matching the shipped CLI).
 - Replacing Claude/Codex as the default engine or global executor.
 - Running a paid Cursor model call in CI; fleet acceptance uses a parent-run
   bounded smoke with a real leased account (see [fleet smoke ref](../runbooks/2026-10-18.cursor-fleet-smoke.ref.md)).
@@ -60,8 +53,7 @@ on create and replace, and deliver it to the **delegated** Cursor CLI
 # 3. Decisions Made
 
 - **Account shape** (`packages/core/src/argus_core/cursor_auth.py`): two shapes,
-  never mixed; validation on REST create/replace and in the channel before
-  OneCLI apply. Responses never echo token values.
+  never mixed; validation on REST create/replace. Responses never echo token values.
 - **Quota** ([account usage](account-usage.spec.md) 3.3): an imported login
   (`kind=subscription`) is read by Argus from `api2.cursor.sh`
   `aiserver.v1.DashboardService` (`GetCreditGrantsBalance`,
@@ -74,34 +66,24 @@ on create and replace, and deliver it to the **delegated** Cursor CLI
   3.3); without one it reads `no_admin_key`, and the login path does not apply.
 - **Executor-only provider**: `cursor` is listed in `EXECUTOR_ONLY`; the `engine`
   lease role never returns it, the `executor` role may.
-- **OneCLI mapping** (`integrations/nanoclaw/argus-accounts.ts`): two generic
-  secrets per agent group (`argus-<group>-cursor-agent` and
-  `argus-<group>-cursor-aiserver`), same access token value, distinct path
-  patterns. Host pattern is exactly `api2.cursor.sh`.
-- **Child runtime** (`argus-cursor-stub.ts`, `argus-delegate`): generic Cursor
-  secrets do not add `CURSOR_*` to `container-config` env (only proxy + CA).
-  The trusted host detects assignment via OneCLI agent/secret **metadata** (no
-  secret values), then mounts read-only sentinel stubs at
-  `/home/node/.config/cursor/auth.json` and `cli-config.json` (HTTP/1.1 preset).
-  `argus-delegate` treats stub `auth.json` presence under `XDG_CONFIG_HOME` as
-  authenticated. Because the native CLI atomically rewrites `cli-config.json`
-  via temp files in `CURSOR_CONFIG_DIR`, `prepareExecutorEnv` copies sentinel
-  `auth.json` and HTTP/1.1 `cli-config.json` into a **per-run writable tree**
-  under `{authorized cwd}/.argus-delegate-runtime/cursor-config/` when gateway
-  mounts are read-only; RO stub paths are never mutated. Read-only delegation
-  uses `--trust` on the already authorized workspace cwd and does **not** pass
-  `--force` (tool permissions); write mode may pass `--force` as today.
+- **Child runtime** (`sessions/cursor.py`, `sessions/wiring.py`, `argus-delegate`): the
+  worker writes the sentinel `auth.json` and an HTTP/1.1 `cli-config.json` under
+  `~/.config/cursor`. `argus-delegate` treats the stub `auth.json` under
+  `XDG_CONFIG_HOME` as authenticated, and `prepareExecutorEnv` copies both files into a
+  **per-run writable tree** under
+  `{authorized cwd}/.argus-delegate-runtime/cursor-config/`, because the CLI rewrites
+  `cli-config.json`. Read-only delegation uses `--trust` on the already authorized cwd and
+  does **not** pass `--force` (tool permissions); write mode may.
 - **Engine catalogue** (public API): Cursor is `role: executor` only. Readiness
   for a running worker is **stub `auth.json` present** (sentinel session shape)
-  plus gateway path-scoped injection configured on the host—not `CURSOR_API_KEY`
-  in fleet workers and not an Argus lease visible inside the container alone.
+  plus the proxy's path-scoped injection, not `CURSOR_API_KEY`
+  in the container and not an Argus lease visible inside the container alone.
   Catalogue fields such as `usable` / `authenticated` / `validated` reflect that
   delegated path after lease apply, not raw env API keys in the child.
 
 # 4. Open Questions
 
-- Whether OneCLI will add more Cursor API path families; new routes need an
-  explicit generic secret each (no broad host wildcard).
+- New Cursor API path families need an explicit proxy scope each (no broad host wildcard).
 - OAuth refresh on the trusted host without giving the refresh token to the CLI
   (out of scope until designed; until then operators renew in Argus).
 
@@ -109,8 +91,7 @@ on create and replace, and deliver it to the **delegated** Cursor CLI
 
 - Admin scope for import and credential replace. Workers lease only; the container
   never sees the real access token, refresh token, or API key.
-- API key exchange and lease apply run on the NanoClaw host (OneCLI) or in the
-  API's credential proxy (native workers), never in the worker container.
+- The API key exchange runs in the API's credential proxy, never in the worker container.
 - No credential value in a response, listing, event, log, or error.
 
 # 6. Implementation Consequences
@@ -118,19 +99,10 @@ on create and replace, and deliver it to the **delegated** Cursor CLI
 - `packages/core`: `cursor_auth.py`; `accounts.py` role eligibility.
 - `apps/api`: cursor validation on create/replace; tests in
   `test_cursor_accounts.py`.
-- `integrations/nanoclaw`: `argus-accounts.ts` (mapping, exchange, apply),
-  `argus-cursor-stub.ts`, `argus.ts` (executor lease),
-  `argus-delegate` (`prepareExecutorEnv`, `--trust`, private `CURSOR_CONFIG_DIR`),
-  `install.sh` hooks into `onecli.ts`.
-- Native worker (`apps/worker`): `sessions/cursor.py` and `sessions/wiring.py`
-  write the non-secret sentinel `auth.json` and `cli-config.json` and wire
-  [credential proxy](credential-proxy.spec.md) Mode B (`HTTPS_PROXY` CONNECT
-  scoped to `api2.cursor.sh`) for subscription tokens; `api_key`
-  accounts wire the same sentinels; the exchange runs in
-  `apps/api/proxy/cursor_exchange.py` via `proxy/resolver.py`.
-- **Acceptance (automated)**: `make check`; channel/gateway tests after
-  `install.sh` into a NanoClaw checkout; fake-credential delegate/proxy probes
-  in the integration scripts (no live Cursor model in CI).
+- `apps/worker`: `sessions/cursor.py` and `sessions/wiring.py` (sentinel files, the CONNECT
+  proxy scoped to `api2.cursor.sh`); `apps/api`: `proxy/resolver.py` and
+  `proxy/cursor_exchange.py`; `argus-delegate` (`prepareExecutorEnv`, `--trust`).
+- **Acceptance (automated)**: `make check` (no live Cursor model in CI).
 - **Acceptance (fleet)**: parent-run `argus-delegate agent --read-only` with an
   explicit model (for example `composer-2.5`), **native CLI exit code 0**, and an
   exact controlled nonce echoed in the CLI JSON result—not merely Argus task
@@ -143,9 +115,9 @@ on create and replace, and deliver it to the **delegated** Cursor CLI
   - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_cursor_accounts.py packages/core/tests/test_cursor_auth.py`
   - `make test` runs the whole Python and Node suite.
 - Verified: unit and fake-API level. Import validation and the `executor` lease run
-  against an in-memory database and store; the channel stub and delegate run with fake
-  credentials (`integrations/nanoclaw/argus-cursor-stub.test.ts` only in a provisioned NanoClaw
-  checkout, `packages/worker-tools/engines/argus-delegate.test.mjs` under `node --test`).
+  against an in-memory database and store; the worker stub and delegate run with fake
+  credentials (`apps/worker/tests/sessions/test_cursor_agy_muse.py`,
+  `packages/worker-tools/engines/argus-delegate.test.mjs`).
 - Not verified: a live Cursor model call (none runs in CI); the fleet acceptance (native
   CLI exit code 0 and a controlled nonce echo), recorded in
   [the Cursor fleet smoke](../runbooks/2026-10-18.cursor-fleet-smoke.ref.md); any

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-24
-updated: 2026-11-29
+updated: 2026-12-29
 ---
 
 # PR steward: keep an approved pull request moving
@@ -184,7 +184,7 @@ the worker to pass it.
   repair or decision.
 - `apps/api/src/argus_api/tasks/merge_resume.py` (or a `steward.py` beside it): the
   repair request, the stop decision, and `resumed_for_approval` counting a repair.
-- `apps/api/src/argus_api/tasks/independent_review.py`: `max_repairs` on
+- `apps/api/src/argus_api/tasks/independent_review/`: `max_repairs` on
   `IndependentReviewSetting`; `on_parent_complete` records
   `review.steward_repair_pushed`.
 - `packages/core/src/argus_core/decisions.py`: gate `pr_not_ready`.
