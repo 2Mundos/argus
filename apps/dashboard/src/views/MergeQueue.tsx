@@ -8,6 +8,7 @@ import {
   fetchText,
   type MergeQueueEntry,
   type MergeQueueEvidence,
+  type MergeQueueHalt,
 } from "../api";
 import { DateChip } from "../DateChip";
 import { useLiveData } from "../live";
@@ -218,6 +219,14 @@ function Entry({ entry, onChanged }: { entry: MergeQueueEntry; onChanged: () => 
         </a>
         <Verdict entry={entry} />
         <code title={entry.head_sha}>{entry.head_sha.slice(0, 9)}</code>
+        {entry.landed_sha ? (
+          <span className="small">
+            merged by the queue as{" "}
+            <code title={entry.landed_sha}>{entry.landed_sha.slice(0, 9)}</code>
+          </span>
+        ) : (
+          entry.task_id && <span className="muted small">to be merged</span>
+        )}
         {entry.retried && <span className="muted small">verified again later</span>}
         <span className="muted small">
           {entry.started_at && entry.finished_at && (
@@ -321,6 +330,46 @@ function Evidence({ evidence }: { evidence: MergeQueueEvidence }) {
   );
 }
 
+function Halt({
+  project,
+  halt,
+  onChanged,
+}: {
+  project: string;
+  halt: MergeQueueHalt;
+  onChanged: () => void;
+}) {
+  const [failure, setFailure] = useState<string>();
+  async function resume() {
+    setFailure(undefined);
+    try {
+      await call(
+        api.POST("/api/projects/{slug}/merge-queue/resume", {
+          params: { path: { slug: project } },
+        }),
+      );
+      onChanged();
+    } catch (err) {
+      setFailure((err as Error).message);
+    }
+  }
+  return (
+    <section className="card" aria-label="Halted">
+      <p>
+        <strong>The queue is halted and merges nothing:</strong> {halt.reason}.{" "}
+        <DateChip at={halt.halted_at} />
+      </p>
+      <p className="muted small">Check the base branch before you resume it.</p>
+      {failure && (
+        <p className="error" role="alert">
+          {failure}
+        </p>
+      )}
+      <ActionButton action={resume}>Resume merging</ActionButton>
+    </section>
+  );
+}
+
 const queueEvent = (project: string) => (event: ArgusEvent) =>
   event.subject_type === "settings" ||
   (event.subject_type === "project" &&
@@ -358,8 +407,11 @@ export function MergeQueue({ project }: { project: string }) {
           <p className="muted">
             {data.mode === "off"
               ? "The merge queue is off for this project."
-              : `Shadow mode: each open pull request is merged with ${data.base} and checked. Nothing is merged or blocked.`}
+              : data.mode === "land"
+                ? `Land mode: the queue merges a task's pull request into ${data.base} once it passes there. A person merges the others.`
+                : `Shadow mode: each open pull request is merged with ${data.base} and checked. Nothing is merged or blocked.`}
           </p>
+          {data.halt && <Halt project={project} halt={data.halt} onChanged={reload} />}
           {data.evidence && <Evidence evidence={data.evidence} />}
           {(data.mode !== "off" || data.active.length > 0) && (
             <section aria-label="In the queue">

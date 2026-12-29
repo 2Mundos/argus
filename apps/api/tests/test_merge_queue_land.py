@@ -1,0 +1,466 @@
+"""Landing with a stateful fake Gitea behind the real client, and a fake verifier
+(docs/specs/merge-queue.spec.md 3.2, 3.8)."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx2 as httpx
+import pytest
+from argus_api import main as _main  # noqa: F401  (loads the packages in order)
+from argus_api import merge_queue as mq
+from argus_api import merge_queue_land as land
+from argus_api import merge_queue_view as view
+from argus_api.db import Database
+from argus_api.errors import ConflictError, ValidationFailedError
+from argus_api.events import record
+from argus_api.inbox import inbox
+from argus_api.merge_queue_forge import LandingForge, Pull
+from argus_api.secrets import MemorySecretStore
+from argus_api.settings import service as settings_svc
+from argus_api.tasks import service
+from argus_api.tasks.delivery import OpenPr, PrRef
+from argus_core.tasks import TaskCreate
+from test_merge_queue import SHADOW, Verifier, configure, give
+from test_review_settle import execution
+
+HEAD, NEW_HEAD, BASE, MOVED, TREE, MERGE = (c * 40 for c in "abcdef")
+REPO = ("git.test", "o", "r")
+REF = PrRef(*REPO, 1)
+PASSED = mq.Outcome(mq.Verdict.PASSED, base_sha=BASE, tree_sha=TREE)
+FAILED = mq.Outcome(mq.Verdict.FAILED, base_sha=BASE, tree_sha=TREE)
+REVIEW_ON = {"mode": "different_model", "max_rounds": 3}
+LAND = {**SHADOW, "mode": "land", "merge_style": "squash"}
+
+
+class Gitea:
+    """PR 1 on `main`. `merges` is what each merge call does, `ok` when it runs out:
+    ok, lost (merged, no answer), dropped (not merged, no answer), refused, pushed
+    (someone moved the base just before) or altered (another tree)."""
+
+    def __init__(self) -> None:
+        self.head, self.tip = HEAD, BASE
+        self.state, self.merged = "open", False
+        self.parent, self.tree = "", TREE
+        self.merges: list[str] = []
+        self.calls: list[dict[str, Any]] = []
+        self.statuses: list[tuple[str, str]] = []
+        self.reviews: list[dict[str, Any]] = []
+        self.down: set[str] = set()  # path parts that answer 502
+
+    # What the queue's own poll sees.
+    async def list_open(self, _conn, repo) -> list[OpenPr]:
+        assert repo == REPO
+        mine = OpenPr(REF, self.head, "main", draft=False, fork=False)
+        other = OpenPr(PrRef(*REPO, 2), HEAD, "main", draft=False, fork=False)
+        return [mine, other] if self.state == "open" else [other]
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"].startswith("Basic ")
+        path = request.url.path.removeprefix("/api/v1/repos/o/r")
+        if any(part in path for part in self.down):
+            return httpx.Response(502)
+        if path == "/pulls/1/merge":
+            return self.merge(json.loads(request.content))
+        if path.startswith("/statuses/"):
+            body = json.loads(request.content)
+            assert body["context"] == "argus/merge-queue"
+            self.statuses.append((path.removeprefix("/statuses/"), body["state"]))
+            return httpx.Response(201, json={})
+        if path == "/pulls/1/reviews":
+            first = request.url.params["page"] == "1"
+            return httpx.Response(200, json=self.reviews if first else [])
+        found = {
+            "/pulls/1": {
+                "state": self.state,
+                "merged": self.merged,
+                "merge_commit_sha": MERGE if self.merged else None,
+                "head": {"sha": self.head},
+                "base": {"ref": "main"},
+                "user": {"login": "worker"},
+            },
+            "/branches/main": {"commit": {"id": self.tip}},
+            f"/git/commits/{MERGE}": {
+                "commit": {"tree": {"sha": self.tree}},
+                "parents": [{"sha": self.parent}],
+            },
+        }[path]
+        return httpx.Response(200, json=found)
+
+    def merge(self, body: dict[str, Any]) -> httpx.Response:
+        self.calls.append(body)
+        what = self.merges.pop(0) if self.merges else "ok"
+        if what == "dropped":
+            raise httpx.ReadTimeout("no answer")
+        if what == "refused" or self.merged:
+            return httpx.Response(405, json={})
+        if what == "pushed":
+            self.tip = MOVED
+        if what == "altered":
+            self.tree = MOVED
+        self.parent, self.tip = self.tip, MERGE
+        self.state, self.merged = "closed", True
+        if what == "lost":
+            raise httpx.ReadTimeout("no answer")
+        return httpx.Response(200)
+
+
+class World:
+    """A task that asked for PR 1 to be merged, in a project that lands."""
+
+    def __init__(self, db: Database) -> None:
+        self.db, self.gitea, self.verifier = db, Gitea(), Verifier()
+        self.secrets = MemorySecretStore()
+        self.task = ""
+        self.restart()
+
+    def restart(self) -> None:
+        forge = LandingForge(self.secrets, httpx.MockTransport(self.gitea))
+        self.queue = mq.MergeQueue(
+            self.db,
+            self.gitea,  # ty: ignore[invalid-argument-type]
+            self.verifier,
+            lander=land.Lander(self.db, forge),
+        )
+
+    async def setting(self, value: dict[str, Any]) -> None:
+        async with self.db.write() as tx:
+            await tx.conn.execute(
+                "UPDATE settings SET value = ? WHERE scope = 'demo' AND key = ?",
+                (json.dumps(value), settings_svc.MERGE_QUEUE_KEY),
+            )
+
+    async def put(self, key: str, value: Any) -> None:
+        async with self.db.write() as tx:
+            await settings_svc.put_setting(tx, Path(), "demo", key, value, "admin:test")
+
+    async def request(self, head: str = HEAD, pr: str = REF.url) -> int:
+        async with self.db.write() as tx:
+            return await land.request(tx, self.task, pr, head, "agent:worker")
+
+    async def give(self, outcome: mq.Outcome) -> int:
+        return (await give(self.queue, self.verifier, outcome)).entry_id
+
+    async def poll(self) -> None:
+        """A poll, and the landing it may have taken up."""
+        await self.queue.poll()
+        if active := self.queue._active():
+            await active[1]
+
+    async def page(self) -> view.MergeQueuePage:
+        async with self.db.read() as conn:
+            return await view.queue_page(conn, "demo", 25, None)
+
+    async def entry(self, entry_id: int) -> view.MergeQueueEntry:
+        page = await self.page()
+        return next(e for e in [*page.active, *page.items] if e.id == entry_id)
+
+
+@pytest.fixture
+async def world(db: Database) -> World:
+    await configure(db, SHADOW)
+    world = World(db)
+    await world.setting(LAND)
+    await world.put("delivery.auto_merge", True)
+    await world.secrets.put(
+        "merge-queue-landing-demo",
+        {"host": "git.test", "username": "bot", "token": "t"},
+    )
+    async with db.write() as tx:
+        await tx.conn.execute("UPDATE projects SET repository_url = ?", ("https://git.test/o/r",))  # fmt: skip
+        made = await service.create_task(
+            tx,
+            TaskCreate(
+                project="demo", title="t", required_capabilities=["repository:write"]
+            ),
+            "human:test",
+        )
+        await tx.conn.execute(
+            "UPDATE tasks SET deliverable = 'pr_merged', state = 'in_review',"
+            " progress_message = ?, delivery_forge = ? WHERE id = ?",
+            (REF.url, json.dumps({"pr": REF.url}), made.id),
+        )
+    world.task = made.id
+    return world
+
+
+async def test_a_requested_pr_lands_and_others_are_only_verified(world: World) -> None:
+    await world.poll()
+    # The task's PR waits for its request; the other one enters on sight.
+    assert [e.pr_number for e in (await world.page()).active] == [2]
+    entry_id = await world.request()
+    assert await world.request(HEAD.upper()) == entry_id
+    other = await world.give(PASSED)
+    assert await world.give(PASSED) == entry_id
+    landed = await world.entry(entry_id)
+    assert (landed.verdict, landed.landed_sha, landed.reason) == ("passed", MERGE, None)
+    assert (await world.entry(other)).landed_sha is None
+    assert world.gitea.calls == [{"Do": "squash", "head_commit_id": HEAD}]
+    assert world.gitea.statuses == [(HEAD, "success")] * 2
+    assert (await world.page()).halt is None
+
+
+async def test_a_rejected_request_is_not_merged(world: World) -> None:
+    entry_id = await world.request()
+    await world.give(FAILED)
+    assert (await world.entry(entry_id)).verdict == "failed"
+    assert world.gitea.calls == [] and world.gitea.statuses == [(HEAD, "failure")]
+    assert await world.request() == entry_id  # a new head needs a new request
+
+
+@pytest.mark.parametrize(
+    ("merges", "calls", "landed", "halt"),
+    [
+        (["lost"], 1, MERGE, None),
+        (["dropped"], 2, MERGE, None),
+        (["dropped", "dropped"], 2, None, "the forge did not merge #1 (no answer)"),
+        (["refused", "refused"], 2, None, "the forge did not merge #1 (HTTP 405)"),
+        (["pushed"], 1, MERGE, "#1 was merged on another base than the one tested"),
+        (["altered"], 1, MERGE, "#1 was merged with other content than the one tested"),
+    ],
+)
+async def test_only_the_read_back_says_what_happened(
+    world: World, merges: list[str], calls: int, landed: str | None, halt: str | None
+) -> None:
+    world.gitea.merges = merges
+    entry_id = await world.request()
+    await world.give(PASSED)
+    entry, page = await world.entry(entry_id), await world.page()
+    assert (entry.landed_sha, len(world.gitea.calls)) == (landed, calls)
+    assert (page.halt.reason if page.halt else None) == halt
+    assert entry.state == ("done" if landed else "waiting")
+
+
+@pytest.mark.parametrize("merged", [True, False])
+async def test_a_restart_reads_back_before_anything_else(
+    world: World, merged: bool
+) -> None:
+    """The forge is unreachable right after the merge call, and Argus restarts."""
+    world.gitea.merges = ["lost" if merged else "dropped"]
+    entry_id = await world.request()
+    down = world.gitea.down
+
+    def merge_then_down(body: dict[str, Any], real=world.gitea.merge) -> httpx.Response:
+        down.add("/pulls/1")
+        return real(body)
+
+    world.gitea.merge = merge_then_down  # ty: ignore[invalid-assignment]
+    await world.give(PASSED)
+    assert (await world.entry(entry_id)).state == "running"
+    async with world.db.write() as tx:
+        with pytest.raises(ConflictError, match="being merged"):
+            await mq.cancel(tx, await view._row(tx.conn, "demo", entry_id), "admin:a")
+    world.restart()
+    await world.poll()  # still down: nothing is verified or merged meanwhile
+    await world.queue.start_next()
+    assert world.verifier.jobs.empty() and len(world.gitea.calls) == 1
+    down.clear()
+    del world.gitea.merge
+    await world.poll()
+    assert (await world.entry(entry_id)).landed_sha == MERGE
+    assert len(world.gitea.calls) == (1 if merged else 2)
+
+
+async def test_a_moved_base_is_verified_again_at_the_same_place(world: World) -> None:
+    entry_id = await world.request()
+    await world.poll()
+    world.gitea.tip = MOVED
+    await world.give(PASSED)
+    entry = await world.entry(entry_id)
+    assert (entry.state, entry.reason) == ("waiting", "the base moved")
+    again = mq.Outcome(mq.Verdict.PASSED, base_sha=MOVED, tree_sha=TREE)
+    assert await world.give(again) == entry_id  # before PR 2, which entered later
+    assert (await world.entry(entry_id)).landed_sha == MERGE
+
+
+async def test_back_to_shadow_merges_nothing_more(world: World) -> None:
+    entry_id, _ = await world.request(), await world.queue.start_next()
+    job, result = await world.verifier.jobs.get()
+    await world.setting({**LAND, "mode": "shadow"})
+    result.set_result(PASSED)
+    assert world.queue._running
+    await world.queue._running[1]
+    entry = await world.entry(entry_id)
+    assert (job.entry_id, entry.verdict, entry.task_id) == (entry_id, "passed", None)
+    assert world.gitea.calls == []
+    with pytest.raises(ConflictError, match="does not land"):
+        await world.request()
+
+
+async def test_a_halt_holds_requests_until_an_admin_resumes(world: World) -> None:
+    world.gitea.merges = ["refused", "refused"]
+    entry_id = await world.request()
+    await world.give(PASSED)
+    await world.poll()
+    world.restart()
+    await world.give(PASSED)  # PR 2 is still verified
+    await world.queue.start_next()
+    assert world.verifier.jobs.empty()
+    assert (await world.entry(entry_id)).reason == mq.HALTED
+    async with world.db.snapshot() as snap:
+        items = (await inbox(snap, project="demo")).items
+    halted = [i.title for i in items if i.subject_type == "merge_queue"]
+    assert halted == [
+        "Merge queue halted: the forge did not merge #1 (HTTP 405)",
+    ]
+    async with world.db.write() as tx:
+        await land.resume(tx, "demo", "admin:a")
+        with pytest.raises(ConflictError, match="not halted"):
+            await land.resume(tx, "demo", "admin:a")
+    assert await world.give(PASSED) == entry_id
+    assert (await world.entry(entry_id)).landed_sha == MERGE
+
+
+async def test_what_changed_during_the_checks_is_not_merged(world: World) -> None:
+    entry_id = await world.request()
+    world.gitea.head = NEW_HEAD
+    await world.give(PASSED)
+    entry = await world.entry(entry_id)
+    assert (entry.verdict, entry.reason) == (
+        "cancelled",
+        "the pull request has a new head",
+    )
+    world.gitea.head = HEAD
+    entry_id = await world.request()
+    await world.put("delivery.auto_merge", False)
+    await world.give(PASSED)
+    assert (await world.entry(entry_id)).reason == (
+        "the queue may not merge it: its task may not merge"
+    )
+    with pytest.raises(ConflictError, match="may not merge"):
+        await world.request()
+    with pytest.raises(ValidationFailedError, match="not the task's"):
+        await world.request(pr=PrRef(*REPO, 2).url)
+    assert world.gitea.calls == []
+
+
+async def test_without_a_landing_credential_nothing_is_merged(world: World) -> None:
+    await world.secrets.delete("merge-queue-landing-demo")
+    entry_id = await world.request()
+    await world.give(PASSED)
+    await world.give(PASSED)  # the one retry of an infra_error
+    entry = await world.entry(entry_id)
+    assert entry.verdict == "infra_error"
+    assert entry.reason == "the project has no landing credential for its repository"
+
+
+def review(state: str, commit: str = HEAD, login: str = "Ana", **kw: Any) -> dict:
+    return {"state": state, "commit_id": commit, "user": {"login": login}, **kw}
+
+
+async def test_a_review_that_is_on_must_approve_this_head(world: World) -> None:
+    await world.put("review.independent", REVIEW_ON)
+    with pytest.raises(ConflictError, match="independent_review_required"):
+        await world.request()
+    # An approver on the forge may stand in; whether one did is read before the merge.
+    await world.setting({**LAND, "approvers": ["ana"]})
+    entry_id = await world.request()
+    await world.give(PASSED)
+    assert (await world.entry(entry_id)).verdict == "cancelled"
+    world.gitea.reviews = [review("COMMENT"), review("APPROVED"), review("COMMENT")]
+    entry_id = await world.request()
+    await world.give(PASSED)
+    assert (await world.entry(entry_id)).landed_sha == MERGE
+
+
+async def test_another_models_approval_lands_only_its_head_and_a_waiver_does_not(
+    world: World,
+) -> None:
+    await world.put("review.independent", REVIEW_ON)
+
+    async def say(kind: str, **data: str) -> None:
+        async with world.db.write() as tx:
+            await record(tx, "agent:reviewer", "task", world.task, kind, data)
+
+    async with world.db.write() as tx:
+        await execution(tx, world.task, "claude", "claude-opus")
+        made = await service.create_task(
+            tx,
+            TaskCreate(
+                project="demo",
+                title="r",
+                kind="code_review",
+                parent_id=world.task,
+                input={"task_id": world.task, "pr": REF.url, "head_sha": HEAD},
+            ),
+            "human:test",
+        )
+        await execution(tx, made.id, "codex", "gpt-5")
+        await tx.conn.execute(
+            "UPDATE tasks SET state = 'succeeded' WHERE id = ?", (made.id,)
+        )
+    await say("review.independent_waived")
+    with pytest.raises(ConflictError, match="waived"):
+        await world.request()
+    passed = "review.independent_passed"
+    await say(passed, child_id=made.id, pr=REF.url, head_sha=NEW_HEAD)
+    with pytest.raises(ConflictError, match="head_mismatch"):
+        await world.request()
+    await say(passed, child_id=made.id, pr=REF.url, head_sha=HEAD)
+    entry_id = await world.request()
+    await world.give(PASSED)
+    assert (await world.entry(entry_id)).landed_sha == MERGE
+
+
+@pytest.mark.parametrize(
+    ("reviews", "approved"),
+    [
+        ([review("APPROVED")], True),
+        ([review("APPROVED", MOVED)], False),
+        ([review("APPROVED", HEAD[:7])], False),
+        ([review("APPROVED", login="eve")], False),
+        ([review("APPROVED", login="worker")], False),  # the author
+        ([review("APPROVED", dismissed=True)], False),
+        ([review("APPROVED"), review("REQUEST_CHANGES")], False),
+        ([review("REQUEST_CHANGES"), review("APPROVED")], True),
+        ([review("APPROVED"), {"state": "APPROVED"}], None),
+    ],
+)
+async def test_an_approval_is_the_last_word_of_an_approver_on_the_full_head(
+    reviews: list[dict], approved: bool | None
+) -> None:
+    gitea, secrets = Gitea(), MemorySecretStore()
+    gitea.reviews = reviews
+    await secrets.put("merge-queue-landing-demo", {"host": "git.test", "token": "t"})
+    forge = LandingForge(secrets, httpx.MockTransport(gitea))
+    pull = Pull("open", HEAD, "main", "worker")
+    assert await forge.approved("demo", REF, pull, ["ana", "worker"]) is approved
+
+
+async def test_github_answers_and_calls_in_its_own_shape() -> None:
+    sent = []
+
+    def github(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer t"
+        path = request.url.path.removeprefix("/repos/o/r")
+        if request.method != "GET":
+            sent.append((request.method, path, json.loads(request.content)))
+            return httpx.Response(200, json={})
+        found = {
+            "/pulls/1": {
+                "state": "closed",
+                "merged_at": "2026-12-29T12:00:00Z",
+                "merge_commit_sha": MERGE,
+                "head": {"sha": HEAD},
+                "base": {"ref": "main"},
+                "user": {"login": "w"},
+            },
+            f"/git/commits/{MERGE}": {
+                "tree": {"sha": TREE},
+                "parents": [{"sha": BASE}],
+            },
+            "/branches/main": {"commit": {"sha": MERGE}},
+        }[path]
+        return httpx.Response(200, json=found)
+
+    secrets, ref = MemorySecretStore(), PrRef("github.com", "o", "r", 1)
+    await secrets.put("merge-queue-landing-demo", {"host": "github.com", "token": "t"})
+    forge = LandingForge(secrets, httpx.MockTransport(github))
+    pull = await forge.pull("demo", ref)
+    assert pull and (pull.state, pull.merge_sha) == ("merged", MERGE)
+    commit = await forge.commit("demo", ref, MERGE)
+    assert commit and (commit.first_parent, commit.tree_sha) == (BASE, TREE)
+    assert await forge.tip("demo", ref, "main") == MERGE
+    assert await forge.merge("demo", ref, HEAD, "squash") == 200
+    body = {"sha": HEAD, "merge_method": "squash"}
+    assert sent == [("PUT", "/pulls/1/merge", body)]

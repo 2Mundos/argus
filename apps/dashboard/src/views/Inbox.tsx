@@ -11,6 +11,7 @@ import { dur, quietFacts } from "../stall";
 import { TaskLabel } from "../TaskLabel";
 import { BudgetBlockAction } from "./BudgetBlockAction";
 import { BatchPanel, type Draft, type Entry, isAnswerable, MAX_BATCH } from "./InboxBatch";
+import { projectHash } from "./Projects";
 import { RepositoryBlockAction } from "./RepositoryBlockAction";
 import { TaskDetail } from "./TaskDetail";
 import { TaskSteers } from "./TaskSteers";
@@ -190,6 +191,11 @@ export function Inbox() {
                             );
                           }}
                         />
+                      ) : item.subject_type === "merge_queue" ? (
+                        <p key={item.subject_id} className="card">
+                          {item.title}.{" "}
+                          <a href={projectHash(item.subject_id, "merge-queue")}>Open the queue</a>
+                        </p>
                       ) : item.state === "claimed" ? (
                         <QuietClaimCard
                           key={item.subject_id}

@@ -3190,6 +3190,53 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{slug}/merge-queue/landing-credential": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Landing Credential */
+        get: operations["get_landing_credential_api_projects__slug__merge_queue_landing_credential_get"];
+        /**
+         * Put Landing Credential
+         * @description Store or replace the token the merge queue merges and posts its status with,
+         *     bound to the host of the project's repository. Use one made only for the queue, not
+         *     the token of the project's forge integration.
+         */
+        put: operations["put_landing_credential_api_projects__slug__merge_queue_landing_credential_put"];
+        post?: never;
+        /**
+         * Delete Landing Credential
+         * @description Forget the token; the queue can no longer merge.
+         */
+        delete: operations["delete_landing_credential_api_projects__slug__merge_queue_landing_credential_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{slug}/merge-queue/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resume Merge Queue
+         * @description Let a halted queue merge again. Look at why it halted first.
+         */
+        post: operations["resume_merge_queue_api_projects__slug__merge_queue_resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{slug}/repository": {
         parameters: {
             query?: never;
@@ -6610,28 +6657,6 @@ export interface components {
             /** Id */
             id: string;
             status: components["schemas"]["ItemStatus"];
-        };
-        /**
-         * CheckoutCredential
-         * @description What is stored, never the token.
-         */
-        CheckoutCredential: {
-            /** Configured */
-            configured: boolean;
-            /** Host */
-            host?: string | null;
-            /** Username */
-            username?: string | null;
-        };
-        /** CheckoutCredentialWrite */
-        CheckoutCredentialWrite: {
-            /**
-             * Token
-             * Format: password
-             */
-            token: string;
-            /** Username */
-            username?: string | null;
         };
         /**
          * CheckpointAttestation
@@ -12012,6 +12037,8 @@ export interface components {
             head_sha: string;
             /** Id */
             id: number;
+            /** Landed Sha */
+            landed_sha: string | null;
             /** Pr */
             pr: string;
             /** Pr Number */
@@ -12029,6 +12056,8 @@ export interface components {
              * @enum {string}
              */
             state: "waiting" | "running" | "done";
+            /** Task Id */
+            task_id: string | null;
             verdict: components["schemas"]["Verdict"] | null;
         };
         /**
@@ -12058,6 +12087,21 @@ export interface components {
             without_cause: number;
         };
         /**
+         * MergeQueueHalt
+         * @description Why the queue merges nothing until an admin resumes it.
+         */
+        MergeQueueHalt: {
+            /** Entry Id */
+            entry_id: number;
+            /**
+             * Halted At
+             * Format: date-time
+             */
+            halted_at: string;
+            /** Reason */
+            reason: string;
+        };
+        /**
          * MergeQueuePage
          * @description `items` are the finished entries, newest first.
          */
@@ -12067,6 +12111,7 @@ export interface components {
             /** Base */
             base: string | null;
             evidence: components["schemas"]["MergeQueueEvidence"] | null;
+            halt: components["schemas"]["MergeQueueHalt"] | null;
             /** Has More */
             has_more: boolean;
             /** Items */
@@ -12075,7 +12120,7 @@ export interface components {
              * Mode
              * @enum {string}
              */
-            mode: "off" | "shadow";
+            mode: "off" | "shadow" | "land";
             /** Next Cursor */
             next_cursor: string | null;
             /** Omitted */
@@ -13773,6 +13818,28 @@ export interface components {
             };
             /** Truncated */
             truncated: boolean;
+        };
+        /**
+         * QueueCredential
+         * @description What is stored, never the token.
+         */
+        QueueCredential: {
+            /** Configured */
+            configured: boolean;
+            /** Host */
+            host?: string | null;
+            /** Username */
+            username?: string | null;
+        };
+        /** QueueCredentialWrite */
+        QueueCredentialWrite: {
+            /**
+             * Token
+             * Format: password
+             */
+            token: string;
+            /** Username */
+            username?: string | null;
         };
         /** QueueDecision */
         QueueDecision: {
@@ -23576,7 +23643,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CheckoutCredential"];
+                    "application/json": components["schemas"]["QueueCredential"];
                 };
             };
             /** @description Validation Error */
@@ -23601,7 +23668,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CheckoutCredentialWrite"];
+                "application/json": components["schemas"]["QueueCredentialWrite"];
             };
         };
         responses: {
@@ -23611,7 +23678,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CheckoutCredential"];
+                    "application/json": components["schemas"]["QueueCredential"];
                 };
             };
             /** @description Validation Error */
@@ -23642,7 +23709,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CheckoutCredential"];
+                    "application/json": components["schemas"]["QueueCredential"];
                 };
             };
             /** @description Validation Error */
@@ -23777,6 +23844,132 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MergeQueueEntry"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_landing_credential_api_projects__slug__merge_queue_landing_credential_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueCredential"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_landing_credential_api_projects__slug__merge_queue_landing_credential_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QueueCredentialWrite"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueCredential"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_landing_credential_api_projects__slug__merge_queue_landing_credential_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueCredential"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resume_merge_queue_api_projects__slug__merge_queue_resume_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

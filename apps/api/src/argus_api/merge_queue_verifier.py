@@ -23,7 +23,7 @@ from contextlib import asynccontextmanager
 from argus_core.runtime import contract_services, declaration
 
 from argus_api.merge_queue import LOG_TAIL_CAP, CheckResult, Job, Outcome, Verdict
-from argus_api.merge_queue_checkout import basic_auth
+from argus_api.merge_queue_credentials import basic_auth
 from argus_api.merge_queue_logs import LOG_CAP, CheckLogs
 from argus_api.runtime.docker import CliDocker, DockerError, DockerTimeout
 from argus_api.runtime.service import ReadyImage

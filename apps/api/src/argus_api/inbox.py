@@ -3,7 +3,8 @@
 Rows are tasks that are blocked, in review or awaiting approval, each joined
 with its open decision if any; pending tasks stuck behind a failed or cancelled
 dependency (task dependencies 3.2); and open decisions about other subjects
-(pools, knowledge proposals, routines disabled by failures). Totals come from the same snapshot as the page.
+(pools, knowledge proposals, routines disabled by failures); and merge queues that
+stopped landing. Totals come from the same snapshot as the page.
 """
 
 from collections import defaultdict
@@ -56,7 +57,7 @@ class Stuck(BaseModel):
 
 
 class InboxItem(BaseModel):
-    subject_type: str  # task, pool, knowledge_proposal, routine, account
+    subject_type: str  # task, pool, knowledge_proposal, routine, account, merge_queue
     subject_id: str
     title: str | None
     project: str | None  # None for pools
@@ -144,6 +145,11 @@ _ROWS = (
     " LEFT JOIN accounts ac ON d.subject_type = 'account' AND ac.id = d.subject_id"
     " LEFT JOIN goals g ON d.subject_type = 'goal' AND g.id = d.subject_id"
     " WHERE d.state = 'open' AND d.subject_type != 'task'"
+    " UNION ALL"
+    # No decision: an admin resumes it on the queue page (merge queue 3.8).
+    " SELECT 'merge_queue', h.project, 'Merge queue halted: ' || h.reason, h.project,"
+    " NULL, NULL, NULL, NULL, NULL, NULL, NULL, h.halted_at,"
+    " 'merge_queue:' || h.project, NULL FROM merge_queue_halts h"
 )
 
 # `impact`: the row's own task when blocked, plus its non-terminal direct dependents.
@@ -319,7 +325,12 @@ def _age(snap: Snapshot, row: Any) -> int:
 def _group_key(row: Any) -> str:
     if row["subject_type"] == "task":
         return f"task:{row['subject_id']}"
-    if row["subject_type"] in ("knowledge_proposal", "routine", "goal"):
+    if row["subject_type"] in (
+        "knowledge_proposal",
+        "routine",
+        "goal",
+        "merge_queue",
+    ):
         return f"{row['subject_type']}:{row['project']}"
     return row["subject_type"]
 

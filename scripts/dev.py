@@ -58,6 +58,7 @@ DROP_TABLES = (
     "message_attachments",  # bytes live in the artifact store, which is not copied
     "goal_pending_assessments",  # live wake queue; dev seed must not launch goal cycles
     "project_spec_index_cache",  # reconstructable forge listing cache
+    "merge_queue_halts",  # of a live queue, like its entries
     "merge_queue_entries",  # live queue; the loop lists the open PRs again
 )
 # Dropped unless `--accounts`; a child must be listed before its parent.
