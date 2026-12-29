@@ -34,6 +34,7 @@ function titleFromPath(path: string): string {
 }
 
 const STATUS_FILTERS: { id: ProjectSpecStatus | "other"; label: string }[] = [
+  { id: "active", label: "Active" },
   { id: "implemented", label: "Implemented" },
   { id: "partial", label: "Partial" },
   { id: "draft", label: "Draft" },
@@ -118,6 +119,7 @@ export function ProjectSpecs({
 
   const statusCounts = useMemo(() => {
     const counts: Record<ProjectSpecStatus | "other", number> = {
+      active: 0,
       implemented: 0,
       partial: 0,
       draft: 0,

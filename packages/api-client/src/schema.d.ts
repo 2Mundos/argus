@@ -13514,10 +13514,10 @@ export interface components {
         };
         /**
          * ProjectSpecStatus
-         * @description Canonical spec/draft frontmatter status, plus `unknown` when it cannot be read.
+         * @description Spec/draft frontmatter status, plus `unknown` when it cannot be read.
          * @enum {string}
          */
-        ProjectSpecStatus: "implemented" | "partial" | "draft" | "deferred" | "superseded" | "unknown";
+        ProjectSpecStatus: "active" | "implemented" | "partial" | "draft" | "deferred" | "superseded" | "unknown";
         /**
          * ProjectSpecsResponse
          * @description Markdown files listed at one resolved commit (project-specs spec 3.1).

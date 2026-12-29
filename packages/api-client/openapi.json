@@ -24034,8 +24034,9 @@
         "type": "object"
       },
       "ProjectSpecStatus": {
-        "description": "Canonical spec/draft frontmatter status, plus `unknown` when it cannot be read.",
+        "description": "Spec/draft frontmatter status, plus `unknown` when it cannot be read.",
         "enum": [
+          "active",
           "implemented",
           "partial",
           "draft",
