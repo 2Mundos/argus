@@ -340,6 +340,47 @@ class TestExclusions:
         assert os.path.isdir(mount)
         assert results(fake)[0].skipped == {"mount": 1}
 
+    async def test_uv_venv_with_cachedir_tag_and_empty_sentinels_is_reclaimed(
+        self, tmp_path: Path
+    ) -> None:
+        """uv writes CACHEDIR.TAG inside .venv (and empty .git sentinels in uv-cache);
+        installed wheels such as nodejs_wheel ship a 0-byte .npmrc."""
+        tid, ws = await project(tmp_path)
+        put(ws, ".venv/CACHEDIR.TAG", CACHEDIR_SIGNATURE.decode() + "\n")
+        put(ws, ".venv/lib/site-packages/nodejs_wheel/npm/.npmrc", "")
+        put(ws, ".venv/.uv-cache/sdists-v9/.git", "")
+        before = snapshot(ws)
+        fake = reclaimable(tid)
+        assert await retention(fake, tmp_path).sweep() == {"cache_reclaimed": 1}
+        assert snapshot(ws) == without(before, *CACHES)
+        [result] = results(fake)
+        assert sorted(result.paths) == sorted(CACHES)
+        assert result.skipped == {}
+
+    async def test_uv_venv_with_cachedir_tag_still_requires_python_manifest(
+        self, tmp_path: Path
+    ) -> None:
+        """CACHEDIR.TAG corroborates python_env; it does not downgrade it to a
+        manifest-free tool_cache."""
+        tid, ws = await project(tmp_path)
+        put(ws, ".venv/CACHEDIR.TAG", CACHEDIR_SIGNATURE.decode() + "\n")
+        git(ws, "rm", "-q", "pyproject.toml", "uv.lock")
+        git(ws, "commit", "-q", "-m", "no python")
+        fake = reclaimable(tid)
+        await retention(fake, tmp_path).sweep()
+        assert os.path.isfile(os.path.join(ws, ".venv/pyvenv.cfg"))
+        assert results(fake)[0].skipped == {"ambiguous": 1}
+
+    async def test_non_empty_gitfile_inside_cache_still_blocks(
+        self, tmp_path: Path
+    ) -> None:
+        tid, ws = await project(tmp_path)
+        put(ws, ".venv/nested/.git", "gitdir: ../.git/modules/nested\n")
+        fake = reclaimable(tid)
+        await retention(fake, tmp_path).sweep()
+        assert os.path.isdir(os.path.join(ws, ".venv"))
+        assert results(fake)[0].skipped == {"ambiguous": 1}
+
     async def test_a_venv_without_a_tracked_manifest_stays(
         self, tmp_path: Path
     ) -> None:

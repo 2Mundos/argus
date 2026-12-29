@@ -312,6 +312,7 @@ class Worker:
         self.tasks_run = 0
         self._acks: list[str] = []
         self._beat_lock = asyncio.Lock()  # an older reply never undoes a newer one
+        self._first_beat = asyncio.Event()
         self._heartbeat_task: asyncio.Task[None] | None = None
         self.heartbeat_interval_s = 30
         self.scratch_check_s = 30.0
@@ -339,10 +340,14 @@ class Worker:
         await self.runner.reap_orphans()
         if on_startup := getattr(self.hooks, "on_startup", None):
             await on_startup()
+        self._first_beat.clear()
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         try:
             if self.ca is not None:
                 await self._startup_ca(self.ca)
+            # Let the first heartbeat publish `runtime.node_id` before startup idle
+            # sweeps query retention verdicts.
+            await self._first_beat.wait()
             await self._claim_loop()
         finally:
             await self.shutdown()
@@ -474,20 +479,24 @@ class Worker:
                 cur.steers.put_nowait((steer, receipt))
 
     async def _heartbeat_loop(self) -> None:
-        while not self.stop.is_set():
-            cur = self.current
-            with log_context(
-                task_id=cur.task.id if cur else None,
-                attempt=cur.number if cur else None,
-            ):
-                try:
-                    await self.beat()
-                except ArgusError as err:
-                    log.warning("heartbeat failed: %s", err)
-                except Exception:  # transport error: try again next beat
-                    log.exception("heartbeat error")
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self.stop.wait(), self.heartbeat_interval_s)
+        try:
+            while not self.stop.is_set():
+                cur = self.current
+                with log_context(
+                    task_id=cur.task.id if cur else None,
+                    attempt=cur.number if cur else None,
+                ):
+                    try:
+                        await self.beat()
+                    except ArgusError as err:
+                        log.warning("heartbeat failed: %s", err)
+                    except Exception:  # transport error: try again next beat
+                        log.exception("heartbeat error")
+                self._first_beat.set()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self.stop.wait(), self.heartbeat_interval_s)
+        finally:
+            self._first_beat.set()
 
     # -- claiming ------------------------------------------------------------------
 

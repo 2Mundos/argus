@@ -181,20 +181,26 @@ def _cachedir_tag(path: str) -> bool:
 
 
 def kind_of(path: str, name: str) -> CacheKind | Literal["ambiguous"] | None:
-    """What the directory's own content proves it is; `ambiguous` when it proves two
-    things at once."""
-    kinds: list[CacheKind] = []
+    """What the directory's own content proves it is; `ambiguous` when it proves
+    two incompatible environment kinds at once.
+
+    A standard `CACHEDIR.TAG` corroborates a Python environment (as `uv` writes in
+    `.venv`) or `node_modules` rather than conflicting with it; the stricter
+    environment kind wins so its tracked manifest is still required."""
+    primary: list[CacheKind] = []
     if _venv_cfg(path):
-        kinds.append("python_env")
+        primary.append("python_env")
     if name == "node_modules" and any(
         _regular(os.path.join(path, m)) for m in NODE_MARKERS
     ):
-        kinds.append("node_modules")
-    if _cachedir_tag(path):
-        kinds.append("tool_cache")
-    if len(kinds) > 1:
+        primary.append("node_modules")
+    if len(primary) > 1:
         return "ambiguous"
-    return kinds[0] if kinds else None
+    if primary:
+        return primary[0]
+    if _cachedir_tag(path):
+        return "tool_cache"
+    return None
 
 
 def discover(ws: str, mounts: Collection[str]) -> list[Candidate]:
@@ -253,10 +259,19 @@ def discover(ws: str, mounts: Collection[str]) -> list[Candidate]:
     return found
 
 
-def _credential(rel_parts: list[str], name: str) -> bool:
-    if name in CREDENTIAL_FILES or name in CREDENTIAL_DIRS:
+def _empty_regular(st: os.stat_result) -> bool:
+    """An empty regular file holds zero bytes: no credential and no gitdir."""
+    return stat.S_ISREG(st.st_mode) and st.st_size == 0
+
+
+def _credential(rel_parts: list[str], name: str, st: os.stat_result) -> bool:
+    if name in CREDENTIAL_DIRS:
         return True
-    return name == "gh" and bool(rel_parts) and rel_parts[-1] == ".config"
+    if name == "gh" and bool(rel_parts) and rel_parts[-1] == ".config":
+        return True
+    if name in CREDENTIAL_FILES:
+        return not _empty_regular(st)
+    return False
 
 
 def inspect(
@@ -282,9 +297,9 @@ def inspect(
                 return "unreadable", 0
             if st.st_dev != dev:
                 return "mount", 0
-            if entry.name == ".git":
+            if entry.name == ".git" and not _empty_regular(st):
                 return "ambiguous", 0  # a repository inside may hold local work
-            if _credential(parts, entry.name):
+            if _credential(parts, entry.name, st):
                 return "credentials", 0
             total += st.st_blocks * 512
             if stat.S_ISDIR(st.st_mode):

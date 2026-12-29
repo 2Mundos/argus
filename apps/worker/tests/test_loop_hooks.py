@@ -76,14 +76,16 @@ async def test_idle_housekeeping_runs_before_each_claim_and_never_blocks_it() ->
 
     class Idle(Hooks):
         async def on_idle(self) -> None:
-            self.events.append(f"idle:{CLAIM in fake.seen()}")
+            self.events.append(
+                f"idle:{CLAIM in fake.seen()}:{HEARTBEAT in fake.seen()}"
+            )
             raise RuntimeError("sweep broke")
 
     hooks = Idle()
     worker, _ = with_hooks(fake, hooks, [ScriptedSession([done()])])
     await worker.run()
-    # Before each claim, so no attempt of this worker overlaps it; a failure still claims.
-    assert hooks.events == ["idle:False", "before", "after:True", "idle:True"]
+    # Before each claim, after the initial heartbeat publishes node_id; a failure still claims.
+    assert hooks.events == ["idle:False:True", "before", "after:True", "idle:True:True"]
 
 
 async def test_the_live_log_is_drained_before_an_ask_is_sent() -> None:

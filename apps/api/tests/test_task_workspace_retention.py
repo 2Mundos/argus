@@ -473,15 +473,84 @@ async def test_native_caches_follow_the_finished_checkpoint_not_the_ttl(
     assert await _caches(db) == (True, REPO)
 
 
+async def _capabilities(db: Database, caps: list[str]) -> None:
+    async with db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE tasks SET required_capabilities = ? WHERE id = ?",
+            (json.dumps(caps), TASK_ID),
+        )
+
+
 @pytest.mark.parametrize("checkpoint", [None, "running", "failed"])
 async def test_native_caches_stay_until_preservation_completed(
     fleet_db: Fleet, checkpoint: str | None
 ) -> None:
     db, _, _, _ = fleet_db
     await _native(db)
+    await _capabilities(db, ["repository:write"])
     await _attempt(db, "nw-old", checkpoint)
     await _task(db, "failed", days=0.01)
     assert await _caches(db) == (False, None)
+
+
+async def test_native_caches_reclaimable_for_read_only_tasks_without_checkpoint(
+    fleet_db: Fleet,
+) -> None:
+    db, _, _, _ = fleet_db
+    await _native(db)
+    await _capabilities(db, [])
+    await _attempt(db, "nw-old", None)
+    await _task(db, "succeeded", days=0.01)
+    assert await _caches(db) == (True, REPO)
+    await _task(db, "ready", days=0.01)
+    assert await _caches(db) == (False, None)
+    await _task(db, "succeeded", days=0.01)
+    await _attempt(db, "nw-other", None)
+    assert await _caches(db) == (False, None)
+
+
+async def test_native_same_node_reclaims_and_expires_across_rotated_worker_names(
+    fleet_db: Fleet,
+) -> None:
+    """Host-supervised workers rotate random names across restarts while keeping the
+    same node_id; another node still sees unknown."""
+    db, _, _, _ = fleet_db
+    await _native(db)
+    async with db.write() as tx:
+        now = tx.now.isoformat()
+        await tx.conn.execute(
+            "UPDATE agents SET runtime = ? WHERE id = 'nw-old'",
+            (json.dumps({"node_id": "node-a"}),),
+        )
+        for agent_id, name, node_id in (
+            ("nw-rotated", "prometheus", "node-a"),
+            ("nw-remote", "hecate", "node-b"),
+        ):
+            await tx.conn.execute(
+                "INSERT INTO agents (id, name, role, capabilities, state,"
+                " last_heartbeat_at, created_at, runtime)"
+                " VALUES (?, ?, 'worker', '[]', 'active', ?, ?, ?)",
+                (agent_id, name, now, now, json.dumps({"node_id": node_id})),
+            )
+    await _capabilities(db, ["repository:write"])
+    await _attempt(db, "nw-old", "nothing_to_save")
+    await _task(db, "succeeded", days=8)
+    assert await _judge(db, "nw-rotated") == [(TASK_ID, "expired", "expired", REPO)]
+    assert await _caches(db, "nw-rotated") == (True, REPO)
+    assert await _judge(db, "nw-remote") == [(TASK_ID, "unknown", "unknown_task", None)]
+    assert await _caches(db, "nw-remote") == (False, None)
+
+    report = WorkspaceCacheReport(
+        items=[
+            WorkspaceCacheResult(
+                task_id=TASK_ID, outcome="reclaimed", bytes=1024, paths=[".venv"]
+            )
+        ]
+    )
+    assert await retention.native_cache_report(db, "nw-remote", report) == 0
+    assert await retention.native_cache_report(db, "nw-rotated", report) == 1
+    [event] = await _events(db, retention.CACHES_RECLAIMED)
+    assert event["data"]["source_worker"] == "prometheus"
 
 
 async def test_native_caches_stay_while_open_claimed_or_run_elsewhere(
