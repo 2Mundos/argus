@@ -24,7 +24,7 @@ current base in a clean container, runs the project's checks on that result and,
 the last phase, lands exactly the tree it tested.
 
 In scope: the setting, which PRs enter, the candidate, the verifier, verdicts, the
-shadow comparison with the forge's CI, landing, and the fallback when Argus is down.
+evidence shadow must give, landing, and the fallback when Argus is down.
 
 The queue is built in phases. **Shadow** (3.1 to 3.7) writes nothing to the forge and
 decides nothing. **Land** (3.8) needs the evidence of 3.7 first. The first project
@@ -45,6 +45,7 @@ to run in shadow is `radar`.
 - Forge webhooks or a required external service ([single-node](single-node.spec.md)).
 - Landing `pr_green` task PRs or PRs that no Argus task owns, in `land` v1 (3.2).
 - Running Docker-dependent CI jobs in the verifier (3.4, 3.7).
+- Scoring the queue against the forge's CI (3.7).
 
 # 3. Decisions Made
 
@@ -76,8 +77,10 @@ Key `delivery.merge_queue`, scope `project`, admin only:
   exists in code today: `argus-task merge` (`packages/worker-tools/argus-task.mjs`)
   still accepts `merge`, `squash` or `rebase` per call. `land` refuses `rebase`
   (3.8).
-- `forge_checks`: the admin list of forge check names the shadow comparison uses
-  (3.7). Required before `shadow` or `land`.
+- `forge_checks`: the admin list of the forge check names that the queue's checks
+  replace. The queue view shows their result next to the verdict for a person to read;
+  nothing is computed from it. In `land` they are the jobs the forge skips (3.8).
+  Required before `shadow` or `land`.
 - `approvers`: forge logins whose `APPROVED` review of the exact head counts as a
   permitted person's approval (3.2). The PR author is never on this list for their
   own PR.
@@ -114,10 +117,9 @@ task is a `code_review`. The `human` tier is enforced later, in settlement
 therefore does not use `merge_gate_status` as its approval.
 
 - **Shadow:** every eligible PR enters as soon as Argus sees its head, without
-  waiting for the forge. There is no approval requirement, so that the comparison
-  covers every PR, including `pr_green` task PRs and PRs no task owns. A PR whose
-  forge checks never start is kept and counted as not compared (3.7). Workers and
-  people still merge as they do today.
+  waiting for the forge. There is no approval requirement, so that the
+  evidence (3.7) comes from every PR, including `pr_green` task PRs and PRs no task
+  owns. Workers and people still merge as they do today.
 - **Land:** only a `pr_merged` task PR enters, and only when its exact head is
   approved. Approval is one of: `review.independent_passed` or
   `review.policy_skipped` for that exact PR and full 40-character head SHA; or a
@@ -259,34 +261,23 @@ Surfaces: a queue view per project (waiting, running, recent verdicts), the entr
 the task it belongs to, REST, and a read-only MCP tool. An operator can cancel or
 retry an entry.
 
-## 3.7 Shadow comparison
+## 3.7 Shadow evidence
 
-When the forge's checks for the same head finish, the entry records their result and
-one class:
+Shadow has to show that the queue rejects bad changes, that its rejections are right and
+that it runs reliably. The evidence comes from the queue's own runs. The forge's CI is
+not the yardstick: its runners fail for reasons of their own, so a disagreement says
+little about the queue. On `radar`, 14 of 17 recent `python-test` jobs on one forge
+runner failed, at least one of them on a full disk, against 1 of 7 on another
+(2026-12-29).
 
-| Queue | Forge | Class |
-| --- | --- | --- |
-| passed | passed | `agree` |
-| failed | failed | `agree` |
-| passed | failed | `missed`: the queue would have landed a PR the forge rejected |
-| failed | passed | `stricter`: a bad combination with the base, a flaky test or a verifier fault |
+An operator records a cause for every `failed`, `timed_out` and `conflict` entry: the
+PR, a bad combination with the base, a flaky test, or the verifier. The queue view (3.6)
+shows the causes, the run times and the share of `infra_error`.
 
-`timed_out` and `conflict` count as failed here. `infra_error`, `cancelled` and a
-forge run that was cancelled or never finished are not compared, and are counted
-separately so that they cannot hide.
-
-Workers merge as soon as forge checks pass, so a slower queue run may be preempted:
-the PR is already merged when the queue would compare. Forge CI tests the synthetic
-merge against `base` at CI time; the queue tests the merge against `base` at
-verification time. The report records both base SHAs (`forge_base_sha` and
-`base_sha`). A comparison whose PR merged before the queue finished is `preempted`.
-A comparison whose two base SHAs differ is `skewed`. Both are counted separately and
-are not `agree`, `missed` or `stricter`.
-
-The comparison uses only the forge jobs that the queue's checks replace, matched by
-`forge_checks` (3.1). An operator records a cause for every `missed` and `stricter`
-entry. The report shows the classes, their causes, queue and run times for both
-sides, and the preempted and skewed counts.
+This does not measure what the queue misses on ordinary PRs. The known-bad PRs below
+cover the kinds of fault they contain. In `land`, the nightly full run on `base` (3.8)
+covers the rest, on a runner that works: a failure there that the queue let through is
+treated as a fault of the queue's checks.
 
 Docker-dependent jobs stay on forge CI. The verifier has no Docker socket, so jobs
 such as Argus Quality `image`, `companion-images`, `tools-layer`, `worker-agent` and
@@ -294,12 +285,14 @@ such as Argus Quality `image`, `companion-images`, `tools-layer`, `worker-agent`
 
 **Leaving shadow** needs all of these:
 
-- at least 50 compared PRs, of which at least 10 failed on the forge: without real
-  failures, agreement proves little. A project with too few real failures stays in
-  shadow, or an operator seeds known-bad PRs on purpose;
-- no `missed` entry in the last 50 compared PRs, and each earlier one has a fix that
-  is itself proven in shadow;
-- fewer than 5% `infra_error` over the last 50 entries;
+- the project's test suite is one of the queue's `checks`;
+- an operator opens known-bad PRs on purpose and the queue rejects every one for the
+  right reason: at least a failing test, a broken migration where the project has them,
+  a merge conflict, and a PR that passes alone but fails merged with the current base;
+- at least 20 entries verified with the checks that `land` will use, every rejection
+  among the last 20 has a recorded cause, and none of those causes is the verifier;
+- fewer than 5% `infra_error` over the last 50 entries, or over all of them while there
+  are fewer;
 - a person sets `mode` to `land`. Argus never promotes itself.
 
 If a person sets `land` before those criteria are met, Argus warns and requires an
@@ -376,8 +369,9 @@ PRs no task owns keep today's merge path.
 Resolved: the verifier runs on the Argus node (decided 2026-12-28); shadow shows whether
 the node has room for it. Docker-dependent CI jobs cannot run in the verifier (no Docker
 socket) and stay on forge CI; `radar` is the first shadow project. Land v1 does not land PRs
-that Argus did not create; a permitted person's approval is an `approvers` login
-with an `APPROVED` review of the exact head, and the author may not give it.
+that Argus did not create. Shadow is judged by the queue's own runs, not by agreement
+with the forge's CI (decided 2026-12-29, 3.7). A permitted person's approval is an
+`approvers` login with an `APPROVED` review of the exact head, and the author may not give it.
 
 # 5. Constraints
 
@@ -397,7 +391,7 @@ Suggested order, each its own PR:
 
 1. The setting, the table and the loop, with a fake verifier.
 2. The verifier container and one real project check.
-3. The comparison, report and queue view; then run `radar` in shadow.
+3. The queue view, with the recorded causes of 3.7; `radar` runs in shadow meanwhile.
 4. Revisit this spec with the shadow evidence before any work on 3.8.
 
 The verifier is a container that is not an agent session. It reuses the project's built
@@ -409,11 +403,11 @@ project in `land`, and teaches `pr_merged` settlement to accept a queue merge.
 ## Open items
 
 Built: steps 1 and 2 above. With `shadow` on, PRs enter and are verified, and each entry
-gets a verdict. No real project check has run in it yet.
+gets a verdict. `radar` runs in shadow since 2026-12-29.
 
-- A `radar` check run through the verifier on the node (the rest of step 2).
+- The first run of the `radar` test suite in the verifier.
 - The full check logs as files (3.5); an entry keeps a log tail per check today.
-- The comparison and report (3.7).
+- Recording the cause of a rejection, and the known-bad PRs (3.7).
 - The surfaces of 3.6: queue view, the entry on its task, REST, MCP, and cancel and
   retry by an operator. Until then the events are the only view.
 - A dashboard editor for the setting; it is set through the API or `set_setting`.
@@ -433,7 +427,8 @@ gets a verdict. No real project check has run in it yet.
   (`make test-docker`, `test_merge_queue_docker.py`), with a small image and a local git
   server: checkout with the token, merge, conflict, no network, no root, timeout, out of
   memory and cleanup.
-- Not verified: ecosystems and test services in a real container, the disk limit on a real
-  daemon, and the rest of 3 against a live forge. No project check has
-  run in the runtime image for this purpose, and Gitea's behaviour in open questions 1 and
-  2 is untested.
+- Verified on the live node with `radar` on Gitea (2026-12-29, two PRs): the private
+  checkout, an offline `uv` install, lint, format, migrations on the test PostgreSQL,
+  cancellation on a new head, and cleanup.
+- Not verified: a project's test suite, `pnpm`, the disk limit on a real daemon, and
+  Gitea's behaviour in open questions 1 and 2.
