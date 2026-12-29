@@ -34,7 +34,7 @@ image: ## Build the control-plane image (deploy/Dockerfile.api → argus:local).
 run-docker: ## Start Argus via Compose (http://127.0.0.1:8000); Ctrl-C stops.
 	docker compose -f deploy/compose.yaml up --build
 test-docker: ## Run the real-Docker integration tests (needs a Docker daemon).
-	ARGUS_DOCKER_TESTS=1 $(UV) run pytest -q -p no:cacheprovider apps/api/tests/test_docker_integration.py
+	ARGUS_DOCKER_TESTS=1 $(UV) run pytest -q -p no:cacheprovider apps/api/tests/test_docker_integration.py apps/api/tests/test_merge_queue_docker.py
 
 .PHONY: test-disk-guard-runtime
 test-disk-guard-runtime: ## Disk guard on a disposable dockerd + 512 MiB loop fs (root, cgroup v2; evidence in .argus/).

@@ -4,8 +4,10 @@ transaction) with a minimal environment: no Argus token, account secret or
 provider credential is visible to Docker or to a build."""
 
 import asyncio
+import contextlib
 import os
 import secrets
+import signal
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,6 +69,37 @@ class DockerError(Exception):
     pass
 
 
+class DockerTimeout(DockerError):
+    def __init__(self, message: str, output: str = "") -> None:
+        super().__init__(message)
+        self.output = output  # what the command printed before it was stopped
+
+
+async def _output(
+    proc: asyncio.subprocess.Process,
+    stdin: bytes | None,
+    keep: int | None,
+    out: bytearray,
+) -> None:
+    async def feed() -> None:
+        if proc.stdin is not None:
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                proc.stdin.write(stdin or b"")
+                await proc.stdin.drain()
+            proc.stdin.close()
+
+    async def read() -> None:
+        assert proc.stdout is not None
+        while chunk := await proc.stdout.read(65536):
+            out.extend(chunk)
+            if keep is not None:
+                del out[: max(0, len(out) - keep)]
+
+    # Together: a child that answers while it reads would block on a full pipe.
+    await asyncio.gather(read(), feed())
+    await proc.wait()
+
+
 class CliDocker:
     """`docker` on PATH against the daemon this process is configured for."""
 
@@ -76,9 +109,16 @@ class CliDocker:
         self.owner_label = f"{OWNER_KEY}={owner}"
         self._env = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
 
-    async def _run(
-        self, *args: str, timeout_s: float = 60, stdin: bytes | None = None
+    async def run(
+        self,
+        *args: str,
+        timeout_s: float = 60,
+        stdin: bytes | None = None,
+        keep: int | None = None,
     ) -> tuple[int, str]:
+        """(exit code, output) of one docker command; `keep` bounds the output held in
+        memory to its last bytes. The client never outlives the call: a timeout or a
+        cancellation kills it (the daemon may still finish what it was asked)."""
         try:
             proc = await asyncio.create_subprocess_exec(
                 self.binary,
@@ -89,21 +129,28 @@ class CliDocker:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env=self._env,
+                start_new_session=True,
             )
         except OSError as e:
             raise DockerError(f"docker is not available: {e.strerror or e}") from e
+        out = bytearray()
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(stdin), timeout_s)
+            await asyncio.wait_for(_output(proc, stdin, keep, out), timeout_s)
         except TimeoutError:
-            proc.kill()
-            await proc.wait()
-            raise DockerError(
-                f"docker {args[0]} timed out after {timeout_s:.0f}s"
+            raise DockerTimeout(
+                f"docker {args[0]} timed out after {timeout_s:.0f}s",
+                out.decode(errors="replace"),
             ) from None
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    # Its group: a plugin (buildx) would keep the output open.
+                    os.killpg(proc.pid, signal.SIGKILL)
+                await proc.wait()
         return proc.returncode or 0, out.decode(errors="replace")
 
     async def daemon(self) -> Daemon:
-        code, out = await self._run(
+        code, out = await self.run(
             "info", "--format", "{{.ID}}|{{.OSType}}/{{.Architecture}}"
         )
         ident, _, platform = out.strip().partition("|")
@@ -114,11 +161,11 @@ class CliDocker:
         return Daemon(ident, f"{os_name}/{arch.get(machine, machine)}")
 
     async def image_id(self, ref: str) -> str | None:
-        code, out = await self._run("image", "inspect", "--format", "{{.Id}}", ref)
+        code, out = await self.run("image", "inspect", "--format", "{{.Id}}", ref)
         return out.strip() if code == 0 and out.strip().startswith("sha256:") else None
 
     async def image_label(self, ref: str, label: str) -> str | None:
-        code, out = await self._run(
+        code, out = await self.run(
             "image",
             "inspect",
             "--format",
@@ -128,7 +175,7 @@ class CliDocker:
         return out.strip() or None if code == 0 else None
 
     async def tag(self, image_id: str, ref: str) -> None:
-        code, out = await self._run("tag", image_id, ref)
+        code, out = await self.run("tag", image_id, ref)
         if code != 0:
             raise DockerError(f"docker tag failed: {out.strip()[:200]}")
 
@@ -149,7 +196,7 @@ class CliDocker:
             (ctx / "Dockerfile").write_text(dockerfile)
             for name, data in files.items():
                 (ctx / name).write_bytes(data)
-            code, out = await self._run(
+            code, out = await self.run(
                 "build",
                 "--build-arg",
                 f"BASE={base}",
@@ -199,17 +246,15 @@ class CliDocker:
             *probe.argv[1:],
         ]
         try:
-            code, out = await self._run(*args, timeout_s=180)
+            code, out = await self.run(*args, timeout_s=180)
         except DockerError as e:
-            await self._run("rm", "-f", name)
+            await self.run("rm", "-f", name)
             return ProbeResult(False, str(e))
         return ProbeResult(code == 0, out[-1500:])
 
     async def remove_owned_containers(self) -> int:
-        code, out = await self._run(
-            "ps", "-aq", "--filter", f"label={self.owner_label}"
-        )
+        code, out = await self.run("ps", "-aq", "--filter", f"label={self.owner_label}")
         ids = out.split() if code == 0 else []
         if ids:
-            await self._run("rm", "-f", *ids)
+            await self.run("rm", "-f", *ids)
         return len(ids)

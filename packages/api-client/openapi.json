@@ -4844,6 +4844,72 @@
         "title": "ChecklistReport",
         "type": "object"
       },
+      "CheckoutCredential": {
+        "description": "What is stored, never the token.",
+        "properties": {
+          "configured": {
+            "title": "Configured",
+            "type": "boolean"
+          },
+          "host": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host"
+          },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          }
+        },
+        "required": [
+          "configured"
+        ],
+        "title": "CheckoutCredential",
+        "type": "object"
+      },
+      "CheckoutCredentialWrite": {
+        "additionalProperties": false,
+        "properties": {
+          "token": {
+            "format": "password",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Token",
+            "type": "string",
+            "writeOnly": true
+          },
+          "username": {
+            "anyOf": [
+              {
+                "pattern": "^[^\\s:]{1,200}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "title": "CheckoutCredentialWrite",
+        "type": "object"
+      },
       "CheckpointAttestation": {
         "description": "Admin attestation that one ended attempt left no unpublished work.",
         "properties": {
@@ -46670,6 +46736,155 @@
         "summary": "Validate Integration",
         "tags": [
           "integrations"
+        ]
+      }
+    },
+    "/api/projects/{slug}/merge-queue/checkout-credential": {
+      "delete": {
+        "description": "Forget the token; the next checkout is anonymous.",
+        "operationId": "delete_checkout_credential_api_projects__slug__merge_queue_checkout_credential_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckoutCredential"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Delete Checkout Credential",
+        "tags": [
+          "merge-queue"
+        ]
+      },
+      "get": {
+        "operationId": "get_checkout_credential_api_projects__slug__merge_queue_checkout_credential_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckoutCredential"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Checkout Credential",
+        "tags": [
+          "merge-queue"
+        ]
+      },
+      "put": {
+        "description": "Store or replace the read-only token the merge queue checks out with. It is\nbound to the host of the project's repository. Use a token that can only read.",
+        "operationId": "put_checkout_credential_api_projects__slug__merge_queue_checkout_credential_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckoutCredentialWrite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckoutCredential"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Put Checkout Credential",
+        "tags": [
+          "merge-queue"
         ]
       }
     },

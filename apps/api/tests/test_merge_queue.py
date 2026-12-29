@@ -13,6 +13,7 @@ from argus_api import ops
 from argus_api.db import Database
 from argus_api.settings import service as settings_svc
 from argus_api.tasks.delivery import OpenPr, PrRef
+from argus_core.runtime import RuntimeSpec, recipe_digest, resolve
 
 REPO = ("github.com", "o", "r")
 A, B, C = "a" * 40, "b" * 40, "c" * 40
@@ -51,6 +52,10 @@ class Verifier:
             asyncio.Queue()
         )
         self.cleaned: list[int] = []
+        self.sweeps = 0
+
+    async def sweep(self) -> None:
+        self.sweeps += 1
 
     async def verify(self, job: mq.Job) -> mq.Outcome:
         result = asyncio.get_running_loop().create_future()
@@ -61,8 +66,17 @@ class Verifier:
             self.cleaned.append(job.entry_id)
 
 
-async def configure(db: Database, value: dict[str, Any]) -> None:
+async def configure(db: Database, value: dict[str, Any], *, image: bool = True) -> None:
     async with db.write() as tx:
+        if image:
+            await tx.conn.execute(
+                "INSERT OR IGNORE INTO runtime_builds (project, build_key, host_id,"
+                " run_as, recipe_digest, state, recipe, base_ref, base_id, platform,"
+                " image_ref, image_id, created_at, updated_at, finished_at)"
+                " VALUES ('demo', 'k', 'host', '1000:1000', ?, 'ready', '{}', 'b',"
+                " 'b', 'linux/amd64', 'i', 'sha256:1', 'now', 'now', 'now')",
+                (recipe_digest(resolve("demo", RuntimeSpec())),),
+            )
         await tx.conn.execute(
             "UPDATE projects SET repository_url = 'https://github.com/o/r'"
             " WHERE slug = 'demo'"
@@ -284,6 +298,27 @@ async def test_nothing_starts_while_the_disk_guard_refuses(db: Database) -> None
     assert await entries(db) == [(1, A, "waiting", None)]
 
 
+async def test_an_entry_waits_for_the_projects_runtime_image(db: Database) -> None:
+    await configure(db, SHADOW, image=False)
+    verifier = Verifier()
+    q = queue(db, Forge(pr(1)), verifier)
+    await q.poll()
+    await q.start_next()
+    assert await entries(db) == [(1, A, "waiting", None)]
+    async with (
+        db.read() as conn,
+        conn.execute("SELECT reason FROM merge_queue_entries") as cur,
+    ):
+        assert tuple(await cur.fetchone() or ()) == (mq.NO_IMAGE,)
+    await configure(db, SHADOW)
+    async with db.write() as tx:
+        job = await mq.take_next(tx)
+        async with tx.conn.execute("SELECT reason FROM merge_queue_entries") as cur:
+            assert tuple(await cur.fetchone() or ()) == (None,)  # no longer waiting
+    assert job is not None
+    assert (job.image.image_id, job.image.run_as) == ("sha256:1", "1000:1000")
+
+
 def test_passed_needs_the_tree_it_tested() -> None:
     with pytest.raises(ValueError, match="tree"):
         mq.Outcome(mq.Verdict.PASSED, base_sha=B)
@@ -308,6 +343,13 @@ async def test_the_loop_survives_a_failed_poll_and_cleans_up_on_shutdown(
     loop = asyncio.create_task(q.run(0, stats))
     job, _ = await verifier.jobs.get()
     assert stats.errors_total == 1
+    assert verifier.sweeps == 0  # nothing was running before
     loop.cancel()
     await asyncio.wait({loop})
     assert verifier.cleaned == [job.entry_id]
+    again = Verifier()
+    loop = asyncio.create_task(queue(db, Forge(pr(1)), again).run(0))
+    await again.jobs.get()
+    assert again.sweeps == 1  # the shutdown left the entry running
+    loop.cancel()
+    await asyncio.wait({loop})

@@ -1054,3 +1054,25 @@ def test_workspace_recovery_retention_keys(client: TestClient) -> None:
         assert project.json()["detail"]["code"] == "scope_not_allowed"
         reset = client.delete(f"/api/settings/{key}", headers=ADMIN)
         assert reset.json()["value"] == default
+
+
+def test_merge_queue_checkout_credential_is_write_only(client: TestClient) -> None:
+    store = MemorySecretStore()
+    client.app.state.secrets = store  # ty: ignore[unresolved-attribute]
+    url = "/api/projects/demo/merge-queue/checkout-credential"
+    body = {"name": "Demo", "description": "d"}
+    client.put("/api/projects/demo", json=body, headers=ADMIN)
+    token = {"token": "SENTINEL-read-only"}
+    missing = client.put(url, json=token, headers=ADMIN)
+    assert missing.json()["detail"]["code"] == "project_repository_missing"
+    body["repository_url"] = "https://github.com/o/r"
+    assert client.put("/api/projects/demo", json=body, headers=ADMIN).is_success
+    named = client.put(url, json={**token, "username": "bot"}, headers=ADMIN)
+    assert named.status_code == 422  # GitHub takes no user name
+    want = {"configured": True, "host": "github.com", "username": None}
+    assert client.put(url, json=token, headers=ADMIN).json() == want
+    assert client.get(url, headers=ADMIN).json() == want
+    worker = bearer(agent_token(client, "worker"))
+    assert client.get(url, headers=worker).status_code == 403
+    assert client.delete(url, headers=ADMIN).json()["configured"] is False
+    assert store.names() == set()
