@@ -130,7 +130,7 @@ def test_first_turn_tool_token_budget() -> None:
         "orchestrator", tools_for(Scope.ORCHESTRATOR), orchestrator_prompt()
     )
     worker = build_report("worker", tools_for(Scope.WORKER), worker_prompt())
-    assert orch["total"] <= 31_000, orch["total"]
+    assert orch["total"] <= 31_200, orch["total"]
     assert worker["total"] <= 11_000, worker["total"]
 
 

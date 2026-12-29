@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-18
-updated: 2026-12-24
+updated: 2026-12-29
 ---
 
 # MCP operations
@@ -700,7 +700,7 @@ both.
   `apps/api/src/argus_api/mcp_tools/` (`_core`, `worker`, `tasks`, `inbox`,
   `fleet`, `platform`) and re-exported by `mcp_server.py`. A unit test in
   `apps/api/tests/test_mcp.py` enforces per-role first-turn token ceilings via
-  `scripts/tool_tokens.py` (31,000 orchestrator, 11,000 worker).
+  `scripts/tool_tokens.py` (31,200 orchestrator, 11,000 worker).
 - The server `instructions` name the inbox journey and the fleet journey. They
   also give the fallback when a tool is missing: say which tool is missing and
   stop; do not script REST around it. The same text goes to

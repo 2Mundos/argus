@@ -2,6 +2,7 @@
 (docs/specs/merge-queue.spec.md 3.5). They hold a pull request's output: untrusted text."""
 
 import asyncio
+import json
 import logging
 import shutil
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import Annotated
 
 from fastapi import APIRouter
 from fastapi import Path as PathParam
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 
 from argus_api.deps import AdminDep, DbDep, SettingsDep
 from argus_api.errors import NotFoundError
@@ -64,7 +65,7 @@ class CheckLogs:
 
 @router.get(
     "/projects/{slug}/merge-queue/entries/{entry_id}/logs/{check}",
-    response_class=FileResponse,
+    response_class=PlainTextResponse,
 )
 async def get_check_log(
     slug: str,
@@ -73,22 +74,24 @@ async def get_check_log(
     db: DbDep,
     settings: SettingsDep,
     _: AdminDep,
-) -> FileResponse:
-    """The full output of one check of an entry, as plain text: its last 4 MiB, for
-    the newest 200 entries. It is a pull request's output: do not trust it."""
+) -> Response:
+    """The output of one check of an entry, as plain text: its last 4 MiB for the
+    newest 200 entries, its last 4,000 characters for older ones. It is a pull
+    request's output: do not trust it."""
     async with db.read() as conn:
         found = await (
             await conn.execute(
-                "SELECT id FROM merge_queue_entries WHERE id = ? AND project = ?",
+                "SELECT id, checks_json FROM merge_queue_entries"
+                " WHERE id = ? AND project = ?",
                 (entry_id, slug),
             )
         ).fetchone()
     logs = CheckLogs(settings.merge_queue_logs_dir)
     path = logs.find(found["id"], check) if found else None
-    if path is None:
-        raise NotFoundError("no log is kept for this check of this entry")
-    return FileResponse(
-        path,
-        media_type="text/plain",
-        headers={"X-Content-Type-Options": "nosniff"},
-    )
+    headers = {"X-Content-Type-Options": "nosniff"}
+    if path:
+        return FileResponse(path, media_type="text/plain", headers=headers)
+    for result in json.loads(found["checks_json"]) if found else []:
+        if result["name"] == check:
+            return PlainTextResponse(result["log_tail"], headers=headers)
+    raise NotFoundError("no log is kept for this check of this entry")

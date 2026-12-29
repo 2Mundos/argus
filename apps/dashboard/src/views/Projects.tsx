@@ -6,6 +6,7 @@ import { PageHeader } from "../PageHeader";
 import { fetchSettings } from "../settings";
 import { useHash } from "../unsaved";
 import { GitIdentityEditor } from "./GitIdentityEditor";
+import { MergeQueue } from "./MergeQueue";
 import { ProjectGoals } from "./ProjectGoals";
 import { ProjectGraph } from "./ProjectGraph";
 import { ProjectRepositoryDialog } from "./ProjectRepositoryDialog";
@@ -50,6 +51,7 @@ const SECTIONS = {
   goals: "Goals",
   tasks: "Tasks",
   graph: "Graph",
+  "merge-queue": "Merge queue",
   settings: "Settings",
   "task-defaults": "Task defaults",
 } as const;
@@ -216,6 +218,8 @@ export function Projects() {
               />
             ) : route.section === "tasks" ? (
               <Tasks project={selected.slug} showHeader={false} />
+            ) : route.section === "merge-queue" ? (
+              <MergeQueue key={selected.slug} project={selected.slug} />
             ) : route.section === "settings" ? (
               <Settings scope={selected.slug} showHeader={false} />
             ) : route.section === "task-defaults" ? (

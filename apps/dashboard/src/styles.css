@@ -6872,3 +6872,30 @@ label.header-toggle {
     height: 40px;
   }
 }
+
+/* -- merge queue ----------------------------------------------------------- */
+
+.merge-queue-list {
+  display: grid;
+  gap: 0.6rem;
+}
+.merge-queue-head,
+.merge-queue-cause {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.merge-queue-actions {
+  margin-left: auto;
+}
+.merge-queue-reason {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.merge-queue-log pre {
+  max-height: 24rem;
+}
+.merge-queue .warn {
+  color: var(--warn);
+}
