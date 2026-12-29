@@ -370,6 +370,7 @@ def test_progress_milestone_over_rest(
     assert summary["progress_kind"] == "pr_opened"
     assert summary["progress_data"]["number"] == 3
     assert summary["progress_at"] is not None
+    assert summary["deliverable"] == "response"
 
 
 def test_list_columns_skip_task_bodies() -> None:
