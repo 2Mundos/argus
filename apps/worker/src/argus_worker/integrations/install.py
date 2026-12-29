@@ -22,7 +22,6 @@ import contextlib
 import errno
 import json
 import os
-import posixpath
 import re
 import shutil
 import stat
@@ -53,10 +52,9 @@ from argus_worker.integrations.types import (
     SessionMcp,
 )
 
-# Below the agent group directory; the session container sees it under /workspace/agent.
+# Below the agent group directory; the session container mounts it at the same path.
 TASK_INTEGRATIONS_DIR = "task-integrations"
 KUBECONFIG_FILE = "kubeconfig"
-CONTAINER_GROUP_DIR = "/workspace/agent"
 MCP_SERVER_PREFIX = "argus-integration-"
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -356,41 +354,13 @@ def mcp_server_name(name: str) -> str:
     return f"{MCP_SERVER_PREFIX}{name}"
 
 
-def integration_mcp_hosts(mcp_servers_json: str | None) -> list[str]:
-    """The hosts of a session's `argus-integration-*` MCP servers (its JSON
-    `mcp_servers`): the broker, which the session reaches direct. Through the proxy the
-    grant URL would be proxy-visible and the call refused."""
-    try:
-        servers = json.loads(mcp_servers_json or "{}")
-    except ValueError:
-        return []
-    if not isinstance(servers, dict):
-        return []
-    hosts: dict[str, None] = {}
-    for name, entry in servers.items():
-        url = entry.get("url") if isinstance(entry, dict) else None
-        if not name.startswith(MCP_SERVER_PREFIX) or not isinstance(url, str):
-            continue
-        try:
-            host = urlsplit(url).hostname
-        except ValueError:
-            continue
-        if host:
-            hosts[host] = None
-    return list(hosts)
-
-
-def with_integration_servers(
-    existing: object, servers: Mapping[str, McpServerEntry]
-) -> dict[str, Any]:
-    """`existing` MCP servers with every `argus-integration-*` one replaced by
-    `servers`."""
-    kept = (
-        {k: v for k, v in existing.items() if not k.startswith(MCP_SERVER_PREFIX)}
-        if isinstance(existing, dict)
-        else {}
+def integration_mcp_hosts(servers: Mapping[str, McpServerEntry]) -> list[str]:
+    """The hosts of a session's MCP servers: the broker, which the session reaches
+    direct. Through the proxy the grant URL would be proxy-visible and the call
+    refused."""
+    return list(
+        dict.fromkeys(h for s in servers.values() if (h := urlsplit(s.url).hostname))
     )
-    return kept | {k: {"type": v.type, "url": v.url} for k, v in servers.items()}
 
 
 # -- results -----------------------------------------------------------------------------
@@ -462,7 +432,6 @@ def _describe(
     task_id: str,
     attempt: int,
     directory: Path,
-    leaf: str,
     creds: Sequence[IntegrationCredential],
     engine_provider: str | None,
 ) -> InstalledIntegrations:
@@ -491,15 +460,8 @@ def _describe(
         attempt=attempt,
         dir=directory,
         kubeconfig=(
-            posixpath.join(
-                CONTAINER_GROUP_DIR,
-                TASK_INTEGRATIONS_DIR,
-                task_id,
-                leaf,
-                KUBECONFIG_FILE,
-            )
-            if _kube(creds)
-            else None
+            # The container mounts the instance directory at the host's path.
+            str(directory / KUBECONFIG_FILE) if _kube(creds) else None
         ),
         integrations=tuple(items),
         engine_provider=engine_provider,
@@ -765,9 +727,7 @@ async def install_task_integrations(
         elif tr.session_mcp:
             await tr.session_mcp.set({})
         directory = task_integrations_path(group, task_id) / leaf
-        return Installed(
-            _describe(task_id, attempt, directory, leaf, creds, engine_provider)
-        )
+        return Installed(_describe(task_id, attempt, directory, creds, engine_provider))
     except Exception as err:
         e = failure(err)
         await _quietly(task_id, tr)
@@ -866,7 +826,7 @@ async def recheck_task_integrations(
         return Recheck(
             "refreshed",
             _describe(
-                task_id, attempt, installed.dir, leaf, creds, installed.engine_provider
+                task_id, attempt, installed.dir, creds, installed.engine_provider
             ),
         )
     except Exception as err:
@@ -934,7 +894,7 @@ def integration_lines(installed: InstalledIntegrations) -> list[str]:
             "--server,",
             "--insecure-skip-tls-verify or --certificate-authority, or change "
             "HTTPS_PROXY or NO_PROXY;",
-            "stop and reply FAIL: with the kubectl error.",
+            "stop and ask for assistance with the kubectl error.",
         ]
     servers = [i for i in installed.integrations if i.kind == "mcp" and i.server]
     if servers:
@@ -960,8 +920,8 @@ def integration_lines(installed: InstalledIntegrations) -> list[str]:
             "These servers reach only this session: a delegated run does not inherit "
             "them,",
             "so call their tools here instead of delegating that work.",
-            "If the tools are missing or every call fails, stop and reply FAIL: with "
-            "the error.",
+            "If the tools are missing or every call fails, stop and ask for assistance "
+            "with the error.",
         ]
     return lines
 
@@ -989,5 +949,4 @@ __all__ = [
     "render_kubeconfig",
     "sweep_task_integrations",
     "task_integrations_path",
-    "with_integration_servers",
 ]

@@ -70,7 +70,6 @@ async def serve(
         recovery_dir=opts.workspace_recovery_dir,
         docker_run=docker_run_adapter(docker),
         transports=IntegrationTransports(transport=route, mcp=broker),
-        runtime_providers=factory.runtime_providers,
         git_ca_path=CA_CONTAINER_PATH,
         host_git_ca_path=str(ca.path),
         probe_repository=True,

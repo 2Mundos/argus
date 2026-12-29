@@ -172,6 +172,8 @@ class NativeChannelHost:
             "why": out.why,
         }
 
-    async def direct_hosts(self, servers: str, tmp_path: Path) -> list[str]:
+    def direct_hosts(self, servers: dict[str, dict[str, Any]]) -> list[str]:
         """The hosts the session reaches direct for these MCP servers."""
-        return integration_mcp_hosts(servers)
+        return integration_mcp_hosts(
+            {k: McpServerEntry(**v) for k, v in servers.items()}
+        )

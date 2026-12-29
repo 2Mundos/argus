@@ -298,7 +298,7 @@ async def test_the_session_reads_through_the_broker_direct_and_is_refused_elsewh
         gateway.heads.clear()
 
         # The OneCLI session hook puts the session's broker hosts in NO_PROXY.
-        direct = await host.direct_hosts(json.dumps(_session(session)), tmp_path)
+        direct = host.direct_hosts(_session(session))
         assert direct == [HOST_IP]
         env = _proxy_env(gateway, direct)
         code, init = await rpc(url, env, "initialize", protocolVersion="2025-03-26")

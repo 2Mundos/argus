@@ -188,6 +188,17 @@ class SessionMcp(Protocol):
     async def set(self, servers: dict[str, McpServerEntry]) -> None: ...
 
 
+class SessionServers:
+    """`SessionMcp` of the native worker: the grants the session reads before each turn,
+    when its engine writes them into the container."""
+
+    def __init__(self) -> None:
+        self.servers: dict[str, McpServerEntry] = {}
+
+    async def set(self, servers: dict[str, McpServerEntry]) -> None:
+        self.servers = dict(servers)
+
+
 class IntegrationsSource(Protocol):
     async def status(self, task_id: str, attempt: int) -> list[IntegrationState]: ...
 

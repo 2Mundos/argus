@@ -329,8 +329,8 @@ classes](failure-classes.spec.md) 3.3):
 | `env_integration_gateway_intercepts` | through the route, a cluster's TLS handshake does not verify against its CA or name its host; an MCP server's certificate does not verify against the public roots |
 
 The worker writes one kubeconfig per attempt to
-`<group>/task-integrations/<task>/<attempt>-<random>/kubeconfig` (in the container,
-`/workspace/agent/task-integrations/…`): directories `0700`, the file `0600`. Each
+`<group>/task-integrations/<task>/<attempt>-<random>/kubeconfig` (the container mounts
+the instance directory at the same path): directories `0700`, the file `0600`. Each
 directory is opened with `O_NOFOLLOW` and must be a real, private directory owned
 by the worker; the file is written to an exclusive sibling, fsynced and renamed
 into place. It holds one context per integration, named after it and pinned to its
@@ -445,7 +445,7 @@ route URL or a token.
 The worker prompt says a kubectl TLS or proxy error is an environment block: never
 edit the kubeconfig's server, CA or `proxy-url`, never pass `--server`,
 `--certificate-authority` or `--insecure-skip-tls-verify`, never change
-`HTTPS_PROXY` or `NO_PROXY`; stop and reply `FAIL:`.
+`HTTPS_PROXY` or `NO_PROXY`; stop and ask for assistance.
 
 **Limits of the route.** The broker is reachable from every container on the
 network it listens on, so a grant is a capability: whoever holds the attempt's
@@ -471,11 +471,17 @@ the bind address literally. An invalid bind fails closed with
   The session's MCP config gets one
   server named `argus-integration-<name>` per grant, of type `http` (Streamable HTTP)
   or `sse` (legacy HTTP+SSE), whichever the probe found; the worker replaces only
-  servers with that prefix. The prompt names the server and its tools, never the URL.
+  servers with that prefix. The engine writes them into the container when a turn starts
+  and they changed, as a private file, never in argv or the environment: Claude Code reads
+  its own through `--mcp-config`; Codex reads a block of `~/.codex/config.toml`, which
+  keeps the rest of the file (hook trust included) and sets
+  `default_tools_approval_mode = "approve"`, without which `codex exec` cancels every
+  call. The broker enforces the tool policy either way. The prompt names the server and its tools, never the URL.
 - **Direct route.** The session must reach the grant URL directly, never through the
   credential proxy. Without the broker's host in `NO_PROXY`, Codex (codex-cli 0.162.1,
   measured) sends the plain-HTTP grant request to `HTTP_PROXY` and the call fails with
-  `502`.
+  `502`. The session adds that host to `NO_PROXY` for every turn that has servers, and the
+  container of a task with integrations maps `host.docker.internal` to the Docker host.
 - **Forwarding.** A grant forwards only to its integration's URL, or, for HTTP+SSE,
   to the same-origin endpoint the server announced (the broker rewrites the
   `endpoint` event to a path under the grant). The host is resolved once at grant
@@ -530,7 +536,7 @@ The worker prompt lists each server and its allowed tools (`mcp__<server>__<tool
 never the grant URL, and says a policy denial is final: do not retry it or reach
 the server another way; that the servers reach only the session and a delegated
 run does not inherit them, so their tools must be called from the session;
-if the tools are missing or every call fails, stop and reply `FAIL:`.
+if the tools are missing or every call fails, stop and ask for assistance.
 
 **Limits of the broker.** A grant URL is a capability for its attempt: whoever on
 the bridge holds it can call the allowed tools while the attempt holds its lease. It
@@ -594,22 +600,19 @@ project's active integrations, none chosen by default, and sends the choice as
 
 ## Open items
 
-- **MCP integrations do not reach a worker session.** `argus-worker` starts the broker
-  but passes no session MCP config (`IntegrationTransports.session_mcp` is never set in
-  `cli.py`), so an attempt with an MCP integration blocks with
-  `env_integration_route_unavailable`. Nothing calls `integration_mcp_hosts` either, so
-  the broker's host is not in the session's `NO_PROXY` (3.6, Direct route).
-- A real Codex model turn calling an integration tool. The installed Codex provider
-  and codex-cli 0.162.1 consume the session's Streamable HTTP server and complete an
-  authenticated call through the broker (`make integrations-acceptance` with
-  `--codex-runner`), but the model is a local mock Responses provider. Only `http`
+- **A rotation in the middle of a turn.** The engine reads its MCP config when a turn
+  starts, so a turn that is running when its grant is replaced loses those tools until
+  the next one (3.6).
+
+- A real Codex model turn calling an integration tool. codex-cli
+  0.162.1 reads the config the worker writes and completes a tool call, measured once by
+  hand against a mock model and a mock MCP server, not through the broker. Only `http`
   entries map under `openai` (the broker refuses `sse` with
   `env_integration_unsupported` before any grant, and a mixed selection installs
   nothing). Cursor and Copilot providers are executor-only (never harnesses) and
   non-Claude executors are deliberately refused (the delegate carries no MCP
   configuration and only a Claude executor receives `KUBECONFIG`); those are decided
-  boundaries, not open work. No Claude-engine session has been measured either; it
-  gets the same `NO_PROXY` entries.
+  boundaries, not open work. Claude Code 2.1.341 was measured the same way.
 - Verify both routes from a real session container: kubectl and an MCP call against the fake
   services with a private CA. The acceptance run calls the broker from the host.
 - Verify the route live on a worker against a real cluster, after the operator
@@ -641,8 +644,8 @@ project's active integrations, none chosen by default, and sends the choice as
   `views/TaskIntegrations.tsx` in the task detail.
 - Worker: `apps/worker/src/argus_worker/integrations/install.py` (install, recheck, cleanup, prompt hint) and
   `apps/worker/src/argus_worker/integrations/route.py` (the Kubernetes route broker and probe) and
-  `apps/worker/src/argus_worker/integrations/mcp.py` (the MCP broker and probe), wired in `apps/worker/src/argus_worker/loop.py` with
-  the session's `mcp_servers`; `engines/argus-delegate.mjs` scopes `KUBECONFIG`;
+  `apps/worker/src/argus_worker/integrations/mcp.py` (the MCP broker and probe), wired in `apps/worker/src/argus_worker/hooks.py`; the
+  session applies the servers in `sessions/engine.py`, `claude.py` and `codex.py`; `engines/argus-delegate.mjs` scopes `KUBECONFIG`;
   `engines/install-kubectl.sh` in the tools layer; the `task-integrations` heartbeat
   feature; the command guard's `kubeconfig_secret` rule.
 - MCP entry points deliberately exclude credential management and selection
@@ -731,6 +734,10 @@ fallback, and a listener bound only at that address with it in `proxy-url`) and
   cluster sees ciphertext only; a `--server` override, a stale attempt, revocation,
   a CA mismatch and a hostname mismatch are refused. Skipped without a kubectl or
   a dedicated non-loopback IPv4; test servers never bind a wildcard.
+- Session: `uv run pytest apps/worker/tests/test_integrations_channel.py
+  apps/worker/tests/sessions/test_claude.py apps/worker/tests/sessions/test_codex.py`: the
+  loop hands the grants to the session, each engine writes and replaces them, and no grant
+  URL is in argv or the environment.
 - Bind policy: `test_templates.py` (the route keys refused in advanced env and pool env).
 - MCP end to end: `uv run pytest apps/api/tests/test_integration_mcp_e2e.py` runs
   the API, the worker and its broker (bound at a dedicated host address, grant URLs

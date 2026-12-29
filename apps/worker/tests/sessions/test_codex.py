@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+import tomllib
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any, cast
 
 import pytest
 from argus_core.accounts import AccountKind, AccountLease, ProxyDelivery
+from argus_worker.integrations.types import McpServerEntry
 from argus_worker.runner import (
     ContainerSpec,
     DockerCli,
@@ -31,6 +33,7 @@ from argus_worker.sessions.codex import (
     require_bwrap,
     rpc,
     sandbox_config_toml,
+    with_mcp_servers,
 )
 from argus_worker.sessions.engine import ENVIRONMENT, EngineError, Run
 from argus_worker.sessions.exec import DockerExec, ExecResult
@@ -241,6 +244,22 @@ def test_codex_wiring_includes_hooks_json_and_sandbox_config_toml() -> None:
     ro_cfg = {f.path: f.content for f in w_ro.files}[CONFIG_PATH]
     assert 'sandbox_mode = "read-only"' in ro_cfg
     assert "writable_roots" not in ro_cfg
+
+
+def test_mcp_servers_are_replaced_and_the_rest_of_the_config_stays() -> None:
+    config = (
+        sandbox_config_toml(repo_writable=True)
+        + '\n[hooks.state."guard"]\ntrusted_hash = "sha256:aa"\n'
+    )
+    name = "argus-integration-docs"
+    first = with_mcp_servers(config, {name: McpServerEntry("http", "http://b/mcp/1")})
+    rotated = with_mcp_servers(first, {name: McpServerEntry("http", "http://b/mcp/2")})
+    assert tomllib.loads(rotated) == tomllib.loads(config) | {
+        "mcp_servers": {
+            name: {"url": "http://b/mcp/2", "default_tools_approval_mode": "approve"}
+        }
+    }
+    assert tomllib.loads(with_mcp_servers(rotated, {})) == tomllib.loads(config)
 
 
 @pytest.mark.parametrize(

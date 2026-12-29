@@ -11,10 +11,12 @@ from typing import Any
 import pytest
 from argus_core.accounts import AccountKind, AccountLease, ProxyDelivery
 from argus_core.tasks import ClaimedTask
+from argus_worker.integrations.types import McpServerEntry
 from argus_worker.runner import check_env
 from argus_worker.sessions.base import SessionContext
 from argus_worker.sessions.claude import (
     MANAGED_SETTINGS,
+    MCP_CONFIG,
     ClaudeEngine,
     registers_command_guard,
     require_guards,
@@ -40,6 +42,7 @@ class FakeExec:
             tuple[tuple[str, ...], dict[str, str], str | None, str | None]
         ] = []
         self.files: dict[str, tuple[str, str]] = {}
+        self.writes: list[tuple[str, str]] = []
         self.opaque: set[str] = set()
         self.handler = handler
 
@@ -48,6 +51,7 @@ class FakeExec:
 
     async def write_file(self, path: str, content: str, mode: str = "600") -> None:
         self.files[path] = (content, mode)
+        self.writes.append((path, content))
 
     async def run(
         self,
@@ -307,3 +311,51 @@ async def test_claude_turn_stdout_feeds_the_live_log_lines() -> None:
     lines = session.live.take()
     assert lines[0].startswith("claude started")
     assert lines[1:] == ["OK", "claude finished"]
+
+
+async def test_integration_servers_reach_claude_by_file_and_follow_a_rotation() -> None:
+    settings = MANAGED_SETTINGS_FILE.read_text()
+    events = (TRANSCRIPTS / "success-stream" / "events.jsonl").read_text()
+    fake = FakeExec(
+        lambda argv, *_: ExecResult(0, settings if argv[0] == "sh" else events, "")
+    )
+    servers: dict[str, McpServerEntry] = {}
+    ctx = _ctx(fake)
+    ctx.mcp_servers = lambda: servers
+    session = EngineSession(ClaudeEngine(), _task(), model=None)
+    session.attach(ctx)
+
+    def turns() -> list[tuple[tuple[str, ...], dict[str, str]]]:
+        return [(argv, env) for argv, env, *_ in fake.calls if argv[0] == "claude"]
+
+    def grant(n: int) -> dict[str, McpServerEntry]:
+        return {
+            "argus-integration-docs": McpServerEntry(
+                "http", f"http://broker:7/mcp/g{n}"
+            )
+        }
+
+    servers = grant(1)
+    await session.start(_task(), {})
+    await session.next_directive()
+    servers = grant(2)
+    await session.inject("go on")
+    await session.next_directive()
+    servers = {}
+    await session.inject("once more")
+    await session.next_directive()
+
+    first, second, third = turns()
+    for argv, env in (first, second):
+        assert argv[argv.index("--mcp-config") + 1] == MCP_CONFIG
+        # The broker is reached direct, also over a repository's own settings.
+        assert env["NO_PROXY"].split(",")[-1] == "broker"
+        pinned = json.loads(argv[argv.index("--settings") + 1])["env"]
+        assert pinned["NO_PROXY"] == env["NO_PROXY"]
+        assert "/mcp/g" not in json.dumps([argv, env])
+    assert "--mcp-config" not in third[0]
+    written = [c for path, c in fake.writes if path == MCP_CONFIG]
+    assert [json.loads(c)["mcpServers"] for c in written] == [
+        {k: {"type": v.type, "url": v.url} for k, v in s.items()}
+        for s in (grant(1), grant(2), {})
+    ]
