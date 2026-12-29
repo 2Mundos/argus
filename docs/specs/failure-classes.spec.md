@@ -664,7 +664,7 @@ provider's limit line in the log tail, has no caller.
   `FAILURE_CLASS` as `environment` and in Fleet `REASONS`, but not in
   `ENV_BLOCK_REASONS`: a worker cannot send it as a block; `PoolHealth.oom_streak`;
   `Task.oom_kill`; the worker's `runner.wait()` reads the exit state and `Name`, and
-  the fail carries the fact. 
+  the fail carries the fact.
 
 ## Verification boundary
 

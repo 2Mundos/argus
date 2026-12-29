@@ -742,7 +742,7 @@ fallback, and a listener bound only at that address with it in `proxy-url`) and
   allowlisted tool, the allowed call carries the bearer upstream, a tool outside the
   allowlist and a resources method get `-32003` and never reach the server, a guessed
   grant is `404`, and expiry, a stale attempt and revocation refuse and remove the
-  session server. 
+  session server.
   No token or grant URL appears in the session file, receipt or output, and the
   gateway sees no request naming the broker.
 - Worker acceptance: `make integrations-acceptance ARGS="--worker [DIR] [--out F]"` runs

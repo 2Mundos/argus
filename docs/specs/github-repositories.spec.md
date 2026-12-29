@@ -182,7 +182,7 @@ holds.
   tools layer and its CI smoke.
 - Rollout is the Gitea helper's: rebuild the agent image or tools layer, canary
   `argus-github-api --help`, `repo-get`, `status --pr N` on one worker, then recreate the
-  rest. 
+  rest.
 
 ## Verification boundary
 

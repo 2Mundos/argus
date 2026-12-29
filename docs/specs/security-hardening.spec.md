@@ -74,7 +74,6 @@ Related: [single-node](single-node.spec.md), [worker lifecycle](worker-lifecycle
 8. **Docker host schemes.** `DockerOptions.host` accepts `unix://`, `ssh://`, and
    `tcp://` only with TLS (`?tls=true` or equivalent). Plain `tcp://` is rejected.
    An `https://` form is accepted.
-   
 9. **Task size caps.** `TaskCreate.spec` max 200_000 characters; `TaskCreate.input`
    max 100_000 characters of canonical JSON (same order of magnitude as knowledge
    body). `TaskChanges.spec` shares the spec cap.
@@ -84,7 +83,6 @@ Related: [single-node](single-node.spec.md), [worker lifecycle](worker-lifecycle
 11. **Admin token file.** `ensure_admin_token` opens with
     `O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW` and mode `0o600`, then `fchmod` to
     `0o600` before writing. No post-write `chmod`.
-    
 12. **MCP DNS rebinding.** Streamable HTTP enables
     `enable_dns_rebinding_protection` with `allowed_hosts` / `allowed_origins`
     derived from localhost names plus the host (and port) of `ARGUS_PUBLIC_URL`,
