@@ -310,8 +310,8 @@ why you are here.
   conflicts or closes gets a bounded repair attempt or a decision, and every
   automated push leaves an undo note on the PR
 - [Merge queue](specs/merge-queue.spec.md) — partly built: verify each PR merged with the
-  current base in a clean container, compare with the forge's CI in shadow mode, and
-  only then land the tested tree
+  current base in a clean container, prove it in shadow mode, and only then land the
+  tested tree
 - [Review policy](specs/review-policy.spec.md) — draft: review tiers (`skip`,
   `standard`, `human`) by changed path, observed before enforced, with a review report
 - [Review finding verification](specs/review-finding-verification.spec.md) — implemented:
