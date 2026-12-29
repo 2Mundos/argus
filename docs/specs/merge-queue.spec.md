@@ -144,7 +144,11 @@ this version cannot read, close as `cancelled`; other projects go on.
 
 An entry is keyed by project, PR and head SHA. A new head cancels the older entry and
 starts again. A cancelled head may enter again, at the end of the queue: a reopened PR,
-or a queue switched back on. Order is first in, first out. When `base` moves and an entry is
+or a queue switched back on. A closed PR cancels its entry, with one exception in shadow:
+when the head being verified is merged into `base` after its verification started, the
+verification goes on and its verdict counts (3.7). Workers often merge within minutes, and
+the verdict still says what the queue would have done. An entry that was only waiting is
+cancelled, because `base` then already has the change. Order is first in, first out. When `base` moves and an entry is
 verified again, it keeps its original place. One entry per project is verified at a
 time, and the node runs at most one verification at a time across projects.
 
@@ -230,7 +234,7 @@ cannot poison another; the cost is a cold download per entry.
 | `timed_out` | a check passed its timeout | yes |
 | `conflict` | the head does not merge into the base | yes |
 | `infra_error` | no trustworthy result: image, checkout, dependencies, test services, disk, out of memory, lost container or restart | no |
-| `cancelled` | new head, closed PR or `mode` changed | no |
+| `cancelled` | new head, closed PR (except 3.2) or `mode` changed | no |
 
 `infra_error` is retried once and then shown to an operator. A restart does not use
 the retry: an entry interrupted by one starts again without it, at most 3 times in a
