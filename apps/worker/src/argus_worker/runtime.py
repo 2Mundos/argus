@@ -12,6 +12,7 @@ import contextlib
 import logging
 from dataclasses import dataclass
 
+import httpx2 as httpx
 from argus_core.runtime import (
     PROBE_USER,
     HoldRequest,
@@ -89,7 +90,7 @@ class ProjectRuntimeResolver:
         )
 
     async def _hold(self, task: ClaimedTask, error: str) -> None:
-        with contextlib.suppress(ArgusError):
+        with contextlib.suppress(ArgusError, httpx.HTTPError):
             await self.client.runtime_hold(
                 HoldRequest(
                     task_id=task.id,
@@ -167,9 +168,12 @@ class ProjectRuntimeResolver:
         """Confirm the started container actually runs the selected image id."""
         if selection is None or selection.image is None:
             return True
-        code, out, err = await self.docker.run(
-            "inspect", "--format", "{{.Image}}", container
-        )
+        try:
+            code, out, err = await self.docker.run(
+                "inspect", "--format", "{{.Image}}", container
+            )
+        except DockerError as failed:
+            code, out, err = 1, "", str(failed)
         image_id = out.strip()
         if code != 0 or not image_id.startswith("sha256:"):
             log.error(
@@ -183,6 +187,14 @@ class ProjectRuntimeResolver:
                 f"{(err or out).strip()[:200]}",
             )
             return False
+        matches = image_id == selection.image.id
+        if not matches:
+            log.error(
+                "container %s ran image %s instead of selected %s",
+                container,
+                image_id,
+                selection.image.id,
+            )
         try:
             res = await self.client.runtime_used(
                 UsedRequest(
@@ -192,23 +204,21 @@ class ProjectRuntimeResolver:
                     image_id=image_id,
                 )
             )
-        except ArgusError as err:
-            if err.code == "runtime_image_mismatch":
-                log.error(
-                    "container %s ran image %s instead of selected %s",
-                    container,
-                    image_id,
-                    selection.image.id,
-                )
-                return False
+        except (ArgusError, httpx.HTTPError) as err:
             log.warning("could not report runtime image in use: %s", err)
-            return True
-        if not res.verified:
-            log.error(
-                "container %s image %s did not match selected %s",
-                container,
-                res.used_image_id,
-                res.selected_image_id,
+            if isinstance(err, ArgusError) and (
+                err.claim_lost or err.code == "runtime_image_mismatch"
+            ):
+                return False  # not this worker's task any more, or Argus holds it
+            unanswered = not isinstance(err, ArgusError) or (
+                err.status >= 500 or err.status in (408, 425, 429)
+            )
+            if matches and unanswered:
+                return True  # the right image: only its record is missing
+            await self._hold(
+                task,
+                f"session container runs image {image_id}, selected "
+                f"{selection.image.id}: {err}",
             )
             return False
-        return True
+        return matches and res.verified

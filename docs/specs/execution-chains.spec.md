@@ -297,7 +297,10 @@ The generation and task/attempt/agent fence apply to lease, model-selection and
 transition reports. Stale or duplicate reports cannot release a newer tuple or
 advance twice. Before starting execution the worker acknowledges that exact
 contract/generation (`action: "applied"`), which still refuses with `409`
-`execution_lease_missing` if the tuple is no longer owned. A channel without
+`execution_lease_missing` if the tuple is no longer owned. The worker sends it before it
+creates the container, and without it no session starts: on that refusal it reports
+`advance`, on another `409` it drops the claim, and an unanswered one is retried, then
+fails the attempt as `channel_error`. A channel without
 support must refuse it, not run legacy. When credential application fails on a
 claimed execution-chain tuple, the worker never issues a blanket
 `/accounts/release`; it preserves the reserved tuple for the fenced

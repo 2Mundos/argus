@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx2 as httpx
+import pytest
 from api_support import insert_agent
 from argus_api.config import Settings
 from argus_api.db import Database
@@ -24,7 +25,7 @@ from argus_core.runtime import ComponentRef, RuntimeSpec, Selection
 from argus_core.tasks import TaskCreate
 from argus_worker.api_client import ArgusClient
 from argus_worker.loop import Worker
-from argus_worker.runner import ContainerRunner
+from argus_worker.runner import ContainerRunner, DockerError
 from argus_worker.runtime import ProjectRuntimeResolver
 from argus_worker.sessions.base import Directive, ScriptedFactory, ScriptedSession
 from worker_support import (
@@ -192,6 +193,57 @@ async def test_native_worker_stops_container_on_runtime_image_mismatch() -> None
     assert "run" in docker.verbs()
     assert "rm" in docker.verbs()
     assert "POST /tasks/{id}/complete" not in fake.seen()
+
+
+def _refused(_body: dict[str, Any]) -> Any:
+    raise httpx.ConnectError("connection refused")
+
+
+@pytest.mark.parametrize(
+    ("image", "used", "runs", "held"),
+    [
+        # The worker sees the wrong image itself: no answer from Argus lets it run.
+        (BASE_ID, err(503, "unavailable"), False, True),
+        (BASE_ID, _refused, False, True),
+        (DERIVED_ID, err(409, "stale_attempt"), False, False),
+        (DERIVED_ID, err(409, "runtime_not_selected"), False, True),
+        # The right image; only the record of it is missing.
+        (DERIVED_ID, err(503, "unavailable"), True, False),
+        (DERIVED_ID, _refused, True, False),
+    ],
+)
+async def test_only_a_locally_verified_image_runs_without_an_answer(
+    image: str, used: Any, runs: bool, held: bool
+) -> None:
+    fake = FakeArgus()
+    fake.on("POST /tasks/claim", task_json("t-rt-6", project="argus"))
+    fake.on("POST /runtime/prepare", _ready_selection())
+    fake.on("POST /runtime/used", used)
+    docker = _RuntimeStubDocker(container_image_id=image)
+    session = ScriptedSession([Directive("complete", "done")])
+    await _make_runtime_worker(fake, [session], docker).run()
+
+    assert bool(session.started) is runs
+    assert ("POST /runtime/hold" in fake.seen()) is held
+    assert not docker.running_ids
+
+
+async def test_a_failed_image_inspection_leaves_no_container() -> None:
+    class Docker(_RuntimeStubDocker):
+        async def run(self, *args: str, **kw: Any) -> tuple[int, str, str]:
+            if args[0] == "inspect" and "{{.Image}}" in args:
+                raise DockerError("the daemon does not answer")
+            return await super().run(*args, **kw)
+
+    fake = FakeArgus()
+    fake.on("POST /tasks/claim", task_json("t-rt-7", project="argus"))
+    fake.on("POST /runtime/prepare", _ready_selection())
+    docker = Docker()
+    session = ScriptedSession([Directive("complete", "never")])
+    await _make_runtime_worker(fake, [session], docker).run()
+
+    assert not session.started and not docker.running_ids
+    assert "POST /runtime/hold" in fake.seen()
 
 
 async def test_native_worker_falls_back_to_base_image_when_runtime_disabled_or_404() -> (

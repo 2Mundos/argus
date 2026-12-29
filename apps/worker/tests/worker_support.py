@@ -144,6 +144,10 @@ class FakeArgus:
             body = json.loads(request.content) if request.content else {}
         except ValueError:
             body = {"raw": request.content.decode("utf-8", errors="replace")}
+        if key.endswith("/execution") and body.get("action") == "applied":
+            key += (
+                " applied"  # the acknowledgement before a session, not a route report
+            )
         self.calls.append((key, body))
         reply = self._next(key, body)
         hook = self.hooks.get(key)

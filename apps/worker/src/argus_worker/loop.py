@@ -708,6 +708,49 @@ class Worker:
                 log.warning("could not confirm the claim: %s", err)
         claim.lost.set()
 
+    async def _apply_execution(self, claim: Claim, task: ClaimedTask) -> bool:
+        """Acknowledge the claimed route before anything runs on it (execution chains
+        spec). False when Argus does not accept it: the attempt has ended."""
+        selection = task.execution
+        if selection is None:
+            return True
+        applied = ExecutionReport(
+            attempt=task.attempt, generation=selection.generation, action="applied"
+        )
+        error = ""
+        for _ in range(MAX_TRANSIENT_RETRIES):
+            if self._abandoned(claim):
+                return False
+            try:
+                await self.client.report_execution(task.id, applied)
+                return True
+            except (ArgusError, httpx.HTTPError) as err:
+                log.warning("the execution route was not acknowledged: %s", err)
+                error = str(err)
+                if not isinstance(err, ArgusError):
+                    continue
+                if err.code == "execution_lease_missing":
+                    # Argus ends the attempt and frees what is left of the tuple.
+                    lost = applied.model_copy(
+                        update={
+                            "action": "advance",
+                            "stopped": True,  # nothing was started
+                            "reason": "provider_unavailable",
+                            "detail": err.message[:300],
+                        }
+                    )
+                    with contextlib.suppress(ArgusError, httpx.HTTPError):
+                        await self.client.report_execution(task.id, lost)
+                    return False
+                if err.status == 409:  # the claim or its selection moved on
+                    return False
+                if err.permanent:
+                    break
+        await self._deliver_fail(
+            task, f"the execution route was not acknowledged: {error}", "channel_error"
+        )
+        return False
+
     async def _release(self, roles: Iterable[Role]) -> None:
         for role in roles:
             with contextlib.suppress(ArgusError):
@@ -751,6 +794,9 @@ class Worker:
         runtime_selection: Selection | None = None,
     ) -> None:
         if self._abandoned(claim):
+            await self._release(leases)
+            return
+        if not await self._apply_execution(claim, task):
             await self._release(leases)
             return
         s = self.settings
@@ -915,12 +961,18 @@ class Worker:
             await self._release(leases)
             return
         if self.project_runtime is not None and runtime_selection is not None:
-            verified = await self.project_runtime.verify_used(
-                task, name, runtime_selection
-            )
+            verified = False
+            try:
+                verified = await self.project_runtime.verify_used(
+                    task, name, runtime_selection
+                )
+            finally:
+                if not verified:  # an error or a cancel too: nothing else stops it
+                    await asyncio.shield(
+                        self.runner.stop(cid, s.stop_grace_s, name=name)
+                    )
+                    await self._release(leases)
             if not verified:
-                await self.runner.stop(cid, s.stop_grace_s, name=name)
-                await self._release(leases)
                 return
 
         connect_url = next(
@@ -1144,6 +1196,26 @@ class Worker:
                 "channel_error",
             )
 
+    async def _stop_to_advance(self, cur: Attempt) -> bool:
+        """Stop the session before its route advances. True only once Docker shows the
+        container is not running: `stopped` lets Argus start the next one at once.
+        Otherwise the attempt has ended here."""
+        cur.ending = True
+        await self._stop_session(cur)
+        if await self.runner.confirm_stopped(
+            cur.container, container_id=cur.container_id
+        ):
+            return True
+        gone = await self._confirm_gone(cur)
+        if gone is False:
+            await self._deliver_fail(
+                cur.task,
+                "the session container could not be confirmed gone, so the route "
+                "did not advance",
+                "channel_error",
+            )
+        return bool(gone)
+
     async def _confirm_gone(self, cur: Attempt) -> bool | None:
         """Remove the session's container and see it gone for `session_gone_s` without a
         break, the claim still renewed. False when Docker does not confirm it in
@@ -1357,7 +1429,8 @@ class Worker:
             "provider_failure",
             "runtime_switch_failed",
         ):
-            await self._teardown(cur)
+            if not await self._stop_to_advance(cur):
+                return
             reason = _map_execution_reason(fail_reason, exec_reason)
             report = ExecutionReport(
                 attempt=attempt,
@@ -1530,7 +1603,8 @@ class Worker:
                 assert cur.engine_lease is not None
                 await cur.session.apply_lease(cur.engine_lease)
                 return False
-            await self._teardown(cur)
+            if not await self._stop_to_advance(cur):
+                return True
             stopped = report_exec.model_copy(update={"stopped": True})
             res = await self._send(
                 cur, d, lambda: self.client.report_execution(task.id, stopped)
