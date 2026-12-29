@@ -29191,6 +29191,17 @@
             "title": "Message",
             "type": "string"
           },
+          "resumes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resumes"
+          },
           "task_id": {
             "title": "Task Id",
             "type": "string"

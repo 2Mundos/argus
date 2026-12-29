@@ -1282,7 +1282,7 @@ def test_a_real_uv_cache_symlinks_stay_usable_after_prep_copy(tmp_path: Path) ->
     )
     lock = subprocess.run(["uv", "lock"], cwd=seed_ws, capture_output=True, text=True)
     assert lock.returncode == 0, lock.stderr
-    (tmp_path / "dep").mkdir()
+    (tmp_path / "dep").mkdir(mode=0o700)
     cache = DepCache(_private_store(tmp_path / "dep"))
     digest = "f" * 64
     published = cache.root / "preps" / SCOPE.key / "uv" / digest

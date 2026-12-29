@@ -14,8 +14,10 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
+import argus_worker.loop as loop_module
 import httpx2 as httpx
 import pytest
+from argus_core.accounts import AccountLease
 from argus_core.runtime import EcosystemRef, SelectedImage, Selection
 from argus_core.tasks import TaskResult
 from argus_worker import launch_write
@@ -276,6 +278,103 @@ async def test_a_question_already_answered_returns_the_answer_and_keeps_the_task
     assert all(answered in text for text in session.injected)
     assert fake.bodies(COMPLETE)[0]["result"]["summary"] == "finished"
     assert FAIL not in fake.seen()
+
+
+async def test_only_the_quota_steer_ends_a_quota_pause() -> None:
+    class Session(ScriptedSession):
+        async def inject(self, message: str, receipt: Receipt | None = None) -> None:
+            await super().inject(message, receipt)
+            read.put_nowait(message)
+
+        async def apply_lease(self, lease: AccountLease) -> None:
+            await super().apply_lease(lease)
+            resumed_after.append(list(self.injected))
+
+    read: asyncio.Queue[str] = asyncio.Queue()
+    resumed_after: list[list[str]] = []
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+    tasks: list[asyncio.Future[None]] = []
+
+    async def message(steer_id: str, text: str, resumes: str | None = None) -> None:
+        note = {"id": steer_id, "task_id": "t1", "attempt": 1, "message": text}
+        fake.on(
+            HEARTBEAT,
+            heartbeat_reply(steers=[note | {"actor": "system", "resumes": resumes}]),
+        )
+        await worker.beat()
+        assert await read.get() == text
+
+    async def during_the_pause() -> None:
+        await message("s2", "and be brief")
+        await message("s3", "quota is back", "quota")
+
+    fake.hooks["POST /accounts/acct-engine/exhausted"] = lambda: tasks.append(
+        asyncio.ensure_future(during_the_pause())
+    )
+    session = Session(
+        [
+            Call(lambda: message("s1", "use tabs")),  # before the quota
+            Directive("quota", "limit"),
+            done(),
+        ]
+    )
+    worker, _, _ = make_worker(fake, [session])
+    await worker.run()
+    await asyncio.gather(*tasks)
+
+    assert resumed_after == [["use tabs", "and be brief", "quota is back"]]
+    assert COMPLETE in fake.seen()
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["back", "claim-lost"])
+async def test_a_report_outlives_a_connection_failure_while_the_claim_stands(
+    monkeypatch: pytest.MonkeyPatch, lost: bool
+) -> None:
+    monkeypatch.setattr(loop_module, "REPORT_RETRY_S", 0.0)
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json())
+    tries = 0
+
+    def reply(_body: dict[str, Any]) -> Any:
+        nonlocal tries
+        tries += 1
+        if tries <= 5:  # more than a refused report is retried
+            if lost and tries == 2:
+                assert worker.current is not None
+                worker.current.lost.set()
+            raise httpx.ConnectError("connection refused")
+        return {}
+
+    fake.on(COMPLETE, reply)
+    worker, docker, _ = make_worker(fake, [ScriptedSession([done()])])
+    await worker.run()
+
+    assert tries == (2 if lost else 6)
+    assert not docker.running_ids
+    assert "POST /accounts/release" in fake.seen()
+    assert fake.seen().count(CLAIM) == 2  # the worker went on to the next claim
+
+
+async def test_an_unreachable_argus_ends_the_report_with_the_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(loop_module, "REPORT_RETRY_S", 0.0)
+    fake = FakeArgus()
+    fake.on(CLAIM, task_json(lease_ttl_s=30))
+    now = 0.0
+
+    def reply(_body: dict[str, Any]) -> Any:
+        nonlocal now
+        now += 20
+        raise httpx.ConnectError("connection refused")
+
+    fake.on(COMPLETE, reply)
+    worker, docker, _ = make_worker(fake, [ScriptedSession([done()])])
+    worker.clock = lambda: now
+    await worker.run()
+
+    assert len(fake.bodies(COMPLETE)) == 2 and not docker.running_ids
 
 
 async def test_quota_pause_resumes_in_place_on_a_fresh_proxy_lease() -> None:

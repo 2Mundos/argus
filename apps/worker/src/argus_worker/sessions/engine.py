@@ -32,7 +32,7 @@ from argus_core.decisions import Ask
 from argus_core.execution_chains import NO_DELEGATION_HARNESSES
 from argus_core.quota import LOGIN_REFUSED, QuotaHit
 from argus_core.redact import redact
-from argus_core.tasks import ClaimedTask, TaskResult
+from argus_core.tasks import SUMMARY_MAX_LENGTH, ClaimedTask, TaskResult
 from pydantic import ValidationError
 
 from argus_worker.api_client import ArgusError, Role
@@ -304,6 +304,8 @@ def task_env(task: ClaimedTask) -> dict[str, str]:
     return {k: v for k, v in env.items() if v}
 
 
+SUMMARY_CUT = "\n[cut]"
+
 CHECKLIST_CONTRACT = (
     "Your final reply must end with one JSON object "
     '`{"summary": "...", "checklist": [{"id": "<acceptance id>", '
@@ -345,6 +347,13 @@ def _json_objects_in(text: str) -> Iterator[Any]:
             continue
         yield obj
         i = text.find("{", end)
+
+
+def _bounded(summary: str) -> str:
+    """`summary` within what `TaskResult` accepts. The directive keeps the whole reply."""
+    if len(summary) <= SUMMARY_MAX_LENGTH:
+        return summary
+    return summary[: SUMMARY_MAX_LENGTH - len(SUMMARY_CUT)] + SUMMARY_CUT
 
 
 def parse_completion(text: str) -> Completion:
@@ -707,7 +716,8 @@ class EngineSession:
         self._pending: list[tuple[str, Receipt | None]] = []
         self._unfinished: list[str] = []  # steers of turns that did not complete
         self._turn: asyncio.Task[None] | None = None
-        self._awaiting_lease = False
+        # No turn may start: the session is not wired yet, or it waits for a lease.
+        self._held = True
         self._last_text = ""
         self._last_prompt = ""
         self._agy_auth_retried = False
@@ -884,6 +894,7 @@ class EngineSession:
             self._end_harness("failed")
             self._out.put_nowait(self._refusal(err))
             return
+        self._held = False
         self._launch(self._task_prompt())
 
     async def next_directive(self) -> Directive | None:
@@ -901,8 +912,8 @@ class EngineSession:
 
     async def inject(self, message: str, receipt: Receipt | None = None) -> None:
         self._pending.append((message, receipt))
-        if self._awaiting_lease or (self._turn is not None and not self._turn.done()):
-            return  # the next turn takes it: after the lease swap, or the running turn
+        if self._held or (self._turn is not None and not self._turn.done()):
+            return  # the first turn, the one after a lease swap or the next one takes it
         self._launch(self._take_pending())
 
     async def apply_lease(self, lease: AccountLease) -> None:
@@ -914,7 +925,7 @@ class EngineSession:
             self._end_harness("failed")
             self._out.put_nowait(self._refusal(err))
             return
-        self._awaiting_lease = False
+        self._held = False
         if not self._waiting():
             self._pending.append(("Continue the task.", None))
         self._launch(self._take_pending())
@@ -1018,6 +1029,19 @@ class EngineSession:
         self._turn = asyncio.create_task(self._run(prompt))
 
     async def _run(self, prompt: str) -> None:
+        """One turn. It always ends in a directive or another turn: the loop waits for
+        one with the claim renewed, so an error here must not vanish with the task."""
+        try:
+            await self._finish(await self._turn_outcome(prompt))
+        except (EngineError, DockerError) as err:
+            self._end_harness("failed")
+            self._out.put_nowait(self._refusal(err))
+        except Exception:
+            log.exception("engine turn crashed")
+            self._end_harness("failed")
+            self._out.put_nowait(None)
+
+    async def _turn_outcome(self, prompt: str) -> Outcome:
         ctx = self._ctx()
         lease = ctx.leases.get("engine")
         self._turn_account = lease.account_id if lease else None
@@ -1053,18 +1077,9 @@ class EngineSession:
             observed = observed_harness_model(engine_name, result.stdout)
             if observed is not None and self._harness_current is not None:
                 self._harness_observed = observed
-        except (EngineError, DockerError) as err:
-            self._end_harness("failed")
-            self._out.put_nowait(self._refusal(err))
-            return
-        except Exception:
-            log.exception("engine turn crashed")
-            self._end_harness("failed")
-            self._out.put_nowait(None)
-            return
+            return outcome
         finally:
             self.live.end()
-        await self._finish(outcome)
 
     async def _finish(self, o: Outcome) -> None:
         if o.session_id:
@@ -1090,7 +1105,7 @@ class EngineSession:
             self._launch(self._take_pending())  # a steer landed mid-turn: keep going
             return
         if o.kind == "quota" and o.quota is not None:
-            self._awaiting_lease = True
+            self._held = True
             self._end_harness("failed")
             self._out.put_nowait(
                 Directive("quota", o.quota.reason, until=o.quota.until, quota=o.quota)
@@ -1146,7 +1161,7 @@ class EngineSession:
                     "complete",
                     o.text,
                     result=TaskResult(
-                        summary=done.summary or "done",
+                        summary=_bounded(done.summary or "done"),
                         checklist=done.checklist,
                         data=done.data,
                     ),

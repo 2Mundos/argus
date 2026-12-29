@@ -138,6 +138,7 @@ class Steer(BaseModel):
     message: str
     actor: str = ""
     created_at: datetime | None = None
+    resumes: str | None = None  # the pause it ends: "ask" or "quota"
 
 
 class Renewed(BaseModel):

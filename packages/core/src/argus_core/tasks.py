@@ -507,10 +507,13 @@ class Usage(BaseModel):
 STDERR_TAIL_ARTIFACT = "stderr-tail"
 
 
+SUMMARY_MAX_LENGTH = 10_000
+
+
 class TaskResult(BaseModel):
     """The one result envelope every task completes with (3.11)."""
 
-    summary: str = Field(min_length=1, max_length=10_000)
+    summary: str = Field(min_length=1, max_length=SUMMARY_MAX_LENGTH)
     data: dict[str, Any] | None = None
     # Review keys a worker sent at the top level of its COMPLETE instead of under `data`;
     # the API moves them into `data` for a code_review only (independent review 3.5).

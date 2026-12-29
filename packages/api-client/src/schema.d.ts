@@ -15335,6 +15335,8 @@ export interface components {
             id: string;
             /** Message */
             message: string;
+            /** Resumes */
+            resumes?: string | null;
             /** Task Id */
             task_id: string;
         };

@@ -196,7 +196,12 @@ async def _clear_row(
     )
     if steer_message is not None:
         await steers.create_internal(
-            tx, row["id"], steer_message, actor=actor, attempt=row["attempt"]
+            tx,
+            row["id"],
+            steer_message,
+            resumes=reason,
+            actor=actor,
+            attempt=row["attempt"],
         )
     return await get_task(tx.conn, row["id"])
 

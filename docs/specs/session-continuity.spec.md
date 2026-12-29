@@ -174,7 +174,9 @@ Answer and quota-clear steers use the existing heartbeat steer delivery and
 length-framing of [task steering](task-steering.spec.md) 3.4–3.6, written by the
 server inside the clearing transaction. They bypass `ManagerDep`, the 10-pending
 manager cap, and the 1/s steer rate limit so a busy steer queue can never block
-waking a paused attempt.
+waking a paused attempt. Each carries `resumes`, the pause it ends (`ask` or `quota`),
+in the heartbeat. A worker holding a `quota` pause continues only on one with
+`resumes: "quota"`; any other steer waits for the next turn.
 
 **Worker keep-open contract:**
 

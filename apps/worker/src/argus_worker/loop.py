@@ -89,6 +89,7 @@ _START_TIMEOUT_S = 120
 _START_TIMEOUT_S = 120
 
 MAX_TRANSIENT_RETRIES = 3
+REPORT_RETRY_S = 5.0  # between tries of a report while Argus cannot be reached
 # A COMPLETE refused for a missing deliverable is sent back this often before the
 # task fails (the NanoClaw channel resends up to MAX_RESENDS = 3).
 MAX_DELIVERABLE_NUDGES = 3
@@ -265,6 +266,7 @@ class Attempt:
     receipts: dict[str, Receipt] = field(default_factory=dict)  # by steer id
     lost: asyncio.Event = field(default_factory=asyncio.Event)
     resumed: asyncio.Event = field(default_factory=asyncio.Event)
+    quota_back: asyncio.Event = field(default_factory=asyncio.Event)
     exited: asyncio.Future[Any] | None = None
     engine_lease: AccountLease | None = None
     nudged: set[str] = field(default_factory=set)
@@ -753,7 +755,7 @@ class Worker:
 
     async def _release(self, roles: Iterable[Role]) -> None:
         for role in roles:
-            with contextlib.suppress(ArgusError):
+            with contextlib.suppress(ArgusError, httpx.HTTPError):
                 await self.client.release(role)
 
     async def _block_refused(self, task: ClaimedTask, refusal: Refusal) -> None:
@@ -1349,19 +1351,22 @@ class Worker:
 
     async def _pump(self, cur: Attempt) -> None:
         """Inject each steer into the session, which acks it once a turn takes it. A
-        steer after a pause is the resume signal."""
+        steer ends the wait for an answer. A quota pause ends only on the one Argus
+        sends when the account is back: any other says nothing of that."""
         while True:
             steer, receipt = await cur.steers.get()
             if receipt.cancelled or cur.ending:
                 continue
             await cur.session.inject(steer.message, receipt)
             cur.resumed.set()
+            if steer.resumes == "quota":
+                cur.quota_back.set()
 
-    async def _wait_resumed(self, cur: Attempt) -> bool:
+    async def _wait_resumed(self, cur: Attempt, signal: asyncio.Event) -> bool:
         """Hold the attempt, lease renewed by heartbeat, until the resume steer.
         False when the claim was lost or the worker is stopping; `SessionExited` when
         there is no session left to resume."""
-        fut = asyncio.ensure_future(cur.resumed.wait())
+        fut = asyncio.ensure_future(signal.wait())
         try:
             kind, value = await self._race(cur, fut)
         finally:
@@ -1370,14 +1375,14 @@ class Worker:
             raise SessionExited(value)
         if kind != "value":
             return False
-        cur.resumed.clear()
+        signal.clear()
         return True
 
     async def _wait_answer(self, cur: Attempt, attempt: int) -> bool:
         """`_wait_resumed`, for `ask_hold_s`. Then the claim goes back to Argus, blocked on
         the open question, and the attempt ends (False). While Argus does not take it
         back, the attempt keeps waiting."""
-        waiting = asyncio.ensure_future(self._wait_resumed(cur))
+        waiting = asyncio.ensure_future(self._wait_resumed(cur, cur.resumed))
         hold: float | None = self.ask_hold_s
         try:
             while True:
@@ -1580,6 +1585,7 @@ class Worker:
 
     async def _quota(self, cur: Attempt, d: Directive, attempt: int) -> bool:
         task = cur.task
+        cur.quota_back.clear()  # an earlier pause's
         if task.execution is not None:
             reason = (
                 "auth_expired"
@@ -1597,7 +1603,7 @@ class Worker:
                 detail=d.text[:300] or None,
             )
             if reason == "quota" and await self._pauses_in_place(cur, d, report_exec):
-                if not await self._wait_resumed(cur):
+                if not await self._wait_resumed(cur, cur.quota_back):
                     return True
                 # The pause kept the claim's leases: the session continues on its own.
                 assert cur.engine_lease is not None
@@ -1630,12 +1636,14 @@ class Worker:
         )
         if result.task_blocked:
             return True
-        if result.paused and not await self._wait_resumed(cur):
+        if result.paused and not await self._wait_resumed(cur, cur.quota_back):
             return True
         if not result.paused and result.next_account_id is None:
             await self._deliver_fail(task, "no account left", "quota")
             return True
-        lease = await self._lease(task, "engine", providers)
+        lease = await self._reach(
+            lambda: self._lease(task, "engine", providers), task, cur.lost
+        )
         cur.engine_lease = lease
         if on_lease := getattr(self.hooks, "on_lease_changed", None):
             await on_lease(task, {"engine": lease})
@@ -1682,10 +1690,40 @@ class Worker:
                 span.set_outcome("refused")
                 raise
 
+    async def _reach[T](
+        self,
+        make: Callable[[], Awaitable[T]],
+        task: ClaimedTask,
+        lost: asyncio.Event | None = None,
+    ) -> T:
+        """`make()`, asked again while Argus cannot be reached, for as long as the
+        claim can outlive the silence: one lease. Every report is fenced, so one that
+        arrived although its answer was lost is refused as a claim that ended. Raises
+        `GaveUp` when time runs out, the claim is lost or the worker stops."""
+        give_up = self.clock() + task.lease_ttl_s
+        while True:
+            try:
+                return await make()
+            except httpx.HTTPError as err:
+                log.warning("Argus cannot be reached: %s", err)
+            ended = [self.stop, *([lost] if lost else [])]
+            waiters = [asyncio.ensure_future(e.wait()) for e in ended]
+            try:
+                await asyncio.wait(
+                    waiters,
+                    timeout=REPORT_RETRY_S,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for w in waiters:
+                    w.cancel()
+            if any(e.is_set() for e in ended) or self.clock() >= give_up:
+                raise GaveUp
+
     async def _send_retrying(self, cur: Attempt, d: Directive, make: Any) -> Any:
         for _ in range(MAX_TRANSIENT_RETRIES):
             try:
-                return await make()
+                return await self._reach(make, cur.task, cur.lost)
             except ArgusError as err:
                 if err.claim_lost or (
                     err.status == 409 and err.code == "already_paused"
@@ -1772,6 +1810,7 @@ class Worker:
         details: list[str] | None = None,
     ) -> None:
         await self._deliver_terminal(
+            task,
             lambda: self.client.fail(
                 task.id,
                 task.attempt,
@@ -1779,7 +1818,7 @@ class Worker:
                 reason,
                 details=details,
                 oom_kill=oom_kill,
-            )
+            ),
         )
 
     async def _deliver_block(self, task: ClaimedTask, error: str) -> None:
@@ -1788,13 +1827,18 @@ class Worker:
         log.error("attempt blocked: %s", error[:300])
         async with log_span(log, "report", kind="block"):
             await self._deliver_terminal(
-                lambda: self.client.block(task.id, task.attempt, "worker_env", error)
+                task,
+                lambda: self.client.block(task.id, task.attempt, "worker_env", error),
             )
 
-    async def _deliver_terminal(self, make: Callable[[], Awaitable[Any]]) -> None:
+    async def _deliver_terminal(
+        self, task: ClaimedTask, make: Callable[[], Awaitable[Any]]
+    ) -> None:
         for _ in range(MAX_TRANSIENT_RETRIES):
             try:
-                await make()
+                await self._reach(make, task)
+                return
+            except GaveUp:
                 return
             except ArgusError as err:
                 if err.status == 409 or err.permanent:
