@@ -27,7 +27,14 @@ class CheckLogs:
         self.root = root
 
     def path(self, entry_id: int, check: str) -> Path:
-        return self.root / str(entry_id) / f"{check}.log"
+        candidate = self.root / str(entry_id) / f"{check}.log"
+        root_resolved = self.root.resolve(strict=False)
+        candidate_resolved = candidate.resolve(strict=False)
+        try:
+            candidate_resolved.relative_to(root_resolved)
+        except ValueError as exc:
+            raise ValueError("invalid log path") from exc
+        return candidate_resolved
 
     async def start(self, entry_id: int) -> None:
         """Drop the logs of an earlier attempt, and those of old entries."""
@@ -77,7 +84,10 @@ async def get_check_log(
                 (entry_id, slug),
             )
         ).fetchone()
-    path = CheckLogs(settings.merge_queue_logs_dir).path(entry_id, check)
+    try:
+        path = CheckLogs(settings.merge_queue_logs_dir).path(entry_id, check)
+    except ValueError:
+        raise NotFoundError("no log is kept for this check of this entry")
     if found is None or not path.is_file():
         raise NotFoundError("no log is kept for this check of this entry")
     return FileResponse(
