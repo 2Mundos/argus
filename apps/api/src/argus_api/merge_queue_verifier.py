@@ -25,6 +25,7 @@ from argus_core.runtime import contract_services, declaration
 from argus_api.merge_queue import LOG_TAIL_CAP, CheckResult, Job, Outcome, Verdict
 from argus_api.merge_queue_checkout import basic_auth
 from argus_api.runtime.docker import CliDocker, DockerError, DockerTimeout
+from argus_api.runtime.service import ReadyImage
 from argus_api.secrets import SecretStore
 from argus_api.tasks.delivery import PrRef
 
@@ -152,6 +153,13 @@ class DockerVerifier:
                 await self.sweep()
             except (InfraError, DockerError):
                 log.warning("merge-queue: entry %s left containers", job.entry_id)
+
+    async def has_image(self, image: ReadyImage) -> bool:
+        return (
+            await self.docker.daemon()
+        ).id == image.host_id and await self.docker.image_id(
+            image.image_id
+        ) == image.image_id
 
     async def sweep(self) -> None:
         """Remove every container and volume of this Argus's verifier. Only one

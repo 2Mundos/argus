@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-23
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 
 # Merge queue: verify the merged result, then land it
@@ -161,8 +161,11 @@ queue works with `merge` or `squash`.
 
 The verifier runs on the Argus node, on the Docker daemon that builds the project's
 [runtime image](project-runtime.spec.md) (`merge_queue_verifier.py`). It uses the newest
-`ready` build of the project's current recipe. Without one the entry keeps waiting, says
-so in its `reason`, and does not hold up other projects.
+`ready` build of the project's current recipe, and asks the daemon whether that image is
+still there before an entry starts: a cleanup of the node can remove it while the build
+stays recorded. Without an image the entry keeps waiting, says so in its `reason`, and
+does not hold up other projects. The queue does not build images; the next worker task of
+the project does.
 
 The containers are never reused and are not workers: no model, no agent session, no Argus
 token, no provider account. They run as the image's task uid with every capability

@@ -176,6 +176,23 @@ async def test_an_image_of_another_daemon_is_an_infra_error() -> None:
     assert (await verify(FakeDocker(), job(host="x"))).verdict is Verdict.INFRA_ERROR
 
 
+@pytest.mark.parametrize(
+    ("host", "inspect", "there"),
+    [
+        ("host", (0, "sha256:1\n"), True),
+        ("host", (1, "Error: No such image: sha256:1"), False),
+        ("x", (0, "sha256:1\n"), False),
+    ],
+)
+async def test_a_removed_or_foreign_image_is_not_there(
+    host: str, inspect: Answer, there: bool
+) -> None:
+    verifier = mv.DockerVerifier(
+        FakeDocker(inspect=inspect), MemorySecretStore({}), "test"
+    )
+    assert await verifier.has_image(job(host=host).image) is there
+
+
 async def test_too_much_disk_stops_the_check(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mv, "DISK_CHECK_S", 0)
     docker = FakeDocker(
