@@ -138,15 +138,14 @@ the way runtimes report live forge and environment facts.
 
 ## 3.4 Rendering: contract first, narrative as history
 
-Not built in the worker (Open items). The renderer splits the spec at `## Clarifications`. Inside the untrusted data
-frame it sends `spec` (original, capped at 30 000 characters), `acceptance`,
-`effective_contract` (bounded: 12 artifacts, 12 newest non-superseded decisions,
-each text cut at 600 characters) and `history` (the newest 3 000 characters of
-the narrative, flagged stale-prone). Trusted lines outside the frame state the
-**attempt objective per phase**, the checklist counts, an environment summary
-and the **grants**, each from enums/counts/authenticated metadata only, never
-from free text. The rules say effective decisions and artifact states override
-history, and that a bare answer without recorded options ("B") authorizes
+`build_prompt` puts the contract inside the [untrusted data
+frame](prompt-data-isolation.spec.md): `acceptance` with each item's id, status and
+evidence, and `contract` with the rest, bounded to the 12 newest artifacts, environment
+checks and decisions that are not superseded. The spec stays whole, its
+`## Clarifications` included. Trusted lines outside the frame state the **attempt objective
+per phase**, an environment summary, the count of unconfirmed steers and the **grants**,
+each from enums/counts/authenticated metadata only, never from free text. The rules say
+effective decisions and artifact states override older text in the spec, and that a bare answer without recorded options ("B") authorizes
 nothing: such an answer is `unresolved` and shows as a gap.
 
 ## 3.5 Acceptance is evidence
@@ -254,10 +253,6 @@ and offers no write action.
 
 ## Open items
 
-- **The worker prompt does not carry the contract.** `build_prompt`
-  (`apps/worker/src/argus_worker/sessions/engine.py`) uses only the checklist ids. Phase,
-  objective, artifacts, decisions and interruption (3.4) reach the agent only if it reads
-  the task; the renderer went with the NanoClaw channel.
 - **The worker observes no PR state.** It reports only the git WIP, and only on workspace
   recovery (`workspace/recovery.py`).
 
@@ -285,15 +280,16 @@ and offers no write action.
 - Routes `GET/PATCH /tasks/{id}/continuation`, `POST /tasks/{id}/observations`;
   MCP `get_task_continuation`, `report_observations`, `update_task_continuation`,
   `ask_question(category, resource)`, `complete_task(checklist)`.
-- `apps/worker`: `sessions/engine.py` (checklist ids in the prompt, reply directives) and
+- `apps/worker`: `sessions/engine.py` (the contract in the prompt, reply directives) and
   `workspace/recovery.py` (WIP observation).
 - Tests: `apps/api/tests/test_task_continuation.py` (real services and SQLite). Not
   exercised: real Git, forges, providers or browsers.
 
 ## Verification boundary
 
-- Command: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_continuation.py`
+- Command: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_task_continuation.py
+  apps/worker/tests/test_native_checklist_completion.py`
   (regenerates the claim fixtures in `packages/worker-tools/fixtures/continuation/`).
-- Verified: the API contract, with real services and SQLite.
-- Not verified: the contract in a worker prompt, which is not built (Open items); real Git,
+- Verified: the API contract, with real services and SQLite; what the prompt carries.
+- Not verified: how a real model follows it; real Git,
   forges, providers or browsers; real inference; any production node.

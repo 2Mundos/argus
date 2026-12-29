@@ -1,14 +1,18 @@
 """The attempt hooks in the loop, and the workspace lifecycle plugged into them."""
 
 import asyncio
+import hashlib
 import os
 import subprocess
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+import httpx2 as httpx
 import pytest
 from argus_core.tasks import ClaimedTask, TaskResult
 from argus_worker.api_client import ArgusClient
+from argus_worker.hooks import NativeAttemptHooks
 from argus_worker.loop import Refusal
 from argus_worker.sessions.base import Directive, ScriptedSession
 from argus_worker.workspace.lifecycle import WorkspaceLifecycle
@@ -581,3 +585,67 @@ async def test_a_late_checkpoint_that_conflicts_replaces_nothing(
     assert refusal.reason.startswith("env_checkpoint")
     assert own.read_text() == "mine\n"
     assert not Path(path, "wip.txt").exists()
+
+
+async def test_the_session_gets_the_attempts_inputs_and_knowledge(
+    tmp_path: Path,
+) -> None:
+    patch = b"diff --git a/x b/x\n"
+
+    async def body() -> AsyncIterator[bytes]:  # the worker streams it
+        yield patch
+
+    fake = FakeArgus()
+    ref = {"project": "demo", "summary": "", "stale": False}
+    fake.on(
+        CLAIM,
+        task_json(
+            TASK_ID,
+            knowledge_refs=[
+                ref | {"page_id": "gone", "title": "Gone", "why": "match"},
+                ref | {"page_id": "long", "title": "Long", "why": "pinned"},
+            ],
+        ),
+    )
+    fake.on(
+        f"GET /tasks/{TASK_ID}/inputs",
+        lambda _: {
+            "inputs": [
+                {
+                    "id": "7d0f3c52-1f0b-4a58-8f0e-2b7f5a0c9d11",
+                    "task_id": TASK_ID,
+                    "name": "fix.patch",
+                    "media_type": "text/x-diff",
+                    "size": len(patch),
+                    "sha256": hashlib.sha256(patch).hexdigest(),
+                    "attached_by": "admin",
+                    "created_at": "2026-12-29T00:00:00Z",
+                    "receipts": [],
+                }
+            ]
+        },
+    )
+    fake.on(
+        "GET /artifacts/7d0f3c52-1f0b-4a58-8f0e-2b7f5a0c9d11/content",
+        httpx.Response(200, content=body()),
+    )
+    fake.on("GET /knowledge/pages/long", {"body": "x" * 5_000})
+    fake.on("GET /knowledge/pages/gone", err(404, "not_found"))
+    session = ScriptedSession([done()])
+    worker, _, _ = make_worker(fake, [session])
+    group = tmp_path / "group"
+    worker.hooks = NativeAttemptHooks(worker.client, group_dir=str(group))
+    await worker.run()
+
+    assert session.ctx is not None
+    context = session.ctx.prompt
+    # The container mounts the instance directory at the host's path.
+    path = group / "task-inputs" / TASK_ID / "fix.patch"
+    assert f"- {path} · {len(patch)} bytes" in "\n".join(context.lines)
+    pinned, unread = context.knowledge
+    assert (pinned["title"], len(pinned["body"]), pinned["truncated"]) == (
+        "Long",
+        4_000,
+        True,
+    )
+    assert unread["title"] == "Gone" and "body" not in unread

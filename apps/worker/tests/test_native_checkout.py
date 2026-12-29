@@ -693,7 +693,7 @@ async def test_only_a_transient_transfer_failure_is_retried(
 ) -> None:
     ws = unborn_workspace(tmp_path)
     scripted = ScriptedGit(stderr)
-    ready = WorkspaceReady(str(ws), str(ws), BRANCH, False)
+    ready = WorkspaceReady(str(ws), BRANCH, False)
 
     refused = await checkout.populate_unborn_workspace(
         ready, f"https://user:{PASSWORD}@git.example/r.git", scripted, backoff_s=(0, 0)
@@ -709,7 +709,7 @@ async def test_only_a_transient_transfer_failure_is_retried(
 async def test_a_cancel_during_the_backoff_is_not_retried(tmp_path: Path) -> None:
     ws = unborn_workspace(tmp_path)
     scripted = ScriptedGit("fatal: early EOF")
-    ready = WorkspaceReady(str(ws), str(ws), BRANCH, False)
+    ready = WorkspaceReady(str(ws), BRANCH, False)
 
     populating = asyncio.ensure_future(
         checkout.populate_unborn_workspace(
@@ -736,7 +736,7 @@ async def test_a_retry_never_overwrites_what_appeared_in_the_workspace(
         return await default_git(args, cwd, ceiling)
 
     refused = await checkout.populate_unborn_workspace(
-        WorkspaceReady(str(ws), str(ws), BRANCH, False),
+        WorkspaceReady(str(ws), BRANCH, False),
         f"file://{forge.bare}",
         git_that_drops_a_file,
         backoff_s=(0, 0),
@@ -792,7 +792,7 @@ async def populate_during(
     ws: Path, forge: Forge, before: Callable[[list[str]], bool], act: Callable[[], None]
 ) -> WorkspaceRefused | None:
     return await checkout.populate_unborn_workspace(
-        WorkspaceReady(str(ws), str(ws), BRANCH, False),
+        WorkspaceReady(str(ws), BRANCH, False),
         f"file://{forge.bare}",
         racing(before, act),
         backoff_s=(0, 0),
@@ -962,7 +962,7 @@ async def test_a_hung_fetch_is_killed_with_its_helpers_and_retried_once(
     ws = unborn_workspace(tmp_path)
 
     refused = await checkout.populate_unborn_workspace(
-        WorkspaceReady(str(ws), str(ws), BRANCH, False),
+        WorkspaceReady(str(ws), BRANCH, False),
         f"file://{forge.bare}",
         backoff_s=(0, 0),
     )
@@ -1130,7 +1130,7 @@ async def test_a_cancel_that_lands_after_the_checkout_finished_leaves_a_whole_ch
 
     with pytest.raises(asyncio.CancelledError):
         await checkout.populate_unborn_workspace(
-            WorkspaceReady(str(ws), str(ws), BRANCH, False),
+            WorkspaceReady(str(ws), BRANCH, False),
             f"file://{forge.bare}",
             cancelled_as_checkout_returns,
             backoff_s=(0, 0),
@@ -1140,7 +1140,7 @@ async def test_a_cancel_that_lands_after_the_checkout_finished_leaves_a_whole_ch
     assert (ws / "README.md").exists()
     assert git(ws, "status", "--porcelain") == ""
     again = await checkout.populate_unborn_workspace(
-        WorkspaceReady(str(ws), str(ws), BRANCH, False), f"file://{forge.bare}"
+        WorkspaceReady(str(ws), BRANCH, False), f"file://{forge.bare}"
     )
     assert again is None  # an ordinary workspace with a commit, left as it is
 
@@ -1217,7 +1217,7 @@ async def test_a_checkout_stopped_while_it_writes_leaves_the_workspace_unborn_an
         monkeypatch.setattr(git_module, "TRANSFER_TIMEOUT_S", 3.0)
     populating = asyncio.ensure_future(
         checkout.populate_unborn_workspace(
-            WorkspaceReady(str(ws), str(ws), BRANCH, False), f"file://{forge.bare}"
+            WorkspaceReady(str(ws), BRANCH, False), f"file://{forge.bare}"
         )
     )
     await hung.started()
@@ -1236,7 +1236,7 @@ async def test_a_checkout_stopped_while_it_writes_leaves_the_workspace_unborn_an
     written = sorted(p.name for p in ws.iterdir() if p.name != ".git")
     # The next attempt sees what git wrote and refuses it, deleting nothing.
     retry = await checkout.populate_unborn_workspace(
-        WorkspaceReady(str(ws), str(ws), BRANCH, False), f"file://{forge.bare}"
+        WorkspaceReady(str(ws), BRANCH, False), f"file://{forge.bare}"
     )
     assert retry is not None
     assert retry.reason == "env_workspace_invalid"

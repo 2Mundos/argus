@@ -197,12 +197,12 @@ tasks without `repository:write`).
 
 ## 3.5 What the model sees
 
-**Not wired yet** (Open items). The prompt gets a `Task inputs` block of trusted lines built from verified data
-only: the container path, size and SHA-256 of each materialized input, the
+The prompt gets a `Task inputs` block of trusted lines built from verified data
+only: the path (the container mounts the instance directory at the host's path), size and SHA-256 of each materialized input, the
 verifier command, and the rules: read these files in place; do not re-download or
 fetch them from anywhere else; run the verifier before applying anything from
 them (for example `git apply --check` against the exact base commit); report a
-mismatch with `ASSIST`. The block never contains file content, a name the
+mismatch by asking for assistance. The block never contains file content, a name the
 worker rejected, an Argus URL or a token. A task with no shared inputs has no
 block.
 
@@ -282,9 +282,6 @@ What the repository tests prove, and what they do not:
 
 ## Open items
 
-- **The prompt never names the inputs (3.5).** `task_input_lines` in
-  `workspace/inputs.py` builds the block, but nothing calls it outside the tests, so the
-  files are delivered and verified and the agent is not told about them.
 - **The heartbeat does not declare the feature (3.8).** `features` is `["steer"]`; only
   the pool's `task-inputs` capability gates the claim.
 

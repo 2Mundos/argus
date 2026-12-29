@@ -33,11 +33,10 @@ if TYPE_CHECKING:
 CHECKPOINT_ID = re.compile(r"^\d{14}-[0-9a-f]{12}$")
 MANIFEST_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
-# Below the agent group directory; the session container sees it under /workspace/agent.
+# Below the agent group directory; the session container mounts it at the same path.
 TASK_WORKSPACES_DIR = "task-workspaces"
 # Commit-msg hook directory baked into the agent image (worker-lifecycle 3.8).
 WORKER_GIT_HOOKS_PATH = "/usr/local/lib/argus/git-hooks"
-CONTAINER_GROUP_DIR = "/workspace/agent"
 DEFAULT_MAX_WORKSPACES = 200
 MAX_NAMED_SHAS = 10
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -59,7 +58,6 @@ WorkspaceFailureReason = Literal[
 @dataclass(frozen=True)
 class WorkspaceReady:
     path: str
-    container_path: str
     branch: str
     created: bool
     ok: Literal[True] = True
@@ -140,11 +138,6 @@ def _check_task_id(task_id: str) -> None:
 def task_workspace_path(group_dir: str, task_id: str) -> str:
     _check_task_id(task_id)
     return os.path.join(group_dir, TASK_WORKSPACES_DIR, task_id)
-
-
-def task_workspace_container_path(task_id: str) -> str:
-    _check_task_id(task_id)
-    return f"{CONTAINER_GROUP_DIR}/{TASK_WORKSPACES_DIR}/{task_id}"
 
 
 def task_branch(task_id: str) -> str:
@@ -907,7 +900,6 @@ async def prepare_task_workspace(
     def done(created: bool) -> WorkspaceReady:
         return WorkspaceReady(
             path=ws,
-            container_path=task_workspace_container_path(task_id),
             branch=branch,
             created=created,
         )

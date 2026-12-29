@@ -513,6 +513,9 @@ class ArgusClient:
         says whether it was `published` or `proposed`."""
         return await self._call("POST", "/knowledge/pages", body)
 
+    async def knowledge_page(self, page_id: str) -> dict[str, Any]:
+        return await self._call("GET", f"/knowledge/pages/{page_id}")
+
     # -- account leases ------------------------------------------------------------
 
     async def lease(

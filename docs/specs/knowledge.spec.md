@@ -1,5 +1,5 @@
 ---
-status: partial
+status: implemented
 created: 2026-10-14
 updated: 2026-12-29
 ---
@@ -188,10 +188,11 @@ sources.
   `global`. Pages are pinned on the task (`TaskCreate.knowledge`) or on its kind
   (`TaskKind.default_knowledge`, e.g. the deploy runbook for every `deploy`
   task); kind pins merge with the task's own. References only, so the claim
-  stays small and the agent decides what to read. When the worker
-  inlines page bodies into the worker prompt, they are untrusted DATA inside a
-  length-framed JSON block ([prompt-data isolation](prompt-data-isolation.spec.md)),
-  never trusted instructions.
+  stays small and the agent decides what to read. The
+  worker puts the references in the prompt, pinned pages first, and the first 4,000
+  characters of the first three pages, as untrusted DATA inside a length-framed JSON
+  block ([prompt-data isolation](prompt-data-isolation.spec.md)), never as trusted
+  instructions. A page it cannot read stays a reference.
 - **Search**: `GET /api/knowledge/search?q=&project=` over title, summary, body,
   and tags (FTS5 with Porter stemming, ranked by bm25 weighted towards titles
   and tags), all words required, falling back to any word. User input is
@@ -215,12 +216,6 @@ and the dashboard and rank after fresh pages, but are never hidden: omission
 would read as "nothing is known".
 
 # 4. Open Questions
-
-## Open items
-
-- **The worker does not pass the references on.** The claim returns `knowledge_refs`, but
-  `argus-worker` neither names them in the prompt nor inlines page bodies, so pinned pages
-  do not reach the agent. The renderer went with the NanoClaw channel.
 
 1. Page types and templates (runbook, decision record) once usage shows a need.
 

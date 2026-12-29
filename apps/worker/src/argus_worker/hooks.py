@@ -101,6 +101,7 @@ from argus_worker.relays.stderr_tail import (
 from argus_worker.relays.task_signals import TaskSignalsRelay
 from argus_worker.relays.usage import USAGE_RELAY_FILE, UsageRelay
 from argus_worker.runner import DockerCli, DockerError
+from argus_worker.sessions.base import PromptContext
 from argus_worker.sessions.engine import refresh_google_lease
 from argus_worker.sessions.failures import STRUCTURED_AGY_AUTH_REASON
 from argus_worker.workspace.cachereclaim import CacheReclaimMode
@@ -112,6 +113,7 @@ from argus_worker.workspace.inputs import (
     inputs_after_attempt,
     inputs_preflight,
     is_canonical_task_id,
+    task_input_lines,
 )
 from argus_worker.workspace.lifecycle import PublishedHead, WorkspaceLifecycle
 from argus_worker.workspace.preflight import run_repository_preflight
@@ -122,6 +124,8 @@ from argus_worker.workspace.retention import WorkspaceRetention
 log = logging.getLogger("argus_worker.hooks")
 
 MODEL_POLICY_FILE = "argus-model-policy.json"
+MAX_PAGES_INLINED = 3
+MAX_PAGE_CHARS = 4_000
 _POLICY_SCOPES = ("harness", "implementation")
 _OPTIONAL_POLICY_SCOPES = ("trivial", "hard_harness", "hard_implementation")
 _BY_PROVIDER = {
@@ -333,6 +337,7 @@ class NativeAttemptHooks:
         self._sleep = sleep
 
         self._held_inputs: HeldInputs | None = None
+        self.prompt_context = PromptContext()
         self._installed: InstalledIntegrations | None = None
         self._leases: dict[Role, AccountLease] = {}
         self._repo_lease: ForgeProxyLease | None = None
@@ -433,6 +438,7 @@ class NativeAttemptHooks:
 
     async def before_start(self, task: ClaimedTask) -> Refusal | None:
         self._held_inputs = None
+        self.prompt_context = PromptContext()
         self._installed = None
         self._repo_lease = None
         self._git_bridge_ready = False
@@ -455,6 +461,8 @@ class NativeAttemptHooks:
             self._repo_lease = None
             return refusal
 
+        # A first task without a repository finds no instance directory yet.
+        await asyncio.to_thread(os.makedirs, self.group_dir, mode=0o700, exist_ok=True)
         wip_ref = (
             task.continuation.wip.ref
             if task.continuation and task.continuation.wip
@@ -491,6 +499,10 @@ class NativeAttemptHooks:
             assert isinstance(inst, Installed)
             self._installed = inst.installed
 
+        self.prompt_context = PromptContext(
+            lines=tuple(task_input_lines(inp.inputs)),
+            knowledge=await self._knowledge(task),
+        )
         await self._sync_process_file(task)
         writable = (
             "repository:write" in (task.required_capabilities or ())
@@ -498,6 +510,27 @@ class NativeAttemptHooks:
         )
         await asyncio.to_thread(self._reset_spools, writable)
         return None
+
+    async def _knowledge(self, task: ClaimedTask) -> tuple[dict[str, Any], ...]:
+        """The claim's pages, the first few with their text (knowledge spec 3.4). A page
+        that cannot be read stays a reference."""
+        pages: list[dict[str, Any]] = []
+        for n, ref in enumerate(
+            sorted(task.knowledge_refs, key=lambda r: r.why != "pinned")
+        ):
+            page = ref.model_dump(mode="json")
+            if n < MAX_PAGES_INLINED:
+                try:
+                    body = str(
+                        (await self.client.knowledge_page(ref.page_id)).get("body")
+                        or ""
+                    )
+                    page["body"] = body[:MAX_PAGE_CHARS]
+                    page["truncated"] = len(body) > MAX_PAGE_CHARS
+                except Exception as err:
+                    log.warning("knowledge page %s not read: %s", ref.page_id, err)
+            pages.append(page)
+        return tuple(pages)
 
     def _providers(self, task: ClaimedTask) -> tuple[str | None, str | None]:
         engine_provider: str | None = None

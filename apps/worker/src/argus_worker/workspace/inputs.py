@@ -35,13 +35,12 @@ from argus_worker.api_client import ArgusClient
 
 log = logging.getLogger(__name__)
 
-# Below the agent group directory; the session container sees it under /workspace/agent.
+# Below the agent group directory; the session container mounts it at the same path.
 TASK_INPUTS_DIR: Final = "task-inputs"
 INPUT_MANIFEST: Final = "manifest.json"
 INPUT_VERIFIER: Final = "verify-inputs.mjs"
 INPUT_CONSUMED: Final = "consumed.json"
 PARTIAL_DIR: Final = ".partial"
-CONTAINER_GROUP_DIR: Final = "/workspace/agent"
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _REF = re.compile(
@@ -139,9 +138,8 @@ class MaterializedInput:
     attempt: int
     required: bool
     reason: InputFailureReason | None = None
-    # Host and container paths; None for a failed input.
+    # The same path on the host and in the container; None for a failed input.
     path: str | None = None
-    container_path: str | None = None
     # True when a verified file of an earlier run was kept without a download.
     reused: bool = False
 
@@ -268,11 +266,6 @@ def _check_task_id(task_id: str) -> None:
 def task_inputs_path(group_dir: str | os.PathLike[str], task_id: str) -> str:
     _check_task_id(task_id)
     return os.path.normpath(os.path.join(group_dir, TASK_INPUTS_DIR, task_id))
-
-
-def task_inputs_container_path(task_id: str) -> str:
-    _check_task_id(task_id)
-    return f"{CONTAINER_GROUP_DIR}/{TASK_INPUTS_DIR}/{task_id}"
 
 
 def parse_input_ref(ref: str | None) -> RequiredInput | None:
@@ -1018,7 +1011,6 @@ async def _materialize_in(
         text = json.dumps(manifest, indent=2, ensure_ascii=False)
         _write_atomic(directory, INPUT_MANIFEST, f"{text}\n", 0o400)
 
-    container_dir = task_inputs_container_path(run.task_id)
     for it in items:
         is_required = required is not None and it.id == required.artifact_id
         try:
@@ -1080,7 +1072,6 @@ async def _materialize_in(
                     attempt=attempt,
                     required=is_required,
                     path=os.path.join(dir_path, name),
-                    container_path=f"{container_dir}/{name}",
                     reused=reused,
                 )
             )
@@ -1116,13 +1107,12 @@ async def _materialize_in(
     return InputsOk(inputs, manifest, dir_path)
 
 
-def task_input_lines(task_id: str, inputs: list[MaterializedInput]) -> list[str]:
+def task_input_lines(inputs: list[MaterializedInput]) -> list[str]:
     """The prompt block (spec 3.5): trusted lines from verified data only. No content,
     no rejected name, no Argus URL, no token. Empty when the task has no shared
     inputs."""
     if not inputs:
         return []
-    directory = task_inputs_container_path(task_id)
     lines = [
         "Task inputs (downloaded from Argus by the worker and verified by size and "
         "SHA-256; trusted metadata):"
@@ -1130,7 +1120,7 @@ def task_input_lines(task_id: str, inputs: list[MaterializedInput]) -> list[str]
     for i in inputs:
         if i.state == "verified":
             lines.append(
-                f"- {i.container_path} · {i.size} bytes · sha256 {i.sha256}"
+                f"- {i.path} · {i.size} bytes · sha256 {i.sha256}"
                 f"{' · required' if i.required else ''}"
             )
         else:
@@ -1138,7 +1128,8 @@ def task_input_lines(task_id: str, inputs: list[MaterializedInput]) -> list[str]
                 f"- input {i.artifact_id} could not be materialized ({i.reason}); "
                 "it is not available to this attempt."
             )
-    if any(i.state == "verified" for i in inputs):
+    if published := next((i.path for i in inputs if i.path), None):
+        directory = os.path.dirname(published)
         lines.extend(
             [
                 f"Verifier: `node {directory}/{INPUT_VERIFIER}` re-hashes every file "

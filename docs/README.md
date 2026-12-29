@@ -116,9 +116,8 @@ why you are here.
   (OpenRouter first) as an account: model and routing per role, probe, 402/429 failover
 - [Custom harness](specs/custom-harness.spec.md) — Claude Code on a custom
   engine account via a loopback Anthropic→OpenAI bridge; executor stays independent
-- [Knowledge](specs/knowledge.spec.md) — partial: projects (repository, Projects page,
-  stats) and a versioned wiki shared by agents and people, sent with every claim; the
-  worker prompt does not include it yet
+- [Knowledge](specs/knowledge.spec.md) — projects (repository, Projects page,
+  stats) and a versioned wiki shared by agents and people, sent with every claim
 - [Home](specs/home.spec.md) — the default dashboard tab: what needs attention,
   complete totals for every core state, recent activity, and health
 - [Command palette](specs/command-palette.spec.md) — Ctrl+K search over pages, projects,
@@ -216,8 +215,7 @@ why you are here.
 - [MCP operations](specs/mcp-operations.spec.md) — inbox and fleet journeys over
   MCP with compact, paged responses; REST/MCP coverage audit
 - [Task inputs](specs/task-inputs.spec.md) — partial: byte-exact upload of shared
-  attachments, the inputs view and receipts, required inputs and `env_input_*` blocks;
-  the worker prompt does not list them yet
+  attachments, the inputs view and receipts, required inputs and `env_input_*` blocks
 - [Task resumability preflight](specs/task-resumability-preflight.spec.md) —
   read-only assessment of task/attempt/lease state, WIP and attachment
   availability before answer/requeue/release; metadata and receipts are not
@@ -277,10 +275,9 @@ why you are here.
   dependencies are forge-merged or artifact-verified (distinct from `succeeded`)
 - [Task continuation](specs/task-continuation.spec.md) — partial: one typed contract per
   task (phase, artifacts with provenance, checklist evidence, effective decisions,
-  gaps); the worker prompt does not carry it yet
-- [Prompt-data isolation](specs/prompt-data-isolation.spec.md) — partial: immutable
-  `prompt_trust`, and worker child tasks await approval; the worker prompt does not
-  frame task text as untrusted data yet
+  gaps), carried in the worker prompt; the worker observes no PR state yet
+- [Prompt-data isolation](specs/prompt-data-isolation.spec.md) — the worker prompt frames
+  task text as untrusted data; immutable `prompt_trust`; worker child tasks await approval
 - [Codex worker sandbox profile (candidate)](specs/codex-sandbox-profile.spec.md) —
   partial: AppArmor/seccomp candidates so Codex's Bubblewrap can run in a worker;
   [provenance](../packages/worker-tools/security/PROVENANCE.md)
