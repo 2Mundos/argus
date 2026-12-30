@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-20
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Progress milestones
@@ -211,5 +211,5 @@ for each; regenerated `openapi.json` and `schema.d.ts`.
   - `node --test packages/worker-tools/engines/milestones.test.mjs`
   - `make test` runs the whole Python and Node suite.
 - Verified: unit and fake-API level only: the milestone API and model against an in-memory database, `milestones.mjs` through `node --test`, and the dashboard card and activity in jsdom tests.
-- Deterministic protocol evidence for `looping`: `apps/worker/tests/test_relays_milestones.py` feeds a record to the relay (one post at 8; stale, later-attempt, other-task, wrong-run-key and malformed lines post nothing). This is not proof of what a model sees; see the repeat-call draft.
+- Deterministic protocol evidence for `looping`: `apps/worker/tests/test_repeat_guard.py` runs the hook process and checks its record against `milestones.mjs`; `apps/worker/tests/test_relays_milestones.py` feeds a record to the relay (one post at 8; stale, later-attempt, other-task, wrong-run-key and malformed lines post nothing). This is not proof of what a model sees; see the repeat-call draft.
 - Not verified: milestones reported by a real worker through `argus-delegate` on a real harness CLI; the dashboard in a real browser; production.
