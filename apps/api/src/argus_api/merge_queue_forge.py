@@ -13,7 +13,7 @@ import httpx2 as httpx
 
 from argus_api.merge_queue_credentials import landing_login
 from argus_api.secrets import SecretStore
-from argus_api.tasks.delivery import _FULL_SHA, PrRef, forge_client
+from argus_api.tasks.delivery import _FULL_SHA, PrRef, _repo_id, forge_client
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +31,7 @@ class Pull:
     base_ref: str
     author: str
     draft: bool = False
+    fork: bool = False  # also when the forge does not prove it is not
     merge_sha: str | None = None  # only of a merged one
 
 
@@ -107,6 +108,8 @@ class LandingForge:
             base,
             author,
             draft=item.get("draft") is True,
+            fork=(repo := _repo_id(item["head"])) is None
+            or repo != _repo_id(item["base"]),
             merge_sha=_sha(item.get("merge_commit_sha")) if merged else None,
         )
 

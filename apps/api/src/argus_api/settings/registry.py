@@ -287,8 +287,9 @@ REGISTRY: dict[str, SettingDefinition] = {
         default=MergeQueueSetting().model_dump(mode="json"),
         scopes=["project"],
         description=(
-            "Merge queue: shadow queues each open pull request to be verified merged"
-            " with the current base, and changes nothing on the forge."
+            "Merge queue: shadow verifies each open pull request merged with the"
+            " current base and changes nothing on the forge. Land also merges approved"
+            " ones; it is turned on from the project's merge queue page."
         ),
     ),
     "delivery.pr_body_refs_only": SettingDefinition(

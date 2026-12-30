@@ -165,7 +165,7 @@ async def test_containers_are_confined_and_the_checks_have_no_network() -> None:
         ({"run-one": (3, "boom")}, Verdict.FAILED, [3]),
         ({"run-two": DockerTimeout("t", "tail")}, Verdict.TIMED_OUT, [0, None]),
         ({"checkout": (mv.CONFLICT, f"argus-base={BASE}\n")}, Verdict.CONFLICT, []),
-        ({"checkout": (mv.HEAD_MOVED, "")}, Verdict.INFRA_ERROR, []),
+        ({"checkout": (mv.HEAD_MOVED, "")}, Verdict.CANCELLED, []),
         ({"checkout": (0, "no markers")}, Verdict.INFRA_ERROR, []),
         ({"-d": (125, "no such image")}, Verdict.INFRA_ERROR, []),
         ({"run-one": DockerError("gone")}, Verdict.INFRA_ERROR, []),
@@ -234,11 +234,15 @@ async def test_a_removed_or_foreign_image_is_not_there(
     assert await verifier.has_image(job(host=host).image) is there
 
 
-async def test_too_much_disk_stops_the_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(mv, "DISK_CHECK_S", 0)
-    docker = FakeDocker(
-        **{"run-one": asyncio.Event().wait, "du": (0, f"257\t{mv.WORK}\n")}
-    )
+@pytest.mark.parametrize(
+    "check", [asyncio.Event().wait, (0, ""), (1, "disk full"), DockerTimeout("t", "")]
+)
+async def test_too_much_disk_ends_the_entry_however_short_the_check(
+    monkeypatch: pytest.MonkeyPatch, check: Any
+) -> None:
+    if callable(check):
+        monkeypatch.setattr(mv, "DISK_CHECK_S", 0)
+    docker = FakeDocker(**{"run-one": check, "du": (0, f"257\t{mv.WORK}\n")})
     out = await verify(docker)
     assert out.verdict is Verdict.INFRA_ERROR
     assert "disk_mb" in (out.reason or "")

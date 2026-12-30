@@ -18162,6 +18162,25 @@
         "title": "KubernetesOptions",
         "type": "object"
       },
+      "LandingWrite": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "title": "LandingWrite",
+        "type": "object"
+      },
       "LaunchRequest": {
         "properties": {
           "expected_desired_replicas": {
@@ -20004,6 +20023,35 @@
           "halted_at"
         ],
         "title": "MergeQueueHalt",
+        "type": "object"
+      },
+      "MergeQueueLanding": {
+        "properties": {
+          "missing": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing",
+            "type": "array"
+          },
+          "on": {
+            "title": "On",
+            "type": "boolean"
+          },
+          "unmet": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unmet",
+            "type": "array"
+          }
+        },
+        "required": [
+          "on",
+          "missing",
+          "unmet"
+        ],
+        "title": "MergeQueueLanding",
         "type": "object"
       },
       "MergeQueuePage": {
@@ -47659,6 +47707,156 @@
           }
         ],
         "summary": "Retry Entry",
+        "tags": [
+          "merge-queue"
+        ]
+      }
+    },
+    "/api/projects/{slug}/merge-queue/landing": {
+      "delete": {
+        "description": "Back to shadow. Only a merge call already sent can still land.",
+        "operationId": "turn_landing_off_api_projects__slug__merge_queue_landing_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergeQueueLanding"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Turn Landing Off",
+        "tags": [
+          "merge-queue"
+        ]
+      },
+      "get": {
+        "description": "Whether the queue merges, and what stands in the way of turning it on.",
+        "operationId": "get_landing_api_projects__slug__merge_queue_landing_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergeQueueLanding"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Landing",
+        "tags": [
+          "merge-queue"
+        ]
+      },
+      "post": {
+        "description": "Let the queue merge approved pull requests into its base. Nothing may be\n`missing`; with anything `unmet` a reason is required and recorded. The forge has to\nrequire the status `argus/merge-queue` instead of the checks the queue replaces.",
+        "operationId": "turn_landing_on_api_projects__slug__merge_queue_landing_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LandingWrite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergeQueueLanding"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Turn Landing On",
         "tags": [
           "merge-queue"
         ]

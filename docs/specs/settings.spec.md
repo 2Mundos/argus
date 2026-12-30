@@ -546,7 +546,9 @@ path returns to the global value. Argus does not set it itself.
 
 Key `delivery.merge_queue`, scope `project` only: a global write is a
 `scope_not_allowed` 422. Its fields, defaults and rules are in
-[merge queue](merge-queue.spec.md) 3.1. A change applies at the queue's next pass.
+[merge queue](merge-queue.spec.md) 3.1. A change applies at the queue's next pass. A write
+cannot turn `land` on (`landing_not_a_setting`), nor change `base` or `checks` while it is on
+(`landing_checks_fixed`); its 3.8 has the route that does.
 
 # 4. Open Questions
 

@@ -370,6 +370,112 @@ function Halt({
   );
 }
 
+/** Turning landing on, and back to shadow. */
+function Landing({
+  project,
+  base,
+  onChanged,
+}: {
+  project: string;
+  base: string | null;
+  onChanged: () => void;
+}) {
+  const [reason, setReason] = useState("");
+  const [failure, setFailure] = useState<string>();
+  const params = { path: { slug: project } };
+  const { data, error, reload } = useLiveData(
+    (signal) => call(api.GET("/api/projects/{slug}/merge-queue/landing", { params, signal })),
+    [project],
+    { accepts: queueEvent(project) },
+  );
+
+  async function act(request: () => Promise<unknown>) {
+    setFailure(undefined);
+    try {
+      await request();
+      setReason("");
+      reload();
+      onChanged();
+    } catch (err) {
+      setFailure((err as Error).message);
+    }
+  }
+
+  if (!data)
+    return error ? (
+      <p className="error" role="alert">
+        Could not load the landing state: {error.message}
+      </p>
+    ) : null;
+  return (
+    <section className="card" aria-label="Landing">
+      <h3>Landing</h3>
+      {data.on ? (
+        <>
+          <p>The queue merges approved pull requests into {base}.</p>
+          <ActionButton
+            action={() =>
+              act(() => call(api.DELETE("/api/projects/{slug}/merge-queue/landing", { params })))
+            }
+          >
+            Back to shadow
+          </ActionButton>
+        </>
+      ) : (
+        <>
+          <p className="muted small">
+            When landing is on, the queue merges approved pull requests into {base} by itself. The
+            forge must first require the status <code>argus/merge-queue</code> instead of the checks
+            the queue replaces.
+          </p>
+          <Conditions title="Needed first" items={data.missing} />
+          <Conditions title="Not shown by shadow yet" items={data.unmet} />
+          {data.missing.length === 0 && data.unmet.length > 0 && (
+            <label>
+              Reason to turn it on anyway{" "}
+              <input value={reason} maxLength={1000} onChange={(e) => setReason(e.target.value)} />
+            </label>
+          )}
+          <ActionButton
+            disabled={data.missing.length > 0 || (data.unmet.length > 0 && !reason.trim())}
+            action={() =>
+              act(() =>
+                call(
+                  api.POST("/api/projects/{slug}/merge-queue/landing", {
+                    params,
+                    body: { reason: reason.trim() || null },
+                  }),
+                ),
+              )
+            }
+          >
+            Turn landing on
+          </ActionButton>
+        </>
+      )}
+      {failure && (
+        <p className="error" role="alert">
+          {failure}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function Conditions({ title, items }: { title: string; items: string[] }) {
+  if (items.length === 0) return null;
+  return (
+    <>
+      <p className="small">{title}:</p>
+      <ul className="small">
+        {items.map((item) => (
+          <li key={item}>{item}</li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
 const queueEvent = (project: string) => (event: ArgusEvent) =>
   event.subject_type === "settings" ||
   (event.subject_type === "project" &&
@@ -413,6 +519,7 @@ export function MergeQueue({ project }: { project: string }) {
           </p>
           {data.halt && <Halt project={project} halt={data.halt} onChanged={reload} />}
           {data.evidence && <Evidence evidence={data.evidence} />}
+          {data.mode !== "off" && <Landing project={project} base={data.base} onChanged={reload} />}
           {(data.mode !== "off" || data.active.length > 0) && (
             <section aria-label="In the queue">
               <h3>In the queue</h3>

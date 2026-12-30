@@ -38,6 +38,16 @@ def settings_for(root: Path) -> Settings:
     return Settings(data_dir=root)
 
 
+LAND = {
+    "mode": "land",
+    "base": "main",
+    "merge_style": "squash",
+    "forge_checks": ["ci"],
+    "checks": [{"name": "tests", "command": "make test", "timeout_s": 60}],
+    "resources": {"cpus": 1, "memory_mb": 1024, "disk_mb": 1024},
+}
+
+
 async def seed(db: Database, store: MemorySecretStore) -> dict[str, str]:
     await insert_agent(db, "agent-a")
     await store.put("acct", {"api_key": KEY_SENTINEL})
@@ -57,6 +67,11 @@ async def seed(db: Database, store: MemorySecretStore) -> dict[str, str]:
             env={"API_TOKEN": ENV_SENTINEL},
         )
         await fleet.create_pool(tx, "workers", workers, "admin:test")
+        await tx.conn.execute(
+            "INSERT INTO settings (scope, key, value, updated_at, updated_by)"
+            " VALUES ('demo', 'delivery.merge_queue', ?, '2026-12-29T12:00:00Z', 'x')",
+            (json.dumps(LAND),),
+        )
         await tasks.create_task(
             tx, TaskCreate(project="demo", title="first"), "admin:test"
         )
@@ -108,6 +123,10 @@ async def test_round_trip(db: Database, target: Database, tmp_path: Path) -> Non
             "SELECT desired_replicas FROM pools WHERE name='workers'"
         ) as cur:
             assert (await cur.fetchone())[0] == 0
+        async with conn.execute(
+            "SELECT value FROM settings WHERE key = 'delivery.merge_queue'"
+        ) as cur:
+            assert json.loads((await cur.fetchone())[0]) == {**LAND, "mode": "shadow"}
         async with conn.execute("SELECT config FROM pools WHERE name='workers'") as cur:
             assert ENV_SENTINEL in (await cur.fetchone())[0]
         async with conn.execute(
