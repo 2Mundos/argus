@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -791,6 +791,79 @@ test("read-only agent uses print only with a static-review prompt prefix", async
   assert.ok(body.includes(COMMIT_ATTRIBUTION_RULE));
   assert.ok(body.includes(READ_ONLY_PROMPT_PREFIX));
   assert.ok(body.includes("inspect only"));
+});
+
+test("--review gives a read-only executor the reviewed commit and its change", async (t) => {
+  const s = sandbox(t);
+  const git = (cwd, ...args) => {
+    const id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    const r = spawnSync("git", ["-C", cwd, ...id, ...args], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const origin = path.join(s.dir, "origin");
+  fs.mkdirSync(origin);
+  const commit = (body, msg) => {
+    fs.writeFileSync(path.join(origin, "a.txt"), body);
+    git(origin, "add", "a.txt");
+    git(origin, "commit", "-qm", msg);
+    return git(origin, "rev-parse", "HEAD");
+  };
+  git(origin, "init", "-q", "-b", "master");
+  const base = commit("old\n", "base");
+  git(origin, "checkout", "-q", "-b", "pr");
+  const head = commit("new\n", "change");
+  const big = commit(`${"x".repeat(99)}\n`.repeat(1000), "big change");
+  git(origin, "checkout", "-q", "master");
+  // Like a worker's clone: only the base was fetched, and there is no origin/HEAD.
+  git(s.work, "init", "-q", "-b", "task");
+  git(s.work, "remote", "add", "origin", origin);
+  git(s.work, "fetch", "-q", "origin", "master:refs/remotes/origin/master");
+  git(s.work, "reset", "-q", "--hard", base);
+
+  const authDir = path.join(s.home, ".config", "cursor");
+  fs.mkdirSync(authDir, { recursive: true });
+  fs.writeFileSync(path.join(authDir, "auth.json"), JSON.stringify({ accessToken: "x" }));
+  const got = path.join(s.dir, "prompt.txt");
+  s.fake(
+    "agent",
+    `if [ "$1" = "--version" ]; then echo v; exit 0; fi\n{ echo "$@"; cat; printf "\\nFILE=%s\\n" "$(head -c 4 a.txt)"; } >${got}; echo '{"type":"result","result":"ok"}'`,
+  );
+  const review = (...args) => run(["agent", "--cwd", s.work, "--review", ...args], { env: s.env });
+
+  const { code, report } = await review(head);
+  assert.equal(code, 0, JSON.stringify(report));
+  const body = fs.readFileSync(got, "utf8");
+  assert.ok(body.includes(READ_ONLY_PROMPT_PREFIX));
+  assert.equal(body.split("\n")[0].includes("--force"), false);
+  assert.match(body, /^-old$/m);
+  assert.match(body, /^\+new$/m);
+  assert.match(body, /^FILE=new$/m); // the checkout was on the reviewed commit
+  assert.equal(report.review.head, head);
+  assert.equal(report.review.base, base);
+  assert.match(fs.readFileSync(report.review.diff, "utf8"), /^\+new$/m);
+  assert.equal(git(s.work, "symbolic-ref", "--short", "HEAD"), "task"); // and is back
+  assert.equal(git(s.work, "rev-parse", "HEAD"), base);
+
+  const large = await review(big);
+  assert.equal(large.code, 0);
+  assert.equal(fs.readFileSync(got, "utf8").includes("BEGIN DIFF"), false); // the file only
+  assert.ok(fs.statSync(large.report.review.diff).size > 60 * 1024);
+
+  fs.rmSync(got);
+  for (const args of [
+    [head.slice(0, 12)],
+    ["f".repeat(40)],
+    [base],
+    [head, "--review-base", "nope"],
+  ]) {
+    const refused = await review(...args);
+    assert.deepEqual([refused.code, refused.report.error], [64, "review_target"]);
+  }
+  fs.writeFileSync(path.join(s.work, "a.txt"), "local\n");
+  assert.equal((await review(head)).report.error, "review_target");
+  assert.equal(fs.readFileSync(path.join(s.work, "a.txt"), "utf8"), "local\n");
+  assert.equal(fs.existsSync(got), false); // no executor ran on the wrong thing
 });
 
 test("delegated agent prompt always carries the commit-attribution rule", async (t) => {

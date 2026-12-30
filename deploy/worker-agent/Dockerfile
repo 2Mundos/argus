@@ -49,7 +49,7 @@ RUN npm install --prefix /usr/local/lib/argus-gitea --omit=dev --no-audit --no-f
 # Argus-owned tools (packages/worker-tools/), at the paths the NanoClaw tools layer uses.
 COPY --chmod=0644 anthropic-redirect.mjs /usr/local/bin/anthropic-redirect.mjs
 COPY --chmod=0755 argus-delegate.mjs /usr/local/bin/argus-delegate
-COPY --chmod=0644 opencode-gateway.mjs account-settings.mjs model-policy.mjs model-policy.defaults.json milestones.mjs livelog.mjs changes.mjs usage.mjs gitea-api.mjs github-api.mjs /usr/local/bin/
+COPY --chmod=0644 opencode-gateway.mjs account-settings.mjs model-policy.mjs model-policy.defaults.json milestones.mjs livelog.mjs changes.mjs review-target.mjs usage.mjs gitea-api.mjs github-api.mjs /usr/local/bin/
 COPY --chmod=0755 gitea-api.mjs /usr/local/bin/argus-gitea-api
 COPY --chmod=0755 github-api.mjs /usr/local/bin/argus-github-api
 COPY --chmod=0755 argus-task.mjs /usr/local/bin/argus-task

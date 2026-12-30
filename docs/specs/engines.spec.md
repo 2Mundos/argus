@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-12-24
+updated: 2026-12-30
 ---
 
 # Engines, executors and the local model
@@ -223,6 +223,13 @@ In scope:
   executor's account or appended to `argus-usage.jsonl` for the `argus-worker`
   usage relay when the child has no API env; it never changes the exit code
   ([account usage](account-usage.spec.md) §3.8–3.9).
+  `--review SHA` (implies `--read-only`) is for reviewing one commit with an executor that
+  may have no shell, as Cursor in read-only mode: the delegate fetches the commit if needed,
+  puts the checkout on it for the run and back afterwards, and writes its change against the
+  merge base with the default branch, or with `--review-base REF`, to
+  `<out>/review-<sha>.diff`. The prompt names both, and holds the change itself up to 60 KiB.
+  When the executor would not see exactly that commit and its change (unknown commit or base,
+  empty change, uncommitted changes in the checkout) nothing runs: exit 64, `review_target`.
   By default `argus-worker` states this contract in every claimed task prompt
   (see [prompt-data isolation](prompt-data-isolation.spec.md)): implementation
   must use `/usr/local/bin/argus-delegate` (Cursor → `agent`); direct

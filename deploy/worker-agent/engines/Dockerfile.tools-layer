@@ -31,7 +31,7 @@ COPY --chmod=0755 install-uv.sh /tmp/install-uv.sh
 RUN sh /tmp/install-uv.sh && rm -f /tmp/install-uv.sh && command -v uv
 COPY --chmod=0644 anthropic-redirect.mjs /usr/local/bin/anthropic-redirect.mjs
 COPY --chmod=0755 argus-delegate.mjs /usr/local/bin/argus-delegate
-COPY --chmod=0644 opencode-gateway.mjs account-settings.mjs model-policy.mjs model-policy.defaults.json milestones.mjs livelog.mjs changes.mjs usage.mjs gitea-api.mjs github-api.mjs /usr/local/bin/
+COPY --chmod=0644 opencode-gateway.mjs account-settings.mjs model-policy.mjs model-policy.defaults.json milestones.mjs livelog.mjs changes.mjs review-target.mjs usage.mjs gitea-api.mjs github-api.mjs /usr/local/bin/
 COPY --chmod=0755 gitea-api.mjs /usr/local/bin/argus-gitea-api
 COPY --chmod=0755 github-api.mjs /usr/local/bin/argus-github-api
 # argus-task (docs/specs/task-helpers.spec.md) imports gitea-api.mjs and github-api.mjs beside it.

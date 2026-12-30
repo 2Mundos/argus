@@ -491,6 +491,15 @@ def undelivered_work_guidance(why: str) -> str:
     )
 
 
+REVIEW_TARGET_RULE = (
+    "Add `--review <full head sha>` to that command, with this task's checkout as `--cwd`. "
+    "It puts the checkout on that commit while the executor runs and gives it the change: "
+    "make no worktree or patch yourself. It compares with the default branch; name another "
+    "base with `--review-base origin/<branch>`. On `review_target` in the report, settle "
+    "what `detail` says and run it again."
+)
+
+
 def delegation_lines(task: ClaimedTask, harness: str | None) -> list[str]:
     """What a harness is told when the task names an executor: a paired chain entry or an
     executor pin. An executor account that merely came with the lease changes nothing."""
@@ -517,7 +526,8 @@ def delegation_lines(task: ClaimedTask, harness: str | None) -> list[str]:
         "tool timeout longer than `--timeout`, and wait for it. Its last output line is a "
         "JSON report. You write its prompt, check its result, run the gates, commit and "
         "deliver. If the report says `blocked`, do not switch executor and do not do the "
-        f"work yourself: {blocked}"
+        f"work yourself: {blocked}",
+        *([REVIEW_TARGET_RULE] if task.kind == _REVIEW_KIND else []),
     ]
 
 

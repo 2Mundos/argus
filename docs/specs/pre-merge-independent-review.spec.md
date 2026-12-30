@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-21
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Pre-merge independent review workflow
@@ -166,7 +166,9 @@ not itself a `code_review` child), `deliverable.check_complete` does not require
   neither accepted nor rejected, `review.independent_void` is recorded with
   `reason: executor_not_run`, and Argus selects again without that alternative (a
   fresh reviewer, or `no_independent_reviewer`). The child's spec tells the harness
-  to run the review through `argus-delegate` and not to review the code itself.
+  to run the review through `argus-delegate` and not to review the code itself. The
+  worker's prompt adds `--review <head sha>`, so the executor reads the reviewed commit and
+  its change even without a shell ([engines](engines.spec.md), delegation contract).
   Single-alternative reviews are unchanged.
 - The vendor is derived from the model, never from the account: an OpenRouter
   `vendor/model` id has that prefix as its vendor, and a native `claude-*`, `gpt-*` or
