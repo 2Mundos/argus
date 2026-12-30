@@ -2,11 +2,13 @@
 reply (checklist and `data`), and a one-time guidance for a COMPLETE that omits the checklist while
 acceptance is on (mirrors the NanoClaw `missingChecklistNudge`)."""
 
+import asyncio
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+import argus_worker.sessions.engine as engine_module
 import pytest
 from argus_core.accounts import AccountKind, AccountLease, ProxyDelivery
 from argus_core.continuation import EffectiveContinuation, item_id
@@ -436,3 +438,57 @@ async def test_a_steer_that_lands_during_the_workspace_check_is_not_lost() -> No
     _complete(await session.next_directive())
     assert engine.prompts[1:] == ["look at the Node lockfile too"]
     assert [*pending, session.steer_pending] == [True, False]
+
+
+async def test_a_steer_during_startup_waits_for_the_first_turn() -> None:
+    task = _task(enabled=False)
+    wiring, wired = asyncio.Event(), asyncio.Event()
+
+    class Engine(_Engine):
+        async def prepare(self, ctx: SessionContext, env: dict[str, str]) -> None:
+            wiring.set()
+            await wired.wait()
+
+    engine = Engine(["first", "second"])
+    session = EngineSession(engine, task, model="m")
+    session.attach(
+        SessionContext(
+            exec=_Exec(),
+            leases={"engine": _lease()},
+            workdir="/ws",
+            proxy=ProxySettings(),
+            now=lambda: NOW,
+        )
+    )
+    starting = asyncio.create_task(session.start(task, {}))
+    await wiring.wait()
+    await session.inject("look at X first")
+    assert engine.prompts == [] and session.steer_pending
+    wired.set()
+    await starting
+
+    done = await session.next_directive()
+    assert done is not None and done.result is not None
+    assert done.result.summary == "second"  # one directive, after both turns
+    assert engine.prompts[1:] == ["look at X first"]
+    assert session._out.empty()
+
+
+async def test_a_summary_over_the_limit_is_cut_and_the_reply_kept() -> None:
+    reply = "x" * 10_001
+    _, _, directive = await _drive(_task(enabled=False), [reply])
+    assert directive is not None and directive.result is not None
+    assert directive.kind == "complete" and directive.text == reply
+    assert len(directive.result.summary) == 10_000
+    assert directive.result.summary.endswith("[cut]")
+
+
+async def test_a_crash_while_closing_a_turn_still_ends_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(_text: str) -> None:
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(engine_module, "parse_completion", broken)
+    _, _, directive = await _drive(_task(enabled=False), ["done"])
+    assert directive is None  # the loop reports a session without a result

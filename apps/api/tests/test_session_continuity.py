@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta
 
 import pytest
-from api_support import insert_agent
+from api_support import FakeClock, insert_agent
 from argus_api.accounts import service as accounts
 from argus_api.auth import Identity
 from argus_api.db import Database, ts
@@ -103,7 +103,7 @@ async def test_answer_clears_ask_pause_delivers_internal_steer(
         # Ten pending manager steers: the resume path must bypass the cap.
         for i in range(10):
             await steers.create_internal(
-                tx, claimed.id, f"manager steer {i}", actor="admin:test"
+                tx, claimed.id, f"manager steer {i}", resumes="ask", actor="admin:test"
             )
         await decisions.answer(
             tx,
@@ -222,7 +222,7 @@ async def test_paused_claim_skips_quiet_stall_timeout_and_shifts_on_resume(
 
 
 async def test_quota_pause_keeps_lease_and_wakes_on_recover(
-    db: Database, claimed
+    db: Database, clock: FakeClock, claimed
 ) -> None:
     async with db.write() as tx:
         await tx.conn.execute(
@@ -253,6 +253,11 @@ async def test_quota_pause_keeps_lease_and_wakes_on_recover(
     async with db.read() as conn:
         page = await steers.list_steers(conn, claimed.id, claimed.attempt)
     assert any("quota" in s.message.lower() for s in page.items)
+    clock.advance(1)
+    async with db.write() as tx:
+        await steers.create(tx, claimed.id, "be brief", "system")
+        sent = await steers.pending_for(tx, [(claimed.id, claimed.attempt)])
+    assert [s.resumes for s in sent] == ["quota", None]
 
 
 async def test_agent_paused_since_on_quota_hold(db: Database, claimed) -> None:

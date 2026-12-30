@@ -55,6 +55,8 @@ class SteerNotice(BaseModel):
     message: str
     actor: str
     created_at: datetime
+    # The pause this steer ends (session continuity 3.2); null when it ends none.
+    resumes: str | None = None
 
 
 class SteerPage(BaseModel):
@@ -124,6 +126,7 @@ async def create_internal(
     task_id: str,
     message: str,
     *,
+    resumes: str,
     actor: str = "system",
     attempt: int | None = None,
 ) -> Steer:
@@ -151,7 +154,7 @@ async def create_internal(
         raise ConflictError(
             f"message must be 1 to {MAX_MESSAGE} characters", code="bad_message"
         )
-    return await _insert(tx, row, trimmed, actor, row["attempt"], internal=True)
+    return await _insert(tx, row, trimmed, actor, row["attempt"], resumes=resumes)
 
 
 async def _insert(
@@ -161,14 +164,15 @@ async def _insert(
     actor: str,
     attempt: int,
     *,
-    internal: bool = False,
+    resumes: str | None = None,
 ) -> Steer:
     steer_id = str(uuid4())
     created = ts(tx.now)
     await tx.conn.execute(
         "INSERT INTO task_steers"
-        " (id, task_id, attempt, agent_id, message, actor, state, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+        " (id, task_id, attempt, agent_id, message, actor, state, created_at,"
+        " resumes)"
+        " VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
         (
             steer_id,
             row["id"],
@@ -177,6 +181,7 @@ async def _insert(
             message,
             actor,
             created,
+            resumes,
         ),
     )
     await record(
@@ -190,7 +195,7 @@ async def _insert(
             "attempt": attempt,
             "chars": len(message),
             "preview": message[:PREVIEW_CHARS],
-            **({"internal": True} if internal else {}),
+            **({"internal": True} if resumes else {}),
         },
     )
     return Steer(
@@ -386,6 +391,7 @@ def _notice(row: aiosqlite.Row) -> SteerNotice:
         message=row["message"],
         actor=row["actor"],
         created_at=datetime.fromisoformat(row["created_at"]),
+        resumes=row["resumes"],
     )
 
 

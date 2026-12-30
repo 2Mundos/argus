@@ -120,7 +120,7 @@ edit](task-edit.spec.md).
 ## 3.4 Delivery: the heartbeat
 
 - `HeartbeatResponse` gains `steers: [{id, task_id, attempt, message, actor,
-  created_at}]`: the `pending` steers for the leases **renewed in this heartbeat**,
+  created_at, resumes}]`: the `pending` steers for the leases **renewed in this heartbeat**,
   oldest first. A rejected lease gets none.
 - `HeartbeatRequest` gains `steer_acks: [str]`: ids the agent has been given (3.10). In the
   heartbeat transaction, each id that is `pending`, belongs to this agent and to a
@@ -247,6 +247,8 @@ session.
   becomes `unknown` if the attempt ends first.
 - **Before a report.** Waiting acknowledgements go out before any report, since none counts
   after the attempt ends. One that fails to send is kept for the next heartbeat.
+- **While the session starts.** A steer that arrives before the first turn waits for the turn
+  after it. A session never runs two turns at once.
 - **No repeats.** A heartbeat repeats every pending steer; the worker ignores the ids it holds.
 - **Cancelled while waiting.** A steer the heartbeat stops listing before a turn took it was
   cancelled, and the session drops it. If a turn takes it before the worker's next heartbeat,

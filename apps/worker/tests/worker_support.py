@@ -221,8 +221,11 @@ class FakeArgus:
         return {}
 
 
-def steer_once(task_id: str, attempt: int, message: str) -> Callable[[dict], dict]:
-    """A heartbeat reply that delivers one steer to the first beat holding the lease."""
+def steer_once(
+    task_id: str, attempt: int, message: str, resumes: str | None = "quota"
+) -> Callable[[dict], dict]:
+    """A heartbeat reply that delivers one steer to the first beat holding the lease,
+    by default the one that ends a quota pause."""
     sent = False
 
     def reply(body: dict[str, Any]) -> dict[str, Any]:
@@ -238,7 +241,13 @@ def steer_once(task_id: str, attempt: int, message: str) -> Callable[[dict], dic
         if held and not sent:
             sent = True
             out["steers"] = [
-                {"id": "s1", "task_id": task_id, "attempt": attempt, "message": message}
+                {
+                    "id": "s1",
+                    "task_id": task_id,
+                    "attempt": attempt,
+                    "message": message,
+                    "resumes": resumes,
+                }
             ]
         return out
 

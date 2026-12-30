@@ -246,6 +246,13 @@ directly with `apps/api`:
   to resume and the attempt fails as `session_lost`, after the 90 s check of [failure
   classes](failure-classes.spec.md) 3.2. An expired login never pauses, so
   its session is stopped at once.
+- **Argus unreachable.** A report that ends or pauses an attempt is sent again every 5 s
+  while the connection fails, for at most one lease (`lease_ttl_s`), and stops when the
+  claim is lost or the worker stops. One that arrived although its answer was lost is
+  then refused as a claim that ended, and the worker keeps its checkpoint of the work.
+- **Every turn ends in a directive.** An error while the worker closes a turn ends the
+  session like a crash of the turn itself. A summary over the 10,000 characters a result
+  may hold is cut and marked `[cut]`; the live log keeps the whole reply.
 - **Repository settings and the command guard** (decided Dec 10, 2026 by the
   owner). Running in the checkout means Claude Code loads the repository's
   `.claude/settings.json`, `settings.local.json`, `CLAUDE.md` and its imports. They

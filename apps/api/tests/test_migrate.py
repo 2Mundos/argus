@@ -136,7 +136,9 @@ async def test_0057_marks_pending_steers_dispatched(tmp_path: Path) -> None:
         await tx.conn.execute(
             "UPDATE agents SET runtime = '{\"features\": [\"steer\"]}' WHERE id = 'a'"
         )
+        await tx.conn.execute("ALTER TABLE task_steers ADD COLUMN resumes TEXT")
         waiting = await steers.create(tx, task.id, "waiting", "admin:test")
+        await tx.conn.execute("ALTER TABLE task_steers DROP COLUMN resumes")
         await tx.conn.execute(
             "INSERT INTO task_steers (id, task_id, attempt, agent_id, message, actor,"
             " state, created_at, delivered_at) VALUES ('done', ?, 1, 'a', 'x',"
