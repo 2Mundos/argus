@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-08
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -291,7 +291,7 @@ upstream NanoClaw checkout:
   `command_guard.py`, `commit_attribution.py`, `repeat_guard.py`, `argus-git`,
   `claude-managed-settings.json`, `git-hooks/`, and `security/`
   (`argus-codex-worker.apparmor`, `argus-codex-worker.seccomp.json`,
-  `acceptance.py`).
+  their runbook and check scripts).
 - `deploy/worker-agent/Dockerfile` installs the OS toolchain (`openssh-client`,
   `rsync`, `python3`, `uv`, `make`, `ripgrep`, `jq`, `wget`, `patch`, `kubectl`, `gitleaks`,
   with `kubectl`, `gitleaks` 8.30.1 and `uv` 0.11.33 pinned and SHA-256 verified per
@@ -589,7 +589,7 @@ functional until Phase 6:
    engine, alongside NanoClaw. Gate Phase 5 on equal or better first-claim
    success rate and median time-to-done (p90 is reported, not gated, at this
    sample size), 100% pass on
-   `security/acceptance.py` and `make integrations-acceptance`, zero orphan
+   the security checks and `make integrations-acceptance`, zero orphan
    containers, and zero spurious `heartbeat timeout` exits.
    *Phase 4 scope (2026-12-09):* dogfooding starts with Claude and Codex in
    Mode A once tasks A and B have merged; Mode B is finished in parallel. The
@@ -728,26 +728,26 @@ sets it:
    `native_worker_start` resolves that versioned file. The path is never
    hardcoded or repository-relative.
 2. It validates the file: readable, a JSON object, non-empty `syscalls`, and a
-   denying `defaultAction`. Only then does the generated `worker.env` (mode 0600)
+   denying `defaultAction`. Only then does the generated `worker-supervisor.env` (mode 0600)
    gain `ARGUS_WORKER_CODEX_BWRAP='1'` and `ARGUS_WORKER_SECCOMP='<absolute path>'`,
    after the unchanged keys.
 3. **Fail closed.** When the file is missing or invalid, neither variable is written,
    so the worker keeps refusing Codex (`env_guard_missing`). The reason is printed at
    start, kept in `$ARGUS_HOME/worker.codex-refusal`, and shown by
    `argus worker status` (`Codex sandbox: refused (...)`) and noted in the
-   `argus worker setup --native` explanation. There is no fallback that weakens the guard.
+   `argus worker setup` explanation. There is no fallback that weakens the guard.
 4. Claude, the Credential Proxy, pool config, execution chains and the command guard
-   are unchanged; a Claude-only `worker.env` has exactly its previous keys.
+   are unchanged; a Claude-only `worker-supervisor.env` has exactly its previous keys.
 
 The AppArmor profile (`argus-codex-worker`) is loaded by the operator, never by the
 launcher ([Codex sandbox profile](codex-sandbox-profile.spec.md)).
 
-Verified: `scripts/test_launcher.py` builds `worker.env` against a fake Docker with a
-valid, missing and several invalid seccomp files. Not verified: a live Codex session.
-`packages/worker-tools/security/scripts/native-codex-proof.sh` prints the exact
-`docker run` flags and expected enforcement labels (`--run` executes a disposable
-probe); it is committed and has not been run by the author. The orchestrator runs it
-after merge on a host that has the profile loaded.
+Verified: `scripts/test_launcher.py` builds `worker-supervisor.env` against a fake Docker
+with a valid, missing and several invalid seccomp files. Not verified: a live Codex session.
+`packages/worker-tools/security/scripts/native-codex-proof.sh` reads that file and prints the
+`docker run` flags and expected enforcement labels (`--run` executes a disposable probe;
+exit 3 means blocked). It is tested only against a fake Docker; an operator runs it on a
+host that has the profile loaded ([runbook](../../packages/worker-tools/security/RUNBOOK.md)).
 
 # 4. Open Questions
 

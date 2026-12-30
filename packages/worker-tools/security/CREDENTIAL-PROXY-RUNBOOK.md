@@ -11,7 +11,6 @@ stand-in secrets per run and fail if one shows up anywhere it should not.
 make credential-isolation ARGS="--self-test --out /tmp/isolation.json"
 make credential-isolation ARGS="--self-test --image argus-worker-agent:ci"   # needs docker
 make credential-isolation ARGS="--break revoke"                             # one property broken
-packages/worker-tools/security/acceptance.py --credential-isolation --self-test  # same, via acceptance.py
 ```
 
 The proxy runs in-process in front of loopback fake upstreams; the workload is a local

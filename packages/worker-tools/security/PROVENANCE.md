@@ -64,7 +64,7 @@ it was not proven that `moby/profiles@main` is byte-for-byte what is vendored th
 Per-rule status: **`(rw, silent, rslave) -> /` is shown necessary** (observed error; v2 has still not been loaded).
 The others are **candidates deduced from bwrap source, not verified**; the `/**` path patterns are
 deliberately wide because bwrap's destination is dynamic (`/tmp/newroot/...`) and was not measured.
-RUNBOOK step 6 covers narrowing them via `dmesg`/audit (`apparmor="DENIED" operation="mount"`).
+RUNBOOK step 4 covers narrowing them via `dmesg`/audit (`apparmor="DENIED" operation="mount"`).
 
 ### seccomp (default.json + 4 rules, `defaultAction` stays `SCMP_ACT_ERRNO`)
 All with `excludes.caps: CAP_SYS_ADMIN` (anyone with the cap was already allowed upstream):

@@ -431,13 +431,13 @@ def _foreign_hook() -> dict:
     )
 
 
-async def test_establish_hook_trust_trusts_only_our_guard_and_verifies_readback() -> (
-    None
-):
+async def test_prepare_trusts_only_our_guard_and_verifies_readback() -> None:
     hooks = [_foreign_hook(), _guard_hook()]
     rpcs: list[tuple[str, dict]] = []
 
     def handler(argv, _env, stdin):
+        if argv[0] == "sh":  # the bwrap marker check
+            return ExecResult(0, "", "")
         if argv[0] == "test":
             assert argv[2] == GUARD_SCRIPT
             return ExecResult(0, "", "")
@@ -470,7 +470,9 @@ async def test_establish_hook_trust_trusts_only_our_guard_and_verifies_readback(
             return ExecResult(0, json.dumps({"id": 2, "result": {"status": "ok"}}), "")
         return ExecResult(1, "", "")
 
-    await establish_hook_trust(_ctx(FakeExec(handler)), {}, "/ws/inst-1")
+    fake = FakeExec(handler)
+    await CodexEngine().prepare(_ctx(fake), {})
+    assert "ARGUS_CODEX_SANDBOX" in fake.calls[0][0][-1]
     assert [m for m, _ in rpcs] == ["hooks/list", "config/batchWrite", "hooks/list"]
     written_keys = list(rpcs[1][1]["edits"][0]["value"].keys())
     assert written_keys == [f"{HOOKS_PATH}:pre_tool_use:0:0"]

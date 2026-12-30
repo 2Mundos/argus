@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-03
-updated: 2026-12-16
+updated: 2026-12-30
 ---
 
 # Local workers
@@ -87,7 +87,7 @@ checksum or a venv version mismatch never falls back.
 
 Before starting `argus-worker`, `native_worker_start` validates the extracted
 seccomp file (readable JSON object, non-empty `syscalls`, denying
-`defaultAction`). Only when it validates does `$ARGUS_HOME/worker.env` (mode
+`defaultAction`). Only when it validates does `$ARGUS_HOME/worker-supervisor.env` (mode
 `0600`) include `ARGUS_WORKER_CODEX_BWRAP='1'` and
 `ARGUS_WORKER_SECCOMP='<absolute path>'`. When missing or invalid, neither
 variable is written so Codex stays refused fail-closed (`env_guard_missing`),

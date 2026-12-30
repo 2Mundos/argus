@@ -49,10 +49,6 @@ test-k8s: ## Kubernetes target integration test; needs ARGUS_K8S_CONTEXT (use an
 integrations-acceptance: ## Integration delivery acceptance on disposable TLS K8s/MCP services; ARGS="[--worker DIR] [--out F]" (docs/specs/integrations.spec.md 3.6).
 	$(UV) run python scripts/integrations_acceptance.py $(ARGS)
 
-.PHONY: codex-security-acceptance
-codex-security-acceptance: ## Codex provider security acceptance (sandbox profile + trusted hook); ARGS="[--runner-root DIR] [--image REF] [--image-digest SHA] [--offline] [--out F]" (docs/specs/codex-hook-trust.spec.md 6).
-	$(UV) run python packages/worker-tools/security/acceptance.py $(ARGS)
-
 .PHONY: claude-guard-acceptance
 claude-guard-acceptance: ## Repository settings cannot switch off the command guard in an agent image; ARGS="--image REF [--out F]" (docs/specs/native-worker.spec.md 3.1).
 	$(UV) run python packages/worker-tools/security/claude_project_settings.py $(ARGS)

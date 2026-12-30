@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-10-20
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Codex worker sandbox profile (profiles candidate)
@@ -27,7 +27,8 @@ Bubblewrap needs, and the evidence required before relying on it. In scope:
   hashes in [`PROVENANCE.md`](../../packages/worker-tools/security/PROVENANCE.md).
 - The operator procedure that would prove them, in
   [`RUNBOOK.md`](../../packages/worker-tools/security/RUNBOOK.md), and the offline checks
-  (`scripts/validate-offline.sh`).
+  (`scripts/validate-offline.sh`) and the check of the worker's wiring
+  (`scripts/native-codex-proof.sh`).
 - How the worker applies them and what it refuses (decisions 4 and 5).
 
 # 2. Non-Goals
@@ -83,6 +84,13 @@ Bubblewrap needs, and the evidence required before relying on it. In scope:
    `.git` `waiting.json` fallback; [native worker](native-worker.spec.md) 3.11). Read-only
    tasks run with `sandbox_mode = "read-only"` and no extra writable roots.
 
+7. **A check that proved nothing does not pass.** `validate-offline.sh` and
+   `native-codex-proof.sh` exit 3 (`BLOCKED`) when a tool, the image, a profile file or the
+   worker's Codex settings are missing, or docker cannot run the probe container, and 1 when
+   what they checked is wrong. `native-codex-proof.sh` reads
+   `$ARGUS_HOME/worker-supervisor.env` as the launcher writes it, and takes the image from
+   `ARGUS_AGENT_IMAGE`, which that file does not carry.
+
 # 4. Open Questions
 
 ## Open items
@@ -90,9 +98,6 @@ Bubblewrap needs, and the evidence required before relying on it. In scope:
 - Decisions on the AppArmor/seccomp profiles (3) are not met at runtime: profile v1
   failed the first real probe (`Failed to make / slave`) and v2 has no recorded probe. The spec moves to `implemented` when an operator loads v2 and a
   probe reaching `ALL-AS-EXPECTED` on the real image is attached as evidence.
-- `make codex-security-acceptance` does not run: `acceptance.py` still targets the removed
-  `integrations/nanoclaw` ([Codex hook trust](codex-hook-trust.spec.md) Open items).
-
 - Does the probe reach `ALL-AS-EXPECTED` on the real image? One run: **no**. v1 failed to bootstrap
   (`Failed to make / slave`); v2 is untested. Evidence: `2026-10-20` probe log in the evidence folder.
 - Which mount destinations actually occur, so `/**` can be narrowed?
@@ -128,6 +133,8 @@ Bubblewrap needs, and the evidence required before relying on it. In scope:
    `probe.sh` treats a sandbox that does not bootstrap as `BOOTSTRAP-FAILED` (exit 3, every
    dependent check `NOT_EXECUTED`) and cannot pass a negative check that failed before its
    command started.
+3. `packages/worker-tools/security/test_codex_security.py` (in CI): the exit codes of both
+   scripts against fake tools, and the profile files against the hashes in `PROVENANCE.md`.
 
 Next, each its own PR: the operator loads AppArmor v2 and attaches a passing probe log as a
 dated report; narrow the `/**` mount rules.
@@ -135,7 +142,7 @@ dated report; narrow the `/**` mount rules.
 ## Verification boundary
 
 - Commands:
-  - `uv run pytest -q -p no:cacheprovider apps/worker/tests/test_runner.py apps/worker/tests/sessions/test_codex.py scripts/test_launcher.py`
+  - `uv run pytest -q -p no:cacheprovider apps/worker/tests/test_runner.py apps/worker/tests/sessions/test_codex.py scripts/test_launcher.py packages/worker-tools/security/test_codex_security.py`
   - `packages/worker-tools/security/scripts/validate-offline.sh`
   - `packages/worker-tools/security/scripts/probe.sh` and `native-codex-proof.sh`
     (operator, see [RUNBOOK](../../packages/worker-tools/security/RUNBOOK.md))
