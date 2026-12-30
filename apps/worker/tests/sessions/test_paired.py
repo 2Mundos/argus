@@ -203,6 +203,9 @@ def test_a_harness_whose_commands_have_no_network_is_not_told_to_delegate(
     pin = {"executor": "agent", "model": MODEL}
     task = ClaimedTask.model_validate(task_json(executor_model=pin))
     assert ("argus-delegate" in build_prompt(task, harness)) is told
+    assert "--review <full head sha>" not in build_prompt(task, harness)
+    review = task.model_copy(update={"kind": "code_review"})
+    assert ("--review <full head sha>" in build_prompt(review, harness)) is told
 
 
 def test_copilot_is_not_in_runtime_providers() -> None:

@@ -42,7 +42,7 @@ export function gitRunner(cwd, run = spawnSync) {
 const trim = (s) => (s == null ? null : s.trim() || null);
 
 /** The remote's default branch as `origin/<name>`, when it has been fetched. */
-function defaultRef(git) {
+export function defaultRef(git) {
   const sym = trim(git("symbolic-ref", "-q", "refs/remotes/origin/HEAD"));
   if (sym?.startsWith("refs/remotes/")) return sym.slice("refs/remotes/".length);
   for (const ref of ["origin/main", "origin/master"])

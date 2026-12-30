@@ -4,6 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 //
 //   argus-delegate EXECUTOR [--cwd DIR] [--timeout SECONDS] [--prompt-file F]
 //                  [--out DIR] [--model M] [--read-only]
+//                  [--review SHA [--review-base REF]]   (read-only; review-target.mjs)
 //                  [--model-attempt N --fallback-reason REASON]
 //   argus-delegate EXECUTOR --auth-probe [--result-file F]
 //   argus-delegate EXECUTOR --transport-check [--result-file F]   (operator-run; see below)
@@ -58,6 +59,7 @@ import {
 } from "./milestones.mjs";
 import { executionEffort, implementationScope, loadPolicy, selectModel } from "./model-policy.mjs";
 import { OPENCODE_GATEWAY_SENTINEL, opencodeGatewayProblem } from "./opencode-gateway.mjs";
+import { prepareReview, ReviewTargetError } from "./review-target.mjs";
 import {
   appendAuthRejectedRecord,
   appendUsageRecord,
@@ -1139,6 +1141,10 @@ function parseArgs(argv) {
     else if (a === "--model-attempt") opts.modelAttempt = Number(val());
     else if (a === "--fallback-reason") opts.fallbackReason = val();
     else if (a === "--read-only") opts.readOnly = true;
+    else if (a === "--review") {
+      opts.review = val() ?? "";
+      opts.readOnly = true;
+    } else if (a === "--review-base") opts.reviewBase = val();
     else if (a === "--auth-probe") opts.authProbe = true;
     else if (a === "--transport-check") opts.transportCheck = true;
     else if (a === "--result-file") opts.resultFile = val();
@@ -2122,6 +2128,24 @@ export async function main(argv, e = process.env, { claudeStub = CLAUDE_GATEWAY_
 
   let prompt = opts.promptFile ? fs.readFileSync(opts.promptFile, "utf8") : await readStdin();
   if (!prompt.trim()) finish(64, { ...identity, error: "usage", detail: "empty prompt" });
+  if (opts.review !== undefined) {
+    try {
+      const {
+        prompt: target,
+        restore,
+        ...review
+      } = prepareReview(cwd, opts.review, {
+        out: path.resolve(opts.out || path.join(cwd, ".argus-delegate")),
+        base: opts.reviewBase,
+      });
+      process.once("exit", restore);
+      identity = { ...identity, review };
+      prompt = `${prompt}\n\n${target}`;
+    } catch (err) {
+      if (!(err instanceof ReviewTargetError)) throw err;
+      finish(64, { ...identity, error: "review_target", detail: err.message });
+    }
+  }
   prompt = preparePrompt(prompt, { readOnly: opts.readOnly });
 
   const deadline = Date.now() + opts.timeout * 1000;
