@@ -1012,7 +1012,7 @@ def test_merge_queue_is_project_only_and_shadow_needs_a_full_setting(
     assert put(full, "/api/settings").json()["detail"]["code"] == "scope_not_allowed"
     for bad, named in (
         ({"mode": "shadow", "base": "main"}, "forge_checks, checks, resources"),
-        ({**full, "mode": "land"}, "land"),  # not built
+        ({**full, "mode": "land", "merge_style": "squash"}, "landing"),  # its own act
         ({**full, "checks": [check, check]}, "unique"),
         ({**full, "checks": [{**check, "timeout_s": None}]}, "timeout_s"),
         ({**full, "base": "--upload-pack=x"}, "base"),

@@ -105,7 +105,7 @@ class Verifier(Protocol):
 
 class Concluder(Protocol):
     async def conclude(self, job: Job, outcome: Outcome) -> None:
-        """Store the outcome of an entry in land, and merge its PR if that was asked."""
+        """Store an entry's outcome; in land, also merge its PR if that was asked."""
         ...
 
     async def settle(self, entry_id: int) -> None:
@@ -597,7 +597,7 @@ class MergeQueue:
                 Verdict.INFRA_ERROR, reason=f"the verifier failed: {type(exc).__name__}"
             )
         try:
-            if job.setting.mode == "land" and self.lander:
+            if self.lander:  # it reads the mode of now, not of the start
                 await self.lander.conclude(job, outcome)
             else:
                 async with self.db.write() as tx:

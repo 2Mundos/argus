@@ -116,7 +116,7 @@ _Name = Annotated[str, Field(min_length=1, max_length=200, pattern=r"\S")]
 
 class MergeQueueSetting(BaseModel):
     """Key `delivery.merge_queue` (merge queue spec 3.1). `off` keeps an incomplete
-    configuration; the other modes need it. A write of `land` is still refused."""
+    configuration; the other modes need it. `land` is turned on by its own route."""
 
     model_config = ConfigDict(extra="forbid")
 

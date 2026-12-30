@@ -354,6 +354,10 @@ def normalise(
                 plan.account_refs.add(name)
     elif table == "settings" and row["key"] == "orchestrator.enabled":
         plan.orchestrator_enabled = json.loads(row["value"]) is True
+    elif table == "settings" and row["key"] == settings_svc.MERGE_QUEUE_KEY:
+        value = json.loads(row["value"])
+        if value.get("mode") == "land":  # its credential is not in the export
+            row["value"] = json.dumps({**value, "mode": "shadow"})
 
 
 def _insert_sql(table: str, columns: list[str], pk: list[str]) -> str:

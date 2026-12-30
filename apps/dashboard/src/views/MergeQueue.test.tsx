@@ -45,12 +45,14 @@ const entry = (id: number, over: Partial<MergeQueueEntry> = {}): MergeQueueEntry
 });
 
 let page: Record<string, unknown>;
+let landing: { on: boolean; missing: string[]; unmet: string[] };
 let writes: [string, unknown][];
 let refuse: boolean;
 
 beforeEach(() => {
   writes = [];
   refuse = false;
+  landing = { on: false, missing: [], unmet: [] };
   page = {
     mode: "shadow",
     base: "main",
@@ -86,10 +88,13 @@ beforeEach(() => {
     }
     const path = new URL(request.url).pathname;
     if (request.method === "GET" && path === "/api/projects/demo/merge-queue") return json(page);
+    if (request.method === "GET" && path.endsWith("/merge-queue/landing")) return json(landing);
     if (refuse) return json({ detail: { code: "conflict", message: "has a newer entry" } }, 409);
     writes.push([
       `${request.method} ${path.split("/merge-queue/")[1]}`,
-      request.method === "PUT" ? await request.json() : null,
+      request.method === "PUT" || path.endsWith("/landing")
+        ? await request.json().catch(() => null)
+        : null,
     ]);
     return json(entry(3));
   });
@@ -148,4 +153,27 @@ it("shows a log as text, never as markup", async () => {
   const failed = await row(3);
   await userEvent.click(failed.getByRole("button", { name: "Show the log of tests" }));
   expect(await failed.findByText("<b>79 failed</b>")).toBeTruthy();
+});
+
+it("turns landing on only with nothing missing, and with a reason for what is unmet", async () => {
+  landing = { on: false, missing: ["the credential proxy is off"], unmet: ["2 of 20 verified"] };
+  mount();
+  const card = within(await screen.findByRole("region", { name: "Landing" }));
+  expect(card.getByText("the credential proxy is off")).toBeTruthy();
+  expect(card.getByRole("button", { name: "Turn landing on" })).toHaveProperty("disabled", true);
+  cleanup();
+
+  landing.missing = [];
+  mount();
+  const ready = within(await screen.findByRole("region", { name: "Landing" }));
+  const button = ready.getByRole("button", { name: "Turn landing on" }) as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  await userEvent.type(ready.getByLabelText(/Reason/), "Known-bad ones were rejected");
+  landing = { on: true, missing: [], unmet: [] };
+  await userEvent.click(button);
+  await userEvent.click(await ready.findByRole("button", { name: "Back to shadow" }));
+  expect(writes).toEqual([
+    ["POST landing", { reason: "Known-bad ones were rejected" }],
+    ["DELETE landing", null],
+  ]);
 });

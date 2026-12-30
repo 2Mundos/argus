@@ -67,6 +67,7 @@ from argus_api.merge_queue_forge import LandingForge
 from argus_api.merge_queue_land import Lander
 from argus_api.merge_queue_logs import CheckLogs
 from argus_api.merge_queue_logs import router as merge_queue_logs_router
+from argus_api.merge_queue_switch import router as merge_queue_switch_router
 from argus_api.merge_queue_verifier import DockerVerifier
 from argus_api.merge_queue_view import router as merge_queue_view_router
 from argus_api.model_policy import router as models_router
@@ -540,6 +541,7 @@ for router in (
     merge_queue_router,
     merge_queue_logs_router,
     merge_queue_view_router,
+    merge_queue_switch_router,
     onboarding_router,
     conversations_router,
     ops_router,

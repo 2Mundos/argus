@@ -108,6 +108,10 @@ class InfraError(Exception):
     """No trustworthy result (3.5)."""
 
 
+class HeadMovedError(Exception):
+    """The pull request got a new head: ordinary work, not a failure."""
+
+
 def remote_url(ref: PrRef) -> tuple[str, str]:
     """(repository URL, host URL) the checkout reads."""
     host = f"https://{ref.host}"
@@ -168,6 +172,8 @@ class DockerVerifier:
                 await self._services(job, box)
                 verdict, checks = await self._checks(job, box)
             return Outcome(verdict, base, tree, tuple(checks))
+        except HeadMovedError:
+            return Outcome(Verdict.CANCELLED, reason="the pull request has a new head")
         except (InfraError, DockerError) as exc:
             return Outcome(Verdict.INFRA_ERROR, base, tree, reason=str(exc)[:1000])
         finally:
@@ -259,7 +265,7 @@ class DockerVerifier:
         keep: int = 4 * LOG_TAIL_CAP,
     ) -> tuple[int, str]:
         """Run one step, and stop it when the volume passes `disk_mb`. Writes may pass
-        the limit until the next measurement."""
+        the limit until the next measurement; the last one is after the step."""
         assert job.setting.resources is not None
         limit = job.setting.resources.disk_mb
         step = asyncio.create_task(
@@ -276,7 +282,9 @@ class DockerVerifier:
             )
         )
         try:
-            while not (await asyncio.wait({step}, timeout=DISK_CHECK_S))[0]:
+            ended = False
+            while not ended:
+                ended = bool((await asyncio.wait({step}, timeout=DISK_CHECK_S))[0])
                 if await self._used_mb(box) > limit:
                     raise InfraError(f"used more than disk_mb ({limit} MB)")
             return step.result()
@@ -311,7 +319,7 @@ class DockerVerifier:
         if code == CONFLICT and base:
             return _conflict_reason(out, job.setting.base), base, None
         if code == HEAD_MOVED:
-            raise InfraError("the pull request's head moved before the checkout")
+            raise HeadMovedError
         if code != 0 or not (base and tree):
             raise InfraError(f"checkout failed: {out.strip()[-800:]}")
         return None, base, tree

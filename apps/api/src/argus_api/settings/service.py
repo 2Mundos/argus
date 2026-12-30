@@ -90,9 +90,6 @@ def _normalize(key: str, value: Any) -> Any:
     if key == REVIEW_KEY:
         return IndependentReviewSetting.model_validate(value).model_dump()
     if model := _MODELS.get(key):
-        if key == MERGE_QUEUE_KEY and value.get("mode") == "land":
-            # Nothing asks the queue to merge yet (merge queue spec 6).
-            raise ValidationFailedError("delivery.merge_queue: land is not available")
         try:
             return model.model_validate(value).model_dump(mode="json")
         except ValidationError as exc:
@@ -461,6 +458,23 @@ def _check_scope(defn: SettingDefinition, scope: str) -> None:
         )
 
 
+def _check_still_lands(before: dict[str, Any], after: dict[str, Any]) -> None:
+    """A write keeps `land` but never turns it on, and keeps what shadow showed the
+    evidence for (merge queue spec 3.8)."""
+    if before.get("mode") != "land":
+        raise ValidationFailedError(
+            "delivery.merge_queue: land is turned on with"
+            " POST /projects/{slug}/merge-queue/landing",
+            code="landing_not_a_setting",
+        )
+    if any(before.get(k) != after[k] for k in ("base", "checks")):
+        raise ValidationFailedError(
+            "delivery.merge_queue: base and checks cannot change while the queue lands;"
+            " go back to shadow first",
+            code="landing_checks_fixed",
+        )
+
+
 async def put_setting(
     tx: Tx,
     path: Path,
@@ -470,7 +484,9 @@ async def put_setting(
     actor: str,
     *,
     dsh_enabled: bool | None = None,
+    landing: bool = False,
 ) -> SettingValue:
+    """`landing`: the merge queue's own switch may change the mode to or from `land`."""
     defn = registry.definition(key)
     if defn is None:
         raise ValidationFailedError(f"unknown setting key: {key}", code="unknown_key")
@@ -502,6 +518,8 @@ async def put_setting(
 
     row = await _row(tx.conn, scope, key)
     previous_value = json.loads(row["value"]) if row else None
+    if key == MERGE_QUEUE_KEY and normalised["mode"] == "land" and not landing:
+        _check_still_lands(previous_value or {}, normalised)
     if key in CHAIN_KEYS:
         from argus_api.tasks.execution_routes import validate_references
 

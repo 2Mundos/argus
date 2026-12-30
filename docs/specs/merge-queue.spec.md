@@ -69,7 +69,8 @@ Key `delivery.merge_queue`, scope `project`, admin only:
 }
 ```
 
-- `mode`: `off` (default), `shadow` or `land`. `land` is refused until 3.8 is built.
+- `mode`: `off` (default), `shadow` or `land`. `land` is turned on by an act of its
+  own, not by writing the setting (3.8).
   `off` keeps an incomplete configuration; `shadow` needs `base`, `forge_checks`,
   `checks` and `resources`. Any mode can return to `off` at any
   time. In-flight verification is cancelled, its container is removed, and queued
@@ -90,8 +91,8 @@ Key `delivery.merge_queue`, scope `project`, admin only:
   required timeout: a hang is a failure, never a wait. The first failure ends the run.
 - `resources`: required, with no default. The verifier shares the node with Argus and its
   workers. `cpus` and `memory_mb` are limits of each container. `disk_mb` bounds the
-  entry's volume: it is measured every 15 s and an entry over it is an `infra_error`, so
-  writes may pass the limit until the next measurement. It stops a runaway, not a
+  entry's volume: it is measured every 15 s and after every step, and an entry over it is an
+  `infra_error`. Writes may pass the limit until the next measurement. It stops a runaway, not a
   hostile check.
 - The setting lives in Argus, not in the repository, for the reason
   [review policy](review-policy.spec.md) 2 gives: a worker must not be able to edit
@@ -220,11 +221,9 @@ project lists those paths under the `human` tier of its review policy: typically
 `Makefile`, the CI directory, `conftest.py` and the test configuration. `review.policy`
 applies only while `review.independent` is on
 (`apps/api/src/argus_api/settings/registry.py`,
-[review policy](review-policy.spec.md) 2). `land` refuses to start unless
-`review.independent` is on, `review.policy` is enforced, and its `human` tier lists
-the project's check-definition paths (the `Makefile`, the CI directory, the files the
-checks read). Argus cannot know every such path, so this guard is a floor, and an
-operator confirms the list when setting `land`.
+[review policy](review-policy.spec.md) 2). Argus cannot know every such path. It only sees
+whether an enforced policy sends anything to a person; without one, turning `land` on needs
+a recorded reason (3.7).
 
 The verifier does not use the workers' dependency store: that store belongs to the worker
 process and Argus cannot read it. Every entry downloads into its own volume, so one PR
@@ -329,11 +328,13 @@ such as Argus Quality `image`, `companion-images`, `tools-layer`, `worker-agent`
   among the last 20 has a recorded cause, and none of those causes is the verifier;
 - fewer than 5% `infra_error` over the last 50 entries, or over all of them while there
   are fewer;
-- a person sets `mode` to `land`. Argus never promotes itself.
+- a person turns `land` on. Argus never promotes itself.
 
-If a person sets `land` before those criteria are met, Argus warns and requires an
-explicit recorded override: an audit event with the operator and the reason. It does
-not refuse the setting. A human decides.
+Argus can count only the last two before that; the test suite and the known-bad PRs are for
+the person to judge. When the counts are not met, or no enforced review policy guards the
+files the checks read (3.4), turning `land` on needs a reason. Argus lists what is unmet and
+records it with the operator and the reason in the `merge_queue.landing_on` event. It does
+not refuse. A human decides.
 
 ## 3.8 Land
 
@@ -364,9 +365,11 @@ A request that ends in `infra_error` is an inbox item until an admin verifies it
 
 **Landing.** At most one entry lands at a time.
 
-- On `passed`, Argus reads the forge again. The PR must still be open at `head_sha`
-  with its approval (3.2), and `base` must still be at `base_sha`. If the base moved,
-  the entry is verified again on the new base and keeps its FIFO place.
+- On `passed`, Argus reads the forge again. The PR must still be open at `head_sha`, from
+  this repository, with its approval (3.2), and `base` must still be at `base_sha`. If the
+  base moved, or the queue's `base` or `checks` changed since the entry started, the entry is
+  verified again and keeps its FIFO place. The mode that counts is the one at the end of the
+  verification, so an entry that started in `shadow` can land.
 - Argus then merges through the forge's API in `merge_style`, pinned to `head_sha`, and
   reads the new `base` commit back. Its first parent must be `base_sha` and its tree must
   be `tree_sha`. `rebase` is excluded: for a multi-commit PR the rebase tip's first parent
@@ -375,8 +378,10 @@ A request that ends in `infra_error` is an inbox item until an admin verifies it
 - Argus stores that it is about to merge before it calls the forge, and reads the PR and
   `base` back after every call, whatever the call answered. So a timeout or a restart never
   merges twice. A merged PR whose read-back matches has landed; one that does not match
-  halts the queue. A PR still open at the same head and base is sent once more, then halts
-  it. One that was closed or got a new head leaves the queue: nothing was merged.
+  halts the queue. A PR still open at the same head and base is sent once more, if all that the
+  first call needed still holds, then halts it. The calls are counted in the entry before
+  each one, so a restart does not start the count again. One that was closed or got a new
+  head leaves the queue: nothing was merged.
 - While the forge does not answer the read-back, the entry stays and each poll asks again.
   The node verifies nothing else until it knows.
 - The forge pins the head but not the base, so a person's push can land in between.
@@ -390,7 +395,7 @@ restart, is an inbox item and shows on the queue view. An admin resumes it there
 `POST /projects/{slug}/merge-queue/resume`. Argus never resumes by itself.
 
 **Stopping.** Setting `mode` back to `shadow` ends landing: the mode is read again right
-before each merge call, so only a call already sent can still land. Open requests end, and
+before each merge call and before the status, so only a call already sent can still land. Open requests end, and
 their tasks merge through a worker as they do in shadow.
 
 **The only merger.** The rules above live in Argus's own tools, and a worker can call the
@@ -425,8 +430,23 @@ on the forge for every PR.
 override the branch protection merges after the forge's full CI, so that path is kept and
 exercised, not only documented.
 
-**Turning it on.** Besides what `shadow` needs, `land` is refused without `merge_style`, a
-stored landing credential and the credential proxy.
+**Turning it on.** `POST /projects/{slug}/merge-queue/landing` (`{reason?}`, admin only), or
+the Landing card of the queue view. `GET` lists what is `missing` and what is `unmet` (3.7),
+and `DELETE` goes back to `shadow`. It is refused while anything is missing:
+
+- the queue runs in `shadow`, with a `merge_style`;
+- a landing credential is stored for the repository's host;
+- this Argus has the credential proxy on. A worker pool that does not use it is still not
+  given the forge token of a landing repository;
+- `review.independent` is on, until a worker can ask the queue itself (section 6, step 6).
+
+Argus does not check the forge's branch protection: requiring `argus/merge-queue` there
+instead of the `forge_checks` is the operator's step.
+
+Writing the setting cannot turn `land` on. While it is on, a write may change anything but
+`base` and `checks`, which the evidence is about; those need `shadow` first. An imported
+instance comes up in `shadow`, because an export does not carry the credential. There is no
+MCP tool for the switch: it is an admin's act, not the orchestrator's.
 
 **Argus writes to the forge here for the first time.** Pre-merge 3.6 ("Argus never
 merges"), PR steward 2 and [task delivery process](task-delivery-process.spec.md) change in
@@ -471,17 +491,17 @@ Suggested order, each its own PR:
 5. The request after an approval (`dispatch_merge`), and the steward for a rejection.
 6. The request of a worker without a review (`argus-task merge`). The tool only talks to the
    forge today, so it needs a way to ask Argus.
-7. The setting accepts `land`, with the evidence check and its override; then `radar`.
+7. Turning `land` on, with the evidence check and its override; then `radar`.
 
 The verifier is a container that is not an agent session. It reuses the project's built
 image and the Docker client of `runtime/docker.py`.
 
 ## Open items
 
-Built: steps 1 to 5 above. With `shadow` on, PRs enter and are verified, and each entry
+Built: steps 1 to 5 and 7 above. No project lands yet. With `shadow` on, PRs enter and are verified, and each entry
 gets a verdict. `radar` runs in shadow since 2026-12-29, with its test suite among the
 checks. On 2026-12-29 it rejected the four known-bad PRs of 3.7, each for the right reason.
-The credential proxy rule of 3.8 is built too, and has no effect until `land` exists.
+The credential proxy rule of 3.8 is built too, and has no effect until a project lands.
 
 By the end of 2026-12-29 `radar` had 21 entries verified with its current checks and no
 `infra_error` in 27 runs. Of 12 PRs that were verified and then merged by workers, 10 landed
@@ -490,12 +510,11 @@ is for: one was merged after `base` had moved, the other with a newer head whose
 verification had not finished.
 
 - The result of the `forge_checks` next to the verdict in the queue view (3.1).
-- A dashboard editor for the setting; it is set through the API or `set_setting`.
+- A dashboard editor for the setting; it is set through the API or `set_setting`. Only the
+  switch to `land` is on the queue view.
 - Deciding from shadow evidence whether an out-of-date lockfile should be `failed`
   rather than `infra_error` (3.4).
-- Land (3.8): steps 6 and 7 of section 6. An approval asks the queue, but only in `land`,
-  which the setting still refuses. Until step 6 a project needs `review.independent` on to
-  land anything.
+- Step 6 of section 6. Until then a project needs `review.independent` on to land (3.8).
 - In `land` a worker still waits for every check of its PR before it completes the task,
   `forge_checks` included (`argus-task wait ci`).
 
@@ -510,7 +529,8 @@ verification had not finished.
   verdicts, and that the token reaches only the checkout's stdin.
 - Verified with a fake Gitea behind the real client: what lands and what does not, a merge
   call that is lost, refused or raced by a push, a restart in the middle of one, halt and
-  resume, the review and approver rules, and the shape of GitHub's answers. Also the way
+  resume, the review and approver rules, what turning `land` on asks for, and the shape
+  of GitHub's answers. Also the way
   from an approval through the settle sweep to the landing, and from a rejection to one
   repair and then a decision.
 - Verified against a real daemon in the `docker-integration` CI job

@@ -3190,6 +3190,36 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{slug}/merge-queue/landing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Landing
+         * @description Whether the queue merges, and what stands in the way of turning it on.
+         */
+        get: operations["get_landing_api_projects__slug__merge_queue_landing_get"];
+        put?: never;
+        /**
+         * Turn Landing On
+         * @description Let the queue merge approved pull requests into its base. Nothing may be
+         *     `missing`; with anything `unmet` a reason is required and recorded. The forge has to
+         *     require the status `argus/merge-queue` instead of the checks the queue replaces.
+         */
+        post: operations["turn_landing_on_api_projects__slug__merge_queue_landing_post"];
+        /**
+         * Turn Landing Off
+         * @description Back to shadow. Only a merge call already sent can still land.
+         */
+        delete: operations["turn_landing_off_api_projects__slug__merge_queue_landing_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{slug}/merge-queue/landing-credential": {
         parameters: {
             query?: never;
@@ -11466,6 +11496,11 @@ export interface components {
             /** Service Account */
             service_account: string | null;
         };
+        /** LandingWrite */
+        LandingWrite: {
+            /** Reason */
+            reason?: string | null;
+        };
         /** LaunchRequest */
         LaunchRequest: {
             /** Expected Desired Replicas */
@@ -12100,6 +12135,15 @@ export interface components {
             halted_at: string;
             /** Reason */
             reason: string;
+        };
+        /** MergeQueueLanding */
+        MergeQueueLanding: {
+            /** Missing */
+            missing: string[];
+            /** On */
+            on: boolean;
+            /** Unmet */
+            unmet: string[];
         };
         /**
          * MergeQueuePage
@@ -23845,6 +23889,103 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MergeQueueEntry"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_landing_api_projects__slug__merge_queue_landing_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeQueueLanding"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    turn_landing_on_api_projects__slug__merge_queue_landing_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LandingWrite"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeQueueLanding"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    turn_landing_off_api_projects__slug__merge_queue_landing_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeQueueLanding"];
                 };
             };
             /** @description Validation Error */
