@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-08
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Credential proxy (replacing OneCLI)
@@ -429,9 +429,8 @@ CLI in 4.2 accepted the leaves (no TLS refusal from any client).
 
 ## 4.4 Credential isolation
 
-`make credential-isolation ARGS=--self-test` (also `acceptance.py
---credential-isolation`) runs the proxy against a workload wired like a worker and
-checks: no secret in the given environment, in any `/proc/*/environ`, or in HOME and the
+`make credential-isolation ARGS=--self-test` runs the proxy against a workload wired like
+a worker and checks: no secret in the given environment, in any `/proc/*/environ`, or in HOME and the
 CA mount (and no CA key there); an unleased host (CA-covered `api.openai.com` and an
 uncovered one) and another provider's Mode A route get no credential; another repository
 on the leased forge gets `403` and no credential; a revoked lease fails on the next
@@ -459,9 +458,8 @@ inside `argus-worker-agent:ci` (`worker-agent` job).
 - **[Single node](single-node.spec.md):** Runs as an optional in-process asyncio
   server in `apps/api` (off by default); zero external services or databases.
 - **Security parity:** Must pass every credential-isolation assertion in
-  `packages/worker-tools/security/credential_isolation.py` (§4.4; also
-  `acceptance.py --credential-isolation`): no raw secret in container env,
-  `/proc`, or mounted files; wrong-host and wrong-repo requests never receive
+  `packages/worker-tools/security/credential_isolation.py` (§4.4): no raw secret in container
+  env, `/proc`, or mounted files; wrong-host and wrong-repo requests never receive
   injected credentials; revoked lease tokens fail immediately.
 - **Streaming:** Must stream SSE and chunked HTTP/1.1 responses without full
   response buffering so live logs, long model turns, and large git packs do not

@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-13
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Codex hook trust
@@ -55,10 +55,6 @@ and the [command guard](command-guard.spec.md) hook it registers.
 - **No live Codex turn is proven**: that the shell tool reaches the hook as `Bash` and the
   deny is honoured. `hooks/list` and `config/batchWrite` were probed against the real
   0.162.1 app-server; the held-open exchange is tested only against an inert stand-in.
-- **The operator acceptance runner does not run.** `make codex-security-acceptance`
-  (`packages/worker-tools/security/acceptance.py`) still looks for the removed
-  `integrations/nanoclaw` and exits 2, also with `--offline`. It has to be ported to the
-  worker's harness or deleted.
 
 # 5. Constraints
 
@@ -72,7 +68,8 @@ and the [command guard](command-guard.spec.md) hook it registers.
 ## Verification boundary
 
 - Command: `uv run pytest -q -p no:cacheprovider apps/worker/tests/sessions/test_codex.py`
-- Verified: trust selection, every refusal and the RPC exchange against a fake app-server.
+- Verified: that the harness checks the bwrap marker and trusts the guard before a turn,
+  trust selection, every refusal and the RPC exchange against a fake app-server.
 - Not verified: a model turn, the guard's deny inside a live Codex session, any production
   node. The boundary is the container profile ([Codex sandbox
   profile](codex-sandbox-profile.spec.md)) plus the trusted hook.

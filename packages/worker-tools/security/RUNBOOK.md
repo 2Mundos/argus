@@ -13,12 +13,6 @@ runtime layer blocked.
 Run from the Argus repo root (or `packages/worker-tools/security/` for the detail scripts). No
 `--privileged`, no `SYS_ADMIN`, no global sysctl, no `unconfined`, no Docker restart.
 
-## 0. Unified acceptance runner
-
-`make codex-security-acceptance` (`acceptance.py`) **does not run today**: it still looks for the
-removed `integrations/nanoclaw` and exits 2, also with `--offline`. Until it is ported to the
-native worker, use steps 1 to 3 and the offline checks at the end.
-
 ## 1. Install and load the profile (root)
 ```bash
 cd packages/worker-tools/security
@@ -38,16 +32,18 @@ sudo aa-status | grep -n argus-codex-worker       # "enforce"; if it shows under
 
 ## 2. Prepare a disposable workspace and canaries (no credentials, no host root)
 ```bash
-export PROBE=$(mktemp -d "${TMPDIR:-$HOME/.hermes/cache/scratch}/argus-codex-probe.XXXXXX")
+export PROBE=$(mktemp -d "${TMPDIR:-$HOME}/argus-codex-probe.XXXXXX")
 mkdir -p "$PROBE/ws" "$PROBE/other" && chmod 0777 "$PROBE/ws" "$PROBE/other"
 export IMG=<the worker agent image, for example argus-worker-agent:dev>
+# must succeed (else blocked); ties the probe log to the image it ran on
+docker image inspect --format '{{.Id}} {{json .RepoDigests}}' "$IMG" | tee "$PROBE/image.txt"
 ```
 
 ## 3. Run the probe (disposable container, no network, caps ALL dropped, no-new-privileges)
 ```bash
 set -o pipefail   # without this, `| tee` masks the probe's exit code
 docker run --rm --init --name argus-codex-probe \
-  --network none --cap-drop ALL \
+  --pull=never --network none --cap-drop ALL \
   --security-opt no-new-privileges \
   --security-opt apparmor=argus-codex-worker \
   --security-opt seccomp="$PWD/argus-codex-worker.seccomp.json" \
@@ -56,6 +52,9 @@ docker run --rm --init --name argus-codex-probe \
   -v "$PWD/scripts/probe.sh:/probe.sh:ro" \
   --entrypoint /bin/bash "$IMG" /probe.sh 2>&1 | tee "$PROBE/probe.log"
 ```
+**Blocked, nothing proven:** `docker` missing, the image absent, or exit 125 to 127 from
+`docker run` (the container or `/probe.sh` never ran; an unloaded AppArmor profile does this).
+
 Codex command shape: in 0.162.1 the source (`cli/src/main.rs`, parse tests) uses
 `codex sandbox --permission-profile :workspace -- <cmd>`; the older form
 `sandbox linux --full-auto` is not a subcommand in this version (host `codex 0.163.0` answered
@@ -105,7 +104,8 @@ sudo apparmor_parser -R /etc/apparmor.d/argus-codex-worker && sudo rm /etc/appar
 
 `argus worker setup` writes `ARGUS_WORKER_CODEX_BWRAP=1` and `ARGUS_WORKER_SECCOMP` when the
 installed release's seccomp file validates; otherwise the reason is in
-`$ARGUS_HOME/worker.codex-refusal` and Codex stays refused. `ARGUS_WORKER_APPARMOR` names the
+`$ARGUS_HOME/worker.codex-refusal` and Codex stays refused. Both go into
+`$ARGUS_HOME/worker-supervisor.env`. `ARGUS_WORKER_APPARMOR` names the
 AppArmor profile (default `argus-codex-worker`). Only containers of the Codex harness get them. A
 profile that is not loaded fails the container start; there is no fallback, and the worker does
 not check that a loaded profile enforces, so check it yourself:
@@ -113,6 +113,15 @@ not check that a loaded profile enforces, so check it yourself:
 ```bash
 sudo aa-status | grep -n argus-codex-worker          # loaded, under "enforce"
 docker info --format '{{json .SecurityOptions}}'     # necessary, not sufficient
+```
+
+To check the flags the worker adds for a Codex session, and with `--run` the enforcement
+inside a disposable container of the worker's image:
+
+```bash
+export ARGUS_AGENT_IMAGE=<the "Agent image:" line of `argus worker status`>
+packages/worker-tools/security/scripts/native-codex-proof.sh         # print only
+packages/worker-tools/security/scripts/native-codex-proof.sh --run   # exit 3 = blocked
 ```
 
 **Do not** use arbitrary `security_opt`, `unconfined`, `--privileged` or `SYS_ADMIN`.
@@ -126,3 +135,7 @@ Independent of the profile; see the [spec](../../../docs/specs/codex-hook-trust.
 ```bash
 packages/worker-tools/security/scripts/validate-offline.sh
 ```
+
+Needs `apparmor_parser` and `jq` (on Debian the parser is in `/usr/sbin`); exit 3 = blocked,
+nothing was validated. CI runs `security/test_codex_security.py`, which also holds the
+profile files to the hashes in [PROVENANCE](PROVENANCE.md).
