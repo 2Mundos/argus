@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-01
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Command guard
@@ -177,8 +177,12 @@ None.
 ## Verification boundary
 
 - Commands: `uv run pytest -q -p no:cacheprovider
-  apps/worker/tests/sessions/test_claude.py apps/worker/tests/test_relays_command_blocked.py
+  apps/worker/tests/test_command_guard.py apps/worker/tests/sessions/test_claude.py apps/worker/tests/test_relays_command_blocked.py
   apps/api/tests/test_task_command_blocked.py apps/api/tests/test_launch.py`
+- Verified by `test_command_guard.py`: at least one blocked and one allowed command for
+  every rule in `REASONS` (a rule without both fails), the family messages and trigger
+  order, the hook process on stdin/stdout (deny, allow, malformed input, the off
+  switch), its registration, and that the API and relay reason tables equal `REASONS`.
 - Verified: the event route and service (one event, dedupe, the per-attempt limit, stale
   attempt, rule validation, redaction and bounds, task state unchanged), the transcript
   detection and posting on synthetic transcripts, the presence check, and the pool-start
@@ -188,6 +192,5 @@ None.
   images, through Docker): the managed hook denied `rm --no-preserve-root` in a headless
   turn and under `argus-delegate claude`, although the user, project and local settings set
   `disableAllHooks`. That probe script was removed with NanoClaw.
-- Not verified: the rule tables of `command_guard.py` have no test in the repository any
-  more (theirs were removed with NanoClaw); the current agent image in a live turn; a live
+- Not verified: the current agent image in a live turn; a live
   Codex turn ([Codex hook trust](codex-hook-trust.spec.md)).
