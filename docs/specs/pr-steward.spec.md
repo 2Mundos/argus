@@ -34,8 +34,8 @@ its cap, the decision, the undo note, events and the dashboard.
 
 - No forge events or webhooks: the sweep keeps polling ([single-node](single-node.spec.md)).
   No new loop, service, table or migration.
-- Argus itself still never writes to the forge. Repairs and notes are made by a
-  worker through `argus-task`.
+- The steward never writes to the forge. Repairs and notes are made by a worker through
+  `argus-task`.
 - No repair of a head that was never approved, of a check that is still running or
   unread, or of a forge review requirement (`review_required`): those wait as today,
   with their reason visible.
@@ -65,6 +65,11 @@ For a `review_settle` candidate whose newest review gate event is
 
 `ci_failed` and `not_mergeable` can hold together; the repair names both.
 
+In a project whose [merge queue](merge-queue.spec.md) lands (3.8 there), the checks the
+queue replaces are not looked at, and the queue's verdict on the approved head counts:
+`conflict` is `not_mergeable`, and `failed` or `timed_out` is the class `queue_failed`,
+handled like `ci_failed`. An entry that an admin sent to be verified again does not count.
+
 ## 3.2 Repair attempt
 
 Key `review.independent` ([settings](settings.spec.md) 3.5) gains `max_repairs`, an
@@ -74,7 +79,7 @@ integer from 0 to 3, default 0. At 0 there are no repairs and `ci_failed` or
 Above 0, the sweep requeues the parent for one worker attempt when all of these hold,
 re-read inside the write transaction:
 
-- the class is `ci_failed` or `not_mergeable` on exactly the approved PR and head;
+- the class is `ci_failed`, `not_mergeable` or `queue_failed` on exactly the approved PR and head;
 - there is no active reviewer and no open review decision;
 - no repair was requested for this approval yet (at most one per approval);
 - the task has fewer than `max_repairs` repair requests in total, across approvals,
@@ -107,6 +112,11 @@ the head, the failed checks or the conflict with the base, and tells the worker:
 - when the failure is not caused by the change (for example an unrelated flaky
   check), change nothing and say so in the completion.
 
+For `queue_failed` it names the queue's check and the base commit it was merged with, tells
+the worker to update the branch from the base first, and ends with the last 2,000 characters
+of the check's log. The PR's own code wrote that log, so it is stripped of control
+characters, indented and labelled as data.
+
 When the repair attempt completes:
 
 - **The head moved.** Argus records `review.steward_repair_pushed {pr, old_head_sha,
@@ -123,7 +133,7 @@ repair.
 
 ## 3.3 Decision when the steward stops
 
-On `pr_closed`, or on `ci_failed` or `not_mergeable` with no repair allowed, the sweep
+On `pr_closed`, or on another class with no repair allowed, the sweep
 clears `awaiting_forge` and opens one review decision for a person: payload `{gate:
 "pr_not_ready", class, pr, head_sha, failed_checks}`, a question naming the class,
 and the regular review options. `accept` still needs the forge to show the
@@ -172,7 +182,7 @@ the worker to pass it.
 
 - Single node: the existing sweep and its budgets (`MAX_PER_PASS`, backoff). Forge
   reads stay outside the write; every gate is read again inside it, with `tx.now`.
-- Argus stays read-only toward the forge; the worker writes through `argus-task` with
+- The steward stays read-only toward the forge; the worker writes through `argus-task` with
   its existing repository credential and the merge fence of pre-merge 3.3.
 - Every way in has a way out: `max_repairs: 0` turns repairs off, the decision offers
   `reject`, and the task can be cancelled.

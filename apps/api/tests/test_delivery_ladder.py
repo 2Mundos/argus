@@ -553,7 +553,7 @@ def test_dispatcher_first_requeue_is_acknowledged_through_settlement(
     monkeypatch.setattr(delivery_dispatch, "settle_after_approval", spy)
     flow = _approved_and_enqueued(api_client)
     assert [o.get("done") for o in flow.reconcile()] == ["merge_dispatch"]
-    assert entered == [delivery_dispatch.Settlement.REQUEUED]
+    assert entered == [delivery_dispatch.Settlement.HANDED_OVER]
     assert flow.dispatches() == [("merge_dispatch", "done")]
     assert flow.task()["state"] == "ready"
     assert len(flow.events(merge_resume.RESUMED_EVENT)) == 1

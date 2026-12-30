@@ -222,7 +222,12 @@ not itself a `code_review` child), `deliverable.check_complete` does not require
 
 ## 3.6 Worker merge continuation
 
-Argus never merges. After an approval, `delivery_dispatch.settle_after_approval` is
+Argus merges only through its [merge queue](merge-queue.spec.md) 3.8, in a project whose
+queue is in `land`. There `dispatch_merge` asks the queue under the same conditions below,
+no worker is requeued, and the checks the queue replaces are not looked at. Everywhere else
+a worker merges, as this section describes.
+
+After an approval, `delivery_dispatch.settle_after_approval` is
 the one entry that settles an approved parent, whoever observed the approval: the
 `review_settle` sweep, or a dispatch row run by `delivery_dispatch`
 ([task delivery process](task-delivery-process.spec.md) 3.10). Both are started in

@@ -10,12 +10,15 @@ break fails in both languages. The claim delivers the same two inputs (`auto_mer
 `forge_agentic_review_required`), resolved by the same settings functions.
 """
 
+from collections.abc import Collection
 from typing import Literal
 
 from argus_core.delivery import CheckState, Delivery, PrState
 from argus_core.settings import SettingValue
 from argus_core.tasks import Deliverable, PromptTrust, Task
 from pydantic import BaseModel
+
+from argus_api.tasks.delivery import combine_checks
 
 ForgeReview = Literal["required", "off"]
 
@@ -103,15 +106,33 @@ _CI_REASONS = {
 }
 
 
-def pr_gate(delivery: Delivery, review: ForgeReview) -> PrGate:
+def pr_gate(
+    delivery: Delivery,
+    review: ForgeReview,
+    replaced: Collection[str] | None = None,
+) -> PrGate:
+    """`replaced`: the checks the merge queue stands in for, when it lands this PR. They
+    are not looked at, and without other checks there is nothing to wait for."""
     reasons: list[str] = []
+    checks, combined = delivery.checks, delivery.checks_combined
+    if replaced is not None:
+        checks = [c for c in checks if c.name not in replaced]
+        # A list that was not read in full may miss a check that failed.
+        unread = {"statuses", "check_runs", "truncated_checks"} & set(delivery.partial)
+        combined = (
+            combine_checks(checks)
+            if checks and not unread
+            else CheckState.UNKNOWN
+            if unread
+            else CheckState.SUCCESS
+        )
     approvals = delivery.review.forge_reviews_for_head if delivery.review else None
     if delivery.pr_state is PrState.OPEN:
-        if not delivery.checks:
+        if not checks and replaced is None:
             reasons.append("ci_missing")
-        elif delivery.checks_combined in _CI_REASONS:
-            reasons.append(_CI_REASONS[delivery.checks_combined])
-        elif any(c.required and c.state is CheckState.SKIPPED for c in delivery.checks):
+        elif combined in _CI_REASONS:
+            reasons.append(_CI_REASONS[combined])
+        elif any(c.required and c.state is CheckState.SKIPPED for c in checks):
             # A required gate that did not run is not a pass.
             reasons.append("ci_required_skipped")
         if review == "required" and not approvals:

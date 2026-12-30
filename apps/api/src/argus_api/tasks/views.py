@@ -193,6 +193,14 @@ async def read_task(
     review = readiness.forge_review_policy(
         await settings_svc.forge_agentic_review_required(conn, task.project)
     )
+    gate = None
+    if seen:
+        from argus_api.merge_queue_land import landing_of
+
+        row = await service.task_row(conn, task_id)
+        landing = await landing_of(conn, row, seen.pr, None)
+        replaced = landing.replaced if landing else None
+        gate = readiness.pr_gate(seen, review, replaced)
     facts = await service.quiet_facts(conn, task_id, now)
     finalization, workspace = await newest(conn, task_id, task.state, now)
     goal_links: list[TaskGoalLink] = []
@@ -212,7 +220,7 @@ async def read_task(
         workspace=workspace,
         merge=merge,
         forge_review=review,
-        pr_gate=readiness.pr_gate(seen, review) if seen else None,
+        pr_gate=gate,
         goal_links=goal_links,
     )
 

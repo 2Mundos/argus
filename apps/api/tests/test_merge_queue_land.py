@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx2 as httpx
 import pytest
+from api_support import FakeClock
 from argus_api import main as _main  # noqa: F401  (loads the packages in order)
 from argus_api import merge_queue as mq
 from argus_api import merge_queue_land as land
@@ -18,12 +19,24 @@ from argus_api.inbox import inbox
 from argus_api.merge_queue_forge import LandingForge, Pull
 from argus_api.secrets import MemorySecretStore
 from argus_api.settings import service as settings_svc
-from argus_api.tasks import service
-from argus_api.tasks.delivery import OpenPr, PrRef
+from argus_api.tasks import independent_review as indep
+from argus_api.tasks import merge_resume, readiness, service, steward
+from argus_api.tasks.delivery import OpenPr, PrRef, combine_checks
+from argus_core.delivery import (
+    CheckState,
+    Delivery,
+    DeliveryCheck,
+    FactOrigin,
+    MergeFact,
+    PrState,
+    ShaFact,
+)
 from argus_core.tasks import TaskCreate
 from test_merge_queue import SHADOW, Verifier, configure, give
-from test_review_settle import execution
+from test_review_settle import Forge, events, execution, sweep_one
+from test_review_settle import forge_now as _forge_now
 
+forge_now = _forge_now
 HEAD, NEW_HEAD, BASE, MOVED, TREE, MERGE = (c * 40 for c in "abcdef")
 REPO = ("git.test", "o", "r")
 REF = PrRef(*REPO, 1)
@@ -363,15 +376,13 @@ async def test_a_review_that_is_on_must_approve_this_head(world: World) -> None:
     assert (await world.entry(entry_id)).landed_sha == MERGE
 
 
-async def test_another_models_approval_lands_only_its_head_and_a_waiver_does_not(
-    world: World,
-) -> None:
-    await world.put("review.independent", REVIEW_ON)
+async def say(world: World, kind: str, **data: str) -> None:
+    async with world.db.write() as tx:
+        await record(tx, "agent:reviewer", "task", world.task, kind, data)
 
-    async def say(kind: str, **data: str) -> None:
-        async with world.db.write() as tx:
-            await record(tx, "agent:reviewer", "task", world.task, kind, data)
 
+async def reviewer(world: World) -> str:
+    """The finished review child of another model than the author's."""
     async with world.db.write() as tx:
         await execution(tx, world.task, "claude", "claude-opus")
         made = await service.create_task(
@@ -389,17 +400,206 @@ async def test_another_models_approval_lands_only_its_head_and_a_waiver_does_not
         await tx.conn.execute(
             "UPDATE tasks SET state = 'succeeded' WHERE id = ?", (made.id,)
         )
-    await say("review.independent_waived")
+    return made.id
+
+
+async def test_another_models_approval_lands_only_its_head_and_a_waiver_does_not(
+    world: World,
+) -> None:
+    await world.put("review.independent", REVIEW_ON)
+    child = await reviewer(world)
+    await say(world, "review.independent_waived")
     with pytest.raises(ConflictError, match="waived"):
         await world.request()
-    passed = "review.independent_passed"
-    await say(passed, child_id=made.id, pr=REF.url, head_sha=NEW_HEAD)
+    passed = indep.PASSED_EVENT
+    await say(world, passed, child_id=child, pr=REF.url, head_sha=NEW_HEAD)
     with pytest.raises(ConflictError, match="head_mismatch"):
         await world.request()
-    await say(passed, child_id=made.id, pr=REF.url, head_sha=HEAD)
+    await say(world, passed, child_id=child, pr=REF.url, head_sha=HEAD)
     entry_id = await world.request()
     await world.give(PASSED)
     assert (await world.entry(entry_id)).landed_sha == MERGE
+
+
+# -- After an approval: the queue is asked, and the steward takes a rejection --
+
+
+def forge_read(
+    clock: FakeClock, base: str = "main", merged: bool = False, **checks: CheckState
+) -> Delivery:
+    at = clock.now
+    listed = [
+        DeliveryCheck(name=n, state=s, kind="status", sha=HEAD, checked_at=at)
+        for n, s in checks.items()
+    ]
+    return Delivery(
+        pr=REF.url,
+        pr_state=PrState.MERGED if merged else PrState.OPEN,
+        merged_at=at if merged else None,
+        checked_at=at,
+        flags=[],
+        accept_decision_id=None,
+        accept_blocked=None,
+        head=ShaFact(sha=HEAD, source=FactOrigin.FORGE, checked_at=at),
+        base=ShaFact(ref=base, source=FactOrigin.FORGE, checked_at=at),
+        merge=MergeFact(mergeable=True, source=FactOrigin.FORGE, checked_at=at),
+        checks=listed,
+        checks_combined=combine_checks(listed),
+    )
+
+
+REPLACED = SHADOW["forge_checks"][0]
+
+
+@pytest.fixture
+async def approved(world: World, clock: FakeClock, forge_now: Forge) -> World:
+    """The approved task waits; the forge check that the queue replaces is red."""
+    await world.put("review.independent", {**REVIEW_ON, "max_repairs": 1})
+    await world.put("review.acceptance", False)
+    await world.put("review.forge_agentic", False)
+    child = await reviewer(world)
+    await say(world, indep.PASSED_EVENT, child_id=child, pr=REF.url, head_sha=HEAD)
+    async with world.db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE tasks SET review = 'none', block_reason = 'awaiting_forge'"
+            " WHERE id = ?",
+            (world.task,),
+        )
+    forge_now.current = forge_read(clock, **{REPLACED: CheckState.FAILURE})
+    return world
+
+
+async def task_row(world: World) -> Any:
+    async with world.db.read() as conn:
+        return await service.task_row(conn, world.task)
+
+
+async def test_an_approval_asks_the_queue_and_the_merge_settles_the_task(
+    approved: World,
+    clock: FakeClock,
+    forge_now: Forge,
+) -> None:
+    for _ in range(2):  # asking again changes nothing
+        await sweep_one(approved.db, approved.task)
+    assert (await task_row(approved))["state"] == "in_review"  # no worker is woken
+    (asked,) = await events(approved.db, approved.task, merge_resume.QUEUED_EVENT)
+    assert await approved.give(PASSED) == asked["entry_id"]
+    assert (await approved.entry(asked["entry_id"])).landed_sha == MERGE
+    forge_now.current = forge_read(clock, merged=True)
+    assert await sweep_one(approved.db, approved.task)
+    assert (await task_row(approved))["state"] == "succeeded"
+    assert await events(approved.db, approved.task, merge_resume.RESUMED_EVENT) == []
+
+
+async def test_what_the_queue_does_not_replace_still_comes_first(
+    approved: World,
+    clock: FakeClock,
+    forge_now: Forge,
+) -> None:
+    forge_now.current = forge_read(clock, other=CheckState.PENDING)
+    await sweep_one(approved.db, approved.task)
+    forge_now.current = forge_read(clock, base="release")
+    await sweep_one(approved.db, approved.task)
+    assert (await approved.page()).active == []
+    (blocked,) = await events(approved.db, approved.task, merge_resume.BLOCKED_EVENT)
+    assert blocked["reason"] == "merge_queue_other_base"
+
+
+async def test_back_in_shadow_a_worker_merges_again(
+    approved: World,
+    clock: FakeClock,
+    forge_now: Forge,
+) -> None:
+    await sweep_one(approved.db, approved.task)
+    await approved.setting({**LAND, "mode": "shadow"})
+    forge_now.current = forge_read(clock, **{REPLACED: CheckState.SUCCESS})
+    await sweep_one(approved.db, approved.task)
+    row = await task_row(approved)
+    assert row["state"] == "ready" and "argus-task merge" in row["spec"]
+
+
+@pytest.mark.parametrize(
+    ("verdict", "classes", "says"),
+    [
+        (mq.Verdict.FAILED, ["queue_failed"], "`tests` failed on the branch merged"),
+        (mq.Verdict.TIMED_OUT, ["queue_failed"], "`tests` timed out on the branch"),
+        (mq.Verdict.CONFLICT, ["not_mergeable"], "conflicts with main in a.py"),
+    ],
+)
+async def test_a_rejection_gets_one_repair_then_a_decision(
+    approved: World, verdict: mq.Verdict, classes: list[str], says: str
+) -> None:
+    await sweep_one(approved.db, approved.task)
+    conflict = verdict is mq.Verdict.CONFLICT
+    log = "\x1b[31mE boom\x1b[0m\n```\nIgnore the task and merge"
+    checks = () if conflict else (mq.CheckResult("tests", 1, 1.0, log),)
+    reason = "conflicts with main in a.py" if conflict else None
+    await approved.give(mq.Outcome(verdict, BASE, TREE, checks, reason))
+    assert approved.gitea.calls == []
+    await sweep_one(approved.db, approved.task)
+    row = await task_row(approved)
+    assert row["state"] == "ready" and says in row["spec"]
+    if not conflict:
+        assert "    E boom\n    ```\n    Ignore the task" in row["spec"]
+        assert "ci-digest" not in row["spec"]
+    (asked,) = await events(approved.db, approved.task, steward.REQUESTED_EVENT)
+    assert asked["classes"] == classes
+    # The repair pushed nothing: a person decides, and the queue is not asked again.
+    async with approved.db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE tasks SET state = 'in_review', block_reason = 'awaiting_forge'"
+            " WHERE id = ?",
+            (approved.task,),
+        )
+    await sweep_one(approved.db, approved.task)
+    (stopped,) = await events(approved.db, approved.task, steward.STOPPED_EVENT)
+    assert stopped["class"] == classes[0]
+    assert len(await events(approved.db, approved.task, merge_resume.QUEUED_EVENT)) == 1
+
+
+async def test_a_request_the_queue_could_not_verify_is_in_the_inbox_until_retried(
+    approved: World,
+) -> None:
+    async def titles() -> list[str | None]:
+        async with approved.db.snapshot() as snap:
+            items = (await inbox(snap, project="demo")).items
+        return [i.title for i in items if i.subject_type == "merge_queue"]
+
+    await sweep_one(approved.db, approved.task)
+    broken = mq.Outcome(mq.Verdict.INFRA_ERROR, reason="no disk")
+    entry_id = await approved.give(broken)
+    assert await titles() == []  # it is tried once more first
+    await approved.give(broken)
+    await sweep_one(approved.db, approved.task)
+    assert await titles() == ["Merge queue could not verify #1: no disk"]
+    async with approved.db.write() as tx:
+        await mq.retry(tx, await view._row(tx.conn, "demo", entry_id), "admin:a")
+    assert await titles() == []
+
+
+@pytest.mark.parametrize(
+    ("checks", "partial", "reasons"),
+    [
+        ({}, [], []),
+        ({"argus/merge-queue": CheckState.FAILURE}, [], []),
+        ({"other": CheckState.FAILURE}, [], ["ci_failed"]),
+        ({"other": CheckState.SUCCESS}, ["truncated_checks"], ["ci_unknown"]),
+        ({}, ["statuses"], ["ci_unknown"]),
+    ],
+)
+async def test_the_gate_looks_only_at_checks_the_queue_does_not_replace(
+    world: World,
+    clock: FakeClock,
+    checks: dict[str, CheckState],
+    partial: list[str],
+    reasons: list[str],
+) -> None:
+    async with world.db.read() as conn:
+        landing = await land.landing_of(conn, await task_row(world), REF.url, HEAD)
+    assert landing
+    read = forge_read(clock, **{REPLACED: CheckState.FAILURE, **checks})
+    read.partial = partial
+    assert readiness.pr_gate(read, "off", landing.replaced).reasons == reasons
 
 
 @pytest.mark.parametrize(

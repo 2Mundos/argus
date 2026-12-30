@@ -7,7 +7,8 @@ attempt. `resume_merge` decides the merge on the stored delivery projection (whi
 `delivery_dispatch.dispatch_merge` refreshes from the forge read just taken): it
 requeues the parent once per approval for a worker attempt that holds the per-attempt
 merge authorization scoped to the approved PR and head and runs `argus-task merge`,
-the only forge writer. Argus never merges itself.
+the only forge writer. In a project whose merge queue lands (merge queue spec 3.8) no
+worker is woken: the same gates ask the queue to merge instead.
 """
 
 import json
@@ -16,11 +17,12 @@ from typing import Any
 
 import aiosqlite
 from argus_core.decisions import REVIEW_OPTIONS, Audience, DecisionKind
-from argus_core.delivery import PrState
+from argus_core.delivery import Delivery, PrState
 from argus_core.tasks import Action, Deliverable, TaskState
 
 from argus_api.db import Tx
 from argus_api.decisions import store as decisions
+from argus_api.errors import ConflictError, ValidationFailedError
 from argus_api.events import record
 from argus_api.settings import service as settings_svc
 from argus_api.tasks import deliverable, readiness, review_policy
@@ -28,6 +30,7 @@ from argus_api.tasks import independent_review as indep
 
 RESUMED_EVENT = "review.merge_resumed"
 BLOCKED_EVENT = "review.merge_resume_blocked"
+QUEUED_EVENT = "review.merge_queued"
 
 
 async def _newest_id(
@@ -80,9 +83,12 @@ async def resume_merge(
     reviewed_head: str | None,
     actor: str,
 ) -> bool:
-    """Requeue an approved, green, open PR for the authorized worker merge. Runs in the
-    caller's write transaction on the stored delivery projection (refreshed from the
-    forge read taken just before it); true when the parent was requeued. Every gate is re-read here, so a stale wakeup does nothing."""
+    """Requeue an approved, green, open PR for the authorized worker merge, or ask the
+    merge queue for it where the queue lands. Runs in the caller's write transaction on
+    the stored delivery projection (refreshed from the forge read taken just before it);
+    true when the merge was handed over. Every gate is re-read here, so a stale wakeup
+    does nothing."""
+    from argus_api import merge_queue_land
     from argus_api.tasks import delivery_process
     from argus_api.tasks import service as tasks_svc
 
@@ -116,7 +122,9 @@ async def resume_merge(
     forge_policy = readiness.forge_review_policy(
         await settings_svc.forge_agentic_review_required(tx.conn, parent["project"])
     )
-    if not readiness.pr_gate(seen, forge_policy).ready:
+    landing = await merge_queue_land.landing_of(tx.conn, parent, seen.pr, head.sha)
+    replaced = landing.replaced if landing else None
+    if not readiness.pr_gate(seen, forge_policy, replaced).ready:
         return False  # CI, review or mergeability not met on this head yet
     allowed, why = await indep.merge_gate_status(
         tx.conn, parent, pr=seen.pr, head_sha=head.sha
@@ -142,6 +150,8 @@ async def resume_merge(
             head_sha=head.sha,
         )
         return False
+    if landing is not None and head.sha:
+        return await _queue_merge(tx, parent, landing.base, seen, head.sha, actor)
     note = (
         f"## Merge continuation (attempt {parent['attempt'] + 1})\n\n"
         f"Independent review approved {seen.pr} at {head.sha}. Change no code."
@@ -165,6 +175,31 @@ async def resume_merge(
         RESUMED_EVENT,
         {"pr": seen.pr, "head_sha": reviewed_head.lower()},
     )
+    return True
+
+
+async def _queue_merge(
+    tx: Tx, parent: aiosqlite.Row, base: str, seen: Delivery, head: str, actor: str
+) -> bool:
+    """Ask the merge queue for the approved head; the parent keeps waiting for the forge
+    to show the merge. Asking again for the same head changes nothing."""
+    from argus_api import merge_queue_land
+
+    task_id = parent["id"]
+    if seen.base and seen.base.ref and seen.base.ref != base:
+        await block(tx, task_id, "merge_queue_other_base", actor, head_sha=head)
+        return False
+    try:
+        entry_id = await merge_queue_land.request(tx, task_id, seen.pr, head, actor)
+    except (ConflictError, ValidationFailedError) as exc:
+        await block(
+            tx, task_id, "merge_queue_refused", actor, head_sha=head, why=exc.message
+        )
+        return False
+    _, last = await _newest_id(tx.conn, task_id, QUEUED_EVENT)
+    if last.get("entry_id") != entry_id:
+        data = {"pr": seen.pr, "head_sha": head, "entry_id": entry_id}
+        await record(tx, actor, "task", task_id, QUEUED_EVENT, data)
     return True
 
 
