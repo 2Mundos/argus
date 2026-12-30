@@ -135,7 +135,7 @@ why you are here.
   heartbeat age, bounded opt-in archiving, and the lost-holding-claims and
   lost-spike alerts
 - [Agent resource hygiene](specs/agent-resource-hygiene.spec.md) — partial: OOM score
-  and CPU-count shims for harness children, in the image but not enabled by the worker
+  and CPU-count shims for Claude Code and Codex commands; no OOM score under Codex
 - [Failure classes](specs/failure-classes.spec.md) — one class per failure reason
   picks the retry (block, backoff, requeue, hand to a human), and a worker
   preflight blocks environment problems before any model work

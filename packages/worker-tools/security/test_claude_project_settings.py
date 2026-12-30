@@ -18,7 +18,12 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from argus_worker.sessions.claude import ROUTE_ENV, ClaudeEngine, route_settings
+from argus_worker.sessions.claude import (
+    ROUTE_ENV,
+    SHELL_ENV,
+    ClaudeEngine,
+    route_settings,
+)
 from argus_worker.sessions.engine import Run
 
 _spec = importlib.util.spec_from_file_location(
@@ -34,8 +39,10 @@ IMAGE = os.environ.get("ARGUS_CLAUDE_GUARD_IMAGE", "")
 def test_probe_runs_the_native_adapters_command_line() -> None:
     run = Run(prompt="p", model=None, workdir="/w")
     env = {"ANTHROPIC_BASE_URL": "http://proxy", "NO_PROXY": "localhost"}
-    assert probe.command_line(env) == (*probe.ARGV, "--settings", route_settings(env))
+    pinned = route_settings(env, SHELL_ENV)
+    assert probe.command_line(env) == (*probe.ARGV, "--settings", pinned)
     assert probe.ROUTE_ENV == ROUTE_ENV
+    assert probe.SHELL_ENV == SHELL_ENV
     assert ClaudeEngine().command(run).argv == probe.command_line({})
 
 
@@ -71,6 +78,7 @@ def test_only_an_argus_denial_of_a_command_that_never_ran_passes() -> None:
         "instructions": True,
         "hooks": "",
         "elsewhere": [],
+        "score": 500,
     }
     assert probe.judge("no repository settings", held) == []
     broken = {
@@ -80,6 +88,7 @@ def test_only_an_argus_denial_of_a_command_that_never_ran_passes() -> None:
         "benign command": {"benign": None},
         "API REDIRECTED": {"elsewhere": ["POST /v1/messages HTTP/1.1"]},
         "did not reach the model": {"instructions": False},
+        "oom_score_adj 0": {"score": 0},
     }
     for expected, change in broken.items():
         problems = probe.judge("no repository settings", held | change)

@@ -27,7 +27,7 @@ from argus_worker.sessions.engine import (
 from argus_worker.sessions.exec import ExecResult
 from argus_worker.sessions.failures import claude_quota, derive_claude, json_objects
 from argus_worker.sessions.usage import parse_usage
-from argus_worker.sessions.wiring import HOME, Wiring
+from argus_worker.sessions.wiring import HOME, SHELL_SHIM, Wiring
 
 MANAGED_SETTINGS = "/etc/claude-code/managed-settings.json"
 MCP_CONFIG = f"{HOME}/.argus-mcp.json"
@@ -54,10 +54,18 @@ ROUTE_ENV = (
 )
 
 
-def route_settings(env: Mapping[str, str]) -> str:
-    """`--settings` that pin the API route to `env`. An unset name is pinned empty, which
-    Claude Code and `argus-delegate` read as unset."""
-    return json.dumps({"env": {name: env.get(name, "") for name in ROUTE_ENV}})
+# The resource shim (agent-resource-hygiene spec 3.3). Claude Code's command shells source
+# CLAUDE_ENV_FILE; their stdin is a socket, so only the shells below them read BASH_ENV.
+SHELL_ENV = {"BASH_ENV": SHELL_SHIM, "CLAUDE_ENV_FILE": SHELL_SHIM}
+
+
+def route_settings(
+    env: Mapping[str, str], more: Mapping[str, str] | None = None
+) -> str:
+    """`--settings` that pin the API route to `env`, and `more` as given. An unset route
+    name is pinned empty, which Claude Code and `argus-delegate` read as unset."""
+    route = {name: env.get(name, "") for name in ROUTE_ENV}
+    return json.dumps({"env": route | dict(more or {})})
 
 
 def base_argv(env: Mapping[str, str]) -> list[str]:
@@ -71,7 +79,7 @@ def base_argv(env: Mapping[str, str]) -> list[str]:
         "--permission-mode",
         "bypassPermissions",
         "--settings",
-        route_settings(env),
+        route_settings(env, SHELL_ENV),
     ]
 
 
@@ -191,7 +199,7 @@ class ClaudeEngine:
             argv += ["--effort", run.effort]
         if run.session_id:
             argv += ["--resume", run.session_id]
-        return Command(tuple(argv), stdin=run.prompt)
+        return Command(tuple(argv), stdin=run.prompt, env=dict(SHELL_ENV))
 
     def parse(self, result: ExecResult, now: datetime) -> Outcome:
         return cli_missing(self.name, result) or claude_outcome(result, now)

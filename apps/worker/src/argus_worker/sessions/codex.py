@@ -41,7 +41,7 @@ from argus_worker.sessions.failures import (
     json_objects,
 )
 from argus_worker.sessions.usage import parse_usage
-from argus_worker.sessions.wiring import HOME, File, Wiring
+from argus_worker.sessions.wiring import HOME, SHELL_SHIM, File, Wiring
 
 GUARD_SCRIPT = "/usr/local/lib/argus/command_guard.py"
 GUARD_COMMAND = f"python3 {GUARD_SCRIPT}"
@@ -52,6 +52,16 @@ CONFIG_PATH = f"{HOME}/.codex/config.toml"
 MCP_TABLE = re.compile(rf'\s*\[mcp_servers\."?{re.escape(MCP_SERVER_PREFIX)}')
 HASH = re.compile(r"sha256:[0-9a-f]{64}")
 AUTH_REJECTED = re.compile(r"unexpected status (?:401|403)\b|\b401 Unauthorized", re.I)
+# The resource shim (agent-resource-hygiene spec 3.3): Codex's command shells read
+# BASH_ENV. A repository's `.codex/config.toml` shell policy could drop it; `-c` beats
+# that file, and its `include_only` would filter out even a pinned `set`.
+SHELL_ENV = {"BASH_ENV": SHELL_SHIM}
+SHELL_PINS = (
+    "-c",
+    f'shell_environment_policy.set.BASH_ENV="{SHELL_SHIM}"',
+    "-c",
+    "shell_environment_policy.include_only=[]",
+)
 
 
 def _toml_str(value: str) -> str:
@@ -371,7 +381,7 @@ class CodexEngine:
 
     def command(self, run: Run) -> Command:
         sandbox = "workspace-write" if run.repo_writable else "read-only"
-        shared = ["--json", "--skip-git-repo-check"]
+        shared = ["--json", "--skip-git-repo-check", *SHELL_PINS]
         if run.model:
             shared += ["-m", run.model]
         if run.effort:
@@ -389,6 +399,7 @@ class CodexEngine:
                     "-",
                 ),
                 stdin=run.prompt,
+                env=dict(SHELL_ENV),
             )
         return Command(
             (
@@ -402,6 +413,7 @@ class CodexEngine:
                 "-",
             ),
             stdin=run.prompt,
+            env=dict(SHELL_ENV),
         )
 
     def parse(self, result: ExecResult, now: datetime) -> Outcome:

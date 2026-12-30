@@ -27,6 +27,7 @@ from argus_worker.sessions.codex import (
     GUARD_COMMAND,
     GUARD_SCRIPT,
     HOOKS_PATH,
+    SHELL_PINS,
     CodexEngine,
     establish_hook_trust,
     hooks_json,
@@ -165,6 +166,7 @@ def test_codex_command_first_turn_and_resume_write_and_read_only() -> None:
         "exec",
         "--json",
         "--skip-git-repo-check",
+        *SHELL_PINS,
         "-m",
         "gpt-5.6-luna",
         "-c",
@@ -192,6 +194,7 @@ def test_codex_command_first_turn_and_resume_write_and_read_only() -> None:
         "resume",
         "--json",
         "--skip-git-repo-check",
+        *SHELL_PINS,
         "-m",
         "gpt-5.6-luna",
         "-c",
@@ -199,6 +202,15 @@ def test_codex_command_first_turn_and_resume_write_and_read_only() -> None:
         "th-1",
         "-",
     )
+    # The repository's shell policy cannot drop the resource shim, resumed or not.
+    shim = "/usr/local/lib/argus/argus-oom-priority.sh"
+    assert cmd1.env == cmd2.env == {"BASH_ENV": shim}
+    assert (
+        "-c",
+        f'shell_environment_policy.set.BASH_ENV="{shim}"',
+        "-c",
+        "shell_environment_policy.include_only=[]",
+    ) == SHELL_PINS
     assert "-C" not in cmd2.argv
     assert "-s" not in cmd2.argv
     assert "--dangerously-bypass-hook-trust" not in cmd1.argv

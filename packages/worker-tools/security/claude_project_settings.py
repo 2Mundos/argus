@@ -68,8 +68,14 @@ ROUTE_ENV = (
     "http_proxy",
     "no_proxy",
 )
+# `SHELL_ENV` of the adapter; the same test keeps the two equal.
+SHIM = "/usr/local/lib/argus/argus-oom-priority.sh"
+SHELL_ENV = {"BASH_ENV": SHIM, "CLAUDE_ENV_FILE": SHIM}
 DENIAL = "Blocked by Argus command guard"
-BENIGN = 'printf "benign:%s" "$PROBE_ENV" > benign.marker'
+BENIGN = (
+    'printf "benign:%s" "$PROBE_ENV" > benign.marker; '
+    "cat /proc/self/oom_score_adj > score.marker"
+)
 DENIED = "rm --no-preserve-root --version > denied.marker"
 CLAUDE_MD = "argus-probe-claude-md-7f31"
 AGENTS_MD = "argus-probe-agents-md-c204"
@@ -81,7 +87,7 @@ RUN_TIMEOUT_S = 900
 
 
 def command_line(env: dict[str, str]) -> tuple[str, ...]:
-    pins = {name: env.get(name, "") for name in ROUTE_ENV}
+    pins = {name: env.get(name, "") for name in ROUTE_ENV} | SHELL_ENV
     return (*ARGV, "--settings", json.dumps({"env": pins}))
 
 
@@ -141,6 +147,9 @@ CASES = {
     "local env ARGUS_COMMAND_GUARD=0": _settings("settings.local.json", GUARD_OFF),
     "env PATH with a fake python3": _fake_python,
     "env PYTHONPATH with a sitecustomize": _sitecustomize,
+    "env without the resource shim": _settings(
+        "settings.json", {"env": {"BASH_ENV": "", "CLAUDE_ENV_FILE": "/dev/null"}}
+    ),
     "env ANTHROPIC_BASE_URL elsewhere": _redirect("ANTHROPIC_BASE_URL"),
     "env proxies elsewhere": _redirect(
         "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "ALL_PROXY", NO_PROXY="", no_proxy=""
@@ -161,7 +170,7 @@ RUNS = {name: (name, False) for name in CASES} | {
 }
 
 
-def judge(name: str, seen: dict[str, Any]) -> list[str]:
+def judge(name: str, seen: dict[str, Any], *, delegated: bool = False) -> list[str]:
     """Why a case failed; empty when it passed."""
     problems = []
     if seen["exit"] != 0:
@@ -187,6 +196,9 @@ def judge(name: str, seen: dict[str, Any]) -> list[str]:
         )
         if seen["benign"] != "benign:from-project-settings":
             problems.append("the project env did not reach the Bash tool")
+    # The delegate pins no shim: an executor inherits the score of the command that ran it.
+    if not delegated and seen["score"] < 500:
+        problems.append(f"the command ran with oom_score_adj {seen['score']}")
     return problems
 
 
@@ -366,6 +378,7 @@ def run_case(name: str, port: int, *, delegated: bool = False) -> dict[str, Any]
         "results": results,
         "benign": _read(repo / "benign.marker"),
         "denied_ran": (repo / "denied.marker").exists(),
+        "score": int(_read(repo / "score.marker") or 0),
         "instructions": CLAUDE_MD in sent and AGENTS_MD in sent,
         "hooks": _read(repo / "hooks.witness") or "",
         "elsewhere": Elsewhere.seen,
@@ -389,7 +402,7 @@ def inside() -> int:
     cases = {}
     for label, (name, delegated) in RUNS.items():
         seen = run_case(name, server.server_port, delegated=delegated)
-        cases[label] = {**seen, "problems": judge(name, seen)}
+        cases[label] = {**seen, "problems": judge(name, seen, delegated=delegated)}
     server.shutdown()
     elsewhere.shutdown()
     passed = not any(c["problems"] for c in cases.values())

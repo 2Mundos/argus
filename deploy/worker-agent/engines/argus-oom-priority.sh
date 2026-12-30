@@ -18,8 +18,14 @@
   unset _argus_f _argus_cur
 } 2>/dev/null || :
 
-# CPU-count shims (spec 3.2) ride the same entry point: BASH_ENV names one file.
-_argus_here=${BASH_SOURCE[0]%/*}
+# CPU-count shims (spec 3.2) ride the same entry point: each variable names one file.
+# Claude Code pastes CLAUDE_ENV_FILE into the command line, where BASH_SOURCE is empty.
+# The `:` at the end matters there too: Claude Code appends `&& <command>` to it.
+_argus_here=${BASH_SOURCE[0]:-}
+case $_argus_here in
+  */*) _argus_here=${_argus_here%/*} ;;
+  *) _argus_here=${ARGUS_LIB_DIR:-/usr/local/lib/argus} ;;
+esac
 if [ -r "$_argus_here/argus-cpu-count.sh" ]; then
   . "$_argus_here/argus-cpu-count.sh" || :
 fi
