@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-24
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Task delivery
@@ -127,8 +127,13 @@ For one PR it may issue, in order, bounded GETs:
    protection `status_check_contexts` when readable. A 403/404/missing field means
    required gates are **unknown** (`null`), never an empty list that implies "none
    required".
-5. PR reviews list, cap **20**, kept only as counts and whether any review's
-   `commit_id` matches the exact head (no review body text returned).
+5. Ordinary projections read up to **20** reviews for counts and head matches.
+   For `pr_merged` tasks in a landing project and before each queue merge, Argus
+   reads reviews and issue comments without caching. Each list must end within
+   40 pages of up to 50 items and the shared read deadline. Argus tracks the latest
+   decisive review per login and parses agentic metadata or prose for the full head.
+   Other projections leave the finding count unknown. No review or comment body
+   is returned.
 
 `merged: true` is `merged` (with `merged_at`), else `open` or `closed`. A missing
 credential, network error, timeout, non-200 or unparsable body on the **PR** read is
@@ -164,7 +169,7 @@ Additive fields (ignored by old clients):
 | `checks` | bounded list of `{name, state, kind, sha, source, required, description?, target_url?, checked_at}`; `kind` is `status` or `check_run`; `required` is true/false only when required gates are known, else `null` |
 | `checks_combined` | combined state over `checks` for the exact head, or `unknown` |
 | `required_gates` | `null` when unknown; else `{contexts, source, checked_at}` (contexts may be empty only if the forge said so) |
-| `review` | review **evidence** only: independent-review child summary from Argus when present; forge review counts (total / matching head); `agentic_finding_count` (`null` = unknown, never coerced to 0); each sub-fact carries `source` and `checked_at` / sha when forge-backed |
+| `review` | review **evidence** only: independent-review child summary from Argus when present; forge review counts (total / matching head), and for landing PRs the current non-author approvers and outstanding change requests; `agentic_finding_count` (`null` = unknown, never coerced to 0); each sub-fact carries `source` and `checked_at` / sha when forge-backed |
 | `checklist` | `{pending, done, total, pending_ids}` from the continuation contract (source `task`); separate from forge and from authorization |
 | `authorization` | `{allow_merge, accept_decision_id, accept_blocked, notes}`; `allow_merge` is true only when the task input explicitly sets `delivery.allow_merge` to boolean `true`, else false/unknown per input; notes state that green checks do not authorize merge and merge is not acceptance |
 | `stale` | true when a task-reported head SHA disagrees with the forge head, or a returned check's `sha` is not the forge head |
@@ -264,8 +269,6 @@ recorded for the worker and the review to settle.
 - Persisting every observed state (so it survives a forge outage and appears on
   lists/inbox) is deferred; only the merge of 3.7 is stored.
 - Other forges: only Gitea and GitHub are read ([GitHub repositories](github-repositories.spec.md)).
-- Whether agentic-review comment parsing belongs in Argus or stays worker-side
-  (`review-findings`); this projection may leave `agentic_finding_count` unknown.
 
 # 5. Constraints
 
@@ -300,4 +303,4 @@ MCP and UI.
   projection and accept offer, dashboard badges for unknown/stale/partial — fixture
   and fake HTTP only.
 - Not verified: live Gitea/GitHub against real credentials or branch-protection
-  shapes beyond the mocked paths; agentic `finding_count` parsing remains unknown.
+  shapes beyond the mocked paths; agentic comments outside the supported metadata and prose formats.

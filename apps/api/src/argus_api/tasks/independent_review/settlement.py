@@ -300,6 +300,14 @@ async def check_accept_reviewed(
         policy_path=policy_path,
     )
     if not allowed:
+        from argus_core.delivery import PrState
+
+        from argus_api.merge_queue_land import approved_on_forge
+
+        if seen.pr_state is PrState.MERGED and await approved_on_forge(
+            conn, parent, seen
+        ):
+            return
         raise ConflictError(
             f"independent review does not cover {seen.pr}"
             f" at {seen.head.sha if seen.head else 'unknown'}: {reason}",

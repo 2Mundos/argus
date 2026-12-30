@@ -9,13 +9,16 @@ the entry, so a crash or a timeout never merges twice and never verifies a merge
 import json
 import logging
 from dataclasses import dataclass
+from datetime import timedelta
 
 import aiosqlite
+from argus_core.delivery import Delivery, PrState
 from argus_core.settings import MergeQueueSetting
-from argus_core.tasks import Deliverable, TaskState
+from argus_core.tasks import Deliverable, Review, TaskState
 
 from argus_api import merge_queue as mq
 from argus_api.db import Database, Tx, ts
+from argus_api.decisions import store as decisions
 from argus_api.errors import ConflictError, ValidationFailedError
 from argus_api.merge_queue_forge import STATUS_CONTEXT, LandingForge, Pull
 from argus_api.settings import service as settings_svc
@@ -28,7 +31,6 @@ log = logging.getLogger(__name__)
 
 UNREAD = "the forge could not be read before the merge"
 MAX_MERGE_CALLS = 2
-_ENDED = (TaskState.SUCCEEDED, TaskState.FAILED, TaskState.CANCELLED)
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,80 @@ async def landing_of(
     )
 
 
+def forge_approver(setting: MergeQueueSetting, seen: Delivery) -> str | None:
+    evidence = seen.review
+    if (
+        setting.mode != "land"
+        or seen.pr_state != PrState.OPEN
+        or not seen.head
+        or not evidence
+        or evidence.sha != seen.head.sha
+        or evidence.changes_requested is not False
+        or seen.partial
+        or seen.stale
+    ):
+        return None
+    allowed = {name.lower() for name in setting.approvers}
+    return next(
+        (name for name in evidence.approved_by or [] if name.lower() in allowed), None
+    )
+
+
+async def approved_on_forge(
+    conn: aiosqlite.Connection, row: aiosqlite.Row, seen: Delivery | None
+) -> bool:
+    """A live alternative for dispatch, or proof of its successful landing for settlement."""
+    if (
+        row["deliverable"] != Deliverable.PR_MERGED
+        or not seen
+        or not seen.head
+        or not seen.head.sha
+        or seen.stale
+    ):
+        return False
+    if seen.pr_state == PrState.MERGED:
+        async with conn.execute(
+            "SELECT 1 FROM merge_queue_entries WHERE task_id = ? AND pr = ? AND head_sha = ?"
+            " AND forge_approver IS NOT NULL AND landed_sha IS NOT NULL AND reason IS NULL",
+            (row["id"], seen.pr, seen.head.sha.lower()),
+        ) as cur:
+            return await cur.fetchone() is not None
+    if not seen.review or not seen.review.approved_by:
+        return False
+    setting = (await settings_svc.merge_queues(conn)).get(row["project"])
+    return bool(
+        setting
+        and seen.base
+        and seen.base.ref == setting.base
+        and forge_approver(setting, seen)
+    )
+
+
+async def can_take_approval(
+    tx: Tx,
+    row: aiosqlite.Row,
+    seen: Delivery | None,
+) -> bool:
+    """When an approval can replace the need to find a model reviewer."""
+    if (
+        not seen
+        or seen.pr_state != PrState.OPEN
+        or not seen.head
+        or not seen.head.sha
+        or row["review"] != Review.NONE
+        or row["state"] != TaskState.IN_REVIEW
+        or not delivery._FULL_SHA.fullmatch(seen.head.sha)
+        or tx.now - seen.checked_at > timedelta(seconds=indep.FORGE_FRESH_S)
+        or not await approved_on_forge(tx.conn, row, seen)
+        or await indep.has_active_reviewer(tx.conn, row["id"])
+    ):
+        return False
+    task = await tasks_svc.get_task(tx.conn, row["id"])
+    return readiness.decide_merge(
+        task, await settings_svc.auto_merge_setting(tx.conn, task.project)
+    ).may_merge
+
+
 async def refusal(
     conn: aiosqlite.Connection, task_id: str, pr: str, head_sha: str
 ) -> tuple[str | None, bool]:
@@ -91,8 +167,24 @@ async def refusal(
     forge by one of the `approvers` lifts it) (3.2)."""
     row = await tasks_svc.task_row(conn, task_id)
     task = await tasks_svc.get_task(conn, task_id)
-    if task.state in _ENDED:
-        return "its task has ended", False
+    if (
+        task.state is not TaskState.IN_REVIEW
+        or row["block_reason"] != indep.AWAITING_FORGE
+        or row["archived_at"]
+        or row["review"] != Review.NONE
+        or row["kind"] == indep.CODE_REVIEW_KIND
+        or await decisions.open_ids(conn, "task", task_id)
+        or await indep.has_active_reviewer(conn, task_id)
+    ):
+        return "its task is no longer waiting for this merge", False
+    from argus_api.tasks import steward
+
+    repair = await steward.pending_repair(conn, task_id)
+    if repair and indep._same_sha(repair.get("head_sha"), head_sha):
+        return "a repair is pending", False
+    ref = await delivery.reference(conn, task)
+    if ref is None or ref.url != pr:
+        return "its task has another pull request", False
     grant = readiness.decide_merge(
         task, await settings_svc.auto_merge_setting(conn, task.project)
     )
@@ -233,7 +325,7 @@ class Lander:
     async def _requeue(self, tx: Tx, entry_id: int, reason: str) -> None:
         if entry := await _running(tx.conn, entry_id):
             await tx.conn.execute(
-                "UPDATE merge_queue_entries SET landing_base = NULL, landing_calls = 0"
+                "UPDATE merge_queue_entries SET landing_base = NULL, landing_calls = 0, forge_approver = NULL"
                 " WHERE id = ?",
                 (entry_id,),
             )
@@ -241,20 +333,97 @@ class Lander:
                 tx, entry, reason, infra_retries=entry["infra_retries"], interruptions=0
             )
 
+    async def _post(
+        self,
+        project: str,
+        ref: delivery.PrRef,
+        head: str,
+        verdict: mq.Verdict,
+        base: str | None,
+        sha: str | None,
+    ) -> bool:
+        return await self.forge.post_status(
+            project,
+            ref,
+            head,
+            passed=verdict == mq.Verdict.PASSED,
+            text=f"{verdict.value} when merged with {base}"
+            + (f" at {sha[:9]}" if sha else ""),
+        )
+
+    async def publish_pending(self, listed: dict[str, list[delivery.OpenPr]]) -> None:
+        """Retry only the last unpublished verdict of a still eligible head."""
+        eligible = {
+            (p, pr.ref.url, pr.head_sha): pr
+            for p, prs in listed.items()
+            for pr in prs
+            if not pr.draft and not pr.fork
+        }
+        async with (
+            self.db.read() as conn,
+            conn.execute(
+                "SELECT id FROM merge_queue_entries WHERE status_state = 'pending'"
+                " AND state = 'done' AND retried_by IS NULL"
+            ) as cur,
+        ):
+            pending = await cur.fetchall()
+        for row in pending:
+            async with (
+                self.db.read() as conn,
+                conn.execute(
+                    "SELECT * FROM merge_queue_entries WHERE id = ? AND retried_by IS NULL"
+                    " AND status_state = 'pending'",
+                    (row["id"],),
+                ) as cur,
+            ):
+                entry = await cur.fetchone()
+                if not entry:
+                    continue
+                project = entry["project"]
+                pr = eligible.get((project, entry["pr"], entry["head_sha"]))
+                setting = (await settings_svc.merge_queues(conn)).get(project)
+                if (
+                    not pr
+                    or not setting
+                    or setting.mode != "land"
+                    or pr.base_ref != setting.base
+                    or _changed(entry, entry["verified_base"], setting)
+                ):
+                    continue
+            if await self._post(
+                project,
+                pr.ref,
+                pr.head_sha,
+                mq.Verdict(entry["verdict"]),
+                setting.base,
+                entry["base_sha"],
+            ):
+                async with self.db.write() as tx:
+                    await tx.conn.execute(
+                        "UPDATE merge_queue_entries SET status_state = 'posted' WHERE id = ?",
+                        (entry["id"],),
+                    )
+                    await mq._event(tx, entry, "status_posted")
+
     async def conclude(self, job: mq.Job, outcome: mq.Outcome) -> None:
         async with self.db.write() as tx:
-            if await _landing(tx, job.project) is None:
+            entry = await _running(tx.conn, job.entry_id)
+            if entry is None:
+                return
+            setting = await _landing(tx, job.project)
+            if setting is None:
                 return await self._verified_only(tx, job.entry_id, outcome)
-        if outcome.verdict in (mq.Verdict.INFRA_ERROR, mq.Verdict.CANCELLED):
-            return await self._finish(job.entry_id, outcome)
-        passed = outcome.verdict is mq.Verdict.PASSED
-        posted = await self.forge.post_status(
+            if changed := _changed(entry, job.setting.base, setting):
+                return await self._requeue(tx, job.entry_id, changed)
+            if outcome.verdict in (mq.Verdict.INFRA_ERROR, mq.Verdict.CANCELLED):
+                return await mq.finish(tx, job.entry_id, outcome)
+        posted = await self._post(
             job.project,
             job.ref,
             job.head_sha,
-            passed=passed,
-            text=f"{outcome.verdict.value} when merged with {job.setting.base}"
-            + (f" at {outcome.base_sha[:9]}" if outcome.base_sha else ""),
+            outcome.verdict,
+            job.setting.base,
+            outcome.base_sha,
         )
         if not posted:
             log.warning("merge-queue: no status on entry %s", job.entry_id)
@@ -262,11 +431,15 @@ class Lander:
             entry = await _running(tx.conn, job.entry_id)
             if entry is None:
                 return
-            if not passed or entry["task_id"] is None:
+            if outcome.verdict != mq.Verdict.PASSED or entry["task_id"] is None:
+                await tx.conn.execute(
+                    "UPDATE merge_queue_entries SET status_state = ? WHERE id = ?",
+                    ("posted" if posted else "pending", job.entry_id),
+                )
                 return await mq.finish(tx, job.entry_id, outcome)
-        if not posted:  # `base` may require it, so a merge would only be refused
+        if not posted:
             return await self._unread(job, outcome)
-        await self._land(job, outcome, entry["task_id"])
+        await self._land(job, outcome)
 
     async def _verified_only(self, tx: Tx, entry_id: int, outcome: mq.Outcome) -> None:
         """The queue does not land (any more): the verdict stands, nothing is merged."""
@@ -294,7 +467,7 @@ class Lander:
             ),
         )
 
-    async def _land(self, job: mq.Job, outcome: mq.Outcome, task_id: str) -> None:
+    async def _land(self, job: mq.Job, outcome: mq.Outcome) -> None:
         """Everything the merge depends on, read again; the base last."""
         assert outcome.base_sha and outcome.tree_sha and job.setting.base
         pull = await self.forge.pull(job.project, job.ref)
@@ -305,11 +478,13 @@ class Lander:
             reason = "the pull request is closed or no longer eligible"
         elif pull.head_sha != job.head_sha:
             reason = "the pull request has a new head"
-        by_person = False
-        if reason is None:
-            by_person = await self._approved(job.project, job.ref, pull)
-            if by_person is None:
-                return await self._unread(job, outcome)
+        if reason:
+            return await self._finish(
+                job.entry_id, mq.Outcome(mq.Verdict.CANCELLED, reason=reason)
+            )
+        seen = await self.forge.gates(job.project, job.ref)
+        if seen is None:
+            return await self._unread(job, outcome)
         tip = await self.forge.tip(job.project, job.ref, job.setting.base)
         if tip is None:
             return await self._unread(job, outcome)
@@ -320,15 +495,6 @@ class Lander:
             setting = await _landing(tx, job.project)
             if setting is None:
                 return await self._verified_only(tx, job.entry_id, outcome)
-            if reason is None:
-                why, liftable = await refusal(
-                    tx.conn, task_id, job.ref.url, job.head_sha
-                )
-                if why and not (liftable and by_person):
-                    reason = f"the queue may not merge it: {why}"
-            if reason:
-                cancelled = mq.Outcome(mq.Verdict.CANCELLED, reason=reason)
-                return await mq.finish(tx, job.entry_id, cancelled)
             if job.project in await mq.halts(tx.conn):
                 return await self._requeue(tx, job.entry_id, mq.HALTED)
             if changed := _changed(entry, job.setting.base, setting):
@@ -340,26 +506,13 @@ class Lander:
                 "UPDATE merge_queue_entries SET landing_base = ? WHERE id = ?",
                 (setting.base, job.entry_id),
             )
-        await self._settle(job.entry_id, send=True, by_person=by_person)
+        await self._settle(job.entry_id, seen)
 
     async def settle(self, entry_id: int) -> None:
-        await self._settle(entry_id, send=False)
+        await self._settle(entry_id, None)
 
-    async def _approved(
-        self, project: str, ref: delivery.PrRef, pull: Pull
-    ) -> bool | None:
-        """Whether an approver of now approves the head; None when it was not read."""
-        async with self.db.read() as conn:
-            setting = (await settings_svc.merge_queues(conn)).get(project)
-        approvers = setting.approvers if setting else []
-        return await self.forge.approved(project, ref, pull, approvers)
-
-    async def _settle(
-        self, entry_id: int, *, send: bool, by_person: bool = False
-    ) -> None:
-        """Merge (when `send`) and read back. An open PR at the same head is sent once
-        more, if all that the first call needed still holds. When the forge does not
-        answer, the entry stays and the next poll asks."""
+    async def _settle(self, entry_id: int, seen: Delivery | None) -> None:
+        """With fresh gates, send once. On recovery read back before any further call."""
         status: int | None = None
         while True:
             async with self.db.read() as conn:
@@ -374,8 +527,8 @@ class Lander:
                 return await self._stopped(
                     entry, "a merge was sent, but the forge can no longer be read"
                 )
-            if send:
-                style = await self._may_send(entry_id, ref, by_person)
+            if seen is not None:
+                style = await self._may_send(entry_id, ref, seen)
                 if style is None:
                     return
                 status = await self.forge.merge(project, ref, entry["head_sha"], style)
@@ -383,34 +536,36 @@ class Lander:
             if pull is None:
                 return await self._wait(entry_id)
             if pull.state == "merged":
-                return await self._landed(entry, ref, pull.merge_sha, pull.head_sha)
+                async with self.db.read() as conn:
+                    sent = await _running(conn, entry_id)
+                if sent:
+                    await self._landed(sent, ref, pull.merge_sha, pull.head_sha)
+                return
             if pull.state == "closed" or pull.head_sha != entry["head_sha"]:
                 reason = "the pull request was closed or got a new head"
                 cancelled = mq.Outcome(mq.Verdict.CANCELLED, reason=reason)
                 return await self._finish(entry_id, cancelled)
-            if entry["landing_calls"] + send >= MAX_MERGE_CALLS:
+            if entry["landing_calls"] + (seen is not None) >= MAX_MERGE_CALLS:
                 break
             if _ineligible(pull, base):
                 reason = "the pull request is no longer eligible"
                 cancelled = mq.Outcome(mq.Verdict.CANCELLED, reason=reason)
                 return await self._finish(entry_id, cancelled)
-            approved = await self._approved(project, ref, pull)
-            if approved is None:
+            seen = await self.forge.gates(project, ref)
+            if seen is None:
                 return await self._wait(entry_id)
-            by_person = approved
             tip = await self.forge.tip(project, ref, base)
             if tip is None:
                 return await self._wait(entry_id)
             if tip != entry["base_sha"]:
                 return await self._again(entry_id, "the base moved")
-            send = True
         answer = f"HTTP {status}" if status else "no answer"
         async with self.db.write() as tx:
             await halt(tx, entry, f"the forge did not merge #{ref.number} ({answer})")
             await self._requeue(tx, entry_id, mq.HALTED)
 
     async def _may_send(
-        self, entry_id: int, ref: delivery.PrRef, by_person: bool
+        self, entry_id: int, ref: delivery.PrRef, seen: Delivery
     ) -> str | None:
         """The merge style, after the last look at everything Argus knows itself, right
         before each merge call; the call is counted here. None: it is not to be sent."""
@@ -428,15 +583,33 @@ class Lander:
             why, liftable = await refusal(
                 tx.conn, entry["task_id"], ref.url, entry["head_sha"]
             )
-            if why and not (liftable and by_person):
+            approver = forge_approver(setting, seen) if liftable else None
+            if approver:
+                why = None
+            policy = readiness.forge_review_policy(
+                await settings_svc.forge_agentic_review_required(
+                    tx.conn, entry["project"]
+                )
+            )
+            gate = readiness.pr_gate(
+                seen, policy, {*setting.forge_checks, STATUS_CONTEXT}
+            )
+            if (
+                not gate.ready
+                or gate.head_sha != entry["head_sha"]
+                or not seen.base
+                or seen.base.ref != setting.base
+            ):
+                why = ", ".join(gate.reasons) or "the pull request changed"
+            if why:
                 reason = f"the queue may not merge it: {why}"
                 cancelled = mq.Outcome(mq.Verdict.CANCELLED, reason=reason)
                 await mq.finish(tx, entry_id, cancelled)
                 return None
             await tx.conn.execute(
                 "UPDATE merge_queue_entries SET landing_calls = landing_calls + 1"
-                " WHERE id = ?",
-                (entry_id,),
+                ", forge_approver = ? WHERE id = ?",
+                (approver, entry_id),
             )
             return setting.merge_style
 
@@ -468,7 +641,9 @@ class Lander:
             )
             reason = f"#{ref.number} was merged {wrong}" if wrong else None
             await mq.close_stored(tx, entry, reason)
-            await mq._event(tx, entry, "landed", sha=sha)
+            await mq._event(
+                tx, entry, "landed", sha=sha, approver=entry["forge_approver"]
+            )
             if reason:
                 await halt(tx, entry, reason)
 

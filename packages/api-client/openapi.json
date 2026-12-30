@@ -9239,6 +9239,31 @@
             ],
             "title": "Agentic Finding Count"
           },
+          "approved_by": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approved By"
+          },
+          "changes_requested": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Changes Requested"
+          },
           "checked_at": {
             "anyOf": [
               {
@@ -22340,7 +22365,7 @@
         "type": "object"
       },
       "PrGate": {
-        "description": "What the PR readiness gate (`argus-task pr-ready`) would report, from the\ndelivery snapshot rather than a fresh forge read: CI reasons use its codes; the\nreview reason counts forge reviews on the head, not the agentic review comment.",
+        "description": "What the PR readiness gate (`argus-task pr-ready`) would report, from the\ndelivery snapshot. Landing requires the agentic report when configured.",
         "properties": {
           "approvals_for_head": {
             "anyOf": [

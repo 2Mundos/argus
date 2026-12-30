@@ -10,9 +10,11 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx2 as httpx
+from argus_core.delivery import Delivery, PrState
 
 from argus_api.merge_queue_credentials import landing_login
 from argus_api.secrets import SecretStore
+from argus_api.tasks import delivery, forge_review
 from argus_api.tasks.delivery import _FULL_SHA, PrRef, _repo_id, forge_client
 
 log = logging.getLogger(__name__)
@@ -20,8 +22,6 @@ log = logging.getLogger(__name__)
 STATUS_CONTEXT = "argus/merge-queue"
 READ_TIMEOUT_S = 15.0
 MERGE_TIMEOUT_S = 60.0
-PAGE = 50
-MAX_PAGES = 40
 
 
 @dataclass(frozen=True)
@@ -139,32 +139,28 @@ class LandingForge:
         allowed = {a.lower() for a in approvers} - {pull.author.lower()}
         if not allowed:
             return False
-        github = ref.provider == "github"
-        last: dict[str, bool] = {}
-        for page in range(1, MAX_PAGES + 1):
-            size = "per_page" if github else "limit"
-            items = await self._read(
-                project, ref, f"/pulls/{ref.number}/reviews?{size}={PAGE}&page={page}"
-            )
-            if not isinstance(items, list):
-                return None
-            if not items:  # a server may cap a page below what was asked
-                return any(last.values())
-            for item in items:
-                try:
-                    login, state = item["user"]["login"].lower(), item["state"]
-                    commit = item.get("commit_id")
-                except (AttributeError, KeyError, TypeError):
-                    return None
-                if login not in allowed:
-                    continue
-                if state in ("APPROVED", "REQUEST_CHANGES", "CHANGES_REQUESTED"):
-                    last[login] = (
-                        state == "APPROVED"
-                        and item.get("dismissed") is not True
-                        and _sha(commit) == pull.head_sha
-                    )
-        return None
+
+        async def read(path: str) -> Any:
+            return await self._read(project, ref, path)
+
+        items = await forge_review.pages(
+            read, f"/pulls/{ref.number}/reviews", ref.provider == "github"
+        )
+        facts = forge_review.reviews(items, pull.head_sha, pull.author)
+        return bool(allowed.intersection(facts.approved_by)) if facts else None
+
+    async def gates(self, project: str, ref: PrRef) -> Delivery | None:
+        """Uncached CI and review evidence with the queue's own credential."""
+        login = landing_login(self.secrets, project, ref.host)
+        checker = delivery.PrChecker(self.secrets, self.transport)
+        snap = await checker._fetch_all(ref, login, landing=True)
+        if (
+            snap.pr_state is PrState.UNKNOWN
+            or snap.partial
+            or snap.landing_reviews is None
+        ):
+            return None
+        return delivery.project_delivery(ref, snap)
 
     async def merge(
         self, project: str, ref: PrRef, head_sha: str, style: str

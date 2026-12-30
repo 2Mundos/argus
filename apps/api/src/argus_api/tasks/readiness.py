@@ -87,8 +87,7 @@ def forge_review_policy(required: bool) -> ForgeReview:
 
 class PrGate(BaseModel):
     """What the PR readiness gate (`argus-task pr-ready`) would report, from the
-    delivery snapshot rather than a fresh forge read: CI reasons use its codes; the
-    review reason counts forge reviews on the head, not the agentic review comment."""
+    delivery snapshot. Landing requires the agentic report when configured."""
 
     pr: str
     pr_state: PrState
@@ -135,7 +134,33 @@ def pr_gate(
         elif any(c.required and c.state is CheckState.SKIPPED for c in checks):
             # A required gate that did not run is not a pass.
             reasons.append("ci_required_skipped")
-        if review == "required" and not approvals:
+        if replaced is not None:
+            if delivery.required_gates and set(
+                delivery.required_gates.contexts
+            ).difference(replaced, (c.name for c in checks)):
+                reasons.append("ci_missing")
+            if {
+                "reviews",
+                "review_comments",
+                "truncated_reviews",
+                "required_gates",
+            } & set(delivery.partial):
+                reasons.append("review_unread")
+            evidence = delivery.review
+            if evidence and evidence.approved_by is not None:
+                approvals = len(evidence.approved_by)
+            if evidence and evidence.changes_requested:
+                reasons.append("changes_requested")
+            count = (
+                evidence.agentic_finding_count
+                if evidence and delivery.head and evidence.sha == delivery.head.sha
+                else None
+            )
+            if count:
+                reasons.append("review_findings")
+            elif review == "required" and count is None:
+                reasons.append("review_required")
+        elif review == "required" and not approvals:
             reasons.append("review_required")
         if delivery.merge and delivery.merge.mergeable is False:
             reasons.append("not_mergeable")

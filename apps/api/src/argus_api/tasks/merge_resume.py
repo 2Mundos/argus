@@ -129,7 +129,9 @@ async def resume_merge(
     allowed, why = await indep.merge_gate_status(
         tx.conn, parent, pr=seen.pr, head_sha=head.sha
     )
-    if not allowed:
+    if not allowed and not (
+        landing and await merge_queue_land.approved_on_forge(tx.conn, parent, seen)
+    ):
         await block(tx, task_id, why or "independent_review_required", actor)
         return False
     task = await tasks_svc.get_task(tx.conn, task_id)

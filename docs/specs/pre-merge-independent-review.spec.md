@@ -226,8 +226,11 @@ not itself a `code_review` child), `deliverable.check_complete` does not require
 
 Argus merges only through its [merge queue](merge-queue.spec.md) 3.8, in a project whose
 queue is in `land`. There `dispatch_merge` asks the queue under the same conditions below,
-no worker is requeued, and the checks the queue replaces are not looked at. Everywhere else
-a worker merges, as this section describes.
+no worker is requeued, and the checks the queue replaces are not looked at. A permitted
+person's approval of the exact head can also dispatch a landing under merge queue
+3.2. That approval is confined to the
+queue and must still be present at merge time. Everywhere else a worker merges, as
+this section describes.
 
 After an approval, `delivery_dispatch.settle_after_approval` is
 the one entry that settles an approved parent, whoever observed the approval: the

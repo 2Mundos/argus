@@ -8143,6 +8143,10 @@ export interface components {
         DeliveryReviewEvidence: {
             /** Agentic Finding Count */
             agentic_finding_count?: number | null;
+            /** Approved By */
+            approved_by?: string[] | null;
+            /** Changes Requested */
+            changes_requested?: boolean | null;
             /** Checked At */
             checked_at?: string | null;
             /** Forge Review Count */
@@ -12981,8 +12985,7 @@ export interface components {
         /**
          * PrGate
          * @description What the PR readiness gate (`argus-task pr-ready`) would report, from the
-         *     delivery snapshot rather than a fresh forge read: CI reasons use its codes; the
-         *     review reason counts forge reviews on the head, not the agentic review comment.
+         *     delivery snapshot. Landing requires the agentic report when configured.
          */
         PrGate: {
             /** Approvals For Head */

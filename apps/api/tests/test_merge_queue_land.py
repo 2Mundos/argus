@@ -22,7 +22,8 @@ from argus_api.merge_queue_forge import LandingForge, Pull
 from argus_api.secrets import MemorySecretStore
 from argus_api.settings import service as settings_svc
 from argus_api.tasks import independent_review as indep
-from argus_api.tasks import merge_resume, readiness, service, steward
+from argus_api.tasks import merge_resume, readiness, review_settle, service, steward
+from argus_api.tasks.deliverable import ForgeRead
 from argus_api.tasks.delivery import OpenPr, PrRef, combine_checks
 from argus_core.delivery import (
     CheckState,
@@ -35,7 +36,7 @@ from argus_core.delivery import (
 )
 from argus_core.tasks import TaskCreate
 from test_merge_queue import SHADOW, Verifier, configure, give
-from test_review_settle import Forge, events, execution, sweep_one
+from test_review_settle import POLICY, SETTING, Forge, events, execution, sweep_one
 from test_review_settle import forge_now as _forge_now
 
 forge_now = _forge_now
@@ -61,6 +62,8 @@ class Gitea:
         self.calls: list[dict[str, Any]] = []
         self.statuses: list[tuple[str, str]] = []
         self.reviews: list[dict[str, Any]] = []
+        self.comments: list[dict[str, Any]] = []
+        self.checks: list[dict[str, Any]] = []
         self.head_repo = 1
         self.down: set[str] = set()  # path parts that answer 502
 
@@ -86,7 +89,13 @@ class Gitea:
         if path == "/pulls/1/reviews":
             first = request.url.params["page"] == "1"
             return httpx.Response(200, json=self.reviews if first else [])
+        if path == "/issues/1/comments":
+            return httpx.Response(
+                200, json=self.comments if request.url.params["page"] == "1" else []
+            )
         found = {
+            f"/commits/{self.head}/statuses": self.checks,
+            "/branch_protections/main": {},
             "/pulls/1": {
                 "state": self.state,
                 "merged": self.merged,
@@ -131,12 +140,12 @@ class World:
         self.restart()
 
     def restart(self) -> None:
-        forge = LandingForge(self.secrets, httpx.MockTransport(self.gitea))
+        self.forge = LandingForge(self.secrets, httpx.MockTransport(self.gitea))
         self.queue = mq.MergeQueue(
             self.db,
             self.gitea,  # ty: ignore[invalid-argument-type]
             self.verifier,
-            lander=land.Lander(self.db, forge),
+            lander=land.Lander(self.db, self.forge),
         )
 
     async def setting(self, value: dict[str, Any]) -> None:
@@ -193,7 +202,7 @@ async def world(db: Database) -> World:
         )
         await tx.conn.execute(
             "UPDATE tasks SET deliverable = 'pr_merged', state = 'in_review',"
-            " progress_message = ?, delivery_forge = ? WHERE id = ?",
+            " block_reason = 'awaiting_forge', progress_message = ?, delivery_forge = ? WHERE id = ?",
             (REF.url, json.dumps({"pr": REF.url}), made.id),
         )
     world.task = made.id
@@ -313,7 +322,7 @@ async def test_merge_calls_are_counted_across_polls_and_restarts(world: World) -
     assert (await world.entry(entry_id)).landed_sha == MERGE
 
 
-@pytest.mark.parametrize("revoked", ["authorization", "review", "fork"])
+@pytest.mark.parametrize("revoked", ["authorization", "review", "fork", "ci"])
 async def test_a_second_merge_call_needs_everything_the_first_did(
     world: World, revoked: str
 ) -> None:
@@ -322,6 +331,8 @@ async def test_a_second_merge_call_needs_everything_the_first_did(
         await world.put("delivery.auto_merge", False)
     elif revoked == "review":
         await world.put("review.independent", REVIEW_ON)
+    elif revoked == "ci":
+        world.gitea.checks = [{"context": "other", "status": "failure"}]
     else:
         world.gitea.head_repo = 2
     await world.poll()
@@ -353,6 +364,7 @@ async def test_an_entry_running_when_landing_starts_can_land(
     assert world.queue._running
     await world.queue._running[1]
     if changed:
+        assert world.gitea.statuses == []
         assert (await world.entry(entry_id)).state == "waiting"
         assert world.gitea.calls == []
         assert await world.give(PASSED) == entry_id
@@ -866,3 +878,160 @@ async def test_landing_needs_no_reason_once_shadow_has_shown_enough(
         ).unmet == []
         await switch.turn_on(tx, "demo", settings, world.secrets, None, "admin:test")
     assert (await world.page()).mode == "land"
+
+
+async def test_steward_repair_retires_the_merge_request(
+    approved: World, clock: FakeClock, forge_now: Forge
+) -> None:
+    await sweep_one(approved.db, approved.task)
+    forge_now.current = forge_read(clock, other=CheckState.FAILURE)
+    await sweep_one(approved.db, approved.task)
+    assert (await task_row(approved))["state"] == "ready"
+    entry = await approved.give(PASSED)
+    assert (await approved.entry(entry)).verdict == "cancelled"
+    assert not approved.gitea.calls
+
+
+@pytest.mark.parametrize("block", ["changes", "findings", "missing", "partial", "ci"])
+async def test_landing_checks_the_forge_again(world: World, block: str) -> None:
+    await world.request()
+    if block == "changes":
+        world.gitea.reviews = [review("CHANGES_REQUESTED")]
+    elif block == "findings":
+        world.gitea.comments = [{"body": f"Agentic review for head {HEAD}: 2 findings"}]
+    elif block == "missing":
+        await world.put("review.forge_agentic", True)
+        world.gitea.reviews = [review("APPROVED")]
+        world.gitea.comments = [
+            {"body": f"Agentic review for head {HEAD[:7]}: 0 findings"}
+        ]
+    elif block == "partial":
+        world.gitea.down.add("/comments")
+    else:
+        world.gitea.checks = [{"context": "other", "status": "pending"}]
+    await world.give(PASSED)
+    assert not world.gitea.calls
+
+
+async def test_current_clean_agentic_report_allows_landing(world: World) -> None:
+    await world.put("review.forge_agentic", True)
+    world.gitea.comments = [
+        {"body": f"Agentic review for head {HEAD}: 2 findings", "id": 1},
+        {"body": f"Agentic review for head {HEAD}: 0 findings", "id": 2},
+    ]
+    await world.request()
+    await world.give(PASSED)
+    assert world.gitea.calls
+
+
+async def test_operator_cancel_before_conclusion_posts_nothing(world: World) -> None:
+    entry = await world.request()
+    await world.queue.start_next()
+    _, result = await world.verifier.jobs.get()
+    async with world.db.write() as tx:
+        await mq.cancel(tx, await view._row(tx.conn, "demo", entry), "admin:test")
+    result.set_result(PASSED)
+    assert world.queue._running
+    await world.queue._running[1]
+    assert not world.gitea.statuses and not world.gitea.calls
+
+
+async def test_human_tier_gets_a_status_without_a_merge(world: World) -> None:
+    await world.put("review.independent", REVIEW_ON)
+    await world.put(
+        "review.policy", {"mode": "enforce", "default": "human", "rules": []}
+    )
+    await say(world, "review.policy_evaluated", pr=REF.url, head_sha=HEAD, tier="human")
+    await world.poll()
+    entry = await world.entry(await world.give(PASSED))
+    assert entry.pr == REF.url and entry.task_id is None
+    assert world.gitea.statuses == [(HEAD, "success")] and not world.gitea.calls
+
+
+async def test_shadow_observation_gets_a_status_after_promotion(world: World) -> None:
+    await world.setting(SHADOW)
+    await world.poll()
+    await world.give(PASSED)
+    old = await world.give(PASSED)
+    await world.setting(LAND)
+    await world.poll()
+    (queued,) = (await world.page()).active
+    assert queued.pr_number == 2 and queued.id > old
+    await world.give(PASSED)
+    await world.poll()
+    assert not (await world.page()).active
+    assert world.gitea.statuses == [(HEAD, "success")]
+
+
+async def test_retry_publication_after_restart_without_rerunning_checks(
+    world: World,
+) -> None:
+    await world.poll()
+    world.gitea.down.add("/statuses")
+    entry = await world.give(PASSED)
+    world.restart()
+    world.gitea.down.clear()
+    await world.poll()
+    await world.poll()
+    assert world.gitea.statuses == [(HEAD, "success")]
+    assert (await world.entry(entry)).verdict == "passed"
+    assert not (await world.page()).active
+
+
+async def test_forge_approval_dispatches_and_settles_without_model_approval(
+    world: World, clock: FakeClock, forge_now: Forge
+) -> None:
+    await world.put("review.independent", REVIEW_ON)
+    await world.put("review.acceptance", False)
+    await world.setting({**LAND, "approvers": ["ana"]})
+    async with world.db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE tasks SET review = 'none' WHERE id = ?", (world.task,)
+        )
+        parent = await service.task_row(tx.conn, world.task)
+        await indep._block(tx, parent, indep.NO_INDEPENDENT_REVIEWER, "system")
+        await indep._manual_unless_escalating(
+            tx, parent, indep.NO_INDEPENDENT_REVIEWER, "system"
+        )
+    async with world.db.read() as conn:
+        assert world.task in await review_settle.candidates(conn)
+    world.gitea.reviews = [review("APPROVED")]
+    forge_now.current = await world.forge.gates("demo", REF)
+    await sweep_one(world.db, world.task)
+    (queued,) = (await world.page()).active
+    assert queued.task_id == world.task
+    await world.give(PASSED)
+    assert world.gitea.calls
+    forge_now.current = forge_read(clock, merged=True)
+    assert await sweep_one(world.db, world.task)
+    assert (await task_row(world))["state"] == "succeeded"
+
+
+async def test_person_already_approved_before_reviewer_selection(
+    world: World, forge_now: Forge
+) -> None:
+    await world.put("review.independent", REVIEW_ON)
+    await world.setting({**LAND, "approvers": ["ana"]})
+    world.gitea.reviews = [review("APPROVED")]
+    forge_now.current = await world.forge.gates("demo", REF)
+    async with world.db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE tasks SET block_reason = NULL WHERE id = ?", (world.task,)
+        )
+        await indep.spawn_reviewer(
+            tx,
+            await service.task_row(tx.conn, world.task),
+            pr=REF.url,
+            head_sha=HEAD,
+            actor="system",
+            setting=SETTING,
+            policy=POLICY,
+            forge=ForgeRead(forge_now.current),
+        )
+    assert (await task_row(world))["block_reason"] == indep.AWAITING_FORGE
+    await sweep_one(world.db, world.task)
+    (queued,) = (await world.page()).active
+    world.gitea.reviews = []
+    await world.give(PASSED)
+    assert (await world.entry(queued.id)).verdict == "cancelled"
+    assert not world.gitea.calls
