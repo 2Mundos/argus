@@ -762,6 +762,8 @@ export function buildCommand(
           "--workspace",
           cwd,
           "--trust",
+          // It would unpack its newest release (over 500 MB) into HOME, a small tmpfs.
+          "--disable-auto-update",
           // After the final turn the CLI waits for running background shells before it prints
           // its result; without a bound a forgotten `sleep`/server holds the run open.
           "--background-shell-timeout",

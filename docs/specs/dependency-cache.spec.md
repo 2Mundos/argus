@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2026-12-25
+updated: 2026-12-30
 ---
 
 # Dependency download cache for native workers
@@ -499,8 +499,11 @@ could no longer even open its pull request.
 
 Each attempt therefore gets one disk-backed directory,
 `<store>/scratch/<instance>/<container>-tmp/`, mounted read-write at
-`/tmp/argus-scratch`. It holds `TMPDIR`, `XDG_CACHE_HOME`, `UV_CACHE_DIR` and
-`npm_config_cache` (`wiring.SCRATCH_ENV`). A prepared or private cache of this spec wins
+`/tmp/argus-scratch`. It holds `TMPDIR`, `XDG_CACHE_HOME`, `UV_CACHE_DIR`,
+`npm_config_cache` and `npm_config_store_dir` (`wiring.SCRATCH_ENV`). The last one is
+pnpm's store, which is otherwise in `HOME`. The Cursor CLI runs with
+`--disable-auto-update`: it otherwise unpacks its newest release, over 500 MB, into `HOME`,
+and the run ends with a full disk. A prepared or private cache of this spec wins
 over the default of the same variable, in the container's environment and in every
 engine's `docker exec`.
 

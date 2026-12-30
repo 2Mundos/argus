@@ -607,6 +607,7 @@ test("commands are non-interactive, scoped to the cwd, and read-only on request"
   const junk = buildCommand("agent", { cwd: "/w" }, { ARGUS_AGENT_BG_SHELL_TIMEOUT_S: "-5" });
   assert.equal(junk.args[junk.args.indexOf("--background-shell-timeout") + 1], "120");
   assert.ok(agentWrite.args.includes("--trust"));
+  assert.ok(agentWrite.args.includes("--disable-auto-update"));
   assert.ok(agentWrite.args.includes("--force"));
   assert.equal(agentWrite.args.indexOf("--trust"), agentWrite.args.indexOf("--workspace") + 2);
   assert.equal(agentWrite.args.includes("--mode"), false);
