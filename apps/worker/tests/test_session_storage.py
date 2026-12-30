@@ -99,7 +99,8 @@ async def test_tmpdir_and_caches_live_in_a_private_disk_scratch(tmp_path: Path) 
     assert "/tmp:rw,nosuid,size=64m" in args
     assert session.ctx is not None
     env = base_env(session.ctx.proxy)  # what every engine's exec gets
-    for key in ("TMPDIR", "XDG_CACHE_HOME", "UV_CACHE_DIR", "npm_config_cache"):
+    caches = ("XDG_CACHE_HOME", "UV_CACHE_DIR", "npm_config_cache")
+    for key in ("TMPDIR", *caches, "npm_config_store_dir"):
         assert env[key].startswith(f"{SCRATCH}/")
         assert f"{key}={env[key]}" in args  # and any other exec in the container
     assert env["HOME"] == "/tmp/argus-home"  # lease tokens stay in memory

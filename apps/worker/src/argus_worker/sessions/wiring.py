@@ -41,6 +41,8 @@ SCRATCH_ENV = {
     "XDG_CACHE_HOME": f"{SCRATCH}/cache",
     "UV_CACHE_DIR": f"{SCRATCH}/cache/uv",
     "npm_config_cache": f"{SCRATCH}/cache/npm",
+    # pnpm keeps its packages under XDG_DATA_HOME by default, so in HOME.
+    "npm_config_store_dir": f"{SCRATCH}/cache/pnpm-store",
 }
 
 CLAUDE_SENTINEL = "sk-ant-oat01-ARGUS-SENTINEL-not-a-credential"

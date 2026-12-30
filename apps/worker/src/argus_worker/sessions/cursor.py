@@ -43,6 +43,8 @@ class CursorEngine:
             "--workspace",
             run.workdir,
             "--trust",
+            # It would unpack its newest release (over 500 MB) into HOME, a small tmpfs.
+            "--disable-auto-update",
             "--background-shell-timeout",
             str(BACKGROUND_SHELL_TIMEOUT_S),
             "--force",

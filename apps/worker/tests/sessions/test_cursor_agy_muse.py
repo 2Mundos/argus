@@ -79,6 +79,7 @@ def test_cursor_engine_command_and_parse() -> None:
         "--workspace",
         "/ws/inst-1",
         "--trust",
+        "--disable-auto-update",
         "--background-shell-timeout",
         "30",
         "--force",
