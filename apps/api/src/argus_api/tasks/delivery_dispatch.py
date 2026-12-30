@@ -303,7 +303,11 @@ async def _review_handoff(
         actor=actor,
         forge=forge,
     )
-    return child is not None or row["block_reason"] is not None
+    if child is not None:
+        return True
+    # A forge approval can move the parent to awaiting_forge without a child.
+    current = await _row_fresh(tx.conn, row["id"])
+    return current is not None and current["block_reason"] is not None
 
 
 async def _merge_dispatch(
@@ -318,6 +322,11 @@ async def _merge_dispatch(
     if row["state"] != TaskState.IN_REVIEW.value:
         return False
     approved_pr, approved_head = await indep.reviewed_approval_of(tx.conn, row["id"])
+    if not approved_head and forge is not None:
+        from argus_api.merge_queue_land import approved_on_forge
+
+        if await approved_on_forge(tx.conn, row, forge.delivery):
+            approved_pr, approved_head = identity.pr, identity.head_sha
     if not approved_head or not indep._same_sha(approved_head, identity.head_sha):
         return False
     if approved_pr and not indep._same_pr(approved_pr, identity.pr):

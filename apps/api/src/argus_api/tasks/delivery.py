@@ -57,12 +57,13 @@ from argus_core.goals import (
     SPEC_STATUS_CONCURRENCY,
     SPEC_STATUS_MAX_TOTAL_BYTES,
 )
-from argus_core.tasks import Task, TaskState
+from argus_core.tasks import Deliverable, Task, TaskState
 
 from argus_api.db import utcnow
 from argus_api.fleet import service as fleet
 from argus_api.goals.markdown import is_status_document
 from argus_api.secrets import SecretStore, ref_name
+from argus_api.tasks import forge_review
 
 log = logging.getLogger(__name__)
 
@@ -143,6 +144,8 @@ class ForgeSnapshot:
     checks: list[DeliveryCheck] = field(default_factory=list)
     checks_combined: CheckState = CheckState.UNKNOWN
     required_contexts: list[str] | None = None  # None = unknown
+    landing_reviews: forge_review.Reviews | None = None
+    agentic_findings: int | None = None
     forge_review_count: int | None = None
     forge_reviews_for_head: int | None = None
     partial: list[str] = field(default_factory=list)
@@ -1008,7 +1011,7 @@ class PrChecker:
         return None, reason
 
     async def _fetch_all(
-        self, ref: PrRef, login: tuple[str, str] | None
+        self, ref: PrRef, login: tuple[str, str] | None, *, landing: bool = False
     ) -> ForgeSnapshot:
         checked_at = utcnow()
         if login is None:
@@ -1052,9 +1055,41 @@ class PrChecker:
                 await self._fill_required(
                     client, base, headers, basic, ref, snap, partial, deadline
                 )
-                await self._fill_reviews(
-                    client, base, headers, basic, ref, head, snap, partial, deadline
-                )
+                if landing:
+
+                    async def read(path: str) -> Any:
+                        response = await self._get(
+                            client, base + path, headers, basic, deadline
+                        )
+                        return (
+                            response.json()
+                            if response is not None and response.status_code == 200
+                            else None
+                        )
+
+                    github = ref.provider == "github"
+                    author = (body.get("user") or {}).get("login")
+                    items = await forge_review.pages(
+                        read, f"/pulls/{ref.number}/reviews", github
+                    )
+                    if isinstance(author, str) and author:
+                        snap.landing_reviews = forge_review.reviews(items, head, author)
+                    if snap.landing_reviews is None:
+                        partial.append("reviews")
+                    else:
+                        snap.forge_review_count = snap.landing_reviews.total
+                        snap.forge_reviews_for_head = snap.landing_reviews.for_head
+                    comments = await forge_review.pages(
+                        read, f"/issues/{ref.number}/comments", github
+                    )
+                    if comments is None:
+                        partial.append("review_comments")
+                    else:
+                        snap.agentic_findings = forge_review.findings(comments, head)
+                else:
+                    await self._fill_reviews(
+                        client, base, headers, basic, ref, head, snap, partial, deadline
+                    )
                 snap.partial = partial
                 # Incomplete Gitea status history (truncated_checks) never projects success.
                 if (ref.provider != "github" and "truncated_checks" in partial) or (
@@ -1792,6 +1827,10 @@ class PrChecker:
         if not isinstance(raw_items, list):
             partial.append("statuses")
             return
+        if isinstance(data.get("total_count"), int) and data["total_count"] > len(
+            raw_items
+        ):
+            partial.append("truncated_checks")
         # Latest per context (combined endpoint already collapses; last-wins retained).
         latest: dict[str, dict[str, Any]] = {}
         for item in raw_items:
@@ -1936,6 +1975,8 @@ class PrChecker:
         if not isinstance(runs, list):
             partial.append("check_runs")
             return
+        if isinstance(data.get("total_count"), int) and data["total_count"] > len(runs):
+            partial.append("truncated_checks")
         # Latest per name.
         latest: dict[str, dict[str, Any]] = {}
         for run in runs:
@@ -2239,7 +2280,19 @@ async def delivery_of(
     ref = await reference(conn, task)
     if ref is None:
         return None
-    snap = await checker.snapshot(conn, ref, fresh=fresh)
+    from argus_api.settings import service as settings_svc
+
+    queue = (
+        (await settings_svc.merge_queues(conn)).get(task.project)
+        if task.deliverable is Deliverable.PR_MERGED
+        else None
+    )
+    if queue and queue.mode == "land":
+        snap = await checker._fetch_all(
+            ref, await checker.login(conn, ref), landing=True
+        )
+    else:
+        snap = await checker.snapshot(conn, ref, fresh=fresh)
     bound = orchestrator_bound(task, ref, snap)
     follow_up = bound and await follow_up_bound(conn, task, ref, snap)
     if (
@@ -2267,6 +2320,32 @@ async def delivery_of(
     if forge_head and any(c.sha != forge_head for c in snap.checks):
         stale = True
 
+    return project_delivery(
+        ref,
+        snap,
+        task=task,
+        reported=reported,
+        stale=stale,
+        offer=offer,
+        blocked=blocked,
+        independent=await _independent_review(conn, task),
+    )
+
+
+def project_delivery(
+    ref: PrRef,
+    snap: ForgeSnapshot,
+    *,
+    task: Task | None = None,
+    reported: str | None = None,
+    stale: bool = False,
+    offer: str | None = None,
+    blocked: AcceptBlocked | None = None,
+    independent: IndependentReviewSummary | None = None,
+) -> Delivery:
+    """The same readiness facts for a task read and the landing credential's final read."""
+    forge_head = snap.head_sha
+    merged = snap.pr_state is PrState.MERGED
     checked_at = snap.checked_at
     head = ShaFact(
         sha=forge_head or reported,
@@ -2303,12 +2382,15 @@ async def delivery_of(
         if snap.required_contexts is not None
         else None
     )
-    independent = await _independent_review(conn, task)
     review = DeliveryReviewEvidence(
         independent=independent,
         forge_review_count=snap.forge_review_count,
         forge_reviews_for_head=snap.forge_reviews_for_head,
-        agentic_finding_count=None,  # unknown; never invent zero
+        agentic_finding_count=snap.agentic_findings,
+        approved_by=snap.landing_reviews.approved_by if snap.landing_reviews else None,
+        changes_requested=snap.landing_reviews.changes_requested
+        if snap.landing_reviews
+        else None,
         sha=forge_head,
         source=(
             FactOrigin.FORGE
@@ -2336,7 +2418,9 @@ async def delivery_of(
         flags=[MERGED_PENDING_REVIEW] if merged else [],
         accept_decision_id=offer,
         accept_blocked=blocked,
-        task=DeliveryTask(id=task.id, state=task.state.value, project=task.project),
+        task=DeliveryTask(id=task.id, state=task.state.value, project=task.project)
+        if task
+        else None,
         head=head,
         base=base,
         merge=merge,
@@ -2344,12 +2428,14 @@ async def delivery_of(
         checks_combined=snap.checks_combined,
         required_gates=required,
         review=review,
-        checklist=_checklist(task),
+        checklist=_checklist(task) if task else None,
         authorization=DeliveryAuthorization(
             allow_merge=allow_merge_from_input(task),
             accept_decision_id=offer,
             accept_blocked=blocked,
-        ),
+        )
+        if task
+        else None,
         stale=stale,
         partial=list(snap.partial),
         disclosures=disclosures,

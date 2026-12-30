@@ -131,6 +131,8 @@ class DeliveryReviewEvidence(BaseModel):
     independent: IndependentReviewSummary | None = None
     forge_review_count: int | None = None
     forge_reviews_for_head: int | None = None
+    approved_by: list[str] | None = None  # full-head, non-author forge approvals
+    changes_requested: bool | None = None
     agentic_finding_count: int | None = None  # null = unknown; never invent 0
     sha: str | None = None
     source: FactOrigin = FactOrigin.UNKNOWN

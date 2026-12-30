@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-23
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Merge queue: verify the merged result, then land it
@@ -127,19 +127,23 @@ repository the forge does not name counts as a fork. PRs from forks keep the for
 - It is on: the exact PR and full 40-character head SHA needs `review.independent_passed`,
   `review.policy_skipped`, or a permitted person's forge approval (below). A waiver is not
   approval. A head in the `human` tier ([review policy](review-policy.spec.md)) is never
-  landed: after its review a person merges it. `radar` lands this way, with a reviewer of
-  another model (decided 2026-12-29).
+  landed. It enters for verification alone so a person can merge it with the required
+  status. `radar` requires independent review by another model (decided 2026-12-29).
 - It is `off`: none. The passed checks decide, as `merge_gate_status`
   (`apps/api/src/argus_api/tasks/independent_review/settlement.py`) already lets a worker
   merge today. Nobody but the author has then approved the code; a project that wants more
   turns the review on (decided 2026-12-29).
 
-A permitted person's forge approval is read with a dedicated paginated review list,
-not the existing reader in `tasks/delivery.py`. That reader counts every review
-including comments, caps at 20 (`REVIEW_CAP`), and matches the head by a 7-character
-prefix. The queue pages until the list ends, keeps a review only when its state is
-`APPROVED`, its `commit_id` equals the full head SHA, and its author login is in
-`approvers` and is not the PR author.
+For landing, the [task delivery reader](task-delivery.spec.md) pages through all
+reviews and keeps the latest decisive review per login. A person's approval counts
+only when its state is `APPROVED`, its `commit_id` equals the full head SHA, and
+the reviewer is in `approvers` and did not author the PR.
+
+An eligible forge approval can initiate dispatch without a model approval. It can
+satisfy an automatic prompt for a missing or failed reviewer. It never supersedes an
+active reviewer, a human-tier decision, an explicit request for manual review or a
+repair. The queue checks the approval again before each merge call. Only a confirmed
+landing can carry that approval into acceptance. Worker merges still need their own grant.
 
 Argus finds PRs by polling, with the project's forge integration and the read budgets
 of [task delivery](task-delivery.spec.md) 3.2. The queue loop lists open PRs at most
@@ -344,8 +348,13 @@ Not to be turned on before 3.7 is met, or before a recorded override (3.7).
 authorization (`readiness.decide_merge`). The same head asked again is the same entry; a
 new head needs a new request. The merge gate (`readiness.pr_gate`) looks at neither the
 `forge_checks` nor the queue's own status, which exists only after the queue was asked. Every
-other check on the head and the forge's agentic review still come first. The names in
-`forge_checks` are the forge's own, character for character.
+other check on the head and the forge's agentic review still come first. Before
+each merge attempt the queue repeats that gate from a fresh read,
+including outstanding change requests and the latest agentic comment for the full head.
+Findings always block. A required agentic review must report zero findings. An incomplete
+read cannot authorize a merge. The task must still be in review for that PR, without a
+pending decision or repair. The names in `forge_checks` are the forge's own,
+character for character.
 
 - **With independent review on**, `delivery_dispatch.dispatch_merge` asks right after the
   approval, instead of requeueing a worker only to merge, and records
@@ -421,6 +430,13 @@ every PR it verifies, with the landing credential. The forge requires that statu
 in place of `forge_checks`; an admin makes that change on the forge. It comes from PRs that
 a person merges too, so they are not left without a required check. A status says the head
 passed on the base of that moment; only a landing by the queue guarantees the base.
+
+Before publishing, the queue checks that the entry is still running with the same base
+branch and checks. A changed configuration requires another verification. An eligible
+open head that finished in shadow is verified again on promotion. If a status write fails,
+the queue remembers the unpublished verdict and retries publication on subsequent polls
+while that head is still eligible and current. A requested merge still requires a successful
+status write. A write already sent can finish after cancellation.
 
 **Forge CI** may then skip the `forge_checks` jobs on pull requests. A nightly full run on
 `base` stays on the forge, as an independent check of the queue. Docker-dependent jobs stay

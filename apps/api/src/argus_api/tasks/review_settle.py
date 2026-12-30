@@ -14,12 +14,19 @@ import logging
 import time
 
 import aiosqlite
-from argus_core.decisions import REVIEW_OPTIONS, Audience, DecisionKind
+from argus_core.decisions import (
+    REVIEW_FAILED_GATE,
+    REVIEW_OPTIONS,
+    Audience,
+    DecisionKind,
+)
+from argus_core.delivery import PrState
 from argus_core.tasks import Review
 
 from argus_api.db import Database
 from argus_api.decisions import store as decisions
 from argus_api.ops import LoopStats
+from argus_api.settings import service as settings_svc
 from argus_api.tasks import (
     delivery,
     delivery_dispatch,
@@ -42,17 +49,43 @@ BACKOFF_S = (60.0, 900.0)  # first retry delay, cap (doubles per unchanged pass)
 async def candidates(conn: aiosqlite.Connection) -> list[str]:
     async with conn.execute(
         "SELECT id FROM tasks WHERE state = 'in_review' AND archived_at IS NULL"
-        " AND block_reason IN (?, ?, ?) ORDER BY updated_at, id LIMIT 200",
-        (indep.AWAITING_FORGE, *pr_open.RETRY),
+        " AND (block_reason IN (?, ?, ?) OR (block_reason IN (?, ?)"
+        " AND deliverable = 'pr_merged' AND review = 'none' AND project IN ("
+        " SELECT scope FROM settings WHERE key = ? AND json_extract(value, '$.mode') = 'land'"
+        " AND json_array_length(value, '$.approvers') > 0))) ORDER BY updated_at, id LIMIT 200",
+        (
+            indep.AWAITING_FORGE,
+            *pr_open.RETRY,
+            indep.NO_INDEPENDENT_REVIEWER,
+            indep.REVIEW_FAILED,
+            settings_svc.MERGE_QUEUE_KEY,
+        ),
     ) as cur:
         return [r[0] for r in await cur.fetchall()]
 
 
+async def _reviewer_unavailable(conn: aiosqlite.Connection, row: aiosqlite.Row) -> bool:
+    """Only the automatic missing-reviewer prompt can become moot on forge approval."""
+    if row["block_reason"] not in (indep.NO_INDEPENDENT_REVIEWER, indep.REVIEW_FAILED):
+        return False
+    ids = await decisions.open_ids(conn, "task", row["id"])
+    if len(ids) != 1 or await indep.has_active_reviewer(conn, row["id"]):
+        return False
+    decision = await decisions.get(conn, ids[0])
+    return (
+        decision.kind == DecisionKind.REVIEW
+        and (decision.payload or {}).get("gate") == REVIEW_FAILED_GATE
+    )
+
+
 async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -> bool:
     """Settle one waiting parent from a fresh forge read; True when it succeeded."""
+    from argus_api.merge_queue_land import approved_on_forge, can_take_approval
+
     async with db.read() as conn:
         row = await tasks.task_row(conn, task_id)
-        if row["block_reason"] != indep.AWAITING_FORGE:
+        unavailable = await _reviewer_unavailable(conn, row)
+        if row["block_reason"] != indep.AWAITING_FORGE and not unavailable:
             return False
         reviewed_pr, reviewed = await indep.reviewed_approval_of(conn, task_id)
         forge = None
@@ -61,8 +94,11 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
         if (
             await indep.settles_alone(conn, row)
             or await indep.merge_continuation_due(conn, row)
-        ) and not await decisions.open_ids(
-            conn, "task", task_id, (DecisionKind.REVIEW,)
+        ) and (
+            unavailable
+            or not await decisions.open_ids(
+                conn, "task", task_id, (DecisionKind.REVIEW,)
+            )
         ):
             task = await tasks.get_task(conn, task_id)
             forge = await review_policy.with_files(
@@ -73,10 +109,38 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
             )
     async with db.write() as tx:
         row = await tasks.task_row(tx.conn, task_id)
-        if row["state"] != "in_review" or row["block_reason"] != indep.AWAITING_FORGE:
+        if row["state"] != "in_review" or row["archived_at"]:
+            return False
+        seen = forge.delivery if forge else None
+        if unavailable:
+            if not await _reviewer_unavailable(
+                tx.conn, row
+            ) or not await can_take_approval(tx, row, seen):
+                return False
+            assert seen and seen.head and seen.head.sha
+            tier = await review_policy.decide(
+                tx, row, pr=seen.pr, head=seen.head.sha, forge=forge, actor=ACTOR
+            )
+            if tier and tier.mode == "enforce" and tier.tier == "human":
+                return False
+            await decisions.cancel_open(tx, "task", task_id, (DecisionKind.REVIEW,))
+            await tx.conn.execute(
+                "UPDATE tasks SET block_reason = ? WHERE id = ?",
+                (indep.AWAITING_FORGE, task_id),
+            )
+            row = await tasks.task_row(tx.conn, task_id)
+        if row["block_reason"] != indep.AWAITING_FORGE:
             return False  # settled, cancelled or answered meanwhile
         if await decisions.open_ids(tx.conn, "task", task_id, (DecisionKind.REVIEW,)):
             return False
+        original = (reviewed_pr, reviewed)
+        if not reviewed and await approved_on_forge(tx.conn, row, seen):
+            assert seen and seen.head and seen.head.sha
+            if seen.pr_state == PrState.OPEN and not unavailable:
+                await review_policy.decide(
+                    tx, row, pr=seen.pr, head=seen.head.sha, forge=forge, actor=ACTOR
+                )
+            reviewed_pr, reviewed = seen.pr, seen.head.sha
         settles_alone = await indep.settles_alone(tx.conn, row)
         # Acceptance is on and the PR is not merged: the merge continuation runs before
         # acceptance (merged, or no read, falls to the regular review decision below).
@@ -95,8 +159,7 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
                 tx.conn, row, forge, reviewed_pr, reviewed, tx.now
             )
             if eligible
-            and await indep.reviewed_approval_of(tx.conn, task_id)
-            == (reviewed_pr, reviewed)
+            and await indep.reviewed_approval_of(tx.conn, task_id) == original
             else None
         )
         if await indep.has_active_reviewer(
@@ -136,8 +199,7 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
             )
             return False
         if (
-            await indep.reviewed_approval_of(tx.conn, task_id)
-            != (reviewed_pr, reviewed)
+            await indep.reviewed_approval_of(tx.conn, task_id) != original
             or forge is None
         ):
             return False  # a newer approval arrived; the next pass reads again

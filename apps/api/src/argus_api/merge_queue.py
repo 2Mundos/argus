@@ -27,7 +27,7 @@ from argus_api.events import record
 from argus_api.ops import LoopStats
 from argus_api.runtime.service import ReadyImage, ready_image
 from argus_api.settings import service as settings_svc
-from argus_api.tasks import delivery
+from argus_api.tasks import delivery, review_policy
 
 log = logging.getLogger(__name__)
 
@@ -106,6 +106,10 @@ class Verifier(Protocol):
 class Concluder(Protocol):
     async def conclude(self, job: Job, outcome: Outcome) -> None:
         """Store an entry's outcome; in land, also merge its PR if that was asked."""
+        ...
+
+    async def publish_pending(self, listed: dict[str, list[delivery.OpenPr]]) -> None:
+        """Retry publication of verdicts for still eligible heads."""
         ...
 
     async def settle(self, entry_id: int) -> None:
@@ -336,16 +340,26 @@ async def halts(conn: aiosqlite.Connection) -> set[str]:
         return {r["project"] for r in await cur.fetchall()}
 
 
-async def _land_by_task(conn: aiosqlite.Connection, project: str) -> set[str]:
+async def _land_by_task(
+    conn: aiosqlite.Connection, project: str, prs: dict[str, delivery.OpenPr]
+) -> set[str]:
     """The PRs of live `pr_merged` tasks: in land they enter when their merge is asked
     for, not on sight (3.2)."""
     async with conn.execute(
-        "SELECT json_extract(delivery_forge, '$.pr') AS pr FROM tasks"
+        "SELECT id, project, json_extract(delivery_forge, '$.pr') AS pr FROM tasks"
         " WHERE project = ? AND deliverable = 'pr_merged' AND delivery_forge IS NOT NULL"
         " AND state NOT IN ('succeeded', 'failed', 'cancelled')",
         (project,),
     ) as cur:
-        return {r["pr"] for r in await cur.fetchall()}
+        tasks = await cur.fetchall()
+    later = set()
+    for task in tasks:
+        pr = prs.get(task["pr"])
+        if pr and not await review_policy.human_gate(
+            conn, task, pr.ref.url, pr.head_sha
+        ):
+            later.add(pr.ref.url)
+    return later
 
 
 async def reconcile(
@@ -400,10 +414,30 @@ async def reconcile(
         (json.dumps(landing),),
     )
     for project, prs in eligible.items():
-        later = await _land_by_task(tx.conn, project) if project in landing else set()
+        later = (
+            await _land_by_task(tx.conn, project, prs) if project in landing else set()
+        )
         for pr in sorted(prs.values(), key=lambda p: p.ref.number):
             if pr.ref.url in later:
                 continue
+            if project in landing:
+                # Preserve the shadow run as evidence. A finished observation
+                # cannot supply a status under a different base or check list.
+                await tx.conn.execute(
+                    "UPDATE merge_queue_entries SET retried_by = ?"
+                    " WHERE project = ? AND pr = ? AND head_sha = ?"
+                    " AND retried_by IS NULL AND task_id IS NULL"
+                    " AND verdict IN ('passed','failed','timed_out','conflict')"
+                    " AND (status_state IS NULL OR verified_base IS NOT ? OR checks_digest IS NOT ?)",
+                    (
+                        ACTOR,
+                        project,
+                        pr.ref.url,
+                        pr.head_sha,
+                        projects[project].base,
+                        checks_digest(projects[project]),
+                    ),
+                )
             async with tx.conn.execute(
                 "INSERT INTO merge_queue_entries"
                 " (project, pr, pr_number, head_sha, created_at)"
@@ -455,8 +489,8 @@ async def take_next(tx: Tx, images: Mapping[str, ReadyImage]) -> Job | None:
             continue
         await tx.conn.execute(
             "UPDATE merge_queue_entries SET state = 'running', started_at = ?,"
-            " reason = NULL, checks_digest = ? WHERE id = ?",
-            (ts(tx.now), checks_digest(setting), entry["id"]),
+            " reason = NULL, checks_digest = ?, verified_base = ?, status_state = NULL WHERE id = ?",
+            (ts(tx.now), checks_digest(setting), setting.base, entry["id"]),
         )
         return Job(
             entry["id"], entry["project"], ref, entry["head_sha"], setting, image
@@ -510,6 +544,8 @@ class MergeQueue:
             await self.stop()
         elif active is None:
             await self._settle_landing()
+        if self.lander and any(s.mode == "land" for s in projects.values()):
+            await self.lander.publish_pending(listed)
 
     async def _settle_landing(self) -> None:
         """Take up a landing that a restart, or a forge that did not answer, left open.

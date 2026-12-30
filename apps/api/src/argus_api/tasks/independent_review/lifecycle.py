@@ -174,6 +174,24 @@ async def spawn_reviewer(
     if tier is not None and tier.skip:
         await _policy_skip(tx, parent, active_children, tier, pr, sha, forge, actor)
         return None
+    # A permitted person may already have reviewed the delivered PR. Only the
+    # queue can use this approval and it will read it again before merging.
+    from argus_api.merge_queue_land import can_take_approval
+
+    seen = forge.delivery if forge else None
+    if (
+        seen
+        and seen.head
+        and seen.review
+        and seen.review.approved_by
+        and _same_pr(pr, seen.pr)
+        and _same_sha(sha, seen.head.sha)
+        and not (tier and tier.mode == "enforce" and tier.tier == "human")
+        and await can_take_approval(tx, parent, seen)
+        and not await decisions.open_ids(tx.conn, "task", parent["id"])
+    ):
+        await settle_or_wait(tx, parent, forge, sha, actor, reviewed_pr=pr)
+        return None
     author_models, author_providers = await authors(tx.conn, parent["id"])
     fix_models, _ = await fixers(tx.conn, parent["id"])
     author_models |= fix_models
