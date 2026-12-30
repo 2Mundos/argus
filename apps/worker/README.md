@@ -41,7 +41,7 @@ Steps and the local agent image build:
 | `ARGUS_WORKER_NAME`, `ARGUS_NODE_ID`, `ARGUS_WORKER_INSTANCE` | identity; the instance id labels the containers |
 | `ARGUS_KEEP_ALIVE` | `0`: leave after one task |
 | `ARGUS_PROXY_CA_DIR` | worker-owned host directory for the proxy CA copy (default `~/.local/state/argus-worker/<instance>`) |
-| `ARGUS_WORKER_CPUS`, `_MEMORY`, `_PIDS` | container limits (2, 4g, 512) |
+| `ARGUS_WORKER_CPUS`, `_MEMORY`, `_PIDS` | container limits (2, 4g, 512). Checked at startup: CPUs above 0, memory as Docker spells it (`4g`, `1.5g`, bytes; at least 6m), PIDs above 0 (`-1`, unlimited, is refused) |
 | `ARGUS_WORKER_TMPFS_SIZE` | size of the container's memory-backed `/tmp` (512m); counts against the memory limit |
 | `ARGUS_WORKER_SCRATCH_DIR` | private host directory for each attempt's disk-backed `TMPDIR` and package caches (default `~/.argus-worker-scratch`, or inside `ARGUS_DEP_CACHE_DIR` when that is set); `off`: keep them in `/tmp` |
 | `ARGUS_WORKER_SCRATCH_SIZE` | limit of one attempt's scratch (10g); over it the task is blocked as `worker_env` |

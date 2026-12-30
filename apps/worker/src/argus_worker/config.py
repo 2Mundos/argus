@@ -1,5 +1,6 @@
 """Worker settings, read from the environment once at startup."""
 
+import math
 import os
 import re
 import socket
@@ -53,6 +54,47 @@ def _size(env: Mapping[str, str], key: str, default: str) -> tuple[str, int]:
     if match is None:
         raise ConfigError(f"{key} must be a size such as 512m or 10g")
     return text, int(match[1]) * 1024 ** (" kmg".index(match[2]))
+
+
+def _memory(env: Mapping[str, str]) -> str:
+    """Docker `--memory` value, in any spelling Docker reads: `4g`, `1.5g`, `4GiB` or
+    plain bytes. Docker refuses less than 6m."""
+    raw = env.get("ARGUS_WORKER_MEMORY", "").strip() or "4g"
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(?:([kmgt])i?)?b?", raw.lower())
+    size = float(match[1]) * 1024 ** (" kmgt".index(match[2] or " ")) if match else 0
+    if size < 6 * 1024**2:
+        raise ConfigError(
+            f"ARGUS_WORKER_MEMORY must be a size of at least 6m, such as 4g, got {raw!r}"
+        )
+    return raw
+
+
+def _cpus(env: Mapping[str, str]) -> str:
+    """Docker `--cpus` value: a positive number, kept in its original spelling."""
+    raw = env.get("ARGUS_WORKER_CPUS", "").strip() or "2"
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ConfigError(
+            f"ARGUS_WORKER_CPUS must be a positive number, got {raw!r}"
+        ) from None
+    if not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"ARGUS_WORKER_CPUS must be a positive number, got {raw!r}")
+    return raw
+
+
+def _pids_limit(env: Mapping[str, str]) -> int:
+    """Docker `--pids-limit` value: a positive integer bound for one task container."""
+    raw = env.get("ARGUS_WORKER_PIDS", "").strip() or "512"
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(
+            f"ARGUS_WORKER_PIDS must be a positive integer, got {raw!r}"
+        ) from None
+    if value <= 0:
+        raise ConfigError(f"ARGUS_WORKER_PIDS must be a positive integer, got {raw!r}")
+    return value
 
 
 def _cache_reclaim(raw: str) -> CacheReclaimMode:
@@ -124,6 +166,9 @@ class WorkerSettings:
         cache_reclaim = _cache_reclaim(env.get("ARGUS_WORKER_CACHE_RECLAIM", ""))
         tmpfs_size, _ = _size(env, "ARGUS_WORKER_TMPFS_SIZE", DEFAULT_TMPFS_SIZE)
         _, scratch_max = _size(env, "ARGUS_WORKER_SCRATCH_SIZE", DEFAULT_SCRATCH_SIZE)
+        cpus = _cpus(env)
+        memory = _memory(env)
+        pids_limit = _pids_limit(env)
         return cls(
             api_url=_required(env, "ARGUS_URL"),
             bootstrap_token=_required(env, "ARGUS_BOOTSTRAP_TOKEN"),
@@ -131,9 +176,9 @@ class WorkerSettings:
             node_id=node_id,
             instance_id=instance_id,
             options=options,
-            cpus=env.get("ARGUS_WORKER_CPUS", "2"),
-            memory=env.get("ARGUS_WORKER_MEMORY", "4g"),
-            pids_limit=int(env.get("ARGUS_WORKER_PIDS", "512")),
+            cpus=cpus,
+            memory=memory,
+            pids_limit=pids_limit,
             tmpfs_size=tmpfs_size,
             scratch=env.get("ARGUS_WORKER_SCRATCH_DIR", "").strip() != "off",
             scratch_max_bytes=scratch_max,
