@@ -86,8 +86,6 @@ log = logging.getLogger("argus_worker")
 
 _START_TIMEOUT_S = 120
 
-_START_TIMEOUT_S = 120
-
 MAX_TRANSIENT_RETRIES = 3
 REPORT_RETRY_S = 5.0  # between tries of a report while Argus cannot be reached
 # A COMPLETE refused for a missing deliverable is sent back this often before the
@@ -208,6 +206,16 @@ def undelivered_reply_error(err: ArgusError, *, max_len: int = 2000) -> str:
 
 class Nudged(Exception):
     """The session was told why its report was rejected; it reports again."""
+
+
+async def _cancel_and_join(*futs: asyncio.Future[Any]) -> None:
+    """Cancel waiter futures and reap them, so a cancelled wait never surfaces as a
+    pending-task warning. `asyncio.wait` leaves losers pending; cancelling alone
+    does not reap them."""
+    for fut in futs:
+        fut.cancel()
+    if futs:
+        await asyncio.gather(*futs, return_exceptions=True)
 
 
 class GaveUp(Exception):
@@ -523,10 +531,11 @@ class Worker:
             done, _ = await asyncio.wait(
                 {claim, stopper}, return_when=asyncio.FIRST_COMPLETED
             )
-            stopper.cancel()
             if claim not in done:
-                claim.cancel()  # leave releases a claim the server made meanwhile
+                # leave releases a claim the server made meanwhile
+                await _cancel_and_join(claim, stopper)
                 return
+            await _cancel_and_join(stopper)
             try:
                 task = claim.result()
             except ArgusError as err:
@@ -689,11 +698,8 @@ class Worker:
         try:
             await asyncio.wait({work, *waiters}, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            for w in waiters:
-                w.cancel()
-            if not work.done():
-                work.cancel()
-                await asyncio.wait({work})
+            # Together: a cancellation during the join must not leave `work` running.
+            await _cancel_and_join(work, *waiters)
         return None if work.cancelled() else work.result()
 
     async def _confirm_claim(self, claim: Claim) -> None:
@@ -1107,7 +1113,7 @@ class Worker:
                 starting.cancel()
                 await asyncio.wait({starting})
             if pending is not None:
-                pending.cancel()
+                pending.cancel()  # joined last: the join must not hold up the teardown
             for side in (pump, watch):
                 side.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -1117,11 +1123,13 @@ class Worker:
             await self._release(leases)
             for secret in connect_secrets:
                 unregister_redacted_secret(secret)
+            if pending is not None:
+                await _cancel_and_join(pending)
 
     async def _teardown(self, cur: Attempt) -> None:
         await self._stop_session(cur)
         if cur.exited is not None:
-            cur.exited.cancel()
+            await _cancel_and_join(cur.exited)
         self.current = None if self.current is cur else self.current
 
     async def _stop_session(self, cur: Attempt, *, remove: bool = True) -> None:
@@ -1252,8 +1260,7 @@ class Worker:
                 waiters, timeout=seconds, return_when=asyncio.FIRST_COMPLETED
             )
         finally:
-            for w in waiters:
-                w.cancel()
+            await _cancel_and_join(*waiters)
 
     async def _lease_failed(self, task: ClaimedTask, err: ArgusError) -> None:
         """No model ran. A refused lease is admission: Argus finds or waits for another
@@ -1337,8 +1344,7 @@ class Worker:
                 watched.add(cur.scratch_full)
             await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            for w in waiters:
-                w.cancel()
+            await _cancel_and_join(*waiters)
         if cur.lost.is_set():
             return "lost", None
         if self.stop.is_set():
@@ -1370,7 +1376,7 @@ class Worker:
         try:
             kind, value = await self._race(cur, fut)
         finally:
-            fut.cancel()
+            await _cancel_and_join(fut)
         if kind == "exited":
             raise SessionExited(value)
         if kind != "value":
@@ -1715,8 +1721,7 @@ class Worker:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
             finally:
-                for w in waiters:
-                    w.cancel()
+                await _cancel_and_join(*waiters)
             if any(e.is_set() for e in ended) or self.clock() >= give_up:
                 raise GaveUp
 
