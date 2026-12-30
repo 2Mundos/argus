@@ -25,6 +25,8 @@ from argus_core.codex_auth import (
 
 # Where the worker mounts the credential proxy's public CA inside every task container.
 CA_CONTAINER_PATH = "/etc/argus/proxy-ca.pem"
+# The image's shim for the harness's command shells (agent-resource-hygiene spec 3.3).
+SHELL_SHIM = "/usr/local/lib/argus/argus-oom-priority.sh"
 # The image's hashed public roots. `SSL_CERT_FILE` holds only the proxy CA, and uv
 # (rustls) treats that file as its whole trust store, so a host the proxy tunnels
 # opaquely (a package index) fails with `UnknownIssuer`. This directory is read in

@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-01
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Agent container resource hygiene: OOM priority and CPU count
@@ -22,6 +22,7 @@ This spec defines the two container-side behaviours:
 
 - **OOM priority.** Shell commands the harness runs get `oom_score_adj=500`, so a
   runaway command is the kernel's first victim. The harness keeps its score.
+  Claude Code only: Codex's sandbox refuses the write (3.1).
 - **CPU count.** When a session container has a CPU quota, CPU-count defaults
   report the quota instead of the host.
 
@@ -53,14 +54,27 @@ and changing pool requests. Where the quota comes from is set by
 
 - The shim `argus-oom-priority.sh` lives in the agent image (tools layer), not in
   the per-task mount. It is loaded through `BASH_ENV` (non-interactive bash) and
-  `CLAUDE_ENV_FILE` (the file Claude Code's command shells source). Children
-  inherit the score from their parent shell.
+  `CLAUDE_ENV_FILE` (read by Claude Code's command shells). Children inherit the
+  score from their parent shell.
 - **Raise-only.** The shim reads `/proc/self/oom_score_adj` and writes `500` only
   when the current value is lower. It never writes a lower value and never fails
   the command: a read or write error is a silent no-op.
 - The harness process is not a shell child of the shim and keeps `0`.
-- Whether Claude Code and Codex shells honour `BASH_ENV` and `CLAUDE_ENV_FILE` is
-  **unverified** until a live session shows it (see section 4).
+- **Codex is unsupported.** Its command sandbox (`read-only` and `workspace-write`)
+  binds `/proc` read-only, so the write fails with `Read-only file system` and
+  commands stay at `0`. Argus does not loosen the sandbox or wrap its launcher.
+
+What the CLIs pinned in `deploy/worker-agent/engines/engine-pins.sh` did when a
+loopback mock model asked for one shell command:
+
+| Engine | `BASH_ENV` | `CLAUDE_ENV_FILE` | `oom_score_adj` |
+| --- | --- | --- | --- |
+| Claude Code 2.1.341 | Not read by the command shell, whose stdin is a socket (bash reads `~/.bashrc` instead). Read by non-interactive shells below it. | Read: its text is pasted into the command line, so `BASH_SOURCE` is empty. | 500 for the command, 0 for `claude`. |
+| Codex 0.162.1 | Read, with and without the shell snapshot. | Ignored. | 0: the sandbox refuses the write. |
+
+The other engines (Cursor, Agy, Muse) are not wired. An executor started by
+`argus-delegate` gets no setting of its own: it inherits the score and the exported
+CPU variables of the harness command that ran it.
 
 ## 3.2 CPU count matches the quota
 
@@ -75,18 +89,28 @@ and changing pool requests. Where the quota comes from is set by
   `--require` appended to `NODE_OPTIONS`. A project that replaces `NODE_OPTIONS`
   loses the preload; a later shell started under the shim sees it missing, logs one
   line to stderr so the loss is visible, restores it, and the command still runs.
-- **Python.** `PYTHON_CPU_COUNT` is honoured only on Python 3.13 and later
-  (unverified here: no 3.13 interpreter was available). For older Python a
-  `sitecustomize` on `PYTHONPATH` overrides `os.cpu_count()`. `python -S` skips it;
-  that is accepted.
+- **Python.** `PYTHON_CPU_COUNT` is honoured only on Python 3.13 and later. For
+  older Python a `sitecustomize` on `PYTHONPATH` overrides `os.cpu_count()`.
+  `python -S` skips it; that is accepted.
 
 ## 3.3 Delivery
 
-- The worker starts the session with `BASH_ENV` and `CLAUDE_ENV_FILE`, both naming
-  `argus-oom-priority.sh` in the tools layer (`/usr/local/lib/argus`). That shim sources
-  `argus-cpu-count.sh`, which reads the quota inside the container and adds the preload
-  and `sitecustomize` paths only when there is one; the worker sets neither
-  `NODE_OPTIONS` nor `PYTHONPATH`. **Not wired yet** (Open items).
+- The worker's Claude Code and Codex adapters set the variables on every turn, resumed
+  ones included, all naming `argus-oom-priority.sh` in the tools layer
+  (`/usr/local/lib/argus`): `BASH_ENV` for both, `CLAUDE_ENV_FILE` for Claude Code.
+  That shim sources `argus-cpu-count.sh`, from its own directory or, when pasted into
+  a command line, from `ARGUS_LIB_DIR` (default `/usr/local/lib/argus`). The CPU shim
+  reads the quota inside the container and adds the preload and `sitecustomize` paths
+  only when there is one; the worker sets neither `NODE_OPTIONS` nor `PYTHONPATH`.
+- **Repository settings cannot remove the variables.** For Claude Code they are in the
+  `--settings` `env` beside the API route, which beats the repository's `.claude`
+  settings. For Codex, `-c` sets `shell_environment_policy.set.BASH_ENV` and empties
+  `include_only`, which would otherwise filter it out; both beat the repository's
+  `.codex/config.toml`.
+- A repository's own Codex shell policy (`inherit`, `exclude`) still applies to what it
+  inherits. With `inherit = "none"` the command shell loses the CPU variables; a
+  non-interactive bash below it reads `BASH_ENV` and sets them again.
+- An image without the shim is unaffected: bash and Claude Code skip a missing file.
 
 ## 3.4 Classification (unchanged)
 
@@ -99,20 +123,13 @@ and changing pool requests. Where the quota comes from is set by
 
 ## Open items
 
-- **The shims are not active.** The agent image carries them
-  (`deploy/worker-agent/Dockerfile`), but nothing in `apps/worker` sets `BASH_ENV` or
-  `CLAUDE_ENV_FILE`; the NanoClaw patch that did was removed. No command gets the higher
-  OOM score or the quota-aware CPU count.
-- The shims have no tests in the repository; theirs were removed with NanoClaw.
-
-- Do Claude Code and Codex shells read `BASH_ENV` and `CLAUDE_ENV_FILE`? Unverified.
-  Until a live session confirms it, OOM priority may not apply; the failure mode
-  is "no effect", not a broken command.
-- Does `oom_score_adj` writes succeed under the AppArmor profile in production?
-  Unverified (the profile is not loaded in the development environment).
 - Live check: in a disposable container with `--memory 512m --cpus 2`, an unbounded
   allocation in a shell command is killed while the harness survives, and
-  `os.cpus()`, `os.cpu_count()` and `OMP_NUM_THREADS` report 2. Not yet run.
+  `os.cpus()`, `os.cpu_count()` and `OMP_NUM_THREADS` report 2. Not run: no Docker was
+  available when the shims were wired.
+- OOM priority does not apply to Codex commands (3.1). It needs a Codex release whose
+  sandbox allows the write, or a supported way to set the score before the sandbox
+  starts.
 
 # 5. Constraints
 
@@ -130,17 +147,22 @@ and changing pool requests. Where the quota comes from is set by
   `argus-cpu-count.cjs` (Node preload) and `argus-cpu-count-sitecustomize.py` (installed
   as `pycpu/sitecustomize.py`), copied into the agent image by
   `deploy/worker-agent/Dockerfile` and `Dockerfile.tools-layer`.
-- Tests to restore with the wiring: the score rule (raise only, never lower, no-op on
-  error), the CPU count from `cpu.max` and from the fallback variable, no-quota no-op,
-  set-only-if-unset, the `NODE_OPTIONS` append and its log line, and the sitecustomize
-  override.
+- Tests: `apps/worker/tests/test_agent_resource_hygiene_shims.py` covers the score
+  rule (raise only, never lower, no-op on error), the pasted form, the CPU count from
+  `cpu.max` and from the fallback variable, no-quota no-op, set-only-if-unset, the
+  `NODE_OPTIONS` append and its log line, and the sitecustomize override. The adapter
+  tests cover the variables and pins on each command line.
+- `packages/worker-tools/security/claude_project_settings.py` (CI job `worker-agent`)
+  runs the image's real `claude` and fails when a command keeps a score below 500,
+  also under repository settings that blank the variables.
 - [Docs README](../README.md) links this spec.
 
 ## Verification boundary
 
-- Verified: only that the image carries the shim files (the `tools-layer` job of
-  `quality.yaml`).
-- Not verified: the live check in section 4 (a disposable container with
-  `--memory 512m --cpus 2`) has not been run; whether Claude Code and Codex shells read
-  `BASH_ENV` and `CLAUDE_ENV_FILE`; `oom_score_adj` writes under the AppArmor profile;
-  any agent image built by the tools layer; any production node.
+- Verified with the pinned CLIs against a loopback mock model, inside a running worker
+  agent container (AppArmor profile `argus-codex-worker` enforced, CPU quota 2): the
+  table in 3.1; Claude Code commands at 500 with the harness at 0; `os.cpus()`,
+  `os.cpu_count()` and `OMP_NUM_THREADS` report 2 for both engines on first and resumed
+  turns under hostile repository settings; Python 3.13.5 honours `PYTHON_CPU_COUNT`.
+- Not verified: the live check in section 4, so no OOM kill has been provoked; a live
+  model session; any production node.

@@ -17,6 +17,7 @@ from argus_worker.sessions.base import SessionContext
 from argus_worker.sessions.claude import (
     MANAGED_SETTINGS,
     MCP_CONFIG,
+    SHELL_ENV,
     ClaudeEngine,
     registers_command_guard,
     require_guards,
@@ -129,13 +130,15 @@ def test_claude_command_flags_and_resume() -> None:
         "--permission-mode",
         "bypassPermissions",
         "--settings",
-        route_settings({}),
+        route_settings({}, SHELL_ENV),
         "--model",
         "claude-sonnet-4-6",
         "--effort",
         "high",
     )
     assert cmd1.stdin == "do task"
+    shim = "/usr/local/lib/argus/argus-oom-priority.sh"
+    assert cmd1.env == {"BASH_ENV": shim, "CLAUDE_ENV_FILE": shim}
 
     cmd2 = eng.command(Run("follow up", None, "/ws", session_id="sess-123"))
     assert cmd2.argv == (
@@ -147,7 +150,7 @@ def test_claude_command_flags_and_resume() -> None:
         "--permission-mode",
         "bypassPermissions",
         "--settings",
-        route_settings({}),
+        route_settings({}, SHELL_ENV),
         "--resume",
         "sess-123",
     )
