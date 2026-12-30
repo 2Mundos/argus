@@ -341,12 +341,16 @@ Not to be turned on before 3.7 is met, or before a recorded override (3.7).
 
 **Asking for the merge.** A request names the exact PR and head, and needs the task's merge
 authorization (`readiness.decide_merge`). The same head asked again is the same entry; a
-new head needs a new request. Nothing waits for the `forge_checks`; other required checks
-and the forge's agentic review still come first.
+new head needs a new request. The merge gate (`readiness.pr_gate`) looks at neither the
+`forge_checks` nor the queue's own status, which exists only after the queue was asked. Every
+other check on the head and the forge's agentic review still come first. The names in
+`forge_checks` are the forge's own, character for character.
 
 - **With independent review on**, `delivery_dispatch.dispatch_merge` asks right after the
-  approval, instead of requeueing a worker only to merge. The task waits `awaiting_forge`.
-  On `failed`, `timed_out` or `conflict` the [PR steward](pr-steward.spec.md) takes it with
+  approval, instead of requeueing a worker only to merge, and records
+  `review.merge_queued {pr, head_sha, entry_id}` on the task, which waits `awaiting_forge`. A
+  PR against another branch than `base`, or a request the queue refuses, is recorded as
+  `review.merge_resume_blocked` and nobody merges it for the task. On `failed`, `timed_out` or `conflict` the [PR steward](pr-steward.spec.md) takes it with
   the check and the end of its log: a repair when `review.independent.max_repairs` allows
   one, else a decision. A repaired head is reviewed again before it is queued again.
 - **With it off**, `argus-task merge` keeps its gates and, as its last step, asks Argus
@@ -356,6 +360,7 @@ and the forge's agentic review still come first.
 
 After a landing the settle path (`settle_or_wait`, `forge_verdict`) sees the PR merged and
 accepts the task or leaves it for acceptance, as today. The queue never accepts a task.
+A request that ends in `infra_error` is an inbox item until an admin verifies it again.
 
 **Landing.** At most one entry lands at a time.
 
@@ -463,16 +468,17 @@ Suggested order, each its own PR:
 3. The queue view, with the recorded causes of 3.7; `radar` runs in shadow meanwhile.
 4. Landing: the request, the merge with its read-back, halt and resume, the landing
    credential and the status, with a fake forge. The setting still refuses `land`.
-5. The requests: `dispatch_merge` after an approval, `argus-task merge` without a review,
-   and the steward for a rejection. The specs of 3.8 change.
-6. The setting accepts `land`, with the evidence check and its override; then `radar`.
+5. The request after an approval (`dispatch_merge`), and the steward for a rejection.
+6. The request of a worker without a review (`argus-task merge`). The tool only talks to the
+   forge today, so it needs a way to ask Argus.
+7. The setting accepts `land`, with the evidence check and its override; then `radar`.
 
 The verifier is a container that is not an agent session. It reuses the project's built
 image and the Docker client of `runtime/docker.py`.
 
 ## Open items
 
-Built: steps 1 to 4 above. With `shadow` on, PRs enter and are verified, and each entry
+Built: steps 1 to 5 above. With `shadow` on, PRs enter and are verified, and each entry
 gets a verdict. `radar` runs in shadow since 2026-12-29, with its test suite among the
 checks. On 2026-12-29 it rejected the four known-bad PRs of 3.7, each for the right reason.
 The credential proxy rule of 3.8 is built too, and has no effect until `land` exists.
@@ -487,8 +493,11 @@ verification had not finished.
 - A dashboard editor for the setting; it is set through the API or `set_setting`.
 - Deciding from shadow evidence whether an out-of-date lockfile should be `failed`
   rather than `infra_error` (3.4).
-- Land (3.8): steps 5 and 6 of section 6. Step 4 is built, and nothing asks it to merge:
-  the setting refuses `land`, and no route or tool makes a request yet.
+- Land (3.8): steps 6 and 7 of section 6. An approval asks the queue, but only in `land`,
+  which the setting still refuses. Until step 6 a project needs `review.independent` on to
+  land anything.
+- In `land` a worker still waits for every check of its PR before it completes the task,
+  `forge_checks` included (`argus-task wait ci`).
 
 ## Verification boundary
 
@@ -501,7 +510,9 @@ verification had not finished.
   verdicts, and that the token reaches only the checkout's stdin.
 - Verified with a fake Gitea behind the real client: what lands and what does not, a merge
   call that is lost, refused or raced by a push, a restart in the middle of one, halt and
-  resume, the review and approver rules, and the shape of GitHub's answers.
+  resume, the review and approver rules, and the shape of GitHub's answers. Also the way
+  from an approval through the settle sweep to the landing, and from a rejection to one
+  repair and then a decision.
 - Verified against a real daemon in the `docker-integration` CI job
   (`make test-docker`, `test_merge_queue_docker.py`), with a small image and a local git
   server: checkout with the token, merge, conflict, no network, no root, timeout, out of

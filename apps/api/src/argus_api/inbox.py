@@ -150,6 +150,18 @@ _ROWS = (
     " SELECT 'merge_queue', h.project, 'Merge queue halted: ' || h.reason, h.project,"
     " NULL, NULL, NULL, NULL, NULL, NULL, NULL, h.halted_at,"
     " 'merge_queue:' || h.project, NULL FROM merge_queue_halts h"
+    " UNION ALL"
+    # A merge a task asked for that the queue could not verify; one row per project.
+    " SELECT 'merge_queue', e.project, 'Merge queue could not verify #' || e.pr_number"
+    " || coalesce(': ' || e.reason, ''), e.project,"
+    " NULL, NULL, NULL, NULL, NULL, NULL, NULL, min(e.finished_at),"
+    " 'merge_queue:' || e.project, NULL FROM merge_queue_entries e"
+    " JOIN tasks q ON q.id = e.task_id AND q.state = 'in_review'"
+    " WHERE e.verdict = 'infra_error' AND e.retried_by IS NULL"
+    " AND e.project NOT IN (SELECT project FROM merge_queue_halts)"
+    " AND NOT EXISTS (SELECT 1 FROM merge_queue_entries l"
+    " WHERE l.project = e.project AND l.pr = e.pr AND l.id > e.id)"
+    " GROUP BY e.project"
 )
 
 # `impact`: the row's own task when blocked, plus its non-terminal direct dependents.

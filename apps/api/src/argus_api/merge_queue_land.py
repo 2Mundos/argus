@@ -6,7 +6,9 @@ reads back that exactly the tested tree landed on the tested base.
 the entry, so a crash or a timeout never merges twice and never verifies a merged PR again.
 """
 
+import json
 import logging
+from dataclasses import dataclass
 
 import aiosqlite
 from argus_core.settings import MergeQueueSetting
@@ -15,7 +17,7 @@ from argus_core.tasks import Deliverable, TaskState
 from argus_api import merge_queue as mq
 from argus_api.db import Database, Tx, ts
 from argus_api.errors import ConflictError, ValidationFailedError
-from argus_api.merge_queue_forge import LandingForge
+from argus_api.merge_queue_forge import STATUS_CONTEXT, LandingForge
 from argus_api.settings import service as settings_svc
 from argus_api.tasks import delivery, readiness, review_policy
 from argus_api.tasks import independent_review as indep
@@ -26,6 +28,59 @@ log = logging.getLogger(__name__)
 
 UNREAD = "the forge could not be read before the merge"
 _ENDED = (TaskState.SUCCEEDED, TaskState.FAILED, TaskState.CANCELLED)
+
+
+@dataclass(frozen=True)
+class Rejection:
+    """Why the queue rejected the head a task asked to merge."""
+
+    verdict: mq.Verdict
+    base_sha: str | None
+    reason: str | None  # names the files of a conflict
+    check: str | None  # the check that failed or timed out
+    log_tail: str  # its output: written by the PR's code, never to be trusted
+
+
+@dataclass(frozen=True)
+class Landing:
+    """How the queue lands a task's PR: no worker merges it."""
+
+    base: str
+    # Forge checks that say nothing about the merge: those the queue replaces, and its
+    # own status, which it posts only after it was asked.
+    replaced: frozenset[str]
+    rejection: Rejection | None = None
+
+
+async def landing_of(
+    conn: aiosqlite.Connection, parent: aiosqlite.Row, pr: str, head_sha: str | None
+) -> Landing | None:
+    """None when the merge queue does not land this task's PR."""
+    if Deliverable(parent["deliverable"]) is not Deliverable.PR_MERGED:
+        return None
+    setting = (await settings_svc.merge_queues(conn)).get(parent["project"])
+    if setting is None or setting.mode != "land" or not setting.base:
+        return None
+    async with conn.execute(
+        "SELECT * FROM merge_queue_entries WHERE project = ? AND pr = ?"
+        " AND head_sha = ? AND task_id = ? ORDER BY id DESC LIMIT 1",
+        (parent["project"], pr, (head_sha or "").lower(), parent["id"]),
+    ) as cur:
+        entry = await cur.fetchone()
+    rejection = None
+    if entry and entry["verdict"] in mq.REJECTED and not entry["retried_by"]:
+        # The first check that fails ends the run, so it is the last one.
+        last = (json.loads(entry["checks_json"] or "[]") or [{}])[-1]
+        rejection = Rejection(
+            mq.Verdict(entry["verdict"]),
+            entry["base_sha"],
+            entry["reason"],
+            last.get("name"),
+            last.get("log_tail") or "",
+        )
+    return Landing(
+        setting.base, frozenset({*setting.forge_checks, STATUS_CONTEXT}), rejection
+    )
 
 
 async def refusal(

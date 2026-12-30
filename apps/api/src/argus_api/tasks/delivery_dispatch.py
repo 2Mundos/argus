@@ -333,7 +333,7 @@ class Settlement(enum.Enum):
 
     SETTLED = "settled"  # accepted: the forge shows it delivered
     STEWARDED = "stewarded"  # a closed or broken PR got a repair or a decision
-    REQUEUED = "requeued"  # the authorized worker merge was dispatched
+    HANDED_OVER = "handed_over"  # to a worker for the merge, or to the merge queue
     WAITING = "waiting"  # nothing to do yet; read again
 
     @property
@@ -377,7 +377,7 @@ async def settle_after_approval(
         reviewed_head,
         actor,
     ):
-        return Settlement.REQUEUED
+        return Settlement.HANDED_OVER
     return Settlement.WAITING
 
 
@@ -389,11 +389,11 @@ async def dispatch_merge(
     reviewed_head: str | None,
     actor: str,
 ) -> bool:
-    """The one place that decides the merge after an approval: requeue an approved,
-    green, open PR for the authorized worker merge. Runs in the caller's write
+    """The one place that decides the merge after an approval: hand an approved, green,
+    open PR to the authorized worker merge, or to the merge queue. Runs in the caller's write
     transaction with a forge read taken just before it; the read is stored as the
-    delivery projection and the gates read that projection. True when the parent was
-    requeued; a stale wakeup or a second caller does nothing."""
+    delivery projection and the gates read that projection. True when it was handed
+    over; a stale wakeup or a second caller does nothing."""
     from argus_api.tasks import delivery_process, merge_resume
 
     seen = forge.delivery if forge is not None else None

@@ -273,11 +273,11 @@ process revision, action, PR and full head. The primary key makes a duplicate, c
 or replayed enqueue a no-op. A background loop and
 `POST /api/tasks/{id}/reconcile-delivery-handoff` read the forge outside the write
 transaction, then execute pending rows: a review handoff spawns one reviewer, a merge
-dispatch requeues the worker only when the approved head equals the live head and the
-forge gates pass. A head or PR that no longer matches closes the row `failed` and opens
+dispatch requeues the worker, or asks the [merge queue](merge-queue.spec.md) where it lands
+(3.8 there), only when the approved head equals the live head and the forge gates pass. A head or PR that no longer matches closes the row `failed` and opens
 one assistance decision (late and out-of-order events never act on a stale head).
 An error counts a try; after `MAX_TRIES` (3) the row closes `failed` and one assistance
-decision opens, with no model retry. Argus never merges from this path.
+decision opens, with no model retry. This path never calls the forge to merge.
 
 `delivery_dispatch.dispatch_merge` is the only place that decides the merge after an
 approval (authorization, `pr_merged` gate, one attempt per approval, refusal reasons and
