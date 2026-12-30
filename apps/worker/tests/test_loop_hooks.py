@@ -6,14 +6,14 @@ import os
 import subprocess
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx2 as httpx
 import pytest
 from argus_core.tasks import ClaimedTask, TaskResult
 from argus_worker.api_client import ArgusClient
 from argus_worker.hooks import NativeAttemptHooks
-from argus_worker.loop import Refusal
+from argus_worker.loop import Claim, Refusal
 from argus_worker.sessions.base import Directive, ScriptedSession
 from argus_worker.workspace.lifecycle import WorkspaceLifecycle
 from worker_support import (
@@ -202,6 +202,43 @@ async def test_a_claim_that_ends_during_the_preflight_interrupts_it(
     assert "run" not in docker.verbs()
     assert factory.created == 0
     assert_nothing_reported(fake)
+
+
+async def test_a_cancellation_while_waiters_are_joined_still_interrupts_the_preflight() -> (
+    None
+):
+    joining = asyncio.Event()
+
+    class SlowToCancel(asyncio.Event):
+        async def wait(self) -> Literal[True]:
+            try:
+                return await super().wait()
+            except asyncio.CancelledError:
+                joining.set()
+                return await super().wait()  # holds the join until cancelled again
+
+    class Suspended(Hooks):
+        async def before_start(self, task: ClaimedTask) -> Refusal | None:
+            self.events.append("before")
+            claim.lost.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.events.append("interrupted")
+            return None
+
+    hooks = Suspended()
+    worker, _, _ = make_worker(FakeArgus(), [])
+    worker.stop = SlowToCancel()
+    task = ClaimedTask.model_validate(task_json())
+    claim = Claim(task)
+    preflight = asyncio.ensure_future(worker._preflight(claim, hooks, task))
+    await joining.wait()
+    preflight.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await preflight
+
+    assert hooks.events == ["before", "interrupted"]
 
 
 @pytest.mark.parametrize("ending", ["claim_rejected", "agent_lost", "unconfirmed"])

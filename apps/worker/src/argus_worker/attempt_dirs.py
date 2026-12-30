@@ -362,7 +362,10 @@ class AttemptDirs:
         """Retry one quarantined container group, only if its container is gone and
         no entry of it is fenced by an unsettled helper creation. Each sweep starts
         after the group the last one looked at, so a group that stays (or fails) does
-        not keep the others waiting."""
+        not keep the others waiting. Only `finish` calls this, once per
+        attempt; it looks at up to 20 groups and stops after the first that made
+        progress, so a backlog drains over attempts without one teardown holding
+        the loop."""
         cache = self.dep_cache
         if cache is None:
             return
