@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-19
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 
 # Live work
@@ -115,6 +115,10 @@ The sources are:
   so a healthy quiet node shows none of them. Log-only signals (slow writes,
   claim-miss reasons, proxy refusals) stay out: they are process-log facts
   under [logging](logging.spec.md), not dashboard data.
+- Beside the strip, a link shows each project's [merge queue](merge-queue.spec.md) (3.6)
+  from `GET /api/merge-queues`. It is there while a queue is on, idle included, and absent
+  when none is. On a phone, where a healthy bar is hidden, the bar shows while a queue is
+  not idle.
 - On load it seeds from `GET /api/events`. While quiet it shows "Waiting for
   events…".
 - Clicking the bar expands it to half the viewport height, animating upward

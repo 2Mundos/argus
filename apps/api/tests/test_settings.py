@@ -1120,6 +1120,8 @@ def test_a_check_log_is_read_by_an_admin_through_its_own_project(
     assert (page["mode"], page["evidence"], page["active"]) == ("off", None, [])
     assert "log_tail" not in page["items"][0]["checks"][0]
     assert client.get(base, headers=worker).status_code == 403
+    assert client.get("/api/merge-queues", headers=ADMIN).json() == []
+    assert client.get("/api/merge-queues", headers=worker).status_code == 403
     entry = f"{base}/entries/3"
     cause = {"cause": "pull_request", "note": "real bug"}
     assert client.put(f"{entry}/cause", json=cause, headers=worker).status_code == 403

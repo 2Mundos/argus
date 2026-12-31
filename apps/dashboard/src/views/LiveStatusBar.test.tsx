@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ArgusEvent } from "../api";
+import type { ArgusEvent, MergeQueueStatus } from "../api";
 import { WorkerPanelProvider } from "../WorkerPanel";
 import { LiveStatusBar, type LiveStatusBarProps } from "./LiveStatusBar";
 
@@ -12,6 +12,7 @@ const mock = vi.hoisted(() => {
   const openWorker = vi.fn();
   return {
     history: [] as ArgusEvent[],
+    queues: [] as MergeQueueStatus[],
     listeners,
     openWorker,
     status: "live" as "live" | "connecting" | "offline",
@@ -29,6 +30,7 @@ vi.mock("../api", () => ({
   call: async (path: string) => {
     if (path === "/api/events") return [...mock.history];
     if (path === "/api/agents") return [];
+    if (path === "/api/merge-queues") return mock.queues;
     throw new Error(`unexpected ${path}`);
   },
 }));
@@ -111,6 +113,7 @@ function systemFacts(
 afterEach(() => {
   cleanup();
   mock.history = [];
+  mock.queues = [];
   mock.listeners.clear();
   mock.openWorker.mockClear();
   mock.status = "live";
@@ -284,6 +287,37 @@ describe("LiveStatusBar", () => {
     expect(strip.textContent).not.toMatch(/server/);
     expect(strip.textContent).not.toMatch(/decisions open/);
     expect(strip.textContent).not.toMatch(/oldest ready/);
+  });
+
+  it("links each merge queue with what it is doing, and says when it is idle", async () => {
+    const quiet = {
+      mode: "land",
+      halted: false,
+      running: null,
+      waiting: 0,
+      not_queued: 0,
+    } as const;
+    mock.queues = [
+      { ...quiet, project: "a" },
+      {
+        ...quiet,
+        project: "b",
+        running: { pr_number: 7, started_at: "2026-10-29T14:56:00Z" },
+        waiting: 1,
+      },
+      { ...quiet, project: "c", halted: true, waiting: 2 },
+      { ...quiet, project: "d", not_queued: 2 },
+    ];
+    renderBar();
+    const nav = await screen.findByRole("navigation", { name: "Merge queues" });
+    const links = [...nav.querySelectorAll("a")];
+    expect(links.map((a) => [a.textContent, a.dataset.tone])).toEqual([
+      ["a: idle", "idle"],
+      ["b: #7 running 4m · 1 waiting", "active"],
+      ["c: halted · 2 waiting", "halted"],
+      ["d: 2 not queued", "attention"],
+    ]);
+    expect(links[1]?.getAttribute("href")).toBe("#projects/b/merge-queue");
   });
 
   it("floors the oldest ready age instead of showing 60m", async () => {

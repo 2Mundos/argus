@@ -2521,6 +2521,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/merge-queues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Merge Queues
+         * @description Every project whose merge queue is on: what runs, how much waits, and whether
+         *     it is halted.
+         */
+        get: operations["list_merge_queues_api_merge_queues_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/metrics": {
         parameters: {
             query?: never;
@@ -12175,6 +12196,36 @@ export interface components {
             omitted: string[];
             /** Total */
             total: number;
+        };
+        /** MergeQueueRunning */
+        MergeQueueRunning: {
+            /** Pr Number */
+            pr_number: number;
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+        };
+        /**
+         * MergeQueueStatus
+         * @description One project's queue at a glance.
+         */
+        MergeQueueStatus: {
+            /** Halted */
+            halted: boolean;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "shadow" | "land";
+            /** Not Queued */
+            not_queued: number;
+            /** Project */
+            project: string;
+            running: components["schemas"]["MergeQueueRunning"] | null;
+            /** Waiting */
+            waiting: number;
         };
         /** Message */
         Message: {
@@ -22607,6 +22658,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_merge_queues_api_merge_queues_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeQueueStatus"][];
                 };
             };
         };

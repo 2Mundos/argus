@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-23
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # Merge queue: verify the merged result, then land it
@@ -273,7 +273,7 @@ queue is one asyncio loop in the Argus process (`merge_queue`,
 [operations](operations.spec.md) 3.3). Git, Docker and forge calls happen outside write
 transactions. Containers and volumes carry a label of this Argus and are removed after
 every verification, and after a restart that interrupted one; the entry then waits again
-(3.5). Each change records a `merge_queue.entered`,
+(3.5). Each change records a `merge_queue.entered`, `merge_queue.started`,
 `merge_queue.requeued` or `merge_queue.finished` event on the project.
 
 Surfaces, all from `merge_queue_view.py`:
@@ -284,6 +284,14 @@ Surfaces, all from `merge_queue_view.py`:
 - **REST:** `GET /api/projects/{slug}/merge-queue` (managers; finished entries are paged),
   `GET /api/tasks/{task_id}/merge-queue`, and for an admin `POST .../entries/{id}/cancel`,
   `POST .../entries/{id}/retry` and `PUT .../entries/{id}/cause`.
+- **Status bar:** the dashboard's [live status bar](live-work.spec.md) (3.4) always shows,
+  for each project whose queue is on, one short fact that links to its queue view: halted, the
+  pull request being verified and for how long, how many wait, or idle. In `land` it also
+  counts the `pr_merged` tasks that wait for their merge while their pull request is not in
+  the queue. A task is there for a moment after its approval, or while a person has to merge;
+  one that stays is stuck, which an empty queue alone would hide.
+- **REST:** `GET /api/merge-queues` (managers) returns those facts for every project whose
+  queue is on.
 - **MCP:** `get_merge_queue` (managers) reads the same page with the newest 10 finished
   entries. Acting on an entry is an admin's, not the orchestrator's.
 
