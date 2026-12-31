@@ -160,11 +160,25 @@ async def can_take_approval(
     ).may_merge
 
 
+async def has_request(conn: aiosqlite.Connection, task_id: str) -> bool:
+    """Whether the queue still has a merge to do for the task."""
+    async with conn.execute(
+        "SELECT 1 FROM merge_queue_entries WHERE task_id = ? AND state != 'done'",
+        (task_id,),
+    ) as cur:
+        return await cur.fetchone() is not None
+
+
 async def refusal(
-    conn: aiosqlite.Connection, task_id: str, pr: str, head_sha: str
+    conn: aiosqlite.Connection,
+    task_id: str,
+    pr: str,
+    head_sha: str,
+    moot: str | None = None,
 ) -> tuple[str | None, bool]:
     """(why the queue may not merge this head for the task, whether an approval on the
-    forge by one of the `approvers` lifts it) (3.2)."""
+    forge by one of the `approvers` lifts it) (3.2). `moot` is an open decision that the
+    request itself answers."""
     row = await tasks_svc.task_row(conn, task_id)
     task = await tasks_svc.get_task(conn, task_id)
     if (
@@ -173,7 +187,7 @@ async def refusal(
         or row["archived_at"]
         or row["review"] != Review.NONE
         or row["kind"] == indep.CODE_REVIEW_KIND
-        or await decisions.open_ids(conn, "task", task_id)
+        or set(await decisions.open_ids(conn, "task", task_id)) - {moot}
         or await indep.has_active_reviewer(conn, task_id)
     ):
         return "its task is no longer waiting for this merge", False
@@ -203,9 +217,11 @@ async def refusal(
     return None, False
 
 
-async def request(tx: Tx, task_id: str, pr: str, head_sha: str, actor: str) -> int:
+async def request(
+    tx: Tx, task_id: str, pr: str, head_sha: str, actor: str, moot: str | None = None
+) -> int:
     """Ask the queue to merge exactly this head of the task's PR; returns the entry. The
-    same head asked again is the same entry."""
+    same head asked again is the same entry. `moot`: see `refusal`."""
     task = await tasks_svc.get_task(tx.conn, task_id)
     setting = (await settings_svc.merge_queues(tx.conn)).get(task.project)
     if setting is None or setting.mode != "land":
@@ -216,7 +232,7 @@ async def request(tx: Tx, task_id: str, pr: str, head_sha: str, actor: str) -> i
     if not delivery._FULL_SHA.fullmatch(head_sha):
         raise ValidationFailedError("head_sha must be a full commit SHA")
     head_sha = head_sha.lower()
-    why, liftable = await refusal(tx.conn, task_id, pr, head_sha)
+    why, liftable = await refusal(tx.conn, task_id, pr, head_sha, moot)
     if why and not (liftable and setting.approvers):
         raise ConflictError(f"the merge queue may not merge this head: {why}")
     async with tx.conn.execute(

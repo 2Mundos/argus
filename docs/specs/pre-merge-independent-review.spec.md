@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-21
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # Pre-merge independent review workflow
@@ -245,9 +245,10 @@ through the `reject` transition and records `review.merge_resumed {pr, head_sha}
 `merge_resume` only records the resume and blocker events. All of these must hold, re-read
 inside the transaction:
 
+- the approval has not had its attempt yet (Idempotency, below);
 - the newest review gate event is `review.independent_passed` or
   `review.policy_skipped` for exactly the live PR and head, and `merge_gate_status` allows it; no active reviewer, no open review
-  decision;
+  decision (a queue that lands may take over from `merge_attempt_ended`, below);
 - the forge shows the PR `open`, fresh, on the approved head, with exact-head checks
   green, mergeable and the forge review policy met (`readiness.pr_gate`);
 - the task's own grant allows merge (`decide_merge`: `delivery.auto_merge` or
@@ -275,7 +276,10 @@ same PR and head), so duplicate, concurrent or restarted sweeps find nothing to 
 When the continuation attempt completes, `on_parent_complete` does not review the
 approved head again: the parent settles on the forge's merged state, and when the PR is
 still open it opens one orchestrator review decision (merge it and accept, or reject to
-try again). A rejected review, failed CI or a new approval cycle starts from the start.
+try again) with payload `{gate: "merge_attempt_ended", pr, head_sha}`. In a project whose
+merge queue lands, the queue is asked first, and the attempt does not count against it
+([merge queue](merge-queue.spec.md) 3.8). When landing is turned off again after such a
+request, the approval earns one more worker attempt. A rejected review, failed CI or a new approval cycle starts from the start.
 Review-disabled and non-code tasks never take this path.
 
 When the approved PR's checks fail, it stops being mergeable or it is closed, the sweep

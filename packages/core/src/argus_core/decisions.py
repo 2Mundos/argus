@@ -56,6 +56,10 @@ POLICY_HUMAN_GATE = "policy_human"
 # without a change (PR steward spec 3.3). Its payload is `{"gate": "pr_not_ready",
 # "class", "pr", "head_sha", "failed_checks"}`.
 PR_NOT_READY_GATE = "pr_not_ready"
+# The `payload.gate` of the review decision opened when the authorized worker attempt
+# ended without merging (pre-merge review spec 3.6): `{"gate": "merge_attempt_ended",
+# "pr", "head_sha"}`. A merge queue that lands may take that merge over and withdraw it.
+MERGE_ATTEMPT_ENDED_GATE = "merge_attempt_ended"
 # The review decision opened when `review.independent.verify_findings` is `enforce` and
 # the verifier refuted every finding of a request_changes verdict. Its payload is
 # `{"gate": "findings_refuted", "review_child_id": ..., "verifier_id": ...}`: `reject`

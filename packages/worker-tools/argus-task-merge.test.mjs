@@ -84,7 +84,7 @@ function forge(over = {}) {
       writes.push(`${method} ${path}`);
       if (method === "PUT" && path === "/pulls/7/merge") {
         if (s.putStatus !== 200)
-          return json({ message: "Pull Request is not mergeable" }, s.putStatus);
+          return json(s.putBody ?? { message: "Pull Request is not mergeable" }, s.putStatus);
         s.pr = {
           ...s.pr,
           state: "closed",
@@ -410,6 +410,21 @@ describe("merge: fails closed", () => {
     assert.equal(r.code, EXIT.not_ready, r.err);
     assert.deepEqual(r.out.blocked, ["merge_refused"]);
     assert.equal(r.out.merged, false);
+  });
+
+  it("a merge only the queue may do tells the worker to complete, not to retry or ask", async () => {
+    const f = forge({ putStatus: 403, putBody: { error: "merge_queue_only" } });
+    const r = await merge(f);
+    assert.equal(r.code, EXIT.not_ready, r.err);
+    assert.deepEqual(r.out.blocked, ["merge_queue_only"]);
+    assert.match(r.out.action, /complete the task/);
+    assert.equal(f.writes.length, 1);
+  });
+
+  it("any other 403 stays a refused merge and its body is not echoed", async () => {
+    const r = await merge(forge({ putStatus: 403, putBody: { error: "s3cret" } }));
+    assert.deepEqual(r.out.blocked, ["merge_refused"]);
+    assert.doesNotMatch(JSON.stringify(r.out), /s3cret/);
   });
 });
 

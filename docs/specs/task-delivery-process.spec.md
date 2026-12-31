@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-29
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 
 # Task delivery process
@@ -284,7 +284,8 @@ approval (authorization, `pr_merged` gate, one attempt per approval, refusal rea
 audit events); `settle_after_approval` is the entry that settles an approved parent
 from a forge read. `review_settle` and the dispatch row both call them, and
 `merge_resume` only records the resume and blocker events. A second caller for the same
-approval finds the attempt already earned and does nothing.
+approval finds the attempt already earned and does nothing, except that a merge queue that
+lands may still be asked after it ([merge queue](merge-queue.spec.md) 3.8).
 
 # 4. Open Questions
 

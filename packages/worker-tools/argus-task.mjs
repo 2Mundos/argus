@@ -973,6 +973,13 @@ async function mergePr(api, o, ctx) {
         if (!(error instanceof GiteaError)) throw error;
         if (error.code === "deadline_exceeded") observation = { waiting: ["budget_spent"] };
         else if (TRANSIENT.has(error.code)) observation = { waiting: [`forge_${error.code}`] };
+        else if (error.code === "merge_queue_only")
+          return stop(EXIT.not_ready, {
+            blocked: ["merge_queue_only"],
+            pr_head_sha: gatedHead,
+            action:
+              "the project's merge queue merges this PR, not you: do not retry or ask; complete the task with the PR open and Argus hands this head to the queue",
+          });
         else if (merging) {
           // The forge refused the PUT or the PR changed under it: read it before deciding.
           api.deadline = { at: ctx.now() + PROBE_REQUEST_MS, now: ctx.now };

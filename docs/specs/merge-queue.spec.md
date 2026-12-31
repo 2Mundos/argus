@@ -414,7 +414,28 @@ restart, is an inbox item and shows on the queue view. An admin resumes it there
 
 **Stopping.** Setting `mode` back to `shadow` ends landing: the mode is read again right
 before each merge call and before the status, so only a call already sent can still land. Open requests end, and
-their tasks merge through a worker as they do in shadow.
+their tasks merge through a worker as they do in shadow, also when the approval already had
+a worker attempt before that request.
+
+**Tasks approved before landing was turned on.** In `shadow` an approval wakes a worker for
+one merge attempt ([pre-merge review](pre-merge-independent-review.spec.md) 3.6). That
+attempt does not count against the queue:
+
+- **It ended without merging.** The task waits with the review decision
+  `merge_attempt_ended`. The settle sweep asks the queue under the conditions above and
+  withdraws the decision once the queue has the request. The decision stays, for someone to
+  answer, when the queue refuses, when it already rejected this head or an operator took it
+  out, or when the head moved. Any other open decision or question, a `human` tier head, or
+  a repair that left the head as it was keeps the queue from being asked.
+- **It is still running.** The proxy refuses its merge (below), and `argus-task merge` ends
+  with `merge_queue_only`: complete the task with the PR open. That completion asks the
+  queue at once; if the queue does not take the PR, it opens `merge_attempt_ended`.
+- **It already asked a question** about the refused merge. Argus does not answer a worker's
+  question. It stays in the inbox, and the way out is to answer that the task should
+  complete with the PR open.
+
+A decision opened by an Argus without the `merge_attempt_ended` payload is not withdrawn: reject it,
+and the next attempt takes the path of a running one.
 
 **The only merger.** The rules above live in Argus's own tools, and a worker can call the
 forge without them. The [credential proxy](credential-proxy.spec.md) (3.3) is where it is

@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx2 as httpx
 import pytest
-from api_support import FakeClock
+from api_support import FakeClock, insert_agent
 from argus_api import main as _main  # noqa: F401  (loads the packages in order)
 from argus_api import merge_queue as mq
 from argus_api import merge_queue_credentials as credentials
@@ -16,6 +16,7 @@ from argus_api import merge_queue_switch as switch
 from argus_api import merge_queue_view as view
 from argus_api.config import Settings
 from argus_api.db import Database
+from argus_api.decisions import store as decisions
 from argus_api.errors import ConflictError, ValidationFailedError
 from argus_api.events import record
 from argus_api.inbox import inbox
@@ -26,6 +27,7 @@ from argus_api.tasks import independent_review as indep
 from argus_api.tasks import merge_resume, readiness, review_settle, service, steward
 from argus_api.tasks.deliverable import ForgeRead
 from argus_api.tasks.delivery import OpenPr, PrRef, combine_checks
+from argus_core.decisions import Audience, DecisionKind
 from argus_core.delivery import (
     CheckState,
     Delivery,
@@ -35,7 +37,7 @@ from argus_core.delivery import (
     PrState,
     ShaFact,
 )
-from argus_core.tasks import TaskCreate
+from argus_core.tasks import TaskCreate, TaskResult
 from test_merge_queue import SHADOW, Verifier, configure, give
 from test_review_settle import POLICY, SETTING, Forge, events, execution, sweep_one
 from test_review_settle import forge_now as _forge_now
@@ -668,6 +670,7 @@ async def approved(world: World, clock: FakeClock, forge_now: Forge) -> World:
     await world.put("review.independent", {**REVIEW_ON, "max_repairs": 1})
     await world.put("review.acceptance", False)
     await world.put("review.forge_agentic", False)
+    await insert_agent(world.db, "w1")
     child = await reviewer(world)
     await say(world, indep.PASSED_EVENT, child_id=child, pr=REF.url, head_sha=HEAD)
     async with world.db.write() as tx:
@@ -727,6 +730,137 @@ async def test_back_in_shadow_a_worker_merges_again(
     await sweep_one(approved.db, approved.task)
     row = await task_row(approved)
     assert row["state"] == "ready" and "argus-task merge" in row["spec"]
+
+
+async def attempt(world: World, clock: FakeClock, forge_now: Forge) -> None:
+    """In shadow the approval wakes a worker to merge, and it takes the task."""
+    await world.setting({**LAND, "mode": "shadow"})
+    forge_now.current = forge_read(clock, **{REPLACED: CheckState.SUCCESS})
+    await sweep_one(world.db, world.task)
+    assert (await task_row(world))["state"] == "ready"
+    async with world.db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE tasks SET state = 'claimed', assignee_agent_id = 'w1',"
+            " lease_expires_at = ?, attempt = attempt + 1 WHERE id = ?",
+            (clock.now.isoformat(), world.task),
+        )
+
+
+async def end_unmerged(world: World, forge_now: Forge) -> list[str]:
+    """That worker completes with the pull request open; the open decisions."""
+    async with world.db.write() as tx:
+        assert await indep.on_parent_complete(
+            tx,
+            await service.task_row(tx.conn, world.task),
+            TaskResult(summary=f"not merged: {REF.url}"),
+            setting=SETTING,
+            policy=POLICY,
+            actor="agent:worker",
+            forge=ForgeRead(forge_now.current),
+        )
+    return await open_decisions(world)
+
+
+async def open_decisions(world: World) -> list[str]:
+    async with world.db.read() as conn:
+        return await decisions.open_ids(conn, "task", world.task)
+
+
+async def test_landing_takes_over_from_a_shadow_attempt_that_did_not_merge(
+    approved: World, clock: FakeClock, forge_now: Forge
+) -> None:
+    await attempt(approved, clock, forge_now)
+    assert len(await end_unmerged(approved, forge_now)) == 1
+    await sweep_one(approved.db, approved.task)
+    assert len(await open_decisions(approved)) == 1  # in shadow it stays a decision
+    await approved.setting(LAND)
+    await sweep_one(approved.db, approved.task)
+    assert await open_decisions(approved) == []
+    # Back in shadow once more, the request is gone and so is the decision: a worker
+    # merges, and the next landing takes over from it again.
+    await attempt(approved, clock, forge_now)
+    assert len(await end_unmerged(approved, forge_now)) == 1
+    await approved.setting(LAND)
+    await sweep_one(approved.db, approved.task)
+    (asked, again) = await events(approved.db, approved.task, merge_resume.QUEUED_EVENT)
+    assert await approved.give(PASSED) == asked["entry_id"] == again["entry_id"]
+    assert (await approved.entry(asked["entry_id"])).landed_sha == MERGE
+
+
+async def test_a_worker_caught_by_landing_hands_its_merge_to_the_queue(
+    approved: World, clock: FakeClock, forge_now: Forge
+) -> None:
+    await attempt(approved, clock, forge_now)
+    await approved.setting(LAND)  # from here on the proxy refuses its merge
+    assert await end_unmerged(approved, forge_now) == []
+    (asked,) = await events(approved.db, approved.task, merge_resume.QUEUED_EVENT)
+    assert await approved.give(PASSED) == asked["entry_id"]
+    assert (await approved.entry(asked["entry_id"])).landed_sha == MERGE
+
+
+@pytest.mark.parametrize(
+    "gate", ["human", "question", "manual_review", "moved", "rejected", "cancelled"]
+)
+async def test_landing_withdraws_no_decision_the_queue_cannot_replace(
+    approved: World, clock: FakeClock, forge_now: Forge, gate: str
+) -> None:
+    if gate in (
+        "rejected",
+        "cancelled",
+    ):  # by the queue or an operator, while it landed
+        await sweep_one(approved.db, approved.task)
+        if gate == "rejected":
+            await approved.give(FAILED)
+        else:
+            async with approved.db.write() as tx:
+                (mine,) = (await approved.page()).active
+                row = await view._row(tx.conn, "demo", mine.id)
+                await mq.cancel(tx, row, "admin:a")
+    await attempt(approved, clock, forge_now)
+    (asked,) = await end_unmerged(approved, forge_now)
+    async with approved.db.read() as conn:
+        ended = await decisions.get(conn, asked)
+    assert ended.payload == {
+        "gate": "merge_attempt_ended",
+        "pr": REF.url,
+        "head_sha": HEAD,
+    }
+    await approved.setting(LAND)
+    if gate == "human":
+        await approved.put(
+            "review.policy", {"mode": "enforce", "default": "human", "rules": []}
+        )
+        await say(
+            approved,
+            "review.policy_evaluated",
+            pr=REF.url,
+            head_sha=HEAD,
+            tier="human",
+        )
+    elif gate == "moved":
+        assert forge_now.current and forge_now.current.head
+        forge_now.current.head.sha = NEW_HEAD
+    elif gate in ("question", "manual_review"):
+        kind = DecisionKind.QUESTION if gate == "question" else DecisionKind.REVIEW
+        async with approved.db.write() as tx:
+            await decisions.open_decision(
+                tx,
+                subject_type="task",
+                subject_id=approved.task,
+                kind=kind,
+                question="Is this wanted at all?",
+                options=None,
+                audience=Audience.HUMAN,
+                requested_by="human:test",
+            )
+
+    class Files:
+        async def changed_files(self, *_: Any) -> list[str]:
+            return []
+
+    await review_settle.settle_task(approved.db, Files(), approved.task)  # ty: ignore[invalid-argument-type]
+    assert asked in await open_decisions(approved)
+    assert all(e.task_id is None for e in (await approved.page()).active)
 
 
 @pytest.mark.parametrize(

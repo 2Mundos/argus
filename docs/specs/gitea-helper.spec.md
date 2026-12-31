@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-25
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 
 # Gitea helper for workers (`argus-gitea-api`)
@@ -100,6 +100,7 @@ argument values are never echoed.
 | 13 | `policy_denied` | repository outside the allowlist, plain HTTP, missing proxy, refused redirect, approval, path guard, unsafe `--out` |
 | 14 | `ambiguous` | the mutation outcome could not be confirmed (for example, a deleted comment still exists) |
 | 15 | `bad_response` | a response with the wrong shape |
+| 16 | `merge_queue_only` | HTTP 403 from Argus's credential proxy: only the project's merge queue may do this |
 
 Retries happen only for GET and HEAD, on 429, 5xx, or a network error. There are at most
 3 retries, with exponential backoff (500 ms × 2ⁿ, equal jitter). `Retry-After` is honored

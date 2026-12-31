@@ -371,7 +371,8 @@ async def on_parent_complete(
         )
         return False
     pr, head_sha = refs
-    from argus_api.tasks import merge_resume, steward
+    from argus_api import merge_queue_land
+    from argus_api.tasks import delivery_dispatch, merge_resume, steward
 
     approved_pr, approved_head = await reviewed_approval_of(tx.conn, row["id"])
     if (
@@ -395,7 +396,13 @@ async def on_parent_complete(
         if not await settle_or_wait(tx, parent, forge, head_sha, actor, reviewed_pr=pr):
             parent = await tasks_svc._row(tx.conn, row["id"])
             if not await steward.step(tx, parent, forge, pr, head_sha, actor):
-                await merge_resume.open_unmerged_decision(tx, parent, forge, actor)
+                # Landing may have been turned on under the attempt, which could then
+                # not merge: the queue takes it, else someone decides.
+                queued = await delivery_dispatch.dispatch_merge(
+                    tx, parent, forge, pr, head_sha, actor
+                ) and await merge_queue_land.has_request(tx.conn, row["id"])
+                if not queued:
+                    await merge_resume.open_unmerged_decision(tx, parent, forge, actor)
         return True
     # A steward repair that moved the head: note it, then review the new head below.
     await steward.record_pushed(tx, row["id"], pr, head_sha, actor)
