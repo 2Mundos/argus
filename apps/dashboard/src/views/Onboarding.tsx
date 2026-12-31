@@ -163,7 +163,7 @@ export function OnboardingWizard({
             </button>
           </div>
           <p className="muted small">
-            Three short steps to a working install. Close anytime; reopen from the Dashboard.
+            Three short steps to a working install. Close anytime; reopen from Today.
           </p>
           <ol className="onboarding-steps" aria-label="Onboarding steps">
             <StepTab

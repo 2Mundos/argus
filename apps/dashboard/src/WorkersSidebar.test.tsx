@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, GoalSummary } from "./api";
 import styles from "./styles.css?raw";
 import { WorkerPanelProvider } from "./WorkerPanel";
@@ -68,6 +68,8 @@ function renderRail(selectedId: string | null = null) {
   );
 }
 
+beforeEach(() => localStorage.setItem("argus.workers-rail", "open"));
+
 afterEach(() => {
   cleanup();
   calls.paths = [];
@@ -94,7 +96,11 @@ describe("WorkersSidebar", () => {
     expect(calls.paths.filter((p) => p === "/api/agents")).toHaveLength(1);
   });
 
-  it("collapses the rail and remembers it", async () => {
+  it("starts compact and remembers an explicit choice", async () => {
+    localStorage.clear();
+    renderRail();
+    fireEvent.click(await screen.findByRole("button", { name: "Expand workers" }));
+    cleanup();
     renderRail();
     fireEvent.click(await screen.findByRole("button", { name: "Collapse workers" }));
     const icon = screen.getByRole("button", { name: "Open worker native-worker-abc12345" });

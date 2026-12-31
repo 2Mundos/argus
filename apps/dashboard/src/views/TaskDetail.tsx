@@ -490,6 +490,30 @@ export function TaskDetail({
             </p>
           )}
           <div className="task-status-band">
+            <dl className="task-current">
+              <dt>State</dt>
+              <dd className="task-state-line">
+                <TaskStateBadge state={task.state} />
+                {task.pause_reason === "ask" && (
+                  <span className="muted"> · paused · waiting for an answer</span>
+                )}
+                {task.pause_reason === "quota" && (
+                  <span className="muted"> · paused · waiting for quota</span>
+                )}
+                {task.delivery_process?.next_action?.action &&
+                  task.delivery_process.next_action.action !== "none" && (
+                    <span className="badge muted" title={task.delivery_process.next_action.reason}>
+                      {task.delivery_process.next_action.action}
+                    </span>
+                  )}
+                {task.block_reason && (
+                  <span className="muted"> · {blockReasonText(task.block_reason)}</span>
+                )}
+                {task.oom_kill && (
+                  <span className="muted"> · OOM-killed (kernel out of memory)</span>
+                )}
+              </dd>
+            </dl>
             <Activity task={task} events={events ?? []} selected={selected} />
             <div className="task-live">
               {delivery && <TaskDelivery delivery={delivery} onChanged={reload} />}
@@ -529,6 +553,40 @@ export function TaskDetail({
               label={errorLabel(task)}
             />
           )}
+          {task.result && (
+            <>
+              <header className="task-section-label">Result</header>
+              <Markdown>{task.result.summary}</Markdown>
+              {task.result.data && (
+                <details className="task-disclosure">
+                  <summary>Result data</summary>
+                  <pre>{JSON.stringify(task.result.data, null, 2)}</pre>
+                </details>
+              )}
+            </>
+          )}
+          {artifacts && artifacts.length > 0 && (
+            <>
+              <header className="task-section-label">Artifacts</header>
+              <ul className="plain">
+                {artifacts.map((a) => (
+                  <li key={a.id}>
+                    <button
+                      type="button"
+                      className="link"
+                      onClick={() => download(`/api/artifacts/${a.id}/content`, a.name)}
+                    >
+                      {a.name}
+                    </button>{" "}
+                    <span className="muted small">
+                      {a.source === "attachment" ? "attachment" : `attempt ${a.attempt}`} ·{" "}
+                      {bytes(a.size)} · {a.media_type} · {a.source}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
           {task.kind !== "code_review" && <TaskReviews taskId={taskId} />}
           {task.kind !== "code_review" && <TaskMergeQueue taskId={taskId} project={task.project} />}
           {task.delivery_process && (
@@ -539,41 +597,15 @@ export function TaskDetail({
               </pre>
             </details>
           )}
-          <div className="task-meta-card">
+          <details
+            className="task-meta-card"
+            open={task.state === "blocked" || task.state === "failed"}
+          >
+            <summary>
+              Execution details
+              <span className="muted small"> · Attempt {task.attempt}</span>
+            </summary>
             <dl className="facts task-facts">
-              <div
-                className={
-                  task.block_reason || task.oom_kill || task.pause_reason
-                    ? "task-fact task-fact-wide"
-                    : "task-fact"
-                }
-              >
-                <dt>State</dt>
-                <dd className="task-state-line">
-                  <TaskStateBadge state={task.state} />
-                  {task.pause_reason === "ask" && (
-                    <span className="muted"> · paused · waiting for an answer</span>
-                  )}
-                  {task.pause_reason === "quota" && (
-                    <span className="muted"> · paused · waiting for quota</span>
-                  )}
-                  {task.delivery_process?.next_action?.action &&
-                    task.delivery_process.next_action.action !== "none" && (
-                      <span
-                        className="badge muted"
-                        title={task.delivery_process.next_action.reason}
-                      >
-                        {task.delivery_process.next_action.action}
-                      </span>
-                    )}
-                  {task.block_reason && (
-                    <span className="muted"> · {blockReasonText(task.block_reason)}</span>
-                  )}
-                  {task.oom_kill && (
-                    <span className="muted"> · OOM-killed (kernel out of memory)</span>
-                  )}
-                </dd>
-              </div>
               {task.kind !== "generic" && (
                 <div className="task-fact">
                   <dt>Kind</dt>
@@ -810,7 +842,7 @@ export function TaskDetail({
                 </div>
               </section>
             )}
-          </div>
+          </details>
           <div className="task-disclosures">
             {executionRoute?.execution && (
               <details className="task-disclosure task-route">
@@ -874,35 +906,6 @@ export function TaskDetail({
                   : undefined
               }
             />
-          )}
-          {task.result && (
-            <>
-              <header className="task-section-label">Result</header>
-              <Markdown>{task.result.summary}</Markdown>
-              {task.result.data && <pre>{JSON.stringify(task.result.data, null, 2)}</pre>}
-            </>
-          )}
-          {artifacts && artifacts.length > 0 && (
-            <>
-              <header className="task-section-label">Artifacts</header>
-              <ul className="plain">
-                {artifacts.map((a) => (
-                  <li key={a.id}>
-                    <button
-                      type="button"
-                      className="link"
-                      onClick={() => download(`/api/artifacts/${a.id}/content`, a.name)}
-                    >
-                      {a.name}
-                    </button>{" "}
-                    <span className="muted small">
-                      {a.source === "attachment" ? "attachment" : `attempt ${a.attempt}`} ·{" "}
-                      {bytes(a.size)} · {a.media_type} · {a.source}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </>
           )}
           <header className="task-section-label">History</header>
           {events?.length === HISTORY_LIMIT && (

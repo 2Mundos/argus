@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-25
-updated: 2026-12-25
+updated: 2026-12-31
 ---
 
 # Command palette and shortcuts
@@ -67,7 +67,7 @@ then rows with a word that starts with it. Projects and Workers show at most six
 
 ## 3.5 Letter shortcuts
 
-- **G then a letter**, within 1.5 seconds: C Chat, D Dashboard, T Tasks, I Inbox,
+- **G then a letter**, within 1.5 seconds: C Chat, D Today, T Tasks, I Inbox,
   P Projects, K Knowledge, R Routines, W Workers, S Setup. **N** opens New task.
 - They do nothing while typing in a field, with a modifier held, or under a dialog.
 - The palette shows each shortcut beside its row; there is no separate help page.

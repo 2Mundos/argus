@@ -1,41 +1,30 @@
 ---
 status: implemented
 created: 2026-10-16
-updated: 2026-12-24
+updated: 2026-12-31
 ---
 
 # Home
 
 # 1. Purpose and Scope
 
-Home is the Dashboard tab (`#dashboard`; `#home` redirects there). Routing,
-including the default for an empty or invalid hash, is
-[onboarding](onboarding.spec.md) 3.4. It answers three questions without opening
-another tab: what needs a person or an operator now, how big is each part of the
-fleet, and what happened lately.
+[Today](dashboard-navigation.spec.md) opens at `#dashboard` and keeps the
+`#home` redirect. The signed-in shell has navigation with expandable server
+readiness checks, a workspace, the compact [workers and goals](live-work.spec.md)
+rail and the live status bar. Today has three panels.
 
-The authenticated dashboard is a three-column shell on every route: a left
-navigation, the page, and a right rail of workers: the live ones, then the newest
-ended ones ([stall visibility](stall-visibility.spec.md) 3.5). Recent
-non-transient events appear in the bottom live status bar
-([live work](live-work.spec.md) 3.4), not in the rail. The stream status and sign-out sit in the page top bar. A server-status
-box sits at the bottom of the left navigation. It starts collapsed, showing
-only the verdict, and a button expands it to every readiness check. Navigation
-reaches every existing tab (Home, Tasks, Inbox, Agents, Pools, Accounts, and
-the remaining Knowledge, Fleet, Engines, Cost, Events and Settings links).
-There is no workspace switcher and no time-range control.
-
-The top bar jumps to an existing page. It is not a search of task text and it
-is not a time-range control. At the bottom of the left navigation, a collapsed
-server-status box shows the verdict from `GET /api/system` (ready when every
-readiness check is ok, degraded or failing when a check says so, unknown while
-that read is missing). A button expands it to one row per check, with its
-status and detail, plus version and uptime.
-
-Home splits that into two panels on the same page. It does not repeat the
-Tasks list; that list lives on the Tasks tab.
-
-1. **Overview** — five summary cards (Tasks across the full width, then Agents,
+1. **Work** opens first. Show up to five rows per section across all projects.
+   Start with Inbox items ordered by impact, then work in progress (claimed
+   or in review), then completed tasks. Skip active rows already in the
+   visible Inbox list. Surface critical alerts above the work list.
+   Task lists use newest creation first, excluding archived tasks and review children.
+   Success alone makes no claim about a merge or a completion time. Link to the
+   complete Inbox and filtered boards. Keep errors distinct from empty lists.
+   Selecting a row shows its details alongside the list, or in place of it on
+   phones with a way back. Use the Inbox answer flow and its reported blocked
+   tasks. Preserve the selected decision and its draft across live reordering.
+   Batches remain in Inbox. Task previews link to full details.
+2. **Overview** — five summary cards (Tasks across the full width, then Agents,
    Pools, Inbox and Accounts), each listing every state in that group (zeros
    included) plus the total and linking to its existing tab (no chart). The card
    header is an icon, the label, and the total at the end of that row. The Accounts
@@ -48,7 +37,7 @@ Tasks list; that list lives on the Tasks tab.
    the latest events (time, type, detail, status, actor) with a link to Events;
    and navigation-only shortcuts to create a task, open Agents, open Pools,
    open Inbox and open Events.
-2. **System** — cards from `GET /api/system`, not another copy of the Overview
+3. **System** — cards from `GET /api/system`, not another copy of the Overview
    counts. Background loops sit in one card, with the sentence that heartbeats
    prove a process is alive. Beside it, a card lists the oldest ready task, open
    decisions and events written, and a storage card lists database size, WAL size
@@ -75,8 +64,7 @@ that returns.
   ([account usage](account-usage.spec.md)). Home adds no near-limit alert.
 - No model/LLM availability verdict. Heartbeats and `running` prove a process is
   alive, not that a model answers; Home says so and does not infer more.
-- No link filters beyond the task state of the four task links (section 3), no new tables, migrations,
-  services or dependencies, and no write actions.
+- No new tables, migrations, services, dependencies or write endpoints.
 - No invented time windows or thresholds.
 
 # 3. Decisions Made
@@ -146,7 +134,8 @@ knowledge: {pages_by_state, proposals_by_state}
 # 5. Constraints
 
 - Single node, SQLite only: no new service, table, migration or dependency.
-- Reads only; it must never emit events or take the write lock.
+- The overview endpoint stays read-only. Work uses the existing task, inbox
+  and decision APIs.
 - UI text is English. Layout works from 390 px to 1440 px, tables scroll inside
   their container, severity is conveyed by icon and word as well as colour, and the
   attention region is `aria-live="polite"`.
@@ -156,7 +145,8 @@ knowledge: {pages_by_state, proposals_by_state}
 - Backend: `apps/api/src/argus_api/overview.py`, route in `ops_routes.py`, tests in
   `apps/api/tests/test_overview.py`.
 - Frontend: `views/Home.tsx`, `overview.ts` (types and attention rules), the
-  shell in `App.tsx` (left navigation, top bar, workers rail, live status bar).
+  work list in `views/Today.tsx`, shared answers in `views/DecisionCard.tsx`
+  and the shell in `App.tsx`.
 - After `make openapi` and regenerating `packages/api-client/src/schema.d.ts`,
   replace the local `Overview` types with `components["schemas"]["Overview"]` and
   drop `getJson`.
@@ -167,5 +157,5 @@ knowledge: {pages_by_state, proposals_by_state}
   - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_overview.py`
   - `pnpm --dir apps/dashboard test` (includes `overview.test.ts` and `views/Home.test.tsx`)
   - `make test` runs the whole Python and Node suite.
-- Verified: unit and fake-API level only: the overview service and route against an in-memory database and a test client; the attention rules and the Home view in a jsdom test.
-- Not verified: the Home view, layout from 390 px, keyboard and screen reader behaviour in a real browser; any deployed or production node.
+- Verified with unit tests and a simulated API in Chromium at phone and desktop widths.
+- Not verified with a screen reader or on a deployed node.

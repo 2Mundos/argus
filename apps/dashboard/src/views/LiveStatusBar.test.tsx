@@ -312,12 +312,18 @@ describe("LiveStatusBar", () => {
     const nav = await screen.findByRole("navigation", { name: "Merge queues" });
     const links = [...nav.querySelectorAll("a")];
     expect(links.map((a) => [a.textContent, a.dataset.tone])).toEqual([
-      ["a: idle", "idle"],
-      ["b: #7 running 4m · 1 waiting", "active"],
       ["c: halted · 2 waiting", "halted"],
       ["d: 2 not queued", "attention"],
+      ["b: #7 running 4m · 1 waiting", "active"],
+      ["a: idle", "idle"],
     ]);
-    expect(links[1]?.getAttribute("href")).toBe("#projects/b/merge-queue");
+    const strip = screen.getByRole("button", { name: "Live status" });
+    fireEvent.click(screen.getByRole("button", { name: "Show all 4 merge queues" }));
+    expect(strip.getAttribute("aria-expanded")).toBe("true");
+    const running = screen.getByRole("link", { name: /#7 running/ });
+    expect(running.getAttribute("href")).toBe("#projects/b/merge-queue");
+    fireEvent.click(running);
+    expect(strip.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("floors the oldest ready age instead of showing 60m", async () => {

@@ -6,10 +6,12 @@ import styles from "./styles.css?raw";
 // Rules from docs/specs/dashboard-visual.spec.md.
 const end = styles.indexOf("\n}\n");
 const root = styles.slice(0, end);
-const rules = styles.slice(end);
+const lightEnd = styles.indexOf("\n}\n", end + 1);
+const light = styles.slice(end, lightEnd);
+const rules = styles.slice(lightEnd);
 
-function token(name: string): string {
-  const value = root.match(new RegExp(`--${name}: (#[0-9a-f]{6});`))?.[1];
+function token(name: string, overrides = ""): string {
+  const value = (overrides + root).match(new RegExp(`--${name}: (#[0-9a-f]{6});`))?.[1];
   if (!value) throw new Error(`--${name} is not a hex colour in :root`);
   return value;
 }
@@ -22,8 +24,10 @@ function luminance(hex: string): number {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
-function contrast(a: string, b: string): number {
-  const [hi = 0, lo = 0] = [luminance(token(a)), luminance(token(b))].sort((x, y) => y - x);
+function contrast(a: string, b: string, overrides: string): number {
+  const [hi = 0, lo = 0] = [luminance(token(a, overrides)), luminance(token(b, overrides))].sort(
+    (x, y) => y - x,
+  );
   return (hi + 0.05) / (lo + 0.05);
 }
 
@@ -40,11 +44,14 @@ describe("visual tokens", () => {
     ["muted", "surface-2"],
     ["accent", "surface-2"],
     ["review", "surface-2"],
+    ["ok", "surface-2"],
+    ["warn", "surface-2"],
     ["danger", "surface-2"],
     ["term-muted", "term-bg"],
     ["ansi-blue", "term-bg"],
   ])("%s on %s is readable", (text, surface) => {
-    expect(contrast(text, surface)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(text, surface, "")).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(text, surface, light)).toBeGreaterThanOrEqual(4.5);
   });
 
   it("gives the browser bar and the installed app the page colour", () => {

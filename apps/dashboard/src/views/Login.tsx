@@ -2,6 +2,7 @@ import { type FormEvent, useEffect, useRef, useState } from "react";
 import { ActionButton, useAction } from "../ActionButton";
 import { api, call, setToken } from "../api";
 import { Brand } from "../Brand";
+import { ThemePicker } from "../ThemePicker";
 
 /** Matched by `.login form input:-webkit-autofill` in styles.css. */
 export const LOGIN_AUTOFILL_ANIMATION = "login-autofill-start";
@@ -78,6 +79,7 @@ export function Login({ onLogin }: { onLogin: () => void }) {
         >
           Sign in
         </ActionButton>
+        <ThemePicker />
       </form>
     </main>
   );

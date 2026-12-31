@@ -37,7 +37,7 @@ describe("parseRoute", () => {
       taskId: null,
       filter: { states: [], q: "a/b" },
     });
-    expect(defaultHash("#tasks?q=a%2Fb", true)).toBeNull();
+    expect(defaultHash("#tasks?q=a%2Fb")).toBeNull();
     window.location.hash = "#home?x=1";
     expect(parseRoute()).toEqual({ tab: "dashboard" });
     expect(window.location.hash).toBe("#dashboard?x=1");
@@ -86,7 +86,7 @@ describe("tasks filter route", () => {
   });
 
   it("is not rewritten as an invalid hash and keeps a task id", () => {
-    expect(defaultHash("#tasks?state=blocked", true)).toBeNull();
+    expect(defaultHash("#tasks?state=blocked")).toBeNull();
     window.location.hash = "#tasks/abc?state=failed";
     expect(parseRoute()).toMatchObject({ tab: "tasks", taskId: "abc" });
   });

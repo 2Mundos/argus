@@ -190,7 +190,7 @@ export function LiveStatusBar(props: LiveStatusBarProps) {
           <span className="live-status-line">{detail}</span>
           {facts.length > 0 && <span className="live-status-facts">{facts.join(" · ")}</span>}
         </button>
-        <MergeQueueStatus now={now} />
+        <MergeQueueStatus now={now} setOpen={setOpen} />
       </div>
     </div>
   );

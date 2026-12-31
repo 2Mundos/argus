@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-30
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 
 # Internal Orchestrator
@@ -296,8 +296,8 @@ Getting a first account, worker and orchestrator is the
 
 ## 3.8 Dashboard
 
-- With `orchestrator.enabled`, the default route is **`#chat`**; otherwise
-  `#dashboard` (the renamed Home, [onboarding](onboarding.spec.md) 3.4). With the
+- Today is the default route ([onboarding](onboarding.spec.md) 3.4).
+  With the orchestrator enabled, Chat appears beside Today. With the
   orchestrator off, `#chat` shows an empty state that opens onboarding step 3.
 - Layout inside the existing three-column shell: the left nav stays; a
   conversation list (Updates pinned first, then by recency, with **New chat**)

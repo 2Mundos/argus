@@ -9,6 +9,7 @@ import { Palette, usePaletteKeys } from "./Palette";
 import { Icon, isCurrent, PrimaryNav, SEARCH_ICON, SIGN_OUT_ICON } from "./PrimaryNav";
 import { SETUP_SUB, type SetupSub, TABS, WORKERS_SUB, type WorkersSub } from "./pages";
 import { modKey } from "./palette";
+import { ThemePicker } from "./ThemePicker";
 import { hashPath, isNewTask, parseTaskFilter, type TaskFilter } from "./taskRoute";
 import { confirmDiscard, subscribeHash } from "./unsaved";
 import { Home } from "./views/Home";
@@ -111,19 +112,13 @@ export function parseRoute(): Route {
 
 const ROUTE_HEADS = new Set(["tasks", "workers", "setup", ...Object.keys(TABS)]);
 
-/** Where the app lands: Chat with the orchestrator on, the Dashboard without it (onboarding 3.4). */
-/** The signed-in logo always opens the dashboard, which has no menu entry. */
 export const BRAND_HREF = "#dashboard";
 
-export function homeHash(orchestrator: boolean): string {
-  return orchestrator ? "#chat" : "#dashboard";
-}
-
 /** The hash to rewrite an empty or invalid one to, else null. */
-export function defaultHash(hash: string, orchestrator: boolean): string | null {
+export function defaultHash(hash: string): string | null {
   const head = hashPath(hash).split("/")[0] ?? "";
   if (ROUTE_HEADS.has(head) || head in LEGACY) return null;
-  return homeHash(orchestrator);
+  return BRAND_HREF;
 }
 
 export function App() {
@@ -270,10 +265,9 @@ function Shell({ onSignOut }: { onSignOut: () => void }) {
   const orchestrator = onboarding?.orchestrator ?? false;
   const palette = usePaletteKeys({ orchestrator, goTo });
   useEffect(() => {
-    if (!onboarding) return;
-    const next = defaultHash(window.location.hash, onboarding.orchestrator);
+    const next = defaultHash(window.location.hash);
     if (next) window.location.hash = next;
-  }, [onboarding]);
+  }, [route]);
 
   const openDecisions = overview?.decisions.by_state.open;
   const awaiting = overview?.tasks.awaiting_approval;
@@ -301,6 +295,7 @@ function Shell({ onSignOut }: { onSignOut: () => void }) {
             orchestrator={orchestrator}
           />
           <ServerBox system={system} />
+          <ThemePicker />
           <button type="button" className="nav-signout" onClick={onSignOut}>
             <Icon d={SIGN_OUT_ICON} />
             <span className="nav-text">Sign out</span>

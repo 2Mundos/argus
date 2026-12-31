@@ -77,6 +77,7 @@ export function PrimaryNav({
 }) {
   return (
     <nav aria-label="Primary">
+      <NavLink href="#dashboard" current={isCurrent("#dashboard", route)} label="Today" />
       {orchestrator && <NavLink href="#chat" current={isCurrent("#chat", route)} label="Chat" />}
       <NavLink href="#tasks" current={isCurrent("#tasks", route)} label="Tasks" count={awaiting} />
       <NavLink

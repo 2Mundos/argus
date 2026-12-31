@@ -74,7 +74,7 @@ describe("Palette", () => {
     note.focus();
     await user.keyboard("{Control>}k{/Control}");
     expect(document.activeElement).toBe(screen.getByRole("combobox"));
-    expect(selected()).toContain("Dashboard");
+    expect(selected()).toContain("Today");
     await user.keyboard("{ArrowUp}");
     expect(selected()).toContain("Sign out");
     await user.keyboard("{ArrowDown}{Enter}");

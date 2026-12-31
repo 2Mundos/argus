@@ -4,13 +4,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Home } from "./Home";
 
 const mock = vi.hoisted(() => ({
+  items: [] as unknown[],
+  post: vi.fn(),
   overview: undefined as unknown,
   overviewError: undefined as Error | undefined,
 }));
 
 vi.mock("../api", () => ({
-  api: { GET: (path: string) => path },
+  api: { GET: (path: string) => path, POST: mock.post },
   call: async (path: string) => {
+    if (path === "/api/inbox") return { items: mock.items };
+    if (path === "/api/tasks") return { items: [] };
     if (path === "/api/overview") {
       if (mock.overviewError) throw mock.overviewError;
       return mock.overview;
@@ -116,8 +120,9 @@ describe("Home", () => {
       knowledge: { pages_by_state: {}, proposals_by_state: zeros("open") },
     };
     render(<Home onOpenSetup={() => {}} />);
-    expect(screen.getByRole("heading", { name: "Dashboard" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Today" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Set up" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     expect(await screen.findByText("Awaiting approval")).toBeTruthy();
     expect(screen.getByText("Quota is not measured by Argus.")).toBeTruthy();
     expect(screen.queryByText("All states")).toBeNull();
@@ -126,9 +131,51 @@ describe("Home", () => {
     expect(screen.queryByText("Nothing needs attention right now.")).toBeNull();
   });
 
+  it("answers the selected decision with its own draft after switching rows", async () => {
+    mock.overviewError = new Error("unavailable");
+    mock.items = ["east", "west"].map((id) => ({
+      subject_type: "task",
+      subject_id: id,
+      title: id,
+      age_s: 90,
+      decision_id: id,
+      impact: 1,
+      blocks: [{ id: "next-" + id, title: "Deploy " + id }],
+      decision: {
+        id,
+        kind: "question",
+        question: "Region for " + id + "?",
+        subject_type: "task",
+        subject_id: id,
+        requested_by: "admin",
+        created_at: "2026-12-01T00:00:00Z",
+      },
+    }));
+    render(<Home />);
+    const answer = await screen.findByRole("textbox");
+    fireEvent.change(answer, { target: { value: "Europe" } });
+    fireEvent.click(screen.getByRole("button", { name: /west/ }));
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: /east/ }));
+    expect(screen.getByRole("link", { name: "Deploy east" }).getAttribute("href")).toBe(
+      "#tasks/next-east",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+    expect(await screen.findByRole("status")).toBeTruthy();
+    expect(mock.post).toHaveBeenCalledWith(
+      "/api/decisions/{decision_id}/answer",
+      expect.objectContaining({
+        params: { path: { decision_id: "east" } },
+        body: expect.objectContaining({ text: "Europe" }),
+      }),
+    );
+    expect(screen.queryByRole("button", { name: /east/ })).toBeNull();
+  });
+
   it("does not claim all-clear or show zeros when totals fail", async () => {
     mock.overviewError = new Error("boom");
     render(<Home />);
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     expect(await screen.findByText("Totals unavailable.")).toBeTruthy();
     expect(screen.getByText(/Totals failed to load: boom/)).toBeTruthy();
     expect(screen.queryByText("Nothing needs attention right now.")).toBeNull();
