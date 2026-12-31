@@ -8,7 +8,8 @@ attempt. `resume_merge` decides the merge on the stored delivery projection (whi
 requeues the parent once per approval for a worker attempt that holds the per-attempt
 merge authorization scoped to the approved PR and head and runs `argus-task merge`,
 the only forge writer. In a project whose merge queue lands (merge queue spec 3.8) no
-worker is woken: the same gates ask the queue to merge instead.
+worker is woken: the same gates ask the queue to merge instead, also when a worker
+attempt from before landing was turned on ended without merging.
 """
 
 import json
@@ -16,7 +17,12 @@ from datetime import timedelta
 from typing import Any
 
 import aiosqlite
-from argus_core.decisions import REVIEW_OPTIONS, Audience, DecisionKind
+from argus_core.decisions import (
+    MERGE_ATTEMPT_ENDED_GATE,
+    REVIEW_OPTIONS,
+    Audience,
+    DecisionKind,
+)
 from argus_core.delivery import Delivery, PrState
 from argus_core.tasks import Action, Deliverable, TaskState
 
@@ -31,6 +37,7 @@ from argus_api.tasks import independent_review as indep
 RESUMED_EVENT = "review.merge_resumed"
 BLOCKED_EVENT = "review.merge_resume_blocked"
 QUEUED_EVENT = "review.merge_queued"
+REPAIR_EVENT = "review.steward_repair_requested"
 
 
 async def _newest_id(
@@ -49,7 +56,11 @@ async def _newest_id(
 
 
 async def resumed_for_approval(
-    conn: aiosqlite.Connection, task_id: str, pr: str | None, head: str | None
+    conn: aiosqlite.Connection,
+    task_id: str,
+    pr: str | None,
+    head: str | None,
+    kinds: tuple[str, ...] = (RESUMED_EVENT, REPAIR_EVENT),
 ) -> bool:
     """True when the current approval of exactly (pr, head) already earned its one
     worker attempt: a merge resume or a steward repair request newer than the approval,
@@ -57,7 +68,7 @@ async def resumed_for_approval(
     passed = 0
     for kind in (indep.PASSED_EVENT, review_policy.SKIPPED_EVENT):
         passed = max(passed, (await _newest_id(conn, task_id, kind))[0])
-    for kind in (RESUMED_EVENT, "review.steward_repair_requested"):
+    for kind in kinds:
         resumed, data = await _newest_id(conn, task_id, kind)
         if (
             resumed > passed > 0
@@ -66,6 +77,36 @@ async def resumed_for_approval(
         ):
             return True
     return False
+
+
+async def _attempt_spent(
+    conn: aiosqlite.Connection, task_id: str, pr: str | None, head: str | None
+) -> bool:
+    """True when no (other) worker is to be woken for this approval. A request to the
+    merge queue after the attempt means landing was turned off again since: its requests
+    ended with it, so a worker gets one more."""
+    if await resumed_for_approval(conn, task_id, pr, head, (REPAIR_EVENT,)):
+        return True
+    resumed, _ = await _newest_id(conn, task_id, RESUMED_EVENT)
+    queued, _ = await _newest_id(conn, task_id, QUEUED_EVENT)
+    return resumed > queued and await resumed_for_approval(conn, task_id, pr, head)
+
+
+async def attempt_decision(
+    conn: aiosqlite.Connection, task_id: str, pr: str | None, head: str | None
+) -> str | None:
+    """The task's only open review decision, when it just says that the worker attempt
+    at exactly (pr, head) ended unmerged. A person's own gate is never this one."""
+    ids = await decisions.open_ids(conn, "task", task_id, (DecisionKind.REVIEW,))
+    if len(ids) != 1:
+        return None
+    payload = (await decisions.get(conn, ids[0])).payload or {}
+    mine = (
+        payload.get("gate") == MERGE_ATTEMPT_ENDED_GATE
+        and indep._same_pr(payload.get("pr"), pr)
+        and indep._same_sha(payload.get("head_sha"), head)
+    )
+    return ids[0] if mine else None
 
 
 async def block(tx: Tx, parent_id: str, reason: str, actor: str, **extra: Any) -> None:
@@ -99,7 +140,11 @@ async def resume_merge(
         or parent["kind"] == indep.CODE_REVIEW_KIND
         or Deliverable(parent["deliverable"]) is not Deliverable.PR_MERGED
         or await indep.has_active_reviewer(tx.conn, task_id)
-        or await decisions.open_ids(tx.conn, "task", task_id, (DecisionKind.REVIEW,))
+    ):
+        return False
+    ended = await attempt_decision(tx.conn, task_id, reviewed_pr, reviewed_head)
+    if ended is None and await decisions.open_ids(
+        tx.conn, "task", task_id, (DecisionKind.REVIEW,)
     ):
         return False
     seen = await delivery_process.stored_delivery(tx.conn, task_id)
@@ -117,12 +162,18 @@ async def resume_merge(
         return False  # moved, replaced, closed, merged or unread: settle decides
     if await review_policy.human_gate(tx.conn, parent, reviewed_pr, reviewed_head):
         return False  # a person merges this head (review policy spec 3.4)
-    if await resumed_for_approval(tx.conn, task_id, reviewed_pr, reviewed_head):
-        return False  # one attempt per approval; a retry is an explicit decision
+    landing = await merge_queue_land.landing_of(tx.conn, parent, seen.pr, head.sha)
+    if landing is None:
+        # One attempt per approval; a retry is an explicit decision.
+        if ended or await _attempt_spent(tx.conn, task_id, reviewed_pr, reviewed_head):
+            return False
+    elif await resumed_for_approval(
+        tx.conn, task_id, reviewed_pr, reviewed_head, (REPAIR_EVENT,)
+    ):
+        return False  # a repair that left the head as it was; the steward decides
     forge_policy = readiness.forge_review_policy(
         await settings_svc.forge_agentic_review_required(tx.conn, parent["project"])
     )
-    landing = await merge_queue_land.landing_of(tx.conn, parent, seen.pr, head.sha)
     replaced = landing.replaced if landing else None
     if not readiness.pr_gate(seen, forge_policy, replaced).ready:
         return False  # CI, review or mergeability not met on this head yet
@@ -153,7 +204,9 @@ async def resume_merge(
         )
         return False
     if landing is not None and head.sha:
-        return await _queue_merge(tx, parent, landing.base, seen, head.sha, actor)
+        return await _queue_merge(
+            tx, parent, landing.base, seen, head.sha, actor, ended
+        )
     note = (
         f"## Merge continuation (attempt {parent['attempt'] + 1})\n\n"
         f"Independent review approved {seen.pr} at {head.sha}. Change no code."
@@ -181,10 +234,17 @@ async def resume_merge(
 
 
 async def _queue_merge(
-    tx: Tx, parent: aiosqlite.Row, base: str, seen: Delivery, head: str, actor: str
+    tx: Tx,
+    parent: aiosqlite.Row,
+    base: str,
+    seen: Delivery,
+    head: str,
+    actor: str,
+    ended: str | None,
 ) -> bool:
     """Ask the merge queue for the approved head; the parent keeps waiting for the forge
-    to show the merge. Asking again for the same head changes nothing."""
+    to show the merge. Asking again for the same head changes nothing. `ended`, the
+    decision about an unmerged worker attempt, is withdrawn once the queue has the PR."""
     from argus_api import merge_queue_land
 
     task_id = parent["id"]
@@ -192,14 +252,21 @@ async def _queue_merge(
         await block(tx, task_id, "merge_queue_other_base", actor, head_sha=head)
         return False
     try:
-        entry_id = await merge_queue_land.request(tx, task_id, seen.pr, head, actor)
+        entry_id = await merge_queue_land.request(
+            tx, task_id, seen.pr, head, actor, ended
+        )
     except (ConflictError, ValidationFailedError) as exc:
         await block(
             tx, task_id, "merge_queue_refused", actor, head_sha=head, why=exc.message
         )
         return False
-    _, last = await _newest_id(tx.conn, task_id, QUEUED_EVENT)
-    if last.get("entry_id") != entry_id:
+    if ended:
+        if not await merge_queue_land.has_request(tx.conn, task_id):
+            return False  # it was rejected or taken out before: that needs an answer
+        await decisions.cancel_open(tx, "task", task_id, (DecisionKind.REVIEW,))
+    queued, last = await _newest_id(tx.conn, task_id, QUEUED_EVENT)
+    resumed, _ = await _newest_id(tx.conn, task_id, RESUMED_EVENT)
+    if last.get("entry_id") != entry_id or resumed > queued:
         data = {"pr": seen.pr, "head_sha": head, "entry_id": entry_id}
         await record(tx, actor, "task", task_id, QUEUED_EVENT, data)
     return True
@@ -225,4 +292,9 @@ async def open_unmerged_decision(
         options=list(REVIEW_OPTIONS),
         audience=Audience.ORCHESTRATOR,
         requested_by=actor,
+        payload={
+            "gate": MERGE_ATTEMPT_ENDED_GATE,
+            "pr": seen.pr,
+            "head_sha": seen.head.sha if seen.head else None,
+        },
     )

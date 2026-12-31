@@ -47,6 +47,7 @@ export const EXIT_CODES = Object.freeze({
   policy_denied: 13,
   ambiguous: 14,
   bad_response: 15,
+  merge_queue_only: 16,
 });
 
 export class GiteaError extends Error {
@@ -307,14 +308,24 @@ function httpErrorCode(status, product = "Gitea") {
   return "http_error";
 }
 
+/** Argus's credential proxy refused what only the merge queue may do (merge queue spec 3.8). */
+async function isMergeQueueOnly(response) {
+  try {
+    return JSON.parse((await response.text()).slice(0, 4096))?.error === "merge_queue_only";
+  } catch {
+    return false;
+  }
+}
+
 async function httpError(response, method, path, product = "Gitea") {
-  const code =
+  let code =
     response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0"
       ? "rate_limited"
       : httpErrorCode(response.status, product);
+  if (code === "forbidden" && (await isMergeQueueOnly(response))) code = "merge_queue_only";
   let detail = "";
   // 401/403 bodies come from the gateway or auth layer; never echo them.
-  if (code !== "unauthorized" && code !== "forbidden") {
+  if (!["unauthorized", "forbidden", "merge_queue_only"].includes(code)) {
     try {
       const text = (await response.text()).slice(0, 4096);
       const parsed = JSON.parse(text);

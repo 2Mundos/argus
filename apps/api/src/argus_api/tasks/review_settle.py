@@ -80,7 +80,12 @@ async def _reviewer_unavailable(conn: aiosqlite.Connection, row: aiosqlite.Row) 
 
 async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -> bool:
     """Settle one waiting parent from a fresh forge read; True when it succeeded."""
-    from argus_api.merge_queue_land import approved_on_forge, can_take_approval
+    from argus_api.merge_queue_land import (
+        approved_on_forge,
+        can_take_approval,
+        landing_of,
+    )
+    from argus_api.tasks.merge_resume import attempt_decision
 
     async with db.read() as conn:
         row = await tasks.task_row(conn, task_id)
@@ -88,6 +93,13 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
         if row["block_reason"] != indep.AWAITING_FORGE and not unavailable:
             return False
         reviewed_pr, reviewed = await indep.reviewed_approval_of(conn, task_id)
+        # Landing was turned on after a worker attempt ended unmerged: the queue may
+        # take the merge over. Everything else waits for that decision's answer.
+        takeover = (
+            reviewed_pr is not None
+            and await attempt_decision(conn, task_id, reviewed_pr, reviewed) is not None
+            and await landing_of(conn, row, reviewed_pr, reviewed) is not None
+        )
         forge = None
         # An active approving child may still take a repair, so a reviewer alone does
         # not stop the read.
@@ -96,6 +108,7 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
             or await indep.merge_continuation_due(conn, row)
         ) and (
             unavailable
+            or takeover
             or not await decisions.open_ids(
                 conn, "task", task_id, (DecisionKind.REVIEW,)
             )
@@ -132,6 +145,13 @@ async def settle_task(db: Database, checker: delivery.PrChecker, task_id: str) -
         if row["block_reason"] != indep.AWAITING_FORGE:
             return False  # settled, cancelled or answered meanwhile
         if await decisions.open_ids(tx.conn, "task", task_id, (DecisionKind.REVIEW,)):
+            if takeover and await indep.reviewed_approval_of(tx.conn, task_id) == (
+                reviewed_pr,
+                reviewed,
+            ):
+                await delivery_dispatch.dispatch_merge(
+                    tx, row, forge, reviewed_pr, reviewed, ACTOR
+                )
             return False
         original = (reviewed_pr, reviewed)
         if not reviewed and await approved_on_forge(tx.conn, row, seen):

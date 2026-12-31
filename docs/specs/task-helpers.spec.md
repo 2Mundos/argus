@@ -538,7 +538,10 @@ steer marker and the budget, then calls `mergePullRequest` (PUT `/pulls/N/merge`
 SHA, 30 s grace) and reads the PR back: merged, with a merge commit. The output is `{merged: true,
 merged_this_call, pr_head_sha, merge_commit_sha, merged_at}`. A head that moves before the PUT is
 re-gated, not merged. If the forge refuses the PUT, the PR is read again: merged means success,
-otherwise exit 12 `merge_refused` with the error and no retry. A transient error during the PUT
+otherwise exit 12 `merge_refused` with the error and no retry. When the credential proxy refused
+it because the project's merge queue is the only merger ([merge queue](merge-queue.spec.md) 3.8),
+the result is exit 12 `merge_queue_only`, and `action` says to complete the task with the PR open
+instead of retrying or asking. A transient error during the PUT
 is retried by the next poll, which sees the PR merged if the first request landed, so a re-run
 after a cap, a steer or an ambiguous response never merges twice. A steer ends the call with exit
 11 before any further request; the `waiting.json` record is `on: merge` while pending.
