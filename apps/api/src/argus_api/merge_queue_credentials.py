@@ -8,6 +8,7 @@ them."""
 import base64
 from typing import Literal
 
+import httpx2 as httpx
 from argus_core.accounts import repository_provider
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
@@ -23,6 +24,7 @@ from argus_api.tasks import delivery
 router = APIRouter(tags=["merge-queue"])
 
 Use = Literal["checkout", "landing"]
+CHECK_TIMEOUT_S = 10.0
 
 
 class QueueCredentialWrite(BaseModel):
@@ -67,6 +69,41 @@ def landing_login(
     return _login(store, "landing", project, host)
 
 
+async def _check_landing(
+    repo: tuple[str, str, str],
+    login: tuple[str, str],
+    transport: httpx.AsyncBaseTransport | None,
+) -> None:
+    """Refuse a token that cannot make the reads every merge depends on (3.8). What it
+    may write shows only when the queue writes."""
+    base, headers, auth = delivery.forge_client(delivery.PrRef(*repo, 0), login)
+
+    def refuse(why: str) -> ValidationFailedError:
+        return ValidationFailedError(
+            f"the landing token was not stored: {why}", code="landing_token_refused"
+        )
+
+    async with httpx.AsyncClient(
+        transport=transport, timeout=CHECK_TIMEOUT_S, follow_redirects=False
+    ) as client:
+        for path in ("", "/pulls", "/issues/comments"):
+            request = f"GET {path or 'the repository'}"
+            try:
+                res = await client.get(base + path, headers=headers, auth=auth)
+            except httpx.HTTPError as exc:
+                raise refuse(f"{request}: {type(exc).__name__}") from exc
+            if res.status_code != 200:
+                raise refuse(delivery.refused(request, res))
+            if path:
+                continue
+            try:
+                push = res.json()["permissions"]["push"]
+            except (ValueError, KeyError, TypeError):
+                push = None  # not disclosed
+            if push is False:
+                raise refuse("its account may not push to the repository")
+
+
 async def _get(
     db: Database, secrets: SecretStore, use: Use, slug: str
 ) -> QueueCredential:
@@ -87,6 +124,7 @@ async def _put(
     slug: str,
     body: QueueCredentialWrite,
     actor: str,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> QueueCredential:
     async with db.read() as conn:
         await knowledge.get_project(conn, slug)
@@ -101,6 +139,10 @@ async def _put(
     if (repository_provider(repo[0]) == "github") == (body.username is not None):
         raise ValidationFailedError(
             "username is required for a Gitea repository and refused for GitHub"
+        )
+    if use == "landing":
+        await _check_landing(
+            repo, (body.username or "x-access-token", token), transport
         )
     await secrets.put(
         _name(use, slug), {"host": repo[0], "username": body.username, "token": token}
@@ -171,7 +213,9 @@ async def put_landing_credential(
 ) -> QueueCredential:
     """Store or replace the token the merge queue merges and posts its status with,
     bound to the host of the project's repository. Use one made only for the queue, not
-    the token of the project's forge integration."""
+    the token of the project's forge integration. On Gitea it needs the scopes
+    `write:repository` and `read:issue`. It is tried against the repository first, and
+    refused (422 `landing_token_refused`) when a read that a merge needs fails."""
     return await _put(db, secrets, "landing", slug, body, caller.actor)
 
 

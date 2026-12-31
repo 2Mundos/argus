@@ -425,6 +425,7 @@ class Lander:
             job.setting.base,
             outcome.base_sha,
         )
+        failed = self.forge.failed
         if not posted:
             log.warning("merge-queue: no status on entry %s", job.entry_id)
         async with self.db.write() as tx:
@@ -438,7 +439,7 @@ class Lander:
                 )
                 return await mq.finish(tx, job.entry_id, outcome)
         if not posted:
-            return await self._unread(job, outcome)
+            return await self._unread(job, outcome, failed)
         await self._land(job, outcome)
 
     async def _verified_only(self, tx: Tx, entry_id: int, outcome: mq.Outcome) -> None:
@@ -450,9 +451,9 @@ class Lander:
         )
         await mq.finish(tx, entry_id, outcome)
 
-    async def _unread(self, job: mq.Job, outcome: mq.Outcome) -> None:
+    async def _unread(self, job: mq.Job, outcome: mq.Outcome, failed: str) -> None:
         reason = (
-            UNREAD
+            f"{UNREAD}: {failed}"
             if self.forge.ready(job.project, job.ref)
             else "the project has no landing credential for its repository"
         )
@@ -472,7 +473,7 @@ class Lander:
         assert outcome.base_sha and outcome.tree_sha and job.setting.base
         pull = await self.forge.pull(job.project, job.ref)
         if pull is None:
-            return await self._unread(job, outcome)
+            return await self._unread(job, outcome, self.forge.failed)
         reason = None
         if _ineligible(pull, job.setting.base):
             reason = "the pull request is closed or no longer eligible"
@@ -484,10 +485,10 @@ class Lander:
             )
         seen = await self.forge.gates(job.project, job.ref)
         if seen is None:
-            return await self._unread(job, outcome)
+            return await self._unread(job, outcome, self.forge.failed)
         tip = await self.forge.tip(job.project, job.ref, job.setting.base)
         if tip is None:
-            return await self._unread(job, outcome)
+            return await self._unread(job, outcome, self.forge.failed)
         async with self.db.write() as tx:
             entry = await _running(tx.conn, job.entry_id)
             if entry is None:
@@ -614,11 +615,15 @@ class Lander:
             return setting.merge_style
 
     async def _wait(self, entry_id: int) -> None:
+        failed = self.forge.failed
         log.warning("merge-queue: entry %s: the merge could not be read back", entry_id)
         async with self.db.write() as tx:
             await tx.conn.execute(
                 "UPDATE merge_queue_entries SET reason = ? WHERE id = ?",
-                ("waiting for the forge to say whether it was merged", entry_id),
+                (
+                    f"waiting for the forge to say whether it was merged: {failed}",
+                    entry_id,
+                ),
             )
 
     async def _landed(

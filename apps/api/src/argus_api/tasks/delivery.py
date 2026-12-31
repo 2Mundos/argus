@@ -752,6 +752,17 @@ def forge_client(
     return base, headers, basic
 
 
+def refused(request: str, res: httpx.Response) -> str:
+    """`request` and the forge's own words for not answering it. Not trusted text."""
+    try:
+        body = res.json()
+    except ValueError:
+        body = None
+    said = body.get("message") if isinstance(body, dict) else None
+    why = f": {said[:200]}" if isinstance(said, str) and said else ""
+    return f"{request}: HTTP {res.status_code}{why}"
+
+
 class PrChecker:
     """Reads one PR and its exact-head checks from its forge. Concurrent reads of
     the same PR share one request and a result is reused for CACHE_S seconds."""
@@ -763,6 +774,8 @@ class PrChecker:
     ) -> None:
         self.secrets = secrets
         self.transport = transport
+        # Of a landing read: its reviews and comments that did not answer.
+        self.failed: list[str] = []
         self._flight: dict[PrRef, asyncio.Task[ForgeSnapshot]] = {}
         self._cache: dict[PrRef, tuple[float, ForgeSnapshot]] = {}
 
@@ -1061,11 +1074,15 @@ class PrChecker:
                         response = await self._get(
                             client, base + path, headers, basic, deadline
                         )
-                        return (
-                            response.json()
-                            if response is not None and response.status_code == 200
-                            else None
+                        if response is not None and response.status_code == 200:
+                            return response.json()
+                        request = f"GET {path.partition('?')[0]}"
+                        self.failed.append(
+                            refused(request, response)
+                            if response is not None
+                            else f"{request}: no answer in time"
                         )
+                        return None
 
                     github = ref.provider == "github"
                     author = (body.get("user") or {}).get("login")

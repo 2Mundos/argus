@@ -10,6 +10,7 @@ import pytest
 from api_support import FakeClock
 from argus_api import main as _main  # noqa: F401  (loads the packages in order)
 from argus_api import merge_queue as mq
+from argus_api import merge_queue_credentials as credentials
 from argus_api import merge_queue_land as land
 from argus_api import merge_queue_switch as switch
 from argus_api import merge_queue_view as view
@@ -46,6 +47,9 @@ REF = PrRef(*REPO, 1)
 PASSED = mq.Outcome(mq.Verdict.PASSED, base_sha=BASE, tree_sha=TREE)
 FAILED = mq.Outcome(mq.Verdict.FAILED, base_sha=BASE, tree_sha=TREE)
 REVIEW_ON = {"mode": "different_model", "max_rounds": 3}
+NO_SCOPE = (
+    "token does not have at least one of required scope(s), required=[read:issue]"
+)
 LAND = {**SHADOW, "mode": "land", "merge_style": "squash"}
 
 
@@ -66,6 +70,8 @@ class Gitea:
         self.checks: list[dict[str, Any]] = []
         self.head_repo = 1
         self.down: set[str] = set()  # path parts that answer 502
+        self.denied: set[str] = set()  # path parts the token has no scope for
+        self.push = True
 
     # What the queue's own poll sees.
     async def list_open(self, _conn, repo) -> list[OpenPr]:
@@ -79,6 +85,8 @@ class Gitea:
         path = request.url.path.removeprefix("/api/v1/repos/o/r")
         if any(part in path for part in self.down):
             return httpx.Response(502)
+        if any(part in path for part in self.denied):
+            return httpx.Response(403, json={"message": NO_SCOPE})
         if path == "/pulls/1/merge":
             return self.merge(json.loads(request.content))
         if path.startswith("/statuses/"):
@@ -95,6 +103,9 @@ class Gitea:
         found = {
             f"/commits/{self.head}/statuses": self.checks,
             "/branch_protections/main": {},
+            "": {"permissions": {"push": self.push}},
+            "/pulls": [],
+            "/issues/comments": [],
             "/pulls/1": {
                 "state": self.state,
                 "merged": self.merged,
@@ -469,6 +480,64 @@ async def test_without_a_landing_credential_nothing_is_merged(world: World) -> N
     entry = await world.entry(entry_id)
     assert entry.verdict == "infra_error"
     assert entry.reason == "the project has no landing credential for its repository"
+
+
+@pytest.mark.parametrize(
+    ("part", "request_"),
+    [
+        ("/issues/1/comments", "GET /issues/1/comments"),
+        ("/branches/main", "GET /branches/main"),
+        ("/statuses/", f"POST /statuses/{HEAD}"),
+    ],
+)
+async def test_an_entry_names_the_forge_request_that_failed(
+    world: World, part: str, request_: str
+) -> None:
+    entry_id = await world.request()
+    world.gitea.denied = {part}
+    await world.give(PASSED)
+    await world.give(PASSED)  # the one retry of an infra_error
+    entry = await world.entry(entry_id)
+    assert entry.verdict == "infra_error"
+    assert entry.reason == f"{land.UNREAD}: {request_}: HTTP 403: {NO_SCOPE}"
+    assert world.gitea.calls == []
+
+
+async def test_a_landing_token_is_stored_only_when_it_can_do_the_job(
+    world: World,
+) -> None:
+    name = "merge-queue-landing-demo"
+
+    async def put(token: str) -> None:
+        body = credentials.QueueCredentialWrite.model_validate(
+            {"username": "bot", "token": token}
+        )
+        await credentials._put(
+            world.db,
+            world.secrets,
+            "landing",
+            "demo",
+            body,
+            "admin:a",
+            httpx.MockTransport(world.gitea),
+        )
+
+    async def refused(match: str) -> None:
+        with pytest.raises(ValidationFailedError, match=match) as error:
+            await put("new")
+        assert error.value.code == "landing_token_refused"
+        assert "new" not in error.value.message
+        assert (world.secrets.get(name) or {})["token"] == "t"  # the old one stays
+
+    world.gitea.denied = {"/issues/comments"}
+    await refused(r"GET /issues/comments: HTTP 403: .*read:issue")
+    world.gitea.denied, world.gitea.down = set(), {"/pulls"}
+    await refused("GET /pulls: HTTP 502")
+    world.gitea.down, world.gitea.push = set(), False
+    await refused("may not push")
+    world.gitea.push = True
+    await put("new")
+    assert (world.secrets.get(name) or {})["token"] == "new"
 
 
 def review(state: str, commit: str = HEAD, login: str = "Ana", **kw: Any) -> dict:

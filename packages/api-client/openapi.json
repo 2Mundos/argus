@@ -48079,7 +48079,7 @@
         ]
       },
       "put": {
-        "description": "Store or replace the token the merge queue merges and posts its status with,\nbound to the host of the project's repository. Use one made only for the queue, not\nthe token of the project's forge integration.",
+        "description": "Store or replace the token the merge queue merges and posts its status with,\nbound to the host of the project's repository. Use one made only for the queue, not\nthe token of the project's forge integration. On Gitea it needs the scopes\n`write:repository` and `read:issue`. It is tried against the repository first, and\nrefused (422 `landing_token_refused`) when a read that a merge needs fails.",
         "operationId": "put_landing_credential_api_projects__slug__merge_queue_landing_credential_put",
         "parameters": [
           {

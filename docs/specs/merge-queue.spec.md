@@ -433,6 +433,22 @@ rotates it per project, like the checkout token, with
 belong to the same forge account as the workers' token, because the proxy, not the
 account, keeps workers from merging.
 
+| Forge | What the token needs | Why |
+| --- | --- | --- |
+| Gitea | `write:repository` | read the PR, its reviews, statuses and `base`; post the status; merge |
+| Gitea | `read:issue` | read the PR's comments, which Gitea serves as issue comments |
+| GitHub, classic | `repo` | all of the above |
+| GitHub, fine-grained | write on Contents and Commit statuses, read on Pull requests and Issues | the same |
+
+Before it is stored, Argus reads the repository, its pull requests and its issue comments
+with it. A read that fails, or an account that may not push, refuses the token
+(`landing_token_refused`) with the request and the forge's answer, and the stored one
+stays. So a forge that is down refuses it too. What the token may write is not checked: only
+a write would show it. The GitHub rows are not verified on a live repository.
+
+When a forge call fails before or after a merge, the entry's `reason` names the request
+and the forge's answer, and the log has the same line.
+
 **The queue's status.** Argus posts the commit status `argus/merge-queue` on the head of
 every PR it verifies, with the landing credential. The forge requires that status on `base`
 in place of `forge_checks`; an admin makes that change on the forge. It comes from PRs that
