@@ -284,8 +284,9 @@ Surfaces, all from `merge_queue_view.py`:
 - **REST:** `GET /api/projects/{slug}/merge-queue` (managers; finished entries are paged),
   `GET /api/tasks/{task_id}/merge-queue`, and for an admin `POST .../entries/{id}/cancel`,
   `POST .../entries/{id}/retry` and `PUT .../entries/{id}/cause`.
-- **Status bar:** the dashboard's [live status bar](live-work.spec.md) (3.4) always shows,
-  for each project whose queue is on, one short fact that links to its queue view: halted, the
+- **Status bar:** the dashboard's [live status bar](live-work.spec.md) (3.4) lists
+  enabled projects with halted queues first. Expand the bar on phones to see
+  all projects. Each fact links to its queue view and shows a halt, the
   pull request being verified and for how long, how many wait, or idle. In `land` it also
   counts the `pr_merged` tasks that wait for their merge while their pull request is not in
   the queue. A task is there for a moment after its approval, or while a person has to merge;

@@ -75,6 +75,8 @@
   /* Heights of the fixed bars; small screens override them. */
   --top-bar: 3rem;
   --tab-bar: 0px;
+  --status-height: 2.25rem;
+  --status-space: var(--status-height);
 
   color-scheme: dark;
   font:
@@ -391,7 +393,7 @@ label.check input {
   max-height: 100vh;
   overflow: hidden;
   /* Room under main/rail so a fixed live-status bar never covers the last lines. */
-  padding-bottom: 2.25rem;
+  padding-bottom: var(--status-space);
   box-sizing: border-box;
 }
 .shell:has(.workers-rail.collapsed) {
@@ -725,7 +727,7 @@ nav a {
   z-index: 6;
   display: flex;
   flex-direction: column;
-  height: 2.25rem;
+  height: var(--status-height);
   overflow: hidden;
   background: var(--bg);
   border-top: 1px solid var(--border);
@@ -808,33 +810,44 @@ nav a {
   white-space: nowrap;
 }
 .merge-queue-status a {
+  --queue-color: var(--muted);
   display: flex;
+  flex: none;
   align-items: center;
   align-self: stretch;
-  gap: 0.4rem;
-  padding: 0 0.85rem;
+  gap: 0.45rem;
+  padding: 0 0.8rem;
   border-left: 1px solid var(--border);
   color: inherit;
   text-decoration: none;
+  font-variant-numeric: tabular-nums;
 }
-.merge-queue-status a:hover {
+.merge-queue-status .nav-icon,
+.merge-queue-status strong {
+  color: var(--queue-color);
+}
+.merge-queue-status a[data-tone="active"] {
+  --queue-color: var(--accent);
+}
+.merge-queue-status a[data-tone="attention"] {
+  --queue-color: var(--warn);
+}
+.merge-queue-status a[data-tone="halted"] {
+  --queue-color: var(--danger);
+}
+.merge-queue-status a:is([data-tone="attention"], [data-tone="halted"]) {
+  background: color-mix(in srgb, var(--queue-color) 7%, var(--bg));
   color: var(--text);
 }
-.merge-queue-status a::before {
-  content: "";
-  width: 0.45rem;
-  height: 0.45rem;
-  border-radius: 50%;
-  background: var(--muted);
+.merge-queue-status a:hover {
+  background: var(--surface-2);
+  color: var(--text);
 }
-.merge-queue-status a[data-tone="active"]::before {
-  background: var(--ok);
+.live-status-row :focus-visible {
+  outline-offset: -2px;
 }
-.merge-queue-status a[data-tone="attention"]::before {
-  background: var(--warn);
-}
-.merge-queue-status a[data-tone="halted"]::before {
-  background: var(--danger);
+.queue-more {
+  display: none;
 }
 .live-status-strip {
   flex: 1 1 0;
@@ -842,7 +855,7 @@ nav a {
   display: flex;
   align-items: center;
   gap: 0.65rem;
-  min-height: 2.25rem;
+  min-height: calc(var(--status-height) - 1px);
   width: 100%;
   margin: 0;
   padding: 0.25rem 0.85rem;
@@ -880,11 +893,63 @@ nav a {
   .live-status-facts {
     display: none;
   }
+  .live-status:not(.open) .live-status-row:has(.merge-queue-status) .live-status-line,
+  .live-status:not(.open) .merge-queue-status a ~ a {
+    display: none;
+  }
+  .live-status:not(.open) .live-status-row:has(.merge-queue-status) .live-status-strip {
+    flex: none;
+    width: auto;
+    padding-inline: 0.65rem;
+  }
   .merge-queue-status {
-    max-width: 78%;
+    flex: 1;
+    min-width: 0;
+    max-width: none;
   }
   .merge-queue-status a {
+    flex: 1;
+    min-width: 0;
+    padding-inline: 0.55rem;
+  }
+  .live-status:not(.open) .merge-queue-status span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .live-status:not(.open) .merge-queue-status strong {
+    display: inline-block;
+    max-width: 35vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: bottom;
+  }
+  .live-status:not(.open) .queue-more {
+    display: block;
+    align-self: stretch;
+    min-width: 40px;
     padding: 0 0.6rem;
+    border: 0;
+    border-left: 1px solid var(--border);
+    border-radius: 0;
+    background: var(--surface);
+  }
+  .live-status.open .live-status-row {
+    flex-direction: column;
+  }
+  .live-status.open .merge-queue-status {
+    flex: none;
+    flex-direction: column;
+    max-height: 25dvh;
+    overflow-y: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .live-status.open .merge-queue-status a {
+    flex: none;
+    min-height: var(--status-height);
+    padding: 0.5rem 0.75rem;
+    border: 0;
+    border-top: 1px solid var(--border);
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -6171,7 +6236,7 @@ label.header-toggle {
   position: fixed;
   left: 12px;
   right: 12px;
-  bottom: 12px;
+  bottom: calc(var(--tab-bar) + var(--status-space) + 0.5rem);
   z-index: 50;
   display: flex;
   align-items: center;
@@ -6194,7 +6259,6 @@ label.header-toggle {
 
 @media (max-width: 600px) {
   .install-banner {
-    bottom: calc(var(--tab-bar) + 0.5rem);
     flex-wrap: wrap;
     z-index: 5;
   }
@@ -6208,7 +6272,7 @@ label.header-toggle {
     padding-inline: 0.65rem;
   }
   .shell:has(+ .install-banner) {
-    padding-bottom: calc(var(--tab-bar) + 7rem);
+    padding-bottom: calc(var(--tab-bar) + var(--status-space) + 7rem);
   }
 }
 
@@ -6767,7 +6831,7 @@ label.header-toggle {
     --tab-bar: calc(4rem + env(safe-area-inset-bottom));
   }
   .shell {
-    padding-bottom: calc(var(--tab-bar) + 0.5rem);
+    padding-bottom: calc(var(--tab-bar) + var(--status-space) + 0.5rem);
   }
   .nav-side {
     justify-content: space-between;
@@ -6840,11 +6904,12 @@ label.header-toggle {
   .live-status {
     bottom: var(--tab-bar);
   }
-  .live-status:not(.open):has(.status-live):not(:has([data-tone]:not([data-tone="idle"]))) {
-    display: none;
+  :root:has(.live-status .status-live):not(:has(.merge-queue-status a:not([data-tone="idle"]))) {
+    --status-space: 0px;
+    --status-display: none;
   }
-  .shell:has(.merge-queue-status [data-tone]:not([data-tone="idle"])) {
-    padding-bottom: calc(var(--tab-bar) + 2.75rem);
+  .live-status:not(.open) {
+    display: var(--status-display, flex);
   }
   .more-overlay {
     align-items: flex-end;
@@ -6915,7 +6980,7 @@ label.header-toggle {
   /* A chat fills the screen between the two bars and scrolls its messages. */
   main > section.chat-page {
     flex: none;
-    height: calc(100dvh - var(--top-bar) - var(--tab-bar) - 0.5rem);
+    height: calc(100dvh - var(--top-bar) - var(--tab-bar) - var(--status-space) - 0.5rem);
   }
 }
 @media (max-width: 720px) {
@@ -6997,6 +7062,9 @@ label.header-toggle {
   }
 }
 @media (pointer: coarse) {
+  :root {
+    --status-height: 41px;
+  }
   /* Below 16 px iOS zooms the page when a field gets focus. */
   .shell :is(input, select, textarea),
   .login :is(input, select, textarea),

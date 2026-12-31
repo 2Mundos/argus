@@ -98,7 +98,7 @@ The sources are:
 ## 3.4 Live status bar
 
 - A one-line bar fixed at the bottom of the dashboard shell (full width, under
-  the main column and the workers rail). Always visible while signed in.
+  the main column and the workers rail). Small screens hide a healthy, idle bar.
 - Collapsed it shows the event-stream status (`live` / `connecting` /
   `offline`) and the **latest** event from the shared SSE feed: relative time,
   kind, short subject id, and a one-line description. Worker activity and
@@ -116,9 +116,13 @@ The sources are:
   claim-miss reasons, proxy refusals) stay out: they are process-log facts
   under [logging](logging.spec.md), not dashboard data.
 - Beside the strip, a link shows each project's [merge queue](merge-queue.spec.md) (3.6)
-  from `GET /api/merge-queues`. It is there while a queue is on, idle included, and absent
-  when none is. On a phone, where a healthy bar is hidden, the bar shows while a queue is
-  not idle.
+  from `GET /api/merge-queues`. Enabled queues appear in this order — halted,
+  approved work outside the queue, running or waiting, then idle. Keep project
+  order within each group. Opening a queue closes the expanded feed.
+- On phones the bar stays visible while any queue is busy or needs attention.
+  A compact bar shows the highest-priority queue and a count of the others.
+  The count expands the feed and all queue links. Reserve space above the tab
+  bar so the strip does not cover chat or the install prompt.
 - On load it seeds from `GET /api/events`. While quiet it shows "Waiting for
   events…".
 - Clicking the bar expands it to half the viewport height, animating upward

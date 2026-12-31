@@ -16,7 +16,7 @@ the page. On a phone the everyday pages are tabs at the bottom of the screen.
 
 - Page content belongs to its own spec, including [Today](home.spec.md) and
   the project Specs tab ([project specs](project-specs.spec.md)).
-- No change to the live status bar, and no top bar of its own: the menu replaces it.
+- No separate top bar on desktop. The menu replaces it.
   Search is the [command palette](command-palette.spec.md), opened from a button above
   the menu entries.
 - No breaking of links: every existing hash (`#setup/accounts`, `#workers/pools`, the
@@ -47,8 +47,8 @@ the page. On a phone the everyday pages are tabs at the bottom of the screen.
   A choice, a tap outside or Escape closes it.
 - **Below 1100 px** the page scrolls as one. The workers and goals rail shows only on
   Today, under its content; elsewhere it would push every page down.
-- **At 960 px and below** the live status strip shows only while the connection is not
-  live. Its events are under Setup, Events.
+- **At 960 px and below** the [live status strip](live-work.spec.md) appears
+  when the connection drops or a merge queue is not idle. Events remain under Setup.
 - **Projects** lists each project as one link with its open task count and
   the number of those tasks that are blocked. Global shows its knowledge
   page count. Repository and Git author controls live inside the project.
