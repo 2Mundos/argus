@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-24
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 
 # Dashboard visual design
@@ -14,14 +14,20 @@ focus. It covers every page, because they share one stylesheet
 
 # 2. Non-Goals
 
-- No light theme. The dashboard is dark only; named colour roles keep the option open.
+- No server-side theme preference or theme editor.
 - No component library, CSS framework, web font or other new dependency.
-- No per-user theme setting.
 
 # 3. Decisions Made
 
+- **Appearance.** System follows the device, including live changes. Light uses
+  white and cool grey surfaces with dark text. Dark keeps the navy palette.
+  The login page and navigation offer the same choice. Save it in browser
+  storage when available. Keep terminal output dark for ANSI colours.
+- **Task detail.** Lead with state, activity and delivery. Keep the result
+  summary and artifacts near the top, with structured output and execution
+  metadata behind disclosures. Keep errors, prerequisites and actions visible.
 - **Tokens hold every value.** Colours, font sizes and corner radii are custom
-  properties in the `:root` block. A rule outside it uses a token, never a literal
+  properties in the `:root` theme blocks. A rule outside it uses a token, never a literal
   colour or a pixel or `rem` font size. Sizes relative to the parent (`em`,
   `inherit`) are allowed.
 - **Colour means state.** Green is healthy or done, amber needs attention, red is
@@ -46,7 +52,7 @@ focus. It covers every page, because they share one stylesheet
 - **Attention carries the outline.** On Home, "Needs attention" comes before the
   totals. Its outline follows its most severe item: red for critical, amber for
   attention, none otherwise.
-- **Six type sizes.** 11, 12, 13, 14, 16 and 20 px. 14 is body text and 11 is only
+- **Type sizes.** 11, 12, 13, 14, 16, 20 and 24 px. 14 is body text and 11 is only
   for labels and counts. The wordmark and the chat greeting are display text and
   have their own sizes.
 - **Three corners.** 4 px for marks and bars, 6 px for controls and rows, 10 px for
@@ -82,8 +88,8 @@ and what the motion was drawing stays visible.
 
 `apps/dashboard/src/styles.css` holds the tokens and rules. `styles.test.ts` rejects
 literal colours and font sizes outside `:root` and checks the contrast of the main
-text and button pairs. `index.html` declares one `theme-color`, equal to `--bg`, as
-does the [web manifest](dashboard-pwa.spec.md). [Home](home.spec.md) and
+text and button pairs. `index.html` declares one `theme-color`, initially matching the dark
+[web manifest](dashboard-pwa.spec.md). The running app tracks the current background. [Home](home.spec.md) and
 the [working indicator](dashboard-working.spec.md) own their content and motion.
 
 ## Verification boundary

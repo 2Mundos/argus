@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { lazy, type ReactNode, Suspense, useEffect, useState } from "react";
 import { api, call } from "../api";
 import { DateChip } from "../DateChip";
 import { useLive, useLiveData } from "../live";
@@ -13,6 +13,8 @@ import {
 import { PageHeader } from "../PageHeader";
 import { EventList } from "./EventList";
 import { SystemWidgets } from "./SystemWidgets";
+
+const Today = lazy(() => import("./Today").then((m) => ({ default: m.Today })));
 
 function useSource<T>(
   load: (signal: AbortSignal) => Promise<T>,
@@ -37,17 +39,17 @@ export function Home({ onOpenSetup }: { onOpenSetup?: () => void }) {
   const accounts = useSource((signal) => call(api.GET("/api/accounts", { signal })));
   const att = attention({ stream: status, overview, system, accounts });
   const o = overview.data;
-  const [panel, setPanel] = useState<HomePanel>("overview");
+  const [panel, setPanel] = useState<HomePanel>("work");
 
   return (
     <section className="home">
-      <PageHeader title="Dashboard" lead="Monitor agents, tasks and the fleet from one place.">
+      <PageHeader title="Today">
         {onOpenSetup && (
           <button type="button" className="link" onClick={onOpenSetup}>
             Set up
           </button>
         )}
-        <div className="home-tabs" role="tablist" aria-label="Dashboard sections">
+        <div className="home-tabs" role="tablist" aria-label="Today sections">
           {HOME_PANELS.map(([id, label]) => (
             <button
               key={id}
@@ -64,6 +66,14 @@ export function Home({ onOpenSetup }: { onOpenSetup?: () => void }) {
         </div>
       </PageHeader>
 
+      {panel === "work" && (
+        <div role="tabpanel" id="home-panel-work" aria-labelledby="home-tab-work">
+          {att.items.some((item) => item.severity === "critical") && <AttentionList att={att} />}
+          <Suspense fallback={<p className="muted">Loading work…</p>}>
+            <Today />
+          </Suspense>
+        </div>
+      )}
       {panel === "overview" && (
         <div
           className="home-panel"
@@ -203,6 +213,7 @@ export function Home({ onOpenSetup }: { onOpenSetup?: () => void }) {
 }
 
 const HOME_PANELS = [
+  ["work", "Work"],
   ["overview", "Overview"],
   ["system", "System"],
 ] as const;

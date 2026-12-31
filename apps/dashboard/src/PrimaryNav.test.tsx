@@ -6,7 +6,7 @@ import { PrimaryNav } from "./PrimaryNav";
 
 afterEach(cleanup);
 
-const LABELS = ["Tasks", "Inbox", "Projects", "Knowledge", "Routines", "Workers", "Setup"];
+const LABELS = ["Today", "Tasks", "Inbox", "Projects", "Knowledge", "Routines", "Workers", "Setup"];
 
 function renderNav(route: Route, orchestrator?: boolean) {
   render(<PrimaryNav route={route} orchestrator={orchestrator} />);
@@ -21,7 +21,7 @@ function currentLabels(route: Route): string[] {
 }
 
 describe("PrimaryNav accessibility", () => {
-  it("exposes seven links named by their labels, with decorative icons hidden", () => {
+  it("exposes links named by their labels, with decorative icons hidden", () => {
     const nav = renderNav({ tab: "tasks", taskId: null, filter: { states: [], q: "" } });
     const links = nav.getAllByRole("link");
     expect(links.map((a) => a.textContent)).toEqual(LABELS);
@@ -36,17 +36,17 @@ describe("PrimaryNav accessibility", () => {
     }
   });
 
-  it("never lists Dashboard", () => {
+  it("keeps Today current with or without Chat", () => {
     for (const orchestrator of [true, false, undefined]) {
       const nav = renderNav({ tab: "dashboard" }, orchestrator);
-      expect(nav.queryByRole("link", { name: "Dashboard" })).toBeNull();
+      expect(nav.getByRole("link", { name: "Today" }).getAttribute("aria-current")).toBe("page");
       cleanup();
     }
   });
 
-  it("lists Chat first only when the orchestrator is enabled", () => {
+  it("lists Chat after Today only when the orchestrator is enabled", () => {
     const on = renderNav({ tab: "chat" }, true);
-    expect(on.getAllByRole("link")[0]?.textContent).toBe("Chat");
+    expect(on.getAllByRole("link")[1]?.textContent).toBe("Chat");
     expect(on.getByRole("link", { name: "Chat" }).getAttribute("aria-current")).toBe("page");
     cleanup();
     for (const orchestrator of [false, undefined]) {

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-04
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 
 # Dashboard navigation
@@ -14,8 +14,8 @@ the page. On a phone the everyday pages are tabs at the bottom of the screen.
 
 # 2. Non-Goals
 
-- No new top-level menu entries, and no change to what existing pages show
-  beyond the project Specs tab ([project specs](project-specs.spec.md)).
+- Page content belongs to its own spec, including [Today](home.spec.md) and
+  the project Specs tab ([project specs](project-specs.spec.md)).
 - No change to the live status bar, and no top bar of its own: the menu replaces it.
   Search is the [command palette](command-palette.spec.md), opened from a button above
   the menu entries.
@@ -24,8 +24,9 @@ the page. On a phone the everyday pages are tabs at the bottom of the screen.
 
 # 3. Decisions Made
 
-- **Nine entries**, in this order: Chat, Dashboard, Tasks, Inbox, Projects,
-  Knowledge, Routines, Workers, Setup. Tasks and Inbox keep their counts. There is
+- **Today** opens the work queue at `#dashboard`. Chat follows it when the
+  orchestrator is enabled, then Tasks, Inbox, Projects, Knowledge, Routines,
+  Workers and Setup. Tasks and Inbox keep their counts. There is
   no "More" section.
 - **Workers** groups Agents, Pools and Fleet. **Setup** groups Settings, Accounts,
   [Integrations](integrations.spec.md), Engines, Cost and Events. The menu entry is
@@ -38,14 +39,14 @@ the page. On a phone the everyday pages are tabs at the bottom of the screen.
   Inbox bell and the "Live" label are gone: the Inbox entry carries the count, and
   the live status bar at the foot of the page shows the connection.
 - **Tablets** (961 to 1100 px): the menu is one row across the top, brand first, then
-  Search, the entries scrolling sideways if they do not fit, Sign out at the end.
+  Search, the scrollable menu entries, the theme picker and Sign out.
 - **Phones and small tablets** (960 px and below): a bar across the top holds the brand
-  and Search, and a labelled tab bar at the bottom holds Dashboard, Tasks, Inbox, Chat
+  alongside Search and the theme picker. A bottom bar holds Today, Tasks, Inbox, Chat
   (Workers when the orchestrator is off) and **More**. More opens a sheet with every
   other entry, the server status box and Sign out; it is marked current on their pages.
   A choice, a tap outside or Escape closes it.
-- **Below 1100 px** the page scrolls as one. The workers and goals rail shows only on the
-  Dashboard, under its content; elsewhere it would push every page down.
+- **Below 1100 px** the page scrolls as one. The workers and goals rail shows only on
+  Today, under its content; elsewhere it would push every page down.
 - **At 960 px and below** the live status strip shows only while the connection is not
   live. Its events are under Setup, Events.
 - **Projects** lists each project as one link with its open task count and
@@ -67,8 +68,9 @@ the page. On a phone the everyday pages are tabs at the bottom of the screen.
 - **Unsaved edits** hold navigation: a hash change away from a form with unsaved
   edits asks first, and "no" puts the old hash back.
 - Every entry has its own icon.
-- **The wordmark in the menu is a link home**: `#chat` with the orchestrator on,
-  `#dashboard` without it, the same page the app opens on. The login screen's stays
+- **The wordmark** opens Today, the same page as an empty or invalid hash.
+- The worker rail starts compact and remembers explicit expand and collapse
+  choices. The theme picker stays available at every width. The login screen's stays
   plain text.
 - **Tasks** places the result limit beside the title when space allows. The
   toolbar wraps on narrow screens. Populated columns share the available

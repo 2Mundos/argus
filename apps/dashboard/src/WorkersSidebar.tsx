@@ -9,9 +9,9 @@ const RAIL_KEY = "argus.workers-rail";
 
 function storedCollapsed(): boolean {
   try {
-    return localStorage.getItem(RAIL_KEY) === "collapsed";
+    return localStorage.getItem(RAIL_KEY) !== "open";
   } catch {
-    return false;
+    return true;
   }
 }
 

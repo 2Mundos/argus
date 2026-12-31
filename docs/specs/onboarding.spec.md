@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-30
-updated: 2026-12-16
+updated: 2026-12-31
 ---
 
 # Onboarding
@@ -95,16 +95,15 @@ Admin only. Returns:
 
 - It opens automatically for an admin when `account` or `worker` is false and
   `dismissed` is false. Closing it sets `onboarding.dismissed = true`.
-- It can always be reopened from a **Set up** link on the Dashboard page, and from
+- It can always be reopened from a **Set up** link on Today, and from
   the empty state of `#chat`, which opens it directly at step 3.
 - It is a modal over the current route. It works from 390 px to 1440 px.
 
 ## 3.4 Routing
 
-- Home is renamed **Dashboard**: the route is `#dashboard`, and `#home` redirects
-  there (old links keep working). Its content is unchanged ([home](home.spec.md)).
-- The default route (empty or invalid hash) is `#chat` when
-  `orchestrator.enabled` is true, and `#dashboard` otherwise.
+- [Today](home.spec.md) at `#dashboard` is the default route for empty and
+  invalid hashes, including with the orchestrator enabled. `#home` redirects
+  there. Chat keeps its own `#chat` route.
 
 # 4. Open Questions
 
@@ -128,7 +127,7 @@ Delivery order for this spec and [internal orchestrator](internal-orchestrator.s
    `onboarding.dismissed` setting, the wizard (steps 1–2; step 3 hidden until
    phase 3), `#dashboard` with the `#home` redirect. Tests: each fact, the
    auto-open rule, dismiss, the redirect, and that non-admin tokens get `403`.
-3. **Internal orchestrator**: its spec 6, plus step 3 and the `#chat` default route.
+3. **Internal orchestrator**: its spec 6, plus step 3 and the `#chat` route.
 4. **Skill improvements and bench journeys** (internal orchestrator 3.9); the
    internal section of the skill ships with phase 3.
 

@@ -1,28 +1,25 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { BRAND_HREF, defaultHash, homeHash, isCurrent, parseRoute } from "./App";
+import { BRAND_HREF, defaultHash, isCurrent, parseRoute } from "./App";
 
 describe("defaultHash", () => {
   it("rewrites an empty or invalid hash by the default route rule", () => {
     for (const hash of ["", "#", "#bogus", "#bogus/x"]) {
-      expect(defaultHash(hash, true)).toBe("#chat");
-      expect(defaultHash(hash, false)).toBe("#dashboard");
+      expect(defaultHash(hash)).toBe("#dashboard");
     }
   });
 
   it("keeps known and legacy routes", () => {
     for (const hash of ["#dashboard", "#chat", "#tasks/t1", "#workers/bogus", "#home", "#agents"]) {
-      expect(defaultHash(hash, true)).toBeNull();
+      expect(defaultHash(hash)).toBeNull();
     }
   });
 });
 
 describe("menu", () => {
-  it("opens the dashboard from the brand, whatever the app opens on", () => {
+  it("uses the same route for the brand and default page", () => {
     expect(BRAND_HREF).toBe("#dashboard");
-    expect(homeHash(true)).toBe("#chat");
-    expect(homeHash(false)).toBe("#dashboard");
-    expect(defaultHash("", true)).toBe(homeHash(true));
+    expect(defaultHash("")).toBe(BRAND_HREF);
   });
 
   it("marks a grouped entry current on any of its tabs, and only those", () => {

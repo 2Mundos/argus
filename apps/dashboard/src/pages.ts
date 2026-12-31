@@ -1,7 +1,7 @@
 /** Page names, shared by routing, the tabs and the command palette. */
 export const TABS = {
+  dashboard: "Today",
   chat: "Chat",
-  dashboard: "Dashboard",
   inbox: "Inbox",
   tasks: "Tasks",
   projects: "Projects",
