@@ -20178,6 +20178,74 @@
         "title": "MergeQueuePage",
         "type": "object"
       },
+      "MergeQueueRunning": {
+        "properties": {
+          "pr_number": {
+            "title": "Pr Number",
+            "type": "integer"
+          },
+          "started_at": {
+            "format": "date-time",
+            "title": "Started At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pr_number",
+          "started_at"
+        ],
+        "title": "MergeQueueRunning",
+        "type": "object"
+      },
+      "MergeQueueStatus": {
+        "description": "One project's queue at a glance.",
+        "properties": {
+          "halted": {
+            "title": "Halted",
+            "type": "boolean"
+          },
+          "mode": {
+            "enum": [
+              "shadow",
+              "land"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "not_queued": {
+            "title": "Not Queued",
+            "type": "integer"
+          },
+          "project": {
+            "title": "Project",
+            "type": "string"
+          },
+          "running": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MergeQueueRunning"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "waiting": {
+            "title": "Waiting",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project",
+          "mode",
+          "halted",
+          "running",
+          "waiting",
+          "not_queued"
+        ],
+        "title": "MergeQueueStatus",
+        "type": "object"
+      },
       "Message": {
         "properties": {
           "attachments": {
@@ -45565,6 +45633,37 @@
         "summary": "Search",
         "tags": [
           "knowledge"
+        ]
+      }
+    },
+    "/api/merge-queues": {
+      "get": {
+        "description": "Every project whose merge queue is on: what runs, how much waits, and whether\nit is halted.",
+        "operationId": "list_merge_queues_api_merge_queues_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/MergeQueueStatus"
+                  },
+                  "title": "Response List Merge Queues Api Merge Queues Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Merge Queues",
+        "tags": [
+          "merge-queue"
         ]
       }
     },

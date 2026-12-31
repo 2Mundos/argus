@@ -80,6 +80,7 @@ export type GoalSpecCompareResponse = components["schemas"]["GoalSpecCompareResp
 export type MergeQueueEntry = components["schemas"]["MergeQueueEntry"];
 export type MergeQueueEvidence = components["schemas"]["MergeQueueEvidence"];
 export type MergeQueueHalt = components["schemas"]["MergeQueueHalt"];
+export type MergeQueueStatus = components["schemas"]["MergeQueueStatus"];
 export type MergeQueueLanding = components["schemas"]["MergeQueueLanding"];
 export type TaskGoalLink = components["schemas"]["TaskGoalLink"];
 

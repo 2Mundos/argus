@@ -492,6 +492,7 @@ async def take_next(tx: Tx, images: Mapping[str, ReadyImage]) -> Job | None:
             " reason = NULL, checks_digest = ?, verified_base = ?, status_state = NULL WHERE id = ?",
             (ts(tx.now), checks_digest(setting), setting.base, entry["id"]),
         )
+        await _event(tx, entry, "started")
         return Job(
             entry["id"], entry["project"], ref, entry["head_sha"], setting, image
         )

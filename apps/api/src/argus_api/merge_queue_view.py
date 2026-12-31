@@ -19,6 +19,7 @@ from argus_api.knowledge import service as knowledge
 from argus_api.paging import PageInfo, clamp, decode_cursor, encode_cursor
 from argus_api.settings import service as settings_svc
 from argus_api.tasks import delivery, service
+from argus_api.tasks.independent_review import AWAITING_FORGE
 
 router = APIRouter(tags=["merge-queue"])
 
@@ -104,6 +105,23 @@ class MergeQueuePage(PageInfo):
     active: list[MergeQueueEntry]  # running, then waiting in queue order
     items: list[MergeQueueEntry]
     evidence: MergeQueueEvidence | None  # None while the queue is off
+
+
+class MergeQueueRunning(BaseModel):
+    pr_number: int
+    started_at: datetime
+
+
+class MergeQueueStatus(BaseModel):
+    """One project's queue at a glance."""
+
+    project: str
+    mode: Literal["shadow", "land"]
+    halted: bool
+    running: MergeQueueRunning | None
+    waiting: int
+    # Tasks waiting for their merge whose pull request is not in the queue; 0 in shadow.
+    not_queued: int
 
 
 class CauseWrite(BaseModel):
@@ -213,6 +231,48 @@ async def queue_page(
     )
 
 
+async def statuses(conn: aiosqlite.Connection) -> list[MergeQueueStatus]:
+    """The projects whose merge queue is on, by name."""
+    projects = await settings_svc.merge_queues(conn)
+    halted = await mq.halts(conn)
+    async with conn.execute(
+        "SELECT project, state, pr_number, started_at FROM merge_queue_entries"
+        " WHERE state != 'done'"
+    ) as cur:
+        entries = list(await cur.fetchall())
+    async with conn.execute(
+        "SELECT t.project, count(*) AS n FROM tasks t"
+        " WHERE t.state = 'in_review' AND t.block_reason = ?"
+        " AND t.deliverable = 'pr_merged' AND t.archived_at IS NULL"
+        " AND NOT EXISTS (SELECT 1 FROM merge_queue_entries e"
+        "  WHERE e.project = t.project"
+        "  AND e.pr = json_extract(t.delivery_forge, '$.pr')"
+        "  AND (e.state != 'done' OR e.landed_sha IS NOT NULL))"
+        " GROUP BY t.project",
+        (AWAITING_FORGE,),
+    ) as cur:
+        outside = {r["project"]: r["n"] for r in await cur.fetchall()}
+    found = []
+    for project, setting in sorted(projects.items()):
+        mine = [e for e in entries if e["project"] == project]
+        running = next((e for e in mine if e["state"] == "running"), None)
+        found.append(
+            MergeQueueStatus.model_validate(
+                {
+                    "project": project,
+                    "mode": setting.mode,
+                    "halted": project in halted,
+                    "running": dict(running) if running else None,
+                    "waiting": sum(e["state"] == "waiting" for e in mine),
+                    "not_queued": outside.get(project, 0)
+                    if setting.mode == "land"
+                    else 0,
+                }
+            )
+        )
+    return found
+
+
 async def _row(
     conn: aiosqlite.Connection, project: str, entry_id: int
 ) -> aiosqlite.Row:
@@ -228,6 +288,14 @@ async def _row(
 async def _read(tx: Tx, project: str, entry_id: int) -> MergeQueueEntry:
     on = project in await settings_svc.merge_queues(tx.conn)
     return _entry(await _row(tx.conn, project, entry_id), on=on)
+
+
+@router.get("/merge-queues")
+async def list_merge_queues(db: DbDep, _: ManagerDep) -> list[MergeQueueStatus]:
+    """Every project whose merge queue is on: what runs, how much waits, and whether
+    it is halted."""
+    async with db.read() as conn:
+        return await statuses(conn)
 
 
 @router.get("/projects/{slug}/merge-queue")

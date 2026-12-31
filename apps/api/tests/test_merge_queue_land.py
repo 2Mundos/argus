@@ -562,6 +562,34 @@ def forge_read(
     )
 
 
+async def test_the_status_shows_a_merge_that_is_not_in_the_queue(world: World) -> None:
+    async def status() -> tuple[int | None, int, int, bool]:
+        async with world.db.read() as conn:
+            (s,) = await view.statuses(conn)
+        running = s.running.pr_number if s.running else None
+        return running, s.waiting, s.not_queued, s.halted
+
+    await world.poll()  # the other pull request enters on sight
+    assert await status() == (None, 1, 1, False)
+    entry_id = await world.request()
+    assert await status() == (None, 2, 0, False)
+    await world.give(PASSED)
+    await world.queue.start_next()
+    assert await status() == (REF.number, 0, 0, False)
+    async with (
+        world.db.read() as conn,
+        conn.execute(
+            "SELECT count(*) FROM events WHERE kind = 'merge_queue.started'"
+        ) as cur,
+    ):
+        assert tuple(await cur.fetchone() or ()) == (2,)  # what makes a view reload
+    async with world.db.write() as tx:
+        await land.halt(tx, await view._row(tx.conn, "demo", entry_id), "why")
+    assert (await status())[3]
+    await world.setting(SHADOW)
+    assert (await status())[2] == 0  # a worker merges in shadow
+
+
 REPLACED = SHADOW["forge_checks"][0]
 
 

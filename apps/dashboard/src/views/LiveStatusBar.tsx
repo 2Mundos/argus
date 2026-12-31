@@ -7,6 +7,7 @@ import { useLive } from "../live";
 import { verdict } from "../overview";
 import { useNow } from "./Activity";
 import { EventList } from "./EventList";
+import { MergeQueueStatus } from "./MergeQueueStatus";
 
 const SEED_LIMIT = 100;
 const MAX = 100;
@@ -174,20 +175,23 @@ export function LiveStatusBar(props: LiveStatusBarProps) {
         </div>
         <EventList events={events} />
       </div>
-      <button
-        type="button"
-        className="live-status-strip"
-        aria-label="Live status"
-        aria-expanded={open}
-        aria-controls={feedId}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className={`status status-${status}`} title={`Event stream: ${status}`}>
-          {status}
-        </span>
-        <span className="live-status-line">{detail}</span>
-        {facts.length > 0 && <span className="live-status-facts">{facts.join(" · ")}</span>}
-      </button>
+      <div className="live-status-row">
+        <button
+          type="button"
+          className="live-status-strip"
+          aria-label="Live status"
+          aria-expanded={open}
+          aria-controls={feedId}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span className={`status status-${status}`} title={`Event stream: ${status}`}>
+            {status}
+          </span>
+          <span className="live-status-line">{detail}</span>
+          {facts.length > 0 && <span className="live-status-facts">{facts.join(" · ")}</span>}
+        </button>
+        <MergeQueueStatus now={now} />
+      </div>
     </div>
   );
 }
