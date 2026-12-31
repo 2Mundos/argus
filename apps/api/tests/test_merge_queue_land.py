@@ -90,9 +90,8 @@ class Gitea:
             first = request.url.params["page"] == "1"
             return httpx.Response(200, json=self.reviews if first else [])
         if path == "/issues/1/comments":
-            return httpx.Response(
-                200, json=self.comments if request.url.params["page"] == "1" else []
-            )
+            # Gitea does not page this list: every page number returns all of it.
+            return httpx.Response(200, json=self.comments)
         found = {
             f"/commits/{self.head}/statuses": self.checks,
             "/branch_protections/main": {},

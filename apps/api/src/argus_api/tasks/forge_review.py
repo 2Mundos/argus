@@ -12,15 +12,20 @@ MAX_PAGES = 40
 
 
 async def pages(read: Read, path: str, github: bool) -> list[dict[str, Any]] | None:
+    """The whole list, or None when it could not be read to its end."""
     size = "per_page" if github else "limit"
-    rows = []
+    rows: list[dict[str, Any]] = []
+    last = None
     for page in range(1, MAX_PAGES + 1):
         items = await read(f"{path}?{size}={PAGE}&page={page}")
         if not isinstance(items, list) or any(not isinstance(i, dict) for i in items):
             return None
-        if not items:  # a server may cap a page below what was asked
+        # A server may cap a page below what was asked, so a short page is not the end.
+        # Gitea ignores the page of an issue's comments: the same page again is the end.
+        if not items or items == last:
             return rows
         rows.extend(items)
+        last = items
     return None
 
 
