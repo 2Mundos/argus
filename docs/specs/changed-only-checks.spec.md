@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-05
-updated: 2026-12-13
+updated: 2026-12-31
 ---
 
 # Changed-only checks
@@ -51,6 +51,8 @@ cannot be found, the full `make check` and `make build` run.
   its timeout is killed and reported as `TIMEOUT`, and a step whose binary is not
   on `PATH` is reported as `MISSING` (`<bin>: not found on PATH`) with exit 1
   rather than crashing or deadlocking the worker thread.
+- pytest runs with `--dist worksteal`, as in CI and `make test`: idle workers take
+  tests from busy ones, because a few slow files dominate most subsets.
 - A passing run records a fingerprint of the merge base and the changed files'
   contents in the git dir (`argus-checked-changes`); a rerun with the same
   fingerprint prints the earlier summary and exits. A failed run records nothing,

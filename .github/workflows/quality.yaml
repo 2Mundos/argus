@@ -104,7 +104,9 @@ jobs:
         run: make openapi-client-check
       - run: pnpm lint
       - run: pnpm typecheck
+      # Takes about a minute; a test that never ends must not hold the run for the job's 30.
       - run: pnpm test
+        timeout-minutes: 5
       - run: pnpm build
 
   # Build and boot the control-plane image (deploy/Dockerfile.api). On PRs, skip
@@ -139,6 +141,7 @@ jobs:
       - uses: docker/setup-buildx-action@v4
         if: steps.need.outputs.build == 'true'
       - uses: actions/cache@v6
+        id: layers
         if: steps.need.outputs.build == 'true'
         with:
           path: /tmp/.buildx-cache
@@ -157,9 +160,10 @@ jobs:
           tags: argus:ci
           load: true
           cache-from: type=local,src=/tmp/.buildx-cache
-          cache-to: type=local,dest=/tmp/.buildx-cache-new,mode=max
+          # actions/cache never saves over an exact key hit, so exporting then is wasted.
+          cache-to: ${{ steps.layers.outputs.cache-hit != 'true' && 'type=local,dest=/tmp/.buildx-cache-new,mode=max' || '' }}
       - name: Rotate buildx cache
-        if: steps.need.outputs.build == 'true'
+        if: steps.need.outputs.build == 'true' && steps.layers.outputs.cache-hit != 'true'
         run: |
           rm -rf /tmp/.buildx-cache
           mv /tmp/.buildx-cache-new /tmp/.buildx-cache
@@ -336,7 +340,10 @@ jobs:
           fi
       - name: Build the worker agent image
         if: steps.need.outputs.build == 'true'
-        run: deploy/worker-agent/build.sh argus-worker-agent:ci
+        # Uncompressed: the image never leaves this runner, and gzip took longer than the build.
+        run: >-
+          deploy/worker-agent/build.sh argus-worker-agent:ci
+          --output type=image,compression=uncompressed,unpack=true
       - name: Probe the worker tools offline as uid 1000
         if: steps.need.outputs.build == 'true'
         run: deploy/worker-agent/engines/probe-worker-tools.sh argus-worker-agent:ci

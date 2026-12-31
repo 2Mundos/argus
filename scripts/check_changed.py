@@ -251,6 +251,8 @@ def plan(
     if not changed:
         return []
     uv = ("uv", "run")
+    # Idle workers take tests from busy ones: a few slow files dominate most subsets.
+    pytest = (*uv, "pytest", "-q", "--dist", "worksteal")
     if any(FULL_CHECK.search(c) for c in changed):
         return [
             Step("make check", ("make", "check"), 3600, cpus),
@@ -265,7 +267,7 @@ def plan(
         steps.append(
             Step(
                 "pytest (full suite)",
-                (*uv, "pytest", "-q", "-n", str(half)),
+                (*pytest, "-n", str(half)),
                 3600,
                 half,
             )
@@ -281,14 +283,14 @@ def plan(
             steps.append(
                 Step(
                     "pytest (full suite)",
-                    (*uv, "pytest", "-q", "-n", str(half)),
+                    (*pytest, "-n", str(half)),
                     3600,
                     half,
                 )
             )
         elif tests:
             n = min(half, len(tests))
-            cmd = (*uv, "pytest", "-q", "-n", str(n), *sorted(tests))
+            cmd = (*pytest, "-n", str(n), *sorted(tests))
             steps.append(Step(f"pytest ({len(tests)} files)", cmd, 3600, n))
 
     if py:
