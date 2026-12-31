@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-24
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # Task delivery
@@ -130,7 +130,8 @@ For one PR it may issue, in order, bounded GETs:
 5. Ordinary projections read up to **20** reviews for counts and head matches.
    For `pr_merged` tasks in a landing project and before each queue merge, Argus
    reads reviews and issue comments without caching. Each list must end within
-   40 pages of up to 50 items and the shared read deadline. Argus tracks the latest
+   40 pages of up to 50 items and the shared read deadline; an empty page or the same
+   page again ends it, because Gitea returns every issue comment for any page number. Argus tracks the latest
    decisive review per login and parses agentic metadata or prose for the full head.
    Other projections leave the finding count unknown. No review or comment body
    is returned.
