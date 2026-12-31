@@ -3233,7 +3233,9 @@ export interface paths {
          * Put Landing Credential
          * @description Store or replace the token the merge queue merges and posts its status with,
          *     bound to the host of the project's repository. Use one made only for the queue, not
-         *     the token of the project's forge integration.
+         *     the token of the project's forge integration. On Gitea it needs the scopes
+         *     `write:repository` and `read:issue`. It is tried against the repository first, and
+         *     refused (422 `landing_token_refused`) when a read that a merge needs fails.
          */
         put: operations["put_landing_credential_api_projects__slug__merge_queue_landing_credential_put"];
         post?: never;

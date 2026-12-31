@@ -53,6 +53,9 @@ class LandingForge:
     ) -> None:
         self.secrets = secrets
         self.transport = transport
+        # The last request, and why it gave no result. Read it right after a call that
+        # returned none, before awaiting anything else.
+        self.failed = ""
 
     def ready(self, project: str, ref: PrRef) -> bool:
         return landing_login(self.secrets, project, ref.host) is not None
@@ -67,7 +70,9 @@ class LandingForge:
         timeout_s: float = READ_TIMEOUT_S,
     ) -> tuple[int, Any] | None:
         login = landing_login(self.secrets, project, ref.host)
+        request = f"{method} {path.partition('?')[0]}"
         if login is None:
+            self.failed = f"{request}: no landing credential"
             return None
         base, headers, auth = forge_client(ref, login)
         try:
@@ -78,8 +83,14 @@ class LandingForge:
                     method, base + path, headers=headers, auth=auth, json=body
                 )
         except httpx.HTTPError as exc:
-            log.info("merge-queue: %s %s: %s", method, path, type(exc).__name__)
+            self.failed = f"{request}: {type(exc).__name__}"
+            log.warning("merge-queue: %s", self.failed)
             return None
+        if res.is_success:
+            self.failed = f"{request}: an answer that Argus cannot use"
+        else:
+            self.failed = delivery.refused(request, res)
+            log.warning("merge-queue: %s", self.failed)
         try:
             return res.status_code, res.json() if res.content else None
         except ValueError:
@@ -159,6 +170,9 @@ class LandingForge:
             or snap.partial
             or snap.landing_reviews is None
         ):
+            what = ", ".join(snap.partial) or "the pull request"
+            self.failed = "; ".join(checker.failed) or f"incomplete: {what}"
+            log.warning("merge-queue: %s", self.failed)
             return None
         return delivery.project_delivery(ref, snap)
 
