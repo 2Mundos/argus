@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-02
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 
 # Task helpers (`argus-task`)
@@ -319,7 +319,8 @@ changing during the checks is refused (`dirty_worktree`; the `action` names
 `git commit`). The secret scan always runs, whatever the repository hook does. The checks run
 from the top of the worktree with `GIT_*` variables removed, each in its own process group
 with a 40 minute limit; the whole group is killed when the check ends, times out or `deliver`
-ends, also by SIGKILL (a child that starts its own session escapes this). A file hidden from `git status` (assume-unchanged, skip-worktree) is
+ends, also by SIGKILL (a child that starts its own session escapes this, and so does a check
+whose `deliver` is killed in the instant between starting it and starting its watcher). A file hidden from `git status` (assume-unchanged, skip-worktree) is
 refused as `dirty_worktree`. `make hooks` and `--no-verify` are not used.
 
 `merge-base --is-ancestor` exiting 1 means the branch is behind; any other failure is a Git

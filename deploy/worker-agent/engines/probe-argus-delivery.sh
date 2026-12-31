@@ -204,6 +204,8 @@ if [[ "${1:-}" == --from-base ]]; then
   derived_deployed="argus-delivery-probe:ci-deployed-$$"
   derived_pnpm="argus-delivery-probe:ci-pnpm-$$"
   derived_preserve="argus-delivery-probe:ci-preserve-$$"
+  # These images never leave this machine, so their layers are not worth compressing.
+  local_only=(--output "type=image,compression=uncompressed,unpack=true")
   ctx_deployed="$(mktemp -d)"
   ctx_pnpm="$(mktemp -d)"
   cleanup() {
@@ -293,7 +295,7 @@ PY
   fi
 
   # 1. Build and probe the unchanged deployed declaration (Python 3.13, Node 22, git, chromium, Gitleaks 8.30.1).
-  docker build --build-arg "BASE=$base" --provenance=false --sbom=false -t "$derived_deployed" "$ctx_deployed"
+  docker build --build-arg "BASE=$base" --provenance=false --sbom=false "${local_only[@]}" -t "$derived_deployed" "$ctx_deployed"
   "${py_cmd[@]}" - "$derived_deployed" "deployed" <<'PY'
 import re
 import subprocess
@@ -334,7 +336,7 @@ PY
   run_inside_container "$derived_deployed" 0 1
 
   # 2. Build and probe the deployed declaration + pnpm 10.0.0 (coexistence with Gitleaks + Chromium).
-  docker build --build-arg "BASE=$base" --provenance=false --sbom=false -t "$derived_pnpm" "$ctx_pnpm"
+  docker build --build-arg "BASE=$base" --provenance=false --sbom=false "${local_only[@]}" -t "$derived_pnpm" "$ctx_pnpm"
   "${py_cmd[@]}" - "$derived_pnpm" "pnpm" <<'PY'
 import re
 import subprocess
@@ -376,7 +378,7 @@ PY
   # 3. NanoClaw preservation: deriving on top of a base that already has /usr/bin/chromium
   # must preserve the preinstalled browser untouched while adding standalone pnpm 10.0.0.
   before_ch="$(docker run --rm --network none --user 1000:1000 --read-only --cap-drop=ALL --security-opt no-new-privileges --entrypoint sh "$derived_deployed" -c 'sha256sum /usr/bin/chromium /usr/lib/chromium/chromium')"
-  docker build --build-arg "BASE=$derived_deployed" --provenance=false --sbom=false -t "$derived_preserve" "$ctx_pnpm"
+  docker build --build-arg "BASE=$derived_deployed" --provenance=false --sbom=false "${local_only[@]}" -t "$derived_preserve" "$ctx_pnpm"
   after_ch="$(docker run --rm --network none --user 1000:1000 --read-only --cap-drop=ALL --security-opt no-new-privileges --entrypoint sh "$derived_preserve" -c 'sha256sum /usr/bin/chromium /usr/lib/chromium/chromium')"
   test "$before_ch" = "$after_ch" || {
     echo "preinstalled chromium was unexpectedly replaced when deriving from browser-bearing base" >&2

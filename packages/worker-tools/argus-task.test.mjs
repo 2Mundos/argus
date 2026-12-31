@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import {
   appendFileSync,
   chmodSync,
@@ -2574,13 +2575,17 @@ describe("deliver", () => {
           "--input-type=module",
           "-e",
           `import { runCheck } from ${JSON.stringify(new URL("./argus-task.mjs", import.meta.url).href)};
-           await runCheck(["/bin/sh", "-c", ${JSON.stringify(script)}], "/", process.env);`,
+           // The timer starts right after the watcher: only from then on is the check covered.
+           const timer = () => { console.log("armed"); return () => {}; };
+           await runCheck(["/bin/sh", "-c", ${JSON.stringify(script)}], "/", process.env, { timer });`,
         ],
-        { stdio: "ignore" },
+        { stdio: ["ignore", "pipe", "ignore"] },
       );
+      const armed = once(deliverer.stdout, "data");
       const file = await open(fifo, "r");
       const read = async () => (await file.read(Buffer.alloc(8), 0, 8, null)).bytesRead;
       assert.equal(await read(), 8);
+      await armed;
       deliverer.kill("SIGKILL");
       assert.equal(await read(), 0);
       await file.close();

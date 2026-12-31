@@ -127,6 +127,7 @@ def test_python_source_runs_tests_importing_it_plus_lint_ty_openapi() -> None:
     }
     pytest_cmd = steps["pytest (1 files)"].cmd
     assert "apps/api/tests/test_leaf.py" in pytest_cmd
+    assert "worksteal" in pytest_cmd
     assert "apps/api/tests/test_other.py" not in pytest_cmd
 
 

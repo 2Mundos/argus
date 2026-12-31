@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-05
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 
 # Test hygiene checks
@@ -56,6 +56,8 @@ included) dumps all thread stacks and its process exits. Under `pytest -n` xdist
 reports `worker crashed while running <test>`, replaces the worker and finishes the
 rest. It is a backstop for hangs, not a per-test budget. Each job of
 `quality.yaml` and `operational-assurance.yaml` also has `timeout-minutes: 30`.
+`node --test` has no such backstop, so the `pnpm test` step of the `node` job, which takes
+about a minute, has `timeout-minutes: 5`.
 
 Worker tests accept the directories above pytest's base temp directory as trusted
 (`apps/worker/tests/conftest.py`): the dependency cache refuses a store below a

@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-12-08
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # Native worker runtime and NanoClaw retirement
@@ -973,6 +973,8 @@ identified four gaps and their ownership boundaries:
    negative missing-browser and missing-`gitleaks` checks, a repository pre-push hook that
    blocks and then passes a delivery, preinstalled-browser preservation,
    and the isolated sandbox-ON headless Chromium smoke via `deploy/browser-helper/smoke.mjs`).
+   The job's images never leave the runner, so it and the probe export them uncompressed;
+   `build.sh` itself keeps Docker's default, which the published images use.
    `.github/workflows/release.yaml` gates `argus-worker-agent` pushes per
    architecture on `probe-worker-tools.sh` (enforced by
    `scripts/test_release_workflow.py`; `argus-nanoclaw-agent` was removed in
