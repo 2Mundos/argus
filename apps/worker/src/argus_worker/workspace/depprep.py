@@ -103,6 +103,10 @@ class Adapter:
     def session_env(self, store_path: Path) -> dict[str, str]:
         raise NotImplementedError
 
+    def hint(self) -> str:
+        """How a session installs from its copy; goes into the task prompt."""
+        raise NotImplementedError
+
 
 @dataclass(frozen=True)
 class _UvAdapter(Adapter):
@@ -130,6 +134,12 @@ class _UvAdapter(Adapter):
             "UV_OFFLINE": "1",
             "UV_FROZEN": "true",
         }
+
+    def hint(self) -> str:
+        return (
+            "run `uv sync --frozen` before tests and linters "
+            "(to change a dependency, unset UV_OFFLINE and UV_FROZEN)"
+        )
 
 
 @dataclass(frozen=True)
@@ -169,6 +179,13 @@ class _PnpmAdapter(Adapter):
             "npm_config_offline": "true",
         }
 
+    def hint(self) -> str:
+        return (
+            "run `pnpm install --frozen-lockfile` before checks and before "
+            "`argus-task deliver`, whose pre-push hook may need `node_modules` "
+            "(to change a dependency, set npm_config_offline=false)"
+        )
+
 
 ADAPTERS: dict[str, Adapter] = {
     "uv": _UvAdapter("uv", frozenset({"pyproject.toml"}), "cache"),
@@ -201,6 +218,33 @@ class PrepFailure:
 class PrepOutcome:
     prepared: list[PreparedEco]
     failures: list[PrepFailure]
+
+
+def dependency_lines(
+    preps: Sequence[PreparedEco], failures: Sequence[PrepFailure]
+) -> tuple[str, ...]:
+    """Trusted prompt lines. A failure's reason stays out: it can quote the output
+    of project code."""
+    return (
+        *(
+            f"Argus prepared the dependencies of `{got.ref.lockfile}` for offline "
+            f"use: in its directory, {ADAPTERS[got.ref.id].hint()}."
+            for got in preps
+        ),
+        *(
+            f"Argus could not prepare the dependencies of `{failed.ref.lockfile}` "
+            "(the reason is in the task's progress notes): installing them may fail "
+            "here. Say which checks you could not run."
+            for failed in failures
+        ),
+    )
+
+
+def failure_note(failures: Sequence[PrepFailure]) -> str:
+    return "; ".join(
+        f"dependencies not prepared for {f.ref.id} ({f.ref.lockfile}): {f.error}"
+        for f in failures
+    )[:2000]
 
 
 class PrepError(RuntimeError):
@@ -316,7 +360,15 @@ class DepPrep:
     """Prepares declared ecosystems into the dependency cache's store and
     hands each attempt a private copy. Reuses the cache's root and quota."""
 
-    def __init__(self, cache: DepCache, docker: DockerCli, instance_id: str) -> None:
+    def __init__(
+        self,
+        cache: DepCache,
+        docker: DockerCli,
+        instance_id: str,
+        limits: tuple[str, ...] = (),
+    ) -> None:
+        # `docker create` resource flags: prep runs project code (build backends)
+        self.limits = limits
         self.cache = cache
         self.docker = docker
         self.instance_id = instance_id
@@ -584,6 +636,7 @@ class DepPrep:
             "ALL",
             "--security-opt",
             "no-new-privileges",
+            *self.limits,
             "--user",
             "{}:{}".format(*prep_identity()),
             "--tmpfs",

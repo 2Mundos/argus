@@ -227,6 +227,9 @@ def resolve(project: str, spec: RuntimeSpec) -> Recipe:
         if (
             eco.lockfile.startswith("/")
             or "\\" in eco.lockfile
+            # the path is quoted in the task prompt: no line breaks or code fences
+            or "`" in eco.lockfile
+            or not eco.lockfile.isprintable()
             or any(part in ("", ".", "..") for part in parts)
             or parts[-1] != ECOSYSTEM_LOCKFILES[eco.id]
         ):

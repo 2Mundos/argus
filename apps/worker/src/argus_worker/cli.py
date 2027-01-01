@@ -78,9 +78,16 @@ async def serve(
         dep_cache=dep_cache,
     )
     project_runtime = ProjectRuntimeResolver(docker, client, opts.agent_image)
+    # Declared ecosystems need only the private store, not the download cache: the
+    # project's runtime declaration is their opt-in (dependency-cache spec 3.6).
+    limits = (
+        "--cpus", settings.cpus,
+        "--memory", settings.memory,
+        "--pids-limit", str(settings.pids_limit),
+    )  # fmt: skip
     dep_prep = (
-        DepPrep(dep_cache, docker, settings.instance_id)
-        if dep_cache is not None
+        DepPrep(store, docker, settings.instance_id, limits)
+        if store is not None
         else None
     )
     worker = Worker(

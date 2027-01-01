@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2026-12-30
+updated: 2027-01-01
 ---
 
 # Dependency download cache for native workers
@@ -119,14 +119,15 @@ the same scope lock, below the quota.
 
 ## 3.5 Settings
 
-- `ARGUS_DEP_CACHE_DIR`: the store. Unset (the default) turns the cache off and
-  changes nothing. It must not equal, contain or lie inside
-  `ARGUS_WORKSPACES_ROOT` (task containers mount that root); `argus-worker`
-  refuses to start otherwise.
-- `ARGUS_DEP_CACHE_MAX_BYTES`: per-scope quota, positive.
+- `ARGUS_DEP_CACHE_DIR`: the store. Unset (the default) turns the download cache
+  off; declared preparations (3.6) still run, in the private store of 3.9. It must
+  not equal, contain or lie inside `ARGUS_WORKSPACES_ROOT` (task containers mount
+  that root); `argus-worker` refuses to start otherwise.
+- `ARGUS_DEP_CACHE_MAX_BYTES`: per-scope quota, positive. It bounds the preparations
+  of 3.6 with the download cache on or off.
 
 The session scratch (3.9) has its own settings. With the cache off the worker still
-keeps a private store for it, which caches nothing.
+keeps a private store for it and for declared preparations.
 
 ## 3.7 Host store trust
 
@@ -429,14 +430,17 @@ layout gets a logged cache miss for that attempt, not a failed task.
 
 A project may declare up to one entry per approved ecosystem (`uv`, `pnpm`) in
 its runtime spec ([project runtime](project-runtime.spec.md) 3): `id`,
-workspace-relative `lockfile` ending in the ecosystem's lockfile name, and
+workspace-relative `lockfile` ending in the ecosystem's lockfile name (printable,
+without backticks: the task prompt quotes it), and
 `required`. The declaration is admin state in `project_runtimes`, validated
 like components; it never changes the project image or its recipe digest.
 `Selection` carries it to the worker.
 
-When the dependency cache is on (`ARGUS_DEP_CACHE_DIR`), after the checkout
-preflight and before the session container starts, the supervisor prepares
-each declared ecosystem once per key: a sha256 over the lockfile and every
+The declaration is the opt-in: it needs the worker's private store (the dependency
+cache's, or the default scratch store of 3.9), not the download cache, so a worker
+set up by the [launcher](launcher.spec.md) prepares it with no further setting.
+After the checkout preflight and before the session container starts, the
+supervisor prepares each declared ecosystem once per key: a sha256 over the lockfile and every
 manifest of that ecosystem in the workspace (all `pyproject.toml` for uv; all
 `package.json` and `pnpm-workspace.yaml` for pnpm), the platform, the selected
 image id, and the prep schema — inside the trust scope of 3.2, under
@@ -445,10 +449,14 @@ link text and by the content of the file it leads to in the workspace; nothing o
 the workspace is read. The link text of every linked directory counts too, since a
 manifest may be reached through it.
 
+A preparation is cancelled when the worker is stopped, which removes its
+container and launch record. A worker killed outright (3.8) leaves the record.
+
 Preparation never runs in the supervisor process. It runs
 `uv sync --frozen --all-packages` (uv) or `pnpm fetch` (pnpm) in a one-shot
 container from the selected project image: read-only root, all capabilities
-dropped, `no-new-privileges`, the worker's uid, tmpfs `/tmp`, a copy of the workspace
+dropped, `no-new-privileges`, the session container's CPU, memory and PID limits,
+the worker's uid, tmpfs `/tmp`, a copy of the workspace
 mounted read-only (generated trees and `.env*`/`.npmrc` excluded), the output
 scratch as the only writable mount, and no credential env. `.env*` is every name that
 starts with `.env`, so `.env-prod` and also `.envrc`: direnv files commonly export
@@ -479,10 +487,29 @@ mounted read-write at the same path, plus the adapter env: uv
 `UV_CACHE_DIR=<copy>/cache`, `UV_OFFLINE=1`, `UV_FROZEN=true` (a read-only uv
 cache refuses to initialise, because uv writes locks in it); pnpm
 `npm_config_store_dir=<copy>/store`, `npm_config_offline=true`. The published
-store is never mounted. A required ecosystem that fails preparation holds the
-task (`runtime_failed`, via the runtime hold) before the container starts; an
-optional one logs and the install runs cold. Changing the ecosystems
-declaration wakes held tasks, like a recipe change does.
+store is never mounted.
+
+No declared ecosystem is dropped silently. One that is not prepared (a failed
+preparation, no private store because `ARGUS_WORKER_SCRATCH_DIR=off`, an earlier
+container that may still be alive) holds the task when it is required
+(`runtime_failed`, via the runtime hold) before the container starts. When it is
+optional the install runs cold, and before the session starts the worker posts a
+progress note on the task naming the ecosystem, lockfile and reason. The task
+prompt says for each declared lockfile how to install from the prepared copy
+(`uv sync --frozen`; `pnpm install --frozen-lockfile`, which a pre-push hook that
+runs Node tools needs first) or that it could not be prepared. The reason stays out
+of the prompt's trusted lines because it can quote the output of project code.
+Changing the ecosystems declaration wakes held tasks, like a recipe change does.
+
+Disk cost, for a store of size S: S once per retained lockfile digest in the scope,
+plus for each running attempt a full private copy (S) and the installed tree in its
+workspace (about S; the two are on different mounts, so nothing is hardlinked).
+Neither the copy nor the installed tree counts against
+`ARGUS_WORKER_SCRATCH_SIZE`. This repository's own lockfiles make S about 240 MB
+(uv) and 330 MB (pnpm). A GPU build of `torch` with its CUDA dependencies makes S
+several GB, above the 2 GiB default quota: the newest preparation of each ecosystem
+is still kept, but an older lockfile digest is evicted and downloaded again if it
+returns.
 
 Prep reads the checked-out workspace at prep time (on the first attempt that
 is the base commit). Private indexes are not served: no credentials enter the
@@ -528,8 +555,8 @@ Settings:
 
 - `ARGUS_WORKER_SCRATCH_DIR`: the store when the cache is off; default
   `~/.argus-worker-scratch` (the trust rules of 3.7 refuse a path below a group-writable
-  `~/.local`). `off` keeps everything in `/tmp`. With the cache on the scratch lives in
-  `ARGUS_DEP_CACHE_DIR`, and naming another directory is refused at start.
+  `~/.local`). `off` keeps everything in `/tmp` and prepares no declared ecosystem
+  (3.6). With the cache on the scratch lives in `ARGUS_DEP_CACHE_DIR`, and naming another directory is refused at start.
 - `ARGUS_WORKER_SCRATCH_SIZE`: the limit of one attempt, default `10g`.
 - `ARGUS_WORKER_TMPFS_SIZE`: the size of `/tmp`, default `512m`. What it holds counts
   against `ARGUS_WORKER_MEMORY`.
@@ -589,7 +616,12 @@ scratch is `off` and the cache is not configured.
   the check and the container start stays open to the cases listed in 3.7. Pinning them
   needs workspace cleanup to recognise a mount that does not show its host path.
 - Prepared stores are not yet in disk-pressure reclaim or storage-usage
-  reporting; only the per-scope quota evicts them.
+  reporting; only the per-scope quota evicts them. The directory a killed
+  preparation leaves under `preps/<scope>/<ecosystem>/tmp/` is not swept.
+- The prep key does not cover build backend sources (`setup.py`, in-tree
+  backends). A branch that changes only those runs them while seeding, and if it
+  publishes a key first, other tasks of the same project and trust level reuse
+  that store.
 - Prep reads the checked-out workspace as-is; manifests a later attempt
   inherited from an earlier one re-prepare under their own digest instead of
   being pinned to the base commit.
@@ -600,12 +632,16 @@ scratch is `off` and the cache is not configured.
   download cache (3.1); nested ones are cold unless declared per 3.6.
 - No metrics, API or dashboard surface; the per-attempt counts are only logged.
   [Storage usage](storage-usage.spec.md) does not measure the store yet.
-- Launcher settings (`argus worker setup --native`) do not set the variables,
-  so preparation is available only where the operator configured the cache.
+- Launcher settings (`argus worker setup`) do not persist `ARGUS_DEP_CACHE_DIR` or
+  `ARGUS_DEP_CACHE_MAX_BYTES`, so a launcher install has no download cache and the
+  default quota.
+- A failed optional preparation is reported on the task, not in the project's
+  runtime view, and is tried again by every attempt.
 
 # 5. Constraints
 
-- Single node, local filesystem, no external service, off by default.
+- Single node, local filesystem, no external service. The download cache is off by
+  default; preparation is opted into by a project's runtime declaration.
 - No credential, auth file or network path added; the task container profile
   is unchanged apart from the private mount.
 - English only.
@@ -623,7 +659,8 @@ scratch is `off` and the cache is not configured.
   installs per manager with real `uv pip` and `npm ci` offline, scope, platform
   and lockfile boundaries, integrity, symlinks, concurrent writers, offline
   miss, quota and eviction), `test_depprep.py` (keying, reuse, scope, failure
-  kinds, quota, prep-container isolation, and an opt-in real-Docker prep), and
+  kinds, quota, prep-container isolation, a default worker's preparation serving a
+  real `uv sync --frozen --offline` with its index gone, and an opt-in real-Docker prep), and
   wiring tests in `test_loop.py`.
 
 ## Verification boundary
