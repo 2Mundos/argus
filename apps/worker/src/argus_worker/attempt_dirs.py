@@ -205,35 +205,29 @@ class AttemptDirs:
         name: str,
         workspace: str | None,
         selection: Selection | None,
-    ) -> tuple[list[PreparedEco], PrepFailure | None]:
+    ) -> tuple[list[PreparedEco], list[PrepFailure]]:
         """Host-prepared ecosystems (dependency-cache spec 3.6) for the declared
-        selection. Returns the prepared copies and the first required failure,
-        if any; optional failures are logged and leave the install cold."""
+        selection. Returns the prepared copies and every declared ecosystem that
+        could not be prepared, so no declaration is ever dropped silently."""
         prep, cache = self.dep_prep, self.dep_cache
-        if (
-            prep is None
-            or cache is None
-            or workspace is None
-            or selection is None
-            or not selection.ecosystems
-        ):
-            return [], None
+        if workspace is None or selection is None or not selection.ecosystems:
+            return [], []
+
+        def none_prepared(why: str) -> tuple[list[PreparedEco], list[PrepFailure]]:
+            return [], [PrepFailure(eco, why) for eco in selection.ecosystems]
+
+        if prep is None or cache is None:
+            return none_prepared(
+                "this worker has no private store to prepare it in "
+                "(ARGUS_WORKER_SCRATCH_DIR=off)"
+            )
         if not await self._scratch_is_idle():
-            required = next((e for e in selection.ecosystems if e.required), None)
-            if required is None:
-                return [], None
-            return [], PrepFailure(
-                required,
+            return none_prepared(
                 "an earlier container of this worker may still be running; "
-                "its dependency directories are left untouched",
+                "its dependency directories are left untouched"
             )
         if selection.state != "ready" or selection.image is None:
-            required = next((e for e in selection.ecosystems if e.required), None)
-            if required is None:
-                return [], None
-            return [], PrepFailure(
-                required, "the project runtime image is not ready to prepare it"
-            )
+            return none_prepared("the project runtime image is not ready to prepare it")
         scope = DepScope(task.project, str(task.prompt_trust))
         scratch = cache.root / "scratch" / self.settings.instance_id / f"{name}-preps"
         async with log_span(log, "dep_prep"):
@@ -245,8 +239,7 @@ class AttemptDirs:
                 ecosystems=selection.ecosystems,
                 scratch=scratch,
             )
-        required = next((f for f in outcome.failures if f.required), None)
-        return outcome.prepared, required
+        return outcome.prepared, outcome.failures
 
     async def finish(
         self,

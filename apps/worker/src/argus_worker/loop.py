@@ -12,7 +12,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -80,7 +80,13 @@ from argus_worker.workspace.depcache import (
     DepCache,
     Prepared,
 )
-from argus_worker.workspace.depprep import DepPrep, PreparedEco, PrepFailure
+from argus_worker.workspace.depprep import (
+    DepPrep,
+    PreparedEco,
+    PrepFailure,
+    dependency_lines,
+    failure_note,
+)
 
 log = logging.getLogger("argus_worker")
 
@@ -816,9 +822,10 @@ class Worker:
         scratch = await self.dirs.prepare_scratch(name, cleared=deps is not None)
         preps: list[PreparedEco] = []
         try:
-            preps, failure = await self.dirs.prepare_ecosystems(
+            preps, failures = await self.dirs.prepare_ecosystems(
                 task, name, workspace, runtime_selection
             )
+            failure = next((f for f in failures if f.required), None)
             if failure is not None:
                 # A required ecosystem could not be prepared: hold the task
                 # before the container (and any model work) starts, so the
@@ -827,6 +834,8 @@ class Worker:
                     await self._hold_for_prep(task, failure)
                 await self._release(leases)
                 return
+            if failures and not self._abandoned(claim):
+                await self._report_cold(task, failures)
             await self._run_in_container(
                 claim,
                 task,
@@ -837,6 +846,7 @@ class Worker:
                 runtime_selection,
                 preps,
                 scratch,
+                dependency_lines(preps, failures),
             )
         finally:
             await self.dirs.finish(name, deps, preps, workspace, scratch)
@@ -851,6 +861,16 @@ class Worker:
             return
         await self.project_runtime.hold(task, error)
 
+    async def _report_cold(
+        self, task: ClaimedTask, failures: Sequence[PrepFailure]
+    ) -> None:
+        """Say on the task, before any model work, which declared dependencies are
+        missing and why. Best effort: the attempt runs either way."""
+        try:
+            await self.client.progress(task.id, task.attempt, failure_note(failures))
+        except (ArgusError, httpx.HTTPError) as err:
+            log.warning("could not report the missing dependencies: %s", err)
+
     async def _run_in_container(
         self,
         claim: Claim,
@@ -862,6 +882,7 @@ class Worker:
         runtime_selection: Selection | None,
         preps: Sequence[PreparedEco] = (),
         scratch: Path | None = None,
+        dep_lines: tuple[str, ...] = (),
     ) -> None:
         s = self.settings
         root = f"{s.options.workspaces_root}/{s.instance_id}"
@@ -1012,6 +1033,9 @@ class Worker:
             else None
         )
         session = self.factory.create(task)
+        prompt = getattr(self.hooks, "prompt_context", PromptContext())
+        if dep_lines:
+            prompt = replace(prompt, lines=(*prompt.lines, *dep_lines))
         if bind_session := getattr(self.hooks, "bind_session", None):
             bind_session(session)
         session.attach(
@@ -1034,7 +1058,7 @@ class Worker:
                 engines_dir=s.engines_dir,
                 repo_writable=repo_writable,
                 git_bridge_dir=git_bridge_dir,
-                prompt=getattr(self.hooks, "prompt_context", PromptContext()),
+                prompt=prompt,
                 mcp_servers=getattr(self.hooks, "mcp_servers", dict),
             )
         )

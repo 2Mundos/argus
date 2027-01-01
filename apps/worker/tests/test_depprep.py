@@ -4,24 +4,31 @@ and each attempt gets a private copy. Docker is faked; the real offline
 uv/pnpm behavior is covered by the opt-in Docker test at the bottom."""
 
 import asyncio
+import contextlib
 import errno
 import json
 import os
 import shutil
 import subprocess
-from collections.abc import Callable
+import sys
+import threading
+from collections.abc import Callable, Iterator
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 from argus_core.runtime import EcosystemRef
-from argus_worker import launch_write
+from argus_worker import cli, launch_write
 from argus_worker import runner as runner_mod
 from argus_worker.runner import ContainerRunner, LaunchTokenLookup, SubprocessDocker
+from argus_worker.sessions.paired import NativeSessionFactory
 from argus_worker.workspace import depprep
-from argus_worker.workspace.depcache import DepCache, DepScope
+from argus_worker.workspace.depcache import DepCache, DepScope, store_from_env
 from argus_worker.workspace.depprep import DepPrep
-from test_depcache import dig
-from worker_support import StubDocker
+from test_depcache import dig, make_wheel
+from worker_support import StubDocker, make_settings
 
 
 class FakePrepDocker(StubDocker):
@@ -852,6 +859,132 @@ async def test_the_prep_quota_covers_every_ecosystem_of_a_scope(
     )
     # one budget for the scope: uv's older entry goes, pnpm's only one stays
     assert (published("uv"), published("pnpm")) == (1, 1)
+
+
+class HostPrepDocker(FakePrepDocker):
+    """Runs the prep scripts with the host's real tools against the mounted paths."""
+
+    def _play(self, args: tuple[str, ...]) -> tuple[int, str, str]:
+        mounts = {
+            args[i + 1].split(":")[1]: args[i + 1].split(":")[0]
+            for i, a in enumerate(args)
+            if a == "-v"
+        }
+
+        def host(text: str) -> str:
+            for inside, outside in mounts.items():
+                text = text.replace(inside, outside)
+            return text
+
+        env = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "-e")
+        run = subprocess.run(
+            ["sh", "-c", host(args[-1])],
+            env=_uv_env(**{key: host(value) for key, value in env.items()}),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        return run.returncode, run.stdout, run.stderr
+
+
+def _uv_env(**extra: str) -> dict[str, str]:
+    """No inherited uv settings or proxy: only the fixture index is reachable."""
+    return {
+        "PATH": os.environ["PATH"],
+        "UV_PYTHON": sys.executable,
+        "UV_PYTHON_DOWNLOADS": "never",
+        "UV_NO_CONFIG": "1",
+        **extra,
+    }
+
+
+@contextlib.contextmanager
+def _package_index(root: Path) -> Iterator[str]:
+    """A one-package simple index on localhost, gone when the block ends."""
+    wheel = make_wheel(root / "simple" / "argusfix")
+    (wheel.parent / "index.html").write_text(f'<a href="{wheel.name}">{wheel.name}</a>')
+
+    class Quiet(SimpleHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Quiet, directory=str(root)))
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/simple"
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+async def test_a_default_worker_serves_an_offline_frozen_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owned_dep_cache_stores: list[Path]
+) -> None:
+    """`cli.serve` with no `ARGUS_DEP_CACHE_DIR`, the launcher's configuration: the
+    declared lockfile is prepared, and the attempt's copy alone satisfies
+    `uv sync --frozen --offline` once the index is gone."""
+    store = store_from_env(
+        {"ARGUS_WORKER_SCRATCH_DIR": str(tmp_path / "store")}, str(tmp_path / "wsr")
+    )
+    assert store is not None and not store.blobs
+    owned_dep_cache_stores.append(store.root.resolve())
+    wired: dict[str, Any] = {}
+
+    class CapturingWorker:
+        def __init__(self, *_args: object, **kwargs: Any) -> None:
+            wired.update(kwargs)
+
+        async def run(self) -> None:
+            return None
+
+    async def no_harnesses(*_args: object) -> tuple[str, ...]:
+        return ()
+
+    monkeypatch.setattr(cli, "Worker", CapturingWorker)
+    monkeypatch.setattr(cli, "probed_harnesses", no_harnesses)
+    monkeypatch.setattr(cli, "install_signals", lambda *_: None)
+    await cli.serve(make_settings(), NativeSessionFactory(), store=store)
+    prep = wired["dep_prep"]
+    assert prep is not None, "declared ecosystems are never prepared"
+    prep.docker = HostPrepDocker()
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "x"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
+        'dependencies = ["argusfix"]\n\n[tool.uv]\npackage = false\n'
+    )
+    sync = ["uv", "sync", "--frozen", "--offline"]
+    with _package_index(tmp_path / "index") as url:
+        subprocess.run(
+            ["uv", "lock"],
+            cwd=ws,
+            env=_uv_env(UV_DEFAULT_INDEX=url, UV_CACHE_DIR=str(tmp_path / "lock")),
+            check=True,
+            capture_output=True,
+            timeout=120,
+        )
+        outcome = await _prepare(prep, tmp_path, ws)
+    assert outcome.failures == [], outcome.failures
+    env = outcome.prepared[0].env
+
+    def session_sync(cache_dir: str) -> subprocess.CompletedProcess[str]:
+        shutil.rmtree(ws / ".venv", ignore_errors=True)
+        return subprocess.run(
+            sync,
+            cwd=ws,
+            env=_uv_env(**env | {"UV_CACHE_DIR": cache_dir}),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    assert session_sync(str(tmp_path / "cold")).returncode != 0  # no other source
+    got = session_sync(env["UV_CACHE_DIR"])
+    assert got.returncode == 0, got.stderr
+    assert list((ws / ".venv").rglob("argusfix/__init__.py"))
 
 
 @pytest.mark.skipif(

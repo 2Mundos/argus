@@ -2108,16 +2108,21 @@ def from_env(env: Mapping[str, str], workspaces_root: str) -> DepCache | None:
     key = "ARGUS_DEP_CACHE_DIR"
     if not (env.get(key) or "").strip():
         return None
+    store, tasks = _configured_store(env[key], key, workspaces_root)
+    return DepCache(store, max_bytes=_max_bytes(env), workspaces_root=tasks)
+
+
+def _max_bytes(env: Mapping[str, str]) -> int:
     max_bytes = int(env.get("ARGUS_DEP_CACHE_MAX_BYTES") or DEFAULT_MAX_BYTES)
     if max_bytes <= 0:
         raise ValueError("ARGUS_DEP_CACHE_MAX_BYTES must be positive")
-    store, tasks = _configured_store(env[key], key, workspaces_root)
-    return DepCache(store, max_bytes=max_bytes, workspaces_root=tasks)
+    return max_bytes
 
 
 def store_from_env(env: Mapping[str, str], workspaces_root: str) -> DepCache | None:
     """The worker's private store: the dependency cache's when it is on, else one that
-    only holds session scratch (3.9), else None (`ARGUS_WORKER_SCRATCH_DIR=off`)."""
+    holds session scratch (3.9) and declared preparations (3.6), else None
+    (`ARGUS_WORKER_SCRATCH_DIR=off`)."""
     key = "ARGUS_WORKER_SCRATCH_DIR"
     raw = (env.get(key) or "").strip()
     cache = from_env(env, workspaces_root)
@@ -2131,7 +2136,9 @@ def store_from_env(env: Mapping[str, str], workspaces_root: str) -> DepCache | N
     if raw == "off":
         return None
     store, tasks = _configured_store(raw or DEFAULT_SCRATCH_DIR, key, workspaces_root)
-    return DepCache(store, workspaces_root=tasks, blobs=False)
+    return DepCache(
+        store, max_bytes=_max_bytes(env), workspaces_root=tasks, blobs=False
+    )
 
 
 def _configured_store(raw: str, key: str, workspaces_root: str) -> tuple[Path, Path]:

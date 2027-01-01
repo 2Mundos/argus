@@ -760,24 +760,41 @@ async def test_missing_dep_cache_ancestor_holds_required_prep(tmp_path: Path) ->
     assert "ancestor" in resolver.holds[0].lower()
 
 
-async def test_missing_dep_cache_ancestor_leaves_optional_prep_cold(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("broken", "reason"),
+    [("missing-ancestor", "ancestor"), ("no-store", "ARGUS_WORKER_SCRATCH_DIR")],
+)
+async def test_missing_dep_cache_leaves_optional_prep_cold_and_says_so(
+    tmp_path: Path, broken: str, reason: str
 ) -> None:
     docker = PrepDocker()
     session = ScriptedSession([done()])
+    fake = fake_with_task()
     worker, factory, resolver = _eco_worker(
         tmp_path,
         docker,
         [EcosystemRef(id="uv", lockfile="uv.lock", required=False)],
         session,
+        fake,
     )
-    store = tmp_path / "missing-ancestor" / "store"
-    worker.dirs.dep_cache = DepCache(store)
-    worker.dirs.dep_prep = DepPrep(worker.dirs.dep_cache, docker, "inst-1")
+    if broken == "no-store":
+        worker.dirs.dep_cache = worker.dirs.dep_prep = None
+    else:
+        worker.dirs.dep_cache = DepCache(tmp_path / broken / "store")
+        worker.dirs.dep_prep = DepPrep(worker.dirs.dep_cache, docker, "inst-1")
     await worker.run()
     assert factory.created == 1
     assert resolver.holds == []
     assert session.env.get("UV_OFFLINE") is None
+    notes = [
+        body["message"]
+        for call in set(fake.seen())
+        if call.endswith("/progress")
+        for body in fake.bodies(call)
+    ]
+    assert any("uv.lock" in note and reason in note for note in notes)
+    assert session.ctx is not None
+    assert any("could not prepare" in line for line in session.ctx.prompt.lines)
 
 
 async def test_untrusted_scratch_holds_required_prep(tmp_path: Path) -> None:
@@ -3166,7 +3183,7 @@ async def test_failed_quarantine_of_a_live_container_stays_untouched_until_it_st
         assert await w.dirs.prepare_deps(task, "argus-inst-1-next-1", ws) is None  # type: ignore[arg-type] -- minimal task stand-in
         assert await w.dirs.prepare_ecosystems(  # type: ignore[arg-type] -- minimal task stand-in
             task, "argus-inst-1-next-1", ws, resolver.selection
-        ) == ([], PrepFailure(resolver.selection.ecosystems[0], ANY_REASON))
+        ) == ([], [PrepFailure(resolver.selection.ecosystems[0], ANY_REASON)])
         assert sentinel[0].read_text() == "live"
 
     ANY_REASON = (
