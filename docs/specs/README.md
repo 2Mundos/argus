@@ -118,10 +118,12 @@ Every spec in this directory with its status, kept in sync by
 | [Task workspace recovery: node-local preservation across worker instances](task-workspace-recovery.spec.md) | `implemented` |
 | [Task workspace: a stable per-task git workspace, checked before the model](task-workspace.spec.md) | `implemented` |
 | [Test hygiene checks](test-hygiene.spec.md) | `implemented` |
+| [Threat model](threat-model.spec.md) | `draft` |
 | [Desktop Tray](tray.spec.md) | `implemented` |
 | [Worker launch and node capabilities](worker-launch.spec.md) | `implemented` |
 | [Worker Lifecycle and Task Coordination Spec](worker-lifecycle.spec.md) | `implemented` |
 | [Questions from a native worker](worker-questions.spec.md) | `implemented` |
 | [Worker Read Scope](worker-read-scope.spec.md) | `implemented` |
+| [Workflow security](workflow-security.spec.md) | `draft` |
 | [Workspace cleanup: terminated worker instance directories](workspace-cleanup.spec.md) | `implemented` |
 | [Worktree dev isolation](worktree-dev-isolation.spec.md) | `implemented` |

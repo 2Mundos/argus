@@ -136,6 +136,10 @@ why you are here.
   lost-spike alerts
 - [Agent resource hygiene](specs/agent-resource-hygiene.spec.md) — partial: OOM score
   and CPU-count shims for Claude Code and Codex commands; no OOM score under Codex
+- [Threat model](specs/threat-model.spec.md) — draft: who is trusted with what, the
+  boundaries, and the risks that remain
+- [Workflow security](specs/workflow-security.spec.md) — draft: pinned actions, per-job
+  permissions and a workflow linter
 - [Failure classes](specs/failure-classes.spec.md) — one class per failure reason
   picks the retry (block, backoff, requeue, hand to a human), and a worker
   preflight blocks environment problems before any model work
@@ -378,6 +382,10 @@ why you are here.
   validate the Codex sandbox, and strengthen documentation navigation and checks
 - [Premises review](drafts/2026-11-11.premises-review.draft.md) — which premises
   hold in the preview data, and an ordered list: yield before features
+- [Odysseus follow-ups](drafts/2027-01-01.odysseus-followups.draft.md) — what Argus takes
+  from that project, as three ordered steps, and what it defers or leaves
+- [Orchestrator merge grants](drafts/2027-01-01.orchestrator-merge-grants.draft.md) — deferred: a
+  human approves a merge grant an orchestrator agent adds by itself
 - [Serving account evidence](drafts/2026-12-11.serving-account-evidence.draft.md) —
   superseded by [model observability](specs/model-observability.spec.md)
 - [Tool description rules](drafts/2026-11-04.tool-description-rules.draft.md) —

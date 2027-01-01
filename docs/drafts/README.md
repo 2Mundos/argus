@@ -25,3 +25,5 @@ Every draft in this directory with its status, kept in sync by
 | [Project review recommendations](2026-11-06.project-review-recommendations.draft.md) | `partial` |
 | [Premises review: yield before features](2026-11-11.premises-review.draft.md) | `partial` |
 | [Serving account evidence for a completed attempt](2026-12-11.serving-account-evidence.draft.md) | `superseded` |
+| [Follow-ups from the Odysseus review](2027-01-01.odysseus-followups.draft.md) | `draft` |
+| [Orchestrator merge grants](2027-01-01.orchestrator-merge-grants.draft.md) | `deferred` |
