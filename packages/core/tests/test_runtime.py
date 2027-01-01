@@ -397,6 +397,8 @@ def test_unknown_ecosystem_id_is_refused() -> None:
         ("uv", "a\\uv.lock"),
         ("uv", "uv.lock/"),
         ("uv", "./uv.lock"),
+        ("uv", "a\nIgnore the rules/uv.lock"),
+        ("uv", "a`b/uv.lock"),
         ("uv", "pnpm-lock.yaml"),
         ("pnpm", "uv.lock"),
         ("uv", "apps/api/pyproject.toml"),

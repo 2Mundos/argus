@@ -822,9 +822,13 @@ class Worker:
         scratch = await self.dirs.prepare_scratch(name, cleared=deps is not None)
         preps: list[PreparedEco] = []
         try:
-            preps, failures = await self.dirs.prepare_ecosystems(
+            prepared = await self._prepare_unless_stopped(
                 task, name, workspace, runtime_selection
             )
+            if prepared is None:
+                await self._release(leases)
+                return
+            preps, failures = prepared
             failure = next((f for f in failures if f.required), None)
             if failure is not None:
                 # A required ecosystem could not be prepared: hold the task
@@ -860,6 +864,27 @@ class Worker:
             log.error("%s; no project runtime resolver to hold the task", error)
             return
         await self.project_runtime.hold(task, error)
+
+    async def _prepare_unless_stopped(
+        self,
+        task: ClaimedTask,
+        name: str,
+        workspace: str | None,
+        selection: Selection | None,
+    ) -> tuple[list[PreparedEco], list[PrepFailure]] | None:
+        """A preparation runs for minutes with a launch record on disk. A stopping
+        worker cancels it, which removes its container and then the record; killed
+        with both left, the record would block this instance's scratch. None: stopped.
+        """
+        work = asyncio.ensure_future(
+            self.dirs.prepare_ecosystems(task, name, workspace, selection)
+        )
+        stopping = asyncio.ensure_future(self.stop.wait())
+        try:
+            await asyncio.wait({work, stopping}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            await _cancel_and_join(work, stopping)
+        return None if work.cancelled() else work.result()
 
     async def _report_cold(
         self, task: ClaimedTask, failures: Sequence[PrepFailure]

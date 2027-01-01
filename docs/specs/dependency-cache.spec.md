@@ -430,7 +430,8 @@ layout gets a logged cache miss for that attempt, not a failed task.
 
 A project may declare up to one entry per approved ecosystem (`uv`, `pnpm`) in
 its runtime spec ([project runtime](project-runtime.spec.md) 3): `id`,
-workspace-relative `lockfile` ending in the ecosystem's lockfile name, and
+workspace-relative `lockfile` ending in the ecosystem's lockfile name (printable,
+without backticks: the task prompt quotes it), and
 `required`. The declaration is admin state in `project_runtimes`, validated
 like components; it never changes the project image or its recipe digest.
 `Selection` carries it to the worker.
@@ -448,10 +449,14 @@ link text and by the content of the file it leads to in the workspace; nothing o
 the workspace is read. The link text of every linked directory counts too, since a
 manifest may be reached through it.
 
+A preparation is cancelled when the worker is stopped, which removes its
+container and launch record. A worker killed outright (3.8) leaves the record.
+
 Preparation never runs in the supervisor process. It runs
 `uv sync --frozen --all-packages` (uv) or `pnpm fetch` (pnpm) in a one-shot
 container from the selected project image: read-only root, all capabilities
-dropped, `no-new-privileges`, the worker's uid, tmpfs `/tmp`, a copy of the workspace
+dropped, `no-new-privileges`, the session container's CPU, memory and PID limits,
+the worker's uid, tmpfs `/tmp`, a copy of the workspace
 mounted read-only (generated trees and `.env*`/`.npmrc` excluded), the output
 scratch as the only writable mount, and no credential env. `.env*` is every name that
 starts with `.env`, so `.env-prod` and also `.envrc`: direnv files commonly export
@@ -611,7 +616,12 @@ scratch is `off` and the cache is not configured.
   the check and the container start stays open to the cases listed in 3.7. Pinning them
   needs workspace cleanup to recognise a mount that does not show its host path.
 - Prepared stores are not yet in disk-pressure reclaim or storage-usage
-  reporting; only the per-scope quota evicts them.
+  reporting; only the per-scope quota evicts them. The directory a killed
+  preparation leaves under `preps/<scope>/<ecosystem>/tmp/` is not swept.
+- The prep key does not cover build backend sources (`setup.py`, in-tree
+  backends). A branch that changes only those runs them while seeding, and if it
+  publishes a key first, other tasks of the same project and trust level reuse
+  that store.
 - Prep reads the checked-out workspace as-is; manifests a later attempt
   inherited from an earlier one re-prepare under their own digest instead of
   being pinned to the base commit.

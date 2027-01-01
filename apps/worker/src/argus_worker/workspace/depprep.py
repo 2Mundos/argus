@@ -360,7 +360,15 @@ class DepPrep:
     """Prepares declared ecosystems into the dependency cache's store and
     hands each attempt a private copy. Reuses the cache's root and quota."""
 
-    def __init__(self, cache: DepCache, docker: DockerCli, instance_id: str) -> None:
+    def __init__(
+        self,
+        cache: DepCache,
+        docker: DockerCli,
+        instance_id: str,
+        limits: tuple[str, ...] = (),
+    ) -> None:
+        # `docker create` resource flags: prep runs project code (build backends)
+        self.limits = limits
         self.cache = cache
         self.docker = docker
         self.instance_id = instance_id
@@ -628,6 +636,7 @@ class DepPrep:
             "ALL",
             "--security-opt",
             "no-new-privileges",
+            *self.limits,
             "--user",
             "{}:{}".format(*prep_identity()),
             "--tmpfs",

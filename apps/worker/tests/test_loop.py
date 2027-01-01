@@ -797,6 +797,27 @@ async def test_missing_dep_cache_leaves_optional_prep_cold_and_says_so(
     assert any("could not prepare" in line for line in session.ctx.prompt.lines)
 
 
+async def test_a_stopping_worker_cancels_the_preparation_and_clears_its_record(
+    tmp_path: Path,
+) -> None:
+    class HangingPrep(PrepDocker):
+        async def run(self, *args: str, **kw: object) -> tuple[int, str, str]:
+            if args[0] == "start" and args[-1] in self.prep_pending:
+                worker.request_stop()
+                await asyncio.Event().wait()  # a download that outlives the worker
+            return await super().run(*args, **kw)
+
+    docker = HangingPrep()
+    worker, factory, resolver = _eco_worker(
+        tmp_path, docker, [EcosystemRef(id="uv", lockfile="uv.lock")], ScriptedSession([])
+    )  # fmt: skip
+    await worker.run()
+    assert factory.created == 0 and resolver.holds == []
+    assert [c[-1] for c in docker.calls if c[0] == "rm"] == list(docker.prep_pending)
+    assert worker.dirs.dep_cache is not None
+    assert worker.dirs.dep_cache.launch_tokens("inst-1") == []
+
+
 async def test_untrusted_scratch_holds_required_prep(tmp_path: Path) -> None:
     docker = PrepDocker()
     session = ScriptedSession([done()])

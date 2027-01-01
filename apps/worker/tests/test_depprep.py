@@ -985,6 +985,8 @@ async def test_a_default_worker_serves_an_offline_frozen_sync(
     got = session_sync(env["UV_CACHE_DIR"])
     assert got.returncode == 0, got.stderr
     assert list((ws / ".venv").rglob("argusfix/__init__.py"))
+    for created in prep.docker.prep_calls():  # project code runs bounded
+        assert {"--cpus", "--memory", "--pids-limit"} <= set(created)
 
 
 @pytest.mark.skipif(
