@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-23
-updated: 2026-12-29
+updated: 2027-01-02
 ---
 
 # Project runtime images
@@ -67,7 +67,7 @@ unrelated project images are not bloated with Chromium or pnpm layers.
   `version`, `required`), optional `services[]` (`kind`: `postgres` | `valkey`,
   `env` name → placeholder template), optional
   `ecosystems[]` (one per approved id, `uv` | `pnpm`: workspace-relative
-  `lockfile`, `required`; host-prepared dependencies per
+  `lockfile`, `required`, and for `uv` pinned `uvx` `tools`; host-prepared dependencies per
   [dependency cache](dependency-cache.spec.md) 3.6 — it never changes the
   image, the recipe digest, or the build key), optional
   `codex_turn_timeout_s`. Invalid

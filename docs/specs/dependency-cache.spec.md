@@ -431,8 +431,8 @@ layout gets a logged cache miss for that attempt, not a failed task.
 A project may declare up to one entry per approved ecosystem (`uv`, `pnpm`) in
 its runtime spec ([project runtime](project-runtime.spec.md) 3): `id`,
 workspace-relative `lockfile` ending in the ecosystem's lockfile name (printable,
-without backticks: the task prompt quotes it), and
-`required`. The declaration is admin state in `project_runtimes`, validated
+without backticks: the task prompt quotes it),
+`required`, and for `uv` optional `tools` (below). The declaration is admin state in `project_runtimes`, validated
 like components; it never changes the project image or its recipe digest.
 `Selection` carries it to the worker.
 
@@ -442,8 +442,8 @@ set up by the [launcher](launcher.spec.md) prepares it with no further setting.
 After the checkout preflight and before the session container starts, the
 supervisor prepares each declared ecosystem once per key: a sha256 over the lockfile and every
 manifest of that ecosystem in the workspace (all `pyproject.toml` for uv; all
-`package.json` and `pnpm-workspace.yaml` for pnpm), the platform, the selected
-image id, and the adapter's prep schema — inside the trust scope of 3.2, under
+`package.json` and `pnpm-workspace.yaml` for pnpm), the declared tools, the platform, the
+selected image id, and the adapter's prep schema — inside the trust scope of 3.2, under
 `preps/<scope>/<ecosystem>/<digest>/`. A manifest that is a symbolic link counts by its
 link text and by the content of the file it leads to in the workspace; nothing outside
 the workspace is read. The link text of every linked directory counts too, since a
@@ -480,6 +480,20 @@ preparations are evicted until they fit. The newest of each ecosystem always
 stays, even over the budget, so two ecosystems cannot evict each other on every
 attempt. A preparation that could not be removed still counts against the budget.
 
+**Pinned `uvx` tools.** A repository may run a tool its lockfile does not have
+(`uvx ruff@0.15.11 check`, for example from a pre-push hook). The `uv` entry lists up
+to 8 of them in `tools`, each one exact `package@version` of a package whose command
+has the package's name and answers `--version`; ranges, `latest`, extras, paths and URLs
+are refused, and so are tools on `pnpm`. They share the uv entry because a session has one
+`UV_CACHE_DIR`, so a project that uses them declares a `uv.lock`. The seed run executes
+`uvx <tool> --version` for each after the sync, and the offline probe
+`uvx --offline <tool> --version`. Each run leaves a tool environment in the cache that
+links to the image's interpreter, outside the store; it is removed after the run, so the
+store holds the downloads and a session builds the environment from them. A tool that
+cannot be fetched or run fails the whole uv preparation, as any other failed step does.
+A session runs a declared pin offline; a pin that was not declared is not in its copy and
+fails.
+
 Read-only directories in the workspace or in the produced store fail nothing: copies and
 the published store get their modes after their content, and removal restores the owner
 bits. A workspace or store nested too deep to copy, or any other error, is a failed
@@ -501,7 +515,8 @@ optional the install runs cold, and before the session starts the worker posts a
 progress note on the task naming the ecosystem, lockfile and reason. The task
 prompt says for each declared lockfile how to install from the prepared copy
 (`uv sync --frozen`; `pnpm install --frozen-lockfile`, which a pre-push hook that
-runs Node tools needs first) or that it could not be prepared. The reason stays out
+runs Node tools needs first), which `uvx` tools were prepared, or that it could not
+be prepared. The reason stays out
 of the prompt's trusted lines because it can quote the output of project code.
 Changing the ecosystems declaration wakes held tasks, like a recipe change does.
 
@@ -664,7 +679,8 @@ scratch is `off` and the cache is not configured.
   and lockfile boundaries, integrity, symlinks, concurrent writers, offline
   miss, quota and eviction), `test_depprep.py` (keying, reuse, scope, failure
   kinds, quota, prep-container isolation, a default worker's preparation serving a
-  real `uv sync --frozen --offline` with its index gone, and an opt-in real-Docker prep), and
+  real `uv sync --frozen --offline` with its index gone, a pinned `uvx` tool served to a
+  git pre-push hook the same way, and an opt-in real-Docker prep), and
   wiring tests in `test_loop.py`.
 
 ## Verification boundary

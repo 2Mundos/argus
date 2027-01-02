@@ -46,6 +46,7 @@ def make_wheel(
     name: str = "argusfix",
     version: str = "1.0.0",
     source: str | None = None,
+    script: str | None = None,
 ) -> Path:
     def record(data: bytes) -> str:
         digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest())
@@ -62,6 +63,8 @@ def make_wheel(
             b"Tag: py3-none-any\n"
         ),
     }
+    if script is not None:  # installed as the command `name`, as ruff's binary is
+        files[f"{name}-{version}.data/scripts/{name}"] = script.encode()
     origin.mkdir(parents=True, exist_ok=True)
     path = origin / f"{name}-{version}-py3-none-any.whl"
     with zipfile.ZipFile(path, "w") as z:

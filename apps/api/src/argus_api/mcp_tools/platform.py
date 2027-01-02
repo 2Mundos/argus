@@ -382,7 +382,8 @@ async def set_project_runtime(
     postgres-server, valkey, gitleaks, pnpm, node, git, chromium; sops-age, minio, elasticsearch
     are recorded as gaps with required=false). `services` are disposable test services
     {kind: postgres|valkey, env: {VARIABLE: "{url}"}}. `ecosystems` are host-prepared
-    dependency lockfiles {id: uv|pnpm, lockfile, required?}. Never Dockerfile text: an
+    dependency lockfiles {id: uv|pnpm, lockfile, required?}; uv also takes `tools`, pinned uvx
+    tools prepared offline (["ruff@0.15.11"]). Never Dockerfile text: an
     unapproved declaration is refused with every problem (422 runtime_invalid)."""
     return await _call(
         ctx,

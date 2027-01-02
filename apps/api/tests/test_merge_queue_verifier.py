@@ -142,10 +142,14 @@ async def test_containers_are_confined_and_the_checks_have_no_network() -> None:
     docker = FakeDocker()
     spec = RuntimeSpec(
         components=[ComponentRef(id="python")],
-        ecosystems=[EcosystemRef(id="uv", lockfile="uv.lock")],
+        ecosystems=[EcosystemRef(id="uv", lockfile="uv.lock", tools=["ruff@0.15.11"])],
     )
     await verify(docker, job(spec))
     assert docker.boxes() == ["bridge", "bridge", "none"]
+    assert any(  # declared tools are fetched while the network is still there
+        a[-1].endswith("uv sync --frozen --all-packages && uvx ruff@0.15.11 --version")
+        for a, _ in docker.calls
+    )
     repo = "argus-mq-test-7-repo:/work/repo:nocopy"
     assert [
         next(w for w in a if w.startswith(repo)).removeprefix(repo)

@@ -33,7 +33,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from argus_core.runtime import EcosystemRef
+from argus_core.runtime import EcosystemRef, tool_commands
 
 from argus_worker.launch_write import DurableWriteOutcome, join_durable_write
 from argus_worker.runner import (
@@ -107,10 +107,10 @@ class Adapter:
             f"chmod -R u+rwX {work}; cd {shlex.quote(str(cwd))}; "
         )
 
-    def seed_script(self, rel_dir: str) -> str:
+    def seed_script(self, rel_dir: str, tools: list[str]) -> str:
         raise NotImplementedError
 
-    def probe_script(self, rel_dir: str) -> str:
+    def probe_script(self, rel_dir: str, tools: list[str]) -> str:
         raise NotImplementedError
 
     def prep_env(self) -> dict[str, str]:
@@ -124,18 +124,39 @@ class Adapter:
         raise NotImplementedError
 
 
+# A `uvx` run leaves its environment in the cache, linked to the image's interpreter:
+# a link out of the store, which publication refuses. Only the downloads are kept; a
+# session builds the environment again from them.
+_DROP_TOOL_ENVS = (
+    'for cfg in "$UV_CACHE_DIR"/archive-v*/*/pyvenv.cfg; do '
+    '[ ! -f "$cfg" ] || rm -rf "${cfg%/pyvenv.cfg}"; done; '
+    'rm -rf "$UV_CACHE_DIR"/environments-v*'
+)
+
+
+def _run_tools(tools: list[str], flags: str = "") -> str:
+    if not tools:
+        return ""
+    return "; " + "; ".join((*tool_commands(tools, flags), _DROP_TOOL_ENVS))
+
+
 @dataclass(frozen=True)
 class _UvAdapter(Adapter):
-    def seed_script(self, rel_dir: str) -> str:
-        return self._enter_copy(rel_dir, "work") + "uv sync --frozen --all-packages"
+    def seed_script(self, rel_dir: str, tools: list[str]) -> str:
+        return (
+            self._enter_copy(rel_dir, "work")
+            + "uv sync --frozen --all-packages"
+            + _run_tools(tools)
+        )
 
-    def probe_script(self, rel_dir: str) -> str:
+    def probe_script(self, rel_dir: str, tools: list[str]) -> str:
         # Another path than the seed's, as a task workspace is: uv keys what it built
         # from a local tree by path, so the probe builds those again from the store.
         return (
             self._enter_copy(rel_dir, "probe") + f"rm -rf {OUT_DIR}/venv; "
             "uv sync --frozen --offline --all-packages; "
             'uv run --frozen --offline python -c "import sys; print(sys.executable)"'
+            + _run_tools(tools, "--offline ")
         )
 
     def prep_env(self) -> dict[str, str]:
@@ -162,13 +183,13 @@ class _UvAdapter(Adapter):
 
 @dataclass(frozen=True)
 class _PnpmAdapter(Adapter):
-    def seed_script(self, rel_dir: str) -> str:
+    def seed_script(self, rel_dir: str, tools: list[str]) -> str:
         return (
             self._enter_copy(rel_dir, "work")
             + f"pnpm fetch --store-dir {OUT_DIR}/store"
         )
 
-    def probe_script(self, rel_dir: str) -> str:
+    def probe_script(self, rel_dir: str, tools: list[str]) -> str:
         # Later pnpm 10 releases register each project that used the store as a link in
         # `store/<version>/projects`. It leads out of the store, to the copy above, so
         # it is dropped; only `pnpm store prune` reads it.
@@ -237,6 +258,13 @@ def dependency_lines(
             f"Argus prepared the dependencies of `{got.ref.lockfile}` for offline "
             f"use: in its directory, {ADAPTERS[got.ref.id].hint()}."
             for got in preps
+        ),
+        *(
+            "Argus also prepared these tools for offline use: "
+            + ", ".join(f"`uvx {tool}`" for tool in got.ref.tools)
+            + "."
+            for got in preps
+            if got.ref.tools
         ),
         *(
             f"Argus could not prepare the dependencies of `{failed.ref.lockfile}` "
@@ -325,6 +353,8 @@ def prep_digest(
         "platform": scope.platform,
         "image": image_id,
     }
+    if eco.tools:  # absent otherwise: preparations without tools keep their keys
+        doc["tools"] = sorted(eco.tools)
     return hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()
 
 
@@ -526,7 +556,7 @@ class DepPrep:
                     in_dir,
                     out_dir,
                     digest,
-                    adapter.seed_script(rel_dir),
+                    adapter.seed_script(rel_dir, eco.tools),
                     offline=False,
                     run=run,
                 )
@@ -536,7 +566,7 @@ class DepPrep:
                     in_dir,
                     out_dir,
                     digest,
-                    adapter.probe_script(rel_dir),
+                    adapter.probe_script(rel_dir, eco.tools),
                     offline=True,
                     run=run,
                 )

@@ -20,7 +20,7 @@ import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
-from argus_core.runtime import contract_services, declaration
+from argus_core.runtime import contract_services, declaration, tool_commands
 
 from argus_api.merge_queue import LOG_TAIL_CAP, CheckResult, Job, Outcome, Verdict
 from argus_api.merge_queue_credentials import basic_auth
@@ -327,7 +327,8 @@ class DockerVerifier:
     async def _dependencies(self, job: Job, box: str) -> None:
         for eco in job.image.recipe.ecosystems:
             folder = shlex.quote(eco.lockfile.rpartition("/")[0] or ".")
-            script = f"{_COPY} && cd {folder} && {SEED[eco.id]}"
+            seed = " && ".join((SEED[eco.id], *tool_commands(eco.tools)))
+            script = f"{_COPY} && cd {folder} && {seed}"
             code, out = await self._exec(
                 job, box, "sh", "-c", script, timeout_s=DEPENDENCIES_TIMEOUT_S
             )

@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-23
-updated: 2026-12-31
+updated: 2027-01-02
 ---
 
 # Merge queue: verify the merged result, then land it
@@ -200,7 +200,8 @@ volumes to the task uid.
    receive, so checkout does not use it.
 2. **Dependencies**, only for the ecosystems the runtime declares (`uv`, `pnpm`), with
    network and no credential. It fills a store on the entry's own volume with the commands
-   of the [dependency cache](dependency-cache.spec.md) 3.6, in a copy of the tree. A build
+   of the [dependency cache](dependency-cache.spec.md) 3.6, including its declared `uvx`
+   tools, in a copy of the tree. A build
    backend of the PR can run here **with network**, as it can when a worker prepares the
    same project. The merged tree is mounted read-only here, so what is tested is what was
    merged. A required ecosystem that fails is an `infra_error`, also when the PR caused it
