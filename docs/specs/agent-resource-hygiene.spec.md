@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-11-01
-updated: 2026-12-30
+updated: 2027-01-02
 ---
 
 # Agent container resource hygiene: OOM priority and CPU count
@@ -44,7 +44,8 @@ and changing pool requests. Where the quota comes from is set by
   lowering it would, and this spec never lowers it.
 - No CPU limit is invented. Without a quota, nothing changes: no variable is set,
   no preload is loaded, and `os.cpus()` reports the host.
-- No change to `nproc`. It reports the scheduler affinity, not the quota.
+- No change to `nproc` itself. It follows `OMP_NUM_THREADS`, so it reports that value
+  where it is set and the scheduler affinity otherwise.
 - No new `NODE_OPTIONS` or `PYTHONPATH` that overrides a value the project or the
   user set.
 
@@ -82,16 +83,19 @@ CPU variables of the harness command that ran it.
   `max` means no quota). `CONTAINER_CPU_LIMIT` is a fallback when the file is
   missing. The count is `max(1, ceil(quota / period))`.
 - When there is no quota, nothing is set (section 2).
-- With a quota, the shim sets these variables **only if they are unset**, so a
-  value the project or the user sets wins:
+- With a quota, the shim sets these variables **only if they are unset or empty**, so
+  a value the project or the user sets wins:
   - `OMP_NUM_THREADS` and `PYTHON_CPU_COUNT` to the count.
 - **Node.** A preload module trims `os.cpus()` to the count. It is loaded with
   `--require` appended to `NODE_OPTIONS`. A project that replaces `NODE_OPTIONS`
-  loses the preload; a later shell started under the shim sees it missing, logs one
-  line to stderr so the loss is visible, restores it, and the command still runs.
+  loses the preload in what it starts directly or through `sh`. A later
+  non-interactive bash sees it missing, logs one line to stderr so the loss is
+  visible, restores it, and the command still runs.
 - **Python.** `PYTHON_CPU_COUNT` is honoured only on Python 3.13 and later. For
   older Python a `sitecustomize` on `PYTHONPATH` overrides `os.cpu_count()`.
-  `python -S` skips it; that is accepted.
+  `python -S` skips it; that is accepted. Python imports only one `sitecustomize`,
+  so the shim's then runs the next one on `sys.path` (the distribution's, a virtual
+  environment's or the project's), on every Python version.
 
 ## 3.3 Delivery
 
@@ -107,6 +111,10 @@ CPU variables of the harness command that ran it.
   settings. For Codex, `-c` sets `shell_environment_policy.set.BASH_ENV` and empties
   `include_only`, which would otherwise filter it out; both beat the repository's
   `.codex/config.toml`.
+- The shim's own path overrides (`ARGUS_OOM_SCORE_FILE`, `ARGUS_CPU_MAX_FILE`,
+  `ARGUS_LIB_DIR`) are not pinned. A Claude Code repository that sets them in its
+  settings `env` turns the score or the CPU count off, and an `ARGUS_LIB_DIR` without
+  the preload stops `node` from starting.
 - A repository's own Codex shell policy (`inherit`, `exclude`) still applies to what it
   inherits. With `inherit = "none"` the command shell loses the CPU variables; a
   non-interactive bash below it reads `BASH_ENV` and sets them again.
@@ -114,10 +122,12 @@ CPU variables of the harness command that ran it.
 
 ## 3.4 Classification (unchanged)
 
-- A kernel OOM kill of a command is seen through the container's `memory.events`
-  `oom_kill` count and a session's exit 137 with `OOMKilled`, as
-  [failure classes](failure-classes.spec.md) 3.2.1 already defines. This spec adds
-  no new fact and no new class. Host-wide kills are not classified.
+- Only the session container's own exit is classified: `OOMKilled` with exit 137, as
+  [failure classes](failure-classes.spec.md) 3.2.1 defines. A command the kernel kills
+  while the harness survives is not classified; the harness sees the command fail.
+- A session's `memory.events` is not read. The merge queue verifier reads the
+  `oom_kill` count of its own check containers ([merge queue](merge-queue.spec.md)).
+- This spec adds no new fact and no new class. Host-wide kills are not classified.
 
 # 4. Open Questions
 
@@ -150,7 +160,8 @@ CPU variables of the harness command that ran it.
 - Tests: `apps/worker/tests/test_agent_resource_hygiene_shims.py` covers the score
   rule (raise only, never lower, no-op on error), the pasted form, the CPU count from
   `cpu.max` and from the fallback variable, no-quota no-op, set-only-if-unset, the
-  `NODE_OPTIONS` append and its log line, and the sitecustomize override. The adapter
+  `NODE_OPTIONS` append and its log line, and the sitecustomize override and the
+  `sitecustomize` it chains to. The adapter
   tests cover the variables and pins on each command line.
 - `packages/worker-tools/security/claude_project_settings.py` (CI job `worker-agent`)
   runs the image's real `claude` and fails when a command keeps a score below 500,
@@ -164,5 +175,10 @@ CPU variables of the harness command that ran it.
   table in 3.1; Claude Code commands at 500 with the harness at 0; `os.cpus()`,
   `os.cpu_count()` and `OMP_NUM_THREADS` report 2 for both engines on first and resumed
   turns under hostile repository settings; Python 3.13.5 honours `PYTHON_CPU_COUNT`.
+- Re-checked on 2027-01-02 in a worker agent container (quota 2, Claude Code 2.1.341,
+  loopback mock model, Python 3.13.5): the CPU count and set-only-if-unset; Claude Code
+  under repository settings that blank the shim variables, set the path overrides
+  (3.3) or name a missing shim. The Codex adapter was covered by its tests only, and
+  the chained `sitecustomize` by its test, not by a rebuilt image.
 - Not verified: the live check in section 4, so no OOM kill has been provoked; a live
   model session; any production node.
