@@ -1835,6 +1835,7 @@ def test_the_cleanup_archive_is_mounted_at_its_path_on_every_recreation(
         ("holds_workspaces", "overlaps"),
         ("inside_recovery", "overlaps"),
         ("holds_config", "overlaps"),
+        ("inside_removed_by_uninstall", "overlaps"),
         ("group_writable", "writable by that user alone"),
         ("read_only", "writable by that user alone"),
         ("another_owner", "must belong to uid"),
@@ -1861,6 +1862,7 @@ def test_an_unsafe_cleanup_archive_is_refused_before_argus_stops(
         "holds_workspaces": data,
         "inside_recovery": data / "workspace-recovery" / "archive",
         "holds_config": env.home.parent,
+        "inside_removed_by_uninstall": data / "security" / "archive",
     }.get(case, good)
     (env.tmp / "file").write_text("")
     (env.tmp / "link").symlink_to(good)

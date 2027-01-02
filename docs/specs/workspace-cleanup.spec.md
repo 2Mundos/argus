@@ -83,8 +83,8 @@ one audit status:
   checked like 3.4), it becomes `orphan_unreferenced` with a `decision` naming
   the path: check it for unpublished work and remove it by hand. It is never
   deleted automatically. A reference keeps it `unknown_instance`. An audit row
-  of a directory that no longer exists, and that is not `cleaned`, is deleted
-  by the next real run.
+  of a directory that no longer exists, or that now belongs to a later instance
+  of its slot, and that is not `cleaned`, is deleted by the next run.
 - `blocked`: eligible, but a safety check stopped it. The directory is kept
   where it was (3.4–3.6). An unexpected error while the directory sits at its
   tombstone gives `internal_error`, and the directory is renamed back; one
@@ -113,7 +113,8 @@ directory is never eligible while any instance has its slot, and the minimum age
 counts from the last one's end. The audit row, tombstone and archive are named by
 that instance's id, not by the slot; the instance's `provider_ref` gives the slot.
 An agent of any instance that had the slot blocks. A slot name no instance has is
-`not_uuid`.
+`not_uuid`. While a run holds the lease of a slot directory, the supervisor sync
+hands out another slot, so no worker starts in a directory that is being moved.
 
 Rules for runs:
 
@@ -287,11 +288,14 @@ Concurrency and leftovers:
   is `failed`, or its archive is recorded) or is renamed back and treated
   normally. The tombstone of a slot directory is not renamed back then, because
   the slot may belong to a later instance: the run handles it where it is, under
-  its own instance. A tombstone whose row holds another run's unexpired lease is left
+  its own instance. Its checks also cover the slot: a live instance
+  (`state_changed`), an agent or a container of the slot keeps it, because Docker
+  names a mount by the path from before the rename. A tombstone whose row holds another run's unexpired lease is left
   alone.
 - A run cancelled (timeout, shutdown) before deletion starts renames the
   directory back; once deletion has started the row says
-  `delete_interrupted` and the next run finishes it.
+  `delete_interrupted` and the next run finishes it. A check that fails then
+  keeps that reason and is named in `error`.
 - A run row left in `running` by a process that died is marked `interrupted`
   once it is older than the run timeout.
 
@@ -567,8 +571,9 @@ the volume and `argus uninstall`. Before it stops a running Argus (`up`, `update
 - is not an absolute real path of an existing directory (symlink, `.`, `..`), or has a
   `,` or `"` in its name;
 - lies in a path the container uses itself (`/data`, `/app`, `/keys`, `/usr`, …);
-- overlaps the workspaces root, the checkpoint or recovery store, or the launcher's
-  config directory, in either direction;
+- overlaps, in either direction, a directory the launcher manages or removes: the
+  workspaces root, the checkpoint and recovery stores, `nanoclaw`, `security` and its
+  config directory;
 - does not belong to the user Argus runs as, or is writable by its group or others.
 
 The launcher never creates it or changes its owner or mode. The mount turns nothing
@@ -625,6 +630,7 @@ state, its agents, its slot and the containers that mount its directory.
   - `DockerTarget.mount_sources()`;
   - `deploy/argus`: the archive mount, its checks and the managed root (3.9);
   - settings in `config.py`;
+  - `fleet/host_supervisor.py`: no slot is handed out while its directory is leased;
   - `fleet/reconciler.py`: an optional `on_terminated` callback on `run`,
     `reconcile` and `reconcile_pool`, called after commit;
   - the loop, the termination worker and the callback wired in `main.py`;

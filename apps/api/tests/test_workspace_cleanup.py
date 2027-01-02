@@ -22,7 +22,7 @@ import pytest
 from api_support import FakeClock, FakeTarget, insert_agent
 from argus_api.config import Settings
 from argus_api.db import Database, ts
-from argus_api.fleet import service
+from argus_api.fleet import host_supervisor, service
 from argus_api.fleet import workspace_archive as wa
 from argus_api.fleet import workspace_cleanup as wc
 from argus_api.fleet.targets import MountSource, TargetRegistry
@@ -31,7 +31,7 @@ from argus_api.fleet.workspace_restore import restore
 from argus_api.main import app
 from argus_api.ops import LoopStats
 from argus_api.tasks import service as tasks
-from argus_core.fleet import PoolUpsert, WorkerOptions
+from argus_core.fleet import HostSupervisorSyncRequest, PoolUpsert, WorkerOptions
 from argus_core.tasks import TaskCreate
 from fastapi.testclient import TestClient
 from test_mcp import tool
@@ -2413,39 +2413,138 @@ async def test_a_reused_slot_belongs_to_its_last_instance(native: Native) -> Non
     assert path.is_dir()
 
 
-async def test_a_slot_taken_during_cleanup_keeps_both_directories(
+async def sync_starts(env: Env) -> list[str]:
+    """The slots a supervisor without children is told to start."""
+    async with env.db.write() as tx:
+        response, _ = await host_supervisor.sync(
+            tx, "nc", HostSupervisorSyncRequest(node_id="n"), "supervisor"
+        )
+    return [s.slot for s in response.start]
+
+
+async def test_a_slot_is_not_handed_out_while_its_directory_is_cleaned(
     native: Native,
 ) -> None:
-    """The slot restarts while its old directory is at the tombstone: nothing is
-    lost, and the leftover is cleaned under its own instance, never as the new one."""
     env = native.env
-    path = await native.slot(A, "native")
-    (path / "old.txt").write_text("old")
+    await native.slot(A, "native")
     cleaner = env.cleaner(
         launcher=True,
         workspace_cleanup_native_root=str(env.root),
         hostname=SELF[:12],
     )
-    real = cleaner._revalidate
+    real = cleaner._real
+    started: list[str] = []
 
-    async def restart(cand, paths):
-        await native.slot(B, "native", "running")
-        (path / "new.txt").write_text("new")
-        return await real(cand, paths)
+    async def restart(run, cand, tomb, prev):
+        started.extend(await sync_starts(env))  # leased, not yet renamed
+        return await real(run, cand, tomb, prev)
 
-    cleaner._revalidate = restart
-    await cleaner.run("manual", "admin:test", False)
-    assert (await env.entry(A))["status"] == "blocked"
-    assert [p.name for p in path.iterdir()] == ["new.txt"]
+    cleaner._real = restart
+    async with env.db.write() as tx:
+        await tx.conn.execute("UPDATE pools SET desired_replicas = 1")
+    run = await cleaner.run("manual", "admin:test", False)
+    assert started == ["native-2"]
+    assert run.cleaned == 1
+    async with env.db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE instances SET state = 'terminated', terminated_at = ?",
+            (ts(tx.now),),
+        )
+    assert await sync_starts(env) == ["native"]
+
+
+async def leftover(native: Native) -> Path:
+    """The tombstone of A's slot directory, left by a run that died after the rename."""
+    env = native.env
+    path = await native.slot(A, "native")
+    (path / "old.txt").write_text("old")
+    env.target.mounts = [("agent", str(path), True)]
+    await native.run()
+    env.target.mounts = []
+    async with env.db.write() as tx:  # before whatever has the slot next
+        await tx.conn.execute(
+            "UPDATE instances SET terminated_at = ?",
+            (ts(tx.now - timedelta(seconds=1)),),
+        )
     tomb = env.root / f"{wc.TOMBSTONE}{A}"
+    path.rename(tomb)
+    return tomb
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("container", "container_mount"),
+        ("agent", "agent_active"),
+        ("live", "state_changed"),
+    ],
+)
+async def test_a_leftover_slot_tombstone_is_kept_while_the_slot_is_used(
+    native: Native, case: str, reason: str
+) -> None:
+    env = native.env
+    tomb = await leftover(native)
+    slot = env.root / "native"
+    if case == "container":  # Docker keeps the path from before the rename
+        env.target.mounts = [("agent", str(slot / "task-workspaces" / B), True)]
+    elif case == "agent":
+        await native.slot(B, "native")
+        await insert_agent(env.db, "old")
+        async with env.db.write() as tx:
+            await tx.conn.execute("UPDATE agents SET instance_id = ?", (B,))
+    else:
+        await native.slot(B, "native", "running")
+    await native.run()
+    assert (await env.entry(A))["reason"] == reason
     assert (tomb / "old.txt").read_text() == "old"
 
-    run = await native.run()
+
+async def test_a_leftover_slot_tombstone_is_cleaned_as_its_own_instance(
+    native: Native,
+) -> None:
+    env = native.env
+    tomb = await leftover(native)
+    later = await native.slot(B, "native")
+    (later / "new.txt").write_text("new")
+    run = await native.run(workspace_cleanup_max_instances=1)
     assert run.cleaned == 1
     assert not tomb.exists()
     assert (await env.entry(A))["status"] == "cleaned"
-    assert (await env.entry(B))["reason"] == "not_terminated"
-    assert (path / "new.txt").read_text() == "new"
+    assert (later / "new.txt").read_text() == "new"
+
+
+async def test_an_interrupted_deletion_stays_one_through_a_failed_check(
+    env: Env,
+) -> None:
+    path = await env.instance(A)
+    env.target.mounts_error = True
+    await env.run()
+    async with env.db.write() as tx:
+        await tx.conn.execute(
+            "UPDATE workspace_cleanup SET status = 'failed', reason = 'delete_error'"
+        )
+    path.rename(env.root / f"{wc.TOMBSTONE}{A}")
+    await env.run()
+    row = await env.entry(A)
+    assert (row["status"], row["reason"]) == ("failed", "delete_interrupted")
+    assert row["error"] == "container_check_unavailable"
+    env.target.mounts_error = False
+    assert (await env.run()).cleaned == 1
+
+
+async def test_a_dry_run_forgets_the_previous_instance_of_a_slot(
+    native: Native,
+) -> None:
+    env = native.env
+    await native.slot(A, "native")
+    await native.run(True)
+    await native.slot(B, "native", "running")
+    await native.run(True)
+    async with (
+        env.db.read() as conn,
+        conn.execute("SELECT name FROM workspace_cleanup") as cur,
+    ):
+        assert [r["name"] for r in await cur.fetchall()] == [B]
 
 
 @pytest.mark.parametrize(

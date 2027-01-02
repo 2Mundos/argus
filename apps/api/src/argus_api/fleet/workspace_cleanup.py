@@ -494,11 +494,17 @@ class Candidate:
     pool: Pool
     target: Target
     dir: str  # the directory's name: the instance id, its slot or a tombstone
-    ref: str | None = None  # the provider_ref every instance of its slot shares
+    slot: str | None = None  # a slot directory's name, also once it is a tombstone
     # Pools with another root: the same slot name there is another directory.
     elsewhere: frozenset[str] = frozenset()
     resume: bool = False  # a tombstone whose deletion already started
     deleting: bool = False  # set once this run starts deleting
+
+    def paths(self, *more: str) -> list[str]:
+        """Every path the directory has or had: Docker keeps naming a mount by the
+        path from before a rename."""
+        names = dict.fromkeys(n for n in (self.dir, self.slot, *more) if n)
+        return [os.path.join(self.root, n) for n in names]
 
 
 @dataclass
@@ -905,7 +911,8 @@ class WorkspaceCleaner:
                     pool,
                     local[pool.name],
                     dirname,
-                    inst["provider_ref"] if dirname in last else None,
+                    # Checked before its deletion started; the slot is free since.
+                    _slot_dir(inst) if dirname != name and not resume else None,
                     elsewhere,
                     resume,
                 )
@@ -925,8 +932,7 @@ class WorkspaceCleaner:
                     capped.append((prev, cand))
                     continue
                 candidates.append((inst["terminated_at"], cand))
-            if not run.dry_run:
-                await self._drop_stale(root, set(ids.values()), audit)
+            await self._drop_stale(root, set(ids.values()), audit)
         for root, name, instance_id, pool_name, outcome in rows:
             prev = audit.get((root, name))
             if (
@@ -1149,8 +1155,7 @@ class WorkspaceCleaner:
             return "permission_denied"
         if tree.unremovable_dir:
             return "permission_denied"
-        path = os.path.join(cand.root, cand.dir)
-        if problem := await self._references(cand.name, [path], cand):
+        if problem := await self._references(cand.name, cand.paths(), cand):
             return problem
         return "low_disk" if run.low_disk else None
 
@@ -1220,7 +1225,7 @@ class WorkspaceCleaner:
 
     async def _dry(self, run: RunState, cand: Candidate) -> Outcome:
         path = os.path.join(cand.root, cand.dir)
-        problem = await self._references(cand.name, [path], cand)
+        problem = await self._references(cand.name, cand.paths(), cand)
         if problem:
             return Outcome(S.BLOCKED, problem)
         try:
@@ -1305,9 +1310,7 @@ class WorkspaceCleaner:
         """The directory is at its tombstone: revalidate, archive, delete."""
         root = cand.root
         tomb_path = os.path.join(root, tomb)
-        problem = await self._revalidate(
-            cand, [os.path.join(root, cand.dir), tomb_path]
-        )
+        problem = await self._revalidate(cand, cand.paths(tomb))
         if problem:
             return Outcome(S.BLOCKED, problem)
         try:
@@ -1371,11 +1374,10 @@ class WorkspaceCleaner:
 
     async def _resume(self, run: RunState, cand: Candidate, tomb: str) -> Outcome:
         root = cand.root
-        problem = await self._revalidate(
-            cand, [os.path.join(root, cand.dir), os.path.join(root, tomb)]
-        )
+        problem = await self._revalidate(cand, cand.paths(cand.name))
         if problem:
-            return Outcome(S.FAILED, problem)
+            # The reason keeps saying that deletion started: the tree is partial.
+            return Outcome(S.FAILED, "delete_interrupted", error=problem)
         # Reuse the archive path recorded when deletion started so a later
         # finish keeps reason=archived and events say archived=true.
         archive_path: str | None = None
@@ -1478,7 +1480,7 @@ class WorkspaceCleaner:
     ) -> str | None:
         """What still uses instance `name` or `paths`. For a slot directory (`cand`)
         the agents of every instance that had the slot count."""
-        ref = cand.ref if cand else None
+        ref = cand.slot and HOST_REF_PREFIX + cand.slot if cand else None
         try:
             async with self.db.read() as conn:
                 async with conn.execute(
@@ -1742,21 +1744,26 @@ def _last_of_slot(
 
 async def _ended(conn: aiosqlite.Connection, cand: Candidate) -> bool:
     """Whether the candidate's instance is stored as terminated and, for a slot
-    directory, no later instance took the slot."""
+    directory, no other instance has the slot or, unless it is a leftover tombstone,
+    ended later: the directory would be that one's. Under the lease this stays true,
+    `host_supervisor.sync` hands out no slot being cleaned."""
     async with conn.execute(
         "SELECT id, pool, provider_ref, state, terminated_at FROM instances"
         " WHERE id = ? OR provider_ref = ?",
-        (cand.name, cand.ref),
+        (cand.name, cand.slot and HOST_REF_PREFIX + cand.slot),
     ) as cur:
         rows = {r["id"]: dict(r) for r in await cur.fetchall()}
     own = rows.get(cand.name)
     if own is None or own["state"] != "terminated":
         return False
-    return cand.ref is None or all(
+    leftover = cand.dir.startswith(TOMBSTONE)
+    return cand.slot is None or all(
         r["pool"] in cand.elsewhere
         or (
             r["state"] == "terminated"
-            and (r["terminated_at"] or "~") <= (own["terminated_at"] or "")
+            and (
+                leftover or (r["terminated_at"] or "~") <= (own["terminated_at"] or "")
+            )
         )
         for r in rows.values()
         if r is not own

@@ -504,7 +504,7 @@ check_archive_root() {
 	done
 	[ -d "$dir" ] || die "$bad it is not an existing directory; create it first, owned by the user Argus runs as, mode 0700"
 	[ "$(physical "$dir")" = "$dir" ] || die "$bad it must be a real path, without symlinks, . or .."
-	for p in "$(ws_root)" "$(ckpt_root)" "$(wsr_root)" "$ARGUS_HOME"; do
+	for p in "$(ws_root)" "$(ckpt_root)" "$(wsr_root)" "$(nc_root)" "$(seccomp_root)" "$ARGUS_HOME"; do
 		real=$(physical "$p")
 		for used in "$p" "${real:-$p}"; do
 			if within "$dir" "$used" || within "$used" "$dir"; then
