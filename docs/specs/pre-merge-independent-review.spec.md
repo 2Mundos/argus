@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-21
-updated: 2026-12-31
+updated: 2027-01-02
 ---
 
 # Pre-merge independent review workflow
@@ -365,6 +365,44 @@ Task detail shows a Reviews section with one tab per round, the newest selected,
 with its verdict, reviewed head, findings, a link to the child task and its report
 artifacts. A `code_review` task's own page still opens by URL and links back to its parent.
 
+## 3.9 Operator reroute of a blocked review
+
+A `code_review` child's route is a snapshot of `execution.chains` taken when it is
+created (3.4). An operator moves an existing one to another lane with the normal task
+tools: edit its `account_providers`, `harness_model`, `executor_model` or
+`harness_account` (`edit_task`), then `unblock_task` with
+`reset_execution_route: true`. The edit rebuilds the route in its own write; so does a
+route reset on unblock or retry, and a retry that overrides a route field.
+
+The rebuild reads the effective `execution.chains` of the moment (project over global,
+[execution chains](execution-chains.spec.md) 3.3) and applies the reviewer checks of
+[settings](settings.spec.md) 3.5: parent difficulty or above, author independence,
+usable account and a worker that can run it. The child's route fields narrow it:
+
+- `harness_model` (with `executor_model` for a paired lane): the chain alternatives
+  that run exactly that, else one single lane `task-pin` built from the pins. No other
+  model is a fallback.
+- `executor_model` alone: only chain alternatives with that executor.
+- `account_providers`: only alternatives whose harness provider is listed.
+- `harness_account`: only alternatives of its provider, pinned to it.
+
+With none of these set, the current chain applies and reviewers that already failed
+this parent stay skipped; a lane the operator names is tried even if it failed before.
+With none set and no chain configured, the snapshot is kept.
+
+When no lane is left, the request fails with 409 `review_reroute_unavailable`, naming
+each alternative and why (author independence, no usable account or worker, already
+failed), and writes nothing: the edit is refused, or the task stays blocked. A busy or
+exhausted account counts as unusable; repeat the call when it is free.
+
+The child, its parent, its reviewed head, the review round and all earlier events and
+attempts are kept. `review.independent_rerouted {child_id, selected, fallbacks,
+skipped, chain_source, difficulty}` is recorded on the parent, and the delegated
+executor instruction in the child's spec follows the new lane. Other edits leave the
+snapshot alone, and implementation tasks route as before. The reroute belongs to that
+child: if it ends failed, the reviewer-failure reselection (settings 3.5) picks the
+next one from the chain without these fields.
+
 # 4. Open Questions
 
 None.
@@ -410,7 +448,7 @@ None.
 ## Verification boundary
 
 - Commands:
-  - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_review_fix.py apps/api/tests/test_pre_merge_independent_review.py apps/api/tests/test_review_settle.py apps/api/tests/test_merge_resume.py apps/api/tests/test_review_executor_ran.py apps/api/tests/test_review_policy.py apps/api/tests/test_review_finding_verification.py apps/api/tests/test_review_rounds_api.py apps/api/tests/test_delivery_dispatch.py apps/api/tests/test_delivery_ladder.py apps/api/tests/test_execution_routes.py apps/api/tests/test_settings.py apps/api/tests/test_task_deliverable.py apps/api/tests/test_task_readiness.py`
+  - `uv run pytest -q -p no:cacheprovider apps/api/tests/test_review_fix.py apps/api/tests/test_pre_merge_independent_review.py apps/api/tests/test_review_settle.py apps/api/tests/test_merge_resume.py apps/api/tests/test_review_executor_ran.py apps/api/tests/test_review_reroute.py apps/api/tests/test_review_policy.py apps/api/tests/test_review_finding_verification.py apps/api/tests/test_review_rounds_api.py apps/api/tests/test_delivery_dispatch.py apps/api/tests/test_delivery_ladder.py apps/api/tests/test_execution_routes.py apps/api/tests/test_settings.py apps/api/tests/test_task_deliverable.py apps/api/tests/test_task_readiness.py`
   - `node --test packages/worker-tools/argus-task-merge.test.mjs`
   - `uv run ruff check` / `ruff format --check` / `uv run ty check`
   - `python3 scripts/check_specs.py && python3 scripts/validate_docs.py && python3 scripts/validate_language.py && python3 scripts/check_paths.py`

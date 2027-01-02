@@ -1164,6 +1164,8 @@ async def unblock_task(
         task = await service.unblock(tx, task_id, caller.actor)
         if reset_execution_route:
             await execution_routes.reset(tx, task_id, caller.actor)
+            if await independent_review.reroute_review(tx, task_id, caller.actor):
+                return await service.get_task(tx.conn, task_id)
         return task
 
 
@@ -1195,6 +1197,11 @@ async def retry_task(
         )
         if reset_execution_route:
             await execution_routes.reset(tx, task_id, caller.actor)
+        overridden = body.model_fields_set if body else set()
+        if (reset_execution_route or overridden & independent_review.ROUTE_FIELDS) and (
+            await independent_review.reroute_review(tx, task_id, caller.actor)
+        ):
+            return await service.get_task(tx.conn, task_id)
         return task
 
 

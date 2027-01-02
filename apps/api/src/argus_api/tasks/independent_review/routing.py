@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 from datetime import datetime
 from typing import Any
@@ -239,6 +240,8 @@ async def review_route(
     accounts: set[str],
     exclude_alternatives: AbstractSet[str] = frozenset(),
     exclude_accounts: AbstractSet[str] = frozenset(),
+    narrow: Callable[[list[tuple[str, Alternative]]], list[tuple[str, Alternative]]]
+    | None = None,
 ) -> tuple[list[Alternative], routes.ReviewRoute] | None:
     """The reviewer's route, walked from `execution.chains` (settings.spec.md 3.5).
 
@@ -248,14 +251,15 @@ async def review_route(
     the parent's. Each alternative that is not an author model, not excluded, and has a usable account and (when
     workers are registered) a compatible worker joins the route; the first one is
     selected. None when `execution.chains` configures no difficulty at all (the legacy
-    policy-chain picker applies).
+    policy-chain picker applies). `narrow` restricts (or supplies) the candidates
+    for an operator reroute, before any of those checks, and always yields a route.
     """
     from pydantic import TypeAdapter
 
     setting = await routes.policy_setting(conn, parent["project"], routes.KEY)
     difficulty = parent["difficulty"]
     configured = setting.value["difficulties"]
-    if not configured:
+    if not configured and narrow is None:
         return None
     levels = [str(d) for d in LEVELS]
     allowed = levels[levels.index(difficulty) :] if difficulty in levels else []
@@ -265,6 +269,8 @@ async def review_route(
         if d in configured
         for alt in TypeAdapter(Chain).validate_python(configured[d])
     ]
+    if narrow is not None:
+        candidates = narrow(candidates)
 
     async with conn.execute(
         "SELECT capabilities, runtime_providers FROM agents WHERE state = 'active'"

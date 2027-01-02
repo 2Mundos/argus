@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-17
-updated: 2026-12-29
+updated: 2027-01-02
 ---
 
 # Execution chains
@@ -387,6 +387,8 @@ advances monotonically within a traversal; after the final alternative,
 cloud fallback or automatic paid retry. Managers can explicitly retry/reset the
 route traversal using the existing retry/unblock surfaces extended with
 `reset_execution_route: true`, with an audit event and normal state guards.
+A review child's explicit route is rebuilt by that reset, not only restarted
+([pre-merge independent review](pre-merge-independent-review.spec.md) 3.9).
 A policy/difficulty/task-definition change starts a new traversal on the next
 claim, with an invalidation event. No change affects the active attempt.
 
