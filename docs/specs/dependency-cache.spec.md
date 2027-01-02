@@ -1,7 +1,7 @@
 ---
 status: partial
 created: 2026-12-14
-updated: 2027-01-01
+updated: 2027-01-02
 ---
 
 # Dependency download cache for native workers
@@ -443,7 +443,7 @@ After the checkout preflight and before the session container starts, the
 supervisor prepares each declared ecosystem once per key: a sha256 over the lockfile and every
 manifest of that ecosystem in the workspace (all `pyproject.toml` for uv; all
 `package.json` and `pnpm-workspace.yaml` for pnpm), the platform, the selected
-image id, and the prep schema — inside the trust scope of 3.2, under
+image id, and the adapter's prep schema — inside the trust scope of 3.2, under
 `preps/<scope>/<ecosystem>/<digest>/`. A manifest that is a symbolic link counts by its
 link text and by the content of the file it leads to in the workspace; nothing outside
 the workspace is read. The link text of every linked directory counts too, since a
@@ -460,11 +460,15 @@ the worker's uid, tmpfs `/tmp`, a copy of the workspace
 mounted read-only (generated trees and `.env*`/`.npmrc` excluded), the output
 scratch as the only writable mount, and no credential env. `.env*` is every name that
 starts with `.env`, so `.env-prod` and also `.envrc`: direnv files commonly export
-credentials, and no approved ecosystem reads them. pnpm writes `node_modules` next to
-the lockfile and every manifest, so each pnpm run first copies the input to a work
-directory under the output scratch and runs there; it is never published. The links to
-that directory which pnpm registers in the store (`projects/`) are dropped before the
-store is validated. A second run with
+credentials, and no approved ecosystem reads them. The tools write next to what they
+install: pnpm `node_modules` beside the lockfile and every manifest, and a build backend
+such as setuptools `*.egg-info` inside an editable uv workspace member. So every run,
+of both ecosystems, first copies the input to a work directory under the output scratch
+and runs there; it is never published. The links to that directory which pnpm registers
+in the store (`projects/`) are dropped before the store is validated. The uv probe uses
+a copy at another path than the seed's: uv keys what it built from a local tree by path,
+so the probe, like a fresh task workspace, builds those again from the store alone. A
+second run with
 `--network none` must reproduce the install offline from the produced store
 (`uv sync --frozen --offline --all-packages`; `pnpm install
 --frozen-lockfile --offline --ignore-scripts`) before anything is published.
@@ -666,13 +670,14 @@ scratch is `off` and the cache is not configured.
 ## Verification boundary
 
 - Commands: `uv run pytest -q -p no:cacheprovider apps/worker/tests/test_depcache.py apps/worker/tests/test_depprep.py apps/worker/tests/test_loop.py`;
-  `ARGUS_DEPPREP_DOCKER_TESTS=1 uv run pytest -q -p no:cacheprovider apps/worker/tests/test_depprep.py`
-  for the real prep container.
+  `make test-docker-prep` for the real prep containers (CI's `docker-integration`
+  job runs it when the prep code, its tests or the workflow change).
 - Verified: fixture wheels and npm tarballs from a local origin directory, real
   `uv pip install --offline --no-index` and `npm ci --offline` against the
   private copies, a stub Docker for the mount and environment, and one real
   Docker prep (seed plus `--network none` probe, then an offline session sync
-  from the attempt's cache copy in the same image). Host trust checks cover safe
+  from the attempt's cache copy in the same image), also with an editable
+  setuptools workspace member synced into a fresh workspace. Host trust checks cover safe
   and unsafe directory ownership, modes, symlinks at the store root, scope and
   blob edges, workspace overlap at use time, reuse across `prepare`/`harvest`, and
   which bind sources are refused as replaceable by another user or by a task with the

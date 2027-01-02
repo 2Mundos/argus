@@ -54,7 +54,6 @@ from argus_worker.workspace.depcache import (
 
 log = logging.getLogger("argus_worker")
 
-SCHEMA = 3  # bump when an adapter's seed/probe scripts or key parts change
 PREP_CONTAINER_UID = (
     1000  # session task images expect this uid on bind-mounted prep trees
 )
@@ -90,6 +89,23 @@ class Adapter:
     id: str
     manifests: frozenset[str]
     store_name: str  # directory under the published prep and the prep container /out
+    # part of the key: bump when this adapter's seed/probe scripts or key parts change
+    schema: int
+
+    @staticmethod
+    def _enter_copy(rel_dir: str, name: str) -> str:
+        """Both tools write next to the manifests they install: pnpm `node_modules`,
+        and a build backend such as setuptools its `*.egg-info` for an editable
+        workspace member. The input is mounted read-only, so each run works in a fresh
+        copy of it below the output mount (on disk; `/tmp` is a small tmpfs), which is
+        never published."""
+        work = Path(OUT_DIR) / name
+        cwd = work / Path(rel_dir).relative_to(INPUT_DIR)
+        return (
+            f"set -eu; rm -rf {work}; cp -RP {INPUT_DIR} {work}; "
+            # the copy keeps read-only directories, which no later run could remove
+            f"chmod -R u+rwX {work}; cd {shlex.quote(str(cwd))}; "
+        )
 
     def seed_script(self, rel_dir: str) -> str:
         raise NotImplementedError
@@ -111,11 +127,13 @@ class Adapter:
 @dataclass(frozen=True)
 class _UvAdapter(Adapter):
     def seed_script(self, rel_dir: str) -> str:
-        return f"set -eu; cd {shlex.quote(rel_dir)}; uv sync --frozen --all-packages"
+        return self._enter_copy(rel_dir, "work") + "uv sync --frozen --all-packages"
 
     def probe_script(self, rel_dir: str) -> str:
+        # Another path than the seed's, as a task workspace is: uv keys what it built
+        # from a local tree by path, so the probe builds those again from the store.
         return (
-            f"set -eu; cd {shlex.quote(rel_dir)}; rm -rf {OUT_DIR}/venv; "
+            self._enter_copy(rel_dir, "probe") + f"rm -rf {OUT_DIR}/venv; "
             "uv sync --frozen --offline --all-packages; "
             'uv run --frozen --offline python -c "import sys; print(sys.executable)"'
         )
@@ -144,28 +162,17 @@ class _UvAdapter(Adapter):
 
 @dataclass(frozen=True)
 class _PnpmAdapter(Adapter):
-    @staticmethod
-    def _enter_copy(rel_dir: str) -> str:
-        """pnpm has no counterpart of `UV_PROJECT_ENVIRONMENT`: even `fetch` writes
-        `node_modules` next to the lockfile, and `install` next to every manifest. The
-        input is mounted read-only, so each run works in a fresh copy of it below the
-        output mount (on disk; `/tmp` is a small tmpfs), which is never published."""
-        work = Path(OUT_DIR) / "work"
-        cwd = work / Path(rel_dir).relative_to(INPUT_DIR)
-        return (
-            f"set -eu; rm -rf {work}; cp -RP {INPUT_DIR} {work}; "
-            # the copy keeps read-only directories, which no later run could remove
-            f"chmod -R u+rwX {work}; cd {shlex.quote(str(cwd))}; "
-        )
-
     def seed_script(self, rel_dir: str) -> str:
-        return self._enter_copy(rel_dir) + f"pnpm fetch --store-dir {OUT_DIR}/store"
+        return (
+            self._enter_copy(rel_dir, "work")
+            + f"pnpm fetch --store-dir {OUT_DIR}/store"
+        )
 
     def probe_script(self, rel_dir: str) -> str:
         # Later pnpm 10 releases register each project that used the store as a link in
         # `store/<version>/projects`. It leads out of the store, to the copy above, so
         # it is dropped; only `pnpm store prune` reads it.
-        return self._enter_copy(rel_dir) + (
+        return self._enter_copy(rel_dir, "work") + (
             f"pnpm install --frozen-lockfile --offline --ignore-scripts "
             f"--store-dir {OUT_DIR}/store; rm -rf {OUT_DIR}/store/*/projects"
         )
@@ -188,8 +195,8 @@ class _PnpmAdapter(Adapter):
 
 
 ADAPTERS: dict[str, Adapter] = {
-    "uv": _UvAdapter("uv", frozenset({"pyproject.toml"}), "cache"),
-    "pnpm": _PnpmAdapter("pnpm", frozenset({"package.json", "pnpm-workspace.yaml"}), "store"),
+    "uv": _UvAdapter("uv", frozenset({"pyproject.toml"}), "cache", 4),
+    "pnpm": _PnpmAdapter("pnpm", frozenset({"package.json", "pnpm-workspace.yaml"}), "store", 3),
 }  # fmt: skip
 
 
@@ -310,7 +317,7 @@ def prep_digest(
         for rel in _manifest_paths(workspace, adapter.manifests)
     ]
     doc = {
-        "schema": SCHEMA,
+        "schema": adapter.schema,
         "adapter": eco.id,
         "lockfile": eco.lockfile,
         "lock": hashlib.sha256(lock).hexdigest(),
@@ -431,7 +438,7 @@ class DepPrep:
                 f"lockfile {eco.lockfile} is missing or unreadable in the workspace"
             )
         published = self.published_dir(scope, eco.id, digest)
-        reused = self._published_ok(published, digest, adapter.store_name)
+        reused = self._published_ok(published, digest, adapter)
         if not reused:
             reused = await self._publish(
                 adapter, eco, scope, workspace, image, image_id, digest, published
@@ -459,12 +466,12 @@ class DepPrep:
             reused=reused,
         )
 
-    def _published_ok(self, published: Path, digest: str, store_name: str) -> bool:
+    def _published_ok(self, published: Path, digest: str, adapter: Adapter) -> bool:
         try:
             rel = self.cache._assert_under_store(published)
             if not rel.parts or rel.parts[0] != "preps":
                 return False
-            self.cache.prep_store_relpath(published, store_name)
+            self.cache.prep_store_relpath(published, adapter.store_name)
         except StoreUntrusted:
             raise
         except OSError:
@@ -475,7 +482,7 @@ class DepPrep:
             )
         except (OSError, StoreUntrusted):
             return False
-        return meta.get("digest") == digest and meta.get("schema") == SCHEMA
+        return meta.get("digest") == digest and meta.get("schema") == adapter.schema
 
     async def _publish(
         self,
@@ -492,7 +499,7 @@ class DepPrep:
         Returns True when a concurrent preparation published first."""
         base = published.parent
         async with _alocked(self.cache, base):
-            if self._published_ok(published, digest, adapter.store_name):
+            if self._published_ok(published, digest, adapter):
                 return True
             tmp = base / "tmp"
             self.cache._mkdir_private(tmp)
@@ -546,7 +553,7 @@ class DepPrep:
                 self.cache._mkdir_private(stage)
                 os.rename(store_src, stage / adapter.store_name)
                 meta = {
-                    "schema": SCHEMA,
+                    "schema": adapter.schema,
                     "adapter": eco.id,
                     "lockfile": eco.lockfile,
                     "digest": digest,
@@ -555,7 +562,7 @@ class DepPrep:
                 (stage / "meta.json").write_text(
                     json.dumps(meta, sort_keys=True) + "\n"
                 )
-                if self._published_ok(published, digest, adapter.store_name):
+                if self._published_ok(published, digest, adapter):
                     return True
                 if await asyncio.to_thread(published.exists):
                     await asyncio.to_thread(self.cache.remove_under_store, published)
