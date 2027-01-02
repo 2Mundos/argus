@@ -143,16 +143,16 @@ started=$(sync "")
 live=$(printf '%s' "$started" | id_of native)
 ended=$(printf '%s' "$started" | id_of native-2)
 slots=$XDG_DATA_HOME/argus/workspaces
-repo=$slots/native-2/task-workspaces/22222222-2222-4222-8222-222222222222
-mkdir -p "$repo"
-git -C "$repo" init -q
-echo "committed here only" >"$repo/commit.txt"
-git -C "$repo" add commit.txt
-git -C "$repo" -c user.name=proof -c user.email=proof@example.invalid commit -qm local
-echo staged >"$repo/staged.txt"
-git -C "$repo" add staged.txt
-echo unstaged >>"$repo/commit.txt"
-echo untracked >"$repo/untracked.txt"
+wip=$slots/native-2/task-workspaces/22222222-2222-4222-8222-222222222222
+mkdir -p "$wip"
+git -C "$wip" init -q
+echo "committed here only" >"$wip/commit.txt"
+git -C "$wip" add commit.txt
+git -C "$wip" -c user.name=proof -c user.email=proof@example.invalid commit -qm local
+echo staged >"$wip/staged.txt"
+git -C "$wip" add staged.txt
+echo unstaged >>"$wip/commit.txt"
+echo untracked >"$wip/untracked.txt"
 post "$token" pools/native/scale '{"desired_replicas": 1}' >/dev/null
 sync "{\"instance_id\": \"$live\", \"slot\": \"native\", \"state\": \"running\"},
 	{\"instance_id\": \"$ended\", \"slot\": \"native-2\", \"state\": \"exited\"}" >/dev/null
@@ -160,7 +160,7 @@ sync "{\"instance_id\": \"$live\", \"slot\": \"native\", \"state\": \"running\"}
 dry=$(clean true) || fail "the dry run did not start"
 expect "eligible wip_found" "$(outcome "$ended")" "the dry run of the ended slot ($dry)"
 expect "preserved not_terminated" "$(outcome "$live")" "the dry run of the live slot ($dry)"
-[ -d "$repo" ] && [ -z "$(ls -A "$archive")" ] || fail "a dry run changed something"
+[ -d "$wip" ] && [ -z "$(ls -A "$archive")" ] || fail "a dry run changed something"
 echo "ok: a dry run lists the ended native workspace: $dry"
 
 docker run -d --name "$name-other" -v "$slots:$slots" --entrypoint sleep "$image" 600 >/dev/null
