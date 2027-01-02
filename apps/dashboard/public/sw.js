@@ -1,6 +1,6 @@
 // Caches only the static app shell. API calls, auth and live data always go to
 // the network: only same-origin GET requests for static files are ever stored.
-const CACHE = "argus-shell-v1";
+const CACHE = "argus-shell-v2";
 const SHELL = ["/offline.html", "/site.webmanifest", "/pwa-192.png", "/pwa-512.png"];
 const NEVER_CACHE = ["/api/", "/healthz", "/auth", "/login", "/oauth"];
 
