@@ -248,3 +248,25 @@ def test_sitecustomize_overrides_cpu_count_before_313(
         monkeypatch.setenv("PYTHON_CPU_COUNT", count)
     runpy.run_path(str(WORKER_ENGINES / "argus-cpu-count-sitecustomize.py"))
     assert os.cpu_count() == (2 if overridden else host())
+
+
+def test_sitecustomize_still_runs_the_one_it_hides(tmp_path: Path) -> None:
+    # Python imports a single `sitecustomize`, and the shim's is first on the path.
+    shim, project = tmp_path / "pycpu", tmp_path / "project"
+    shim.mkdir()
+    project.mkdir()
+    shutil.copy(
+        WORKER_ENGINES / "argus-cpu-count-sitecustomize.py", shim / "sitecustomize.py"
+    )
+    (project / "sitecustomize.py").write_text(
+        "import os\nos.environ['SEEN'] = str(os.cpu_count())\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "import os; print(os.environ.get('SEEN'))"],
+        env={"PYTHONPATH": f"{shim}:{project}", "PYTHON_CPU_COUNT": "2"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    # It runs after the override, so it sees the quota count too.
+    assert (result.stdout, result.stderr) == ("2\n", "")
