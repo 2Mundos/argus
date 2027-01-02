@@ -1464,6 +1464,9 @@ async def test_real_prep_publishes_and_a_distinct_session_uid_reuses_it_offline(
                 "-v", f"{prepared.env['UV_CACHE_DIR']}:/uvcache",
                 "-e", "UV_CACHE_DIR=/uvcache", "-e", "HOME=/tmp",
                 image, "sh", "-c",
+                # `uvx` adds directories owned by this uid to the copy; in a real attempt
+                # the worker's re-own helper opens them up like this before removal
+                "trap 'chmod -f -R a+rwX /uvcache' EXIT; "
                 "cd /work && uv sync --frozen --offline && uv run --frozen "
                 "--offline python -c 'import packaging; print(packaging.__version__)' "
                 "&& uvx --offline ruff@0.15.11 --version",
