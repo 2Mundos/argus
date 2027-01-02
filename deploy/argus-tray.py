@@ -50,11 +50,11 @@ from PySide6.QtWidgets import (
 
 # Simplified geometry from assets/logo.svg, legible at menu-bar size.
 LOGO = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-<path d="M2 16Q16 0 30 16Q16 32 2 16Z" fill="#0b1120" stroke="#818cf8"
-stroke-width="2"/><circle cx="16" cy="16" r="8" fill="#6366f1"/>
-<circle cx="16" cy="16" r="5.8" fill="#030712"/>
-<path d="m14 13-3 3 3 3m4-6 3 3-3 3" fill="none" stroke="#67e8f9"
-stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"""
+<path d="M2 16Q16 0 30 16Q16 32 2 16Z" fill="none" stroke="#728aff"
+stroke-width="2"/><circle cx="16" cy="16" r="4.4" fill="none" stroke="#6460ef"
+stroke-width="3"/><circle cx="6.5" cy="16" r="1.5" fill="#44bfff"/>
+<circle cx="25.5" cy="16" r="1.5" fill="#bc83ff"/>
+<circle cx="13.7" cy="13.7" r="1.3" fill="#f4ffff"/></svg>"""
 
 
 def icon(state: str) -> QIcon:

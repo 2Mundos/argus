@@ -1,8 +1,9 @@
-<p align="center">
-  <img src="assets/logo.svg" alt="Argus logo" width="96">
-</p>
-
-<h1 align="center">Argus</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
+    <img src="assets/wordmark-light.svg" alt="Argus" width="294">
+  </picture>
+</h1>
 
 <p align="center">
   Control plane for a fleet of AI coding agents. One process, one SQLite file.
