@@ -8381,6 +8381,8 @@ export interface components {
              * @default true
              */
             required?: boolean;
+            /** Tools */
+            tools?: string[];
         };
         /** Effect */
         Effect: {

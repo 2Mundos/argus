@@ -10,9 +10,10 @@ Pure functions, no I/O besides reading the helper asset.
 import hashlib
 import json
 import re
+import shlex
 from dataclasses import dataclass
 from importlib import resources
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -34,6 +35,15 @@ ServiceKind = Literal["postgres", "valkey"]
 EcosystemId = Literal["uv", "pnpm"]
 # The lockfile basename each approved ecosystem reads (dependency cache spec 3.6).
 ECOSYSTEM_LOCKFILES: dict[str, str] = {"uv": "uv.lock", "pnpm": "pnpm-lock.yaml"}
+# One exactly pinned `uvx` tool, `package@version`: no ranges, extras, paths or URLs.
+ToolPin = Annotated[
+    str,
+    Field(
+        max_length=100,
+        pattern=r"^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?@[0-9]+(\.[0-9]+)*"
+        r"((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?$",
+    ),
+]
 
 
 @dataclass(frozen=True)
@@ -136,6 +146,16 @@ class EcosystemRef(BaseModel):
     lockfile: str = Field(min_length=1, max_length=200)
     # False: preparation is best-effort; a failure leaves the install cold.
     required: bool = True
+    # `uvx` tools prepared into the same cache; `uv` only. Left out of the wire form
+    # when empty: a worker that predates the field refuses unknown keys.
+    tools: list[ToolPin] = Field(
+        default_factory=list, max_length=8, exclude_if=lambda tools: not tools
+    )
+
+
+def tool_commands(tools: list[str], flags: str = "") -> list[str]:
+    """One run of each declared tool, which leaves it in uv's cache."""
+    return [f"uvx {flags}{shlex.quote(tool)} --version" for tool in tools]
 
 
 class RuntimeSpec(BaseModel):
@@ -239,7 +259,15 @@ def resolve(project: str, spec: RuntimeSpec) -> Recipe:
                 "with no empty, '.' or '..' segments"
             )
             continue
-        ecosystems.append(eco)
+        if eco.tools and eco.id != "uv":
+            problems.append(
+                f"ecosystem {eco.id!r} takes no tools; declare them on 'uv'"
+            )
+            continue
+        if len(set(eco.tools)) != len(eco.tools):
+            problems.append(f"ecosystem {eco.id!r} declares a tool twice")
+            continue
+        ecosystems.append(eco.model_copy(update={"tools": sorted(eco.tools)}))
     for svc in spec.services:
         need = {"postgres": "postgres-server", "valkey": "valkey"}[svc.kind]
         if need not in wanted:

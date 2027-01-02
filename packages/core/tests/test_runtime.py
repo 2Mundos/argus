@@ -382,6 +382,25 @@ def test_ecosystems_resolve_sorted_and_do_not_change_the_image() -> None:
     assert nested.ecosystems[0].lockfile == "apps/api/uv.lock"
 
 
+def test_uvx_tools_are_exact_pins_on_uv_only() -> None:
+    uv = EcosystemRef(id="uv", lockfile="uv.lock", tools=["ty@0.0.1a5", "ruff@0.15.11"])
+    assert resolve("p", _eco_spec(uv)).ecosystems[0].tools == [
+        "ruff@0.15.11",
+        "ty@0.0.1a5",
+    ]
+    # a worker that predates the field refuses unknown keys
+    assert "tools" not in EcosystemRef(id="uv", lockfile="uv.lock").model_dump()
+    for bad in ("ruff", "ruff@latest", "ruff>=0.15", "ruff@1; id", "--with@1", "./x@1"):
+        with pytest.raises(ValueError):
+            EcosystemRef(id="uv", lockfile="uv.lock", tools=[bad])
+    for ref in (
+        EcosystemRef(id="pnpm", lockfile="pnpm-lock.yaml", tools=["ruff@0.15.11"]),
+        EcosystemRef(id="uv", lockfile="uv.lock", tools=["ruff@1", "ruff@1"]),
+    ):
+        with pytest.raises(RuntimeSpecError, match="tool"):
+            resolve("p", _eco_spec(ref))
+
+
 def test_unknown_ecosystem_id_is_refused() -> None:
     with pytest.raises(ValidationError):
         EcosystemRef(id="cargo", lockfile="Cargo.lock")  # type: ignore[arg-type] -- deliberately not an approved ecosystem

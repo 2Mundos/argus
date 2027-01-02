@@ -9798,6 +9798,16 @@
             "default": true,
             "title": "Required",
             "type": "boolean"
+          },
+          "tools": {
+            "items": {
+              "maxLength": 100,
+              "pattern": "^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?@[0-9]+(\\.[0-9]+)*((a|b|rc)[0-9]+)?(\\.post[0-9]+)?(\\.dev[0-9]+)?$",
+              "type": "string"
+            },
+            "maxItems": 8,
+            "title": "Tools",
+            "type": "array"
           }
         },
         "required": [

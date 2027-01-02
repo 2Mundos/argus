@@ -902,10 +902,10 @@ def _uv_env(**extra: str) -> dict[str, str]:
 
 @contextlib.contextmanager
 def _package_index(
-    root: Path, name: str = "argusfix", source: str | None = None
+    root: Path, name: str = "argusfix", source: str | None = None, **spec: str
 ) -> Iterator[str]:
     """A one-package simple index on localhost, gone when the block ends."""
-    wheel = make_wheel(root / "simple" / name, name, source=source)
+    wheel = make_wheel(root / "simple" / name, name, source=source, **spec)
     (wheel.parent / "index.html").write_text(f'<a href="{wheel.name}">{wheel.name}</a>')
 
     class Quiet(SimpleHTTPRequestHandler):
@@ -991,6 +991,94 @@ async def test_a_default_worker_serves_an_offline_frozen_sync(
     assert list((ws / ".venv").rglob("argusfix/__init__.py"))
     for created in prep.docker.prep_calls():  # project code runs bounded
         assert {"--cpus", "--memory", "--pids-limit"} <= set(created)
+
+
+async def test_a_pinned_uvx_tool_runs_offline_from_a_pre_push_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repository's pre-push hook runs `uvx ruff@0.15.11`, which is not a project
+    dependency: the declared tool is served from the attempt's copy with the index
+    gone, and any other version still fails the push."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "x"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
+        "\n[tool.uv]\npackage = false\n"
+    )
+    subprocess.run(
+        ["uv", "lock"],
+        cwd=ws,
+        env=_uv_env(UV_CACHE_DIR=str(tmp_path / "lock")),
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    prep, cache = _prep(tmp_path, HostPrepDocker())
+
+    def eco(tool: str) -> list[EcosystemRef]:
+        return [EcosystemRef(id="uv", lockfile="uv.lock", tools=[tool])]
+
+    ruff = "#!/bin/sh\necho ruff 0.15.11\n"
+    with _package_index(
+        tmp_path / "index", "ruff", version="0.15.11", script=ruff
+    ) as url:
+        monkeypatch.setattr(
+            depprep._UvAdapter,
+            "prep_env",
+            partialmethod(_with_index, depprep._UvAdapter.prep_env, url),
+        )
+        outcome = await _prepare(prep, tmp_path, ws, ecosystems=eco("ruff@0.15.11"))
+        absent = await _prepare(
+            prep,
+            tmp_path,
+            ws,
+            ecosystems=eco("ruff@0.15.12"),
+            scratch=_prep_scratch(cache, "absent"),
+        )
+    assert outcome.failures == [], outcome.failures
+    assert not absent.prepared and absent.failures[0].required
+    assert len(list(cache.root.glob("preps/*/uv/*/meta.json"))) == 1
+
+    env = _uv_env(
+        **outcome.prepared[0].env,
+        UV_DEFAULT_INDEX=url,  # the index the tool came from, now unreachable
+        HOME=str(tmp_path / "home"),
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+    )
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+
+    def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@localhost", *args],
+            cwd=repo if repo.is_dir() else tmp_path,
+            env=env,
+            check=check,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    git("init", "-q", "--bare", str(remote))
+    git("init", "-q", str(repo))
+    git("remote", "add", "origin", str(remote))
+    hook = repo / ".git" / "hooks" / "pre-push"
+
+    def push(tool: str) -> subprocess.CompletedProcess[str]:
+        hook.write_text(f"#!/bin/sh\nexec uvx {tool} --version >&2\n")
+        hook.chmod(0o755)
+        git("commit", "-q", "--allow-empty", "-m", tool)
+        return git("push", "origin", "HEAD:refs/heads/main", check=False)
+
+    accepted = push("ruff@0.15.11")
+    assert accepted.returncode == 0, accepted.stderr
+    assert "ruff 0.15.11" in accepted.stderr
+
+    assert push("--offline ruff@0.15.11").returncode == 0
+    pushed = git("ls-remote", "origin").stdout
+    refused = push("ruff@0.15.12")  # never prepared
+    assert refused.returncode != 0
+    assert git("ls-remote", "origin").stdout == pushed
 
 
 # A build backend that writes into the tree it builds, as setuptools does.
@@ -1204,13 +1292,15 @@ def _real_workspace(tmp_path: Path) -> Path:
     return ws
 
 
-async def _real_prepare(prep: DepPrep, ws: Path, cache: DepCache, image: str):
+async def _real_prepare(
+    prep: DepPrep, ws: Path, cache: DepCache, image: str, tools: tuple[str, ...] = ()
+):
     return await prep.prepare(
         scope=DepScope("demo", "orchestrator"),
         workspace=ws,
         image=image,
         image_id="sha256:" + "b" * 64,
-        ecosystems=[EcosystemRef(id="uv", lockfile="uv.lock")],
+        ecosystems=[EcosystemRef(id="uv", lockfile="uv.lock", tools=list(tools))],
         scratch=_prep_scratch(cache, "scratch"),
     )
 
@@ -1339,7 +1429,8 @@ async def test_real_prep_publishes_and_a_distinct_session_uid_reuses_it_offline(
 ) -> None:
     """Real container prep (seed + offline probe) under a restrictive umask, host
     validation and publication, then a session container as a *different* uid (with
-    the host gid) running `uv sync --offline` from the attempt's private copy."""
+    the host gid) running `uv sync` and a pinned `uvx` tool offline from the attempt's
+    private copy."""
     ws = _real_workspace(tmp_path)
     cache = DepCache(tmp_path / "store")
     owned_dep_cache_stores.append(cache.root.resolve())
@@ -1349,7 +1440,11 @@ async def test_real_prep_publishes_and_a_distinct_session_uid_reuses_it_offline(
     old = os.umask(umask)
     try:
         outcome = await _real_prepare(
-            DepPrep(cache, SubprocessDocker(), "inst-1"), ws, cache, image
+            DepPrep(cache, SubprocessDocker(), "inst-1"),
+            ws,
+            cache,
+            image,
+            tools=("ruff@0.15.11",),
         )
     finally:
         os.umask(old)
@@ -1370,12 +1465,13 @@ async def test_real_prep_publishes_and_a_distinct_session_uid_reuses_it_offline(
                 "-e", "UV_CACHE_DIR=/uvcache", "-e", "HOME=/tmp",
                 image, "sh", "-c",
                 "cd /work && uv sync --frozen --offline && uv run --frozen "
-                "--offline python -c 'import packaging; print(packaging.__version__)'",
+                "--offline python -c 'import packaging; print(packaging.__version__)' "
+                "&& uvx --offline ruff@0.15.11 --version",
             ],
             capture_output=True, text=True, timeout=180,
         )  # fmt: skip
         assert run.returncode == 0, run.stderr
-        assert run.stdout.strip()
+        assert "ruff 0.15.11" in run.stdout
     finally:
         cache.discard_dir(prepared.attempt_dir)
         shutil.rmtree(session_ws, ignore_errors=True)
