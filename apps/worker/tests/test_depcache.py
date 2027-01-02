@@ -41,14 +41,19 @@ SCOPE = DepScope("demo", "orchestrator", PLATFORM)
 # -- fixtures ------------------------------------------------------------------------
 
 
-def make_wheel(origin: Path, name: str = "argusfix", version: str = "1.0.0") -> Path:
+def make_wheel(
+    origin: Path,
+    name: str = "argusfix",
+    version: str = "1.0.0",
+    source: str | None = None,
+) -> Path:
     def record(data: bytes) -> str:
         digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest())
         return "sha256=" + digest.rstrip(b"=").decode()
 
     dist = f"{name}-{version}.dist-info"
     files = {
-        f"{name}/__init__.py": f"VERSION = {version!r}\n".encode(),
+        f"{name}/__init__.py": (source or f"VERSION = {version!r}\n").encode(),
         f"{dist}/METADATA": (
             f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
         ).encode(),

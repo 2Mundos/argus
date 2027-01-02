@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator
-from functools import partial
+from functools import partial, partialmethod
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -443,13 +443,15 @@ async def test_a_foreign_prep_uid_cannot_write_and_leaves_nothing_behind(
     assert "exited 2: Permission denied" in outcome.failures[0].error
 
 
-_SESSION_CONTAINER_TEST_UID = 1001
+# never the worker's own uid, which on a GitHub runner is 1001
+_SESSION_CONTAINER_TEST_UID = 1002 if os.getuid() == 1001 else 1001
 
 
 def test_prep_attempt_cache_cross_uid_rw_on_copied_files(
     tmp_path: Path, owned_dep_cache_stores: list[Path]
 ) -> None:
-    """Session uid 1001 with the host owner's gid exercises group-before-other permission checks."""
+    """A foreign session uid with the host owner's gid exercises group-before-other
+    permission checks."""
     if os.getuid() == 0:
         pytest.skip(reason="root bypasses realistic session uid checks")
     image = _local_prep_image()
@@ -899,9 +901,11 @@ def _uv_env(**extra: str) -> dict[str, str]:
 
 
 @contextlib.contextmanager
-def _package_index(root: Path) -> Iterator[str]:
+def _package_index(
+    root: Path, name: str = "argusfix", source: str | None = None
+) -> Iterator[str]:
     """A one-package simple index on localhost, gone when the block ends."""
-    wheel = make_wheel(root / "simple" / "argusfix")
+    wheel = make_wheel(root / "simple" / name, name, source=source)
     (wheel.parent / "index.html").write_text(f'<a href="{wheel.name}">{wheel.name}</a>')
 
     class Quiet(SimpleHTTPRequestHandler):
@@ -987,6 +991,108 @@ async def test_a_default_worker_serves_an_offline_frozen_sync(
     assert list((ws / ".venv").rglob("argusfix/__init__.py"))
     for created in prep.docker.prep_calls():  # project code runs bounded
         assert {"--cpus", "--memory", "--pids-limit"} <= set(created)
+
+
+# A build backend that writes into the tree it builds, as setuptools does.
+_EGG_INFO_BACKEND = """
+import pathlib
+import zipfile
+
+
+def build_editable(wheel_directory, config_settings=None, metadata_directory=None):
+    pathlib.Path("src/asset_pipeline.egg-info").mkdir(exist_ok=True)
+    name = "asset_pipeline-0.1.0-py3-none-any.whl"
+    info = "asset_pipeline-0.1.0.dist-info/"
+    with zipfile.ZipFile(pathlib.Path(wheel_directory) / name, "w") as z:
+        z.writestr("asset_pipeline.pth", str(pathlib.Path("src").resolve()))
+        z.writestr(info + "METADATA", "Name: asset-pipeline\\nVersion: 0.1.0\\n")
+        z.writestr(info + "WHEEL", "Wheel-Version: 1.0\\nTag: py3-none-any\\n")
+        z.writestr(info + "RECORD", "")
+    return name
+"""
+
+
+class ReadOnlyInputDocker(HostPrepDocker):
+    """The host's tools, with the input as unwritable as the `:ro` mount makes it."""
+
+    def _play(self, args: tuple[str, ...]) -> tuple[int, str, str]:
+        source = next(a for a in args if a.endswith(":/prep/input:ro")).split(":")[0]
+        subprocess.run(["chmod", "-R", "a-w", source], check=True)
+        try:
+            return super()._play(args)
+        finally:
+            subprocess.run(["chmod", "-R", "u+w", source], check=True)
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root writes through a read-only tree")
+@pytest.mark.parametrize("lock_dir", ["", "web app"])
+async def test_uv_prep_of_an_editable_member_serves_a_fresh_offline_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock_dir: str
+) -> None:
+    """Building an editable member writes into its source tree, which the input does
+    not allow. A fresh workspace at another path builds the member again, so the
+    attempt's copy has to hold the build requirements, with the index gone."""
+    ws = tmp_path / "ws"
+    member = ws / lock_dir / "packages" / "asset-pipeline"
+    (member / "src" / "asset_pipeline").mkdir(parents=True)
+    (member / "src" / "asset_pipeline" / "__init__.py").write_text("")
+    (member / "pyproject.toml").write_text(
+        '[project]\nname = "asset-pipeline"\nversion = "0.1.0"\n'
+        'requires-python = ">=3.12"\n\n[build-system]\n'
+        'requires = ["argusbackend"]\nbuild-backend = "argusbackend"\n'
+    )
+    (ws / lock_dir / "pyproject.toml").write_text(
+        '[project]\nname = "x"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
+        'dependencies = ["asset-pipeline"]\n\n[tool.uv]\npackage = false\n\n'
+        '[tool.uv.workspace]\nmembers = ["packages/*"]\n\n'
+        "[tool.uv.sources]\nasset-pipeline = { workspace = true }\n"
+    )
+    subprocess.run(
+        ["uv", "lock"],
+        cwd=ws / lock_dir,
+        env=_uv_env(UV_CACHE_DIR=str(tmp_path / "lock")),
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    session_ws = tmp_path / "session"
+    shutil.copytree(ws, session_ws)
+    prep, _ = _prep(tmp_path, ReadOnlyInputDocker())
+    lockfile = (Path(lock_dir) / "uv.lock").as_posix()
+    with _package_index(tmp_path / "index", "argusbackend", _EGG_INFO_BACKEND) as url:
+        monkeypatch.setattr(
+            depprep._UvAdapter,
+            "prep_env",
+            partialmethod(_with_index, depprep._UvAdapter.prep_env, url),
+        )
+        outcome = await _prepare(
+            prep,
+            tmp_path,
+            ws,
+            ecosystems=[EcosystemRef(id="uv", lockfile=lockfile)],
+        )
+    assert outcome.failures == [], outcome.failures
+
+    got = subprocess.run(
+        ["uv", "sync", "--frozen", "--offline"],
+        cwd=session_ws / lock_dir,
+        env=_uv_env(**outcome.prepared[0].env, UV_DEFAULT_INDEX=url),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert got.returncode == 0, got.stderr
+    pth = next((session_ws / lock_dir / ".venv").rglob("asset_pipeline.pth"))
+    assert Path(pth.read_text()).is_relative_to(session_ws)
+    assert not list(ws.rglob("*.egg-info"))
+
+
+def _with_index(
+    adapter: depprep.Adapter,
+    original: Callable[[depprep.Adapter], dict[str, str]],
+    url: str,
+) -> dict[str, str]:
+    return {**original(adapter), "UV_DEFAULT_INDEX": url}
 
 
 @pytest.mark.skipif(
