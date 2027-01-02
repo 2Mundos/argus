@@ -1785,6 +1785,132 @@ def test_an_admin_token_with_quotes_reaches_the_api(env: Env) -> None:
         _stop_fake_worker(env)
 
 
+ARCHIVE_VAR = "ARGUS_WORKSPACE_CLEANUP_ARCHIVE_ROOT"
+
+
+def _archive_env(env: Env, *values: object) -> None:
+    env.home.mkdir(exist_ok=True)
+    (env.home / "extra.env").write_text("".join(f"{ARCHIVE_VAR}={v}\n" for v in values))
+
+
+def test_the_cleanup_archive_is_mounted_at_its_path_on_every_recreation(
+    env: Env,
+) -> None:
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    archive = env.tmp / "cleanup archive"
+    archive.mkdir(mode=0o700)
+    _archive_env(env, "/stale", archive)
+    mount = f"type=bind,source={archive},target={archive}"
+    try:
+        for command in (("worker", "setup", "-y"), ("up", "--no-tray")):
+            env.run(*command)
+            args = env.run_args()
+            assert args[args.index("--mount") + 1] == mount
+            e = arg_env(args)
+            assert e[ARCHIVE_VAR] == str(archive)
+            ws = env.data_home / "argus" / "workspaces"
+            assert e["ARGUS_WORKSPACE_CLEANUP_NATIVE_ROOT"] == str(ws)
+        # Cleanup itself stays the operator's choice.
+        assert not {k for k in e if k.startswith("ARGUS_WORKSPACE_CLEANUP")} - {
+            ARCHIVE_VAR,
+            "ARGUS_WORKSPACE_CLEANUP_NATIVE_ROOT",
+        }
+    finally:
+        _stop_fake_worker(env)
+
+
+@pytest.mark.parametrize(
+    ("case", "says"),
+    [
+        ("relative", "absolute path"),
+        ("slash", "absolute path of a directory"),
+        ("comma", "absolute path of a directory"),
+        ("container_path", "belongs to the Argus container"),
+        ("missing", "not an existing directory"),
+        ("file", "not an existing directory"),
+        ("symlink", "real path"),
+        ("dotdot", "real path"),
+        ("inside_workspaces", "overlaps"),
+        ("holds_workspaces", "overlaps"),
+        ("inside_recovery", "overlaps"),
+        ("holds_config", "overlaps"),
+        ("inside_removed_by_uninstall", "overlaps"),
+        ("group_writable", "writable by that user alone"),
+        ("read_only", "writable by that user alone"),
+        ("another_owner", "must belong to uid"),
+    ],
+)
+def test_an_unsafe_cleanup_archive_is_refused_before_argus_stops(
+    env: Env, case: str, says: str
+) -> None:
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    good = env.tmp / "archive"
+    good.mkdir(mode=0o700)
+    data = env.data_home / "argus"
+    path = {
+        "relative": "archive",
+        "slash": "/",
+        "comma": f"{good},readonly",
+        "container_path": "/data/archive",
+        "missing": env.tmp / "nope",
+        "file": env.tmp / "file",
+        "symlink": env.tmp / "link",
+        "dotdot": f"{good}/../archive",
+        "inside_workspaces": data / "workspaces" / "archive",
+        "holds_workspaces": data,
+        "inside_recovery": data / "workspace-recovery" / "archive",
+        "holds_config": env.home.parent,
+        "inside_removed_by_uninstall": data / "security" / "archive",
+    }.get(case, good)
+    (env.tmp / "file").write_text("")
+    (env.tmp / "link").symlink_to(good)
+    if case.startswith("inside"):
+        Path(path).mkdir(parents=True)
+    if case == "group_writable":
+        good.chmod(0o770)
+    elif case == "read_only":
+        good.chmod(0o500)
+    elif case == "another_owner":
+        # The same check, when Argus runs as the image's user instead.
+        env.state["security"] = "[name=rootless]"
+    _archive_env(env, path)
+    before = env.run_args()
+    r = env.run("worker", "setup", "-y", ok=False)
+    assert says in r.stderr
+    assert env.run_args() == before
+    assert env.state["containers"]["argus"]["running"] is True
+    assert env.config()["ARGUS_WORKERS"] == "0"
+    assert not (env.tmp / "nope").exists()
+
+
+def test_a_redirected_or_shared_workspaces_root_is_not_offered_to_cleanup(
+    env: Env,
+) -> None:
+    env.install("v0.8.0")
+    _install_fake_argus_worker(env)
+    ws = env.data_home / "argus" / "workspaces"
+    real = env.tmp / "elsewhere"
+    real.mkdir()
+    ws.parent.mkdir(exist_ok=True)
+    ws.symlink_to(real)
+    try:
+        r = env.run("worker", "setup", "-y")
+        assert "Workspace cleanup stays unavailable" in r.stdout
+        e = arg_env(env.run_args())
+        # Passed empty: a value in extra.env cannot stand in for the check.
+        assert e["ARGUS_WORKSPACE_CLEANUP_NATIVE_ROOT"] == ""
+        ws.unlink()
+        ws.mkdir()
+        ws.chmod(0o777)
+        env.run("up", "--no-tray")
+        e = arg_env(env.run_args())
+        assert e["ARGUS_WORKSPACE_CLEANUP_NATIVE_ROOT"] == ""
+    finally:
+        _stop_fake_worker(env)
+
+
 NOBODY = "65534:65534"
 ME = f"{os.getuid()}:{os.getgid()}"
 

@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import socket
 import stat
 import time
 from collections.abc import Callable, Collection
@@ -41,7 +42,8 @@ from argus_api.errors import ConflictError
 from argus_api.events import record
 from argus_api.fleet import runtimes, service
 from argus_api.fleet import workspace_archive as wa
-from argus_api.fleet.targets import Target, TargetError, TargetRegistry
+from argus_api.fleet.host_supervisor import HOST_REF_PREFIX, slot_from_ref
+from argus_api.fleet.targets import MountSource, Target, TargetError, TargetRegistry
 from argus_api.ops import LoopStats
 
 log = logging.getLogger(__name__)
@@ -49,6 +51,8 @@ log = logging.getLogger(__name__)
 ACTOR = "workspace-cleanup"
 TOMBSTONE = ".argus-gc-"
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+# A host supervisor's slot, the directory name of its instances (host_supervisor.slot_name).
+SLOT_RE = re.compile(r"native(-([2-9]|[1-9][0-9]{1,5}))?")
 MAX_TREE_DEPTH = 256
 TARGET_TIMEOUT_S = 30.0
 FIRST_LOOP_DELAY_S = 60.0
@@ -166,8 +170,13 @@ def _mount_at_or_under(abs_path: str, mounts: list[str]) -> bool:
     return any(_within(m, abs_path) for m in mounts)
 
 
-def check_root(root: str, forbidden: list[str], mounts: list[str]) -> str | None:
-    """None when `root` may hold deletable instance directories, else why not."""
+def check_root(
+    root: str, forbidden: list[str], mounts: list[str], *, managed: bool = False
+) -> str | None:
+    """None when `root` may hold deletable instance directories, else why not.
+
+    `managed`: the launcher's own bind mount of the root was proven (spec 3.9), so
+    the root may be a mount point, but only one, with no other mount around it."""
     if root in ("", "/") or not os.path.isabs(root):
         return "not_absolute_or_slash"
     if os.path.normpath(root) != root:
@@ -185,7 +194,13 @@ def check_root(root: str, forbidden: list[str], mounts: list[str]) -> str | None
         return "system_directory"
     if _within(root, "/var/lib/docker"):
         return "docker_data"
-    if os.path.ismount(root) or root in mounts:
+    if managed:
+        around = [
+            m for m in mounts if m != "/" and (_within(m, root) or _within(root, m))
+        ]
+        if around != [root]:
+            return "nested_mount"
+    elif os.path.ismount(root) or root in mounts:
         return "mountpoint"
     for path in forbidden:
         if _within(path, root) or _within(root, path):
@@ -193,7 +208,12 @@ def check_root(root: str, forbidden: list[str], mounts: list[str]) -> str | None
     return None
 
 
-def check_archive_root(archive: str | None, roots: list[str]) -> str | None:
+def check_archive_root(
+    archive: str | None, roots: list[str], mounts: list[str] | None = None
+) -> str | None:
+    """None when archives can be kept in `archive`, else the reason code. With
+    `mounts` (a launcher install) it must be one of them: a directory of the
+    container itself is gone with the container."""
     if not archive:
         return "archive_root_unset"
     if (
@@ -202,6 +222,8 @@ def check_archive_root(archive: str | None, roots: list[str]) -> str | None:
         or os.path.realpath(archive) != archive
         or not os.path.isdir(archive)
         or os.path.islink(archive)
+        or not os.access(archive, os.R_OK | os.W_OK | os.X_OK)
+        or (mounts is not None and archive not in mounts)
     ):
         return "archive_root_invalid"
     if any(_within(archive, r) or _within(r, archive) for r in roots):
@@ -471,8 +493,18 @@ class Candidate:
     name: str  # the instance id
     pool: Pool
     target: Target
+    dir: str  # the directory's name: the instance id, its slot or a tombstone
+    slot: str | None = None  # a slot directory's name, also once it is a tombstone
+    # Pools with another root: the same slot name there is another directory.
+    elsewhere: frozenset[str] = frozenset()
     resume: bool = False  # a tombstone whose deletion already started
     deleting: bool = False  # set once this run starts deleting
+
+    def paths(self, *more: str) -> list[str]:
+        """Every path the directory has or had: Docker keeps naming a mount by the
+        path from before a rename."""
+        names = dict.fromkeys(n for n in (self.dir, self.slot, *more) if n)
+        return [os.path.join(self.root, n) for n in names]
 
 
 @dataclass
@@ -515,6 +547,7 @@ class WorkspaceCleaner:
         git: wa.Git | None = None,
         writer: wa.ArchiveWriter | None = None,
         uid: int | None = None,
+        hostname: str | None = None,
     ) -> None:
         self.db = db
         self.targets = targets
@@ -524,6 +557,8 @@ class WorkspaceCleaner:
         self.git = git or wa.Git(timeout_s=settings.workspace_cleanup_git_timeout_s)
         self.writer = writer or wa.ArchiveWriter()
         self.uid = os.geteuid() if uid is None else uid
+        # Docker names a container's host after its id, which the launcher keeps.
+        self.hostname = socket.gethostname() if hostname is None else hostname
         self.busy = False
         self.current: asyncio.Task[WorkspaceCleanupRun] | None = None
         self._idle = asyncio.Event()
@@ -532,6 +567,7 @@ class WorkspaceCleaner:
         # Set by each run's plan: local Docker targets and the archive root check.
         self._local_targets: list[Target] = []
         self._archive_problem: str | None = None
+        self._managed_root: str | None = None  # the launcher's root, once proven
 
     # -- entry points -------------------------------------------------------
 
@@ -732,7 +768,7 @@ class WorkspaceCleaner:
         async with self.db.read() as conn:
             pools = await service.list_pools(conn)
             async with conn.execute(
-                "SELECT id, pool, state, terminated_at FROM instances"
+                "SELECT id, pool, provider_ref, state, terminated_at FROM instances"
             ) as cur:
                 instances = {r["id"]: dict(r) for r in await cur.fetchall()}
             async with conn.execute(
@@ -766,6 +802,8 @@ class WorkspaceCleaner:
             if p.name not in local:
                 run.skipped.append(f"pool {p.name}: remote_target")
 
+        self._managed_root = await self._prove_managed_root()
+
         archive = s.workspace_cleanup_archive_root
         forbidden = [
             str(s.data_dir.resolve()),
@@ -780,12 +818,15 @@ class WorkspaceCleaner:
             if p.worker and p.name in local
         }
         for root in sorted(local_roots):
-            why = check_root(root, forbidden, mounts)
+            managed = root == self._managed_root
+            why = check_root(root, forbidden, mounts, managed=managed)
+            if why == "mountpoint" and root == s.workspace_cleanup_native_root:
+                why = "mount_unproven"
             if why:
                 run.skipped.append(f"root {root}: root_invalid ({why})")
             else:
                 roots.append(root)
-        self._archive_problem = check_archive_root(archive, roots)
+        self._archive_problem = self.archive_problem(pools, mounts)
         if not run.dry_run and self._archive_problem:
             run.skipped.append(f"archive root: {self._archive_problem}")
         now = self.db.now()
@@ -804,19 +845,33 @@ class WorkspaceCleaner:
         rows: list[tuple[str, str, str | None, str | None, Outcome]] = []
         for root in roots:
             if not run.dry_run:
-                await self._settle_tombstones(root, ts(now))
+                await self._settle_tombstones(root, ts(now), instances)
             try:
                 entries = await asyncio.to_thread(_list_dir, root)
             except OSError:
                 run.skipped.append(f"root {root}: root_invalid (unreadable)")
                 continue
-            for name, is_dir in entries:
+            elsewhere = frozenset(
+                p.name
+                for p in pools
+                if p.worker is None or _norm(p.worker.workspaces_root) != root
+            )
+            last = _last_of_slot(instances, elsewhere)
+            # What each entry is audited as: the instance id.
+            ids = {
+                n: last[n]["id"] if n in last else n.removeprefix(TOMBSTONE)
+                for n, _ in entries
+            }
+            for dirname, is_dir in entries:
                 resume = False
-                if name.startswith(TOMBSTONE):
-                    row = audit.get((root, name.removeprefix(TOMBSTONE)))
-                    if run.dry_run or row is None or row["reason"] not in DELETING:
+                name = ids[dirname]
+                if dirname.startswith(TOMBSTONE):
+                    row = audit.get((root, name))
+                    if run.dry_run or row is None:
                         continue  # left for the next real run to settle
-                    name, resume = name.removeprefix(TOMBSTONE), True
+                    resume = row["reason"] in DELETING
+                    if not resume and _slot_dir(instances.get(name)) is None:
+                        continue
                 run.scanned += 1
                 inst = instances.get(name)
                 pool = by_name.get(inst["pool"]) if inst else None
@@ -850,7 +905,17 @@ class WorkspaceCleaner:
                     )
                     continue
                 prev = audit.get((root, name))
-                cand = Candidate(root, name, pool, local[pool.name], resume)
+                cand = Candidate(
+                    root,
+                    name,
+                    pool,
+                    local[pool.name],
+                    dirname,
+                    # Checked before its deletion started; the slot is free since.
+                    _slot_dir(inst) if dirname != name and not resume else None,
+                    elsewhere,
+                    resume,
+                )
                 if (
                     run.trigger != "manual"
                     and prev is not None
@@ -867,9 +932,7 @@ class WorkspaceCleaner:
                     capped.append((prev, cand))
                     continue
                 candidates.append((inst["terminated_at"], cand))
-            if not run.dry_run:
-                present = {n.removeprefix(TOMBSTONE) for n, _ in entries}
-                await self._drop_stale(root, present, audit)
+            await self._drop_stale(root, set(ids.values()), audit)
         for root, name, instance_id, pool_name, outcome in rows:
             prev = audit.get((root, name))
             if (
@@ -893,6 +956,50 @@ class WorkspaceCleaner:
                 await self._touch(run, cand.root, cand.name)
         return roots, chosen[: s.workspace_cleanup_max_instances]
 
+    async def _prove_managed_root(self) -> str | None:
+        """The configured native root, if Docker lists the launcher's bind mount of
+        it in this very container (spec 3.9); None keeps a mounted root refused."""
+        root = self.settings.workspace_cleanup_native_root
+        if not self.settings.launcher or not root:
+            return None
+        for target in self._local_targets:
+            lister = getattr(target, "mount_sources", None)
+            if lister is None:
+                continue
+            try:
+                sources = await asyncio.wait_for(lister(), TARGET_TIMEOUT_S)
+            except (TargetError, TimeoutError):
+                continue
+            if any(self._own_mount(m, root) for m in sources):
+                return root
+        return None
+
+    def _own_mount(self, m: MountSource, root: str) -> bool:
+        """Whether `m` is the launcher's read-write bind mount of `root`, at the same
+        path on the host and in this container."""
+        return (
+            m.launcher
+            and m.running
+            and m.bind
+            and m.writable
+            and m.source == root
+            and m.destination == root
+            and len(self.hostname) >= 12
+            and m.container_id.startswith(self.hostname)
+        )
+
+    def archive_problem(self, pools: list[Pool], mounts: list[str]) -> str | None:
+        """Why the configured archive root cannot be used, or None."""
+        s = self.settings
+        protected = _pool_paths(pools, include_roots=True)
+        if s.launcher:
+            protected.append(str(s.data_dir.resolve()))
+        return check_archive_root(
+            s.workspace_cleanup_archive_root,
+            protected,
+            mounts if s.launcher else None,
+        )
+
     def _exhausted(self, prev: dict) -> bool:
         """A blocker only an operator can clear, past its attempt budget."""
         return (
@@ -907,7 +1014,7 @@ class WorkspaceCleaner:
         if prev["terminal"] or run.dry_run:
             await self._touch(run, cand.root, cand.name)
             return
-        path = os.path.join(cand.root, cand.name)
+        path = os.path.join(cand.root, cand.dir)
         async with self.db.write() as tx:
             await tx.conn.execute(
                 "UPDATE workspace_cleanup SET terminal = 1, decision = ?,"
@@ -1041,21 +1148,24 @@ class WorkspaceCleaner:
     async def _probe(self, run: RunState, cand: Candidate) -> str | None:
         """Read-only: the blocker `_real` would meet first, in its order."""
         try:
-            tree = await asyncio.to_thread(measure, cand.root, cand.name, self.uid)
+            tree = await asyncio.to_thread(measure, cand.root, cand.dir, self.uid)
         except Unsafe as exc:
             return exc.code
         except OSError:
             return "permission_denied"
         if tree.unremovable_dir:
             return "permission_denied"
-        path = os.path.join(cand.root, cand.name)
-        if problem := await self._references(cand.name, [path]):
+        if problem := await self._references(cand.name, cand.paths(), cand):
             return problem
         return "low_disk" if run.low_disk else None
 
-    async def _settle_tombstones(self, root: str, now: str) -> None:
+    async def _settle_tombstones(
+        self, root: str, now: str, instances: dict[str, dict]
+    ) -> None:
         """Rename back a leftover tombstone whose deletion never started and
-        that no live lease holds (another process may be working on it).
+        that no live lease holds (another process may be working on it). One of a
+        slot stays: a later instance may own the slot's name, so the run takes the
+        leftover where it is.
 
         The lease is read fresh for each tombstone, never from the run's scan
         snapshot: a concurrent run leases and renames after that snapshot."""
@@ -1067,7 +1177,7 @@ class WorkspaceCleaner:
             if not name.startswith(TOMBSTONE):
                 continue
             original = name.removeprefix(TOMBSTONE)
-            if not UUID_RE.match(original):
+            if not UUID_RE.match(original) or _slot_dir(instances.get(original)):
                 continue
             async with (
                 self.db.read() as conn,
@@ -1104,16 +1214,22 @@ class WorkspaceCleaner:
         if outcome is None:
             return
         await self._finish(
-            run, cand.root, cand.name, cand.name, cand.pool.name, outcome
+            run,
+            cand.root,
+            cand.name,
+            cand.name,
+            cand.pool.name,
+            outcome,
+            dirname=cand.dir,
         )
 
     async def _dry(self, run: RunState, cand: Candidate) -> Outcome:
-        path = os.path.join(cand.root, cand.name)
-        problem = await self._references(cand.name, [path])
+        path = os.path.join(cand.root, cand.dir)
+        problem = await self._references(cand.name, cand.paths(), cand)
         if problem:
             return Outcome(S.BLOCKED, problem)
         try:
-            tree = await asyncio.to_thread(measure, cand.root, cand.name, self.uid)
+            tree = await asyncio.to_thread(measure, cand.root, cand.dir, self.uid)
         except Unsafe as exc:
             return Outcome(S.BLOCKED, exc.code, error=exc.detail or None)
         except OSError as exc:
@@ -1138,7 +1254,7 @@ class WorkspaceCleaner:
     async def _real(
         self, run: RunState, cand: Candidate, tomb: str, prev: dict
     ) -> Outcome | None:
-        root, name = cand.root, cand.name
+        root, name = cand.root, cand.dir
         # Ownership / readability before anything moves (spec 3.3).
         try:
             tree = await asyncio.to_thread(measure, root, name, self.uid)
@@ -1194,9 +1310,7 @@ class WorkspaceCleaner:
         """The directory is at its tombstone: revalidate, archive, delete."""
         root = cand.root
         tomb_path = os.path.join(root, tomb)
-        problem = await self._revalidate(
-            cand, [os.path.join(root, cand.name), tomb_path]
-        )
+        problem = await self._revalidate(cand, cand.paths(tomb))
         if problem:
             return Outcome(S.BLOCKED, problem)
         try:
@@ -1260,11 +1374,10 @@ class WorkspaceCleaner:
 
     async def _resume(self, run: RunState, cand: Candidate, tomb: str) -> Outcome:
         root = cand.root
-        problem = await self._revalidate(
-            cand, [os.path.join(root, cand.name), os.path.join(root, tomb)]
-        )
+        problem = await self._revalidate(cand, cand.paths(cand.name))
         if problem:
-            return Outcome(S.FAILED, problem)
+            # The reason keeps saying that deletion started: the tree is partial.
+            return Outcome(S.FAILED, "delete_interrupted", error=problem)
         # Reuse the archive path recorded when deletion started so a later
         # finish keeps reason=archived and events say archived=true.
         archive_path: str | None = None
@@ -1354,29 +1467,34 @@ class WorkspaceCleaner:
     async def _revalidate(self, cand: Candidate, paths: list[str]) -> str | None:
         """Fresh DB read under the tombstone: state and references."""
         try:
-            async with (
-                self.db.read() as conn,
-                conn.execute(
-                    "SELECT state FROM instances WHERE id = ?", (cand.name,)
-                ) as cur,
-            ):
-                row = await cur.fetchone()
+            async with self.db.read() as conn:
+                ended = await _ended(conn, cand)
         except Exception:
             return "db_error"
-        if row is None or row["state"] != "terminated":
+        if not ended:
             return "state_changed"
-        return await self._references(cand.name, paths)
+        return await self._references(cand.name, paths, cand)
 
-    async def _references(self, name: str, paths: list[str]) -> str | None:
+    async def _references(
+        self, name: str, paths: list[str], cand: Candidate | None = None
+    ) -> str | None:
+        """What still uses instance `name` or `paths`. For a slot directory (`cand`)
+        the agents of every instance that had the slot count."""
+        ref = cand.slot and HOST_REF_PREFIX + cand.slot if cand else None
         try:
             async with self.db.read() as conn:
                 async with conn.execute(
-                    "SELECT a.state, (SELECT count(*) FROM tasks t WHERE"
+                    "SELECT a.state, i.pool, (SELECT count(*) FROM tasks t WHERE"
                     " t.state = 'claimed' AND t.assignee_agent_id = a.id) AS claimed"
-                    " FROM agents a WHERE a.instance_id = ?",
-                    (name,),
+                    " FROM agents a LEFT JOIN instances i ON i.id = a.instance_id"
+                    " WHERE a.instance_id = ? OR i.provider_ref = ?",
+                    (name, ref),
                 ) as cur:
-                    agents = await cur.fetchall()
+                    agents = [
+                        a
+                        for a in await cur.fetchall()
+                        if not (cand and a["pool"] in cand.elsewhere)
+                    ]
                 pools = await service.list_pools(conn)
         except Exception:
             return "db_error"
@@ -1399,6 +1517,8 @@ class WorkspaceCleaner:
                 src = _norm(m.source)
                 if any(_within(src, path) for path in paths):
                     return "container_mount"
+                if self._managed_root and self._own_mount(m, self._managed_root):
+                    continue  # this container's own mount of the whole root
                 if m.running and any(_within(path, src) for path in paths):
                     return "container_mount"
         try:
@@ -1420,10 +1540,7 @@ class WorkspaceCleaner:
         the previous status and reason, or None to skip the candidate."""
         s = self.settings
         async with self.db.write() as tx:
-            async with tx.conn.execute(
-                "SELECT state FROM instances WHERE id = ?", (cand.name,)
-            ) as cur:
-                inst = await cur.fetchone()
+            ended = await _ended(tx.conn, cand)
             async with tx.conn.execute(
                 "SELECT status, reason, lock_run_id, lock_expires_at FROM workspace_cleanup"
                 " WHERE root = ? AND name = ?",
@@ -1436,7 +1553,7 @@ class WorkspaceCleaner:
                 held = row["lock_run_id"] and row["lock_run_id"] != run.id
                 if held and row["lock_expires_at"] > ts(tx.now):
                     return None
-            if inst is None or inst["state"] != "terminated":
+            if not ended:
                 await _put(
                     tx,
                     run.id,
@@ -1514,6 +1631,7 @@ class WorkspaceCleaner:
         outcome: Outcome,
         *,
         event: bool = True,
+        dirname: str | None = None,
     ) -> None:
         run.counts[outcome.status] += 1
         async with self.db.write() as tx:
@@ -1550,7 +1668,7 @@ class WorkspaceCleaner:
                 if attempts >= self.settings.workspace_cleanup_max_attempts:
                     terminal = True
                     decision = _decision(
-                        os.path.join(root, name),
+                        os.path.join(root, dirname or name),
                         outcome.reason,
                         outcome.error,
                         attempts,
@@ -1599,7 +1717,62 @@ def _exists(name: str, dir_fd: int) -> bool:
     return True
 
 
+def _slot_dir(inst: dict | None) -> str | None:
+    """The directory name of a host-supervised instance: its slot."""
+    ref = inst["provider_ref"] if inst else None
+    if not ref or not ref.startswith(HOST_REF_PREFIX):
+        return None
+    slot = slot_from_ref(ref)
+    return slot if SLOT_RE.fullmatch(slot) else None
+
+
+def _last_of_slot(
+    instances: dict[str, dict], elsewhere: Collection[str]
+) -> dict[str, dict]:
+    """Slot directory -> the instance it belongs to: successive instances reuse a
+    slot, so a live one wins, then the one that ended last."""
+    last: dict[str, tuple[tuple[bool, str], dict]] = {}
+    for inst in instances.values():
+        slot = _slot_dir(inst)
+        if slot is None or inst["pool"] in elsewhere:
+            continue
+        key = (inst["state"] != "terminated", inst["terminated_at"] or "~")
+        if slot not in last or key > last[slot][0]:
+            last[slot] = (key, inst)
+    return {slot: inst for slot, (_, inst) in last.items()}
+
+
+async def _ended(conn: aiosqlite.Connection, cand: Candidate) -> bool:
+    """Whether the candidate's instance is stored as terminated and, for a slot
+    directory, no other instance has the slot or, unless it is a leftover tombstone,
+    ended later: the directory would be that one's. Under the lease this stays true,
+    `host_supervisor.sync` hands out no slot being cleaned."""
+    async with conn.execute(
+        "SELECT id, pool, provider_ref, state, terminated_at FROM instances"
+        " WHERE id = ? OR provider_ref = ?",
+        (cand.name, cand.slot and HOST_REF_PREFIX + cand.slot),
+    ) as cur:
+        rows = {r["id"]: dict(r) for r in await cur.fetchall()}
+    own = rows.get(cand.name)
+    if own is None or own["state"] != "terminated":
+        return False
+    leftover = cand.dir.startswith(TOMBSTONE)
+    return cand.slot is None or all(
+        r["pool"] in cand.elsewhere
+        or (
+            r["state"] == "terminated"
+            and (
+                leftover or (r["terminated_at"] or "~") <= (own["terminated_at"] or "")
+            )
+        )
+        for r in rows.values()
+        if r is not own
+    )
+
+
 def _rename_back(rfd: int, tomb: str, name: str) -> None:
+    if name == tomb:  # a leftover taken where it was
+        return
     if _exists(name, rfd):
         raise FileExistsError(errno.EEXIST, "exists")
     os.rename(tomb, name, src_dir_fd=rfd, dst_dir_fd=rfd)

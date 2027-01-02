@@ -463,6 +463,59 @@ ws_root() { printf '%s/workspaces' "$ARGUS_DATA_HOME"; }
 ckpt_root() { printf '%s/checkpoints' "$ARGUS_DATA_HOME"; }
 wsr_root() { printf '%s/workspace-recovery' "$ARGUS_DATA_HOME"; }
 native_venv() { printf '%s/worker-venv' "$ARGUS_HOME"; }
+
+# Workspace cleanup on bind mounts (docs/specs/workspace-cleanup.spec.md 3.9).
+# physical DIR: DIR without any symlink on the way; empty when it cannot be entered.
+physical() { (unset CDPATH; cd -P -- "$1" 2>/dev/null && pwd -P) || true; }
+# within A B: A is B or lies under it.
+within() { case ${1%/}/ in "${2%/}"/*) return 0 ;; esac; return 1; }
+# owned_dir DIR UID:GID FIND-TEST...: DIR is a real directory UID can use that passes the tests.
+owned_dir() {
+	d=$1
+	u=${2%:*}
+	shift 2
+	[ -n "$(find "$d" -prune -type d -user "$u" -perm -700 "$@" 2>/dev/null)" ]
+}
+# The workspaces root when cleanup may accept its bind mount; empty otherwise.
+cleanup_root() {
+	ws=$(ws_root)
+	if [ "$(physical "$ws")" = "$ws" ] && owned_dir "$ws" "$1" ! -perm -002; then
+		printf '%s' "$ws"
+	fi
+}
+# The archive root the operator configured; the last line wins, as it does in Docker.
+archive_root() {
+	[ ! -s "$ARGUS_EXTRA_ENV" ] ||
+		sed -n 's/^[[:space:]]*ARGUS_WORKSPACE_CLEANUP_ARCHIVE_ROOT=//p' "$ARGUS_EXTRA_ENV" | tail -n 1
+}
+# Refuse an archive root that cannot be mounted safely. Creates and changes nothing.
+check_archive_root() {
+	dir=$(archive_root)
+	[ -n "$dir" ] || return 0
+	bad="ARGUS_WORKSPACE_CLEANUP_ARCHIVE_ROOT in $ARGUS_EXTRA_ENV is '$dir':"
+	case $dir in
+	/ | //* | *[,\"]*) die "$bad it must be the absolute path of a directory, without , or \"" ;;
+	/*) ;;
+	*) die "$bad it must be an absolute path" ;;
+	esac
+	# Paths the container itself uses: a mount there would hide them.
+	for p in /app /bin /data /dev /etc /keys /lib /lib64 /proc /run /sbin /sys /usr /var/lib/argus /var/run; do
+		! within "$dir" "$p" || die "$bad $p belongs to the Argus container; choose another host directory"
+	done
+	[ -d "$dir" ] || die "$bad it is not an existing directory; create it first, owned by the user Argus runs as, mode 0700"
+	[ "$(physical "$dir")" = "$dir" ] || die "$bad it must be a real path, without symlinks, . or .."
+	for p in "$(ws_root)" "$(ckpt_root)" "$(wsr_root)" "$(nc_root)" "$(seccomp_root)" "$ARGUS_HOME"; do
+		real=$(physical "$p")
+		for used in "$p" "${real:-$p}"; do
+			if within "$dir" "$used" || within "$used" "$dir"; then
+				die "$bad it overlaps $used; choose a directory outside it"
+			fi
+		done
+	done
+	user=$(ARGUS_WORKERS=1; api_user) || die "Docker did not report its security options; check \`docker info\` and retry"
+	owned_dir "$dir" "$user" ! -perm -020 ! -perm -002 ||
+		die "$bad it must belong to uid ${user%:*}, which Argus runs as, and be writable by that user alone (chown, then chmod 700)"
+}
 # The private venv of a release (native-worker.spec.md 3.1) wins over a PATH install.
 native_worker_bin() {
 	if [ -x "$(native_venv)/bin/argus-worker" ]; then
@@ -634,6 +687,7 @@ prepare_native_workers() {
 	mkdir -p "$(ws_root)" "$(ckpt_root)" "$(wsr_root)"
 	# argus-worker refuses a checkpoint store other users can open.
 	chmod 700 "$(ckpt_root)"
+	check_archive_root
 }
 
 native_worker_pid() {
@@ -985,6 +1039,17 @@ start_container() {
 				-e "ARGUS_CREDENTIAL_PROXY_ADVERTISE=$advertise" \
 				-e "ARGUS_WORKER_WORKSPACES_ROOT=$ws" \
 				-e "ARGUS_WORKER_AGENT_IMAGE=$(native_agent_image)"
+			# Always set, so that only this check can name the mount cleanup accepts.
+			managed=$(cleanup_root "$user")
+			[ -n "$managed" ] ||
+				say "Workspace cleanup stays unavailable: $ws is not a real path owned by uid ${user%:*}, or any user can write to it."
+			set -- "$@" -e "ARGUS_WORKSPACE_CLEANUP_NATIVE_ROOT=$managed"
+			archive=$(archive_root)
+			if [ -n "$archive" ]; then
+				# --mount, unlike -v, never creates a missing host directory.
+				set -- "$@" --mount "type=bind,source=$archive,target=$archive" \
+					-e "ARGUS_WORKSPACE_CLEANUP_ARCHIVE_ROOT=$archive"
+			fi
 		fi
 	fi
 	say "Starting Argus $ARGUS_VERSION..."

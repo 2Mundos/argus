@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-24
-updated: 2026-12-16
+updated: 2027-01-02
 ---
 
 # Workspace cleanup: terminated worker instance directories
@@ -9,8 +9,9 @@ updated: 2026-12-16
 # 1. Purpose and Scope
 
 Worker pools store per-instance working directories under
-`<worker.workspaces_root>/<instance id>` ([native worker](native-worker.spec.md)
-3.3, [worker lifecycle](worker-lifecycle.spec.md) 3.8). Nothing removes an
+`<worker.workspaces_root>/<instance id>` ([worker lifecycle](worker-lifecycle.spec.md)
+3.8) or, for host-supervised native workers, `<worker.workspaces_root>/<slot>`
+([host worker supervisor](host-worker-supervisor.spec.md)). Nothing removes an
 instance directory on its own when the instance ends, so directories of
 terminated instances can keep growing and may hold git work that was never
 published.
@@ -53,6 +54,7 @@ All settings are environment variables read by `Settings.from_env`.
 | `ARGUS_WORKSPACE_CLEANUP_ENABLED` | `false` | Runs the background loop and the termination trigger, and allows real runs |
 | `ARGUS_WORKSPACE_CLEANUP_DRY_RUN` | `true` | The loop only reports; `false` lets it delete |
 | `ARGUS_WORKSPACE_CLEANUP_ARCHIVE_ROOT` | unset | Where WIP archives go; without it WIP blocks and the run-now API refuses a real run |
+| `ARGUS_WORKSPACE_CLEANUP_NATIVE_ROOT` | unset | Set by the launcher only: the workspaces root it bind-mounted into the container (3.9) |
 | `ARGUS_WORKSPACE_CLEANUP_MIN_AGE_HOURS` | `168` | Minimum time since `terminated_at` |
 | `ARGUS_WORKSPACE_CLEANUP_INTERVAL_S` | `3600` | Pause between loop runs; base of the retry backoff |
 | `ARGUS_WORKSPACE_CLEANUP_RUN_TIMEOUT_S` | `1800` | Wall-clock cap of one run |
@@ -81,8 +83,8 @@ one audit status:
   checked like 3.4), it becomes `orphan_unreferenced` with a `decision` naming
   the path: check it for unpublished work and remove it by hand. It is never
   deleted automatically. A reference keeps it `unknown_instance`. An audit row
-  of a directory that no longer exists, and that is not `cleaned`, is deleted
-  by the next real run.
+  of a directory that no longer exists, or that now belongs to a later instance
+  of its slot, and that is not `cleaned`, is deleted by the next run.
 - `blocked`: eligible, but a safety check stopped it. The directory is kept
   where it was (3.4–3.6). An unexpected error while the directory sits at its
   tombstone gives `internal_error`, and the directory is renamed back; one
@@ -95,13 +97,24 @@ one audit status:
 
 An instance is eligible only when all of these hold:
 
-- its name is a canonical lowercase UUID;
+- its name is a canonical lowercase UUID, or the slot of a host-supervised
+  instance (`native`, `native-2`, …; see below);
 - an `instances` row exists with that id, and its state is `terminated`;
 - its pool uses the `worker` runtime, with a `worker.workspaces_root` equal to
   the root being scanned;
 - its pool's target is `docker` and `probe()` reports `shares_filesystem`
   (remote and Kubernetes targets are skipped with a reason);
 - `terminated_at` is at least the minimum age in the past.
+
+**Slot directories.** Successive instances of a native slot reuse its directory.
+It belongs to the instance whose `provider_ref` is `host:<slot>` in a pool with
+this root: a live one if there is any, otherwise the one that ended last. So a
+directory is never eligible while any instance has its slot, and the minimum age
+counts from the last one's end. The audit row, tombstone and archive are named by
+that instance's id, not by the slot; the instance's `provider_ref` gives the slot.
+An agent of any instance that had the slot blocks. A slot name no instance has is
+`not_uuid`. While a run holds the lease of a slot directory, the supervisor sync
+hands out another slot, so no worker starts in a directory that is being moved.
 
 Rules for runs:
 
@@ -163,7 +176,7 @@ Rules for runs:
 
 - absolute;
 - an existing real directory, not a symlink;
-- not `/`, and not a mount point;
+- not `/`, and not a mount point, except the launcher's own mount of it (3.9);
 - not equal to a system directory (`/usr`, `/var`, `/var/lib`, `/home`, `/tmp`,
   …) or to `$HOME`;
 - not inside `/var/lib/docker`;
@@ -175,8 +188,10 @@ A root that fails is reported once as `root_invalid` in the run's `skipped`
 list. Nothing inside it is touched.
 
 **Archive root.** It must be absolute, an existing real directory and not a
-symlink. It must not be inside any instances root, and no instances root may be
-inside it.
+symlink, and Argus must be able to read and write it. It must not be inside any
+pool's workspaces root, checkpoint or recovery directory, and none of them may be
+inside it. On a launcher install it must also be a mount point outside the data
+directory (3.9): a directory of the container itself is lost with the container.
 
 **Traversal.** All filesystem access is fd-relative:
 
@@ -237,15 +252,17 @@ A real run handles each candidate in this order:
    fresh, empty directory, never the one being deleted. A missing source means
    another run already finished it, and the run moves on (idempotent).
 3. **Revalidation, in a fresh DB read.** The instance must still be
-   `terminated`. If it is not, the run renames the directory back and records
-   it as `blocked` (`state_changed`). The run then checks references:
+   `terminated`, and no later instance may have taken its slot. Otherwise the
+   run renames the directory back and records it as `blocked`
+   (`state_changed`). The run then checks references:
    - no agent of the instance is `active` or `draining`, and none holds a
      `claimed` task (`agent_active`, `task_claimed`);
    - no pool path (`worker.workspaces_root`, `worker.checkpoint_dir`,
      `worker.workspace_recovery_dir`) lies at or under the directory (`shared_path`);
    - no container on the shared Docker daemon, in any state, mounts a source at
      or under the directory, and no running container mounts one of its
-     ancestors (`container_mount`). A stopped container that still mounts the
+     ancestors (`container_mount`), except Argus's own mount of the root (3.9). A
+     stopped container that still mounts the
      directory blocks it too: it could be restarted. Remove the container to
      unblock;
    - `/proc/self/mounts` lists no mount at or under it (`mount_present`);
@@ -269,11 +286,16 @@ Concurrency and leftovers:
 - Two runs in different objects or processes are serialized by the DB lease.
 - On the next run, a leftover tombstone either finishes its deletion (the row
   is `failed`, or its archive is recorded) or is renamed back and treated
-  normally. A tombstone whose row holds another run's unexpired lease is left
+  normally. The tombstone of a slot directory is not renamed back then, because
+  the slot may belong to a later instance: the run handles it where it is, under
+  its own instance. Its checks also cover the slot: a live instance
+  (`state_changed`), an agent or a container of the slot keeps it, because Docker
+  names a mount by the path from before the rename. A tombstone whose row holds another run's unexpired lease is left
   alone.
 - A run cancelled (timeout, shutdown) before deletion starts renames the
   directory back; once deletion has started the row says
-  `delete_interrupted` and the next run finishes it.
+  `delete_interrupted` and the next run finishes it. A check that fails then
+  keeps that reason and is named in `error`.
 - A run row left in `running` by a process that died is marked `interrupted`
   once it is older than the run timeout.
 
@@ -515,6 +537,52 @@ working tree are not archived. The removability check reads mode bits and group
 membership only; it ignores ACLs, immutable flags and read-only mounts, so a
 directory it accepts can still fail at delete time (`permission_denied`).
 
+## 3.9 Launcher-managed bind mounts
+
+The [launcher](launcher.spec.md) runs Argus in a container and bind-mounts the
+native workspaces root into it, so the root is a mount point there. That one mount
+is accepted; every other mounted root stays `root_invalid`.
+
+**What the launcher proves on the host.** It always sets
+`ARGUS_WORKSPACE_CLEANUP_NATIVE_ROOT`, over any value in `extra.env`. The value is
+the root it mounts, or empty (with a message) unless the root is a real path without
+symlinks, belongs to the user Argus runs as, and is not writable by every user.
+
+**What Argus proves in the container**, at every run:
+
+- the launcher started it (`ARGUS_LAUNCHER=1`) and the scanned root is exactly the
+  configured one;
+- Docker lists, for the running container whose id starts with this container's
+  hostname and that has the launcher's label, a read-write bind mount with that path
+  as both source and destination. Otherwise the reason is `mount_unproven`;
+- the mount table holds the root once, with no other mount under it or above it
+  (except `/`). Otherwise the reason is `nested_mount`.
+
+All other checks of 3.3 and 3.4 stay. That one mount is also the only one exempt
+from the ancestor rule of `container_mount`. Another container that mounts the root
+still blocks every directory in it.
+
+**Archive root.** When `extra.env` sets `ARGUS_WORKSPACE_CLEANUP_ARCHIVE_ROOT` and
+native workers are on, the launcher mounts that host directory read-write at the
+same path. Every new container gets it again, and archives outlive the container,
+the volume and `argus uninstall`. Before it stops a running Argus (`up`, `update`,
+`restore`, `worker setup`) the launcher refuses a directory that:
+
+- is not an absolute real path of an existing directory (symlink, `.`, `..`), or has a
+  `,` or `"` in its name;
+- lies in a path the container uses itself (`/data`, `/app`, `/keys`, `/usr`, …);
+- overlaps, in either direction, a directory the launcher manages or removes: the
+  workspaces root, the checkpoint and recovery stores, `nanoclaw`, `security` and its
+  config directory;
+- does not belong to the user Argus runs as, or is writable by its group or others.
+
+The launcher never creates it or changes its owner or mode. The mount turns nothing
+on: cleanup stays off and dry-run by default (3.1).
+
+**Limitation.** The container has its own process namespace, so `process_reference`
+does not see host processes. What protects a running native worker is the instance
+state, its agents, its slot and the containers that mount its directory.
+
 # 4. Open Questions
 
 - Should worker state outside git (logs, caches) be archived too? Today it is
@@ -526,6 +594,9 @@ directory it accepts can still fail at delete time (`permission_denied`).
 
 **Open items**
 
+- A directory with more than 50 repositories is `scan_limit` (`repo_count`). A
+  native slot holds one clone per task, so a busy slot can pass that limit before
+  `task_workspace.retain_days` prunes it, and then needs a cleanup by hand.
 - Archive pruning is opt-in. An archive of provably published work could be
   pruned without a flag, but nothing records that today.
 - A root already over the cap (as on the host that prompted this change) is
@@ -557,7 +628,9 @@ directory it accepts can still fail at delete time (`permission_denied`).
   - routes in `fleet/routes.py`;
   - models in `argus_core.fleet`;
   - `DockerTarget.mount_sources()`;
+  - `deploy/argus`: the archive mount, its checks and the managed root (3.9);
   - settings in `config.py`;
+  - `fleet/host_supervisor.py`: no slot is handed out while its directory is leased;
   - `fleet/reconciler.py`: an optional `on_terminated` callback on `run`,
     `reconcile` and `reconcile_pool`, called after commit;
   - the loop, the termination worker and the callback wired in `main.py`;
@@ -572,5 +645,6 @@ directory it accepts can still fail at delete time (`permission_denied`).
 ## Verification boundary
 
 - Commands: `uv run pytest -q -p no:cacheprovider apps/api/tests/test_workspace_cleanup.py`; `make test` also runs `apps/dashboard/src/views/Fleet.test.tsx`.
-- Verified: unit and fake-API level against temporary directories and a test database; dashboard tests under jsdom.
+- Verified: unit and fake-API level against temporary directories and a test database; the launcher's mounts and refusals against a fake `docker` (`scripts/test_launcher.py`); dashboard tests under jsdom.
+- Verified on a real Linux Docker engine by CI's `image` job (`scripts/launcher_volume_proof.sh`, disposable directories): the launcher's mounts, a refused archive root, a dry run that lists an ended slot, a foreign mount of the root that blocks, a real run that archives before it deletes and leaves the live slot alone, and a restore in a new container.
 - Not verified: cleanup on a real node's disks and live worktrees, the Fleet view in a real browser, and production. Operator steps: [workspace cleanup runbook](../runbooks/2026-10-24.workspace-cleanup.ref.md).

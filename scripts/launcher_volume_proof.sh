@@ -1,7 +1,8 @@
 #!/bin/sh
 # Prove on a real Docker engine that `deploy/argus` moves the data volume between the image's
-# user and the launcher's user (docs/specs/launcher.spec.md 3.12), and that Argus can then
-# preserve a private task workspace. Usage: launcher_volume_proof.sh API_IMAGE
+# user and the launcher's user (docs/specs/launcher.spec.md 3.12), that Argus can then
+# preserve a private task workspace, and that workspace cleanup works on the launcher's bind
+# mounts (docs/specs/workspace-cleanup.spec.md 3.9). Usage: launcher_volume_proof.sh API_IMAGE
 # Everything it makes is named `argus-proof-<pid>` or lives in one temporary directory.
 set -eu
 image=${1:?usage: launcher_volume_proof.sh API_IMAGE}
@@ -18,7 +19,7 @@ cleanup() {
 	rc=$?
 	[ "$rc" = 0 ] || docker logs --tail 30 "$name" 2>&1 || true
 	[ ! -s "$ARGUS_HOME/worker-supervisor.pid" ] || kill "$(cat "$ARGUS_HOME/worker-supervisor.pid")" 2>/dev/null || true
-	docker rm -f "$name" >/dev/null 2>&1 || true
+	docker rm -f "$name" "$name-other" >/dev/null 2>&1 || true
 	docker volume rm "$name" >/dev/null 2>&1 || true
 	docker rmi "$name/argus:$tag" "$name/argus-worker-agent:$tag" >/dev/null 2>&1 || true
 	rm -rf "$root"
@@ -88,6 +89,108 @@ docker exec "$name" $recovery list "$store" "$task" | grep -q '"has_wip": true' 
 	fail "Argus does not list what it preserved"
 [ "$(find "$store" ! -user "$(id -u)" | wc -l)" = 0 ] || fail "the store has files of another user"
 echo "ok: Argus preserves a private workspace, and the launcher's user owns the archive"
+
+# Workspace cleanup of a native slot, as the launcher mounts it. This script stands in for the
+# supervisor: `native` keeps running, `native-2` exits with unpublished work.
+url=http://127.0.0.1:${PROOF_PORT:-18765}/api
+post() { # TOKEN PATH JSON
+	curl -fsS -X POST -H "Authorization: Bearer $1" -H 'Content-Type: application/json' -d "$3" "$url/$2"
+}
+sync() { # CHILDREN
+	sup=$(sed -n "s/^ARGUS_SUPERVISOR_TOKEN='\(.*\)'$/\1/p" "$ARGUS_HOME/worker-supervisor.env")
+	post "$sup" pools/native/supervisor/sync "{\"node_id\": \"proof\", \"children\": [$1]}"
+}
+id_of() { # SLOT, from a sync response on standard input
+	python3 -c 'import json, sys
+print(next(s["instance_id"] for s in json.load(sys.stdin)["start"] if s["slot"] == sys.argv[1]))' "$1"
+}
+clean() { # DRY_RUN: one run to its end; prints its row
+	for _ in 1 2 3 4 5; do # the background loop may hold the only slot for a moment
+		if out=$(post "$token" fleet/workspace-cleanup/run "{\"dry_run\": $1, \"wait_s\": 30}"); then
+			printf '%s' "$out" | python3 -c 'import json, sys
+print(json.dumps(json.load(sys.stdin)["last_run"]))'
+			return 0
+		fi
+		sleep 2
+	done
+	return 1
+}
+outcome() { # INSTANCE: "status reason" of its audit row
+	curl -fsS -H "Authorization: Bearer $token" "$url/fleet/workspace-cleanup/instances?limit=100" |
+		python3 -c 'import json, sys
+print(*(i["status"] + " " + i["reason"] for i in json.load(sys.stdin)["items"] if i["name"] == sys.argv[1]))' "$1"
+}
+expect() { # WANT GOT WHAT
+	[ "$1" = "$2" ] || fail "$3: got '$2', not '$1'"
+}
+
+archive=$root/archive
+mkdir -m 770 "$archive"
+cat >"$ARGUS_HOME/extra.env" <<EOF
+ARGUS_WORKSPACE_CLEANUP_ARCHIVE_ROOT=$archive
+ARGUS_WORKSPACE_CLEANUP_MIN_AGE_HOURS=0
+ARGUS_WORKSPACE_CLEANUP_LOW_DISK_BYTES=0
+EOF
+if argus up --no-tray >/dev/null 2>"$root/refused"; then fail "a group-writable archive was accepted"; fi
+grep -q "writable by that user alone" "$root/refused" || fail "the refusal does not say why"
+docker exec "$name" true || fail "a refused archive stopped Argus"
+echo "ok: an unsafe archive root is refused while Argus keeps running"
+chmod 700 "$archive"
+argus up --no-tray >/dev/null
+
+post "$token" pools/native/scale '{"desired_replicas": 2}' >/dev/null
+started=$(sync "")
+live=$(printf '%s' "$started" | id_of native)
+ended=$(printf '%s' "$started" | id_of native-2)
+slots=$XDG_DATA_HOME/argus/workspaces
+wip=$slots/native-2/task-workspaces/22222222-2222-4222-8222-222222222222
+mkdir -p "$wip"
+git -C "$wip" init -q
+echo "committed here only" >"$wip/commit.txt"
+git -C "$wip" add commit.txt
+git -C "$wip" -c user.name=proof -c user.email=proof@example.invalid commit -qm local
+echo staged >"$wip/staged.txt"
+git -C "$wip" add staged.txt
+echo unstaged >>"$wip/commit.txt"
+echo untracked >"$wip/untracked.txt"
+post "$token" pools/native/scale '{"desired_replicas": 1}' >/dev/null
+sync "{\"instance_id\": \"$live\", \"slot\": \"native\", \"state\": \"running\"},
+	{\"instance_id\": \"$ended\", \"slot\": \"native-2\", \"state\": \"exited\"}" >/dev/null
+
+dry=$(clean true) || fail "the dry run did not start"
+expect "eligible wip_found" "$(outcome "$ended")" "the dry run of the ended slot ($dry)"
+expect "preserved not_terminated" "$(outcome "$live")" "the dry run of the live slot ($dry)"
+[ -d "$wip" ] && [ -z "$(ls -A "$archive")" ] || fail "a dry run changed something"
+echo "ok: a dry run lists the ended native workspace: $dry"
+
+docker run -d --name "$name-other" -v "$slots:$slots" --entrypoint sleep "$image" 600 >/dev/null
+clean true >/dev/null
+expect "blocked container_mount" "$(outcome "$ended")" "another container that mounts the root"
+docker rm -f "$name-other" >/dev/null
+echo "ok: the root mounted by another container still blocks"
+
+echo ARGUS_WORKSPACE_CLEANUP_ENABLED=true >>"$ARGUS_HOME/extra.env"
+argus up --no-tray >/dev/null
+real=$(clean false) || fail "the real run did not start"
+expect "cleaned archived" "$(outcome "$ended")" "the real run ($real)"
+[ ! -e "$slots/native-2" ] || fail "the ended workspace is still there"
+[ "$(cat "$workspace/note.txt")" = "unpublished work" ] || fail "the live workspace changed"
+[ "$(find "$archive" ! -user "$(id -u)" | wc -l)" = 0 ] || fail "the archive has files of another user"
+
+argus up --no-tray >/dev/null # another container: the archive is the host's directory
+run=$(ls "$archive/$ended")
+docker exec "$name" python -m argus_api.fleet.workspace_restore "$archive/$ended/$run" /tmp/restored >/dev/null ||
+	fail "the archive does not restore in a new container"
+back=/tmp/restored/task-workspaces/22222222-2222-4222-8222-222222222222
+got=$(docker exec "$name" sh -c "cd $back && git log --format=%s && git diff --cached --name-only &&
+	git diff --name-only && cat commit.txt untracked.txt")
+expect "local
+staged.txt
+commit.txt
+committed here only
+unstaged
+untracked" "$got" "the restored work"
+echo "ok: a real run archives the work before it deletes, and a new container restores it"
 
 # A change that stopped half-way: some files moved, the marker and /data itself left behind.
 docker stop "$name" >/dev/null

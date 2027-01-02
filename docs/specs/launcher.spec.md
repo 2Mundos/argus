@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-11-03
-updated: 2026-12-29
+updated: 2027-01-02
 ---
 
 # Launcher
@@ -113,6 +113,11 @@ With `--docker` it also gets:
   `ARGUS_PUBLIC_URL=http://host.docker.internal:PORT`;
 - on a Linux engine (`docker info` does not report Docker Desktop), a second
   publish on the `bridge` network's gateway address, as `compose.docker.yaml` does.
+
+With native workers it also gets the workspaces root and the recovery store at their
+host paths and, when `extra.env` names a workspace cleanup archive root, that directory
+at its host path. An unsafe one is refused before Argus stops
+([workspace cleanup](workspace-cleanup.spec.md) 3.9).
 
 `up` waits for `GET /readyz` to return 200, at most `ARGUS_READY_TIMEOUT`
 (default 300 s; migrations run at start), and exits non-zero with the last 50
@@ -313,8 +318,8 @@ container already holds the Docker socket.
   there for the Docker CLI.
 
 `scripts/launcher_volume_proof.sh` drives the real launcher on a real engine through setup, a
-preserve of a private workspace, an interrupted change and the way back. CI's `image` job
-runs it.
+preserve of a private workspace, a workspace cleanup on the launcher's mounts, an
+interrupted change and the way back. CI's `image` job runs it.
 
 # 4. Open Questions
 

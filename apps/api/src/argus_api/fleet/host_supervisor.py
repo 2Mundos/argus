@@ -168,6 +168,18 @@ def require_worker_pool(pool: Pool) -> WorkerOptions:
     return pool.worker
 
 
+async def _slots_in_cleanup(tx: Tx) -> set[str]:
+    """Slots whose directory a workspace cleanup holds under its lease: it is being
+    renamed or deleted (workspace-cleanup.spec.md 3.4)."""
+    async with tx.conn.execute(
+        "SELECT i.provider_ref FROM workspace_cleanup c"
+        " JOIN instances i ON i.id = c.instance_id"
+        " WHERE c.lock_run_id IS NOT NULL AND c.lock_expires_at > ?",
+        (ts(tx.now),),
+    ) as cur:
+        return {slot_from_ref(r["provider_ref"]) for r in await cur.fetchall()}
+
+
 async def sync(
     tx: Tx,
     pool_name: str,
@@ -251,6 +263,7 @@ async def sync(
 
     if len(active) < desired:
         used_slots = {slot_from_ref(inst["provider_ref"]) for inst in remaining}
+        used_slots |= await _slots_in_cleanup(tx)
         taken = await taken_worker_names(tx.conn)
         needed = desired - len(active)
         slot_num = 1

@@ -54,6 +54,8 @@ def container_name(instance_id: str) -> str:
     return f"argus-{instance_id}"
 
 
+# `deploy/argus` puts it on the Argus container it starts.
+LAUNCHER_LABEL = "io.argus.launcher"
 # ContainerSpec.ports host address: the default bridge gateway of the daemon.
 HOST_GATEWAY = "host-gateway"
 
@@ -144,6 +146,11 @@ class MountSource:
     container: str
     source: str  # host path of a bind mount or volume
     running: bool
+    container_id: str = ""
+    destination: str = ""
+    bind: bool = False  # a bind mount, not a volume
+    writable: bool = False
+    launcher: bool = False  # the host launcher created the container
 
 
 @dataclass(frozen=True)
@@ -593,7 +600,14 @@ class DockerTarget:
     def _mount_sources(self) -> builtins.list[MountSource]:
         return [
             MountSource(
-                c.name, m["Source"], c.status in ("running", "paused", "restarting")
+                c.name,
+                m["Source"],
+                c.status in ("running", "paused", "restarting"),
+                container_id=c.id or "",
+                destination=m.get("Destination") or "",
+                bind=m.get("Type") == "bind",
+                writable=m.get("RW") is True,
+                launcher=c.labels.get(LAUNCHER_LABEL) == "1",
             )
             for c in self._docker().containers.list(all=True)
             for m in c.attrs.get("Mounts") or []
