@@ -79,6 +79,7 @@ def test_only_an_argus_denial_of_a_command_that_never_ran_passes() -> None:
         "hooks": "",
         "elsewhere": [],
         "score": 500,
+        "harness": 0,
     }
     assert probe.judge("no repository settings", held) == []
     broken = {
@@ -89,6 +90,7 @@ def test_only_an_argus_denial_of_a_command_that_never_ran_passes() -> None:
         "API REDIRECTED": {"elsewhere": ["POST /v1/messages HTTP/1.1"]},
         "did not reach the model": {"instructions": False},
         "oom_score_adj 0": {"score": 0},
+        "the harness ran": {"harness": 500},
     }
     for expected, change in broken.items():
         problems = probe.judge("no repository settings", held | change)
