@@ -1130,6 +1130,101 @@ def _unusable_by_worker(root: Path) -> list[str]:
     ]
 
 
+def _editable_workspace(tmp_path: Path) -> Path:
+    """A uv workspace with one editable setuptools member in a `src` layout."""
+    ws = tmp_path / "ws"
+    member = ws / "packages" / "asset-pipeline"
+    (member / "src" / "asset_pipeline").mkdir(parents=True)
+    (member / "src" / "asset_pipeline" / "__init__.py").write_text("")
+    (member / "pyproject.toml").write_text(
+        '[project]\nname = "asset-pipeline"\nversion = "0.1.0"\n'
+        'requires-python = ">=3.12"\n\n[build-system]\n'
+        'requires = ["setuptools>=68"]\nbuild-backend = "setuptools.build_meta"\n'
+    )
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "x"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
+        'dependencies = ["asset-pipeline"]\n\n[tool.uv]\npackage = false\n\n'
+        '[tool.uv.workspace]\nmembers = ["packages/*"]\n\n'
+        "[tool.uv.sources]\nasset-pipeline = { workspace = true }\n"
+    )
+    lock = subprocess.run(
+        ["uv", "lock"], cwd=ws, capture_output=True, text=True, timeout=120
+    )
+    assert lock.returncode == 0, lock.stderr
+    return ws
+
+
+class _RecordingDocker(SubprocessDocker):
+    """Keeps a failed prep run's stderr whole: the recorded failure is only a tail."""
+
+    stderr = ""
+
+    async def run(
+        self,
+        *args: str,
+        stdin: str | None = None,
+        on_stdout: Callable[[str], None] | None = None,
+    ) -> tuple[int, str, str]:
+        code, out, err = await super().run(*args, stdin=stdin, on_stdout=on_stdout)
+        if args[0] == "start" and code != 0:
+            self.stderr = err
+        return code, out, err
+
+
+@_REAL
+@pytest.mark.skipif(os.getuid() == 0, reason="root is not a supported prep identity")
+async def test_real_prep_of_an_editable_workspace_serves_a_fresh_offline_sync(
+    tmp_path: Path, owned_dep_cache_stores: list[Path]
+) -> None:
+    """setuptools writes `src/*.egg-info` into the tree it builds, and the prep input
+    is mounted read-only. A fresh workspace at another path has to build the member
+    again, offline, from the attempt's cache copy alone."""
+    image = _local_prep_image()
+    ws = _editable_workspace(tmp_path)
+    session_ws = tmp_path / "session"
+    shutil.copytree(ws, session_ws)
+    cache = DepCache(tmp_path / "store")
+    owned_dep_cache_stores.append(cache.root.resolve())
+    docker = _RecordingDocker()
+    outcome = await _real_prepare(DepPrep(cache, docker, "inst-1"), ws, cache, image)
+    assert outcome.failures == [], docker.stderr
+    prepared = outcome.prepared[0]
+    try:
+        run = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "--user",
+                f"{os.getuid()}:{os.getgid()}",
+                "-v",
+                f"{session_ws}:/work",
+                "-v",
+                f"{prepared.env['UV_CACHE_DIR']}:/uvcache",
+                "-e",
+                "UV_CACHE_DIR=/uvcache",
+                "-e",
+                "HOME=/tmp",
+                image,
+                "sh",
+                "-c",
+                "cd /work && uv sync --frozen --offline "
+                "&& uv run --frozen --offline python -c "
+                "'import asset_pipeline; print(asset_pipeline.__file__)'",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert run.returncode == 0, run.stderr
+        assert run.stdout.startswith("/work/packages/asset-pipeline/src/")
+    finally:
+        cache.discard_dir(prepared.attempt_dir)
+        shutil.rmtree(session_ws, ignore_errors=True)
+
+
 @_REAL
 @pytest.mark.skipif(os.getuid() == 0, reason="root is not a supported prep identity")
 @pytest.mark.parametrize("umask", [0o022, 0o077])

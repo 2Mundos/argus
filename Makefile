@@ -36,6 +36,10 @@ run-docker: ## Start Argus via Compose (http://127.0.0.1:8000); Ctrl-C stops.
 test-docker: ## Run the real-Docker integration tests (needs a Docker daemon).
 	ARGUS_DOCKER_TESTS=1 $(UV) run pytest -q -p no:cacheprovider apps/api/tests/test_docker_integration.py apps/api/tests/test_merge_queue_docker.py
 
+.PHONY: test-docker-prep
+test-docker-prep: ## Run the real-Docker dependency-prep tests (needs a Docker daemon and the prep image).
+	ARGUS_DEPPREP_DOCKER_TESTS=1 $(UV) run pytest -q -p no:cacheprovider apps/worker/tests/test_depprep.py
+
 .PHONY: test-disk-guard-runtime
 test-disk-guard-runtime: ## Disk guard on a disposable dockerd + 512 MiB loop fs (root, cgroup v2; evidence in .argus/).
 	ARGUS_DISK_GUARD_REAL_RUNTIME=1 $(UV) run pytest -q -p no:cacheprovider apps/api/tests/integration/test_disk_guard_real_runtime.py
