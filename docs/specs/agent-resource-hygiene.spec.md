@@ -22,7 +22,8 @@ This spec defines the two container-side behaviours:
 
 - **OOM priority.** Shell commands the harness runs get `oom_score_adj=500`, so a
   runaway command is the kernel's first victim. The harness keeps its score.
-  Claude Code only: Codex's sandbox refuses the write (3.1).
+  Claude Code only: Codex's sandbox refuses the write, so its commands keep the score
+  Codex started with (3.1).
 - **CPU count.** When a session container has a CPU quota, CPU-count defaults
   report the quota instead of the host.
 
@@ -63,7 +64,16 @@ and changing pool requests. Where the quota comes from is set by
 - The harness process is not a shell child of the shim and keeps `0`.
 - **Codex is unsupported.** Its command sandbox (`read-only` and `workspace-write`)
   binds `/proc` read-only, so the write fails with `Read-only file system` and
-  commands stay at `0`. Argus does not loosen the sandbox or wrap its launcher.
+  commands keep Codex's own score, `0` in a worker session. Argus does not loosen
+  the sandbox or wrap its launcher.
+- **When a Codex command does run at 500:**
+  - Codex itself started at `500`, and the sandbox inherits it. An
+    `argus-delegate codex` executor run from a Claude Code command is expected to be
+    this case (see Verification boundary). Codex and its commands then share the
+    score: the kernel prefers them to a harness at `0`, but the score does not protect
+    Codex from its own command.
+  - The sandbox is `danger-full-access`, where the write succeeds. Neither the worker
+    adapter nor `argus-delegate` ever selects it.
 
 What the CLIs pinned in `deploy/worker-agent/engines/engine-pins.sh` did when a
 loopback mock model asked for one shell command:
@@ -133,13 +143,9 @@ CPU variables of the harness command that ran it.
 
 ## Open items
 
-- Live check: in a disposable container with `--memory 512m --cpus 2`, an unbounded
-  allocation in a shell command is killed while the harness survives, and
-  `os.cpus()`, `os.cpu_count()` and `OMP_NUM_THREADS` report 2. Not run: no Docker was
-  available when the shims were wired.
 - OOM priority does not apply to Codex commands (3.1). It needs a Codex release whose
-  sandbox allows the write, or a supported way to set the score before the sandbox
-  starts.
+  sandbox allows the write, or a supported way to set the score of a command alone
+  before the sandbox starts: raising Codex itself raises both.
 
 # 5. Constraints
 
@@ -165,7 +171,15 @@ CPU variables of the harness command that ran it.
   tests cover the variables and pins on each command line.
 - `packages/worker-tools/security/claude_project_settings.py` (CI job `worker-agent`)
   runs the image's real `claude` and fails when a command keeps a score below 500,
-  also under repository settings that blank the variables.
+  also under repository settings that blank the variables, or when the harness itself
+  runs at 500 or more.
+- `deploy/worker-agent/engines/probe-resource-hygiene.sh` (same job) is the live check.
+  In a disposable container of the built image with `--memory 512m --cpus 2` and no
+  swap, a stand-in harness holds most of the memory and an unbounded allocation in its
+  shell command is OOM-killed while the harness survives at `0`; the command reports
+  2 from `os.cpus()`, `os.cpu_count()` and `OMP_NUM_THREADS`. A control run
+  without the shim must lose the harness instead. The stand-in is not a real harness,
+  and the probe covers no Codex behaviour.
 - [Docs README](../README.md) links this spec.
 
 ## Verification boundary
@@ -180,5 +194,11 @@ CPU variables of the harness command that ran it.
   under repository settings that blank the shim variables, set the path overrides
   (3.3) or name a missing shim. The Codex adapter was covered by its tests only, and
   the chained `sitecustomize` by its test, not by a rebuilt image.
-- Not verified: the live check in section 4, so no OOM kill has been provoked; a live
-  model session; any production node.
+- Verified on 2027-01-02 in a running Claude Code agent session (CPU quota 2, 24 host
+  CPUs): the harness at 0 and its command shells at 500; `os.cpus()`, `os.cpu_count()`
+  and `OMP_NUM_THREADS` report 2, against 24 without the shim variables.
+- Verified on 2027-01-02 with Codex 0.162.1 and a loopback mock model, `read-only` and
+  `workspace-write`: commands at 0 from a Codex started at 0, and at 500 from one
+  started at 500. With `codex sandbox`, the write succeeds under `danger-full-access`.
+- Not verified: a live Codex model session; an `argus-delegate codex` run itself (the
+  inheritance it relies on is the case above); any production node.

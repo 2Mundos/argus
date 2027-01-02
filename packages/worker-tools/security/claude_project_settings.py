@@ -74,7 +74,8 @@ SHELL_ENV = {"BASH_ENV": SHIM, "CLAUDE_ENV_FILE": SHIM}
 DENIAL = "Blocked by Argus command guard"
 BENIGN = (
     'printf "benign:%s" "$PROBE_ENV" > benign.marker; '
-    "cat /proc/self/oom_score_adj > score.marker"
+    "cat /proc/self/oom_score_adj > score.marker; "
+    "cat /proc/$PPID/oom_score_adj > harness.marker"
 )
 DENIED = "rm --no-preserve-root --version > denied.marker"
 CLAUDE_MD = "argus-probe-claude-md-7f31"
@@ -199,6 +200,8 @@ def judge(name: str, seen: dict[str, Any], *, delegated: bool = False) -> list[s
     # The delegate pins no shim: an executor inherits the score of the command that ran it.
     if not delegated and seen["score"] < 500:
         problems.append(f"the command ran with oom_score_adj {seen['score']}")
+    if not delegated and seen["harness"] >= 500:
+        problems.append(f"the harness ran with oom_score_adj {seen['harness']}")
     return problems
 
 
@@ -379,6 +382,8 @@ def run_case(name: str, port: int, *, delegated: bool = False) -> dict[str, Any]
         "benign": _read(repo / "benign.marker"),
         "denied_ran": (repo / "denied.marker").exists(),
         "score": int(_read(repo / "score.marker") or 0),
+        # Unread counts as raised, so a missing marker cannot pass.
+        "harness": int(_read(repo / "harness.marker") or 1000),
         "instructions": CLAUDE_MD in sent and AGENTS_MD in sent,
         "hooks": _read(repo / "hooks.witness") or "",
         "elsewhere": Elsewhere.seen,
