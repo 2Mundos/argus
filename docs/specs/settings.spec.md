@@ -1,7 +1,7 @@
 ---
 status: implemented
 created: 2026-10-26
-updated: 2026-12-29
+updated: 2027-01-02
 ---
 
 # Settings
@@ -181,7 +181,9 @@ different model**, with `different_provider` shown as "…from a different provi
   the same. If no eligible alternative remains, the gate blocks with
   `no_independent_reviewer`, the skipped list (alternative id and reason, also in the decision payload), and one actionable `review` decision
   (`retry_reviewer`, `approve_without_review`, `cancel`); an author is never used
-  and model IDs are never invented.
+  and model IDs are never invented. An operator moves an existing reviewer to
+  another lane as in [pre-merge independent review](pre-merge-independent-review.spec.md)
+  3.9.
 - **Verdict.** The review task's result data is `{verdict: approve |
   request_changes, findings: [...]}` with `head_sha`. `approve` for the current
   head passes the gate; the task then goes through its own `review` gate if it has

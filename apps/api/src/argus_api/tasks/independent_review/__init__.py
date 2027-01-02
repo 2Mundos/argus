@@ -100,6 +100,11 @@ from argus_api.tasks.independent_review.outcomes import (
     _on_fix_pushed,
     on_review_child_complete,
 )
+from argus_api.tasks.independent_review.reroute import (
+    REROUTED_EVENT,
+    ROUTE_FIELDS,
+    reroute_review,
+)
 from argus_api.tasks.independent_review.routing import (
     _MODEL_FAMILY_VENDORS,
     _PAIRED_GUIDANCE,
@@ -173,11 +178,13 @@ __all__ = [
     "PR_OPEN_HEAD_MISMATCH",
     "PR_OPEN_UNAPPROVED",
     "REFUTED_EVENT",
+    "REROUTED_EVENT",
     "RESPONDED_EVENT",
     "RESPONSE_SHAPE",
     "RETRY_EVENT",
     "REVIEW_FAILED",
     "REVIEW_KEYS",
+    "ROUTE_FIELDS",
     "VERIFICATION_KIND",
     "VERIFIED_EVENT",
     "VERIFY_REQUESTED_EVENT",
@@ -273,6 +280,7 @@ __all__ = [
     "pick_reviewer",
     "record_responses",
     "release_refuted",
+    "reroute_review",
     "responses_by_child",
     "retry_reviewer",
     "review_rounds",

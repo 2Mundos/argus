@@ -166,6 +166,13 @@ async def edit_task(
             await _apply(tx, row, Action.DEPS_ADDED, actor)
         elif state is S.PENDING and deps_done:
             await _apply(tx, row, Action.DEPS_SATISFIED, actor)
+    # A review child's route is a snapshot; a new lane must rebuild it (or refuse).
+    from argus_api.tasks import execution_routes, independent_review
+
+    if changed.keys() & independent_review.ROUTE_FIELDS and (
+        await independent_review.reroute_review(tx, task_id, actor)
+    ):
+        await execution_routes.reset(tx, task_id, actor)
     if (
         "budget_usd" in changed
         and state is S.BLOCKED
