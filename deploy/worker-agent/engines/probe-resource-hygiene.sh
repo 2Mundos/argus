@@ -10,7 +10,7 @@ image="${1:?usage: probe-resource-hygiene.sh IMAGE}"
 
 harness() { # harness BASH_ENV_VALUE
   docker run --rm -i --network none --user 1000:1000 \
-    --memory 512m --memory-swap 512m --cpus 1 \
+    --memory 512m --memory-swap 512m --cpus 2 \
     --cap-drop=ALL --security-opt no-new-privileges \
     -e BASH_ENV="$1" --entrypoint python3 "$image" - <<'PY'
 import os
@@ -39,8 +39,8 @@ events = dict(line.split() for line in read("/sys/fs/cgroup/memory.events").spli
 score = int(read("/proc/self/oom_score_adj"))
 print(f"host CPUs {host}; allocation exit {hog.returncode};"
       f" oom_kill {events['oom_kill']}; harness score {score}")
-assert host > 1, "the host needs more CPUs than the quota"
-assert seen == ["500", "1", "1", "1"], seen
+assert host > 2, "the host needs more CPUs than the quota"
+assert seen == ["500", "2", "2", "2"], seen
 assert hog.returncode == -9, hog.returncode
 assert int(events["oom_kill"]) >= 1, events
 assert score == 0, score

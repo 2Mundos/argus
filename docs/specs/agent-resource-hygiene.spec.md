@@ -67,10 +67,11 @@ and changing pool requests. Where the quota comes from is set by
   commands keep Codex's own score, `0` in a worker session. Argus does not loosen
   the sandbox or wrap its launcher.
 - **When a Codex command does run at 500:**
-  - Codex itself started at `500`, and the sandbox inherits it. This is the case for
-    an `argus-delegate codex` executor run from a Claude Code command. Codex and its
-    commands then share the score: both die before the Claude Code harness, and the
-    score does not protect Codex from its own command.
+  - Codex itself started at `500`, and the sandbox inherits it. An
+    `argus-delegate codex` executor run from a Claude Code command is expected to be
+    this case (see Verification boundary). Codex and its commands then share the
+    score: the kernel prefers them to a harness at `0`, but the score does not protect
+    Codex from its own command.
   - The sandbox is `danger-full-access`, where the write succeeds. Neither the worker
     adapter nor `argus-delegate` ever selects it.
 
@@ -173,11 +174,12 @@ CPU variables of the harness command that ran it.
   also under repository settings that blank the variables, or when the harness itself
   runs at 500 or more.
 - `deploy/worker-agent/engines/probe-resource-hygiene.sh` (same job) is the live check.
-  In a disposable container of the built image with `--memory 512m --cpus 1` and no
+  In a disposable container of the built image with `--memory 512m --cpus 2` and no
   swap, a stand-in harness holds most of the memory and an unbounded allocation in its
   shell command is OOM-killed while the harness survives at `0`; the command reports
-  one CPU from `os.cpus()`, `os.cpu_count()` and `OMP_NUM_THREADS`. A control run
-  without the shim must lose the harness instead.
+  2 from `os.cpus()`, `os.cpu_count()` and `OMP_NUM_THREADS`. A control run
+  without the shim must lose the harness instead. The stand-in is not a real harness,
+  and the probe covers no Codex behaviour.
 - [Docs README](../README.md) links this spec.
 
 ## Verification boundary
