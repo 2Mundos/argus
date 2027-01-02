@@ -412,7 +412,7 @@ jobs:
       - name: Dependency preparation in real prep containers (dependency-cache.spec.md 3.6)
         if: steps.need.outputs.prep == 'true'
         env:
-          ARGUS_DEPPREP_TEST_IMAGE: ghcr.io/astral-sh/uv:0.11-python3.12-bookworm
+          ARGUS_DEPPREP_TEST_IMAGE: ghcr.io/astral-sh/uv:0.11.33-python3.12-trixie
         run: |
           docker pull -q "$ARGUS_DEPPREP_TEST_IMAGE"
           make test-docker-prep
