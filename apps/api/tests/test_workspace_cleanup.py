@@ -13,6 +13,7 @@ import os
 import stat
 import subprocess
 from collections.abc import Generator
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import BinaryIO
@@ -24,7 +25,7 @@ from argus_api.db import Database, ts
 from argus_api.fleet import service
 from argus_api.fleet import workspace_archive as wa
 from argus_api.fleet import workspace_cleanup as wc
-from argus_api.fleet.targets import TargetRegistry
+from argus_api.fleet.targets import MountSource, TargetRegistry
 from argus_api.fleet.workspace_restore import main as restore_main
 from argus_api.fleet.workspace_restore import restore
 from argus_api.main import app
@@ -121,7 +122,8 @@ class Env:
         return Settings(**{**base, **kw})
 
     def cleaner(self, **kw) -> wc.WorkspaceCleaner:
-        opts = {k: kw.pop(k) for k in ("git", "writer", "proc", "mounts") if k in kw}
+        names = ("git", "writer", "proc", "mounts", "hostname")
+        opts = {k: kw.pop(k) for k in names if k in kw}
         opts.setdefault("proc", self.proc)
         opts.setdefault("mounts", lambda: list(self.mounts))
         return wc.WorkspaceCleaner(self.db, self.registry, self.settings(**kw), **opts)
@@ -2215,3 +2217,275 @@ async def test_loop_records_liveness_when_cleanup_already_running(
     assert stats.passes_total >= 1
     assert stats.errors_total == 0
     assert stats.last_success_mono is not None
+
+
+# ---------------------------------------------------------------------------
+# Launcher-managed native workers: the root and the archive are bind mounts of this
+# very container, and a directory is a slot that successive instances reuse.
+
+SELF = "0123456789ab" + "c" * 52  # this container's id; its hostname is the first 12
+
+
+def own_mount(env: Env, **kw) -> MountSource:
+    root = str(env.root)
+    base: dict = {
+        "container": "argus",
+        "source": root,
+        "running": True,
+        "container_id": SELF,
+        "destination": root,
+        "bind": True,
+        "writable": True,
+        "launcher": True,
+    }
+    return MountSource(**{**base, **kw})
+
+
+class Native:
+    """`env` as the launcher sets Argus up."""
+
+    def __init__(self, env: Env) -> None:
+        self.env = env
+        env.mounts = ["/", str(env.root), str(env.archive)]
+        env.target.mount_sources_extra = [own_mount(env)]
+
+    async def run(self, dry_run: bool = False, **kw):
+        base = {
+            "launcher": True,
+            "workspace_cleanup_native_root": str(self.env.root),
+            "hostname": SELF[:12],
+        }
+        return await self.env.run(dry_run, **{**base, **kw})
+
+    async def slot(self, iid: str, slot: str, state: str = "terminated") -> Path:
+        """Instance `iid` of `slot`."""
+        async with self.env.db.write() as tx:
+            await tx.conn.execute(
+                "INSERT INTO instances (id, pool, provider_ref, state, created_at,"
+                " terminated_at) VALUES (?, 'nc', ?, ?, ?, ?)",
+                (
+                    iid,
+                    f"host:{slot}",
+                    state,
+                    ts(tx.now),
+                    ts(tx.now) if state == "terminated" else None,
+                ),
+            )
+        path = self.env.root / slot
+        path.mkdir(exist_ok=True)
+        return path
+
+
+@pytest.fixture
+def native(env: Env) -> Native:
+    return Native(env)
+
+
+async def test_native_slot_wip_is_archived_restored_and_live_slots_are_untouched(
+    native: Native,
+) -> None:
+    env = native.env
+    slot = await native.slot(A, "native-2")
+    repo = make_wip_repo(env.tmp, slot / "task-workspaces" / B)
+    want = snapshot(repo)
+    live = await native.slot(B, "native", "running")
+    (live / "work.txt").write_text("busy")
+
+    dry = await native.run(True)
+    assert (dry.scanned, dry.eligible, dry.skipped) == (2, 1, [])
+    assert (await env.entry(A))["reason"] == "wip_found"
+    assert (await env.entry(B))["reason"] == "not_terminated"
+    assert slot.is_dir()
+    assert list(env.archive.iterdir()) == []
+
+    real = await native.run()
+    assert (real.cleaned, real.preserved) == (1, 1)
+    assert sorted(p.name for p in env.root.iterdir()) == ["native"]
+    assert (live / "work.txt").read_text() == "busy"
+    row = await env.entry(A)
+    assert row["status"] == "cleaned"
+    dest = env.tmp / "restored"
+    restore(Path(row["archive_path"]), dest)
+    got = snapshot(dest / "task-workspaces" / B / "repo")
+    want.pop("u:.env")  # never archived
+    assert got == want
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no_launcher",
+        "not_configured",
+        "another_root",
+        "another_container",
+        "no_label",
+        "redirected_source",
+        "redirected_destination",
+        "volume",
+        "read_only",
+        "stopped",
+        "not_listed",
+        "listing_fails",
+    ],
+)
+async def test_any_other_mounted_root_is_refused(native: Native, case: str) -> None:
+    env = native.env
+    path = await native.slot(A, "native")
+    kw: dict = {}
+    changed = {
+        "no_label": {"launcher": False},
+        "another_container": {"container_id": "f" * 64},
+        "redirected_source": {"source": str(env.tmp / "elsewhere")},
+        "redirected_destination": {"destination": str(env.tmp / "elsewhere")},
+        "volume": {"bind": False},
+        "read_only": {"writable": False},
+        "stopped": {"running": False},
+    }.get(case)
+    if changed:
+        env.target.mount_sources_extra = [own_mount(env, **changed)]
+    elif case == "no_launcher":
+        kw["launcher"] = False
+    elif case == "not_configured":
+        kw["workspace_cleanup_native_root"] = None
+    elif case == "another_root":
+        kw["workspace_cleanup_native_root"] = str(env.tmp)
+    elif case == "not_listed":
+        env.target.mount_sources_extra = []
+    else:
+        env.target.mounts_error = True
+    run = await native.run(**kw)
+    assert (run.scanned, run.cleaned) == (0, 0)
+    assert any("root_invalid (mount" in s for s in run.skipped), run.skipped
+    assert path.is_dir()
+
+
+@pytest.mark.parametrize("case", ["under", "stacked", "inside_another"])
+async def test_a_managed_root_with_any_other_mount_around_it_is_refused(
+    native: Native, case: str
+) -> None:
+    env = native.env
+    await native.slot(A, "native")
+    env.mounts.append(
+        {
+            "under": str(env.root / "native" / "data"),
+            "stacked": str(env.root),
+            "inside_another": str(env.tmp),
+        }[case]
+    )
+    run = await native.run()
+    assert run.scanned == 0
+    assert f"root {env.root}: root_invalid (nested_mount)" in run.skipped
+
+
+async def test_only_the_own_mount_of_the_root_is_exempt_from_the_container_check(
+    native: Native,
+) -> None:
+    env = native.env
+    path = await native.slot(A, "native")
+    env.target.mounts = [("other", str(env.root), True)]
+    await native.run()
+    assert (await env.entry(A))["reason"] == "container_mount"
+    env.target.mounts = [("agent", str(path / "task-workspaces" / B), False)]
+    await native.run()
+    assert (await env.entry(A))["reason"] == "container_mount"
+    assert path.is_dir()
+
+
+async def test_a_reused_slot_belongs_to_its_last_instance(native: Native) -> None:
+    env = native.env
+    path = await native.slot(A, "native")
+    await native.slot(B, "native", "running")
+    run = await native.run()
+    assert (run.scanned, run.cleaned) == (1, 0)
+    assert (await env.entry(B))["reason"] == "not_terminated"
+    # Both ended, but an agent of the previous one still works in the directory.
+    await insert_agent(env.db, "old")
+    async with env.db.write() as tx:
+        ended = (
+            "UPDATE instances SET state = 'terminated', terminated_at = ? WHERE id = ?"
+        )
+        before = ts(tx.now - timedelta(seconds=1))
+        await tx.conn.execute(ended, (before, A))
+        await tx.conn.execute(ended, (ts(tx.now), B))
+        await tx.conn.execute("UPDATE agents SET instance_id = ?", (A,))
+    await native.run()
+    assert (await env.entry(B))["reason"] == "agent_active"
+    assert path.is_dir()
+
+
+async def test_a_slot_taken_during_cleanup_keeps_both_directories(
+    native: Native,
+) -> None:
+    """The slot restarts while its old directory is at the tombstone: nothing is
+    lost, and the leftover is cleaned under its own instance, never as the new one."""
+    env = native.env
+    path = await native.slot(A, "native")
+    (path / "old.txt").write_text("old")
+    cleaner = env.cleaner(
+        launcher=True,
+        workspace_cleanup_native_root=str(env.root),
+        hostname=SELF[:12],
+    )
+    real = cleaner._revalidate
+
+    async def restart(cand, paths):
+        await native.slot(B, "native", "running")
+        (path / "new.txt").write_text("new")
+        return await real(cand, paths)
+
+    cleaner._revalidate = restart
+    await cleaner.run("manual", "admin:test", False)
+    assert (await env.entry(A))["status"] == "blocked"
+    assert [p.name for p in path.iterdir()] == ["new.txt"]
+    tomb = env.root / f"{wc.TOMBSTONE}{A}"
+    assert (tomb / "old.txt").read_text() == "old"
+
+    run = await native.run()
+    assert run.cleaned == 1
+    assert not tomb.exists()
+    assert (await env.entry(A))["status"] == "cleaned"
+    assert (await env.entry(B))["reason"] == "not_terminated"
+    assert (path / "new.txt").read_text() == "new"
+
+
+@pytest.mark.parametrize(
+    "case", ["not_mounted", "in_data", "in_recovery", "read_only", "symlink", "missing"]
+)
+async def test_launcher_archive_must_be_its_own_writable_mount(
+    native: Native, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = native.env
+    slot = await native.slot(A, "native")
+    make_wip_repo(env.tmp, slot)
+    kw: dict = {}
+    if case == "not_mounted":
+        env.mounts.remove(str(env.archive))
+    elif case == "read_only":
+        denied = os.access
+        monkeypatch.setattr(
+            os,
+            "access",
+            lambda p, m, **k: str(p) != str(env.archive) and denied(p, m, **k),
+        )
+    else:
+        bad = {
+            "in_data": env.tmp / "data" / "archive",
+            "in_recovery": env.tmp / "recovery" / "archive",
+            "symlink": env.tmp / "link",
+            "missing": env.tmp / "nope",
+        }[case]
+        if case == "symlink":
+            bad.symlink_to(env.archive)
+        elif case != "missing":
+            bad.mkdir(parents=True)
+        if case == "in_recovery":
+            await add_pool(
+                env.db, "other", workspace_recovery_dir=str(env.tmp / "recovery")
+            )
+        env.mounts.append(str(bad))
+        kw["workspace_cleanup_archive_root"] = str(bad)
+    run = await native.run(**kw)
+    assert run.cleaned == 0
+    assert "archive root: archive_root_invalid" in run.skipped
+    assert (await env.entry(A))["reason"] == "archive_root_invalid"
+    assert (slot / "repo" / "new.bin").exists()

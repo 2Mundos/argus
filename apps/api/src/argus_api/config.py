@@ -121,6 +121,9 @@ class Settings:
     workspace_cleanup_enabled: bool = False
     workspace_cleanup_dry_run: bool = True
     workspace_cleanup_archive_root: str | None = None
+    # The one workspaces root that may be a mount point: the launcher sets it to the
+    # root it bind-mounted into this container (spec 3.9).
+    workspace_cleanup_native_root: str | None = None
     workspace_cleanup_min_age_hours: int = 168
     workspace_cleanup_interval_s: float = 3600.0
     workspace_cleanup_run_timeout_s: float = 1800.0
@@ -300,6 +303,10 @@ class Settings:
             != "false",
             workspace_cleanup_archive_root=os.environ.get(
                 "ARGUS_WORKSPACE_CLEANUP_ARCHIVE_ROOT"
+            )
+            or None,
+            workspace_cleanup_native_root=os.environ.get(
+                "ARGUS_WORKSPACE_CLEANUP_NATIVE_ROOT"
             )
             or None,
             workspace_cleanup_min_age_hours=int(

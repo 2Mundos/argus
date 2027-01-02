@@ -72,6 +72,7 @@ class FakeTarget:
         self.children: dict[str, dict] = {}
         # Extra (container, host path, running) mounts for workspace cleanup.
         self.mounts: list[tuple[str, str, bool]] = []
+        self.mount_sources_extra: list = []  # full MountSource records
         self.mounts_error = False
 
     def _check(self) -> None:
@@ -98,7 +99,7 @@ class FakeTarget:
         self._check()
         if self.mounts_error:
             raise TargetError("listing failed")
-        return [MountSource(*m) for m in self.mounts]
+        return [*(MountSource(*m) for m in self.mounts), *self.mount_sources_extra]
 
     async def labeled_images(self, key):
         from argus_api.fleet.targets import LabeledImage

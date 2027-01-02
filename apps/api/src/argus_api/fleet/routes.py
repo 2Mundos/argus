@@ -481,6 +481,7 @@ async def run_workspace_cleanup(
     is disabled; `dry_run: false` needs an admin token, cleanup enabled and a
     valid archive root."""
     body = body or WorkspaceCleanupRunRequest()
+    cleaner: WorkspaceCleaner = request.app.state.workspace_cleanup
     if not body.dry_run:
         if caller.scope is not Scope.ADMIN:
             raise ForbiddenError("a real workspace cleanup needs an admin token")
@@ -488,16 +489,15 @@ async def run_workspace_cleanup(
             raise WorkspaceCleanupDisabledError("workspace cleanup is disabled")
         async with db.read() as conn:
             pools = await service.list_pools(conn)
-        # Worker pools are not scanned yet: their cleanup lands with the launcher.
-        roots = [p.worker.workspaces_root for p in pools if p.worker]
-        problem = workspace_cleanup.check_archive_root(
-            settings.workspace_cleanup_archive_root, roots
-        )
+        try:
+            mounts = await asyncio.to_thread(workspace_cleanup.read_mounts)
+            problem = cleaner.archive_problem(pools, mounts)
+        except OSError:
+            problem = "archive_root_invalid"
         if problem:
             raise ArchiveRootInvalidError(
                 "the archive root is unset or invalid", code=problem
             )
-    cleaner: WorkspaceCleaner = request.app.state.workspace_cleanup
     task = cleaner.start("manual", caller.actor, body.dry_run)
     if body.wait_s:
         await asyncio.wait({task}, timeout=body.wait_s)
